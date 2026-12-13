@@ -251,15 +251,81 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        if let Ok(bytes) = std::fs::read(path) {
-            // The transcript token fold is Claude's `TOKENS` seam op; it
-            // delegates to the same `usage_tokens::fold_transcript` as before.
-            if let Some(h) = thegn_core::harness::harness("claude") {
-                h.fold_transcript(&bytes, &default_project, &mut seen, &mut rollup);
-            }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        // The transcript token fold is Claude's `TOKENS` seam op; it
+        // delegates to the same `usage_tokens::fold_transcript` as before.
+        let Some(h) = thegn_core::harness::harness("claude") else {
+            continue;
+        };
+        // Streamed in bounded line-aligned chunks: a multi-GB transcript must
+        // not be loaded whole onto the blocking pool.
+        let oversized = stream_transcript_chunks(
+            &mut std::io::BufReader::new(file),
+            TRANSCRIPT_LINE_CAP,
+            TRANSCRIPT_CHUNK_BYTES,
+            |chunk| h.fold_transcript(chunk, &default_project, &mut seen, &mut rollup),
+        );
+        if oversized > 0 {
+            tracing::debug!(
+                target: "thegn::usage",
+                path = %path.display(),
+                oversized,
+                "token rollup skipped transcript lines over the size cap"
+            );
         }
     }
     Some(RollupResult { rollup, skipped })
+}
+
+/// Longest transcript line the token rollup reads. Lines carrying inline
+/// attachments can run to megabytes; anything past this is skipped rather than
+/// buffered.
+const TRANSCRIPT_LINE_CAP: usize = 16 * 1024 * 1024;
+
+/// Whole lines are batched up to roughly this many bytes per fold call, so peak
+/// memory per transcript is about one chunk plus one line, whatever the file size.
+const TRANSCRIPT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Feed `reader` to `fold` as chunks of whole lines, each chunk roughly
+/// `chunk_bytes` long, never buffering a line past `line_cap`. Over-cap lines are
+/// skipped without being buffered; returns how many were skipped. A read error
+/// ends the stream, keeping what was already folded.
+fn stream_transcript_chunks(
+    reader: &mut impl std::io::BufRead,
+    line_cap: usize,
+    chunk_bytes: usize,
+    mut fold: impl FnMut(&[u8]),
+) -> usize {
+    let mut chunk = Vec::new();
+    let mut line = Vec::new();
+    let mut oversized = 0;
+    loop {
+        match read_bounded_line(reader, &mut line, line_cap) {
+            Ok(BoundedLine::Line) => {
+                chunk.extend_from_slice(&line);
+                if line.last() != Some(&b'\n') {
+                    chunk.push(b'\n');
+                }
+                if chunk.len() >= chunk_bytes {
+                    fold(&chunk);
+                    chunk.clear();
+                }
+            }
+            Ok(BoundedLine::TooLong) => {
+                oversized += 1;
+                if skip_rest_of_line(reader).is_err() {
+                    break;
+                }
+            }
+            Ok(BoundedLine::Eof) | Err(_) => break,
+        }
+    }
+    if !chunk.is_empty() {
+        fold(&chunk);
+    }
+    oversized
 }
 
 /// Every `*.jsonl` under `root` modified at or after `cutoff`, with its mtime.
@@ -580,8 +646,12 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
     let child = std::sync::Arc::new(Mutex::new(child));
     let watchdog_child = std::sync::Arc::clone(&child);
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    // The watchdog returns whether it fired. When it does, it exits and drops
+    // `finish_rx`, so the later `finish_tx.send` failing is the normal timeout
+    // path, not an error — see `finish_watchdog`.
     let watchdog = thegn_core::thread_name::spawn_named("thegn-codex-wd", move || {
-        if finish_rx.recv_timeout(FETCH_TIMEOUT).is_err() {
+        let timed_out = finish_rx.recv_timeout(FETCH_TIMEOUT).is_err();
+        if timed_out {
             let mut child = watchdog_child
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -593,6 +663,7 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
                 }
             }
         }
+        timed_out
     });
     let result = (|| {
         let (mut input, output) = {
@@ -643,10 +714,9 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
         drop(input);
         read_app_server_response(&mut output, 3).map(Some)
     })();
-    if finish_tx.send(()).is_err() {
+    if finish_watchdog(&finish_tx, watchdog)? == WatchdogEnd::Unexpected {
         tracing::warn!("Codex app-server usage watchdog stopped unexpectedly");
     }
-    watchdog.join().map_err(|_| ())?;
     let mut child = child
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -666,17 +736,58 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
     result
 }
 
+/// Longest single line accepted from `codex app-server`. Its JSON-RPC replies
+/// are a few KiB; a line past this is a misbehaving server, and reading it
+/// unbounded would grow memory without limit before the watchdog fires.
+const APP_SERVER_LINE_CAP: usize = 1024 * 1024;
+
+/// How the Codex app-server watchdog ended.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogEnd {
+    /// The request finished first and the watchdog was told to stand down.
+    Finished,
+    /// The watchdog's timeout fired and it killed the child. A normal outcome
+    /// for a slow or hung server, not worth a warning.
+    TimedOut,
+    /// The watchdog had already exited without timing out — should not happen.
+    Unexpected,
+}
+
+/// Tell the watchdog the request is done and join it. A failed send only means
+/// the watchdog already exited, which is expected when it timed out, so the
+/// outcome comes from the watchdog's own report rather than from the send.
+fn finish_watchdog(
+    finish_tx: &std::sync::mpsc::Sender<()>,
+    watchdog: std::thread::JoinHandle<bool>,
+) -> Result<WatchdogEnd, ()> {
+    let sent = finish_tx.send(()).is_ok();
+    let timed_out = watchdog.join().map_err(|_| ())?;
+    Ok(match (timed_out, sent) {
+        (true, _) => WatchdogEnd::TimedOut,
+        (false, true) => WatchdogEnd::Finished,
+        (false, false) => WatchdogEnd::Unexpected,
+    })
+}
+
 fn read_app_server_response(
     output: &mut impl std::io::BufRead,
     id: u64,
 ) -> Result<serde_json::Value, ()> {
-    let mut line = String::new();
+    read_app_server_response_capped(output, id, APP_SERVER_LINE_CAP)
+}
+
+fn read_app_server_response_capped(
+    output: &mut impl std::io::BufRead,
+    id: u64,
+    cap: usize,
+) -> Result<serde_json::Value, ()> {
+    let mut line = Vec::new();
     loop {
-        line.clear();
-        if output.read_line(&mut line).map_err(|_| ())? == 0 {
-            return Err(());
+        match read_bounded_line(output, &mut line, cap).map_err(|_| ())? {
+            BoundedLine::Eof | BoundedLine::TooLong => return Err(()),
+            BoundedLine::Line => {}
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
@@ -685,6 +796,55 @@ fn read_app_server_response(
             }
             return value.get("result").cloned().ok_or(());
         }
+    }
+}
+
+/// What [`read_bounded_line`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    /// The reader was already at end of input; `buf` is empty.
+    Eof,
+    /// One line (with its `\n`, or the unterminated tail) is in `buf`.
+    Line,
+    /// The line is longer than the cap. `buf` holds its first `cap + 1` bytes
+    /// and the rest of the line is still unread.
+    TooLong,
+}
+
+/// Read one `\n`-terminated line into `buf` (cleared first), never buffering
+/// more than `cap + 1` bytes, so a peer that writes one enormous line cannot
+/// grow memory without bound.
+fn read_bounded_line(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<BoundedLine> {
+    use std::io::{BufRead, Read};
+    buf.clear();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    if reader.by_ref().take(limit).read_until(b'\n', buf)? == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > cap && buf.last() != Some(&b'\n') {
+        return Ok(BoundedLine::TooLong);
+    }
+    Ok(BoundedLine::Line)
+}
+
+/// Consume the rest of the current line (through its `\n`, or to end of input)
+/// without buffering it.
+fn skip_rest_of_line(reader: &mut impl std::io::BufRead) -> std::io::Result<()> {
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
     }
 }
 
@@ -720,7 +880,10 @@ fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<Acco
             "weekly"
         };
         windows.push(thegn_core::usage::UsageWindow::with_len(
-            label, used as f32, resets_at, minutes,
+            label,
+            used as f32,
+            resets_at,
+            minutes,
         ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
@@ -750,7 +913,11 @@ fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         if reset.is_some_and(|at| at <= now) {
             continue;
         }
-        windows.push(thegn_core::usage::UsageWindow::new(label, used as f32, reset));
+        windows.push(thegn_core::usage::UsageWindow::new(
+            label,
+            used as f32,
+            reset,
+        ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
 }
@@ -979,10 +1146,16 @@ fn antigravity_home() -> Option<PathBuf> {
 }
 
 /// Read the Antigravity OAuth token from its plain-file fallback
-/// (`~/.gemini/antigravity-cli/antigravity-oauth-token`). The OS-keychain path is
+/// (`<home>/antigravity-oauth-token`, by default
+/// `~/.gemini/antigravity-cli/antigravity-oauth-token`). The OS-keychain path is
 /// out of scope for v1, so a keychain-only login reports `Unavailable`.
-fn antigravity_token() -> Option<String> {
-    let path = antigravity_home()?.join("antigravity-oauth-token");
+///
+/// The token is read from the **home being fetched**, never from the fixed
+/// default path: a `[[usage.accounts]]` entry naming its own `dir` must send
+/// that dir's token, or N configured entries would all re-send the default
+/// token and produce N duplicate rows.
+fn antigravity_token(home: &Path) -> Option<String> {
+    let path = home.join("antigravity-oauth-token");
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1008,13 +1181,13 @@ fn antigravity_token() -> Option<String> {
 fn antigravity_usage(
     cfg: &UsageConfig,
     client: Option<&reqwest::blocking::Client>,
-    _home: &UsageHome,
+    home: &UsageHome,
     now: i64,
 ) -> AccountUsage {
     antigravity_usage_at_with(
         cfg,
         client,
-        _home,
+        home,
         now,
         ANTIGRAVITY_QUOTA_URL,
         antigravity_token,
@@ -1024,16 +1197,16 @@ fn antigravity_usage(
 fn antigravity_usage_at_with(
     cfg: &UsageConfig,
     client: Option<&reqwest::blocking::Client>,
-    _home: &UsageHome,
+    home: &UsageHome,
     now: i64,
     endpoint: &str,
-    read_token: impl FnOnce() -> Option<String>,
+    read_token: impl FnOnce(&Path) -> Option<String>,
 ) -> AccountUsage {
     if !cfg.allow_network {
         return AccountUsage::unavailable("antigravity", "Antigravity", "live fetch off")
             .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
-    let Some(token) = read_token() else {
+    let Some(token) = read_token(&home.dir) else {
         return AccountUsage::unavailable("antigravity", "Antigravity", "signed out")
             .with_reason(thegn_core::usage::UsageReason::SignedOut, "signed out");
     };
@@ -1371,7 +1544,7 @@ mod tests {
             &home,
             thegn_core::util::now(),
             &endpoint,
-            || {
+            |_| {
                 antigravity_reads.fetch_add(1, Ordering::SeqCst);
                 Some("usage-consent-sentinel".into())
             },
@@ -2078,5 +2251,179 @@ mod tests {
         assert_eq!(gather_with(&cfg, &[]).len(), 1);
 
         assert_eq!(CLIENT_BUILDS.load(Ordering::SeqCst), 1);
+    }
+
+    // --- THE-3467 regressions ---------------------------------------------
+
+    #[test]
+    fn antigravity_token_is_read_from_each_configured_home() {
+        // Two configured homes, two different tokens. The reader used to ignore
+        // its home and always read `$HOME/.gemini/antigravity-cli`, so every
+        // configured entry re-sent one token.
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("antigravity-oauth-token"), "token-a\n").unwrap();
+        std::fs::write(
+            b.path().join("antigravity-oauth-token"),
+            r#"{"access_token":"token-b"}"#,
+        )
+        .unwrap();
+        assert_eq!(antigravity_token(a.path()).as_deref(), Some("token-a"));
+        assert_eq!(antigravity_token(b.path()).as_deref(), Some("token-b"));
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(antigravity_token(empty.path()), None);
+    }
+
+    #[test]
+    fn antigravity_usage_hands_the_fetched_home_to_the_token_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "antigravity".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("fixture".into()),
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["antigravity"])
+        };
+        let mut seen = None;
+        let row = antigravity_usage_at_with(&cfg, None, &home, 0, "http://127.0.0.1:9/", |d| {
+            seen = Some(d.to_path_buf());
+            None
+        });
+        assert_eq!(row.reason, thegn_core::usage::UsageReason::SignedOut);
+        assert_eq!(seen.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn app_server_reader_rejects_a_line_past_the_cap() {
+        // One over-long junk line, then the response being waited for. An
+        // unbounded `read_line` buffered the whole junk line, skipped it as
+        // non-JSON and returned the response; the bounded reader refuses.
+        let cap = 64;
+        let mut input = vec![b'x'; cap * 4];
+        input.extend_from_slice(b"\n{\"id\":1,\"result\":{\"ok\":true}}\n");
+        let mut reader = std::io::BufReader::with_capacity(16, input.as_slice());
+        assert_eq!(
+            read_app_server_response_capped(&mut reader, 1, cap),
+            Err(())
+        );
+
+        // A line within the cap still parses.
+        let ok = b"noise\n{\"id\":1,\"result\":{\"ok\":true}}\n";
+        let mut reader = std::io::BufReader::new(&ok[..]);
+        assert_eq!(
+            read_app_server_response_capped(&mut reader, 1, cap),
+            Ok(serde_json::json!({"ok": true}))
+        );
+    }
+
+    #[test]
+    fn bounded_line_reader_never_buffers_past_the_cap() {
+        let mut input = vec![b'y'; 1000];
+        input.extend_from_slice(b"\nshort\ntail");
+        let mut reader = std::io::BufReader::with_capacity(8, input.as_slice());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(buf.len(), 11);
+        skip_rest_of_line(&mut reader).unwrap();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::Line
+        );
+        assert_eq!(buf, b"short\n");
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::Line
+        );
+        assert_eq!(buf, b"tail");
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn watchdog_timeout_is_not_reported_as_unexpected() {
+        // The watchdog fires and exits, dropping its receiver. The old code
+        // treated the resulting send error as "stopped unexpectedly".
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog =
+            std::thread::spawn(move || rx.recv_timeout(Duration::from_millis(1)).is_err());
+        while !watchdog.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(finish_watchdog(&tx, watchdog), Ok(WatchdogEnd::TimedOut));
+
+        // Finishing before the timeout stands the watchdog down cleanly.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog =
+            std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(30)).is_err());
+        assert_eq!(finish_watchdog(&tx, watchdog), Ok(WatchdogEnd::Finished));
+
+        // A watchdog that exited without timing out is the genuine anomaly.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            drop(rx);
+            false
+        });
+        while !watchdog.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(finish_watchdog(&tx, watchdog), Ok(WatchdogEnd::Unexpected));
+    }
+
+    #[test]
+    fn transcript_stream_skips_oversized_lines_and_bounds_each_chunk() {
+        let line_cap = 64;
+        let chunk_bytes = 32;
+        let mut input = Vec::new();
+        input.extend_from_slice(b"first line\n");
+        input.extend_from_slice(&vec![b'z'; line_cap * 10]);
+        input.extend_from_slice(b"\nsecond line\nunterminated tail");
+        let mut reader = std::io::BufReader::with_capacity(16, input.as_slice());
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let oversized = stream_transcript_chunks(&mut reader, line_cap, chunk_bytes, |c| {
+            chunks.push(c.to_vec())
+        });
+        assert_eq!(oversized, 1);
+        assert!(chunks.iter().all(|c| c.len() < chunk_bytes + line_cap + 1));
+        assert!(chunks.iter().all(|c| c.ends_with(b"\n")));
+        assert_eq!(
+            chunks.concat(),
+            b"first line\nsecond line\nunterminated tail\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn streamed_transcript_fold_matches_a_whole_file_fold() {
+        let mut text = String::new();
+        for i in 0..50 {
+            text.push_str(&format!(
+                "{{\"timestamp\":\"2026-12-1{}T00:00:00Z\",\"requestId\":\"r{i}\",\"message\":{{\"id\":\"m{i}\",\"model\":\"claude-x\",\"usage\":{{\"input_tokens\":{i},\"output_tokens\":3}}}}}}\n",
+                i % 3
+            ));
+        }
+        let mut whole = thegn_core::usage_tokens::TokenRollup::default();
+        thegn_core::usage_tokens::fold_transcript(
+            text.as_bytes(),
+            "proj",
+            &mut std::collections::HashSet::new(),
+            &mut whole,
+        );
+        assert!(whole.total.total() > 0);
+
+        let mut streamed = thegn_core::usage_tokens::TokenRollup::default();
+        let mut seen = std::collections::HashSet::new();
+        let oversized = stream_transcript_chunks(&mut text.as_bytes(), 4096, 200, |chunk| {
+            thegn_core::usage_tokens::fold_transcript(chunk, "proj", &mut seen, &mut streamed)
+        });
+        assert_eq!(oversized, 0);
+        assert_eq!(streamed.total.total(), whole.total.total());
+        assert_eq!(streamed.records, whole.records);
     }
 }
