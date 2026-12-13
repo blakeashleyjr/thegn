@@ -219,38 +219,70 @@ fn untracked_size(worktree: &str) -> Result<UntrackedSize, String> {
     let root = std::path::Path::new(worktree);
     let mut size = UntrackedSize::default();
     for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        match std::str::from_utf8(entry) {
-            // A nested repository is listed as one `dir/` entry, yet the tar
-            // stream archives everything under it: count that whole tree.
-            Ok(name) => add_tree_size(&root.join(name), &mut size),
-            Err(_) => size.files = size.files.saturating_add(1),
+        let Ok(path) = crate::platform::path_from_git_bytes(entry) else {
+            size.files = size.files.saturating_add(1);
+            continue;
+        };
+        // A nested repository is listed as one `dir/` entry, yet the tar
+        // stream archives everything under it: count that whole tree.
+        add_tree_size(&root.join(path), &mut size);
+        if size.files > MAX_SYNC_FILES {
+            break;
         }
     }
     Ok(size)
 }
 
-/// Add `path` to `size` without following symlinks: a file or link counts
-/// once, a directory counts every entry beneath it. Once the file budget is
-/// exceeded the walk stops descending and counts each remaining entry as one
-/// file; a vanished entry counts as a file of size zero.
+/// Add `path` and its descendants without following symlinks. Directories
+/// count as archive entries too, and enumeration stops as soon as the limit is
+/// exceeded so a wide directory cannot allocate an unbounded path list.
 fn add_tree_size(path: &std::path::Path, size: &mut UntrackedSize) {
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        if size.files > MAX_SYNC_FILES {
-            size.files = size.files.saturating_add(1 + pending.len() as u64);
+    if size.files >= MAX_SYNC_FILES {
+        size.files = MAX_SYNC_FILES.saturating_add(1);
+        return;
+    }
+    size.files = size.files.saturating_add(1);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        size.bytes = size.bytes.saturating_add(meta.len());
+        return;
+    }
+    let Ok(root) = std::fs::read_dir(path) else {
+        size.files = MAX_SYNC_FILES.saturating_add(1);
+        return;
+    };
+    let mut pending = vec![root];
+    while !pending.is_empty() {
+        let entry = pending.last_mut().and_then(|entries| entries.next());
+        let Some(entry) = entry else {
+            pending.pop();
+            continue;
+        };
+        let Ok(entry) = entry else {
+            size.files = MAX_SYNC_FILES.saturating_add(1);
+            return;
+        };
+        if size.files >= MAX_SYNC_FILES {
+            size.files = MAX_SYNC_FILES.saturating_add(1);
             return;
         }
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                if let Ok(children) = std::fs::read_dir(&path) {
-                    pending.extend(children.flatten().map(|child| child.path()));
+        let child = entry.path();
+        size.files = size.files.saturating_add(1);
+        let Ok(meta) = std::fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.is_dir() {
+            match std::fs::read_dir(child) {
+                Ok(children) => pending.push(children),
+                Err(_) => {
+                    size.files = MAX_SYNC_FILES.saturating_add(1);
+                    return;
                 }
             }
-            Ok(meta) => {
-                size.files = size.files.saturating_add(1);
-                size.bytes = size.bytes.saturating_add(meta.len());
-            }
-            Err(_) => size.files = size.files.saturating_add(1),
+        } else {
+            size.bytes = size.bytes.saturating_add(meta.len());
         }
     }
 }
@@ -299,7 +331,7 @@ fn should_apply_tracked_diff(worktree: &str) -> Result<bool, String> {
         reason = "inspect the local worktree diff status"
     )]
     let status = thegn_core::util::git_cmd(std::path::Path::new(worktree))
-        .args(["diff", "--quiet", "HEAD"])
+        .args(["diff", "--no-ext-diff", "--quiet", "HEAD"])
         .status()
         .map_err(|e| format!("could not inspect local tracked changes: {e}"))?;
     match status.code() {
@@ -353,8 +385,11 @@ fn tracked_diff_argv(worktree: &str) -> Vec<String> {
         "git",
         "-C",
         worktree,
+        "-c",
+        "core.fsmonitor=false",
         "diff",
         "--binary",
+        "--unified=3",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -1057,7 +1092,7 @@ mod tests {
         run_git(&source, &["init", "-q"]);
         run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
         run_git(&source, &["config", "user.name", "thegn test"]);
-        std::fs::write(source.join("dir/tracked.txt"), "committed\n").unwrap();
+        std::fs::write(source.join("dir/tracked.txt"), "first\nmiddle original\nlast\n").unwrap();
         run_git(&source, &["add", "dir/tracked.txt"]);
         run_git(
             &source,
@@ -1075,7 +1110,22 @@ mod tests {
         // Ordinary user diff preferences that make porcelain output unappliable.
         run_git(&source, &["config", "diff.noprefix", "true"]);
         run_git(&source, &["config", "color.diff", "always"]);
-        std::fs::write(source.join("dir/tracked.txt"), "dirty local state\n").unwrap();
+        run_git(&source, &["config", "diff.context", "0"]);
+        let fsmonitor_marker = home.join("fsmonitor-ran");
+        let fsmonitor = home.join("hostile-fsmonitor");
+        std::fs::write(
+            &fsmonitor,
+            format!("#!/bin/sh\ntouch '{}'\nprintf 'token'\n", fsmonitor_marker.display()),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&fsmonitor).is_err() {
+            return;
+        }
+        run_git(
+            &source,
+            &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+        );
+        std::fs::write(source.join("dir/tracked.txt"), "first\nmiddle changed\nlast\n").unwrap();
 
         let argv = super::tracked_diff_argv(source.to_str().unwrap());
         let patch = Command::new(&argv[0])
@@ -1085,6 +1135,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(patch.status.success());
+        assert!(!fsmonitor_marker.exists(), "the host diff ran configured fsmonitor");
         let patch_path = home.join("tracked.patch");
         std::fs::write(&patch_path, patch.stdout).unwrap();
 
@@ -1103,7 +1154,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(checkout.join("dir/tracked.txt")).unwrap(),
-            "dirty local state\n"
+            "first\nmiddle changed\nlast\n"
         );
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -1395,6 +1446,45 @@ mod tests {
 
         assert!(size.bytes >= 100_000, "{size:?}");
         assert!(size.files > 1, "{size:?}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn untracked_size_counts_non_utf8_nested_repository_paths() {
+        let home = temp_home("untracked-nonutf8");
+        run_git(&home, &["init", "-q"]);
+        let Ok(relative) = crate::platform::path_from_git_bytes(b"inner-\xff") else {
+            return;
+        };
+        let inner = home.join(relative);
+        std::fs::create_dir_all(inner.join("nested")).unwrap();
+        run_git(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("nested/file"), b"x").unwrap();
+
+        let size = untracked_size(home.to_str().unwrap()).unwrap();
+
+        assert!(size.files > 1, "{size:?}");
+        assert!(size.bytes > 1, "{size:?}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn untracked_size_stops_at_the_archive_entry_limit() {
+        let home = temp_home("untracked-entry-limit");
+        run_git(&home, &["init", "-q"]);
+        let nested = home.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "-q"]);
+        let wide = nested.join("wide");
+        std::fs::create_dir_all(&wide).unwrap();
+        for i in 0..=MAX_SYNC_FILES {
+            std::fs::write(wide.join(format!("entry-{i}")), b"").unwrap();
+        }
+
+        let size = untracked_size(home.to_str().unwrap()).unwrap();
+
+        assert_eq!(size.files, MAX_SYNC_FILES + 1, "{size:?}");
+        assert!(untracked_budget(size).is_err());
         std::fs::remove_dir_all(home).unwrap();
     }
 
