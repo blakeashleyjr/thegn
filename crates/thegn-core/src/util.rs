@@ -55,11 +55,11 @@ fn env_nonempty(env: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Option<Pat
 
 /// An XDG base-directory variable. The spec: "If an implementation encounters a
 /// relative path in any of these variables it should consider the path invalid
-/// and ignore it", and an empty one means the default. `has_root` rather than
-/// `is_absolute` because these are Unix-convention values and the check must
-/// not depend on the platform the code is compiled for.
+/// and ignore it", and an empty one means the default. Inspect the encoded
+/// spelling directly because these are Unix-convention values and the check
+/// must not depend on the platform the code is compiled for.
 fn env_xdg_dir(env: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Option<PathBuf> {
-    env_nonempty(env, key).filter(|dir| dir.has_root())
+    env_nonempty(env, key).filter(|dir| dir.as_os_str().as_encoded_bytes().first() == Some(&b'/'))
 }
 
 pub fn home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
@@ -150,7 +150,12 @@ pub fn thegn_config_dir() -> PathBuf {
 /// your daily-driver thegn. Pair it with `XDG_STATE_HOME` to also isolate the
 /// DB (see `just start-term`).
 pub fn thegn_dir() -> PathBuf {
-    env_nonempty(&env_os, "THEGN_DIR").unwrap_or_else(|| home().join(".thegn"))
+    thegn_dir_for(host_os(), &env_os)
+}
+
+/// Pure form of [`thegn_dir`]: a non-empty `THEGN_DIR`, otherwise `<home>/.thegn`.
+pub fn thegn_dir_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    env_nonempty(env, "THEGN_DIR").unwrap_or_else(|| home_for(os, env).join(".thegn"))
 }
 
 /// Expand a leading `~` to `$HOME` (config values may contain it literally).
@@ -817,8 +822,14 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a live NUL-terminated pathname; faccessat only
+        // checks execute access using the current process's effective creds.
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -1398,12 +1409,51 @@ impl CheckoutResync {
     /// *already* resolves to the new tip — it only unstages, leaving the landed
     /// files still missing from disk.
     pub fn manual_fix(&self) -> String {
+        #[cfg(not(windows))]
+        let shell = RecoveryShell::Posix;
+        #[cfg(windows)]
+        let shell = {
+            let name = basename(&shell()).to_ascii_lowercase();
+            if name.starts_with("pwsh") || name.starts_with("powershell") {
+                RecoveryShell::PowerShell
+            } else {
+                RecoveryShell::Cmd
+            }
+        };
+        self.manual_fix_for(shell)
+    }
+
+    fn manual_fix_for(&self, shell: RecoveryShell) -> String {
         format!(
             "git -C {} read-tree -m -u {} {}",
-            sh_quote(&self.path.to_string_lossy()),
-            sh_quote(&self.old),
-            sh_quote(&self.new)
+            shell.quote(&self.path.to_string_lossy()),
+            shell.quote(&self.old),
+            shell.quote(&self.new)
         )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryShell {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl RecoveryShell {
+    fn quote(self, value: &str) -> String {
+        match self {
+            Self::Posix => sh_quote(value),
+            Self::PowerShell => format!("'{}'", value.replace('\'', "''")),
+            Self::Cmd
+                if value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "\\/:._-[]".contains(c)) =>
+            {
+                value.to_string()
+            }
+            Self::Cmd => format!("\"{value}\""),
+        }
     }
 }
 
@@ -2167,14 +2217,18 @@ pub fn exec_command(prog: &str, args: &[&str]) -> ! {
 /// through unquoted for readability — except a word starting with `=`, which
 /// zsh (a common remote login shell) expands as `=cmd` to a command path.
 pub fn sh_quote(s: &str) -> String {
-    if !s.is_empty()
-        && !s.starts_with('=')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
-    {
+    if sh_quote_is_bare(s) {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Whether `sh_quote` can pass this value through without adding quotes.
+pub(crate) fn sh_quote_is_bare(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('=')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
 }
 
 /// Join an argv into a single shell-quoted command string (for `sh -lc` bodies
@@ -2364,6 +2418,22 @@ mod tests {
     }
 
     #[test]
+    fn unix_xdg_overrides_require_a_slash_prefix_even_when_resolving_for_linux() {
+        for spelling in ["C:/state", "\\state"] {
+            let env = |key: &str| match key {
+                "HOME" => Some(OsString::from("/home/test")),
+                "XDG_STATE_HOME" => Some(OsString::from(spelling)),
+                _ => None,
+            };
+            assert_eq!(
+                xdg_state_home_for(HostOs::Linux, &env),
+                PathBuf::from("/home/test/.local/state"),
+                "invalid Unix XDG spelling {spelling:?} must fall back on every build host"
+            );
+        }
+    }
+
+    #[test]
     fn path_resolver_wrappers_match_the_real_environment() {
         let _env = crate::testenv::ENV_LOCK
             .lock()
@@ -2443,6 +2513,29 @@ mod tests {
         assert_eq!(thegn_config_dir(), xdg_config_home().join("thegn"));
         // The warning fires once; a second call takes the already-warned path.
         assert_eq!(thegn_config_dir(), xdg_config_home().join("thegn"));
+    }
+
+    #[test]
+    fn thegn_dir_for_ignores_empty_override_and_honours_nonempty_precedence() {
+        let home = |key: &str| match key {
+            "HOME" => Some(OsString::from("/home/test")),
+            "THEGN_DIR" => Some(OsString::new()),
+            _ => None,
+        };
+        assert_eq!(
+            thegn_dir_for(HostOs::Linux, &home),
+            PathBuf::from("/home/test/.thegn")
+        );
+
+        let override_dir = PathBuf::from("/tmp/thegn-instance");
+        let set = |key: &str| {
+            if key == "THEGN_DIR" {
+                Some(override_dir.clone().into_os_string())
+            } else {
+                home(key)
+            }
+        };
+        assert_eq!(thegn_dir_for(HostOs::Linux, &set), override_dir);
     }
 
     #[test]
@@ -4061,6 +4154,30 @@ mod tests {
     }
 
     #[test]
+    fn manual_fix_renders_each_shell_dialect() {
+        let r = CheckoutResync {
+            path: PathBuf::from("C:/src/repo[1]/it's here"),
+            outcome: ResyncOutcome::Skipped("uncommitted changes overlap the landed files"),
+            old: "aaa".into(),
+            new: "bbb".into(),
+        };
+        assert_eq!(
+            r.manual_fix_for(RecoveryShell::Posix),
+            "git -C 'C:/src/repo[1]/it'\\''s here' read-tree -m -u aaa bbb"
+        );
+        assert_eq!(
+            r.manual_fix_for(RecoveryShell::PowerShell),
+            "git -C 'C:/src/repo[1]/it''s here' read-tree -m -u 'aaa' 'bbb'"
+        );
+        assert_eq!(
+            r.manual_fix_for(RecoveryShell::Cmd),
+            "git -C \"C:/src/repo[1]/it's here\" read-tree -m -u aaa bbb"
+        );
+        let cmd_path = RecoveryShell::Cmd.quote("C:/src/repo[1]");
+        assert_eq!(cmd_path, "C:/src/repo[1]");
+    }
+
+    #[test]
     fn empty_or_relative_base_dir_vars_fall_back_to_defaults() {
         for os in [HostOs::Linux, HostOs::MacOs, HostOs::Other] {
             let empty = |key: &str| match key {
@@ -4156,6 +4273,31 @@ mod tests {
         );
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(which_path_in("thegn-probe-tool", &path), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn which_path_checks_execute_access_for_the_effective_user() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().as_raw() == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let shadow = first.join("thegn-effective-access-tool");
+        let real = second.join("thegn-effective-access-tool");
+        std::fs::write(&shadow, "data").unwrap();
+        std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o645)).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            which_path_in("thegn-effective-access-tool", &path),
+            Some(real.to_string_lossy().into_owned())
+        );
     }
 
     #[test]

@@ -125,6 +125,15 @@ fn cumulative_and_quote_amplification_budgets_fail_during_construction() {
 }
 
 #[test]
+fn argv_size_limit_counts_quotes_for_a_leading_equals_argument() {
+    let mut cmd = config("");
+    cmd.template_policy = None;
+    cmd.argv = vec!["printf".into(), "{{.SelectedFile}}".into()];
+    let value_len = 1024 * 1024 - "printf".len() - 1;
+    assert!(compile(&cmd, &context(&format!("={}", "x".repeat(value_len - 1)))).is_err());
+}
+
+#[test]
 fn every_data_family_is_inert_across_modes_and_transport_projections() {
     let dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("must-not-exist");

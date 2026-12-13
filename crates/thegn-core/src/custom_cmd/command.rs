@@ -137,11 +137,7 @@ fn append(out: &mut String, value: &str, budget: usize) -> Result<(), TemplateEr
 // Mirrors sh_quote's representation length without constructing it. Check
 // expansion amplification before allocating the quoted representation.
 fn quoted_len(value: &str) -> usize {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@%+,".contains(&b))
-    {
+    if crate::util::sh_quote_is_bare(value) {
         value.len()
     } else {
         value
