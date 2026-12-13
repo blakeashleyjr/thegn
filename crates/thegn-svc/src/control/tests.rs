@@ -1775,6 +1775,82 @@ async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
     );
 }
 
+/// THE-3417 guard: a route-to-host token (the only target-bound credential)
+/// holds just `merge_add`, so every gRPC session verb, `split` included, is
+/// refused by the scope check before the API — the same as its HTTP twin.
+/// Target binding only narrows `merge.add`/`merge.drain`. gRPC has no
+/// `merge.drain` RPC and checks `merge.add` in `authed_merge_add`.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
+    use super::grpc::{GrpcControl, proto};
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    };
+    let bound = token_with_label(
+        &r,
+        "merge_add",
+        RouteToHostTokenBinding {
+            owner: "provider/account/sandbox-a".into(),
+            worktree: "/w".into(),
+        }
+        .label(),
+    );
+    fn authed<T>(bearer: &str, msg: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(msg);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        request
+    }
+    let denied = |status: tonic::Status| status.code() == tonic::Code::PermissionDenied;
+    let split = proto::SplitRequest {
+        session: "s1".into(),
+        ..Default::default()
+    };
+    assert!(denied(grpc.split(authed(&bound, split)).await.unwrap_err()));
+    let fork = proto::ForkSessionRequest {
+        session: "s1".into(),
+        ..Default::default()
+    };
+    assert!(denied(
+        grpc.fork_session(authed(&bound, fork)).await.unwrap_err()
+    ));
+    let kill = proto::KillSessionRequest {
+        session: "s1".into(),
+    };
+    assert!(denied(
+        grpc.kill_session(authed(&bound, kill)).await.unwrap_err()
+    ));
+    let input = proto::SendInputRequest {
+        session: "s1".into(),
+        bytes: b"x".to_vec(),
+    };
+    assert!(denied(
+        grpc.send_input(authed(&bound, input)).await.unwrap_err()
+    ));
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+
+    // The HTTP twin refuses the same token on the same session.
+    let (status, _) = post_json(
+        &r,
+        "/v1/sessions/s1/split",
+        &bound,
+        serde_json::json!({"dir": "right", "argv": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn grpc_mcp_proxy_reload_requires_write_before_calling_api() {
@@ -4385,6 +4461,33 @@ async fn a_lead_agent_open_goes_through_the_confined_path() {
     let (status, _) = post_json(&r, "/v1/sessions", &lead, agent_open_body()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(r.api.calls(), [format!("open_confined:{LEAD_LABEL}")]);
+}
+
+/// THE-3417: a Lead `sessions.open` may not resume a harness session in place
+/// (`agent.resume`) or continue the harness's latest one
+/// (`agent.continue_last`) — a stronger form of the refused `fork`. The
+/// transport refuses it naming the field, and the API is never called.
+#[tokio::test]
+async fn a_lead_agent_open_cannot_resume_or_continue_a_harness_session() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let cases = [
+        ("resume", serde_json::json!("sess-9")),
+        ("continue_last", serde_json::json!(true)),
+    ];
+    for (field, value) in cases {
+        let mut body = agent_open_body();
+        body["agent"][field] = value;
+        let (status, reply) = post_json(&r, "/v1/sessions", &lead, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{field}: {reply}");
+        let text = refusal_text(&reply);
+        assert!(
+            text.starts_with(thegn_core::lead_confine::REFUSAL_PREFIX)
+                && text.contains(&format!("`{field}`")),
+            "{field}: {reply}"
+        );
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
 
 /// Nothing in the request can lift the confinement: body fields and a

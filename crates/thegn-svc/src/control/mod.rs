@@ -330,6 +330,8 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
             widen_permissions: a.widen_permissions,
             fork: a.fork,
             native_session_id: a.native_session_id.is_some(),
+            resume: a.resume.is_some(),
+            continue_last: a.continue_last,
         }),
         already_capped: spec.already_capped,
         automation_origin: spec.automation_origin.is_some(),
