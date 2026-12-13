@@ -27,6 +27,41 @@ pub(super) fn heartbeat_joined(worktree: &str) -> bool {
         .contains(worktree)
 }
 
+/// One heartbeat renewal. Only a fenced `MERGE_CLAIM_LOST` refusal means another
+/// drain owns the row; any other error (a busy database, an I/O hiccup) leaves the
+/// lease standing, so the heartbeat retries on its next tick instead of declaring
+/// the claim lost. If the failures outlast the lease, the next renewal is refused
+/// with `MERGE_CLAIM_LOST` and the claim is then marked lost. Returns whether the
+/// heartbeat should keep running.
+pub(super) fn renew_tick(
+    claim: &Mutex<MergeClaim>,
+    lost: &AtomicBool,
+    renew: impl FnOnce(&MergeClaim) -> anyhow::Result<MergeClaim>,
+) -> bool {
+    let mut current = claim
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match renew(&current) {
+        Ok(renewed) => {
+            *current = renewed;
+            true
+        }
+        Err(error)
+            if error
+                .to_string()
+                .contains(thegn_core::store::MERGE_CLAIM_LOST) =>
+        {
+            tracing::debug!(target: "thegn::merge", %error, "merge claim heartbeat lost ownership");
+            lost.store(true, Ordering::Release);
+            false
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::merge", %error, "best-effort: merge claim renewal failed; retrying next tick");
+            true
+        }
+    }
+}
+
 pub(super) enum Admission {
     Claimed(RowClaim),
     HeldElsewhere(String),
@@ -131,19 +166,11 @@ impl RowClaim {
                     match stop_rx.recv_timeout(RENEW_EVERY) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let mut current = thread_claim
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            match db.renew_merge_claim(
-                                &current,
-                                thegn_core::util::now_ms() + LEASE_MS,
-                            ) {
-                                Ok(renewed) => *current = renewed,
-                                Err(error) => {
-                                    tracing::debug!(target: "thegn::merge", %error, "merge claim heartbeat lost ownership");
-                                    thread_lost.store(true, Ordering::Release);
-                                    break;
-                                }
+                            let keep_going = renew_tick(&thread_claim, &thread_lost, |current| {
+                                db.renew_merge_claim(current, thegn_core::util::now_ms() + LEASE_MS)
+                            });
+                            if !keep_going {
+                                break;
                             }
                         }
                     }
