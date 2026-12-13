@@ -173,6 +173,24 @@ pub(crate) fn reject_overlay_command_collectors(targets: &[MetricsTarget]) -> Ve
         .collect()
 }
 
+/// Read an untrusted repo overlay with the same byte cap as tolerant user
+/// config sources. Reading through `take(limit + 1)` bounds memory even when
+/// the file grows after its metadata was observed.
+fn read_capped_overlay(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let limit = crate::config_budget::MAX_SOURCE_BYTES;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("overlay exceeds its {limit}-byte read limit"));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
 /// Discover every candidate without parsing it. The first readable regular
 /// file is the winner; later readable candidates are shadowed and remain
 /// visible to validation/health callers without their bodies being read.
@@ -228,7 +246,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             }
             continue;
         }
-        match std::fs::read_to_string(&path) {
+        match read_capped_overlay(&path) {
             Ok(body) => {
                 selected = true;
                 candidates.push(RepoOverlayCandidate { path, format, body });
@@ -611,6 +629,28 @@ mod tests {
             dir.path().join(".thegn.toml")
         );
         assert!(!discovery.unreadable_candidates()[0].error.is_empty());
+    }
+
+    #[test]
+    fn discovery_refuses_oversized_candidate_and_selects_lower_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = vec![b' '; crate::config_budget::MAX_SOURCE_BYTES + 1];
+        std::fs::write(dir.path().join(".thegn.toml"), oversized).unwrap();
+        std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
+
+        let discovery = discover_repo_overlay(dir.path());
+        assert_eq!(
+            discovery.selected().unwrap().path,
+            dir.path().join(".thegn.yaml")
+        );
+        assert_eq!(discovery.unreadable_candidates().len(), 1);
+        let unreadable = &discovery.unreadable_candidates()[0];
+        assert_eq!(unreadable.path, dir.path().join(".thegn.toml"));
+        assert!(
+            unreadable.error.contains("read limit"),
+            "{}",
+            unreadable.error
+        );
     }
 
     #[cfg(unix)]
