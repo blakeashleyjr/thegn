@@ -324,7 +324,7 @@ fn serve(
 
     // `explain_config` resolves layers from the config file — that I/O lives
     // here (host), not in the pure core router.
-    let explain = move |key: &str, _repo: Option<&str>| explain_key(key, config_path.clone());
+    let explain = move |key: &str| explain_key(key, config_path.clone());
 
     // State tools: config-resolved (clamp-only) scope ceiling ∩ `--scopes` →
     // allowed capability set; one current-thread runtime reused across calls,
@@ -1705,10 +1705,13 @@ fn list(cfg: &Config) -> Result<()> {
 fn source_label(srv: &thegn_core::mcp::config::McpServerConfig) -> String {
     use thegn_core::mcp::config::McpSource;
     match &srv.source {
-        Some(McpSource::Npm { package, version }) => format!("npm {package}@{version}"),
+        Some(McpSource::Npm {
+            package, version, ..
+        }) => format!("npm {package}@{version}"),
         Some(McpSource::Cargo {
             crate_name,
             version,
+            ..
         }) => format!("cargo {crate_name}@{version}"),
         None => "(none)".to_string(),
     }
@@ -1748,7 +1751,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
             grants.deny_reason(&action)
         );
     }
-    let tool = source.to_tool(name, name);
+    let tool = source.tool_for(name);
     let choice = host_install_choice(
         unsafe_host_install,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),

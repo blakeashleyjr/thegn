@@ -129,21 +129,52 @@ impl McpProxyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpSource {
-    Npm { package: String, version: String },
-    Cargo { crate_name: String, version: String },
+    Npm {
+        package: String,
+        version: String,
+        /// Installed binary name when it differs from the server name (e.g.
+        /// `mcp-server-git` for `@modelcontextprotocol/server-git`). Defaults
+        /// to the `[mcp_servers.<name>]` key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bin: Option<String>,
+    },
+    Cargo {
+        crate_name: String,
+        version: String,
+        /// Installed binary name when it differs from the server name.
+        /// Defaults to the `[mcp_servers.<name>]` key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bin: Option<String>,
+    },
 }
 
 impl McpSource {
+    /// The installed binary name for server `name`: the declared `bin`, else
+    /// the server name itself. A blank `bin` counts as unset.
+    pub fn bin_name<'a>(&'a self, name: &'a str) -> &'a str {
+        let bin = match self {
+            McpSource::Npm { bin, .. } | McpSource::Cargo { bin, .. } => bin.as_deref(),
+        };
+        bin.map(str::trim).filter(|b| !b.is_empty()).unwrap_or(name)
+    }
+
+    /// The managed-tool spec for server `name`, checking the declared binary
+    /// ([`Self::bin_name`]) rather than assuming it equals the server name.
+    pub fn tool_for(&self, name: &str) -> ManagedTool {
+        self.to_tool(name, self.bin_name(name))
+    }
+
     /// The managed-tool spec for this source (binary `bin`, resolved under the
     /// namespaced tools dir with the given PATH fallback).
     pub fn to_tool(&self, name: &str, bin: &str) -> ManagedTool {
         match self {
-            McpSource::Npm { package, version } => {
-                ManagedTool::npm(name, package, bin, version).with_policy(UpdatePolicy::Once)
-            }
+            McpSource::Npm {
+                package, version, ..
+            } => ManagedTool::npm(name, package, bin, version).with_policy(UpdatePolicy::Once),
             McpSource::Cargo {
                 crate_name,
                 version,
+                ..
             } => ManagedTool::cargo(name, crate_name, bin, version).with_policy(UpdatePolicy::Once),
         }
     }
@@ -202,7 +233,10 @@ impl McpServerConfig {
 /// binary — either a declared [`McpSource`] (npm/cargo fetch) or a fetch-on-run
 /// launcher (`npx`/`uvx`/`bunx`/…, the common `npx -y @scope/server` form).
 /// Servers already on PATH (a plain command, no source) launch offline fine and
-/// return `false`. Pure — used to skip network MCPs while the app is offline.
+/// return `false`. Pure classifier only: no launch or proxy path consults it
+/// yet (there is no offline signal on the MCP launch path), so nothing skips
+/// network MCPs while offline today — a caller that adds offline skipping
+/// should gate on this.
 pub fn needs_network_acquire(cfg: &McpServerConfig) -> bool {
     if cfg.source.is_some() {
         return true;
@@ -328,6 +362,7 @@ mod tests {
         // A declared npm/cargo source needs the network to acquire.
         let mut with_source = server(&["server-git"]);
         with_source.source = Some(McpSource::Npm {
+            bin: None,
             package: "@scope/srv".into(),
             version: "1.0.0".into(),
         });
@@ -354,6 +389,7 @@ mod tests {
         let npm = McpSource::Npm {
             package: "@scope/srv".into(),
             version: "1.2.3".into(),
+            bin: None,
         };
         let tool = npm.to_tool("srv", "srv-bin");
         assert_eq!(tool.name, "srv");
@@ -363,9 +399,46 @@ mod tests {
         let cargo = McpSource::Cargo {
             crate_name: "mcp-thing".into(),
             version: "0.1.0".into(),
+            bin: None,
         };
         assert!(cargo.to_tool("t", "t").bin_path().ends_with("bin/t"));
         assert!(matches!(cargo.install_action(), Action::Cargo("mcp-thing")));
+    }
+
+    /// Regression (THE-3392): `thegn mcp install` used the server name as the
+    /// binary name, so `[mcp_servers.git]` from `@modelcontextprotocol/server-git`
+    /// checked `node_modules/.bin/git` instead of `mcp-server-git`.
+    #[test]
+    fn source_bin_overrides_server_name_for_installed_binary() {
+        let cfg: McpServerConfig = toml::from_str(
+            r#"
+[source]
+type = "npm"
+package = "@modelcontextprotocol/server-git"
+version = "0.5.0"
+bin = "mcp-server-git"
+"#,
+        )
+        .unwrap();
+        let source = cfg.source.expect("source");
+        assert_eq!(source.bin_name("git"), "mcp-server-git");
+        let tool = source.tool_for("git");
+        assert_eq!(tool.name, "git");
+        assert!(
+            tool.bin_path()
+                .ends_with("node_modules/.bin/mcp-server-git"),
+            "{}",
+            tool.bin_path().display()
+        );
+
+        // Absent (or blank) `bin` keeps the old default: the server name.
+        let plain = McpSource::Cargo {
+            crate_name: "mcp-thing".into(),
+            version: "0.1.0".into(),
+            bin: Some("  ".into()),
+        };
+        assert_eq!(plain.bin_name("thing"), "thing");
+        assert!(plain.tool_for("thing").bin_path().ends_with("bin/thing"));
     }
 
     #[test]

@@ -825,6 +825,10 @@ oversized worktree maps _partially_ and says so). The same map is a
 read-scope MCP tool (`semantic.map`) on `thegn mcp serve`.
 
 `thegn mcp install <name>` installs a declared `[mcp_servers.<name>]` source.
+The installed binary is assumed to be named `<name>`; when the package ships a
+differently named binary (for example `mcp-server-git` from
+`@modelcontextprotocol/server-git`), set `bin = "mcp-server-git"` in
+`[mcp_servers.<name>.source]`.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories
