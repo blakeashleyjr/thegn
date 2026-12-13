@@ -1388,6 +1388,11 @@ be configurable for users who want one answer every time.
 - **THEN** the start command runs off the event loop with progress shown
 - **AND** the backend is re-probed rather than answered from the cached "absent" result
 
+#### Scenario: Concurrent runtime starts are bounded
+
+- **WHEN** two runtime start commands are already in flight
+- **THEN** another start request is refused without spawning an additional command
+
 #### Scenario: Continuing on the host
 
 - **WHEN** the user chooses to continue on the host

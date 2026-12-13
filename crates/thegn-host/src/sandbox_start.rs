@@ -162,6 +162,24 @@ mod tests {
         Box::leak(Box::new(AtomicUsize::new(0)))
     }
 
+    fn wait_for(path: &std::path::Path, deadline: Instant) {
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "start fixture did not signal entry");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn fixture_argv(entered: &std::path::Path, release: &std::path::Path) -> Vec<String> {
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done".into(),
+            "start-fixture".into(),
+            entered.to_string_lossy().into_owned(),
+            release.to_string_lossy().into_owned(),
+        ]
+    }
+
     #[test]
     fn timed_out_start_is_reaped_without_being_killed() {
         if !thegn_core::util::have("sleep") {
@@ -218,31 +236,26 @@ mod tests {
 
     #[test]
     fn an_in_flight_start_holds_a_slot_until_it_exits() {
-        if !thegn_core::util::have("sleep") {
+        if !thegn_core::util::have("sh") || !thegn_core::util::have("sleep") {
             return;
         }
+        let dir = tempfile::tempdir().unwrap();
+        let entered = dir.path().join("entered");
+        let release = dir.path().join("release");
+        let argv = fixture_argv(&entered, &release);
         let pending = counter();
         let worker = thread::spawn(move || {
             run_with(
-                &["sleep".to_owned(), "0.6".to_owned()],
+                &argv,
                 Duration::from_secs(30),
                 Duration::from_millis(10),
                 pending,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        while pending.load(Ordering::SeqCst) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "a running start never reserved a slot"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            !worker.is_finished(),
-            "the start finished before it was observed"
-        );
+        wait_for(&entered, deadline);
         assert_eq!(pending.load(Ordering::SeqCst), 1);
+        std::fs::write(&release, "release").unwrap();
         let result = worker.join().expect("start thread panicked");
         assert!(matches!(result, Start::Exited(true)));
         assert_eq!(pending.load(Ordering::SeqCst), 0);
@@ -250,15 +263,19 @@ mod tests {
 
     #[test]
     fn concurrent_starts_beyond_the_cap_are_refused() {
-        if !thegn_core::util::have("sleep") {
+        if !thegn_core::util::have("sh") || !thegn_core::util::have("sleep") {
             return;
         }
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
         let pending = counter();
         let workers = (0..MAX_PENDING_STARTS)
-            .map(|_| {
+            .map(|index| {
+                let entered = dir.path().join(format!("entered-{index}"));
+                let argv = fixture_argv(&entered, &release);
                 thread::spawn(move || {
                     run_with(
-                        &["sleep".to_owned(), "1".to_owned()],
+                        &argv,
                         Duration::from_secs(30),
                         Duration::from_millis(10),
                         pending,
@@ -267,13 +284,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while pending.load(Ordering::SeqCst) < MAX_PENDING_STARTS {
-            assert!(
-                Instant::now() < deadline,
-                "starts never reserved their slots"
-            );
-            thread::sleep(Duration::from_millis(5));
+        for index in 0..MAX_PENDING_STARTS {
+            wait_for(&dir.path().join(format!("entered-{index}")), deadline);
         }
+        assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_STARTS);
         let refused = run_with(
             &["true".to_owned()],
             Duration::from_secs(1),
@@ -281,6 +295,7 @@ mod tests {
             pending,
         );
         assert!(matches!(refused, Start::Refused));
+        std::fs::write(&release, "release").unwrap();
         for worker in workers {
             assert!(matches!(worker.join().unwrap(), Start::Exited(true)));
         }

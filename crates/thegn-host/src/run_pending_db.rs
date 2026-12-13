@@ -117,6 +117,19 @@ impl RequestFence {
     }
 }
 
+pub(crate) fn apply_dropped_layout_status(
+    fence: &RequestFence,
+    seq: u64,
+    status: String,
+    ui_status: &mut String,
+) -> bool {
+    if !fence.accepts_layout(seq) {
+        return false;
+    }
+    *ui_status = status;
+    true
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ApplyLayoutPlan {
     Stale,
@@ -491,13 +504,27 @@ pub(crate) fn queue_preset_layout(
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
+    queue_preset_layout_with_enqueue(seq, group, worktree, preset, tx, waker, |job| {
+        crate::db_task::persist(job);
+    });
+}
+
+fn queue_preset_layout_with_enqueue(
+    seq: u64,
+    group: String,
+    worktree: String,
+    preset: thegn_core::config::Preset,
+    tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+    enqueue: impl FnOnce(Box<dyn FnOnce(&thegn_core::db::Db) + Send + 'static>),
+) {
     let job_tx = tx.clone();
     let job_wake = waker.clone();
     let fallback_tx = tx.clone();
     let fallback_wake = waker.clone();
     let dropped_status = dropped_preset_status(&preset.name);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    crate::db_task::persist(move |db| {
+    enqueue(Box::new(move |db| {
         send_result(
             &job_tx,
             &job_wake,
@@ -506,7 +533,7 @@ pub(crate) fn queue_preset_layout(
         if done_tx.send(()).is_err() {
             tracing::debug!(target: "thegn::db", "preset completion receiver is gone");
         }
-    });
+    }));
     tokio::spawn(async move {
         if send_dropped_result(done_rx, seq, dropped_status, &fallback_tx).await
             && let Err(error) = fallback_wake.wake()
@@ -875,21 +902,44 @@ mod tests {
     }
 
     #[test]
-    fn dropped_preset_fallback_names_the_preset_not_apply_layout() {
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        drop(done_tx);
+    fn dropped_preset_queue_fallback_reaches_ui_with_preset_status() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut fence = RequestFence::default();
+        let seq = fence.begin_layout();
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(async {
-                send_dropped_result(done_rx, 9, dropped_preset_status("review"), &result_tx).await
+                queue_preset_layout_with_enqueue(
+                    seq,
+                    "group".into(),
+                    "/repo/main".into(),
+                    thegn_core::config::Preset {
+                        name: "review".into(),
+                        ..Default::default()
+                    },
+                    &result_tx,
+                    &waker,
+                    drop,
+                );
+                let result = result_rx.recv().await.expect("preset fallback result");
+                let PendingDbResult::Dropped { seq, status } = result else {
+                    panic!("expected a dropped preset result");
+                };
+                let mut ui_status = String::new();
+                assert!(apply_dropped_layout_status(
+                    &fence,
+                    seq,
+                    status,
+                    &mut ui_status,
+                ));
+                assert_eq!(ui_status, "Preset review: database busy, try again");
+                assert!(!ui_status.contains("Apply layout"));
             });
-        let Ok(PendingDbResult::Dropped { seq: 9, status }) = result_rx.try_recv() else {
-            panic!("expected a dropped preset result");
-        };
-        assert_eq!(status, "Preset review: database busy, try again");
-        assert!(!status.contains("Apply layout"));
     }
 
     #[test]
