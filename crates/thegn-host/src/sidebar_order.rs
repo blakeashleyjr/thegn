@@ -277,7 +277,9 @@ pub(crate) fn place_at(
             if target == ri && h == mi {
                 return None; // hovering the source itself
             }
-            if h == 0 && runs[target].members[0].home {
+            // Home's slot is never a destination, wherever it sits: a pinned
+            // worktree renders above home, so home is not always index 0.
+            if runs[target].members[h].home {
                 return None; // nothing may displace home
             }
             Some(h)
@@ -587,6 +589,29 @@ mod tests {
         assert_eq!(
             place_at(&tree(), "r", "/w/c", None, Landing::Slot("/w/home")),
             None
+        );
+    }
+
+    #[test]
+    fn drop_never_displaces_home_below_a_pinned_worktree() {
+        // A pinned loose worktree renders above home (apply_pins moves pinned
+        // blocks to the front), so home sits at loose index 1, not 0.
+        let rows = vec![
+            ws("r"),
+            wt("r", "p", 1),
+            wt("r", "home", 1),
+            wt("r", "a", 1),
+            wt("r", "b", 1),
+        ];
+        assert_eq!(
+            place_at(&rows, "r", "/w/b", None, Landing::Slot("/w/home")),
+            None,
+            "dragging from below must not take home's slot"
+        );
+        assert_eq!(
+            place_at(&rows, "r", "/w/p", None, Landing::Slot("/w/home")),
+            None,
+            "dragging from above must not take home's slot"
         );
     }
 
