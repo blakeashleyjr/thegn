@@ -42,7 +42,7 @@ fn record_outcome_in(db: &Db, worktree: &str, result: &anyhow::Result<()>) {
         Err(error) => db.set_ui_state(
             DEGRADED_SCOPE,
             worktree,
-            &format!("{error}; {}", failure_note(error)),
+            &format!("{error:#}; {}", failure_note(error)),
         ),
     };
     if let Err(error) = stored {
@@ -211,40 +211,7 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
     {
-        let relative_buf = crate::platform::path_from_git_bytes(path_bytes)
-            .context("non-UTF-8 untracked path while fingerprinting worktree")?;
-        let relative = relative_buf.as_path();
-        let full_path = wt.join(relative);
-        let metadata = std::fs::symlink_metadata(&full_path).with_context(|| {
-            format!(
-                "could not inspect untracked path {:?} while fingerprinting",
-                relative
-            )
-        })?;
-        untracked_hasher.update((path_bytes.len() as u64).to_le_bytes());
-        untracked_hasher.update(path_bytes);
-        // tar preserves these mode bits, so they are part of the captured
-        // untracked generation even though porcelain status does not show
-        // mode changes for untracked files.
-        if let Some(mode) = crate::platform::archived_mode_bits(&metadata) {
-            untracked_hasher.update(mode.to_le_bytes());
-        }
-        if metadata.file_type().is_symlink() {
-            untracked_hasher.update(b"symlink\0");
-            let target = std::fs::read_link(&full_path)
-                .with_context(|| format!("could not read untracked symlink {:?}", relative))?;
-            let target_bytes = crate::platform::os_str_hash_bytes(target.as_os_str());
-            untracked_hasher.update((target_bytes.len() as u64).to_le_bytes());
-            untracked_hasher.update(&*target_bytes);
-        } else if metadata.is_file() {
-            untracked_hasher.update(b"file\0");
-            let bytes = std::fs::read(&full_path)
-                .with_context(|| format!("could not read untracked file {:?}", relative))?;
-            untracked_hasher.update((bytes.len() as u64).to_le_bytes());
-            untracked_hasher.update(bytes);
-        } else {
-            anyhow::bail!("unsupported untracked file type at {relative:?}");
-        }
+        hash_untracked_path(&mut untracked_hasher, wt, path_bytes)?;
     }
     Ok(WorktreeFingerprint {
         head,
@@ -252,6 +219,65 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
         tracked_sha256: lower_hex(&Sha256::digest(tracked.stdout)),
         untracked_sha256: lower_hex(&untracked_hasher.finalize()),
     })
+}
+
+/// Hashes one untracked path as tar captures it. `git ls-files --others` lists an
+/// untracked nested repository as its directory (`nested/`), which tar archives
+/// recursively, so a directory is hashed entry by entry in name order.
+fn hash_untracked_path(hasher: &mut Sha256, wt: &Path, path_bytes: &[u8]) -> anyhow::Result<()> {
+    let relative_buf = crate::platform::path_from_git_bytes(path_bytes)
+        .context("non-UTF-8 untracked path while fingerprinting worktree")?;
+    let relative = relative_buf.as_path();
+    let full_path = wt.join(relative);
+    let metadata = std::fs::symlink_metadata(&full_path).with_context(|| {
+        format!(
+            "could not inspect untracked path {:?} while fingerprinting",
+            relative
+        )
+    })?;
+    hasher.update((path_bytes.len() as u64).to_le_bytes());
+    hasher.update(path_bytes);
+    // tar preserves these mode bits, so they are part of the captured
+    // untracked generation even though porcelain status does not show
+    // mode changes for untracked files.
+    if let Some(mode) = crate::platform::archived_mode_bits(&metadata) {
+        hasher.update(mode.to_le_bytes());
+    }
+    if metadata.file_type().is_symlink() {
+        hasher.update(b"symlink\0");
+        let target = std::fs::read_link(&full_path)
+            .with_context(|| format!("could not read untracked symlink {:?}", relative))?;
+        let target_bytes = crate::platform::os_str_hash_bytes(target.as_os_str());
+        hasher.update((target_bytes.len() as u64).to_le_bytes());
+        hasher.update(&*target_bytes);
+    } else if metadata.is_file() {
+        hasher.update(b"file\0");
+        let bytes = std::fs::read(&full_path)
+            .with_context(|| format!("could not read untracked file {:?}", relative))?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    } else if metadata.is_dir() {
+        hasher.update(b"dir\0");
+        let mut children = std::fs::read_dir(&full_path)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .with_context(|| format!("could not list untracked directory {:?}", relative))?;
+        children.sort();
+        for name in children {
+            let mut child = path_bytes.to_vec();
+            if !child.ends_with(b"/") {
+                child.push(b'/');
+            }
+            child.extend_from_slice(&crate::platform::os_str_hash_bytes(&name));
+            hash_untracked_path(hasher, wt, &child)?;
+        }
+    } else {
+        anyhow::bail!("unsupported untracked file type at {relative:?}");
+    }
+    Ok(())
 }
 
 fn capture_coherent<F, C, T>(mut probe: F, mut capture: C) -> anyhow::Result<T>
@@ -527,6 +553,7 @@ mod tests {
         capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
         nonempty, random_staging_dir, record_outcome_in,
     };
+    use anyhow::Context as _;
     use thegn_core::db::Db;
 
     #[test]
@@ -550,6 +577,74 @@ mod tests {
                 .expect("read cleared marker")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn degraded_marker_keeps_the_error_cause_chain() {
+        let db = Db::open_memory().expect("in-memory db");
+        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("connection reset by peer"))
+            .context("upload to staging directory /tmp/tg-parity-x failed");
+        record_outcome_in(&db, "/wt/c", &failed);
+        let note = degraded_note(&db, "/wt/c")
+            .expect("read marker")
+            .expect("failed parity is marked");
+        assert!(note.contains("upload to staging directory"), "got {note}");
+        assert!(note.contains("connection reset by peer"), "got {note}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture invokes git to exercise worktree fingerprinting"
+    )]
+    fn fingerprint_hashes_an_untracked_nested_repository() {
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            thegn_core::util::git_cmd(dir)
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(repo.path(), &["init", "-q"]).status.success());
+        assert!(
+            run_git(repo.path(), &["config", "user.name", "Parity Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(
+                repo.path(),
+                &["config", "user.email", "parity@example.invalid"]
+            )
+            .status
+            .success()
+        );
+        std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
+        assert!(
+            run_git(repo.path(), &["add", "tracked.txt"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(repo.path(), &["commit", "-m", "initial"])
+                .status
+                .success()
+        );
+
+        // `git ls-files --others` reports this as the single entry `nested/`.
+        let nested = repo.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(run_git(&nested, &["init", "-q"]).status.success());
+        std::fs::write(nested.join("inner.txt"), "one\n").unwrap();
+
+        let before = fingerprint(repo.path()).expect("a nested repository is fingerprinted");
+        std::fs::write(nested.join("inner.txt"), "two\n").unwrap();
+        let after = fingerprint(repo.path()).unwrap();
+        assert_eq!(before.status_sha256, after.status_sha256);
+        assert_ne!(before.untracked_sha256, after.untracked_sha256);
     }
 
     #[test]

@@ -402,10 +402,14 @@ mod tests {
         let _guard = TEST_GUARD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(CENSUS_TX.get().is_none());
+        // CENSUS_TX is process-global and other modules' tests (perf rollups with
+        // accounting on) may already have started the worker in this process, so
+        // assert only that a disabled report does not start it.
+        let started_before = CENSUS_TX.get().is_some();
         crate::perf::set_enabled(false);
         report(1.0);
-        assert!(CENSUS_TX.get().is_none());
+        assert_eq!(CENSUS_TX.get().is_some(), started_before);
+        assert!(census_sender(false).is_none());
     }
 
     #[test]

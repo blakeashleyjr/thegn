@@ -595,8 +595,7 @@ fn loop_cells(p: &crate::perf::PerfSnapshot) -> Vec<(String, String, Tok)> {
     } else {
         Tok::Hue(Hue::Red)
     };
-    let budget_us = crate::perf::frame_budget_us();
-    let over = p.frame_samples > 0 && p.render_p50_us > budget_us;
+    let over = p.render_p50_over_budget;
     vec![
         (
             "render".into(),
@@ -684,7 +683,11 @@ fn loop_cells(p: &crate::perf::PerfSnapshot) -> Vec<(String, String, Tok)> {
             format!("{:.1}%", p.render_busy_ratio * 100.0),
             dim,
         ),
-        ("budget".into(), fmt_us(budget_us), Tok::Slot(S::Ghost)),
+        (
+            "budget".into(),
+            fmt_us(crate::perf::frame_budget_us()),
+            Tok::Slot(S::Ghost),
+        ),
         (
             "hot source".into(),
             format!("{} · {:.0}/s", p.hot_source, p.hot_items_per_s),
