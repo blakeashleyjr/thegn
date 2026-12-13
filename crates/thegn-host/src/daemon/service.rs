@@ -5061,6 +5061,7 @@ impl ControlApi for DaemonService {
                         detail.issue.branch_hint.as_deref(),
                         &detail.issue.number,
                     )
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?
                 }
                 _ => {
                     return Err(ControlError::Conflict(

@@ -529,7 +529,13 @@ fn drive_claim(
     let fail = |reason: &str| mark_needs_human(db, run_id, AutopilotState::Claimed, None, reason);
 
     let branch_seed =
-        thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue.number);
+        match thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue.number) {
+            Ok(seed) => seed,
+            Err(error) => {
+                fail(&format!("no usable branch name: {error}"));
+                return;
+            }
+        };
     let taken = match thegn_core::worktree::BranchSet::load_checked(repo_root) {
         Ok(taken) => taken,
         Err(error) => {

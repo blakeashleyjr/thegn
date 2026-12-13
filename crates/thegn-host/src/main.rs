@@ -2094,7 +2094,17 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Api { action } => cmd::api::run(&cfg, action),
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
-        Command::Keys { action } => cmd::keys::run(&cfg, &action),
+        Command::Keys { action } => {
+            let repo_root = repo_context
+                .as_deref()
+                .and_then(thegn_core::repo::toplevel);
+            let root = repo_root.as_deref();
+            let slug = root.and_then(|path| {
+                let db = thegn_core::db::Db::open_read_only_current().ok().flatten()?;
+                db.repo_slug_lookup(&path.to_string_lossy()).ok().flatten()
+            });
+            cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
+        }
         Command::Db { action } => cmd::db::run(action),
         Command::Doctor {
             json,

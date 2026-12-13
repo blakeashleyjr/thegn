@@ -247,8 +247,8 @@ fn rebuild_keymap(
 
 /// A one-line status summary if the resolved keymap has chord conflicts, else
 /// `None`. Non-fatal: drives the launch/reload warning banner.
-fn keybind_conflict_summary(cfg: &thegn_core::config::Config) -> Option<String> {
-    let cols = thegn_core::keymap::detect_collisions(&thegn_core::keymap::effective(cfg));
+fn keybind_conflict_summary(actions: &[thegn_core::keymap::Resolved]) -> Option<String> {
+    let cols = thegn_core::keymap::detect_collisions(actions);
     if cols.is_empty() {
         return None;
     }
@@ -1052,7 +1052,7 @@ pub async fn main(
     model.config_banner = crate::config_startup::banner();
     apply_mode_status(&mut model, mode, &cfg);
     // Surface keybind conflicts at launch (non-fatal — the shell always opens).
-    if let Some(summary) = keybind_conflict_summary(&cfg) {
+    if let Some(summary) = keybind_conflict_summary(&keymap.effective_registry()) {
         model.status = summary;
     }
     // Surface a newer-schema DB (a different-branch build wrote this shared DB):
@@ -7958,7 +7958,10 @@ async fn event_loop<T: Terminal>(
         keymap.config().ui.sidebar_wide_ratio,
     );
     layout::set_window_cols(cols);
-    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups(keymap.config());
+    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
+        keymap.config(),
+        keymap.keybind_layers(),
+    );
     // Resolve `[calendar]` once: the zone lookups and `auto` week-start/clock
     // resolution are the only environment reads the popup needs, and doing them
     // here keeps opening the popup allocation-cheap.
@@ -15428,6 +15431,12 @@ async fn event_loop<T: Terminal>(
                             panel_cols_pref,
                         },
                     );
+                    if plan.runs(ReloadHook::Panel) {
+                        panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
+                            keymap.config(),
+                            keymap.keybind_layers(),
+                        );
+                    }
                     if let Some(width) = reload_outcome.panel_width {
                         layout::set_panel_width_cfg(width.normal_cols, width.half_ratio);
                     }
@@ -15456,7 +15465,7 @@ async fn event_loop<T: Terminal>(
                     }
                     // What applied live and what waits for a restart; a keymap
                     // conflict still wins the status line.
-                    model.status = keybind_conflict_summary(&new_cfg)
+                    model.status = keybind_conflict_summary(&keymap.effective_registry())
                         .or_else(|| reload_class::summary(&plan))
                         .unwrap_or_else(|| "Config reloaded".into());
                     // Live theme reload: colors apply on the next repaint.
@@ -16874,9 +16883,14 @@ async fn event_loop<T: Terminal>(
             current_config.ui.full_mode_chip,
             voice.is_recording() || voice.shutdown_pending(),
         );
-        model.keyhints = crate::keyhint::context_hints(&focus, &panel_ui, keymap.config());
-        model.sidebar_hints = crate::sidebar_keytable::footer_hints(
+        model.keyhints = crate::keyhint::context_hints_with_layers(
+            &focus,
+            &panel_ui,
             keymap.config(),
+            keymap.keybind_layers(),
+        );
+        model.sidebar_hints = crate::sidebar_keytable::footer_hints_with_layers(
+            keymap.keybind_layers(),
             model.ctrl_digits_reportable,
             sb.view.sort,
         );
@@ -16886,7 +16900,11 @@ async fn event_loop<T: Terminal>(
         model.chord_hints = crate::chrome::INLINE_CHORD_IDS
             .iter()
             .filter_map(|id| {
-                crate::keymap::chord_hint_for_mode(keymap.config(), id, mode)
+                crate::keymap::chord_hint_for_mode_with_layers(
+                    id,
+                    mode,
+                    keymap.keybind_layers(),
+                )
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
@@ -24245,7 +24263,11 @@ async fn event_loop<T: Terminal>(
                                         crate::help::pages::registry_logged(&current_config);
                                     if registry.page(page).is_some() {
                                         let badge =
-                                            crate::keymap::chord_hint_for(&current_config, "help")
+                                            crate::keymap::chord_hint_for_mode_with_layers(
+                                                "help",
+                                                mode,
+                                                keymap.keybind_layers(),
+                                            )
                                                 .unwrap_or_else(|| "help".to_string());
                                         help_overlay = Some(crate::help::HelpOverlay::new(
                                             std::sync::Arc::new(registry),

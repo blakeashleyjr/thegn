@@ -14,7 +14,7 @@
 //! id is used, and only after re-validation; it never chooses the repo (that
 //! must be a registered workspace root), the path (the worktree is a
 //! registered one linked to the issue, or a fresh `wt new --from-issue` whose
-//! branch comes from the sanitized `issue_branch_seed`), the agent (the
+//! branch comes from the validated `issue_branch_seed`), the agent (the
 //! stage's configured agent), or the stage (the rule's `stage` param or the
 //! first configured stage). The launch is the normal daemon `sessions.open`
 //! agent path with no event-derived argv or env, behind the same fail-closed

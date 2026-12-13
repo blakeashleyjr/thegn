@@ -904,6 +904,11 @@ discovery exposes `hostDiscoveryTailnetEnabled` and
 are omitted. The `[workers]` keys are also intentionally omitted from dedicated
 Home Manager options; configure them in the generated TOML file.
 
+`keys list`, `keys validate` and the hint strip read the active profile's
+`[profiles.<name>.keybinds]` under the global `[keybinds]`, in the same order
+the keymap applies them, so a profile rebind and the conflicts it creates show
+up there too. `leader` and `Space` are the same key.
+
 `keys list` covers the keymap registry **and** the zone-local tables — the
 sidebar's row keys and each panel section's row-mode keys. Those are handled
 by the focused zone rather than the registry, so they are not rebindable, but

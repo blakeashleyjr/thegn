@@ -440,12 +440,25 @@ pub fn footer_hints(
     ctrl_digits_reportable: Option<bool>,
     sort: crate::sidebar::SortMode,
 ) -> Vec<(String, String)> {
+    let layers = cfg.effective_keybinds(None, None);
+    footer_hints_with_layers(&layers, ctrl_digits_reportable, sort)
+}
+
+pub(crate) fn footer_hints_with_layers(
+    layers: &[thegn_core::config::KeybindConfig],
+    ctrl_digits_reportable: Option<bool>,
+    sort: crate::sidebar::SortMode,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (id, label) in [
         ("summon-worktree-1", "jump worktree"),
         ("summon-project-1", "jump project"),
     ] {
-        if let Some(chord) = crate::keymap::chord_hint_for(cfg, id) {
+        if let Some(chord) = crate::keymap::chord_hint_for_mode_with_layers(
+            id,
+            crate::keymap::Mode::Normal,
+            layers,
+        ) {
             if ctrl_digits_reportable == Some(false) && needs_modified_key_reporting(&chord) {
                 continue;
             }
