@@ -688,7 +688,7 @@ rather than merely render badly.
 #### Scenario: Unset config tables still complete as keys
 
 - **WHEN** a completion is requested for a config key and the config leaves an
-  empty-by-default top-level table such as `profile_order` unset
+  empty-by-default top-level key such as `profile_order` unset
 - **THEN** that top-level key is still offered, and no map entry whose name
   contains `.` is offered as an ambiguous dotted path
 

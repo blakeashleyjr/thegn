@@ -160,7 +160,7 @@ impl CompletionSource for DbSource {
         self.kind
     }
 
-    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
         let sql = self.query();
         if sql.is_empty() || deadline.expired() {
             return Vec::new();
@@ -294,18 +294,16 @@ fn schema_root_keys() -> &'static [String] {
     static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
         let schema = schemars::schema_for!(Config);
-        serde_json::to_value(&schema)
-            .ok()
-            .and_then(|root| {
-                root.get("properties")
-                    .and_then(serde_json::Value::as_object)
-                    .map(|props| {
-                        props
-                            .keys()
-                            .filter(|k| !k.is_empty() && !k.contains('.'))
-                            .cloned()
-                            .collect()
-                    })
+        schema
+            .as_value()
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .map(|props| {
+                props
+                    .keys()
+                    .filter(|k| !k.is_empty() && !k.contains('.'))
+                    .cloned()
+                    .collect()
             })
             .unwrap_or_default()
     })
@@ -360,7 +358,7 @@ impl CompletionSource for ConfigSource<'_> {
             return Vec::new();
         }
         match self.kind {
-            SourceKind::Profile => profile_candidates(self.cfg),
+            SourceKind::Profile => profile_candidates(self.cfg, current, deadline),
             kind => config_candidates(kind, self.cfg),
         }
     }
@@ -370,11 +368,12 @@ impl CompletionSource for ConfigSource<'_> {
 /// tables merged with the profile roots that exist on disk under
 /// `<base>/profiles/`. A profile created by `thegn --profile work` has a root
 /// but usually no config table, so the config alone misses the common case.
-pub fn profile_candidates(cfg: &Config) -> Vec<Candidate> {
-    // The completion path has already run `profile::reroot` for any
-    // `--profile` on the line, so step back out of the active root.
+pub fn profile_candidates(cfg: &Config, current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    // The completion path has run `profile::reroot` for any selected profile
+    // other than the value currently under the cursor, so step back out of the
+    // active root.
     let base = crate::profile::base_for(&crate::profile::active());
-    profile_candidates_from_dir(cfg, &base.join("profiles"))
+    profile_candidates_from_dir(cfg, &base.join("profiles"), current, deadline)
 }
 
 /// The listing is read-only and bounded (like the theme source): it never
@@ -382,18 +381,39 @@ pub fn profile_candidates(cfg: &Config) -> Vec<Candidate> {
 /// and keeps at most `MAX_PROFILE_DIRS` names. Only directories whose name
 /// is already the normalized selector are offered — anything else would not
 /// select that directory when typed back.
-fn profile_candidates_from_dir(cfg: &Config, dir: &Path) -> Vec<Candidate> {
-    let mut names: std::collections::BTreeSet<String> = cfg.profiles.keys().cloned().collect();
+fn profile_candidates_from_dir(
+    cfg: &Config,
+    dir: &Path,
+    current: &str,
+    deadline: &Deadline,
+) -> Vec<Candidate> {
+    let mut names: std::collections::BTreeSet<String> = cfg
+        .profiles
+        .keys()
+        .filter(|name| name.starts_with(current))
+        .cloned()
+        .collect();
     let mut on_disk = std::collections::BTreeSet::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    let is_real_directory =
+        std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_dir());
+    if is_real_directory
+        && !deadline.expired()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
         for entry in entries.take(MAX_PROFILE_DIR_ENTRIES).flatten() {
+            if deadline.expired() {
+                break;
+            }
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name == "default" || crate::profile::normalize_name(&name) != name {
+            if !name.starts_with(current)
+                || name == "default"
+                || crate::profile::normalize_name(&name) != name
+            {
                 continue;
             }
             on_disk.insert(name);
@@ -877,7 +897,7 @@ mod tests {
         cfg.profiles
             .insert("keybinds-only".into(), Default::default());
 
-        let names: Vec<String> = profile_candidates_from_dir(&cfg, &profiles)
+        let names: Vec<String> = profile_candidates_from_dir(&cfg, &profiles, "", &budget())
             .into_iter()
             .map(|c| c.value)
             .collect();
@@ -885,7 +905,7 @@ mod tests {
 
         // A missing `profiles/` completes the config tables and creates nothing.
         let missing = dir.path().join("absent").join("profiles");
-        let names: Vec<String> = profile_candidates_from_dir(&cfg, &missing)
+        let names: Vec<String> = profile_candidates_from_dir(&cfg, &missing, "", &budget())
             .into_iter()
             .map(|c| c.value)
             .collect();
@@ -899,16 +919,60 @@ mod tests {
         for i in 0..MAX_PROFILE_DIRS + 5 {
             std::fs::create_dir(dir.path().join(format!("p{i:04}"))).unwrap();
         }
-        let names: Vec<String> = profile_candidates_from_dir(&Config::default(), dir.path())
-            .into_iter()
-            .map(|c| c.value)
-            .collect();
+        let names: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), dir.path(), "", &budget())
+                .into_iter()
+                .map(|c| c.value)
+                .collect();
         assert_eq!(names.len(), MAX_PROFILE_DIRS);
         assert_eq!(names.first().map(String::as_str), Some("p0000"));
         assert_eq!(
             names.last().cloned(),
             Some(format!("p{:04}", MAX_PROFILE_DIRS - 1))
         );
+    }
+
+    #[test]
+    fn profile_dir_prefix_is_applied_before_the_retention_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_PROFILE_DIRS {
+            std::fs::create_dir(dir.path().join(format!("a{i:04}"))).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+
+        let names: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), dir.path(), "w", &budget())
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect();
+        assert_eq!(names, ["work"]);
+
+        let expired: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), dir.path(), "w", &Deadline::new(0))
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect();
+        assert!(expired.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_dir_listing_rejects_a_symlinked_profiles_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(outside.join("work")).unwrap();
+        let profiles = dir.path().join("profiles");
+        symlink(&outside, &profiles).unwrap();
+
+        let names: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), &profiles, "", &budget())
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect();
+        assert!(names.is_empty());
     }
 
     #[test]
@@ -933,6 +997,12 @@ mod tests {
             .map(|c| c.value)
             .collect();
         assert!(profile_keys.contains(&"profile_order".to_string()));
+        // A suggested key is usable by the same config lookup path in both
+        // JSON and text mode; omitted empty arrays resolve to their typed value.
+        assert_eq!(cfg.value_at("profile_order"), Some(serde_json::json!([])));
+        assert_eq!(cfg.get_dotted("profile_order").as_deref(), Some(""));
+        assert_eq!(cfg.value_at("unknown_config_key"), None);
+        assert_eq!(cfg.value_at("profiles.unknown"), None);
     }
 
     #[test]

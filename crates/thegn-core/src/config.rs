@@ -8117,7 +8117,25 @@ impl Config {
     pub fn value_at(&self, key: &str) -> Option<serde_json::Value> {
         let key = crate::config_compat::canonical_key(key);
         let ptr = crate::config_resolve::dotted_to_pointer(&key);
-        serde_json::to_value(self).ok()?.pointer(&ptr).cloned()
+        let value = serde_json::to_value(self).ok()?;
+        if let Some(value) = value.pointer(&ptr) {
+            return Some(value.clone());
+        }
+
+        // Empty maps and arrays may be omitted by serde's
+        // `skip_serializing_if = "is_empty"`, even though they are valid
+        // top-level settings with typed effective values. Use the schema to
+        // distinguish those known unset keys from unknown keys.
+        if key.contains('.') {
+            return None;
+        }
+        let schema = schemars::schema_for!(Config);
+        let property = schema.as_value().get("properties")?.get(&key)?;
+        match property.get("type")?.as_str()? {
+            "array" => Some(serde_json::Value::Array(Vec::new())),
+            "object" => Some(serde_json::Value::Object(serde_json::Map::new())),
+            _ => None,
+        }
     }
 }
 

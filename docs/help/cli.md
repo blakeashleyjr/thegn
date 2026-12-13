@@ -1053,9 +1053,9 @@ does not run this prune.
   shell rc, which would launch thegn again in every pane it opens.
   `thegn doctor` says whether an installed file is stale. Worktrees,
   repos, sessions, profiles and config keys complete live; branches and
-  PRs do not, deliberately. `--profile` offers every profile that exists
-  on disk as well as those with a `[profiles.<name>]` table, and config
-  keys include top-level tables your config does not set yet.
+  PRs do not, deliberately. `--profile` offers matching on-disk profiles
+  from a bounded scan, along with those that have a `[profiles.<name>]`
+  table, and config keys include top-level tables your config does not set yet.
 
 `thegn open <repo>` takes a path anywhere inside a repo, or a unique repo
 basename, and raises it in a running instance — the remote control.
