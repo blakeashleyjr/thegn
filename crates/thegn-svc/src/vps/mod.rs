@@ -1337,14 +1337,15 @@ impl VpsProvider {
                 .await?;
             let (status, created_from) = hetzner::parse_image_state(&image)
                 .ok_or_else(|| anyhow!("vps: malformed Hetzner image {image_id} poll"))?;
-            anyhow::ensure!(
-                hetzner::image_belongs_to_server(created_from, server_id),
-                "vps: Hetzner image {image_id} is not bound to source server {server_id}"
-            );
-            match status.as_str() {
-                "available" => return Ok(image_id.to_string()),
-                "creating" => {}
-                _ => {
+            match hetzner::classify_image_poll(&status, created_from, server_id) {
+                hetzner::ImagePoll::Available => return Ok(image_id.to_string()),
+                hetzner::ImagePoll::Creating => {}
+                hetzner::ImagePoll::NotBound => {
+                    return Err(anyhow!(
+                        "vps: Hetzner image {image_id} is not bound to source server {server_id}"
+                    ));
+                }
+                hetzner::ImagePoll::Unexpected => {
                     return Err(anyhow!(
                         "vps: Hetzner image {image_id} has unexpected status {status}"
                     ));

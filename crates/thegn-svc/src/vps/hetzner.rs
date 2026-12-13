@@ -333,6 +333,35 @@ pub fn image_belongs_to_server(created_from: Option<i64>, server_id: &str) -> bo
     matches!(server_id.parse::<i64>(), Ok(id) if created_from == Some(id))
 }
 
+/// What one snapshot image poll means for the bake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePoll {
+    /// Available and bound to the source server.
+    Available,
+    /// Still creating; poll again.
+    Creating,
+    /// Bound to another server, or available without naming its source.
+    NotBound,
+    /// Any other status.
+    Unexpected,
+}
+
+/// Classify an image poll. A still-creating image may not report
+/// `created_from` yet, so the binding is required only once it is available;
+/// a `created_from` that names another server is refused at any status.
+pub fn classify_image_poll(status: &str, created_from: Option<i64>, server_id: &str) -> ImagePoll {
+    let bound = image_belongs_to_server(created_from, server_id);
+    if created_from.is_some() && !bound {
+        return ImagePoll::NotBound;
+    }
+    match status {
+        "available" if bound => ImagePoll::Available,
+        "available" => ImagePoll::NotBound,
+        "creating" => ImagePoll::Creating,
+        _ => ImagePoll::Unexpected,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +711,50 @@ mod tests {
         .unwrap();
         assert_eq!(status, "available");
         assert!(!image_belongs_to_server(created_from, "7"));
+    }
+
+    #[test]
+    fn snapshot_bind_waits_for_created_from_while_creating() {
+        assert_eq!(
+            classify_image_poll("creating", None, "7"),
+            ImagePoll::Creating
+        );
+        assert_eq!(
+            classify_image_poll("creating", Some(7), "7"),
+            ImagePoll::Creating
+        );
+        assert_eq!(
+            classify_image_poll("available", Some(7), "7"),
+            ImagePoll::Available
+        );
+    }
+
+    #[test]
+    fn snapshot_bind_refuses_unbound_or_foreign_images() {
+        assert_eq!(
+            classify_image_poll("available", None, "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("available", Some(8), "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("creating", Some(8), "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("unavailable", Some(8), "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("unavailable", None, "7"),
+            ImagePoll::Unexpected
+        );
+        assert_eq!(
+            classify_image_poll("available", Some(7), "not-a-number"),
+            ImagePoll::NotBound
+        );
     }
 
     #[test]
