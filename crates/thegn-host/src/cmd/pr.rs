@@ -1237,7 +1237,7 @@ mod tests {
         let json = serde_json::to_string_pretty(&value).unwrap();
         for rendered in [reviews_json_text(&json, true), diff_json_text(&json, true)] {
             assert!(rendered.contains("{\n"));
-            assert!(rendered.contains('\\n'));
+            assert!(rendered.contains("\\n"));
             assert!(rendered.contains("\\u009b"));
             assert!(rendered.contains("\\u202e"));
             assert_eq!(

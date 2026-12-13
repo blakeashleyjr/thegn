@@ -250,7 +250,7 @@ fn prepare(o: PrepareOpts) -> Result<()> {
             }
             Ok(())
         })
-        .map_err(|error| replacement_refusal(&target, created, &error))?;
+        .map_err(|error| replacement_refusal(&target, created, error))?;
     }
     report(&old, &new, &target, &changed, o.dry_run, o.json);
     Ok(())
@@ -337,7 +337,7 @@ fn replace_staged_release_files(
     Ok(())
 }
 
-fn replacement_refusal(branch: &str, created: bool, failure: &anyhow::Error) -> anyhow::Error {
+fn replacement_refusal(branch: &str, created: bool, failure: anyhow::Error) -> anyhow::Error {
     if let Some(failure) = failure.downcast_ref::<ReplacementFailure>() {
         let branch = thegn_core::terminal_text::display_text(branch);
         let replaced = if failure.replaced.is_empty() {
@@ -458,7 +458,7 @@ mod tests {
             || Ok(()),
         )
         .unwrap_err();
-        let refusal = replacement_refusal("tg/release-1.2.3", true, &err);
+        let refusal = replacement_refusal("tg/release-1.2.3", true, err);
         let diagnostic = crate::user_error_message(&refusal);
         assert!(diagnostic.contains(
             "release branch tg/release-1.2.3 was created and checked out"
