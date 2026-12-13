@@ -1975,11 +1975,15 @@ mod tests {
         let mut w = OnboardingWizard::new(&cfg);
         goto(&mut w, Step::Appearance);
         w.handle_key(&KeyCode::RightArrow, NONE);
+        w.move_focus(1); // → keymap (untouched), the step's last field
         match enter(&mut w) {
-            Outcome::Do(e) => assert!(e.writes.iter().any(|op| matches!(
-                op,
-                WriteOp::Set { key, .. } if key == "theme.preset"
-            ))),
+            Outcome::Do(e) => assert_eq!(
+                e.writes,
+                vec![WriteOp::Set {
+                    key: "theme.preset".into(),
+                    value: thegn_core::theme::PRESETS[1].into(),
+                }]
+            ),
             o => panic!("expected Do, got {o:?}"),
         }
     }
