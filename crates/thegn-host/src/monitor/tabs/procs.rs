@@ -798,7 +798,7 @@ impl MonitorOverlay {
                 label,
                 error,
                 if target < current {
-                    "lowering priority needs privileges"
+                    "raising priority (lower nice) needs privileges"
                 } else {
                     ""
                 },
