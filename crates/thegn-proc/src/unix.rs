@@ -307,6 +307,8 @@ thread_local! {
     static FAIL_PIPE_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Fault injection: fail this many upcoming `poll_pipes` calls with ENOMEM.
     static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: interrupt this many upcoming `poll_pipes` calls.
+    static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -661,7 +663,15 @@ fn own_group_live(
     }
 }
 
-fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<bool> {
+fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<Option<bool>> {
+    #[cfg(test)]
+    if POLL_INTERRUPTS.with(|interrupts| {
+        let left = interrupts.get();
+        interrupts.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Ok(None);
+    }
     #[cfg(test)]
     if POLL_FAILURES.with(|failures| {
         let left = failures.get();
@@ -707,12 +717,12 @@ fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<bool> {
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
-            Ok(false)
+            Ok(None)
         } else {
             Err(error)
         }
     } else {
-        Ok(result > 0)
+        Ok(Some(result > 0))
     }
 }
 
@@ -764,7 +774,8 @@ fn drain(
 fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
     if pipes.out_open || pipes.err_open || pipes.feed.pending() {
         match poll_pipes(pipes, backoff) {
-            Ok(_) => pipes.poll_errors = 0,
+            Ok(Some(_)) => pipes.poll_errors = 0,
+            Ok(None) => std::thread::sleep(backoff),
             Err(_error) if pipes.poll_errors.saturating_add(1) < POLL_ERROR_LIMIT => {
                 // Possibly transient (ENOMEM): keep the pipes and retry on the
                 // next nap rather than stop draining a still-running child.
@@ -3009,6 +3020,11 @@ mod tests {
         // SAFETY: pipe just returned these two fresh descriptors; each File
         // takes sole ownership of one.
         let (read, write) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: both descriptors are live and F_SETFD takes an integer
+            // descriptor flag value.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+        }
         set_nonblocking(&read).unwrap();
         (read, write)
     }
@@ -3115,6 +3131,24 @@ mod tests {
         // A successful poll resets the streak.
         nap(&mut pipes, Duration::from_millis(1)).unwrap();
         assert_eq!(pipes.poll_errors, 0);
+
+        // EINTR does not reset the streak of failed poll syscalls.
+        POLL_FAILURES.with(|failures| failures.set(POLL_ERROR_LIMIT));
+        POLL_INTERRUPTS.with(|interrupts| interrupts.set(POLL_ERROR_LIMIT - 1));
+        for _ in 0..(POLL_ERROR_LIMIT * 2 - 1) {
+            nap(&mut pipes, Duration::from_millis(1)).unwrap();
+        }
+        POLL_INTERRUPTS.with(|interrupts| interrupts.set(0));
+        assert!(!pipes.out_open && !pipes.err_open && !pipes.feed.pending());
+        assert_eq!(pipes.poll_errors, POLL_ERROR_LIMIT);
+
+        // Restore open pipes to check the retry limit after a clean reset.
+        pipes.out_open = true;
+        pipes.err_open = true;
+        pipes.feed.stdin = Some(test_pipe().1);
+        pipes.feed.pos = 0;
+        pipes.feed.state = InputFeed::default();
+        pipes.poll_errors = 0;
 
         // A persistent failure still gives up, bounded by the limit.
         POLL_FAILURES.with(|failures| failures.set(POLL_ERROR_LIMIT));

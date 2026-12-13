@@ -132,8 +132,8 @@ pub enum End {
     /// `Command::spawn` failed; nothing ran. Callers read `.kind()` (e.g. NotFound).
     Spawn(io::Error),
     /// Observing the leader (waitid) failed: the pgid is no longer pinned, so the group was NOT
-    /// signalled (`GroupState::Unknown`). Also a failed pipe setup before supervision began: the
-    /// still-pinned group was killed and the leader reaped (`GroupState::Terminated`).
+    /// signalled (`GroupState::Unknown`). A failed pipe setup before supervision began also uses
+    /// this variant after attempting to kill the group and reap the leader; cleanup may fail.
     Supervise(io::Error),
 }
 
