@@ -94,8 +94,33 @@ impl PrAgentGuard {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let mut current = thread_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let result = Db::open_at(&path)
-                                .and_then(|db| db.renew_pr_agent(&current, lease_until_ms()));
+                            let now_ms = thegn_core::util::now_ms();
+                            if now_ms >= current.lease_until_ms {
+                                thread_lost.store(true, Ordering::Release);
+                                break;
+                            }
+                            let busy_timeout = Duration::from_millis(
+                                u64::try_from(current.lease_until_ms.saturating_sub(now_ms))
+                                    .unwrap_or(0),
+                            );
+                            let result = Db::open_at_with_busy_timeout(&path, busy_timeout)
+                                .and_then(|db| {
+                                    let now_ms = thegn_core::util::now_ms();
+                                    if now_ms >= current.lease_until_ms {
+                                        anyhow::bail!(thegn_core::pr_queue::PR_AGENT_LEASE_LOST);
+                                    }
+                                    let busy_timeout = Duration::from_millis(
+                                        u64::try_from(
+                                            current.lease_until_ms.saturating_sub(now_ms),
+                                        )
+                                        .unwrap_or(0),
+                                    );
+                                    db.renew_pr_agent_with_timeout(
+                                        &current,
+                                        lease_until_ms(),
+                                        busy_timeout,
+                                    )
+                                });
                             match result {
                                 Ok(renewed) => *current = renewed,
                                 Err(error) => {
@@ -517,7 +542,71 @@ mod tests {
     }
 
     #[test]
-    fn transient_renew_failures_raise_the_cancel_flag_when_the_lease_lapses() {
+    fn transient_renew_failures_retry_while_the_lease_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-agent.db");
+        let db = Db::open_at(&path).unwrap();
+        db.enqueue_bound_pr(
+            "/repo",
+            1,
+            Some("/repo/wt"),
+            "feature",
+            "main",
+            "github",
+            "https://github.com/me/repo/pull/1",
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let request = PrAgentAdmit {
+            key: &row.key,
+            expected_attempts: 0,
+            expected_checkout_gen: row.checkout_gen,
+            max_attempts: 3,
+            head: "head-a",
+            blocker: "ci",
+            detail: "dispatch",
+            lease_until_ms: thegn_core::util::now_ms() + 2_000,
+            owner_hint: Some("test"),
+            ci_candidate: None,
+        };
+        let original_deadline = request.lease_until_ms;
+        let guard = PrAgentGuard::admit_with_renew_every(&db, &request, Duration::from_millis(20))
+            .unwrap()
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_renew BEFORE UPDATE OF agent_claim_lease_until_ms ON pr_queue
+                 BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !guard.lease_lost(),
+            "a transient renewal error does not cancel a still-live lease"
+        );
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TRIGGER deny_renew", [])
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while guard
+            .lease
+            .lock()
+            .unwrap()
+            .lease_until_ms
+            <= original_deadline
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guard.lease.lock().unwrap().lease_until_ms > original_deadline);
+        assert!(!guard.lease_lost());
+        assert!(guard.finish(&db, None).unwrap());
+    }
+
+    #[test]
+    fn database_contention_across_expiry_cancels_without_reviving_the_lease() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pr-agent.db");
         let db = Db::open_at(&path).unwrap();
@@ -544,26 +633,51 @@ mod tests {
             owner_hint: Some("test"),
             ci_candidate: None,
         };
-        // A renew interval far longer than the lease: the heartbeat must still
-        // wake at the expiry rather than one full interval later.
-        let guard = PrAgentGuard::admit_with_renew_every(&db, &request, Duration::from_secs(30))
+        let guard = PrAgentGuard::admit_with_renew_every(&db, &request, Duration::from_millis(20))
             .unwrap()
             .unwrap();
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER deny_renew BEFORE UPDATE OF agent_claim_lease_until_ms ON pr_queue
-                 BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let lease = guard.lease.lock().unwrap().clone();
+        let renewal_path = path.clone();
+        let renewal_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let renewal_barrier_thread = std::sync::Arc::clone(&renewal_barrier);
+        let delayed_renewal = std::thread::spawn(move || {
+            renewal_barrier_thread.wait();
+            let db = Db::open_at_with_busy_timeout(&renewal_path, Duration::from_secs(2)).unwrap();
+            db.renew_pr_agent_with_timeout(
+                &lease,
+                thegn_core::util::now_ms() + 60_000,
+                Duration::from_secs(2),
+            )
+        });
+        renewal_barrier.wait();
+        // Let a renewal reach SQLite and block behind the held write lock.
+        std::thread::sleep(Duration::from_millis(80));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !guard.lease_lost() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guard.lease_lost(), "expiry cancels while the writer still holds its lock");
+        let held_deadline: i64 = writer
+            .query_row(
+                "SELECT agent_claim_lease_until_ms FROM pr_queue WHERE key=?1",
+                [&row.key],
+                |row| row.get(0),
             )
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !guard.lease_lost() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            guard.lease_lost(),
-            "an expired lease is reported lost promptly"
-        );
+        assert_eq!(held_deadline, request.lease_until_ms);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(delayed_renewal.join().unwrap().is_err());
+        let stored_deadline: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT agent_claim_lease_until_ms FROM pr_queue WHERE key=?1",
+                [&row.key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_deadline <= thegn_core::util::now_ms());
         assert!(!guard.finish(&db, None).unwrap());
     }
 

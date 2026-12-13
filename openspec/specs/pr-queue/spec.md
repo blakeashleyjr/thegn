@@ -236,6 +236,9 @@ configured attempt budget and mark the entry as needing a human beyond it. The
 agent MUST NOT merge the pull request — thegn or the forge performs the merge —
 and thegn MUST NOT dispatch an agent for a pull request the user did not author
 while `own_prs_only` is set, nor for an entry with no worktree to work in.
+While an agent runs, thegn SHALL renew its durable lease before expiry. If
+database contention prevents renewal before expiry, the dispatcher SHALL stop
+the agent, and a delayed renewal SHALL NOT revive the expired lease.
 
 #### Scenario: The agent fixes a red build and the pull request goes green
 
@@ -261,6 +264,13 @@ while `own_prs_only` is set, nor for an entry with no worktree to work in.
   request's head and `pause_on_foreign_push` is disabled
 - **THEN** its agent attempt budget is reset so a long-lived pull request is not
   permanently stuck
+
+#### Scenario: Database contention cannot extend an expired agent lease
+
+- **WHEN** a database writer holds the write lock through a running agent's
+  lease expiry
+- **THEN** the dispatcher stops the agent by expiry and releasing the lock
+  cannot renew that expired lease
 
 #### Scenario: A held foreign push preserves the attempt budget
 
