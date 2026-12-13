@@ -585,11 +585,11 @@ fn consider_candidate_with_forge(
 
     let dispatch = crate::agent_run::agent_floor_gate_with_db(
         full,
+        db,
         worktree,
         pq.agent_sandbox,
         pq.agent_isolation_floor,
         pq.agent_on_floor_miss,
-        db,
     );
     let (sandbox, isolation) = match dispatch {
         crate::agent_run::AgentDispatch::InfraHold(reason) => (
@@ -1339,6 +1339,34 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with("CI autofix finished"))
         );
+    }
+
+    #[test]
+    fn dispatch_gate_reads_the_fixture_worktree_isolation_pin() {
+        let fixture = Fixture::new();
+        let db = thegn_core::db::Db::open_at(&fixture.dir.path().join("ci.db")).unwrap();
+        let worktree = fixture.dir.path().join("not-created").display().to_string();
+        db.set_worktree_sandbox_profile(
+            &worktree,
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        )
+        .unwrap();
+        let mut full = Config::default();
+        full.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+
+        let dispatch = crate::agent_run::agent_floor_gate_with_db(
+            &full,
+            &db,
+            &worktree,
+            false,
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+        );
+        assert!(matches!(
+            dispatch,
+            crate::agent_run::AgentDispatch::InfraHold(reason)
+                if reason.contains("sealed worktree")
+        ));
     }
 
     #[test]
