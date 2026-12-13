@@ -170,7 +170,7 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 #### Scenario: A lagging attach still receives the session exit
 
 - **WHEN** a session exits while an attached client's frame channel is full because the client has fallen behind
-- **THEN** the daemon still delivers the terminal `SessionExit` frame once the client drains room for it (within a bounded grace) before closing that client's stream, so the client can tell an exit from a lost connection
+- **THEN** the daemon preserves the terminal `SessionExit` frame until the client drains room for it, regardless of how long the client remains paused, before closing that client's stream, so the client can tell an exit from a lost connection
 
 #### Scenario: Expired session degrades gracefully
 

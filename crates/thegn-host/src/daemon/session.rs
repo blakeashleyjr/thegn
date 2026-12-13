@@ -48,10 +48,9 @@ use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 /// snapshot-resync.
 const SUB_CHANNEL_CAP: usize = 256;
 
-/// How long a lagged subscriber (full channel at teardown) is given to drain
-/// far enough to take the terminal `SessionExit` frame before its channel is
-/// closed without it.
-const EXIT_DELIVERY_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// A slot kept free of payload frames so teardown can always enqueue its
+/// terminal `SessionExit`, even when a subscriber's payload queue is full.
+const EXIT_CHANNEL_RESERVE: usize = 1;
 
 /// History lines folded into a warm-attach snapshot (scrollback context).
 /// Shared bound for live snapshots and fork handoff context. Tombstones keep
@@ -234,6 +233,9 @@ pub(crate) struct SessionActor {
     /// flooding actor's PTY turns.
     #[cfg(test)]
     test_fairness_observer: Option<FairnessObserver>,
+    /// Hold teardown immediately before tombstone insertion in ordering tests.
+    #[cfg(test)]
+    test_burial_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     events: broadcast::Sender<Arc<EventFrame>>,
     idle_tx: mpsc::UnboundedSender<IdleTransition>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, super::service::SessionEntry>>>,
@@ -357,6 +359,8 @@ impl SessionActor {
             test_output_turns: None,
             #[cfg(test)]
             test_fairness_observer: None,
+            #[cfg(test)]
+            test_burial_gate: None,
             events,
             idle_tx,
             sessions,
@@ -600,6 +604,11 @@ impl SessionActor {
         // output — are lost. Inserting the tombstone first means the id is
         // never absent from *both* maps, so no observer can look between them
         // and see nothing. This is closed by construction, not by timing.
+        #[cfg(test)]
+        if let Some((reached, release)) = self.test_burial_gate.take() {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
         let tomb = self.build_tombstone(exit_code);
         self.tombs
             .lock()
@@ -666,8 +675,8 @@ impl SessionActor {
     /// client's stream with no exit frame — indistinguishable from a lost
     /// connection. Such a subscriber gets the frame on a detached close path
     /// instead: a task that owns the sender, waits for room, and only then lets
-    /// the channel close. It is bounded by `EXIT_DELIVERY_GRACE` so a client
-    /// that never reads again cannot pin the task.
+    /// the channel close. Payload frames leave one channel slot free, so this
+    /// path is only a defensive fallback for unexpected full-channel states.
     fn deliver_exit_to_subscribers(&mut self, exit: &EventFrame) {
         for sub in self.subs.drain(..) {
             match sub.tx.try_send(exit.clone()) {
@@ -678,13 +687,10 @@ impl SessionActor {
                     let client = sub.client_id;
                     let tx = sub.tx;
                     tokio::spawn(async move {
-                        match tokio::time::timeout(EXIT_DELIVERY_GRACE, tx.send(frame)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => {
-                                tracing::trace!(target: "thegn::daemon", session = %session, client = %client, "lagged subscriber left before the exit frame");
-                            }
+                        match tx.send(frame).await {
+                            Ok(()) => {}
                             Err(_) => {
-                                tracing::debug!(target: "thegn::daemon", session = %session, client = %client, "lagged subscriber did not drain in time for the exit frame");
+                                tracing::trace!(target: "thegn::daemon", session = %session, client = %client, "lagged subscriber left before the exit frame");
                             }
                         }
                     });
@@ -782,11 +788,17 @@ impl SessionActor {
         let mut pruned = false;
         self.subs.retain_mut(|sub| {
             if sub.lagged {
-                if sub.tx.capacity() >= self.sub_cap.div_ceil(2) {
+                if sub.tx.capacity().saturating_sub(EXIT_CHANNEL_RESERVE)
+                    >= self.sub_cap.div_ceil(2)
+                {
                     sub.lagged = false;
                     recovered.push(sub.client_id.clone());
                 }
                 return true; // recovered subs resync below; still-lagged drop this delta
+            }
+            if sub.tx.capacity() <= EXIT_CHANNEL_RESERVE {
+                sub.lagged = true;
+                return true;
             }
             match sub.tx.try_send(EventFrame::PaneDelta {
                 session: session.clone(),
@@ -814,7 +826,9 @@ impl SessionActor {
                 .iter()
                 .filter(|s| recovered.iter().any(|c| c == &s.client_id))
             {
-                let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                if sub.tx.capacity() > EXIT_CHANNEL_RESERVE {
+                    let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                }
             }
             #[cfg(test)]
             self.record_fairness_turn("snapshot_resync");
@@ -858,7 +872,7 @@ impl SessionActor {
             self.publish_state();
         }
         let snapshot = self.snapshot_frame(history);
-        let (tx, rx) = mpsc::channel(self.sub_cap);
+        let (tx, rx) = mpsc::channel(self.sub_cap + EXIT_CHANNEL_RESERVE);
         // Replace a stale subscription from the same client (reconnect).
         self.subs.retain(|s| s.client_id != client_id);
         self.subs.push(Subscriber {
@@ -2915,38 +2929,51 @@ mod tests {
     /// the waiter that would have found no tombstone.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watch_queued_during_teardown_is_released_only_after_burial() {
-        let mut h = spawn_actor("cat", None);
-        let graveyard = h.tombs.lock().await;
-        h.msg_tx.send(SessionMsg::Kill).await.expect("actor alive");
-        // FIFO behind Kill: the loop breaks on Kill and never receives this,
-        // so it waits in the mailbox for the teardown drain.
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("exit 23", None, "sh", Config::default());
+        let (at_burial_tx, at_burial_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        actor.test_burial_gate = Some((at_burial_tx, release_rx));
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), at_burial_rx)
+            .await
+            .expect("teardown reaches tombstone insertion")
+            .expect("burial gate is signalled");
+
+        // The actor is now stopped at tombstone insertion. Queue the request
+        // after the actor has left its main loop, where only the exit drain can
+        // release it.
         let (reply, mut waiter) = oneshot::channel();
-        h.msg_tx
+        harness.msg_tx
             .send(SessionMsg::WatchOutput {
                 re: Box::new(regex::Regex::new("NEVER-APPEARS").expect("valid pattern")),
                 reply,
             })
             .await
-            .expect("the mailbox stays open while the actor tears down");
-        let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut waiter).await;
+            .expect("mailbox remains open until the exit drain");
         assert!(
-            early.is_err(),
-            "the queued waiter was released before the tombstone was buried, \
-             so it would report `exited` with no exit code"
+            matches!(waiter.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the queued waiter stays pending while teardown is held at burial"
         );
-        drop(graveyard);
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
-            .await
-            .expect("the waiter is released once the session is buried");
+
+        release_tx.send(()).expect("teardown gate is waiting");
         assert!(
-            outcome.is_err(),
-            "released by a dropped sender, not a match"
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+                .await
+                .expect("the exit drain releases the queued request")
+                .is_err(),
+            "the matcher sender closes without a match"
         );
-        assert!(
-            h.tombs.lock().await.get("s1", now_ms()).is_some(),
-            "the tombstone a released waiter reads exists"
+        assert_eq!(
+            harness.tombs.lock().await.get("s1", now_ms()).map(|t| t.exit_code),
+            Some(Some(23)),
+            "the released waiter can read the tombstone's nonzero exit status"
         );
-        await_session_exit(&mut h).await;
+        await_session_exit(&mut harness).await;
     }
 
     /// THE-3427: output-match registration considers the whole retained
@@ -3077,41 +3104,36 @@ mod tests {
     /// exit from a lost connection.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lagged_subscriber_still_receives_the_exit_frame() {
-        let mut h = spawn_actor("cat", Some(2));
-        let mut r = attach(&h, "slow", AttachKind::Interactive, 24, 80).await;
-        for i in 0..20 {
-            h.msg_tx
-                .send(SessionMsg::Stdin(format!("line{i}\n").into_bytes()))
-                .await
-                .expect("actor alive");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let BuiltActor { mut actor, harness, .. } = build_actor_cfg(
+            "cat",
+            Some(2),
+            "sh",
+            Config::default(),
+        );
+        let mut r = actor
+            .on_attach("slow".into(), AttachKind::Interactive, 24, 80, false)
+            .expect("attach succeeds");
+        for payload in [b"first\n".as_slice(), b"second\n".as_slice()] {
+            actor.on_output(payload);
         }
-        let done = watch(&h, "FLOOD-DONE").await;
-        h.msg_tx
-            .send(SessionMsg::Stdin(b"FLOOD-DONE\n".to_vec()))
-            .await
-            .expect("actor alive");
-        tokio::time::timeout(std::time::Duration::from_secs(5), done)
-            .await
-            .expect("the flood is processed")
-            .expect("matcher fires");
-        // Never read so far: the capacity-2 channel is full. Keep it full
-        // until teardown has attempted the subscriber fan-out — the feed's
-        // `SessionExit` goes out right after it.
-        h.msg_tx.send(SessionMsg::Kill).await.expect("actor alive");
-        await_session_exit(&mut h).await;
+        assert_eq!(
+            actor.subs[0].tx.capacity(),
+            EXIT_CHANNEL_RESERVE,
+            "the payload queue is full while one terminal slot remains"
+        );
+        actor.deliver_exit_to_subscribers(&EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(7),
+        });
         let mut last = None;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(frame) = r.frames.recv().await {
-                last = Some(frame);
-            }
-        })
-        .await
-        .expect("the subscriber's stream ends");
+        while let Some(frame) = r.frames.recv().await {
+            last = Some(frame);
+        }
         assert!(
-            matches!(last, Some(EventFrame::SessionExit { ref session, .. }) if session == "s1"),
+            matches!(last, Some(EventFrame::SessionExit { ref session, code: Some(7) }) if session == "s1"),
             "the lagged subscriber's last frame is the exit, got {last:?}"
         );
+        drop(harness);
     }
 
     /// `OSC 9` is the agent saying "I need you" — the one signal that
