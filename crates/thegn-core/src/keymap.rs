@@ -156,6 +156,9 @@ impl Chord {
         if key.is_empty() {
             return Err(format!("missing key in {s:?}"));
         }
+        if !is_supported_key(key) {
+            return Err(format!("unknown key name {key:?}"));
+        }
         // A single letter + Shift → the uppercase letter (zellij convention).
         // `leader` is the host's alias for Space (any case), so both fold to
         // one canonical `Space` and `keys validate` sees them as one chord.
@@ -290,6 +293,24 @@ impl Chord {
     pub fn to_hint(&self) -> String {
         self.0.replace(' ', "-")
     }
+}
+
+/// Key names accepted by the native host's `parse_chord` implementation.
+fn is_supported_key(key: &str) -> bool {
+    if key.chars().count() == 1 {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+        return (1..=12).contains(&n);
+    }
+    matches!(
+        lower.as_str(),
+        "space" | "leader" | "enter" | "return" | "escape" | "esc" | "backspace" | "bs"
+            | "tab" | "left" | "leftarrow" | "right" | "rightarrow" | "up" | "uparrow"
+            | "down" | "downarrow" | "delete" | "del" | "insert" | "ins" | "pageup"
+            | "pgup" | "pagedown" | "pgdn" | "home" | "end"
+    )
 }
 
 // ─── The builtin action table ───────────────────────────────────────────────
@@ -821,6 +842,16 @@ pub fn effective_for(
     repo_root: Option<&std::path::Path>,
     slug: Option<&str>,
 ) -> Vec<Resolved> {
+    let layers = cfg.effective_keybinds(repo_root, slug);
+    effective_with_keybind_layers(cfg, &layers)
+}
+
+/// Resolve the core registry using preloaded keybind layers. Host callers use
+/// this to render a consistent snapshot without reading repo overlays per frame.
+pub fn effective_with_keybind_layers(
+    cfg: &Config,
+    layers: &[crate::config::KeybindConfig],
+) -> Vec<Resolved> {
     let mut out: Vec<Resolved> = BUILTINS
         .iter()
         .map(|a| Resolved {
@@ -841,13 +872,13 @@ pub fn effective_for(
     // registry doesn't carry are the host's (it owns ~3× as many actions and
     // validates them itself), so they are skipped here without a warning —
     // warning made every valid host id (`palette`, `open-ci`, …) look broken.
-    for layer in cfg.effective_keybinds(repo_root, slug) {
-        for (id, chord) in &layer {
+    for layer in layers {
+        for (id, chord) in layer {
             let id = canonical_id(id);
             if let Some(r) = out.iter_mut().find(|r| r.id == id) {
                 match Chord::parse_loose(chord) {
                     Ok(c) => r.chords = vec![c],
-                    Err(e) => crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping default")),
+                    Err(e) => crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding")),
                 }
             }
         }
@@ -1194,9 +1225,26 @@ fn find_top_level_keybinds(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let (mut i, mut depth, mut line_start) = (0usize, 0i32, true);
     while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'-') {
+            if let Some(end) = skip_slashdash_node(s, i) {
+                i = end;
+            } else {
+                i += 2;
+            }
+            line_start = false;
+            continue;
+        }
         if let Some(end) = skip_kdl_trivia(b, i) {
             i = end;
             line_start = false;
+            continue;
+        }
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'\n') {
+            i += 2;
+            continue;
+        }
+        if b.get(i..i + 3) == Some(b"\\\r\n") {
+            i += 3;
             continue;
         }
         match b[i] {
@@ -1227,6 +1275,32 @@ fn find_top_level_keybinds(s: &str) -> Option<usize> {
     None
 }
 
+/// Skip a KDL v1 slash-dash node, including a node continued onto later lines.
+fn skip_slashdash_node(s: &str, from: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = from + 2;
+    loop {
+        while matches!(b.get(i), Some(b' ' | b'\t' | b'\r')) {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'\\') && b.get(i + 1) == Some(&b'\n') {
+            i += 2;
+            continue;
+        }
+        if b.get(i..i + 3) == Some(b"\\\r\n") {
+            i += 3;
+            continue;
+        }
+        break;
+    }
+    while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b'{' | b';') {
+        i += 1;
+    }
+    let open = children_open(s, i)?;
+    let close = match_brace(&s[open..])?;
+    Some(open + close + 1)
+}
+
 /// Index of the `{` opening the children block of the node whose name ends at
 /// `from`, skipping arguments, strings and comments on the node's line. `None`
 /// if the node ends (newline or `;`) without a children block.
@@ -1240,6 +1314,8 @@ fn children_open(s: &str, from: usize) -> Option<usize> {
         }
         match b[i] {
             b'{' => return Some(i),
+            b'\\' if b.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\\' if b.get(i..i + 3) == Some(b"\\\r\n") => i += 3,
             b'\n' | b';' | b'}' => return None,
             _ => i += 1,
         }
@@ -1716,6 +1792,22 @@ mod tests {
         assert_eq!(nw.chords[0].to_kdl(), "Alt w");
     }
 
+    #[test]
+    fn invalid_profile_chord_keeps_previous_binding_in_both_resolvers() {
+        let cfg: Config = toml::from_str(
+            "profile = \"work\"\n[keybinds]\nnew-worktree = \"Alt q\"\n\
+             [profiles.work.keybinds]\nnew-worktree = \"Ctrl bogus\"\n",
+        )
+        .unwrap();
+        for actions in [effective(&cfg), effective_for(&cfg, None, None)] {
+            let action = actions
+                .iter()
+                .find(|action| action.id == "new-worktree")
+                .unwrap();
+            assert_eq!(action.chords[0].to_kdl(), "Alt q");
+        }
+    }
+
     /// THE-3388: the registry read only the global `[keybinds]`, so a rebind in
     /// the active profile worked as a key but hints/`keys list`/`keys validate`
     /// still showed the default and missed the conflicts it created.
@@ -1801,6 +1893,20 @@ mod tests {
         assert!(out.contains("tail { z }"), "{out}");
         assert!(!out.contains("bind r#"), "{out}");
         assert!(out.contains(BEGIN));
+    }
+
+    #[test]
+    fn legacy_splice_preserves_slashdash_and_node_continuations() {
+        let generated = format!("{BEGIN}\nkeybinds {{\n}}\n{END}\n");
+        let disabled = "/- \\\nkeybinds { bind x { Quit; } }\n";
+        let out = splice_managed_region(
+            &format!("{disabled}keybinds \\\n{{ bind y {{ Quit; }} }}\ntail {{ z }}\n"),
+            &generated,
+        );
+        assert!(out.contains(disabled), "disabled node must remain intact: {out}");
+        assert!(out.contains("tail { z }"), "following node survives: {out}");
+        assert!(out.contains(BEGIN), "generated region replaces the continued node");
+        assert!(!out.contains("bind y"), "continued keybinds node was replaced");
     }
 
     #[test]

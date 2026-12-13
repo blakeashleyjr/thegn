@@ -106,10 +106,18 @@ fn zone_rank(zone: &str) -> usize {
 /// Every binding the app responds to, for `cfg`. Sorted by zone (in
 /// [`ZONE_ORDER`]), then by id, so both consumers render deterministically.
 pub fn collect(cfg: &Config) -> Vec<Binding> {
+    let layers = cfg.effective_keybinds(None, None);
+    collect_with_layers(cfg, &layers)
+}
+
+pub fn collect_with_layers(
+    cfg: &Config,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<Binding> {
     let mut out = Vec::new();
 
     // 1. The core registry: builtins + [keybinds] overrides + [[actions]].
-    for a in keymap::effective(cfg) {
+    for a in keymap::effective_with_keybind_layers(cfg, layers) {
         out.push(Binding {
             chords: a.chords.iter().map(|c| c.to_hint()).collect(),
             id: a.id.clone(),

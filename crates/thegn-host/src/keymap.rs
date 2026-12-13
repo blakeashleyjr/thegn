@@ -542,6 +542,15 @@ pub fn chord_hint_for_mode(
     id: &str,
     mode: Mode,
 ) -> Option<String> {
+    let layers = cfg.effective_keybinds(None, None);
+    chord_hint_for_mode_with_layers(id, mode, &layers)
+}
+
+pub(crate) fn chord_hint_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Option<String> {
     let canonical_summon = id
         .strip_prefix("summon-workspace-")
         .map(|slot| format!("summon-project-{slot}"));
@@ -555,7 +564,7 @@ pub fn chord_hint_for_mode(
         .and_then(|s| s.default_chords.first().copied())
         .map(str::to_string)
         .or_else(|| summon_default_chord(canonical));
-    for layer in cfg.effective_keybinds(None, None) {
+    for layer in layers {
         if let Some(override_chord) = layer
             .normal
             .get(canonical)
@@ -1179,6 +1188,7 @@ pub struct KeyMap {
     app_context: Option<(Mode, String, bool)>,
     custom_actions: Vec<HostCustomAction>,
     config: thegn_core::config::Config,
+    keybind_layers: Vec<thegn_core::config::KeybindConfig>,
     /// Per-program host-action overlay: `program → [(single chord, Action)]`.
     /// Single-chord only (consulted before the mode matcher, so it stays
     /// stateless and can't desync the sequence matchers). A small Vec rather
@@ -1202,6 +1212,7 @@ impl KeyMap {
             app_context: None,
             custom_actions: Vec::new(),
             config,
+            keybind_layers: Vec::new(),
             program_overlays: std::collections::HashMap::new(),
             program_remaps: std::collections::HashMap::new(),
         }
@@ -1229,6 +1240,15 @@ impl KeyMap {
 
     pub fn config(&self) -> &thegn_core::config::Config {
         &self.config
+    }
+
+    /// Core registry resolved from the same cached layers used by this map.
+    pub fn effective_registry(&self) -> Vec<thegn_core::keymap::Resolved> {
+        thegn_core::keymap::effective_with_keybind_layers(&self.config, &self.keybind_layers)
+    }
+
+    pub(crate) fn keybind_layers(&self) -> &[thegn_core::config::KeybindConfig] {
+        &self.keybind_layers
     }
 
     pub fn insert(&mut self, mode: Mode, chord: &str, action: Action) -> Result<(), String> {
@@ -1944,8 +1964,9 @@ pub fn default_keymap_for(
         apply_override(&mut map, None, &action.name, &action.key, Some(idx));
     }
 
-    for layer in cfg.effective_keybinds(repo_root, slug) {
-        apply_keybind_layer(&mut map, &layer);
+    map.keybind_layers = cfg.effective_keybinds(repo_root, slug);
+    for layer in &map.keybind_layers {
+        apply_keybind_layer(&mut map, layer);
     }
 
     // Per-program host-action overlays: `[program_keybinds.<prog>] action = "Chord"`.

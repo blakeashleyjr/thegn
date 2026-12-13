@@ -1233,7 +1233,7 @@ mod spec {
         // `git worktree add -b` from the TUI, autopilot and `wt new
         // --from-issue`, failing late with a raw git error. Such a hint now
         // falls back to the slugified number.
-        for bad in ["feat..x", "-x", "a b", "x.lock", "@", "x//y"] {
+        for bad in ["feat..x", "-x", "a b", "x.lock", "@", "x//y", "HEAD"] {
             assert_eq!(
                 issue_branch_seed(Some(bad), "ABC-42").unwrap(),
                 "abc-42",
@@ -1247,6 +1247,7 @@ mod spec {
         // than yielding an empty branch name.
         assert!(issue_branch_seed(None, "###").is_err());
         assert!(issue_branch_seed(Some("-bad"), "!!").is_err());
+        assert!(issue_branch_seed(Some("HEAD"), "###").is_err());
     }
 
     #[test]

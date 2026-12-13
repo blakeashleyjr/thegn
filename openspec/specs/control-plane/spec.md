@@ -767,11 +767,22 @@ operations are plain tracker, git, and roster reads/writes).
 - **THEN** both return machine-readable rows from the tracker router and the
   durable roster, without spawning anything
 
+Issue branch hints MUST pass local branch-creation name validation. Invalid
+hints, including `HEAD`, MUST fall back to the slugified issue number. If that
+fallback is also unusable, the operation MUST refuse before creating a branch.
+
 #### Scenario: Creating a worktree from an issue
 
 - **WHEN** a caller with git scope creates a worktree naming an issue id
 - **THEN** the branch derives from the tracker's branch hint (with the naming
   fallback), the worktree is registered, and the issue is linked to it
+
+#### Scenario: An unusable issue branch hint
+
+- **WHEN** a tracker returns a branch hint that cannot be created as a local
+  branch, including the reserved name `HEAD`
+- **THEN** the slugified issue number is used when it is a valid branch name,
+  and the operation is refused when no usable seed exists
 
 #### Scenario: A write without write scope is refused
 
