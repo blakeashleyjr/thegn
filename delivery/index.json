@@ -2032,6 +2032,18 @@
       "delivered_at": "2026-11-25"
     },
     {
+      "change": "linux-metrics-recovery",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3314",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Recover Linux thermal and zram readings and make bounded slice scope selection deterministic."
+    },
+    {
       "change": "make-sidebar-mode-visible",
       "lifecycle": "archived",
       "archive_path": "openspec/changes/archive/2026-10-22-make-sidebar-mode-visible/",

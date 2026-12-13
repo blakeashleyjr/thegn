@@ -175,16 +175,20 @@ struct Reading {
 
 /// One `read_dir` of the slice: every `thegn-*.scope` and `run-*.scope`,
 /// sorted so named scopes come first (and in a stable order), then anonymous.
-/// The cap is applied after sorting, so a slice with more than
-/// `MAX_ENTRIES` scopes drops the same ones every pass.
+/// Selection is stable among the first `MAX_WALKED` entries returned by the
+/// directory walk; entries beyond that bound are not considered.
 fn read_scopes(slice: &Path) -> Vec<Reading> {
     let Ok(dir) = std::fs::read_dir(slice) else {
         return Vec::new();
     };
+    let paths = dir.flatten().take(MAX_WALKED).map(|entry| entry.path());
+    select_scope_paths(paths)
+}
+
+fn select_scope_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Reading> {
     let mut scopes: Vec<(String, bool, PathBuf)> = Vec::new();
-    for entry in dir.flatten().take(MAX_WALKED) {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
         let Some(unit) = name.strip_suffix(".scope") else {
@@ -194,7 +198,7 @@ fn read_scopes(slice: &Path) -> Vec<Reading> {
         if !named && !unit.starts_with("run-") {
             continue;
         }
-        scopes.push((unit.to_string(), named, entry.path()));
+        scopes.push((unit.to_string(), named, path));
     }
     scopes.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     scopes.truncate(MAX_ENTRIES);
@@ -227,7 +231,9 @@ fn usage_usec(cpu_stat: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ENTRIES, MAX_SCOPES, SliceScopes, UNNAMED_SCOPES, usage_usec};
+    use super::{
+        MAX_ENTRIES, MAX_SCOPES, SliceScopes, UNNAMED_SCOPES, select_scope_paths, usage_usec,
+    };
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -348,6 +354,33 @@ mod tests {
             assert_eq!(out[0].unit, UNNAMED_SCOPES);
             assert_eq!(out[0].rss, Some(MAX_ENTRIES as u64));
         }
+    }
+
+    #[test]
+    fn scope_selection_ignores_controls_and_overflow_before_expected_scopes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut paths = Vec::new();
+        for i in MAX_ENTRIES..MAX_ENTRIES + 3 {
+            paths.push(tmp.path().join(format!("run-u{i:04}.scope")));
+        }
+        for i in 0..60 {
+            paths.push(tmp.path().join(format!("control.file{i}")));
+        }
+        for i in 0..MAX_ENTRIES {
+            paths.push(tmp.path().join(format!("run-u{i:04}.scope")));
+        }
+        let selected = select_scope_paths(paths);
+        assert_eq!(selected.len(), MAX_ENTRIES);
+        assert_eq!(
+            selected.first().map(|reading| reading.unit.as_str()),
+            Some("run-u0000")
+        );
+        assert_eq!(
+            selected.last().map(|reading| reading.unit.as_str()),
+            Some("run-u0511")
+        );
+        assert!(!selected.iter().any(|reading| reading.unit == "run-u0512"));
+        assert!(selected.iter().all(|reading| reading.rss.is_none()));
     }
 
     #[test]

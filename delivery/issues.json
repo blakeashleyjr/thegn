@@ -1585,6 +1585,13 @@
       "changes": [
         "the-3072-tab-strip-overflow"
       ]
+    },
+    {
+      "issue": "THE-3314",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "linux-metrics-recovery"
+      ]
     }
   ]
 }

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 struct FakeFs {
     dirs: Vec<PathBuf>,
     files: HashMap<PathBuf, Vec<u8>>,
+    identities: HashMap<PathBuf, (u64, u64)>,
     opens: Vec<PathBuf>,
     read_paths: Vec<PathBuf>,
 }
@@ -17,6 +18,15 @@ impl ThermalFs for FakeFs {
             .filter(|entry| entry.parent() == Some(path))
             .cloned()
             .collect())
+    }
+    fn entry_identity(&mut self, path: &Path) -> io::Result<(u64, u64)> {
+        use std::hash::{Hash, Hasher};
+        if let Some(identity) = self.identities.get(path) {
+            return Ok(*identity);
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        Ok((0, hasher.finish()))
     }
     fn canonical(&mut self, path: &Path) -> io::Result<PathBuf> {
         self.files
@@ -215,7 +225,25 @@ fn hot_added_cooling_device_triggers_rediscovery() {
     put(&mut collector.fs, device.join("max_state"), "4\n");
     put(&mut collector.fs, device.join("cur_state"), "0\n");
     let mut frame = MonitorFrame::default();
+    let zone_temp = root.join("class/thermal/thermal_zone1/temp");
+    put(&mut collector.fs, zone_temp, "96000\n");
+    collector
+        .sample(
+            &TickCtx {
+                tick: 5,
+                now_ms: 5_000,
+            },
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(frame.parts.thermal_zone.zones[1].alarm_events, 1);
+    put(
+        &mut collector.fs,
+        root.join("class/thermal/thermal_zone1/temp"),
+        "62000\n",
+    );
     sample_minute(&mut collector, &mut frame);
+    assert_eq!(frame.parts.thermal_zone.zones[1].alarm_events, 1);
     assert_eq!(
         frame.parts.thermal_zone.cooling[0],
         CoolingAggregate {
@@ -224,6 +252,21 @@ fn hot_added_cooling_device_triggers_rediscovery() {
             total: 2
         }
     );
+}
+
+#[test]
+fn replaced_zone_with_same_name_triggers_rediscovery() {
+    let (fs, root) = fixture();
+    let mut collector = ThermalZoneCollector::with_fs(fs, &root);
+    collector.discover(&Env::default());
+    let zone = root.join("class/thermal/thermal_zone1");
+    collector.fs.identities.insert(zone.clone(), (0, 991));
+    put(&mut collector.fs, zone.join("type"), "iwlwifi\n");
+    put(&mut collector.fs, zone.join("temp"), "41000\n");
+    let mut frame = MonitorFrame::default();
+    sample_minute(&mut collector, &mut frame);
+    assert_eq!(frame.parts.thermal_zone.zones[1].zone_type, "iwlwifi");
+    assert_eq!(frame.parts.thermal_zone.zones[1].temp_c, Some(41.0));
 }
 
 #[test]
