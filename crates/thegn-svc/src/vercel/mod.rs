@@ -895,12 +895,14 @@ impl VercelProvider {
         };
         match self.api().extend(session, ms).await? {
             client::ExtendOutcome::Extended => {
-                if let Some((_, stored)) = self.expiry.lock().unwrap().get_mut(name) {
+                if let Some((current_session, stored)) = self.expiry.lock().unwrap().get_mut(name)
+                    && current_session == session
+                {
                     // Extend from the same base the due check used: a stale
-                    // estimate in the past would stay too early and buy the
-                    // next extension sooner than needed.
+                    // estimate in the past would stay too early, and concurrent
+                    // successful extends must each advance the current estimate.
                     let step = i64::try_from(ms).unwrap_or(i64::MAX);
-                    *stored = est.saturating_add(step);
+                    *stored = (*stored).max(est).saturating_add(step);
                 }
                 Ok(Some(ms))
             }

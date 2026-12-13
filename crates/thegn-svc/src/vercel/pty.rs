@@ -108,15 +108,27 @@ pub(super) fn ws_url_with_token(ticket: &url::Url, token: &str) -> Result<url::U
         url = url::Url::parse(&format!("{scheme}://{rest}"))
             .map_err(|_| anyhow!("vercel: bad interactive url"))?;
     }
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(key, _)| key != "token")
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+    let kept: Vec<&str> = ticket
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|component| {
+            let raw_key = component.split_once('=').map_or(*component, |(key, _)| key);
+            !url::form_urlencoded::parse(format!("{raw_key}=").as_bytes())
+                .next()
+                .is_some_and(|(key, _)| key == "token")
+        })
         .collect();
-    url.set_query(None);
-    url.query_pairs_mut()
-        .extend_pairs(kept)
-        .append_pair("token", token);
+    let mut query = kept.join("&");
+    if !kept.is_empty() {
+        query.push('&');
+    }
+    query.push_str(
+        &url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", token)
+            .finish(),
+    );
+    url.set_query(Some(&query));
     Ok(url)
 }
 
@@ -139,7 +151,10 @@ fn jitter_ms() -> u64 {
 /// `GET /health` until a 2xx, with [`HEALTH_RETRIES`] retries. No auth header:
 /// the sandbox endpoint is not the API authority.
 async fn wait_healthy(url: &url::Url) -> Result<()> {
-    let client = crate::provider::provider_http_client();
+    wait_healthy_with_client(url, crate::provider::provider_http_client()).await
+}
+
+async fn wait_healthy_with_client(url: &url::Url, client: reqwest::Client) -> Result<()> {
     // The last attempt's HTTP status; `None` when it timed out or failed to
     // connect, so an early 503 is not reported after the endpoint went away.
     let mut last_status: Option<u16> = None;
@@ -702,6 +717,14 @@ mod tests {
         assert_eq!(tokens.len(), 1);
     }
 
+    #[test]
+    fn ws_url_preserves_raw_non_token_query_components() {
+        let t =
+            url::Url::parse("https://sb-1.vercel.run/i?flag&route=a%20b&%74oken=old").expect("url");
+        let u = ws_url_with_token(&t, "new").expect("ws");
+        assert_eq!(u.query(), Some("flag&route=a%20b&token=new"));
+    }
+
     /// One 503 followed by attempts that cannot connect reports the endpoint
     /// unreachable, not a stale "unhealthy (http 503)".
     #[tokio::test]
@@ -712,9 +735,16 @@ mod tests {
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.expect("accept");
+            let (mut tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("fixture accept timed out")
+                .expect("accept");
             let mut buf = [0u8; 1024];
-            tcp.read(&mut buf).await.expect("read request");
+            let read = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut buf))
+                .await
+                .expect("fixture request read timed out")
+                .expect("read request");
+            assert!(read > 0, "health client sent no request bytes");
             tcp.write_all(
                 b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
             )
@@ -724,8 +754,15 @@ mod tests {
             // Dropping the listener: every later attempt is refused.
         });
         let url = url::Url::parse(&format!("http://{addr}/health")).expect("url");
-        let error = wait_healthy(&url).await.unwrap_err();
-        server.await.expect("server");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("proxy-free health client");
+        let error = wait_healthy_with_client(&url, client).await.unwrap_err();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server fixture join timed out")
+            .expect("server fixture panicked");
         assert_eq!(
             error.to_string(),
             "vercel: interactive endpoint unreachable"

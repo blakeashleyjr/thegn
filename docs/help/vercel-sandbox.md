@@ -116,6 +116,9 @@ lifetime ceiling both run before terminal resume.
   fails because Vercel has expired its snapshot, thegn leaves the sandbox in
   place at that time; the background reaper can still delete it under its own
   rules.
+- If `createdAt` is absent or nonpositive, the sandbox age is unknown. Terminal
+  resume is allowed, and the lifetime reaper skips enforcement because it
+  cannot establish the sandbox's age.
 - Stopping a session that is already stopped counts as success.
 
 This fetches the bundle into `refs/thegn/pull/<worktree>`; only the lane's own
@@ -139,7 +142,8 @@ branch fast-forwards. See [[sandboxing]].
   timeout. The lifetime ceiling still bounds it. A failed or timed-out check
   is logged at debug level and does not fail the exec. If the extend reports
   the session gone (HTTP 404 or 410), the exec ends with that error, because
-  the command can no longer finish.
+  the command can no longer finish. Other 4xx extend responses stop extending
+  and produce one warning.
 - **Live sentinels.** `test/vercel-live.sh` step `3s` checks that the
   `fleet list --json` response shapes parse, and `7s` does the same for
   `fleet cost --json`. Step `4b` checks the exec exit code. Both sentinels

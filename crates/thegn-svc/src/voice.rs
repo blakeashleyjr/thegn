@@ -632,12 +632,11 @@ mod tests {
     #[test]
     fn failure_detail_tail_cuts_on_a_char_boundary() {
         assert_eq!(failure_detail_tail("short", 512), "short");
-        // 'é' is two bytes: a cut inside it moves forward to the next char.
-        let text = "aé".repeat(400);
+        // The 512-byte cutoff lands on the continuation byte of 'é'.
+        let text = format!("{}é{}", "a".repeat(688), "z".repeat(511));
+        assert!(!text.is_char_boundary(text.len() - 512));
         let tail = failure_detail_tail(&text, 512);
-        assert!(tail.len() <= 512 + 4, "{}", tail.len());
-        assert!(tail.starts_with('…'), "{tail}");
-        assert!(text.ends_with(tail.trim_start_matches('…')));
+        assert_eq!(tail, format!("…{}", "z".repeat(511)));
     }
 
     #[test]
