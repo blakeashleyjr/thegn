@@ -143,11 +143,10 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
     match loc.git_text(&[
         "symbolic-ref",
         "--quiet",
-        "--short",
         "refs/remotes/origin/HEAD",
     ]) {
         Ok(ref_name) if !ref_name.is_empty() => {
-            return match ref_name.strip_prefix("origin/") {
+            return match ref_name.strip_prefix("refs/remotes/origin/") {
                 Some(branch) => remote_default_base(loc, branch, &ref_name),
                 None => Ok(ref_name),
             };
@@ -163,7 +162,7 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
             "--quiet",
             &format!("refs/heads/{branch}"),
         ]) {
-            Ok(_) => return Ok(branch.to_string()),
+            Ok(_) => return Ok(format!("refs/heads/{branch}")),
             Err(error) if git_exit_is_one(&error) => {}
             Err(error) => {
                 return Err(format!(
@@ -183,7 +182,7 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
 /// is the user's own and stays the base.
 fn remote_default_base(loc: &GitLoc, branch: &str, remote_ref: &str) -> Result<String, String> {
     let local = format!("refs/heads/{branch}");
-    let remote = format!("refs/remotes/{remote_ref}");
+    let remote = remote_ref;
     match loc.git_text(&["show-ref", "--verify", "--quiet", &local]) {
         Ok(_) => {}
         Err(error) if git_exit_is_one(&error) => return Ok(remote_ref.to_string()),
@@ -195,15 +194,15 @@ fn remote_default_base(loc: &GitLoc, branch: &str, remote_ref: &str) -> Result<S
     }
     // A dangling origin/HEAD (its remote-tracking ref pruned) is no reason to
     // fail the diff: the local branch is still a valid base.
-    match loc.git_text(&["show-ref", "--verify", "--quiet", &remote]) {
+    match loc.git_text(&["show-ref", "--verify", "--quiet", remote]) {
         Ok(_) => {}
-        Err(error) if git_exit_is_one(&error) => return Ok(branch.to_string()),
+        Err(error) if git_exit_is_one(&error) => return Ok(local),
         Err(error) => return Err(format!("could not check '{remote_ref}': {error}")),
     }
-    match loc.git_text(&["merge-base", "--is-ancestor", &local, &remote]) {
+    match loc.git_text(&["merge-base", "--is-ancestor", &local, remote]) {
         Ok(_) => {}
         // Diverged or ahead: keep the local branch.
-        Err(error) if git_exit_is_one(&error) => return Ok(branch.to_string()),
+        Err(error) if git_exit_is_one(&error) => return Ok(local),
         Err(error) => {
             return Err(format!(
                 "could not compare '{branch}' with '{remote_ref}': {error}"
@@ -211,11 +210,11 @@ fn remote_default_base(loc: &GitLoc, branch: &str, remote_ref: &str) -> Result<S
         }
     }
     let oids = loc
-        .git_text(&["rev-parse", &local, &remote])
+        .git_text(&["rev-parse", &local, remote])
         .map_err(|error| format!("could not resolve default branch '{branch}': {error}"))?;
     let mut lines = oids.lines();
     if lines.next() == lines.next() {
-        Ok(branch.to_string())
+        Ok(local)
     } else {
         Ok(remote_ref.to_string())
     }
@@ -380,7 +379,7 @@ mod tests {
             git(repo.path(), &["commit", "-q", "-m", "initial"]);
             assert_eq!(
                 default_branch_checked(&GitLoc::Local(repo.path().to_path_buf())).unwrap(),
-                branch
+                format!("refs/heads/{branch}")
             );
         }
     }
@@ -422,7 +421,7 @@ mod tests {
         git(repo.path(), &["checkout", "-q", "--detach"]);
         assert_eq!(
             default_branch_checked(&GitLoc::Local(repo.path().to_path_buf())).unwrap(),
-            "main"
+            "refs/heads/main"
         );
     }
 
@@ -476,9 +475,41 @@ mod tests {
         git(&clone, &["branch", "-q", "-D", "main"]);
         let loc = GitLoc::Local(clone.clone());
         let base = default_branch_checked(&loc).unwrap();
-        assert_eq!(base, "origin/main");
+        assert_eq!(base, "refs/remotes/origin/main");
         // The base must resolve: before the fix this was "unknown base ref 'main'".
         resolve_target(&loc, &base).expect("origin/main resolves as a base");
+    }
+
+    #[test]
+    fn resolved_default_branch_is_not_shadowed_by_a_same_named_tag() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let upstream = scratch.path().join("upstream");
+        let clone = scratch.path().join("clone");
+        std::fs::create_dir(&upstream).expect("upstream dir");
+        committed_repo(&upstream);
+        git(&upstream, &["tag", "main"]);
+        std::fs::write(upstream.join("fixture"), "current default\n")
+            .expect("advance default branch");
+        git(&upstream, &["commit", "-q", "-am", "current default"]);
+        git(
+            scratch.path(),
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().expect("utf-8 path"),
+                clone.to_str().expect("utf-8 path"),
+            ],
+        );
+
+        let loc = GitLoc::Local(clone);
+        let base = default_branch_checked(&loc).expect("default branch resolves");
+        assert_eq!(base, "refs/heads/main");
+        let target = resolve_target(&loc, &base).expect("qualified branch resolves");
+        let branch_oid = loc
+            .git_text(&["rev-parse", "refs/heads/main"])
+            .expect("read current branch oid");
+
+        assert_eq!(target, branch_oid);
     }
 
     #[test]
@@ -487,20 +518,20 @@ mod tests {
         let (upstream, clone) = cloned_repo(scratch.path());
         let loc = GitLoc::Local(clone.clone());
         // Level with origin: the local branch stays the base.
-        assert_eq!(default_branch_checked(&loc).unwrap(), "main");
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
 
         std::fs::write(upstream.join("fixture"), "second\n").expect("advance upstream");
         git(&upstream, &["commit", "-q", "-am", "second"]);
         git(&clone, &["fetch", "-q", "origin"]);
         // Local main is now strictly behind origin/main: a stale branch point.
-        assert_eq!(default_branch_checked(&loc).unwrap(), "origin/main");
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/remotes/origin/main");
 
         // Local main ahead of (diverged from) origin/main is the user's own.
         git(&clone, &["checkout", "-q", "main"]);
         std::fs::write(clone.join("local"), "mine\n").expect("local change");
         git(&clone, &["add", "local"]);
         git(&clone, &["commit", "-q", "-m", "local"]);
-        assert_eq!(default_branch_checked(&loc).unwrap(), "main");
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
     }
 
     #[test]

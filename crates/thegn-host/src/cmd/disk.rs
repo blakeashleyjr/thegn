@@ -539,6 +539,15 @@ fn verified_reclaim_target(
             "lane is no longer a direct child of this target/lanes".into(),
         ));
     }
+    let kind = lane_kind(lane);
+    let usage = disk::measure_tree(lane);
+    let (activity, evidence) = lane_activity(lane, kind, usage.newest_mtime, now);
+    if activity == "building" || activity == "active" {
+        return Err(("held", format!("{evidence}; a build may be running")));
+    }
+    if usage.newest_mtime > row.newest_mtime {
+        return Err(("held", "lane was written after the report".into()));
+    }
     let identity =
         lane_identity(lane).map_err(|error| unknown(format!("lane is unreadable: {error}")))?;
     let Some(reported) = row.identity.as_ref() else {
@@ -551,7 +560,6 @@ fn verified_reclaim_target(
             "lane directory identity changed after the report".into(),
         ));
     }
-    let kind = lane_kind(lane);
     if kind.label() != row.kind {
         return Err(unknown(format!(
             "lane kind changed after the report ({} -> {})",
@@ -563,10 +571,9 @@ fn verified_reclaim_target(
     if owner != row.owner || branch != row.branch {
         return Err(unknown("lane ownership changed after the report".into()));
     }
-    // Activity last of the evidence checks, and immediately before the removal:
-    // the Cargo lock probe is the only guard that can see a build starting.
-    let usage = disk::measure_tree(lane);
-    let (activity, evidence) = lane_activity(lane, kind, usage.newest_mtime, now);
+    // The activity probe runs before identity/content checks so positive
+    // activity wins over ambiguous changes. Locks acquired below close the race
+    // with a build starting after that probe.
     let bare = bare_owner_proof(lane, kind, now, live_worktrees);
     let (eligibility, reason) = lane_verdict(
         kind,
@@ -587,12 +594,13 @@ fn verified_reclaim_target(
         ));
     };
     let build_bytes = lane_build_bytes(kind, &usage);
-    if usage.newest_mtime != row.newest_mtime {
-        // A write since the report is fresh activity: a build may own the lane.
-        return Err(("held", "lane was written after the report".into()));
-    }
     if usage.total_bytes != row.bytes || build_bytes != row.build_bytes {
         return Err(unknown("lane contents changed after the report".into()));
+    }
+    if usage.newest_mtime < row.newest_mtime {
+        return Err(unknown(
+            "newest artifact changed after the report without evidence of a write".into(),
+        ));
     }
     // Hold every Cargo lock across the removal, so a build that starts now
     // blocks on the lock instead of building into a half-deleted tree.
@@ -1446,6 +1454,34 @@ mod lane_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn removal_and_skip_with_same_lossy_spelling_are_accounted_separately() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let eligible = root.join("a\u{FFFD}");
+        checkout_lane(&eligible, "branch");
+        let untouched = root.join(std::ffi::OsStr::from_bytes(b"a\xff"));
+        checkout_lane(&untouched, "branch");
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        assert_eq!(report.lanes.len(), 2);
+        assert!(report.lanes.iter().all(|lane| lane.lane == "a\u{FFFD}"));
+        assert!(report.lanes.iter().all(|lane| lane.eligibility == "eligible"));
+
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
+
+        assert_eq!(applied.removed.len(), 1, "{:?}", applied.removed);
+        assert_eq!(applied.skipped.len(), 1, "{:?}", applied.skipped);
+        assert_eq!(applied.skipped[0].lane, "a\u{FFFD}");
+        assert_eq!(applied.skipped[0].eligibility, "unknown");
+        assert!(eligible.join("Cargo.toml").is_file());
+        assert!(!eligible.join("target").exists());
+        assert!(untouched.join("target/debug/artifact.bin").is_file());
+    }
+
     #[test]
     fn apply_retries_the_remaining_lane_after_a_partial_cleanup() {
         let (_temp, root, old) = two_idle_lanes();
@@ -1694,6 +1730,62 @@ mod lane_tests {
         );
         assert!(applied.reclaimed_bytes > 0);
         assert!(!lane.exists());
+    }
+
+    #[test]
+    fn a_new_top_level_file_in_a_bare_lane_is_held_during_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        let creator = temp.path().join("deleted-worktree");
+        write_marker(&lane, &creator, 1);
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
+        let report = report_for_with_worktrees(&root, now, &worktrees);
+        assert_eq!(row(&report.lanes, "bare").eligibility, "eligible");
+
+        fs::write(lane.join("new-output.json"), b"fresh build output").unwrap();
+        let applied = apply_lane_plan(&root, &report, now + 1, &worktrees);
+
+        assert!(applied.removed.is_empty(), "{:?}", applied.removed);
+        let skipped = applied
+            .skipped
+            .iter()
+            .find(|skip| skip.lane == "bare")
+            .expect("bare lane is reported as skipped");
+        assert_eq!(skipped.eligibility, "held");
+        assert!(lane.join("new-output.json").is_file());
+    }
+
+    #[test]
+    fn deleting_the_newest_old_artifact_is_ambiguous_not_activity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = root.join("checkout");
+        checkout_lane(&lane, "branch");
+        let older = lane.join("target/debug/older.bin");
+        fs::write(&older, b"older").unwrap();
+        let newest = lane.join("target/debug/newest.bin");
+        fs::write(&newest, b"newest").unwrap();
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        assert_eq!(row(&report.lanes, "checkout").eligibility, "eligible");
+
+        fs::remove_file(newest).unwrap();
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
+
+        assert!(applied.removed.is_empty(), "{:?}", applied.removed);
+        let skipped = applied
+            .skipped
+            .iter()
+            .find(|skip| skip.lane == "checkout")
+            .expect("checkout lane is reported as skipped");
+        assert_eq!(skipped.eligibility, "unknown");
+        assert!(older.is_file());
     }
 
     #[test]
