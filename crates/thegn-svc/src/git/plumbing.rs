@@ -77,14 +77,19 @@ fn fenced<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
 /// Run git capturing the raw exit code plus both streams. `merge-tree` exits 1
 /// on conflicts and `update-ref` exits 1 on a CAS mismatch — both are normal
 /// outcomes, not errors, so the shared [`run`]/[`run_w`] helpers (which bail on
-/// any non-zero status) can't express them.
+/// any non-zero status) can't express them. Stdout is decoded strictly: a
+/// non-UTF-8 byte is an error, never a lossy substitution.
 fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String, String)> {
     if let Some(b) = crate::bridge::for_loc(loc) {
         let mut argv: Vec<String> = vec!["git".into(), "-C".into(), loc.path()];
         argv.extend(args.iter().map(|s| s.to_string()));
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let r = b.exec(&refs, None, &[])?;
-        return Ok((r.exit, r.stdout, r.stderr));
+        return Ok((
+            r.exit,
+            super::decode_strict(r.stdout_bytes()?, args)?,
+            r.stderr,
+        ));
     }
     // Bound the local path so a ref lock held by a crashed process or a hung
     // NFS mount can't hang the merge-queue fold actor forever (merge-tree /
@@ -93,9 +98,12 @@ fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String, String)> {
     // spawn failure or timeout, never on a non-zero exit.
     let out = super::output_bounded(loc.git_command(&fenced(loc, args)), args)
         .with_context(|| format!("git {}", args.join(" ")))?;
+    // Stdout is data (conflicted paths, object ids): decode it strictly so a
+    // non-UTF-8 path errors instead of becoming a U+FFFD string that names a
+    // different file. Stderr is diagnostic text only and may stay lossy.
     Ok((
         out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
+        super::decode_strict(out.stdout, args)?,
         String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
 }
@@ -441,7 +449,9 @@ pub trait PlumbingOps: GitBackend {
         let (base_excl, tip) = (op::revision(base_excl)?, op::revision(tip)?);
         let fmt = "%H%x00%P%x00%an%x00%ae%x00%aI%x00%B";
         let range = format!("{base_excl}..{tip}");
-        let out = run(
+        // Strict decode: a lossy read would replay a non-UTF-8 author name
+        // with U+FFFD substitutions on a rebase land, rewriting history.
+        let out = super::run_text_strict(
             loc,
             &["log", "--reverse", "-z", &format!("--format={fmt}"), &range],
         )?;
@@ -536,6 +546,18 @@ pub trait PlumbingOps: GitBackend {
             Err(error) => {
                 // The transaction error itself is locale-dependent; classify
                 // only by exact ref reads and fail closed otherwise.
+                let target_read = run_status(loc, &["rev-parse", "--verify", "--quiet", target]);
+                // A target already at `new` is ambiguous: the read timeout may
+                // have killed `update-ref --stdin` after it committed our own
+                // update. Reporting that as a lost race (or a moved source,
+                // whose verify already passed) would re-fold over a land that
+                // succeeded, so fail closed instead.
+                if matches!(&target_read, Ok((0, actual, _)) if actual.trim() == new) {
+                    return Ok(CasOutcome::Other(format!(
+                        "{target} is already at the new value {new} after a failed transaction; \
+                         the update may have committed ({error:#})"
+                    )));
+                }
                 for (name, expected) in sources {
                     let name = op::revision(name)?;
                     let expected = op::revision(expected)?;
@@ -556,7 +578,7 @@ pub trait PlumbingOps: GitBackend {
                         _ => {}
                     }
                 }
-                match run_status(loc, &["rev-parse", "--verify", "--quiet", target]) {
+                match target_read {
                     Ok((0, actual, _)) if is_object_id(actual.trim()) && actual.trim() != old => {
                         Ok(CasOutcome::Moved {
                             actual: actual.trim().to_owned(),
@@ -1276,6 +1298,100 @@ mod tests {
             }
         );
         assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_before);
+    }
+
+    #[test]
+    fn fenced_update_ref_with_target_already_at_new_fails_closed_not_moved() {
+        // A read timeout can kill `update-ref --stdin` after it committed; the
+        // re-read then finds the target at our own `new`. That must not read
+        // as a lost race (`Moved`), which would re-fold over a landed update.
+        let repo = TestRepo::new("plumb-fence-landed");
+        ident(&repo.dir);
+        repo.commit_file("base", "base\n", "base");
+        let loc = repo.loc();
+        let target_old = repo.head();
+        git_in(&repo.dir, &["branch", "source"]);
+        let source = repo.out(&["rev-parse", "refs/heads/source"]);
+        repo.commit_file("target", "next\n", "target next");
+        let target_new = repo.head();
+        // main is already at `new`, so the `update new old` verify fails just
+        // like the post-commit re-read of a timed-out transaction would see.
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_new);
+
+        let outcome = CliGit
+            .update_ref_cas_with_sources(
+                &loc,
+                "refs/heads/main",
+                &target_new,
+                &target_old,
+                &[("refs/heads/source".into(), source)],
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, CasOutcome::Other(_)),
+            "target at new must be ambiguous, got {outcome:?}"
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_new);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_tree_refuses_a_non_utf8_conflicted_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = TestRepo::new("plumb-conflict-non-utf8");
+        ident(&repo.dir);
+        let name = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
+        let path = repo.dir.join(name);
+        std::fs::write(&path, "base\n").unwrap();
+        git_in(&repo.dir, &["add", "-A"]);
+        git_in(&repo.dir, &["commit", "-q", "-m", "c0"]);
+        let loc = repo.loc();
+
+        git_in(&repo.dir, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(&path, "feat\n").unwrap();
+        git_in(&repo.dir, &["commit", "-q", "-am", "feat edit"]);
+        let feat = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        std::fs::write(&path, "main\n").unwrap();
+        git_in(&repo.dir, &["commit", "-q", "-am", "main edit"]);
+        let main = repo.head();
+
+        match CliGit.merge_tree(&loc, &main, &feat) {
+            Err(e) => assert!(format!("{e:#}").contains("not valid UTF-8"), "{e:#}"),
+            Ok(other) => panic!("non-UTF-8 conflict path must not decode lossily: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commits_refuses_a_non_utf8_author_name() {
+        use std::io::Write as _;
+        let repo = TestRepo::new("plumb-commits-non-utf8");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        let base = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        // `git commit` re-encodes a Latin-1 author into UTF-8, so write the
+        // raw object: an author header holding a lone 0xE9 byte.
+        let mut object = format!("tree {tree}\nparent {base}\nauthor Jos").into_bytes();
+        object.extend_from_slice(b"\xe9 Author <author@example.test> 1700000000 +0000\n");
+        object
+            .extend_from_slice(b"committer C <c@example.test> 1700000000 +0000\n\nlatin1 author\n");
+        let mut child = thegn_core::util::git_cmd(&repo.dir)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&object).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let tip = String::from_utf8(output.stdout).unwrap().trim().to_string();
+
+        match CliGit.commits(&repo.loc(), &base, &tip) {
+            Err(e) => assert!(format!("{e:#}").contains("not valid UTF-8"), "{e:#}"),
+            Ok(commits) => panic!("non-UTF-8 author must not decode lossily: {commits:?}"),
+        }
     }
 
     #[test]
