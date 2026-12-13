@@ -52,9 +52,7 @@ use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use clap_complete::env::CompleteEnv;
 
 use thegn_core::completion::sources::CompletionSource as _;
-use thegn_core::completion::{
-    CATALOG, Candidate, Deadline, SourceKind, candidate, profile_from_completion_argv, sources,
-};
+use thegn_core::completion::{CATALOG, Candidate, Deadline, SourceKind, candidate, sources};
 use thegn_core::config::Config;
 
 /// Print registration for the invoked executable alias, without loading configuration.
@@ -142,7 +140,12 @@ pub fn maybe_complete() {
         // Reroot for `thegn --profile work …` BEFORE any source resolves a
         // path, so completing under a profile reads that profile's DB and
         // config overlay.
-        match thegn_core::profile::reroot(profile_from_completion_argv(&lossy_argv())) {
+        let current_word = std::env::var("_CLAP_COMPLETE_INDEX")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
+        match thegn_core::profile::reroot(
+            profile_for_completion(&lossy_argv(), current_word).as_deref(),
+        ) {
             Ok(()) => serve(),
             // A completion request must stay an empty successful response on
             // selector refusal; it must never fall through into normal launch.
@@ -152,6 +155,28 @@ pub fn maybe_complete() {
         Ok(_served) => std::process::exit(0),
         Err(_panic) => std::process::exit(0),
     }
+}
+
+/// Omit `--profile` when its value is the word currently being completed.
+/// Otherwise startup reroots into the partial selector before the profile
+/// source can list the existing sibling roots.
+fn profile_for_completion(argv: &[String], current_word: Option<usize>) -> Option<String> {
+    let mut words = argv.to_vec();
+    if let (Some(separator), Some(index)) =
+        (words.iter().position(|word| word == "--"), current_word)
+    {
+        let current = separator.saturating_add(1).saturating_add(index);
+        if let Some(word) = words.get(current).cloned() {
+            if word.starts_with("--profile=") {
+                words.remove(current);
+            } else if current > separator + 1
+                && words.get(current - 1).is_some_and(|v| v == "--profile")
+            {
+                words.drain(current - 1..=current);
+            }
+        }
+    }
+    thegn_core::completion::profile_from_completion_argv(&words).map(str::to_owned)
 }
 
 /// This process's argv as `String`s, lossily.
@@ -401,6 +426,21 @@ mod tests {
         let name = bin_name();
         assert!(!name.is_empty());
         assert!(!name.contains('/'));
+    }
+
+    #[test]
+    fn profile_value_under_cursor_does_not_reroot_completion() {
+        let argv = ["thegn", "--", "thegn", "--profile", "wo"].map(str::to_owned);
+        assert_eq!(profile_for_completion(&argv, Some(2)), None);
+
+        let argv = ["thegn", "--", "thegn", "--profile=wo"].map(str::to_owned);
+        assert_eq!(profile_for_completion(&argv, Some(1)), None);
+
+        let argv = ["thegn", "--", "thegn", "--profile", "work", "wt"].map(str::to_owned);
+        assert_eq!(
+            profile_for_completion(&argv, Some(3)).as_deref(),
+            Some("work")
+        );
     }
 
     // ── the decorated tree ───────────────────────────────────────────────────
