@@ -178,13 +178,22 @@ pub(crate) fn dispatch_drawer_command(
         thegn_core::file_manager::DrawerCmd::Editor(path) => {
             // Open the manager's hovered file in a fresh center editor tab (via
             // the editor seam), reusing the same invocation every panel open
-            // path uses. The drawer stays live.
+            // path uses. The drawer stays live. The editor seam builds a shell
+            // line from a `&str`, so a non-UTF-8 name is refused with a log
+            // line rather than opened under a lossily-renamed path.
+            let Some(path) = path.to_str() else {
+                tracing::warn!(
+                    target: "thegn::drawer",
+                    "drawer asked to open a non-UTF-8 path {path:?}; the editor seam cannot launch it"
+                );
+                return;
+            };
             let cwd = crate::run::active_cwd(session);
             if crate::panel_util::open_editor(
                 session,
                 panes,
                 cfg,
-                &path,
+                path,
                 None,
                 cwd.as_deref(),
                 center,

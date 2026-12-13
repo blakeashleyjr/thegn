@@ -185,6 +185,10 @@ impl FileManager for Yazi {
     fn control(&self, bytes: &[u8]) -> Option<DrawerCmd> {
         super::scan_drawer_control(bytes)
     }
+
+    fn controls(&self, bytes: &[u8]) -> Vec<DrawerCmd> {
+        super::scan_drawer_controls(bytes)
+    }
 }
 
 /// The file manager the drawer runs: an explicit `[drawer] command`, else the
@@ -392,6 +396,18 @@ mod tests {
         c.drawer.command = command.into();
         c.drawer.config_home = config_home.into();
         c
+    }
+
+    #[test]
+    fn drawer_editor_plugin_versions_payloads_and_escapes_literal_percent() {
+        let plugin = DRAWER_PLUGINS
+            .iter()
+            .find(|(name, _)| *name == "tg-drawer-editor.yazi")
+            .map(|(_, source)| *source)
+            .expect("drawer editor plugin is bundled");
+        assert!(plugin.contains("editor;v1;"));
+        assert!(plugin.contains("[^%w%-%._~/]"));
+        assert!(plugin.contains("string.format(\"%%%02X\", c:byte())"));
     }
 
     fn tmpdir() -> PathBuf {
