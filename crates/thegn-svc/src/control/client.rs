@@ -665,17 +665,25 @@ fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
 
 impl ControlClient {
     pub fn new(addr: ControlAddr) -> Self {
-        let http_client = matches!(&addr, ControlAddr::HttpOrigin { .. }).then(build_http_client);
+        let limits = ControlLimits::default();
+        let http_client = matches!(&addr, ControlAddr::HttpOrigin { .. })
+            .then(|| build_http_client(limits.connect_timeout));
         Self {
             addr,
             http_client,
-            limits: ControlLimits::default(),
+            limits,
         }
     }
 
     /// Override the request bounds (tests, or callers with a tighter budget).
+    ///
+    /// For [`ControlAddr::HttpOrigin`] the HTTP transport is rebuilt when the
+    /// connect timeout changes, because reqwest fixes it at build time.
     #[must_use]
     pub fn with_limits(mut self, limits: ControlLimits) -> Self {
+        if self.http_client.is_some() && limits.connect_timeout != self.limits.connect_timeout {
+            self.http_client = Some(build_http_client(limits.connect_timeout));
+        }
         self.limits = limits;
         self
     }
@@ -805,7 +813,12 @@ impl ControlClient {
             }
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { endpoint, .. } => {
-                let stream = iroh_control_stream(endpoint, connect).await?;
+                // Bind, QUIC connect and the first bidirectional stream all
+                // sit under the connect bound, even for an unbounded wait.
+                let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
+                    iroh_control_stream(endpoint, connect).await
+                })
+                .await?;
                 send_request(stream, method, path, self.token(), body, connect, max).await
             }
         }
@@ -1247,7 +1260,7 @@ impl ControlClient {
             .await?;
         v.get("id")
             .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("malformed notify reply: {v}"))
+            .ok_or_else(|| anyhow!("malformed notify reply: missing integer `id`"))
     }
 
     /// `GET /v1/automations` — the automation rules.
@@ -1379,7 +1392,10 @@ impl ControlClient {
         if value.get("queued").and_then(Value::as_bool) == Some(true) {
             Ok(())
         } else {
-            Err(anyhow!("malformed editor-open reply: {value}"))
+            // Never echo the reply: it is peer-controlled and unbounded.
+            Err(anyhow!(
+                "malformed editor-open reply: `queued` was not true"
+            ))
         }
     }
 
@@ -2459,10 +2475,12 @@ fn websocket_url(origin: &str, path: &str) -> Result<String> {
 /// request. There is deliberately no fallback: `reqwest::Client::new()` would
 /// restore the default redirect policy and violate the control transport
 /// contract.
-fn build_http_client() -> std::result::Result<reqwest::Client, ControlTransportError> {
+fn build_http_client(
+    connect_timeout: Duration,
+) -> std::result::Result<reqwest::Client, ControlTransportError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .connect_timeout(connect_timeout)
         .build()
         .map_err(|error| {
             tracing::warn!(
@@ -4936,6 +4954,141 @@ mod tests {
             panic!("stalled upgrade must fail");
         };
         assert_eq!(bound_of(&err), Some(ControlBoundError::ConnectTimeout));
+    }
+
+    /// A loopback listener whose accept queue is full, so the next TCP
+    /// connect stalls in SYN retransmission instead of completing.
+    async fn saturated_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => held.push(stream),
+                _ => return (listener, held),
+            }
+        }
+        panic!("loopback accept queue never filled");
+    }
+
+    #[tokio::test]
+    async fn http_origin_unary_honours_configured_connect_timeout() {
+        let (listener, _held) = saturated_listener().await;
+        let addr = listener.local_addr().unwrap();
+        let mut limits = tiny_limits();
+        limits.request_timeout = Duration::from_secs(3);
+        let client = clients(addr)[1].clone().with_limits(limits);
+        let err = client.health().await.unwrap_err();
+        assert_eq!(
+            bound_of(&err),
+            Some(ControlBoundError::ConnectTimeout),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[tokio::test]
+    async fn iroh_unary_stream_setup_is_under_the_connect_bound() {
+        use iroh::endpoint::presets::Minimal;
+        use iroh::endpoint::{QuicTransportConfig, RelayMode, VarInt};
+
+        // A peer that completes the QUIC handshake but grants no
+        // bidirectional stream credit, so `open_bi` can never finish.
+        let server = iroh::Endpoint::builder(Minimal)
+            .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(VarInt::from_u32(0))
+                    .build(),
+            )
+            .bind()
+            .await
+            .unwrap();
+        let address = crate::control::iroh::direct_address(&server).unwrap();
+        let accept = server.clone();
+        let _peer = AbortOnDrop(tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = accept.accept().await {
+                if let Ok(connection) = incoming.await {
+                    held.push(connection);
+                }
+            }
+        }));
+
+        let client = ControlClient::new(ControlAddr::Iroh {
+            endpoint: address,
+            token: "t".into(),
+        })
+        .with_limits(tiny_limits());
+        // `Deadline::Unbounded` is the `wait(session, cond, None)` budget.
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.request_with("GET", "/v1/health", None, Deadline::Unbounded),
+        )
+        .await
+        .expect("an unbounded request must still fail at the connect bound");
+        let err = result.unwrap_err();
+        assert_eq!(
+            bound_of(&err),
+            Some(ControlBoundError::ConnectTimeout),
+            "unexpected error: {err:#}"
+        );
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_success_replies_never_echo_the_peer_body() {
+        use tokio::io::AsyncWriteExt;
+        const MARKER: &str = "peer-controlled-reply-marker";
+        for editor in [false, true] {
+            let addr = raw_server(|mut stream| async move {
+                let body = format!("{{\"unexpected\":\"{MARKER}\"}}");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            })
+            .await;
+            let client = clients(addr)[0].clone();
+            let err = if editor {
+                client
+                    .open_editor(&EditorOpenRequest {
+                        worktree: "/srv/worktree".into(),
+                        path: None,
+                        line: None,
+                        col: None,
+                    })
+                    .await
+                    .unwrap_err()
+            } else {
+                client
+                    .notify_push(&super::super::PushedNote {
+                        title: "t".into(),
+                        body: String::new(),
+                        urgency: None,
+                        source: None,
+                        automation_origin: None,
+                    })
+                    .await
+                    .unwrap_err()
+            };
+            let shown = format!("{err:#} {err:?}");
+            assert!(
+                !shown.contains(MARKER),
+                "malformed reply leaked the peer body: {shown}"
+            );
+        }
     }
 
     #[test]
