@@ -2111,8 +2111,10 @@ command = "git diff"
 #                              #   running slots and held .cargo-lock profiles
 #                              #   are skipped. 0 = immediately beyond those two.
 # reclaim_on_low_disk = true   # under real disk pressure evict least-recently-touched
-#                              #   target/ dirs until free space is back above
-#                              #   [stats] disk_free_warn. Engages only at/below
+#                              #   target/ dirs until the planned free-space
+#                              #   target of [stats] disk_free_warn plus 5 percentage
+#                              #   is reached, bounded by eligible candidates.
+#                              #   Engages only at/below
 #                              #   [stats] disk_free_critical, so it is silent on a roomy
 #                              #   disk. Unlike idle_clean_days it does NOT exempt
 #                              #   uncommitted work, but it still skips the active worktree,

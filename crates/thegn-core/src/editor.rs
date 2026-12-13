@@ -129,10 +129,20 @@ impl EditorTarget {
 
     /// Compatibility for callers that have not yet supplied a worktree. This
     /// is intentionally private: only [`OpenRequest`] can bypass target policy.
+    ///
+    /// Legacy paths skip worktree validation and reach programs as a bare
+    /// argument, so a relative path that starts with `-` (`-c:!cmd`,
+    /// `--cmd=...`) is anchored with `./`: quoting stops shell injection but
+    /// not option injection into vim, nano or code.
     fn legacy(req: &OpenRequest<'_>) -> Self {
+        let file = if req.path.starts_with('-') {
+            PathBuf::from(format!("./{}", req.path))
+        } else {
+            PathBuf::from(req.path)
+        };
         Self {
             worktree: PathBuf::new(),
-            file: Some(PathBuf::from(req.path)),
+            file: Some(file),
             line: req.line,
             col: req.col,
         }
@@ -703,6 +713,33 @@ mod tests {
         assert_eq!(
             launch_line("code", &req(None)).placement,
             Placement::External
+        );
+    }
+
+    #[test]
+    fn legacy_dash_leading_path_is_not_read_as_an_option() {
+        let dashed = |path| OpenRequest {
+            path,
+            line: Some(3),
+            col: None,
+        };
+        assert_eq!(
+            launch_line("vim", &dashed("-c:!touch x")).command,
+            "vim +3 './-c:!touch x'"
+        );
+        assert_eq!(
+            launch_line("code", &dashed("--cmd=evil")).command,
+            "code -g ./--cmd=evil:3"
+        );
+        assert_eq!(launch_line("nano", &dashed("-x")).command, "nano +3 ./-x");
+        // Ordinary relative and absolute paths are untouched.
+        assert_eq!(
+            launch_line("vim", &dashed("src/-x.rs")).command,
+            "vim +3 src/-x.rs"
+        );
+        assert_eq!(
+            launch_line("vim", &dashed("/tmp/-x")).command,
+            "vim +3 /tmp/-x"
         );
     }
 
