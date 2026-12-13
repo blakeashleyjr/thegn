@@ -213,8 +213,8 @@ impl HostCapacity {
         let spec = self.spec?;
         let pct = |p: u32| if p == 0 { 100 } else { p } as u64;
         Some((
-            u64::from(spec.cpu_milli) * pct(self.overcommit_cpu_pct) / 100,
-            spec.mem_mb * pct(self.overcommit_mem_pct) / 100,
+            u64::from(spec.cpu_milli).saturating_mul(pct(self.overcommit_cpu_pct)) / 100,
+            spec.mem_mb.saturating_mul(pct(self.overcommit_mem_pct)) / 100,
         ))
     }
 }
@@ -404,6 +404,27 @@ mod tests {
     fn zero_overcommit_pct_reads_as_100() {
         let z = cap(Some((1000, 1024)), 0, 0, (0, 0, 0));
         assert_eq!(z.ceilings(), Some((1000, 1024)));
+    }
+
+    #[test]
+    fn extreme_spec_times_overcommit_saturates_instead_of_overflowing() {
+        // u64::MAX mb × a wrapped-negative pct used to overflow (debug
+        // panic, release wrap to a tiny ceiling).
+        let huge = HostCapacity {
+            ownership: HostOwnership::Managed,
+            spec: Some(HostSpec {
+                cpu_milli: u32::MAX,
+                mem_mb: u64::MAX,
+            }),
+            overcommit_cpu_pct: u32::MAX,
+            overcommit_mem_pct: u32::MAX,
+            reserved: ReservedTotals::default(),
+            measured: None,
+        };
+        let (cpu, mem) = huge.ceilings().unwrap();
+        assert_eq!(cpu, u64::from(u32::MAX) * u64::from(u32::MAX) / 100);
+        assert_eq!(mem, u64::MAX / 100);
+        assert!(fits(&huge, &req(1, 1)));
     }
 
     #[test]

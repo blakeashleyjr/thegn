@@ -105,14 +105,23 @@ impl Db {
         Ok(())
     }
 
-    /// The newest `limit` journal rows for `key`, newest first.
-    pub fn remote_events(&self, key: &str, limit: usize) -> Result<Vec<RemoteEventRow>> {
+    /// The newest `limit` journal rows for `key`, newest first, no older
+    /// than [`EVENT_MAX_AGE_MS`] before `now_ms`. Trimming only runs when a
+    /// sandbox appends, so a quiet or destroyed sandbox's stale rows are
+    /// filtered here rather than relied on to be gone.
+    pub fn remote_events(
+        &self,
+        key: &str,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<RemoteEventRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, at_ms, kind, detail FROM remote_events
-              WHERE sandbox_key=?1 ORDER BY id DESC LIMIT ?2",
+              WHERE sandbox_key=?1 AND at_ms >= ?2 ORDER BY id DESC LIMIT ?3",
         )?;
+        let cutoff = now_ms.saturating_sub(EVENT_MAX_AGE_MS);
         let rows = stmt
-            .query_map(params![key, limit as i64], |r| {
+            .query_map(params![key, cutoff, limit as i64], |r| {
                 Ok(RemoteEventRow {
                     id: r.get(0)?,
                     at_ms: r.get(1)?,
@@ -184,7 +193,7 @@ mod tests {
         db.add_remote_event("e/old", now - EVENT_MAX_AGE_MS - 1, "restart", "{}")
             .unwrap();
         db.add_remote_event("e/old", now, "oom_kill", "{}").unwrap();
-        let kept = db.remote_events("e/old", 10).unwrap();
+        let kept = db.remote_events("e/old", now, 10).unwrap();
         assert_eq!(kept.len(), 1, "the 30-day-old row is trimmed");
         assert_eq!(kept[0].kind, "oom_kill");
 
@@ -194,12 +203,35 @@ mod tests {
         }
         db.add_remote_event("e/quiet", now, "restart", "{}")
             .unwrap();
-        let busy = db.remote_events("e/busy", 10_000).unwrap();
+        let busy = db.remote_events("e/busy", now, 10_000).unwrap();
         assert_eq!(busy.len() as i64, EVENTS_PER_SANDBOX);
         assert_eq!(
             busy[0].detail,
             format!("{{\"n\":{}}}", EVENTS_PER_SANDBOX + 4)
         );
-        assert_eq!(db.remote_events("e/quiet", 10).unwrap().len(), 1);
+        assert_eq!(db.remote_events("e/quiet", now, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_quiet_sandboxs_stale_events_are_not_read_back() {
+        let db = Db::open_memory().unwrap();
+        let then = 10 * EVENT_MAX_AGE_MS;
+        db.add_remote_event("e/quiet", then, "restart", "{}")
+            .unwrap();
+        // No further appends for this sandbox, so nothing trims its row.
+        assert_eq!(db.remote_events("e/quiet", then, 10).unwrap().len(), 1);
+        assert_eq!(
+            db.remote_events("e/quiet", then + EVENT_MAX_AGE_MS, 10)
+                .unwrap()
+                .len(),
+            1,
+            "exactly 30 days old is still inside the window"
+        );
+        assert!(
+            db.remote_events("e/quiet", then + EVENT_MAX_AGE_MS + 1, 10)
+                .unwrap()
+                .is_empty(),
+            "a row older than 30 days is not returned"
+        );
     }
 }

@@ -98,8 +98,10 @@ fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacit
             }),
             _ => None,
         },
-        overcommit_cpu_pct: r.get::<_, i64>(4)? as u32,
-        overcommit_mem_pct: r.get::<_, i64>(5)? as u32,
+        // A negative or oversized stored percentage reads as 0 (the 100%
+        // default) instead of wrapping to ~4.29e9.
+        overcommit_cpu_pct: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        overcommit_mem_pct: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
         provider: r.get(6)?,
         template: r.get(7)?,
         created_at: r.get(8)?,
@@ -487,7 +489,19 @@ impl PlacementStore for Db {
                 consecutive: r.get::<_, i64>(5)? as u32,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        // A row that fails to decode (e.g. written by another build) is
+        // skipped, not propagated: the caller treats an error as "no markers
+        // at all". Log it so a template that silently stops cooling is
+        // visible.
+        Ok(rows
+            .filter_map(|r| match r {
+                Ok(m) => Some(m),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping undecodable placement cooldown marker");
+                    None
+                }
+            })
+            .collect())
     }
 
     fn placement_event_put(&self, e: &PlacementEventRow) -> Result<()> {
@@ -597,6 +611,73 @@ mod tests {
             activated_at: None,
             released_at: None,
         }
+    }
+
+    #[test]
+    fn a_negative_stored_overcommit_reads_as_the_default() {
+        let db = db();
+        let id = HostId::named("box");
+        db.capacity_put(&cap_row(&id, 4000, u64::MAX / 2)).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE host_capacity SET overcommit_cpu_pct=-1, overcommit_mem_pct=-150",
+                [],
+            )
+            .unwrap();
+        let got = db.capacity_get(&id).unwrap().unwrap();
+        assert_eq!(got.overcommit_cpu_pct, 0);
+        assert_eq!(got.overcommit_mem_pct, 0);
+    }
+
+    #[test]
+    fn an_undecodable_cooldown_marker_is_logged_not_silently_dropped() {
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = db();
+        let good = HealthMarker {
+            key: "tpl:hetzner/cx32".into(),
+            kind: "create_failure".into(),
+            reason: "api 500".into(),
+            since_ms: 1000,
+            retry_at_ms: 5000,
+            consecutive: 2,
+        };
+        db.health_mark(&good).unwrap();
+        // Another build stored a non-integer `consecutive`.
+        db.conn()
+            .execute(
+                "INSERT INTO placement_health(key, kind, reason, since_ms, retry_at_ms, consecutive)
+                 VALUES('tpl:hetzner/bad', 'create_failure', '', 1000, 5000, 'many')",
+                [],
+            )
+            .unwrap();
+
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        let cooling =
+            tracing::subscriber::with_default(subscriber, || db.health_cooling(4000)).unwrap();
+        assert_eq!(cooling, vec![good], "the good marker survives the bad row");
+        let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("undecodable placement cooldown marker"),
+            "{log}"
+        );
     }
 
     #[test]
