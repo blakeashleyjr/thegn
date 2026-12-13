@@ -687,9 +687,9 @@ pub(crate) fn spot_for_hover(
                     let Some((dest_ri, h)) = crate::sidebar_order::locate(&runs, anchor) else {
                         return Spot::Invalid;
                     };
-                    // Home is anchored at the head of the loose run: its slot is
-                    // not a destination, whatever part of the row you are over.
-                    if h == 0 && runs[dest_ri].members[0].home {
+                    // Home is anchored, wherever pins place it in the loose run:
+                    // its slot is not a destination.
+                    if runs[dest_ri].members[h].home {
                         return Spot::Invalid;
                     }
                     // The hovered row's own run is the destination — this is what
@@ -1135,6 +1135,19 @@ mod tests {
             Spot::Invalid,
             "nothing may displace home"
         );
+    }
+
+    #[test]
+    fn spot_for_hover_rejects_home_below_a_pinned_worktree() {
+        let (mut model, _) = fixture();
+        model.sidebar_rows.insert(1, wt_row("app", "pinned-above-home", 4));
+        let src = DragSrc::Worktree {
+            pin_key: "app/feat".into(),
+            slug: "app".into(),
+            path: "/wt/feat".into(),
+        };
+
+        assert_eq!(spot_for_hover(&model.sidebar_rows, 2, &src), Spot::Invalid);
     }
 
     #[test]

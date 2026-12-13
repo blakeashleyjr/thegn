@@ -38,9 +38,9 @@ pub(crate) fn path_identity(path: &str) -> String {
     normalized.to_string_lossy().into_owned()
 }
 
-/// The last component of `path` after lexical normalisation, so a trailing
-/// separator or `.` (`/wt/a/`, `/wt/a/.`) still names `a` rather than the
-/// empty string a raw split would yield.
+/// The last component after lexical normalisation: `/wt/a/` and `/wt/a/.`
+/// both name `a`. The borrowed `util::basename` alone would return an empty
+/// string for the trailing separator and `.` for the terminal dot component.
 fn path_basename(path: &str) -> String {
     thegn_core::util::basename(&path_identity(path)).to_string()
 }
@@ -294,8 +294,9 @@ pub(crate) fn lane_label(key: &str) -> &str {
 /// them, so the sidebar files them with ordinary worktrees. Takes a path or a
 /// branch name; only the last path segment is read.
 pub(crate) fn is_integration_path(path: &str) -> bool {
-    let name = path_basename(path.trim());
-    let name = name.as_str();
+    // Production callers pass path_identity keys; also tolerate raw branch
+    // names and paths with trailing separators without allocating a PathBuf.
+    let name = thegn_core::util::basename(path.trim().trim_end_matches(['/', '\\']));
     let rest = name
         .strip_prefix("tg-")
         .or_else(|| name.strip_prefix("tg/"))
