@@ -167,6 +167,11 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 - **WHEN** a pane delta arrives from the daemon with no chrome/geometry change
 - **THEN** the render plan resolves to `Panes` and does not recompose chrome
 
+#### Scenario: A lagging attach still receives the session exit
+
+- **WHEN** a session exits while an attached client's frame channel is full because the client has fallen behind
+- **THEN** the daemon preserves the terminal `SessionExit` frame until the client drains room for it, regardless of how long the client remains paused, before closing that client's stream, so the client can tell an exit from a lost connection
+
 #### Scenario: Expired session degrades gracefully
 
 - **WHEN** the compositor reattaches a persisted daemon session that no longer exists
