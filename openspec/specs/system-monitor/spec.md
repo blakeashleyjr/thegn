@@ -471,6 +471,22 @@ be widened for deep monitor data.
 - **WHEN** deep monitor readings are collected
 - **THEN** they remain outside `StatsSnapshot`
 
+### Requirement: Compact disk I/O history stays inside its panel
+
+The Disk I/O panel SHALL keep aggregate read and write histories visible in
+its compact seven-row presentation, with separate interior rows for both
+series. Aggregate and per-device plots MUST stay inside the panel body, and a
+per-device plot SHALL be omitted when fewer than two interior rows remain at
+its start.
+
+#### Scenario: Compact disk I/O retains both directions
+
+- **WHEN** the Disk I/O panel is seven rows tall and both aggregate histories
+  contain samples
+- **THEN** the read and write series each occupy an interior chart row
+- **AND** the bottom border remains intact
+- **AND** no per-device plot overwrites the border
+
 ### Requirement: Monitor history is tiered and bounded
 
 The monitor SHALL keep T0 history at 600 one-second samples, T1 at 720

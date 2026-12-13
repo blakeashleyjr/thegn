@@ -1022,3 +1022,36 @@ fn io_history_plots_do_not_overwrite_the_trend_scale_line() {
         "history plots must start below the header lines: {line:?}"
     );
 }
+
+#[test]
+fn compact_io_history_keeps_both_series_inside_the_panel_border() {
+    let mut model = DiskModel::default();
+    let mut frame = frame_fixture();
+    frame.parts.diskstats.aggregate.read_bps = Some(4_000_000.0);
+    frame.parts.diskstats.aggregate.write_bps = Some(1_000_000.0);
+    model.absorb_frame(&frame);
+
+    let (cols, rows) = (80, 7);
+    let mut grid = CellGrid::new(cols, rows);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        super::paint_io(&mut grid, Rect::full(cols, rows), &model);
+        let blank = crate::caps::raster_table().blank;
+        for row in [4, 5] {
+            assert!(
+                (40..cols - 1).any(|col| {
+                    grid.get(col, row)
+                        .is_some_and(|cell| {
+                            cell.ch != blank && ('\u{2800}'..='\u{28ff}').contains(&cell.ch)
+                        })
+                }),
+                "aggregate history row {row} should contain its series"
+            );
+        }
+        let border = crate::caps::active_glyphs()
+            .box_h
+            .chars()
+            .next()
+            .unwrap_or('-');
+        assert!((1..cols - 1).all(|col| grid.get(col, 6).is_some_and(|cell| cell.ch == border)));
+    });
+}

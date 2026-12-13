@@ -211,7 +211,9 @@ space as a separate column; `+N` marks further mount points of the same
 superblock folded into that row. `disk.slice` shows thegn.slice I/O totals,
 interval rates, and their actual history peaks. Each placed panel requests only
 its own collectors; `disk.worktrees` uses the background `[disk]` scanner cache
-and requests no collector.
+and requests no collector. At seven rows tall, `disk.io` keeps separate rows
+for aggregate read and write history and omits device plots that cannot fit
+inside the panel border.
 
 `disk.worktrees` lists each cached worktree's total size, reclaimable `target/`
 size, and measurement age; its title gives the total reclaimable amount. It
