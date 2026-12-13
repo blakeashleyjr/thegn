@@ -494,6 +494,18 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 - **WHEN** the worktree closes
 - **THEN** the `-tgvpn` sidecar is removed and the ephemeral node de-registers
 
+### Requirement: Background close reports unreadable environment selections
+
+When a background close cannot read a worktree's environment selection, it
+SHALL send the warning through the shared close warning path before performing
+path-only sandbox cleanup.
+
+#### Scenario: An unreadable selection warns before path-only cleanup
+
+- **WHEN** a background close cannot read the worktree's environment selection
+- **THEN** the warning is delivered through the shared close warning path
+- **AND** cleanup proceeds by worktree path only
+
 ### Requirement: SealedTunnel profile has no direct host egress
 
 The `SealedTunnel` profile SHALL apply the same lockdown as `sealed` but route egress through the tunnel, MUST degrade to `network=none` when no VPN is configured, and plain `sealed` MUST refuse a VPN.

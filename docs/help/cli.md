@@ -942,9 +942,11 @@ uses the `parked` token for those rows. Both are terse by default and take
 `--json`.
 
 `thegn agent backends [--agent <role>]` reports each configured backend's
-current usage headroom (`available`, `exhausted` or `unknown`) and the earliest
-reported reset time. `--json` emits a JSON array. Account paths are used for
-matching but are not included in the output. `thegn agent run --agent <role>`
+current usage headroom (`available`, `exhausted` or `unknown`) and its reset
+time. An active cooldown's reset takes priority; otherwise the time is the
+earliest future reset reported by a matching provider usage window. Expired
+usage resets are omitted. `--json` emits a JSON array. Account paths are used
+for matching but are not included in the output. `thegn agent run --agent <role>`
 prefers the first backend with known headroom, then uses the first eligible
 backend with unknown headroom when no known candidate remains. `--backend <name>`
 pins a backend for that run. With `--wait`, a recognized Claude, Codex or Pi
