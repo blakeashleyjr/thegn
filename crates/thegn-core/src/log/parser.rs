@@ -342,7 +342,7 @@ mod spec {
 
     #[test]
     fn ambiguous_local_brand_timestamp_keeps_error_level_and_target() {
-        use chrono::{NaiveDateTime, TimeZone};
+        use chrono::NaiveDateTime;
 
         let naive = NaiveDateTime::parse_from_str(
             "2026-10-25T02:30:00",

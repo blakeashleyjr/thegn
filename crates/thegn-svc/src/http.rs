@@ -321,7 +321,7 @@ fn public_ipv4(ip: Ipv4Addr) -> bool {
         && !in_ipv4_prefix(ip, [198, 51, 100, 0], 24) // TEST-NET-2
         && !in_ipv4_prefix(ip, [203, 0, 113, 0], 24) // TEST-NET-3
         && !(a == 192 && b == 168)
-        && !(a == 0)
+        && a != 0
         && !(a == 255 && b == 255 && c == 255 && d == 255)
 }
 
