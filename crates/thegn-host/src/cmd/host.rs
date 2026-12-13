@@ -310,7 +310,7 @@ fn rm(cfg: &Config, name: &str, force: bool) -> Result<()> {
         RmDecision::ReleaseThenDelete(names) => {
             use thegn_core::store::PlacementStore;
             for name in &names {
-                let _ = db.tenancy_release(name, now()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                let _ = crate::autoscale::release_tenancy(&db, name, now()); // best-effort cache write
             }
         }
         RmDecision::Delete => {}

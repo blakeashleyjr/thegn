@@ -337,13 +337,13 @@ impl PlacementStore for Db {
         Ok(())
     }
 
-    fn tenancy_release(&self, sandbox: &str, now: i64) -> Result<()> {
-        self.conn().execute(
+    fn tenancy_release(&self, sandbox: &str, now: i64) -> Result<bool> {
+        let changed = self.conn().execute(
             "UPDATE host_tenancy SET state='released', released_at=?2
               WHERE sandbox=?1 AND state != 'released'",
             params![sandbox, now],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     fn tenancy_rebind(&self, sandbox: &str, worktree: &str) -> Result<()> {
@@ -439,10 +439,11 @@ impl PlacementStore for Db {
         Ok(())
     }
 
-    fn health_clear(&self, key: &str) -> Result<()> {
-        self.conn()
+    fn health_clear(&self, key: &str) -> Result<bool> {
+        let changed = self
+            .conn()
             .execute("DELETE FROM placement_health WHERE key=?1", params![key])?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     fn health_get(&self, key: &str) -> Result<Option<HealthMarker>> {
@@ -795,13 +796,14 @@ mod tests {
         let before = db.reserved_totals(&host).unwrap();
         assert_eq!(before.tenants, 1, "rebind adds nothing");
 
-        db.tenancy_release("spare-1", 30).unwrap();
+        assert!(db.tenancy_release("spare-1", 30).unwrap());
         assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
         let row = db.tenancy_for("spare-1").unwrap().unwrap();
         assert_eq!(row.state, TenancyState::Released);
         assert_eq!(row.released_at, Some(30));
         // Releasing again is a no-op (released_at unchanged).
-        db.tenancy_release("spare-1", 40).unwrap();
+        assert!(!db.tenancy_release("spare-1", 40).unwrap());
+        assert!(!db.tenancy_release("missing", 40).unwrap());
         assert_eq!(
             db.tenancy_for("spare-1").unwrap().unwrap().released_at,
             Some(30)
@@ -892,7 +894,8 @@ mod tests {
         assert_eq!(db.health_get("tpl:hetzner/cx32").unwrap(), None);
 
         db.health_mark(&m).unwrap();
-        db.health_clear(&m.key).unwrap();
+        assert!(db.health_clear(&m.key).unwrap());
+        assert!(!db.health_clear(&m.key).unwrap());
         assert!(db.health_cooling(0).unwrap().is_empty());
     }
 

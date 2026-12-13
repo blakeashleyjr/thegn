@@ -92,6 +92,51 @@ automatically eligible again when its cooldown expires. Budget/count ceilings
 - **THEN** the lane is cooled down, the next request provisions from the
   second lane, and after the cooldown expires the first lane is tried again
 
+#### Scenario: Failed registration leaves no host definition behind
+
+- **WHEN** a lane's create succeeds but recording the new host's capacity
+  fails
+- **THEN** the lane is cooled down, the host definition persisted for it is
+  removed again, and when the orphan reaper later destroys the unregistered
+  instance it also removes any host definition of that name, so no engine
+  host pointing at a destroyed instance stays in the host catalog
+
+### Requirement: Queued worktree hints follow observed capacity changes
+
+thegn SHALL hint a queued worktree to retry only after this process observes
+an actual capacity change since that worktree was queued, such as releasing a
+live tenancy, clearing an existing lane failure marker, or scaling down a
+managed host. Missing or already released tenancies and absent markers SHALL
+not produce a retry hint. A queued worktree SHALL be removed from the retry
+queue after successful placement or deletion.
+
+#### Scenario: Unchanged capacity does not prompt a retry
+
+- **WHEN** a worktree is queued and a release finds no live tenancy or a lane
+  clear finds no marker
+- **THEN** no retry hint is emitted for that worktree
+
+#### Scenario: An observed capacity change prompts queued worktrees once
+
+- **WHEN** a live tenancy is released or an existing lane marker is cleared
+  after worktrees were queued
+- **THEN** those queued worktrees receive a retry hint once, while worktrees
+  that already placed successfully or were deleted receive none
+
+### Requirement: Unreadable scale-down state is reported
+
+When the database cannot be opened or host capacity cannot be read during a
+scale-down tick, thegn SHALL emit a rate-limited warning containing the error
+and report that idle engine hosts remain running and billing.
+
+#### Scenario: Scale-down state cannot be read
+
+- **WHEN** opening the database or reading host capacity fails during a
+  scale-down tick
+- **THEN** a warning includes the failure and says idle engine hosts keep
+  running and billing, with repeated warnings suppressed during the quiet
+  interval
+
 ### Requirement: Only Managed hosts are ever destroyed
 
 thegn MUST NOT destroy or scale down a host it did not create: scale-down
