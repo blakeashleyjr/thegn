@@ -4090,21 +4090,40 @@ pub struct ZoneCatalog {
 }
 
 impl ZoneCatalog {
-    /// Read both halves from one DB handle (two indexed queries, off-loop).
-    pub fn read(db: &thegn_core::db::Db) -> Self {
+    /// Read both halves from one DB handle (indexed queries, off-loop). The
+    /// active repo's exact membership is read separately because the sidebar
+    /// catalog intentionally caps its workspace list.
+    pub fn read(db: &thegn_core::db::Db, active_repo: Option<&str>) -> Self {
         use thegn_core::store::ZoneStore;
         let names = db.list_zones();
         let pairs = db.workspace_zones();
-        match (names, pairs) {
-            (Ok(names), Ok(pairs)) => Self {
+        let active_zone = active_repo.map(|repo| db.zone_of_workspace(repo));
+        match (names, pairs, active_zone) {
+            (Ok(names), Ok(pairs), Some(Ok(active_zone))) => {
+                let mut by_repo: std::collections::BTreeMap<String, String> =
+                    pairs.into_iter().collect();
+                if let Some(repo) = active_repo {
+                    by_repo.remove(repo);
+                    if let Some(zone) = active_zone {
+                        by_repo.insert(repo.to_string(), zone.name);
+                    }
+                }
+                Self {
+                    names: names.into_iter().map(|z| z.name).take(64).collect(),
+                    by_repo,
+                    read_failed: false,
+                }
+            }
+            (Ok(names), Ok(pairs), None) => Self {
                 names: names.into_iter().map(|z| z.name).take(64).collect(),
                 by_repo: pairs.into_iter().collect(),
                 read_failed: false,
             },
-            (n, p) => {
+            (n, p, a) => {
                 tracing::debug!(
                     names_err = ?n.err(),
                     pairs_err = ?p.err(),
+                    active_zone_err = ?a.and_then(|result| result.err()),
                     "zone catalog read failed"
                 );
                 Self {

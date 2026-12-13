@@ -79,9 +79,10 @@ alone changes nothing. Picking the zone the workspace is already in only shows
 
 The change applies to new panes; open panes keep their current limits until
 restarted. A zone deleted after the picker opened is refused with
-`zone <z> no longer exists`, and a workspace whose zone was changed elsewhere
-(for example by `thegn zone assign`) after the picker opened is left as it is;
-open the picker again. The home directory and plain-folder workspaces
+`zone <z> no longer exists`. If the workspace's persisted zone changes after a
+confirmation is shown (for example by `thegn zone assign`), that confirmation is
+refused and leaves the workspace as it is; reopen the picker to build a new
+confirmation. The home directory and plain-folder workspaces
 cannot join a zone. The CLI equivalent is `thegn zone assign <zone> [<repo>]`,
 with `none` to unassign.
 
