@@ -1039,3 +1039,32 @@ fn open_circuit_gates_github_cli_poll_ladder() {
         Err(ForgeError::Unsupported(_))
     ));
 }
+
+#[test]
+fn zero_retry_after_falls_back_to_rate_limit_reset() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let reset = (now + 600).to_string();
+    for retry_after in ["0", "Thu, 01 Jan 1970 00:00:00 GMT"] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static(retry_after),
+        );
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-ratelimit-reset"),
+            reqwest::header::HeaderValue::from_str(&reset).unwrap(),
+        );
+        let delay = retry_delay(&headers, true)
+            .unwrap_or_else(|| panic!("no backoff for Retry-After {retry_after:?}"));
+        assert!(
+            delay.as_secs() >= 599,
+            "Retry-After {retry_after:?} gave {delay:?} instead of the reset backoff"
+        );
+        // Without a reset header a zero Retry-After yields no backoff at all.
+        headers.remove("x-ratelimit-reset");
+        assert_eq!(retry_delay(&headers, true), None);
+    }
+}
