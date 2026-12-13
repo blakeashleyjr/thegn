@@ -27,16 +27,27 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 
 The CAS library SHALL publish each object only after its full content is written,
 deduplicate concurrent writes of identical bytes, and verify both digest and
-size when reading. Initialization SHALL sync every created directory boundary,
-including on retry, before returning successfully. A public pin operation SHALL
+size when reading. Adding bytes whose existing object has a confirmed size or
+digest mismatch SHALL atomically replace that object with the verified bytes;
+other read errors SHALL be returned without replacing the object. Initialization SHALL
+sync every created directory boundary, including on retry, before returning
+successfully; an ancestor above the store root that the process can traverse
+but not open SHALL not prevent initialization. A public pin operation SHALL
 walk the root directory and every reachable directory and file, verify digest
 and byte size, reject duplicate or incomplete caller metadata, and durably
-publish the canonical verified closure. A retry of an existing pin SHALL verify
-its manifest and sync the pin directory before returning success. Pinning and
+publish the canonical verified closure. A digest reached both as a file and as
+a directory SHALL also be verified as a directory. Pin manifests SHALL be
+written to a staging file and published atomically, so no partial manifest is
+ever visible. A retry of an existing pin SHALL verify its manifest, replace a
+manifest that does not match the verified closure, and sync the pin directory
+before returning success. Pinning and
 collection SHALL share a store lock from closure verification and live-pin
 snapshot through publication or sweep. Garbage collection SHALL preserve all
-objects reachable from every durable pin as well as caller-referenced digests.
-Platforms without directory-sync support SHALL reject durable store operations.
+objects reachable from every durable pin as well as caller-referenced digests,
+and SHALL remove matching staging files only while holding the same
+cross-process store lock used by publishers, so PID reuse or PID-namespace
+ambiguity cannot unlink an active writer's file. Platforms without
+directory-sync support SHALL reject durable store operations.
 
 #### Scenario: Concurrent upload of identical content
 
@@ -47,6 +58,39 @@ Platforms without directory-sync support SHALL reject durable store operations.
 
 - **WHEN** a stored object's bytes change or a writer has not finished publishing
 - **THEN** reads reject corrupted content and no partial object is visible
+
+#### Scenario: Existing object is truncated or corrupt
+
+- **WHEN** a writer adds bytes whose stored object has a confirmed size or
+  digest mismatch
+- **THEN** the store replaces the object atomically and the put succeeds
+
+#### Scenario: Existing object has a read error
+
+- **WHEN** a writer adds bytes but reading the existing object returns an I/O
+  error other than a confirmed size or digest mismatch
+- **THEN** the put returns that error and leaves the existing object unchanged
+
+#### Scenario: Interrupted new pin publication
+
+- **WHEN** writing a new pin manifest fails part-way
+- **THEN** the staging bytes are not visible in `pins/`, collection remains
+  able to read the pin directory, and a retried pin publishes the verified
+  manifest
+
+#### Scenario: Recovery of a malformed legacy pin manifest
+
+- **WHEN** collection encounters a malformed manifest left by the legacy
+  non-atomic writer
+- **THEN** collection fails with an invalid-manifest error until a successful
+  re-pin replaces that manifest with the verified closure, after which
+  collection succeeds
+
+#### Scenario: Staging file left by a publisher
+
+- **WHEN** collection finds a matching staging file
+- **THEN** it waits for the shared publisher lock, removes the file after the
+  active publisher releases that lock, and does not rely on PID visibility
 
 #### Scenario: Collection with a live reference
 
