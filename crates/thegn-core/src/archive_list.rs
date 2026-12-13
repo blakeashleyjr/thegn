@@ -45,6 +45,8 @@ pub struct Listing {
 }
 
 const EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_LOCATOR_LEN: usize = 20;
 const CDH_SIG: u32 = 0x0201_4b50;
 const EOCD_MIN: usize = 22;
 const EOCD_MAX_SEARCH: u64 = 65_557;
@@ -90,7 +92,15 @@ fn zip_read_cd<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<(Vec<u8>, u16
     let total_entries = le16(&tail, eocd + 10).ok_or("zip EOCD truncated")?;
     let cd_size = le32(&tail, eocd + 12).ok_or("zip EOCD truncated")?;
     let cd_offset = le32(&tail, eocd + 16).ok_or("zip EOCD truncated")?;
-    if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+    // 0xFFFF is also a legal entry count: only a zip64 locator directly
+    // before the EOCD makes it the zip64 marker.
+    let zip64_locator = eocd
+        .checked_sub(ZIP64_LOCATOR_LEN)
+        .is_some_and(|at| le32(&tail, at) == Some(ZIP64_LOCATOR_SIG));
+    if (total_entries == 0xFFFF && zip64_locator)
+        || cd_size == 0xFFFF_FFFF
+        || cd_offset == 0xFFFF_FFFF
+    {
         return Err("zip64 archive: listing not supported".into());
     }
     let (cd_size, cd_offset) = (u64::from(cd_size), u64::from(cd_offset));
@@ -356,6 +366,7 @@ pub fn tar_listing<R: Read>(
     let mut listing = Listing::default();
     let mut scanned: u64 = 0;
     let mut long_name: Option<String> = None;
+    let mut long_link: Option<String> = None;
     let mut zero_blocks = 0u8;
     let mut first = true;
     loop {
@@ -365,10 +376,6 @@ pub fn tar_listing<R: Read>(
         }
         if scanned >= max_scan_bytes {
             listing.truncated = Some(Truncation::ScanLimit);
-            return Ok(listing);
-        }
-        if listing.entries.len() >= max_entries {
-            listing.truncated = Some(Truncation::MaxEntries);
             return Ok(listing);
         }
         let mut block = [0u8; 512];
@@ -396,21 +403,14 @@ pub fn tar_listing<R: Read>(
         let flag = block[156];
         match flag {
             b'L' => {
-                if size > TAR_LONGNAME_MAX {
-                    return Err("tar long name too large".into());
-                }
-                let padded = pad512(size);
-                let mut buf = vec![0u8; usize::try_from(padded).map_err(|_| "tar long name")?];
-                let got = read_full(r, &mut buf).map_err(|e| format!("tar read failed: {e}"))?;
-                if got != buf.len() {
-                    return Err("tar long name truncated".into());
-                }
-                scanned = scanned.saturating_add(padded);
-                let n = usize::try_from(size).map_err(|_| "tar long name")?;
-                long_name = Some(tar_str(&buf[..n]));
+                long_name = Some(tar_read_long(r, size, &mut scanned, "name")?);
                 continue;
             }
-            b'x' | b'g' | b'K' => {
+            b'K' => {
+                long_link = Some(tar_read_long(r, size, &mut scanned, "link name")?);
+                continue;
+            }
+            b'x' | b'g' => {
                 match skip_bytes(r, pad512(size), cancel)
                     .map_err(|e| format!("tar read failed: {e}"))?
                 {
@@ -443,10 +443,20 @@ pub fn tar_listing<R: Read>(
                 }
             }
         };
+        let link = long_link.take();
+        // Check the cap only once a real entry header is in hand, so an archive
+        // of exactly `max_entries` entries is not reported as truncated.
+        if listing.entries.len() >= max_entries {
+            listing.truncated = Some(Truncation::MaxEntries);
+            return Ok(listing);
+        }
         let (kind, size_shown) = match flag {
             0 | b'0' => (EntryKind::File, Some(size)),
             b'5' => (EntryKind::Dir, None),
-            b'2' => (EntryKind::Symlink(tar_str(&block[157..257])), None),
+            b'2' => (
+                EntryKind::Symlink(link.unwrap_or_else(|| tar_str(&block[157..257]))),
+                None,
+            ),
             _ => (EntryKind::Other, None),
         };
         // Data follows only for regular-file-like entries.
@@ -483,6 +493,27 @@ pub fn tar_listing<R: Read>(
             return Ok(listing);
         }
     }
+}
+
+/// Read the body of a GNU long-name (`L`) or long-link (`K`) record.
+fn tar_read_long<R: Read>(
+    r: &mut R,
+    size: u64,
+    scanned: &mut u64,
+    what: &str,
+) -> Result<String, String> {
+    if size > TAR_LONGNAME_MAX {
+        return Err(format!("tar long {what} too large"));
+    }
+    let padded = pad512(size);
+    let mut buf = vec![0u8; usize::try_from(padded).map_err(|_| format!("tar long {what}"))?];
+    let got = read_full(r, &mut buf).map_err(|e| format!("tar read failed: {e}"))?;
+    if got != buf.len() {
+        return Err(format!("tar long {what} truncated"));
+    }
+    *scanned = scanned.saturating_add(padded);
+    let n = usize::try_from(size).map_err(|_| format!("tar long {what}"))?;
+    Ok(tar_str(&buf[..n]))
 }
 
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -628,10 +659,30 @@ mod tests {
         let eocd = z64.len() - 22;
         z64[eocd + 16..eocd + 20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(zl(&z64, 10).unwrap_err().contains("zip64"));
+        // An 0xFFFF entry count is the zip64 marker only behind a zip64
+        // end-of-central-directory locator (THE-3288).
         let mut e = zip_bytes(&[("a", 1)], b"");
         let eocd = e.len() - 22;
         e[eocd + 10..eocd + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let mut locator = 0x0706_4b50u32.to_le_bytes().to_vec();
+        locator.resize(20, 0);
+        e.splice(eocd..eocd, locator);
         assert!(zl(&e, 10).unwrap_err().contains("zip64"));
+    }
+
+    #[test]
+    fn zip_with_exactly_65535_entries_is_not_zip64() {
+        let names: Vec<String> = (0..0xFFFF).map(|i| format!("{i:05}")).collect();
+        let entries: Vec<(&str, u32)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+        let z = zip_bytes(&entries, b"");
+        let l = zl(&z, 10).unwrap();
+        assert_eq!(l.total_hint, Some(0xFFFF));
+        assert_eq!(l.entries.len(), 10);
+        assert_eq!(l.truncated, Some(Truncation::MaxEntries));
+        assert_eq!(zl(&z, 0x1_0000).unwrap().entries.len(), 0xFFFF);
+        let mut c = Cursor::new(&z[..]);
+        let last = zip_find_entry(&mut c, z.len() as u64, "65534").unwrap();
+        assert!(last.is_some(), "the last entry is reachable");
     }
 
     #[test]
@@ -727,6 +778,50 @@ mod tests {
         let l = tar_listing(&mut Cursor::new(&t), 100, 1 << 20, &cancel).unwrap();
         assert_eq!(l.truncated, Some(Truncation::Cancelled));
         assert!(l.entries.is_empty());
+    }
+
+    #[test]
+    fn tar_with_exactly_max_entries_is_not_truncated() {
+        let mut t = Vec::new();
+        for i in 0..3 {
+            t.extend(tar_file(&format!("f{i}"), b"abc"));
+        }
+        let mut terminated = t.clone();
+        terminated.extend_from_slice(&[0u8; 1024]);
+        for archive in [&t, &terminated] {
+            let l = tl(archive, 3, 1 << 20).unwrap();
+            assert_eq!(l.entries.len(), 3);
+            assert_eq!(l.truncated, None, "nothing is hidden");
+            let l = tl(archive, 2, 1 << 20).unwrap();
+            assert_eq!(l.entries.len(), 2);
+            assert_eq!(l.truncated, Some(Truncation::MaxEntries));
+        }
+    }
+
+    #[test]
+    fn tar_gnu_long_link_names_symlink_target() {
+        let target = "t".repeat(150);
+        let mut body = target.clone().into_bytes();
+        body.push(0);
+        let mut t = Vec::new();
+        t.extend_from_slice(&tar_header(
+            "././@LongLink",
+            format!("{:011o}\0", body.len()).as_bytes(),
+            b'K',
+            "",
+            "",
+        ));
+        t.extend_from_slice(&body);
+        t.resize(t.len().div_ceil(512) * 512, 0);
+        t.extend_from_slice(&tar_header("ln", b"00000000000\0", b'2', "trunc", ""));
+        // The long link applies to one entry only.
+        t.extend_from_slice(&tar_header("ln2", b"00000000000\0", b'2', "short", ""));
+        t.extend_from_slice(&[0u8; 1024]);
+        let l = tl(&t, 10, 1 << 20).unwrap();
+        assert_eq!(l.entries.len(), 2);
+        assert_eq!(l.entries[0].name, "ln");
+        assert_eq!(l.entries[0].kind, EntryKind::Symlink(target));
+        assert_eq!(l.entries[1].kind, EntryKind::Symlink("short".into()));
     }
 
     #[test]
