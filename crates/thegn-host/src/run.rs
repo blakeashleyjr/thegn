@@ -15523,8 +15523,8 @@ async fn event_loop<T: Terminal>(
                     }
                     // Metrics hook: re-arm the supervisor on a fresh slot. The
                     // old inbox drops here, so the old supervisor sees
-                    // `consumer_gone` and exits without publishing again (it
-                    // may sleep out its old interval first; nothing joins it).
+                    // `consumer_gone` and exits without publishing again (its
+                    // interval sleep wakes on the drop; nothing joins it).
                     if let Some(metrics_cfg) = reload_outcome.metrics {
                         let (outbox, inbox) = crate::metrics::metrics_slot({
                             let waker = waker.clone();

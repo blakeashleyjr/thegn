@@ -5,7 +5,7 @@
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use std::sync::{Arc, Weak};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 
 use crate::snapshot_slot::{PublishOutcome, SnapshotSlot};
 use thegn_core::config::MetricsConfig;
@@ -53,10 +53,14 @@ impl PartialEq for MetricsState {
 }
 
 /// Format a float metric value compactly for the sidebar.
+///
+/// Unit thresholds sit at the rounding boundary of the smaller unit's format,
+/// so a value that would print as "1000.0k" (or "1000.00") reads as the next
+/// unit instead.
 pub fn format_sample_value(value: f64) -> String {
-    if value.abs() >= 1_000_000.0 {
+    if value.abs() >= 999_950.0 {
         format!("{:.1}M", value / 1_000_000.0)
-    } else if value.abs() >= 1_000.0 {
+    } else if value.abs() >= 999.995 {
         format!("{:.1}k", value / 1_000.0)
     } else if value.fract() == 0.0 {
         format!("{value:.0}")
@@ -69,11 +73,13 @@ pub fn format_sample_value(value: f64) -> String {
 /// with allowlisted samples is a few KiB.
 const METRICS_SLOT_MAX_BYTES: usize = 256 * 1024;
 
-/// The loop's end of the metrics slot. Dropping it (the loop ending) is what
-/// stops the supervisor: the outbox sees its consumer token die.
+/// The loop's end of the metrics slot. Dropping it (the loop ending, or a
+/// config reload re-arming a fresh slot) is what stops the supervisor: the
+/// outbox sees its consumer channel disconnect, even mid-sleep.
 pub(crate) struct MetricsInbox {
     slot: SnapshotSlot<MetricsState>,
-    _consumer: Arc<()>,
+    /// Never sent on; dropping it disconnects the outbox's receiver.
+    _consumer: mpsc::Sender<()>,
 }
 
 impl MetricsInbox {
@@ -87,13 +93,23 @@ impl MetricsInbox {
 /// generation and knows when the consumer has gone away.
 pub(crate) struct MetricsOutbox {
     slot: SnapshotSlot<MetricsState>,
-    consumer: Weak<()>,
+    consumer: mpsc::Receiver<()>,
     generation: u64,
 }
 
 impl MetricsOutbox {
     fn consumer_gone(&self) -> bool {
-        self.consumer.strong_count() == 0
+        matches!(self.consumer.try_recv(), Err(TryRecvError::Disconnected))
+    }
+
+    /// Sleep out one scrape interval, returning early (`true`) the moment the
+    /// consumer goes away, so a dropped inbox never leaves the thread parked
+    /// for a whole (up to 31-day) interval.
+    fn wait_or_gone(&self, interval: Duration) -> bool {
+        matches!(
+            self.consumer.recv_timeout(interval),
+            Err(RecvTimeoutError::Disconnected)
+        )
     }
 
     /// Publish one scrape; `None` when the consumer is gone (stop scraping).
@@ -111,11 +127,11 @@ pub(crate) fn metrics_slot(
     wake: impl Fn() + Send + Sync + 'static,
 ) -> (MetricsOutbox, MetricsInbox) {
     let slot = SnapshotSlot::with_waker(METRICS_SLOT_MAX_BYTES, wake);
-    let consumer = Arc::new(());
+    let (consumer, consumer_rx) = mpsc::channel();
     (
         MetricsOutbox {
             slot: slot.clone(),
-            consumer: Arc::downgrade(&consumer),
+            consumer: consumer_rx,
             generation: 0,
         },
         MetricsInbox {
@@ -266,7 +282,9 @@ fn run_supervisor(config: MetricsConfig, mut outbox: MetricsOutbox) {
         if outbox.publish(&state).is_none() {
             return; // consumer gone (session ended): stop the supervisor
         }
-        std::thread::sleep(interval);
+        if outbox.wait_or_gone(interval) {
+            return; // consumer gone mid-sleep (reload or session end)
+        }
     }
 }
 
@@ -375,6 +393,51 @@ mod tests {
         assert_eq!(outbox.publish(&MetricsState::default()), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_exits_promptly_when_the_inbox_drops_mid_sleep() {
+        use thegn_core::config::{MetricsTarget, MetricsTargetKind};
+        // A long interval: before the fix the thread slept it out in full after
+        // a config reload dropped its inbox (up to MAX_CADENCE_SECS = 31 days).
+        let config = MetricsConfig {
+            interval_secs: 3600.0,
+            timeout_ms: 1_000,
+            max_body_bytes: 4096,
+            targets: vec![MetricsTarget {
+                name: "gone".into(),
+                url: String::new(),
+                kind: MetricsTargetKind::Command,
+                command: vec!["thegn-no-such-collector-xyz".into()],
+                metrics: Vec::new(),
+                labels: Default::default(),
+            }],
+        };
+        let (outbox, inbox) = metrics_slot(|| {});
+        let handle = std::thread::spawn(move || run_supervisor(config, outbox));
+        // Wait for the first full scrape (generation 2) so the supervisor is
+        // in its interval sleep, not between targets.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut latest = 0;
+        while latest < 2 {
+            assert!(Instant::now() < deadline, "no scrape published");
+            if let Some((generation, _)) = inbox.take() {
+                latest = generation;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        drop(inbox);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "supervisor still sleeping after its inbox dropped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.join().expect("supervisor thread");
+    }
+
     #[test]
     fn metrics_state_bytes_grows_with_samples() {
         let empty = MetricsState::default();
@@ -423,6 +486,18 @@ mod tests {
         assert_eq!(format_sample_value(42.0), "42");
         assert_eq!(format_sample_value(12.25), "12.25");
         assert_eq!(format_sample_value(1_500_000.0), "1.5M");
+        assert_eq!(format_sample_value(1_500.0), "1.5k");
+        assert_eq!(format_sample_value(-2_500.0), "-2.5k");
+    }
+
+    #[test]
+    fn format_sample_value_promotes_values_that_round_up_to_the_next_unit() {
+        // 999_999 is "1000.0k" at one decimal; it must read as the next unit.
+        assert_eq!(format_sample_value(999_999.0), "1.0M");
+        assert_eq!(format_sample_value(-999_960.0), "-1.0M");
+        assert_eq!(format_sample_value(999.999), "1.0k");
+        assert_eq!(format_sample_value(999_940.0), "999.9k");
+        assert_eq!(format_sample_value(999.0), "999");
     }
 
     #[test]
