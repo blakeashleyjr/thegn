@@ -81,13 +81,12 @@ impl Drop for Reservation {
                 .entries
                 .get(&self.key)
                 .is_some_and(|entry| entry.id == self.id)
+                && let Some(entry) = cache.entries.remove(&self.key)
             {
-                if let Some(entry) = cache.entries.remove(&self.key) {
-                    drop(entry.notify.send_replace(Some(ReplayResponse {
-                        status: 503,
-                        body: serde_json::json!({"error":"request was cancelled","code":"unavailable"}),
-                    })));
-                }
+                drop(entry.notify.send_replace(Some(ReplayResponse {
+                    status: 503,
+                    body: serde_json::json!({"error":"request was cancelled","code":"unavailable"}),
+                })));
             }
             cache
                 .order
@@ -220,7 +219,7 @@ mod tests {
                 body: serde_json::json!({"sent":true}),
             });
         }
-        let Begin::Wait(mut waiter) = cache.begin("p", "s", "key-123456789012", hash) else {
+        let Begin::Wait(waiter) = cache.begin("p", "s", "key-123456789012", hash) else {
             panic!("pending reservation was evicted under pressure")
         };
         let response = ReplayResponse {

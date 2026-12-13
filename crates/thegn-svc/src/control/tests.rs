@@ -4758,7 +4758,7 @@ async fn lead_input_replay_writes_once() {
 
 #[tokio::test]
 async fn ordinary_listener_success_does_not_bypass_lead_session_authorization_on_replay() {
-    let r = rig(false);
+    let mut r = rig(false);
     let bearer = token(&r, "read,write");
     let key = "k".repeat(20);
     let body = serde_json::json!({"text":"ls"});
