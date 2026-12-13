@@ -110,62 +110,6 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
         CommandIntent::Configured
     );
-    let cfg = thegn_core::config::Config::default();
-    assert_eq!(
-        classify_with_config(parse(&["mcp", "serve"]).command.as_ref(), &cfg, "default"),
-        CommandIntent::StateReadOnly
-    );
-    let mut read_ceiling = thegn_core::config::Config::default();
-    read_ceiling.mcp.serve.scopes = Some(vec!["read".to_string()]);
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref(),
-            &read_ceiling,
-            "default",
-        ),
-        CommandIntent::StateReadOnly
-    );
-    let mut profile_ceiling = thegn_core::config::Config::default();
-    let mut profile = thegn_core::config::ProfileConfig::default();
-    profile.mcp_serve.scopes = Some(vec!["read".to_string()]);
-    profile_ceiling
-        .profiles
-        .insert("reader".to_string(), profile);
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref(),
-            &profile_ceiling,
-            "reader",
-        ),
-        CommandIntent::StateReadOnly
-    );
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref(),
-            &cfg,
-            "default",
-        ),
-        CommandIntent::Configured
-    );
-    let mut write_ceiling = thegn_core::config::Config::default();
-    write_ceiling.mcp.serve.scopes = Some(vec!["read".to_string(), "write".to_string()]);
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read"])
-                .command
-                .as_ref(),
-            &write_ceiling,
-            "default",
-        ),
-        CommandIntent::StateReadOnly,
-        "the effective grant is read-only after the flag narrows the configured ceiling"
-    );
     case!(Command::Agent { .. }, ["agent", "list"]);
     case!(Command::Skills { .. }, ["skills", "list"]);
     case!(Command::Plugin { .. }, ["plugin", "list"]);
@@ -192,6 +136,79 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     assert_eq!(
         classify(parse(&[]).command.as_ref()),
         CommandIntent::Configured
+    );
+}
+
+#[test]
+fn mcp_serve_default_scope_is_read_only() {
+    let cfg = thegn_core::config::Config::default();
+    assert_eq!(
+        classify_with_config(parse(&["mcp", "serve"]).command.as_ref(), &cfg, "default"),
+        CommandIntent::StateReadOnly
+    );
+}
+
+#[test]
+fn mcp_serve_scope_respects_global_ceiling() {
+    let mut read_ceiling = thegn_core::config::Config::default();
+    read_ceiling.mcp.serve.scopes = Some(vec!["read".to_string()]);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &read_ceiling,
+            "default",
+        ),
+        CommandIntent::StateReadOnly
+    );
+    let cfg = thegn_core::config::Config::default();
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &cfg,
+            "default",
+        ),
+        CommandIntent::Configured
+    );
+}
+
+#[test]
+fn mcp_serve_scope_respects_profile_ceiling() {
+    let mut profile_ceiling = thegn_core::config::Config::default();
+    let mut profile = thegn_core::config::ProfileConfig::default();
+    profile.mcp_serve.scopes = Some(vec!["read".to_string()]);
+    profile_ceiling
+        .profiles
+        .insert("reader".to_string(), profile);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &profile_ceiling,
+            "reader",
+        ),
+        CommandIntent::StateReadOnly
+    );
+}
+
+#[test]
+fn mcp_serve_read_flag_narrows_write_ceiling() {
+    let mut write_ceiling = thegn_core::config::Config::default();
+    write_ceiling.mcp.serve.scopes = Some(vec!["read".to_string(), "write".to_string()]);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read"])
+                .command
+                .as_ref(),
+            &write_ceiling,
+            "default",
+        ),
+        CommandIntent::StateReadOnly,
+        "the effective grant is read-only after the flag narrows the configured ceiling"
     );
 }
 
