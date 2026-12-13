@@ -437,7 +437,12 @@ fn plan(cfg: &Config, issue: Option<&str>, all: bool, page: RosterPage, json: bo
     let now_ms = thegn_core::util::now_ms();
     let lanes = gather(cfg, &db, issue, all, page, now_ms)?;
     let facts: Vec<LaneFacts> = lanes.iter().map(|l| l.facts.clone()).collect();
-    let actions = pipeline_supervise::plan(&facts, &cfg.pipeline, &cfg.pipeline.supervisor, now_ms);
+    let actions = pipeline_supervise::plan(
+        &facts,
+        &cfg.pipeline,
+        &cfg.pipeline.supervisor,
+        now_ms,
+    );
 
     if json {
         let vals: Vec<serde_json::Value> = lanes
@@ -562,7 +567,12 @@ fn status(
     let now_ms = thegn_core::util::now_ms();
     let lanes = gather(cfg, &db, issue, all, page, now_ms)?;
     let facts: Vec<LaneFacts> = lanes.iter().map(|l| l.facts.clone()).collect();
-    let actions = pipeline_supervise::plan(&facts, &cfg.pipeline, &cfg.pipeline.supervisor, now_ms);
+    let actions = pipeline_supervise::plan(
+        &facts,
+        &cfg.pipeline,
+        &cfg.pipeline.supervisor,
+        now_ms,
+    );
 
     // Grouped by what it asks of the reader, decisions first — the ordering is
     // the whole value of this verb over `plan`.
@@ -710,7 +720,7 @@ mod tests {
     // Test fixtures seed dispatch rows through the store trait.
     use std::sync::Arc;
 
-    use crate::daemon::stage_executor::{Clock, DbOpener, planning_input};
+    use crate::daemon::stage_executor::{planning_input, Clock, DbOpener};
     use thegn_core::config_pipeline::Requirement;
     use thegn_core::config_pipeline::{Pipeline, PipelineStage};
     use thegn_core::issue::AgentDispatchStatus;
@@ -1011,20 +1021,15 @@ mod tests {
         let after = planning_input(&first_opener, &after_clock, &cfg, "linear:THE-407")
             .unwrap()
             .unwrap();
-        assert!(
-            planning_input(&second_opener, &before_clock, &cfg, "linear:THE-407")
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(planning_input(&second_opener, &before_clock, &cfg, "linear:THE-407")
+            .unwrap()
+            .unwrap()
+            .is_empty());
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].0.row.id, row);
         assert_eq!(before[0].0.approval, ApprovalState::Live);
         assert!(matches!(&before[0].1, SuperviseAction::Advance { .. }));
-        assert_eq!(
-            after[0].0.approval,
-            ApprovalState::Expired { deadline_ms: 5_000 }
-        );
+        assert_eq!(after[0].0.approval, ApprovalState::Expired { deadline_ms: 5_000 });
         assert!(matches!(
             &after[0].1,
             SuperviseAction::Escalate {
@@ -1046,15 +1051,7 @@ mod tests {
             AgentDispatchStatus::WaitingHuman,
         );
 
-        let lanes = gather(
-            &Config::default(),
-            &db,
-            None,
-            false,
-            RosterPage::default(),
-            0,
-        )
-        .unwrap();
+        let lanes = gather(&Config::default(), &db, None, false, RosterPage::default(), 0).unwrap();
         let lane = lanes.iter().find(|lane| lane.row.id == id).unwrap();
         assert_eq!(
             pipeline_run::row_liveness(&lane.row, 0),
