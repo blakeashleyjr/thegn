@@ -611,7 +611,7 @@ fn run_effects(
     if let Some(name) = effects.preview_theme {
         crate::chrome::set_palette(onboarding_palette(cfg, &name, user_themes));
     }
-    if let Some(req) = effects.probe {
+    for req in effects.probes {
         spawn_probe(req, refresh_tx.clone(), waker.clone());
     }
     if effects.login {

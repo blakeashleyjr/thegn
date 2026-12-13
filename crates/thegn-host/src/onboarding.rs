@@ -214,7 +214,7 @@ pub enum WriteOp {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Effects {
     pub writes: Vec<WriteOp>,
-    pub probe: Option<ProbeRequest>,
+    pub probes: Vec<ProbeRequest>,
     /// Spawn `gh auth login` in an interactive pane; re-probe on exit.
     pub login: bool,
     /// Live-apply this theme preset to the runtime palette (preview only, not
@@ -252,11 +252,10 @@ pub struct OnboardingWizard {
     // Effective-config snapshot the diff-on-leave compares against.
     init_worktrees_dir: String,
     init_repo_roots: String,
-    // Baselines as cycle indices: a configured value outside the cycle list
-    // (a user theme, a keymap alias such as `intellij`) lands on index 0, so
-    // comparing names would mistake "untouched" for "changed to index 0".
+    // Baselines as cycle indices, including a separate current user-theme choice.
     init_theme_sel: usize,
     init_keymap_sel: usize,
+    theme_choices: Vec<String>,
     init_backend: String,
     init_profile: String,
     // Paths
@@ -343,8 +342,24 @@ impl OnboardingWizard {
             );
         }
         let pos = |list: &[&str], v: &str| list.iter().position(|x| *x == v).unwrap_or(0);
-        let theme_sel = pos(thegn_core::theme::PRESETS, &theme);
-        let keymap_sel = pos(KEYMAP_PRESETS, &keymap);
+        let mut theme_choices: Vec<String> = thegn_core::theme::PRESETS
+            .iter()
+            .map(|preset| (*preset).to_string())
+            .collect();
+        if !theme_choices.iter().any(|choice| choice == &theme) {
+            theme_choices.push(theme.clone());
+        }
+        let theme_sel = theme_choices
+            .iter()
+            .position(|choice| choice == &theme)
+            .unwrap_or(0);
+        let keymap_normalized = keymap.trim().to_ascii_lowercase();
+        let keymap_choice = match keymap_normalized.as_str() {
+            "vs-code" | "code" => "vscode",
+            "intellij" | "idea" => "jetbrains",
+            other => other,
+        };
+        let keymap_sel = pos(KEYMAP_PRESETS, keymap_choice);
         // Explicit issue accounts already in config → the display list.
         let issue_accounts: Vec<(String, String)> = cfg
             .issues
@@ -386,6 +401,7 @@ impl OnboardingWizard {
             init_repo_roots,
             init_theme_sel: theme_sel,
             init_keymap_sel: keymap_sel,
+            theme_choices,
             init_backend: backend.clone(),
             init_profile: profile.clone(),
             worktrees_dir: cfg.worktrees_dir.clone(),
@@ -585,7 +601,7 @@ impl OnboardingWizard {
                 if self.theme_sel != self.init_theme_sel {
                     w.push(WriteOp::Set {
                         key: "theme.preset".into(),
-                        value: thegn_core::theme::PRESETS[self.theme_sel].to_string(),
+                        value: self.theme_choices[self.theme_sel].clone(),
                     });
                 }
                 if self.keymap_sel != self.init_keymap_sel {
@@ -621,7 +637,7 @@ impl OnboardingWizard {
                 .iter()
                 .find(|w| matches!(w, WriteOp::Host { .. }))
         {
-            effects.probe = Some(ProbeRequest::Host {
+            effects.probes.push(ProbeRequest::Host {
                 name: name.clone(),
                 ssh: ssh.clone(),
             });
@@ -629,11 +645,8 @@ impl OnboardingWizard {
         let i = self.step_index();
         match STEPS.get(i + 1) {
             Some(next) => {
-                let probe = self.enter(*next);
-                // enter() only probes Forge/Sandbox; a Hosts leave-probe (set
-                // above) and an enter-probe can't both occur on one advance.
-                if effects.probe.is_none() {
-                    effects.probe = probe;
+                if let Some(probe) = self.enter(*next) {
+                    effects.probes.push(probe);
                 }
                 Outcome::Do(effects)
             }
@@ -724,14 +737,17 @@ impl OnboardingWizard {
                 .filter(|(_, p)| *p == provider)
                 .count()
                 + 1;
-            while self
-                .issue_accounts
-                .iter()
-                .any(|(taken, _)| *taken == format!("{provider}-{n}"))
-            {
+            loop {
+                let candidate = format!("{provider}-{n}");
+                if !self
+                    .issue_accounts
+                    .iter()
+                    .any(|(taken, _)| taken == &candidate)
+                {
+                    break candidate;
+                }
                 n += 1;
             }
-            format!("{provider}-{n}")
         } else {
             self.issue_name.trim().to_string()
         };
@@ -876,9 +892,7 @@ impl OnboardingWizard {
             Field::SandboxProfile => {
                 self.profile_sel = wrap(self.profile_sel, SANDBOX_PROFILES.len())
             }
-            Field::ThemePreset => {
-                self.theme_sel = wrap(self.theme_sel, thegn_core::theme::PRESETS.len())
-            }
+            Field::ThemePreset => self.theme_sel = wrap(self.theme_sel, self.theme_choices.len()),
             Field::KeymapPreset => self.keymap_sel = wrap(self.keymap_sel, KEYMAP_PRESETS.len()),
             _ => {}
         }
@@ -932,7 +946,7 @@ impl OnboardingWizard {
             // The step is already showing, so `enter` will not re-probe: send
             // the request now or the row sits on "probing…" forever.
             return Outcome::Do(Effects {
-                probe: Some(self.probe_sandbox()),
+                probes: vec![self.probe_sandbox()],
                 ..Effects::default()
             });
         }
@@ -968,7 +982,7 @@ impl OnboardingWizard {
                             self.forge = Probe::Pending;
                             self.forge_action = 0;
                             return Outcome::Do(Effects {
-                                probe: Some(ProbeRequest::Forge),
+                                probes: vec![ProbeRequest::Forge],
                                 ..Effects::default()
                             });
                         }
@@ -1027,7 +1041,7 @@ impl OnboardingWizard {
     fn theme_preview_outcome(&self) -> Option<Outcome> {
         (self.focus == Field::ThemePreset).then(|| {
             Outcome::Do(Effects {
-                preview_theme: Some(thegn_core::theme::PRESETS[self.theme_sel].to_string()),
+                preview_theme: Some(self.theme_choices[self.theme_sel].clone()),
                 ..Effects::default()
             })
         })
@@ -1423,7 +1437,7 @@ impl OnboardingWizard {
                 Line::segs(self.cycle_row(
                     "theme     ",
                     self.focus == Field::ThemePreset,
-                    thegn_core::theme::PRESETS[self.theme_sel],
+                    &self.theme_choices[self.theme_sel],
                 )),
                 Line::segs(self.cycle_row(
                     "keymap    ",
@@ -1661,7 +1675,7 @@ mod tests {
         goto(&mut w, Step::Paths);
         w.move_focus(1);
         match enter(&mut w) {
-            Outcome::Do(e) => assert_eq!(e.probe, Some(ProbeRequest::Forge)),
+            Outcome::Do(e) => assert_eq!(e.probes, vec![ProbeRequest::Forge]),
             o => panic!("expected Do, got {o:?}"),
         }
         assert_eq!(w.forge, Probe::Pending);
@@ -1670,7 +1684,7 @@ mod tests {
         assert_eq!(w.step, Step::Paths);
         w.move_focus(1); // re-entering a step resets focus to its first field
         match enter(&mut w) {
-            Outcome::Do(e) => assert_eq!(e.probe, None),
+            Outcome::Do(e) => assert!(e.probes.is_empty()),
             o => panic!("expected Do, got {o:?}"),
         }
         goto(&mut w, Step::Sandbox);
@@ -1805,16 +1819,36 @@ mod tests {
         typ(&mut w, "build box");
         enter(&mut w);
         typ(&mut w, "me@build.example.com:2222");
-        match enter(&mut w) {
+        let effects = match enter(&mut w) {
             Outcome::Do(e) => {
                 assert!(e.writes.contains(&WriteOp::Host {
                     name: "build-box".into(),
                     ssh: "me@build.example.com:2222".into()
                 }));
-                assert!(matches!(e.probe, Some(ProbeRequest::Host { .. })));
+                assert!(
+                    e.probes
+                        .iter()
+                        .any(|probe| matches!(probe, ProbeRequest::Host { .. }))
+                );
+                assert!(
+                    e.probes
+                        .iter()
+                        .any(|probe| matches!(probe, ProbeRequest::Sandbox(_)))
+                );
+                e
             }
             o => panic!("expected Do, got {o:?}"),
+        };
+        assert_eq!(w.step, Step::Sandbox);
+        assert_eq!(w.sandbox_avail, Probe::Pending);
+        w.apply_probe(ProbeResult::Sandbox(Vec::new()));
+        assert_eq!(w.sandbox_avail, Probe::Done(Vec::new()));
+        match w.handle_key(&KeyCode::Char('r'), NONE) {
+            Outcome::Do(e) => assert!(matches!(e.probes.as_slice(), [ProbeRequest::Sandbox(_)])),
+            o => panic!("r after probe completion must start a new probe, got {o:?}"),
         }
+        assert_eq!(w.sandbox_avail, Probe::Pending);
+        assert_eq!(effects.probes.len(), 2);
         // Empty fields skip cleanly.
         let mut w2 = wiz();
         goto(&mut w2, Step::Hosts);
@@ -1822,8 +1856,7 @@ mod tests {
         match enter(&mut w2) {
             Outcome::Do(e) => {
                 assert!(e.writes.is_empty());
-                // Sandbox enter-probe replaces the absent host probe.
-                assert!(matches!(e.probe, Some(ProbeRequest::Sandbox(_))));
+                assert!(matches!(e.probes.as_slice(), [ProbeRequest::Sandbox(_)]));
             }
             o => panic!("expected Do, got {o:?}"),
         }
@@ -1851,7 +1884,7 @@ mod tests {
         // whether it worked, without restarting the wizard.
         match w.handle_key(&KeyCode::Char('r'), NONE) {
             Outcome::Do(e) => assert!(
-                matches!(e.probe, Some(ProbeRequest::Sandbox(_))),
+                matches!(e.probes.as_slice(), [ProbeRequest::Sandbox(_)]),
                 "r must dispatch a fresh probe: {e:?}"
             ),
             o => panic!("r must dispatch a fresh probe, got {o:?}"),
@@ -1962,29 +1995,57 @@ mod tests {
         cfg.keymap_preset = "intellij".into();
         cfg.repo_roots = vec!["~/code".into()];
         let mut w = OnboardingWizard::new(&cfg);
-        goto(&mut w, Step::Tour);
+        goto(&mut w, Step::Appearance);
+        w.move_focus(1);
         match enter(&mut w) {
-            Outcome::Close { effects, .. } => assert!(
-                effects.writes.is_empty(),
+            Outcome::Do(e) => assert!(
+                e.writes.is_empty(),
                 "untouched appearance must not write: {:?}",
-                effects.writes
+                e.writes
             ),
-            o => panic!("expected close, got {o:?}"),
+            o => panic!("expected transition out of Appearance, got {o:?}"),
         }
-        // An explicit pick still writes.
+
+        // Returning to the configured user theme restores its preview and is
+        // still an untouched selection.
         let mut w = OnboardingWizard::new(&cfg);
         goto(&mut w, Step::Appearance);
         w.handle_key(&KeyCode::RightArrow, NONE);
-        w.move_focus(1); // → keymap (untouched), the step's last field
+        match w.handle_key(&KeyCode::LeftArrow, NONE) {
+            Outcome::Do(e) => assert_eq!(e.preview_theme.as_deref(), Some("my-user-theme")),
+            o => panic!("expected user-theme preview, got {o:?}"),
+        }
+        w.move_focus(1);
         match enter(&mut w) {
-            Outcome::Do(e) => assert_eq!(
-                e.writes,
-                vec![WriteOp::Set {
-                    key: "theme.preset".into(),
-                    value: thegn_core::theme::PRESETS[1].into(),
-                }]
-            ),
-            o => panic!("expected Do, got {o:?}"),
+            Outcome::Do(e) => assert!(e.writes.is_empty()),
+            o => panic!("expected transition out of Appearance, got {o:?}"),
+        }
+
+        // From the user theme, prism is a distinct explicit selection.
+        let mut w = OnboardingWizard::new(&cfg);
+        goto(&mut w, Step::Appearance);
+        match w.handle_key(&KeyCode::RightArrow, NONE) {
+            Outcome::Do(e) => assert_eq!(e.preview_theme.as_deref(), Some("prism")),
+            o => panic!("expected prism preview, got {o:?}"),
+        }
+        w.move_focus(1);
+        match enter(&mut w) {
+            Outcome::Do(e) => assert!(e.writes.contains(&WriteOp::Set {
+                key: "theme.preset".into(),
+                value: "prism".into(),
+            })),
+            o => panic!("expected explicit prism write, got {o:?}"),
+        }
+
+        // `intellij` is the live keymap alias for jetbrains, leaving default
+        // reachable as an explicit change rather than collapsing to index 0.
+        let mut w = OnboardingWizard::new(&cfg);
+        goto(&mut w, Step::Appearance);
+        w.move_focus(1);
+        w.handle_key(&KeyCode::RightArrow, NONE); // jetbrains → default
+        match enter(&mut w) {
+            Outcome::Do(e) => assert!(e.writes.contains(&WriteOp::KeymapPreset("default".into()))),
+            o => panic!("expected explicit default keymap write, got {o:?}"),
         }
     }
 
