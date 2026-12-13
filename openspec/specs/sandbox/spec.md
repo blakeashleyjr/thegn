@@ -1212,6 +1212,11 @@ workspace mounts); it is not controlled by the repository's `.thegn.*` file.
 The repository's top-level `env` selector MAY name a globally configured
 environment only when its resulting sandbox does not weaken the clamped base;
 otherwise the selector is denied and the configured default is used.
+For resource limits, a `cpu`, `memory`, `cpu_total` or `memory_total` of `0`
+disables the cap, so a selected environment carrying `0` under a nonzero
+trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
+and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
+absolute ceiling and is denied with a reason saying so.
 Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
@@ -1251,7 +1256,9 @@ event as `hooks.<event>` categories): such a request MUST NOT be applied
 unless a matching approval has been recorded. An unapproved additive request
 is surfaced as pending, not applied, and the worktree still opens — an
 unapproved hook in particular MUST NOT run and MUST NOT block the lifecycle
-operation it is attached to. Approval is matched by the request's canonical
+operation it is attached to. Each unapproved sandbox request (mounts, volumes,
+`init_script`, `image`, `ports`, `gpu`) also records a denial in the clamp
+trace, so `thegn config explain` shows it. Approval is matched by the request's canonical
 form, so a later edit that changes the requested set re-prompts.
 
 #### Scenario: An unapproved mount is not applied
@@ -1259,6 +1266,13 @@ form, so a later edit that changes the requested set re-prompts.
 - **WHEN** a repo overlay requests `mounts = ["/etc:/host-etc:ro"]` with no
   recorded approval
 - **THEN** the mount is not bound and the request is surfaced as pending
+
+#### Scenario: An unapproved volume appears in the clamp trace
+
+- **WHEN** a repo overlay requests `volumes = { "/host/cache" = "/cache" }`
+  with no recorded approval
+- **THEN** the volume is not bound, the request is pending, and the clamp
+  trace records a denial for `sandbox.volumes`
 
 #### Scenario: An approved request applies on the next launch
 
