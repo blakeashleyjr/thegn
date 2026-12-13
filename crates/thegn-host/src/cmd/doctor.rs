@@ -1411,6 +1411,23 @@ fn hostkey_report() {
     }
 }
 
+/// The `agent sock` wording for one sandbox tier. The socket is reachable only
+/// when BOTH the variable is passed through and its directory (`/run/user`) is
+/// mounted; either half alone is reported as such.
+fn agent_sock_exposure(seals: bool, sock_passed: bool, bus_mount: bool) -> &'static str {
+    match (seals, sock_passed, bus_mount) {
+        (true, _, _) => "sealed (SSH_AUTH_SOCK dropped; /run/user not mounted)",
+        (false, true, true) => "reachable (SSH_AUTH_SOCK + /run/user mounted)",
+        (false, true, false) => {
+            "SSH_AUTH_SOCK passed, but /run/user not mounted (socket unreachable)"
+        }
+        (false, false, true) => {
+            "/run/user mounted, but SSH_AUTH_SOCK not passed (socket not advertised)"
+        }
+        (false, false, false) => "not exposed",
+    }
+}
+
 /// The per-tier secret-exposure listing: exactly which secret-bearing env vars,
 /// sockets, and mounts each sandbox tier's effective config would hand a pane
 /// (THE-66). Makes the trade visible before it bites.
@@ -1430,6 +1447,7 @@ fn exposure_report(cfg: &Config) {
         })
         .collect();
     let bus_mount = mounts.iter().any(|m| m.starts_with("/run/user"));
+    let sock_passed = pass.iter().any(|k| k == "SSH_AUTH_SOCK");
     let gpg_mount = mounts.iter().find(|m| m.contains(".gnupg"));
     for tier in [
         SandboxProfile::Open,
@@ -1458,15 +1476,7 @@ fn exposure_report(cfg: &Config) {
         }
         outln!(
             "    agent sock  {}",
-            if seals {
-                "sealed (SSH_AUTH_SOCK dropped; /run/user not mounted)"
-            } else if bus_mount {
-                "reachable (SSH_AUTH_SOCK + /run/user mounted)"
-            } else if pass.iter().any(|k| k == "SSH_AUTH_SOCK") {
-                "SSH_AUTH_SOCK passed, but /run/user not mounted (socket unreachable)"
-            } else {
-                "not exposed"
-            }
+            agent_sock_exposure(seals, sock_passed, bus_mount)
         );
         match gpg_mount {
             Some(m) => outln!("    gpg home    {m}"),
@@ -5810,6 +5820,17 @@ fn gh_authenticated() -> bool {
 /// `$XDG_STATE_HOME`. A named `--profile` deliberately reroots the latter and
 /// not the former. Printing both, plus each `repo_roots` entry with an
 /// exists/missing marker, turns "thegn says I have no repos" into one glance.
+/// The `(config key, value)` rows for the two root-directory settings in the
+/// Paths section, labelled with their canonical config keys (`projects_dir`,
+/// not its deprecated `workspaces_dir` alias), so a label copied into
+/// config.toml is accepted without a deprecation warning.
+fn root_path_settings(cfg: &Config) -> [(&'static str, &str); 2] {
+    [
+        ("worktrees_dir", cfg.worktrees_dir.as_str()),
+        ("projects_dir", cfg.workspaces_dir.as_str()),
+    ]
+}
+
 fn paths_report(cfg: &Config) {
     outln!("Paths");
     let mark = |p: &std::path::Path| if p.exists() { "" } else { "  (MISSING)" };
@@ -5848,10 +5869,7 @@ fn paths_report(cfg: &Config) {
             mark(&path)
         );
     }
-    for (key, value) in [
-        ("worktrees_dir", cfg.worktrees_dir.as_str()),
-        ("workspaces_dir", cfg.workspaces_dir.as_str()),
-    ] {
+    for (key, value) in root_path_settings(cfg) {
         if thegn_core::config_validate::validate_path_setting(key, value).is_err() {
             outln!("  {key:<15} <invalid: control characters>");
             continue;
@@ -6404,18 +6422,23 @@ fn current_worktree_root() -> Option<std::path::PathBuf> {
 
 /// Names of custom `merge.<name>.driver` definitions in the repo's git config
 /// (the drivers a `.gitattributes merge=<name>` can route a fold into).
+/// Runs under the doctor probe bound, so a git config `include.path` on a hung
+/// filesystem cannot block doctor: a timeout reads as "no drivers".
 // off-loop: doctor is a synchronous CLI verb.
-#[expect(clippy::disallowed_methods)]
 fn custom_merge_drivers() -> Vec<String> {
-    let out = thegn_core::util::git_cmd(std::path::Path::new("."))
-        .args(["config", "--get-regexp", r"^merge\..*\.driver$"])
-        .stdin(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    if !out.status.success() {
+    let mut command = thegn_core::util::git_cmd(std::path::Path::new("."));
+    command.args(["config", "--get-regexp", r"^merge\..*\.driver$"]);
+    merge_drivers_from(command)
+}
+
+/// Parse `merge.<name>.driver` names from a bounded run of `command`; any
+/// failure, timeout or truncated output yields no drivers.
+fn merge_drivers_from(command: std::process::Command) -> Vec<String> {
+    let run = doctor_probe(command);
+    if !(run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof) {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&run.stdout.bytes)
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         // `merge.<name>.driver` → `<name>`.
@@ -6634,6 +6657,16 @@ fn reserved_backend_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<St
 /// Print the resolved sandbox boundary honestly: which backend(s) would run, the
 /// isolation class each one actually provides ("what would have to fail for an
 /// escape"), and the policy each hardening preset imposes.
+/// The chain's first usable backend, before the isolation floor is applied.
+/// Labelled `first usable` (not `selected`) so it cannot read as a second,
+/// disagreeing selection next to the floor-aware `selected` row.
+fn first_usable_line(first: Option<&str>) -> String {
+    match first {
+        Some(name) => format!("  first usable  {name} (before the isolation floor)"),
+        None => "  first usable  (none usable \u{2014} panes run on the host)".to_owned(),
+    }
+}
+
 fn sandbox_report(cfg: &Config) {
     outln!("Sandbox boundary");
     active_escape_hatches_report(cfg);
@@ -6731,10 +6764,12 @@ fn sandbox_report(cfg: &Config) {
         selected.label(),
         selected_class.as_str()
     );
-    match thegn_core::sandbox_support::first_ready(&report) {
-        Some(r) => outln!("  selected      {} (first usable in the chain)", r.name),
-        None => outln!("  selected      (none usable \u{2014} panes run on the host)"),
-    }
+    outln!(
+        "{}",
+        first_usable_line(
+            thegn_core::sandbox_support::first_ready(&report).map(|r| r.name.as_str())
+        )
+    );
     // Per-backend container-management ops (the Containers tab + `sandbox
     // gc/prune` surface). Reported for every usable OCI backend in the chain so
     // it's clear which ops each engine advertises (apple is list-only; podman/
@@ -11452,5 +11487,61 @@ args = ["--verbose"]
         env.ssh.host = "-oProxyCommand=id".into();
         cfg.env.insert("bad-target".into(), env);
         assert!(ssh_env_placements(&cfg).is_empty());
+    }
+
+    #[test]
+    fn paths_report_labels_projects_root_with_canonical_key() {
+        let cfg = Config {
+            workspaces_dir: "/srv/projects".into(),
+            ..Config::default()
+        };
+        let rows = root_path_settings(&cfg);
+        assert!(rows.iter().all(|(key, _)| *key != "workspaces_dir"));
+        assert!(rows.contains(&("projects_dir", "/srv/projects")));
+    }
+
+    #[test]
+    fn agent_sock_reachable_only_when_variable_passed_and_dir_mounted() {
+        // `/run/user` mounted but SSH_AUTH_SOCK not passed: not reachable.
+        let only_mount = agent_sock_exposure(false, false, true);
+        assert!(!only_mount.starts_with("reachable"), "{only_mount}");
+        assert!(only_mount.contains("not passed"), "{only_mount}");
+        assert!(agent_sock_exposure(false, true, true).starts_with("reachable"));
+        assert!(agent_sock_exposure(false, true, false).contains("not mounted"));
+        assert_eq!(agent_sock_exposure(false, false, false), "not exposed");
+        assert!(agent_sock_exposure(true, true, true).starts_with("sealed"));
+    }
+
+    #[test]
+    fn sandbox_report_first_usable_row_is_not_a_second_selected_row() {
+        let some = first_usable_line(Some("bwrap"));
+        assert!(some.trim_start().starts_with("first usable"), "{some}");
+        assert!(some.contains("bwrap"));
+        let none = first_usable_line(None);
+        assert!(none.trim_start().starts_with("first usable"), "{none}");
+    }
+
+    #[test]
+    fn merge_driver_probe_is_bounded_and_timeout_means_no_drivers() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf 'merge.hung.driver cat\\n'; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        let drivers = merge_drivers_from(command);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "probe was not bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(drivers.is_empty(), "{drivers:?}");
+    }
+
+    #[test]
+    fn merge_driver_probe_parses_driver_names() {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'merge.ours.driver true\\nmerge.union-x.driver cat %%A\\n'",
+        ]);
+        assert_eq!(merge_drivers_from(command), vec!["ours", "union-x"]);
     }
 }
