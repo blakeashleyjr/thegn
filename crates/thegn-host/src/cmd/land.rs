@@ -25,7 +25,7 @@ use thegn_core::merge_lifecycle::{LifecycleAction, LifecycleEvent, decide};
 use thegn_core::outln;
 use thegn_core::store::{
     LandedProvenance, MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation,
-    MergeOutcomeOperation, MergeOutcomeWrite, WorktreeAuxStore,
+    MergeOutcomeOperation, MergeOutcomeWrite, WorkspaceStore, WorktreeAuxStore,
 };
 
 use crate::integrate::{self, AttemptOutcome};
@@ -270,16 +270,33 @@ fn land_branch_pinned_with_options(
     Ok((branch, target, outcome, trusted_audit))
 }
 
-/// The key `run` files its bookkeeping under: Git's own registered path for
-/// the worktree (THE-3298). An explicit `--worktree ../wt` would otherwise be
-/// passed verbatim as the registry key and match no row. Git's registered
-/// path is what the registry was keyed by when the worktree was created, so it
-/// is preferred over a plain `canonicalize` (macOS `/var` vs `/private/var`).
-/// A path Git does not list falls back to its absolute form.
-fn land_worktree_key(wt: PathBuf) -> PathBuf {
-    match thegn_core::worktree::inspect_registered(&wt, &wt) {
-        Ok(identity) => identity.registered_path().as_path().to_path_buf(),
-        Err(_) => std::path::absolute(&wt).unwrap_or(wt),
+/// Find the existing registry spelling for a worktree by canonical filesystem
+/// identity. The registry may intentionally retain a symlinked `worktrees_dir`
+/// spelling, while Git reports the real path. Fail before the fold when there
+/// is no unique row: an unresolved alias cannot safely be used for bookkeeping.
+fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<PathBuf> {
+    let requested = wt
+        .canonicalize()
+        .context("resolving land worktree filesystem identity")?;
+    let repo_root = root
+        .canonicalize()
+        .context("resolving land repository filesystem identity")?;
+    let matches = db
+        .worktrees()?
+        .into_iter()
+        .filter(|row| {
+            std::fs::canonicalize(&row.worktree)
+                .is_ok_and(|path| path == requested)
+                && std::fs::canonicalize(&row.repo_root)
+                    .is_ok_and(|path| path == repo_root)
+        })
+        .map(|row| PathBuf::from(row.worktree))
+        .take(2)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [key] => Ok(key.clone()),
+        [] => bail!("could not find a worktree registry row for {}", wt.display()),
+        _ => bail!("worktree path {} matches multiple registry rows", wt.display()),
     }
 }
 
@@ -297,10 +314,16 @@ pub fn run(
     trust_gate: bool,
     release_sandbox: bool,
 ) -> Result<()> {
-    let wt = land_worktree_key(super::resolve_worktree(worktree));
-    let root = integrate::main_checkout(&wt).context("not inside a git repository")?;
+    let requested = super::resolve_worktree(worktree);
+    let root = integrate::main_checkout(&requested).context("not inside a git repository")?;
+    let requested_canonical = requested
+        .canonicalize()
+        .context("resolving land worktree filesystem identity")?;
+    let root_canonical = root
+        .canonicalize()
+        .context("resolving land repository filesystem identity")?;
+    let non_root = requested_canonical != root_canonical;
     let mq = cfg.repo_merge_queue(&root);
-    let non_root = Path::new(&wt) != root;
     let lifecycle_required = non_root
         && !matches!(
             decide(&mq, LifecycleEvent::LandedInPlace),
@@ -317,6 +340,11 @@ pub fn run(
     // through the git fold and the post-land write. A controller can migrate
     // either before this preflight or after the operation, never in between.
     let db = open_land_db(operation)?;
+    let wt = if non_root {
+        land_worktree_key(db.db(), &root, &requested)?
+    } else {
+        root.clone()
+    };
     if let Some(msg) = crate::merge_ops::remote_target_guard(db.db(), &root)? {
         anyhow::bail!("{msg}");
     }
@@ -1509,22 +1537,34 @@ mod landed_row_tests {
 #[cfg(test)]
 mod worktree_key_tests {
     use std::path::Path;
+    use thegn_core::db::Db;
+    use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 
-    /// THE-3298: `thegn land --worktree <non-canonical path>` must file its
-    /// bookkeeping under Git's registered worktree path, not the argument
-    /// verbatim. Before the fix `run` keyed the registry by `resolve_worktree`'s
-    /// output, which returns an explicit argument unchanged, so the landed row
-    /// and sidebar filing matched no registry row.
+    /// THE-3298: `thegn land --worktree <alias>` must keep bookkeeping under
+    /// the existing registry key, even when Git and the argument resolve to a
+    /// different spelling. Before the fix `run` keyed by the Git path or the
+    /// argument verbatim, either of which could miss a symlinked registry key.
     #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "creates an isolated git worktree fixture"
     )]
-    fn explicit_worktree_argument_resolves_to_the_registered_path() {
+    fn explicit_worktree_argument_keeps_the_existing_alias_registry_key() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
-        let wt = temp.path().join("wt");
         std::fs::create_dir(&repo).unwrap();
+        let real_worktrees = temp.path().join("worktrees");
+        std::fs::create_dir(&real_worktrees).unwrap();
+        let linked_worktrees = temp.path().join("worktrees-link");
+        let linked =
+            crate::platform::symlink_dir_for_test(&real_worktrees, &linked_worktrees).is_ok();
+        let worktree_parent = if linked {
+            linked_worktrees
+        } else {
+            // Keep the lexical-alias case on hosts where symlinks are unavailable.
+            repo.join("..").join("worktrees")
+        };
+        let wt = worktree_parent.join("wt");
         let git = |dir: &Path, args: &[&str]| {
             let output = thegn_core::util::git_cmd(dir)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1566,30 +1606,83 @@ mod worktree_key_tests {
                 wt.to_str().unwrap(),
             ],
         );
-        let registered = super::land_worktree_key(wt.clone());
-
-        // A `..` alias of the same worktree, as `--worktree ../wt` from inside
-        // `repo` would name it.
-        let alias = repo.join("..").join("wt");
-        let resolved = crate::cmd::resolve_worktree(Some(alias.to_string_lossy().into_owned()));
-        assert_eq!(
-            resolved, alias,
-            "resolve_worktree keeps the argument verbatim"
-        );
-        assert_eq!(super::land_worktree_key(resolved), registered);
-
-        #[cfg(unix)]
-        {
-            let link = temp.path().join("wt-link");
-            std::os::unix::fs::symlink(&wt, &link).unwrap();
-            assert_eq!(super::land_worktree_key(link), registered);
+        // The registry preserves the allocation spelling, including a symlinked
+        // worktrees directory when the host permits creating one.
+        let alias = wt.clone();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_components = cwd.components().collect::<Vec<_>>();
+        let alias_components = alias.components().collect::<Vec<_>>();
+        let common = cwd_components
+            .iter()
+            .zip(&alias_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut selector = PathBuf::new();
+        for _ in common..cwd_components.len() {
+            selector.push("..");
         }
-
-        // Git's registered path is the one `git worktree add` recorded.
+        for component in &alias_components[common..] {
+            selector.push(component.as_os_str());
+        }
+        let resolved = crate::cmd::resolve_worktree(Some(selector.to_string_lossy().into_owned()));
         assert_eq!(
-            registered.canonicalize().unwrap(),
-            wt.canonicalize().unwrap()
+            resolved, selector,
+            "resolve_worktree preserves the relative selector"
         );
-        assert!(!registered.to_string_lossy().contains(".."));
+        assert!(resolved.is_relative());
+        let alias_key = alias.to_string_lossy().into_owned();
+        let root_key = repo.to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.put_workspace(&root_key, "repo", "repo").unwrap();
+        db.put_worktree("repo-feature", &root_key, &alias_key, "feature", None, None)
+            .unwrap();
+
+        let key = super::land_worktree_key(&db, &repo, &resolved).unwrap();
+        assert_eq!(key.to_string_lossy(), alias_key);
+        assert_eq!(key.canonicalize().unwrap(), wt.canonicalize().unwrap());
+
+        // Both the landed projection and sidebar filing use the existing key.
+        let observed = db.observe_merge_outcome(&alias_key).unwrap();
+        super::persist_landed_row(
+            &db,
+            &observed,
+            super::LandedRowFacts {
+                worktree: &key,
+                branch: "feature",
+                repo_root: &repo,
+                target_branch: "main",
+                result_oid: "folded-commit",
+                trusted_audit: None,
+            },
+        )
+        .unwrap();
+        let cfg = thegn_core::config::Config::default();
+        crate::merge_lifecycle::apply_landed_in_place_checked(
+            &cfg.repo_merge_queue(&repo),
+            &db,
+            &repo,
+            &alias_key,
+            "feature",
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_merge_queue().unwrap()[0].worktree,
+            alias_key,
+            "landed row retains the registry key"
+        );
+        let rows = db.worktrees().unwrap();
+        assert_eq!(rows.len(), 1, "filing must not create a duplicate row");
+        assert_eq!(rows[0].worktree, alias_key);
+        let merged_folder = db
+            .folders_for_workspace(&root_key)
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.name == "Merged")
+            .expect("landed filing creates the Merged folder");
+        assert_eq!(
+            rows[0].folder_id,
+            Some(merged_folder.folder_id),
+            "sidebar filing updates the existing registry row"
+        );
     }
 }

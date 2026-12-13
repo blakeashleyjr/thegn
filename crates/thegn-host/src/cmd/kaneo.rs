@@ -422,12 +422,16 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Whether the configured Kaneo `api_key` resolves to a usable value. The key
-/// goes through the same `expand_env_ref` path the backend's secret resolution
-/// uses, so any `env:VAR` (not just `env:KANEO_API_KEY`) counts only when the
-/// variable is set and non-empty, and a `file:` ref only when it reads.
+/// Whether the configured Kaneo `api_key` resolves to a usable value. It uses
+/// the issue backend's typed secret resolver, including its literal, env, file,
+/// and keyring behavior.
 fn api_key_configured(key: &str) -> bool {
-    thegn_core::config::expand_env_ref(key).is_some_and(|v| !v.trim().is_empty())
+    thegn_svc::secret::resolve(
+        key,
+        thegn_core::secretref::BareAs::Literal,
+        "issues:kaneo",
+    )
+    .is_some_and(|value| !value.trim().is_empty())
 }
 
 fn age_secs(fetched_at_ms: i64) -> i64 {
@@ -475,7 +479,9 @@ mod tests {
         assert!(!api_key_configured("env:THEGN_TEST_KANEO_UNSET_KEY"));
         assert!(!api_key_configured("env:THEGN_TEST_KANEO_BLANK_KEY"));
         assert!(api_key_configured("env:THEGN_TEST_KANEO_SET_KEY"));
+        assert!(api_key_configured("env: THEGN_TEST_KANEO_SET_KEY"));
         assert!(!api_key_configured("env:KANEO_API_KEY"));
+        assert!(!api_key_configured("keyring:"));
         assert!(api_key_configured("kaneo_literal_key"));
         assert!(!api_key_configured(""));
     }
