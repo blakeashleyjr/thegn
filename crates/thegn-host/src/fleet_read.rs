@@ -164,8 +164,11 @@ pub(crate) fn usage_from_readings(
 fn ai_spend_now(now_ms: i64) -> thegn_core::proxy::stats::AiSpend {
     use thegn_core::store::ModelProxyStore;
     let month = fleet_cost::utc_month_start_ms(now_ms);
-    let rows = thegn_core::db::Db::open()
-        .and_then(|db| db.model_proxy_requests_since(month, 200_000))
+    let rows = thegn_core::db::Db::open_read_only_current()
+        .and_then(|db| match db {
+            Some(db) => db.model_proxy_requests_since(month, 200_000),
+            None => Ok(Vec::new()),
+        })
         .unwrap_or_default();
     thegn_core::proxy::stats::ai_spend(&rows, now_ms, fleet_cost::utc_day_start_ms(now_ms), month)
 }
@@ -401,7 +404,15 @@ pub(crate) fn env_inventory(
 /// its bound sandbox id. Unreadable rows are skipped (logged at debug).
 fn recorded_sandboxes(cfg: &Config) -> Vec<RecordedSandbox> {
     use thegn_core::store::WorkspaceStore;
-    let rows = match thegn_core::db::Db::open().and_then(|db| db.worktrees()) {
+    let db = match thegn_core::db::Db::open_read_only_current() {
+        Ok(Some(db)) => db,
+        Ok(None) => return Vec::new(),
+        Err(error) => {
+            tracing::warn!(target: "thegn::fleet", error = %format!("{error:#}"), "worktree rows unreadable; no sandbox is joined");
+            return Vec::new();
+        }
+    };
+    let rows = match db.worktrees() {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(target: "thegn::fleet", error = %format!("{error:#}"), "worktree rows unreadable; no sandbox is joined");
@@ -410,12 +421,12 @@ fn recorded_sandboxes(cfg: &Config) -> Vec<RecordedSandbox> {
     };
     rows.into_iter()
         .filter(|row| Path::new(&row.worktree).is_dir())
-        .filter_map(|row| recorded_for(cfg, &row.worktree))
+        .filter_map(|row| recorded_for(cfg, &row.worktree, &db))
         .collect()
 }
 
-fn recorded_for(cfg: &Config, worktree: &str) -> Option<RecordedSandbox> {
-    let env = match crate::cmd::env::resolve_for(cfg, Some(worktree.to_string())) {
+fn recorded_for(cfg: &Config, worktree: &str, db: &thegn_core::db::Db) -> Option<RecordedSandbox> {
+    let env = match crate::cmd::env::resolve_for_with_db(cfg, worktree, Some(db)) {
         Ok(env) => env,
         Err(error) => {
             tracing::debug!(target: "thegn::fleet", worktree, error = %format!("{error:#}"), "env unresolved");

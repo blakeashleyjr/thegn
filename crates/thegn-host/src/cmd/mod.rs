@@ -214,7 +214,9 @@ fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path
 /// exist here); an existing relative local Git path resolves to its worktree
 /// root, other relative paths are canonicalized or left lexically joined.
 pub(crate) fn absolute_worktree_arg(arg: &str, cwd: &Path) -> PathBuf {
-    let path = PathBuf::from(arg);
+    // Re-collecting the components drops a trailing slash and `.` segments, so
+    // `/repo/` keys the same row as `/repo` (THE-3296).
+    let path: PathBuf = Path::new(arg).components().collect();
     if path.is_absolute() {
         return thegn_core::repo::worktree_root_for_cwd(&path).unwrap_or(path);
     }

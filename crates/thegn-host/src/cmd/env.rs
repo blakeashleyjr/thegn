@@ -2161,11 +2161,30 @@ pub(crate) fn resolve_for(
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
-    let loc = GitLoc::for_worktree_op(Path::new(&wt), "env resolve").map_err(anyhow::Error::msg)?;
-    let repo_root = repo_root_for(&wt);
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(&wt, &repo_root.to_string_lossy()));
-    resolve_with_selection(cfg, &wt, &repo_root, &loc, read)
+    let db = Db::open_read_only_current()?;
+    resolve_for_with_db(cfg, &wt, db.as_ref())
+}
+
+/// Resolve `wt` using the caller's read-only state snapshot. Fleet report
+/// reads share one handle for its worktree rows, location and env selection.
+pub(crate) fn resolve_for_with_db(
+    cfg: &Config,
+    wt: &str,
+    db: Option<&Db>,
+) -> Result<thegn_core::env::Environment> {
+    let path = Path::new(wt);
+    let loc = match db {
+        Some(db) => {
+            GitLoc::for_worktree_op_in(db, path, "env resolve").map_err(anyhow::Error::msg)?
+        }
+        None => GitLoc::Local(path.to_path_buf()),
+    };
+    let repo_root = repo_root_for_with_db(wt, db);
+    let read = match db {
+        Some(db) => db.effective_env_checked(wt, &repo_root.to_string_lossy()),
+        None => Ok(None),
+    };
+    resolve_with_selection(cfg, wt, &repo_root, &loc, read)
 }
 
 /// Resolve `wt`'s environment from an already-performed selection read. A
@@ -2861,8 +2880,10 @@ fn warn_provider_rows_in_workspace(db: &Db, repo_root: &str) {
 }
 
 fn repo_root_for(wt: &str) -> PathBuf {
-    Db::open()
+    Db::open_read_only_current()
         .ok()
+        .flatten()
+        .as_ref()
         .and_then(|db| db.repo_root_for(wt).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -2874,6 +2895,14 @@ fn repo_root_for_in(db: &Db, wt: &str) -> PathBuf {
     db.repo_root_for(wt)
         .ok()
         .flatten()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| repo::main_worktree(Path::new(wt)))
+        .unwrap_or_else(|| PathBuf::from(wt))
+}
+
+fn repo_root_for_with_db(wt: &str, db: Option<&Db>) -> PathBuf {
+    db.and_then(|db| db.repo_root_for(wt).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| repo::main_worktree(Path::new(wt)))
@@ -3199,6 +3228,28 @@ mod selection_tests {
             .expect("selected env resolves");
         assert_eq!(actual.name, "box");
         assert!(!actual.unresolved_selection);
+    }
+
+    #[test]
+    fn readonly_resolver_uses_registered_ssh_location_and_selection() {
+        use thegn_core::channel::Channel;
+        use thegn_core::placement::Placement;
+
+        let dir = tempfile::tempdir().expect("temporary worktree");
+        let wt = dir.path().to_string_lossy().into_owned();
+        let db = Db::open_memory().expect("memory state DB");
+        let location = GitLoc::remote_db_string("build-host-1", 22, false, "/srv/worktree");
+        db.put_worktree("repo/env", &wt, &wt, "feature", Some(&location), None)
+            .expect("register SSH worktree");
+        db.set_worktree_env(&wt, "box").expect("select SSH env");
+        let mut cfg: Config = toml::from_str(
+            "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build-host-1\"\ntransport = \"ssh\"\n",
+        )
+        .expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let actual = resolve_for_with_db(&cfg, &wt, Some(&db)).expect("resolve SSH environment");
+        assert!(matches!(actual.placement, Placement::Ssh(ref ssh) if ssh.host == "build-host-1"));
     }
 
     #[test]
