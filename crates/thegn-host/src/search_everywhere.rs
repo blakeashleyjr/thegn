@@ -990,7 +990,14 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => {
-                let offset = self.palette.scroll_offset();
+                // A short terminal can expose fewer rows than the normal
+                // keyboard window. Keep the selected item inside what this
+                // layer actually drew, even before another key press clamps it.
+                let selected = self.palette.selected_idx();
+                let offset = self
+                    .palette
+                    .scroll_offset()
+                    .max(selected.saturating_add(1).saturating_sub(rows_avail));
                 for (row, item) in self
                     .palette
                     .matches()

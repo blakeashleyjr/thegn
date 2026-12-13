@@ -35,7 +35,10 @@ Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
 with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
 be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
-substring.
+substring. Before query matching, the All-mode Files snapshot SHALL include at
+most the ten highest-frecency distinct usable recent-file paths, retaining the
+highest-ranked persisted line location for each path. This candidate budget is
+separate from the four-row Files section display cap.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score
@@ -60,6 +63,13 @@ selectable; the selected index SHALL continue to refer only to result rows.
 
 - **WHEN** the action query is empty
 - **THEN** actions remain in their existing input frecency order
+
+#### Scenario: Bound recent-file candidates before matching
+
+- **WHEN** more than ten distinct recent-file paths are persisted, including
+  several line locations for one path
+- **THEN** only the ten highest-frecency distinct usable paths are candidates
+  for All-mode Files matches, with one dispatch location retained per path
 
 #### Scenario: Search one source without its All-mode cap
 

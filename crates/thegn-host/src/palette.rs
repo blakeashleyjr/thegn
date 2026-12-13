@@ -858,16 +858,26 @@ pub(crate) fn build_palette(
             .collect(),
         now,
     );
-    for key in recent_files.into_iter().take(MAX_RECENT_FILES) {
-        if let Some(payload) = key.strip_prefix("open-file:") {
-            // payload = "{rel_path}:{line_no}"
-            if let Some((rel_path, _)) = payload.rsplit_once(':') {
-                // Avoid duplicates (the key itself is unique, but the path label might overlap).
-                let full_key = key.clone();
-                if !items.iter().any(|i| i.key == full_key) {
-                    items.push(PaletteItem::new(full_key, format!("📄 {rel_path}")));
-                }
-            }
+    // One file may have many persisted locations (content and symbol results
+    // retain their line numbers). Count distinct usable paths toward the cap,
+    // and keep that file's highest-ranked location as its dispatch target.
+    let mut recent_paths = HashSet::new();
+    for key in recent_files {
+        let Some(payload) = key.strip_prefix("open-file:") else {
+            continue;
+        };
+        // payload = "{rel_path}:{line_no}"
+        let Some((rel_path, _line_no)) = payload.rsplit_once(':') else {
+            continue;
+        };
+        if rel_path.is_empty() || !recent_paths.insert(rel_path.to_string()) {
+            continue;
+        }
+        if !items.iter().any(|item| item.key == key) {
+            items.push(PaletteItem::new(key.clone(), format!("📄 {rel_path}")));
+        }
+        if recent_paths.len() >= MAX_RECENT_FILES {
+            break;
         }
     }
     append_help_topics(&mut items, cfg);
@@ -2315,7 +2325,7 @@ mod tests {
         let rows = (0..12)
             .map(|index| PaletteItem::new(format!("pick-{index}"), format!("Pick {index:02}")))
             .collect::<Vec<_>>();
-        let mut session = crate::search_everywhere::PaletteSession::new(rows);
+        let mut session = crate::search_everywhere::PaletteSession::new(rows.clone());
         for _ in 0..9 {
             session.move_down();
         }
@@ -2326,6 +2336,19 @@ mod tests {
         assert!(
             text.contains("Pick 09"),
             "the selected picker row is drawn: {text}"
+        );
+
+        let mut short_session = crate::search_everywhere::PaletteSession::new(rows);
+        for _ in 0..5 {
+            short_session.move_down();
+        }
+        assert_eq!(short_session.selected_key(), Some("pick-5".to_string()));
+        let mut short_surface = Surface::new(90, 12);
+        short_session.render(&mut short_surface, Rect::full(90, 12));
+        let short_text = short_surface.screen_chars_to_string();
+        assert!(
+            short_text.contains("Pick 05"),
+            "the selected row remains visible in a short layer: {short_text}"
         );
     }
 
@@ -2407,6 +2430,45 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(files.len(), MAX_RECENT_FILES, "{files:?}");
         assert!(files.iter().any(|i| i.key == "open-file:src/f24.rs:1"));
+    }
+
+    #[test]
+    fn recent_file_cap_counts_distinct_paths_not_locations() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        for line in 1..=10 {
+            for _ in 0..3 {
+                db.bump_palette_usage(&format!("open-file:src/lib.rs:{line}"))
+                    .unwrap();
+            }
+        }
+        db.bump_palette_usage("open-file:src/main.rs:1").unwrap();
+
+        let items = build_palette(
+            &crate::session::Session::default(),
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let files = items
+            .iter()
+            .filter(|item| item.key.starts_with("open-file:"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(
+            files
+                .iter()
+                .filter(|item| item.label == "📄 src/lib.rs")
+                .count(),
+            1,
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|item| item.key == "open-file:src/main.rs:1"),
+            "the lower-ranked second file survives: {files:?}"
+        );
     }
 
     #[test]
