@@ -1080,6 +1080,24 @@ fn remove_dotfile_stages(staged: &[(std::path::PathBuf, std::path::PathBuf, std:
 const MAX_DOTFILE_DEPTH: usize = 32;
 const MAX_DOTFILE_ENTRIES: usize = 10_000;
 
+fn collect_bounded_entries<T>(
+    entries: impl IntoIterator<Item = std::io::Result<T>>,
+    queued: &mut usize,
+    mut overflow: impl FnMut(),
+) -> Option<Vec<T>> {
+    let mut collected = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if *queued >= MAX_DOTFILE_ENTRIES {
+            overflow();
+            return None;
+        }
+        *queued += 1;
+        collected.push(entry);
+    }
+    Some(collected)
+}
+
 fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()> {
     let slug = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -1135,9 +1153,9 @@ fn dotfiles_signature(source: &std::path::Path, mode: crate::config::DotfileMode
 }
 
 /// Template-mode signature: a SHA-256 over the bounded tree walk of `source`
-/// (relative path, kind, size and nanosecond mtime of every entry, in sorted
-/// order), so an edit anywhere below the top level — even within the same
-/// second — changes it. Walks within `MAX_DOTFILE_DEPTH` /
+/// (lossless filesystem name, kind, size and signed nanosecond mtime of every
+/// entry, traversed in sorted order), so an edit anywhere below the top level
+/// — even within the same second — changes it. Walks within `MAX_DOTFILE_DEPTH` /
 /// `MAX_DOTFILE_ENTRIES`; past either bound the walk stops and records an
 /// overflow marker (the copy itself then fails on the same bound).
 fn template_signature(source: &std::path::Path) -> String {
@@ -1148,25 +1166,34 @@ fn template_signature(source: &std::path::Path) -> String {
     }
     fn walk(
         dir: &std::path::Path,
-        rel: &str,
         depth: usize,
         entries: &mut usize,
+        queued: &mut usize,
         digest: &mut Sha256,
     ) -> bool {
+        if depth > MAX_DOTFILE_DEPTH {
+            field(digest, b"overflow");
+            return false;
+        }
         let Ok(read) = std::fs::read_dir(dir) else {
             field(digest, b"unreadable");
             return true;
         };
-        let mut children: Vec<_> = read.flatten().collect();
+        // Keep the queued set bounded too: a very wide single directory must
+        // not be fully allocated before we notice that the walk is over budget.
+        let Some(mut children) = collect_bounded_entries(read, queued, || {
+            field(digest, b"overflow");
+        }) else {
+            return false;
+        };
         children.sort_by_key(|e| e.file_name());
         for child in children {
-            if depth > MAX_DOTFILE_DEPTH || *entries >= MAX_DOTFILE_ENTRIES {
+            if *entries >= MAX_DOTFILE_ENTRIES {
                 field(digest, b"overflow");
                 return false;
             }
             *entries += 1;
-            let name = format!("{rel}/{}", child.file_name().to_string_lossy());
-            field(digest, name.as_bytes());
+            field(digest, &os_str_bytes(&child.file_name()));
             let Ok(metadata) = std::fs::symlink_metadata(child.path()) else {
                 field(digest, b"missing");
                 continue;
@@ -1182,14 +1209,20 @@ fn template_signature(source: &std::path::Path) -> String {
             };
             field(digest, kind);
             field(digest, &metadata.len().to_be_bytes());
-            let mtime = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            field(digest, &mtime.to_be_bytes());
-            if kind == b"d" && !walk(&child.path(), &name, depth + 1, entries, digest) {
+            let mtime = metadata.modified().ok().map(|time| {
+                match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(duration) => duration.as_nanos() as i128,
+                    Err(error) => -(error.duration().as_nanos() as i128),
+                }
+            });
+            match mtime {
+                Some(mtime) => {
+                    field(digest, b"time");
+                    field(digest, &mtime.to_be_bytes());
+                }
+                None => field(digest, b"time-unknown"),
+            }
+            if kind == b"d" && !walk(&child.path(), depth + 1, entries, queued, digest) {
                 return false;
             }
         }
@@ -1197,8 +1230,26 @@ fn template_signature(source: &std::path::Path) -> String {
     }
     let mut digest = Sha256::new();
     let mut entries = 0;
-    walk(source, "", 0, &mut entries, &mut digest);
-    format!("template|v2|{}", util::hex_lower(digest.finalize()))
+    let mut queued = 0;
+    walk(source, 0, &mut entries, &mut queued, &mut digest);
+    format!("template|v3|{}", util::hex_lower(digest.finalize()))
+}
+
+#[cfg(unix)]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().flat_map(u16::to_be_bytes).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    value.to_string_lossy().as_bytes().to_vec()
 }
 
 #[cfg(unix)]
@@ -2146,6 +2197,26 @@ mod tests {
     }
 
     #[test]
+    fn signature_entry_enumeration_stops_at_limit_plus_one() {
+        let mut queued = 0;
+        let mut enumerated = 0;
+        let mut overflow = 0;
+        let result = collect_bounded_entries(
+            (0..MAX_DOTFILE_ENTRIES + 100).map(|n| {
+                enumerated += 1;
+                Ok(n)
+            }),
+            &mut queued,
+            || overflow += 1,
+        );
+
+        assert!(result.is_none());
+        assert_eq!(queued, MAX_DOTFILE_ENTRIES);
+        assert_eq!(enumerated, MAX_DOTFILE_ENTRIES + 1);
+        assert_eq!(overflow, 1);
+    }
+
+    #[test]
     fn dotfile_targets_only_authorized_bundles_and_rejects_ambiguous_homes() {
         use crate::config::DotfilesSpec;
         let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
@@ -3008,6 +3079,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn switching_template_to_symlink_replaces_a_directory_target() {
         use crate::config::DotfileMode;
         let root = tempfile::tempdir().unwrap();
@@ -3104,6 +3176,66 @@ mod tests {
         assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn template_mode_signature_distinguishes_non_utf8_nested_names() {
+        use crate::config::DotfileMode;
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let nested = source.join(".config/nvim");
+        std::fs::create_dir_all(&nested).unwrap();
+        let first_name = std::ffi::OsString::from_vec(vec![0xff]);
+        let second_name = std::ffi::OsString::from_vec(vec![0xfe]);
+        let first = nested.join(&first_name);
+        let second = nested.join(&second_name);
+        std::fs::write(&first, "same").unwrap();
+        let dir_time = std::fs::metadata(&nested).unwrap().modified().unwrap();
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        let home = root.path().join("bundle/home");
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+
+        std::fs::rename(&first, &second).unwrap();
+        std::fs::File::open(&nested)
+            .unwrap()
+            .set_modified(dir_time)
+            .unwrap();
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert!(!home.join(".config/nvim").join(first_name).exists());
+        assert_eq!(
+            std::fs::read(home.join(".config/nvim").join(second_name)).unwrap(),
+            b"same"
+        );
+    }
+
+    #[test]
+    fn template_mode_signature_distinguishes_pre_epoch_nanosecond_times() {
+        use crate::config::DotfileMode;
+        use std::time::{Duration, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("item");
+        std::fs::write(&file, "aaaa").unwrap();
+        let set_mtime = |time: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_mtime(UNIX_EPOCH - Duration::from_secs(2));
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        let home = root.path().join("bundle/home");
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+
+        std::fs::write(&file, "bbbb").unwrap();
+        set_mtime(UNIX_EPOCH - Duration::from_secs(1));
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(home.join("item")).unwrap(), "bbbb");
+    }
+
     #[test]
     fn dotenv_hash_is_sha256_and_legacy_values_are_not_allowed() {
         assert_eq!(
@@ -3113,8 +3245,11 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let path = "/wt/.env";
         // A value stored by a pre-SHA-256 build (16-hex SipHash) is not trusted.
-        db.set_ui_state(&dotenv_scope(path), "hash", "0123456789abcdef")
-            .unwrap();
+        use std::hash::{Hash, Hasher};
+        let mut legacy = std::collections::hash_map::DefaultHasher::new();
+        "FOO=1\n".hash(&mut legacy);
+        let legacy = format!("{:016x}", legacy.finish());
+        db.set_ui_state(&dotenv_scope(path), "hash", &legacy).unwrap();
         assert!(!dotenv_allowed(&db, path, "FOO=1\n"));
         allow_dotenv(&db, path, "FOO=1\n").unwrap();
         assert!(dotenv_allowed(&db, path, "FOO=1\n"));

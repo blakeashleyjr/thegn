@@ -233,6 +233,42 @@ fn rollback_returns_to_a_checkpoint() {
 }
 
 #[test]
+fn rollback_reopens_a_checkpoint_event_that_was_admitted_after_checkpoint() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    meter.begin_event();
+    meter.charge_event(100, 0).unwrap();
+    let checkpoint = meter.checkpoint();
+
+    meter.admit_event().unwrap();
+    meter.begin_event();
+    meter.rollback(checkpoint);
+
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 100);
+    assert_eq!(pool.in_use(), (0, 100));
+    meter.abandon_event();
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
+fn rollback_releases_page_bytes_when_the_checkpoint_event_was_abandoned() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    meter.begin_event();
+    meter.charge_event(100, 0).unwrap();
+    let checkpoint = meter.checkpoint();
+
+    meter.begin_event();
+    meter.charge_retained(80).unwrap();
+    meter.rollback(checkpoint);
+
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
 fn an_empty_lease_accepts_nothing_but_nothing() {
     let mut l = AdmissionLease::empty();
     l.reserve(0, 0).unwrap();

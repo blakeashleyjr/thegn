@@ -411,14 +411,19 @@ struct EventCharge {
     children: usize,
 }
 
+const EVENT_OPEN: usize = 0;
+const EVENT_ADMITTED: usize = 1;
+const EVENT_RELEASED: usize = 2;
+
 /// A position in an [`AdmissionMeter`]'s retained accounting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AdmissionCheckpoint {
     records: usize,
     retained: usize,
-    /// The event in progress at the checkpoint (its generation and charge), so
-    /// a rollback releases only what was charged to it afterwards.
-    event: Option<(u64, EventCharge)>,
+    /// The event in progress at the checkpoint (its charge and
+    /// shared lifecycle state), so rollback distinguishes an admitted charge
+    /// from one already released.
+    event: Option<(EventCharge, Arc<AtomicUsize>)>,
 }
 
 /// Accounting for one account's fetch.
@@ -434,9 +439,7 @@ pub struct AdmissionMeter {
     retained: usize,
     transient: usize,
     event: Option<EventCharge>,
-    /// Generation of the live event's charges: bumped whenever an event starts
-    /// or is abandoned (not when it is admitted, since its bytes stay retained).
-    event_generation: u64,
+    event_state: Option<Arc<AtomicUsize>>,
 }
 
 impl AdmissionMeter {
@@ -448,7 +451,7 @@ impl AdmissionMeter {
             retained: 0,
             transient: 0,
             event: None,
-            event_generation: 0,
+            event_state: None,
         }
     }
 
@@ -525,8 +528,8 @@ impl AdmissionMeter {
     /// Start accounting a new event, abandoning any unfinished one.
     pub fn begin_event(&mut self) {
         self.abandon_event();
-        self.event_generation += 1;
         self.event = Some(EventCharge::default());
+        self.event_state = Some(Arc::new(AtomicUsize::new(EVENT_OPEN)));
     }
 
     /// Charge retained payload to the in-progress event (and through it the
@@ -552,7 +555,7 @@ impl AdmissionMeter {
         }
         self.reserve_retained(bytes)?;
         if started {
-            self.event_generation += 1;
+            self.event_state = Some(Arc::new(AtomicUsize::new(EVENT_OPEN)));
         }
         self.event = Some(next);
         Ok(())
@@ -562,6 +565,9 @@ impl AdmissionMeter {
     /// [`CalEvent`] it becomes.
     pub fn admit_event(&mut self) -> Result<(), AdmissionError> {
         self.reserve_record()?;
+        if let Some(state) = self.event_state.take() {
+            state.store(EVENT_ADMITTED, Ordering::Release);
+        }
         self.event = None;
         Ok(())
     }
@@ -569,7 +575,9 @@ impl AdmissionMeter {
     /// Drop the in-progress event's charges (it will not be retained).
     pub fn abandon_event(&mut self) {
         if let Some(ev) = self.event.take() {
-            self.event_generation += 1;
+            if let Some(state) = self.event_state.take() {
+                state.store(EVENT_RELEASED, Ordering::Release);
+            }
             let bytes = ev.bytes.min(self.retained);
             self.lease.release(0, bytes);
             self.retained -= bytes;
@@ -621,7 +629,11 @@ impl AdmissionMeter {
         AdmissionCheckpoint {
             records: self.records,
             retained: self.retained,
-            event: self.event.map(|ev| (self.event_generation, ev)),
+            event: self
+                .event
+                .as_ref()
+                .zip(self.event_state.as_ref())
+                .map(|(ev, state)| (*ev, state.clone())),
         }
     }
 
@@ -629,23 +641,41 @@ impl AdmissionMeter {
     ///
     /// An event already in progress at `cp` whose charges are still live (it is
     /// still open, or was admitted after `cp`) is restored to its charge at
-    /// `cp`: only bytes charged to it afterwards are released. Any other
-    /// in-progress event began after `cp` and is abandoned whole.
+    /// `cp`: only bytes charged to it afterwards are released. If that event
+    /// was abandoned, its old charge is removed from the retained baseline.
+    /// Any other in-progress event began after `cp` and is abandoned whole.
     pub fn rollback(&mut self, cp: AdmissionCheckpoint) {
-        let resumed = cp
-            .event
-            .filter(|(generation, _)| *generation == self.event_generation)
-            .map(|(_, ev)| ev);
-        if resumed.is_none() {
+        let checkpoint_event = cp.event.as_ref();
+        let event_state = checkpoint_event
+            .map(|(_, state)| state.load(Ordering::Acquire));
+        let checkpoint_event_is_open = checkpoint_event.is_some_and(|(_, checkpoint_state)| {
+            event_state == Some(EVENT_OPEN)
+                && self
+                    .event_state
+                    .as_ref()
+                    .is_some_and(|state| Arc::ptr_eq(state, checkpoint_state))
+        });
+        let resumed = checkpoint_event
+            .filter(|_| event_state == Some(EVENT_ADMITTED) || checkpoint_event_is_open)
+            .map(|(ev, state)| (*ev, state.clone()));
+        if !checkpoint_event_is_open {
             self.abandon_event();
         }
         let records = self.records.saturating_sub(cp.records);
-        let bytes = self.retained.saturating_sub(cp.retained);
+        let retained_at_checkpoint = if event_state == Some(EVENT_RELEASED) {
+            cp.retained
+                .saturating_sub(checkpoint_event.map_or(0, |(event, _)| event.bytes))
+        } else {
+            cp.retained
+        };
+        let bytes = self.retained.saturating_sub(retained_at_checkpoint);
         self.lease.release(records, bytes);
         self.records -= records;
         self.retained -= bytes;
-        if resumed.is_some() {
-            self.event = resumed;
+        if let Some((event, state)) = resumed {
+            state.store(EVENT_OPEN, Ordering::Release);
+            self.event_state = Some(state);
+            self.event = Some(event);
         }
     }
 
