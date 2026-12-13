@@ -19,7 +19,9 @@ ctx, event) -> Transition{next, effects}` is pure and total (illegal pairs →
 `Failed`, never a wedge); effects are data (`Connect`, `Probe`, `Deliver{plan}`,
 `Checkpoint`, `Emit`), executed by an impure driver. `Ready` + fresh probe TTL
 (default 900s) is a no-op; stale → cheap re-probe; `Failed{retryable:false}`
-sticks until explicit user action.
+sticks until explicit user action (it absorbs stale events unchanged rather
+than falling through to the retryable totality failure). A `VolumeSeeded` for a
+volume not pending fails retryably instead of re-seeding the same head.
 
 ## Single-flight
 
