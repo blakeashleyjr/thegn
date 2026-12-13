@@ -9,6 +9,36 @@ use crate::util;
 use anyhow::Result;
 use rusqlite::OptionalExtension as _;
 
+/// Release a `BEGIN IMMEDIATE` transaction opened on `conn`, committing when
+/// `commit` is true and rolling back otherwise.
+///
+/// A failed `COMMIT` (for example `SQLITE_BUSY`) leaves SQLite inside the
+/// transaction, so every later `BEGIN IMMEDIATE` on the same connection would
+/// fail with "cannot start a transaction within a transaction". The commit
+/// error is therefore followed by a best-effort `ROLLBACK` before it is
+/// returned. On the rollback path the body's own error wins over a rollback
+/// failure, so the root cause is never masked.
+fn end_immediate<T>(conn: &rusqlite::Connection, result: Result<T>, commit: bool) -> Result<T> {
+    if commit {
+        if let Err(error) = conn.execute_batch("COMMIT") {
+            let error = anyhow::Error::from(error);
+            return Err(match conn.execute_batch("ROLLBACK") {
+                Ok(()) => error,
+                Err(rollback) => error.context(format!(
+                    "ROLLBACK after the failed COMMIT also failed: {rollback}"
+                )),
+            });
+        }
+        return result;
+    }
+    let rollback = conn.execute_batch("ROLLBACK");
+    match (result, rollback) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error.into()),
+        (ok, Ok(())) => ok,
+    }
+}
+
 /// A lane that reached a terminal status has nobody left to answer it: mark
 /// read its pipeline escalations (`escalation:{id}@…`) and the agent-hook
 /// attention rows its worker raised in the lane worktree (THE-2732). Runs in
@@ -316,6 +346,14 @@ pub enum ResumeDispatchConflict {
         source_id: i64,
         expected: AgentDispatchStatus,
     },
+    /// The source is `spawning`/`running` with no exit stamp under the write
+    /// lock: its run was relaunched (retry-parked and republished) after the
+    /// caller's preflight saw an exited run, so a live worker may own it. A
+    /// spawning or running source with no exit stamp is never resumed.
+    SourceRunLive {
+        source_id: i64,
+        status: AgentDispatchStatus,
+    },
 }
 
 impl std::fmt::Display for ResumeDispatchConflict {
@@ -334,6 +372,11 @@ impl std::fmt::Display for ResumeDispatchConflict {
             Self::SourceUpdateLost { source_id, .. } => write!(
                 f,
                 "dispatch {source_id} changed while --resume-work was preparing it; the newer verdict was preserved"
+            ),
+            Self::SourceRunLive { source_id, status } => write!(
+                f,
+                "dispatch {source_id} is {} with no exit stamp — it was relaunched while --resume-work was preparing it; the live run was preserved",
+                status.as_str()
             ),
         }
     }
@@ -829,14 +872,8 @@ impl Db {
             resolve_lane_attention(conn, id, to)?;
             Ok(())
         })();
-        match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                return Err(error);
-            }
-        }
-        Ok(())
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Atomically record a forced completion, its reason, and its status note.
@@ -920,14 +957,8 @@ impl Db {
             resolve_lane_attention(conn, id, to)?;
             Ok(())
         })();
-        match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                return Err(error);
-            }
-        }
-        Ok(())
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Check a caller's Lead proof before host-side evidence work. Mutations
@@ -1120,16 +1151,8 @@ impl Db {
             }
             Ok(id)
         })();
-        match result {
-            Ok(id) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(id)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// The immutable file list admitted for a dispatch, if one was recorded.
@@ -1717,16 +1740,8 @@ impl Db {
             )?;
             Ok(Ok(generation))
         })();
-        match result {
-            Ok(outcome) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(outcome)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Return the stored generation for a lease, including an expired row.
@@ -1795,16 +1810,8 @@ impl Db {
             }
             Ok(Err(None))
         })();
-        match result {
-            Ok(outcome) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(outcome)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Return the stored lease row even when it has expired.
@@ -1850,16 +1857,8 @@ impl Db {
             }
             Ok(row)
         })();
-        match result {
-            Ok(row) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(row)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Release a lease this owner holds. A no-op when someone else holds it —
@@ -2180,20 +2179,20 @@ impl Db {
             }
             Ok(Ok(id))
         })();
-        match &result {
-            Ok(Ok(_)) => conn.execute_batch("COMMIT")?,
-            // Nothing was written on a refusal, but the transaction still has to
-            // be released or the next writer blocks on it.
-            _ => conn.execute_batch("ROLLBACK")?,
-        }
-        result
+        // Nothing was written on a refusal, but the transaction still has to
+        // be released or the next writer blocks on it.
+        let commit = matches!(result, Ok(Ok(_)));
+        end_immediate(conn, result, commit)
     }
 
     /// Reconcile a resume source and claim its finisher in one write
     /// transaction. The source status read by the caller is guarded under the
     /// same lock. If admission is refused, the source reconciliation is rolled
     /// back; if another supervisor changed the source, that verdict is
-    /// preserved and no finisher is inserted.
+    /// preserved and no finisher is inserted. A spawning or running source
+    /// must carry an exit stamp under the lock too: a run relaunched after the
+    /// caller's preflight is refused with
+    /// [`ResumeDispatchConflict::SourceRunLive`].
     pub fn claim_resume_dispatch(
         &self,
         source_id: i64,
@@ -2240,15 +2239,18 @@ impl Db {
                     bound.push(lease);
                 }
                 let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
-                let (stored, source_scope, source_issue) = conn
+                let (stored, source_scope, source_issue, source_exited) = conn
                     .query_row(
-                        "SELECT status, chunk_scope, issue_id FROM agent_dispatches WHERE id=?1",
+                        "SELECT status, chunk_scope, issue_id, \
+                         (exit_code IS NOT NULL OR exited_at_ms IS NOT NULL) \
+                         FROM agent_dispatches WHERE id=?1",
                         [source_id],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, Option<String>>(1)?,
                                 row.get::<_, String>(2)?,
+                                row.get::<_, bool>(3)?,
                             ))
                         },
                     )
@@ -2263,6 +2265,20 @@ impl Db {
                             actual: current,
                         },
                     ));
+                }
+                // The caller's preflight saw an exit stamp, but a retry-park
+                // and republish in the gap keeps the status while clearing the
+                // exit pair. Re-check under the lock so a relaunched live run
+                // is never failed out from under its worker.
+                if matches!(
+                    current,
+                    AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+                ) && !source_exited
+                {
+                    return Err(anyhow::Error::new(ResumeDispatchConflict::SourceRunLive {
+                        source_id,
+                        status: current,
+                    }));
                 }
                 // The source is the finisher's natural parent and is being superseded by this
                 // claim, so it is exempt; any other parent gets the same check as put/claim.
@@ -2337,13 +2353,10 @@ impl Db {
                 }
                 Ok(Ok(finisher))
             })();
-        match &result {
-            Ok(Ok(_)) => conn.execute_batch("COMMIT")?,
-            // This rollback is material on policy refusal: it restores an
-            // active source rather than consuming it without a finisher.
-            _ => conn.execute_batch("ROLLBACK")?,
-        }
-        result
+        // This rollback is material on policy refusal: it restores an
+        // active source rather than consuming it without a finisher.
+        let commit = matches!(result, Ok(Ok(_)));
+        end_immediate(conn, result, commit)
     }
 
     /// The row's current run identity — session and launch generation — for a
@@ -2634,16 +2647,8 @@ impl Db {
             }
             self.insert_dispatch_note(id, text, now)
         })();
-        match result {
-            Ok(note) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(note)
-            }
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(error)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     fn insert_dispatch_note(&self, id: i64, text: String, now: i64) -> Result<DispatchNote> {
@@ -2868,6 +2873,16 @@ mod tests {
     use crate::issue::ExitStamp;
     use crate::store::NotificationStore;
     use crate::store::WorktreeAuxStore as _;
+
+    /// Stamp the row's current run as exited, as the supervisor does when a
+    /// worker ends: a running source is a resume point only once it exited.
+    fn stamp_exited(db: &Db, id: i64) {
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert_eq!(
+            db.stamp_dispatch_exit(&run, Some(1)).unwrap(),
+            ExitStamp::Stamped
+        );
+    }
 
     fn temp_db() -> (Db, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3688,6 +3703,7 @@ mod tests {
             .unwrap();
         db.update_dispatch_status(source, AgentDispatchStatus::Running)
             .unwrap();
+        stamp_exited(&db, source);
         let finisher = db
             .claim_resume_dispatch(
                 source,
@@ -3986,6 +4002,7 @@ mod tests {
                 .unwrap();
             db.update_dispatch_status(source, AgentDispatchStatus::Running)
                 .unwrap();
+            stamp_exited(&db, source);
             let finisher = db
                 .claim_resume_dispatch(
                     source,
@@ -5118,6 +5135,7 @@ mod tests {
             .unwrap();
         db.update_dispatch_status(source, AgentDispatchStatus::Running)
             .unwrap();
+        stamp_exited(&db, source);
 
         let finisher = db
             .claim_resume_dispatch(
@@ -5154,6 +5172,7 @@ mod tests {
             .unwrap();
         db.update_dispatch_status(source, AgentDispatchStatus::Running)
             .unwrap();
+        stamp_exited(&db, source);
         let occupant = db
             .put_agent_dispatch(pipeline_row(
                 "linear:X-OTHER",
@@ -5268,6 +5287,138 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_refuses_a_source_relaunched_after_preflight() {
+        for status in [AgentDispatchStatus::Running, AgentDispatchStatus::Spawning] {
+            let (db, _dir) = temp_db();
+            let source = db
+                .put_agent_dispatch(pipeline_row(
+                    "linear:X-RELAUNCH",
+                    "/wt/relaunch",
+                    "code",
+                    Some("old.md"),
+                    None,
+                ))
+                .unwrap();
+            db.update_dispatch_status(source, status).unwrap();
+            // Preflight sees an exited run...
+            let observed = db.dispatch_run_ref(source).unwrap().unwrap();
+            assert_eq!(
+                db.stamp_dispatch_exit(&observed, Some(1)).unwrap(),
+                ExitStamp::Stamped
+            );
+            // ...then a retry-park and republish relaunches it in the gap:
+            // same status, new session, bumped run_gen, exit pair cleared.
+            db.conn()
+                .execute(
+                    "UPDATE agent_dispatches SET session_id='relaunched', \
+                     run_gen=run_gen+1, exit_code=NULL, exited_at_ms=NULL WHERE id=?1",
+                    [source],
+                )
+                .unwrap();
+            let new = || {
+                pipeline_row(
+                    "linear:X-RELAUNCH",
+                    "/wt/relaunch",
+                    "code",
+                    None,
+                    Some(source),
+                )
+            };
+
+            let error = db
+                .claim_resume_dispatch(source, status, new(), 2)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ResumeDispatchConflict>(),
+                    Some(ResumeDispatchConflict::SourceRunLive { source_id, status: s })
+                        if *source_id == source && *s == status
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("no exit stamp"), "{error}");
+            let row = db.get_dispatch(source).unwrap().unwrap();
+            assert_eq!(row.status, status, "the live run must not be failed");
+            assert!(db.dispatch_notes(source, None, 0).unwrap().is_empty());
+            assert_eq!(db.list_dispatches().unwrap().len(), 1);
+
+            // Once the replacement run exits too, the source resumes.
+            let relaunched = db.dispatch_run_ref(source).unwrap().unwrap();
+            db.stamp_dispatch_exit(&relaunched, Some(1)).unwrap();
+            let finisher = db
+                .claim_resume_dispatch(source, status, new(), 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                db.get_dispatch(source).unwrap().unwrap().status,
+                AgentDispatchStatus::Failed
+            );
+            assert_eq!(
+                db.get_dispatch(finisher).unwrap().unwrap().parent_id,
+                Some(source)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_commit_releases_the_write_transaction() {
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(pipeline_row(
+                "linear:X-COMMIT",
+                "/wt/commit",
+                "code",
+                None,
+                None,
+            ))
+            .unwrap();
+        // A deferred foreign-key violation is only reported by COMMIT, and
+        // SQLite keeps the transaction open after that failure, exactly like a
+        // BUSY commit.
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys=ON; \
+                 CREATE TEMP TABLE commit_parent(id INTEGER PRIMARY KEY); \
+                 CREATE TEMP TABLE commit_child(pid INTEGER REFERENCES commit_parent(id) \
+                     DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TEMP TRIGGER fail_commit AFTER UPDATE ON agent_dispatches \
+                 BEGIN INSERT INTO commit_child VALUES (999); END;",
+            )
+            .unwrap();
+
+        db.set_dispatch_status_checked(
+            id,
+            AgentDispatchStatus::Queued,
+            AgentDispatchStatus::Running,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            db.conn().is_autocommit(),
+            "a failed COMMIT must not leave the connection inside the transaction"
+        );
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Queued
+        );
+
+        db.conn()
+            .execute_batch("DROP TRIGGER temp.fail_commit")
+            .unwrap();
+        db.set_dispatch_status_checked(
+            id,
+            AgentDispatchStatus::Queued,
+            AgentDispatchStatus::Running,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
+    #[test]
     fn resume_claim_refuses_a_foreign_parent_that_fails_validation() {
         let cases = [
             (None, ParentEdgeReason::Missing),
@@ -5284,6 +5435,7 @@ mod tests {
                 .unwrap();
             db.update_dispatch_status(source, AgentDispatchStatus::Running)
                 .unwrap();
+            stamp_exited(&db, source);
             let parent = match parent_kind {
                 None => 99_999,
                 Some("cross-issue") => put_row(&db, "linear:OTHER", "/wt/other"),

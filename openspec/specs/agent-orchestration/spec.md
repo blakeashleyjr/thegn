@@ -237,6 +237,15 @@ output MUST NOT be replayed into the finisher prompt.
   has no recorded exit
 - **THEN** the finisher is refused without creating a row or a session
 
+#### Scenario: A source relaunched after the resume preflight is preserved
+
+- **WHEN** a resume preflight saw an exited spawning or running source, but the
+  source was retry-parked and republished (exit stamp cleared) before the
+  atomic claim
+- **THEN** the claim re-checks the exit stamp under its write lock, refuses
+  with a retryable source-changed conflict, and leaves the live run's status
+  and roster unchanged
+
 #### Scenario: A finisher obeys the same stage ceiling
 
 - **WHEN** a supervisor resumes eligible queued, parked, failed, or positively
