@@ -128,6 +128,21 @@ cannot drift.
 - **THEN** its output is byte-identical to `thegn wt list` and no deprecation
   breaks the invocation
 
+### Requirement: Diff defaults resolve the repository's current default ref
+
+When `thegn wt diff` or the in-app diff viewer chooses a default base, it SHALL
+preserve the fully qualified ref selected from `origin/HEAD` or the local
+`main`/`master` fallback through merge-base resolution. It MUST NOT reduce the
+selected ref to an ambiguous short name that Git could resolve to a same-named
+tag. When a local branch is absent or strictly behind its origin-tracking ref,
+the remote-tracking ref SHALL be used as the default base.
+
+#### Scenario: A same-named tag cannot shadow the default branch
+
+- **WHEN** the selected local default branch is newer than a tag with the same
+  short name
+- **THEN** CLI and in-app diffs use the selected branch ref's merge-base
+
 ### Requirement: List-shaped read commands emit machine-readable JSON
 
 thegn SHALL accept `--json` on every list-shaped read surface (`wt

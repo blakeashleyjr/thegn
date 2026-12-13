@@ -130,12 +130,26 @@ no extra wiring.
 #### Scenario: Launch a program under the debugger
 
 - **WHEN** `thegn debug run <program> -- <args>` runs on a supported platform
-- **THEN** it exec-replaces into `bs <program> <args>` using the resolved `bs`
+- **THEN** it exec-replaces into `bs <program> -- <args>` using the resolved
+  `bs`, so BugStalker passes every argument to the debugee rather than parsing
+  an option-looking one as its own flag
+
+#### Scenario: An option-looking program is refused
+
+- **WHEN** `thegn debug run` names a program that starts with `-`
+- **THEN** it refuses before resolving or installing BugStalker and suggests
+  the `./`-prefixed spelling of the same file
 
 #### Scenario: Attach to a running process
 
 - **WHEN** `thegn debug attach <pid>` runs on a supported platform
 - **THEN** it exec-replaces into `bs` attaching to `<pid>` using the resolved `bs`
+
+#### Scenario: A non-positive pid is refused
+
+- **WHEN** `thegn debug attach` is given `0`, a negative pid, or a pid above
+  the 32-bit range
+- **THEN** it refuses before resolving or installing BugStalker
 
 #### Scenario: A session inherits its pane's placement
 

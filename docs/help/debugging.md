@@ -259,7 +259,11 @@ behavior. Reserved and unknown IDs are refused before resolving or installing
 an executable. There is no adapter-selection config key or debugger-specific
 feature flag. `setup` installs or verifies the managed BugStalker copy; `path`
 reports a resolved binary; `run` starts a program under it; and `attach` joins a
-running process. The host's typed adapter seam plans launch and attach commands
+running process. `run` hands the program's arguments to BugStalker after `--`,
+so they reach the program even when they look like options; a program name that
+itself starts with `-` is refused (name it `./-name`). `attach` takes a positive
+process id and refuses `0` or a negative pid before resolving BugStalker. The
+host's typed adapter seam plans launch and attach commands
 but does not manage debugger session state.
 
 BugStalker sessions are supported only on Linux x86-64. `setup`, `run`, and
