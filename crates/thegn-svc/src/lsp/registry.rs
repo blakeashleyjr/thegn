@@ -213,19 +213,39 @@ impl Registry {
     }
 }
 
-/// Whether `cmd` resolves to a file (absolute/relative path, or a `PATH`
-/// lookup). Shared with the doctor probe so both agree on "installed".
+/// Whether `cmd` resolves to an executable file (absolute/relative path, or a
+/// `PATH` lookup). Shared with the doctor probe so both agree on "installed".
+/// On Unix a match must also carry an execute bit; a non-executable file of the
+/// same name earlier on `PATH` is skipped, exactly as `execvp` would.
 pub fn binary_on_path(cmd: &str) -> bool {
+    binary_in_path_list(cmd, std::env::var_os("PATH").as_deref())
+}
+
+/// [`binary_on_path`] against an explicit `PATH` value (pure w.r.t. the process
+/// environment, so tests need not mutate it).
+fn binary_in_path_list(cmd: &str, path: Option<&std::ffi::OsStr>) -> bool {
     if cmd.is_empty() {
         return false;
     }
     if cmd.contains('/') {
-        return Path::new(cmd).is_file();
+        return is_executable_file(Path::new(cmd));
     }
-    let Ok(path) = std::env::var("PATH") else {
+    let Some(path) = path else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| dir.join(cmd).is_file())
+    std::env::split_paths(path).any(|dir| is_executable_file(&dir.join(cmd)))
+}
+
+/// A regular file (following symlinks) that the OS would let us execute: on
+/// Unix, some execute bit is set.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || !crate::plugin::platform::is_executable_file(&meta) {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -333,5 +353,36 @@ mod tests {
             Some(Resolution::Missing("gopls".into()))
         );
         assert_eq!(reg.describe_with("nope", |_| true), None);
+    }
+
+    #[test]
+    fn path_lookup_skips_non_executable_matches() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let shadow = root.join("shadow");
+        let real = root.join("real");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        let write = |dir: &Path, mode: u32| {
+            let file = dir.join("fake-analyzer");
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            crate::plugin::platform::set_mode_for_test(&file, mode).unwrap();
+            file
+        };
+        let non_exec = write(&shadow, 0o644);
+
+        // A lone non-executable match is not "installed", by name or by path.
+        let only_shadow = std::env::join_paths([&shadow]).unwrap();
+        assert!(!binary_in_path_list("fake-analyzer", Some(&only_shadow)));
+        assert!(!binary_in_path_list(non_exec.to_str().unwrap(), None));
+
+        // The walk continues past the non-executable match to a real one.
+        let real_exec = write(&real, 0o755);
+        let both = std::env::join_paths([&shadow, &real]).unwrap();
+        assert!(binary_in_path_list("fake-analyzer", Some(&both)));
+        assert!(binary_in_path_list(real_exec.to_str().unwrap(), None));
     }
 }
