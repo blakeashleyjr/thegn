@@ -2110,8 +2110,11 @@ async fn route_to_host_token_cannot_enqueue_another_remote_or_local_worktree() {
 async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() {
     use super::grpc::{GrpcControl, proto};
     use proto::control_server::Control;
+    use thegn_core::control::Verb;
     use thegn_core::store::ControlStore;
 
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let token = token(&r, "merge_add");
     let grpc = GrpcControl {
@@ -2132,6 +2135,11 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
     assert_eq!(error.code(), tonic::Code::PermissionDenied);
     assert!(error.message().contains("not authorized for this worktree"));
     assert!(r.api.calls().is_empty(), "rejection must not reach the API");
+    assert_eq!(
+        audit_resource(&captured.records(), Verb::MergeAdd, "no_scope").as_deref(),
+        Some(""),
+        "the scope check uses the supplied worktree without logging it"
+    );
 }
 
 #[tokio::test]
@@ -3226,19 +3234,25 @@ mod audit_capture {
     /// Install an [`AuditSubscriber`] as this thread's default and return its
     /// guard.
     ///
-    /// `set_default` alone is flaky under the parallel test harness: when the
-    /// capture subscriber is the only live dispatcher, tracing-core takes its
-    /// "just one dispatcher" fast path, so another test thread that hits the
-    /// `thegn::control::audit` callsite first registers it against *that*
-    /// thread's default (none) and caches `Interest::never` globally — this
-    /// thread then never sees the record. A never-dropped placeholder
-    /// dispatcher keeps the registry at two or more, so callsite registration
-    /// always consults every live dispatcher; the interest rebuild covers
-    /// callsites cached before this subscriber existed.
+    /// Keep at least two dispatchers registered before capture dispatchers are
+    /// installed. With one dispatcher tracing-core 0.1.36 uses `JustOne`,
+    /// which does not hold the registry lock while updating callsite interest;
+    /// two persistent placeholders force registration and rebuilds to share
+    /// the registry lock. The rebuild also repairs callsites registered before
+    /// a capture subscriber existed.
+    pub fn prepare_registry() {
+        static PLACEHOLDERS: std::sync::OnceLock<[tracing::Dispatch; 2]> =
+            std::sync::OnceLock::new();
+        PLACEHOLDERS.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ]
+        });
+    }
+
     pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
-        static PLACEHOLDER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        PLACEHOLDER
-            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        prepare_registry();
         let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
         tracing::callsite::rebuild_interest_cache();
         guard
@@ -3267,18 +3281,18 @@ mod audit_capture {
     }
 }
 
-/// Regression (THE-3416): a callsite first hit on a thread with no subscriber
-/// while the audit capture is the only live dispatcher must still deliver this
-/// thread's records. Deterministic under nextest (one test per process); under
-/// `cargo test` other tests' dispatchers can mask it.
+/// Regression (THE-3416): install the shared dispatch registry before a
+/// different thread registers an audit callsite, then ensure the capture sees
+/// a later event after rebuilding the interest cache.
 #[test]
 fn audit_capture_survives_callsite_registered_on_another_thread() {
     fn emit() {
         tracing::info!(target: "thegn::control::audit", probe = "the-3416");
     }
+    audit_capture::prepare_registry();
+    std::thread::spawn(emit).join().unwrap();
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
-    std::thread::spawn(emit).join().unwrap();
     emit();
     let recs = captured.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
@@ -4544,6 +4558,31 @@ fn audit_resource(
         .and_then(|m| m.get("resource").cloned())
 }
 
+fn audit_resources(
+    recs: &[std::collections::BTreeMap<String, String>],
+    verb: thegn_core::control::Verb,
+    outcome: &str,
+) -> Vec<String> {
+    let capability = audit_capability(verb);
+    recs.iter()
+        .filter(|m| {
+            m.get("capability").map(String::as_str) == Some(capability)
+                && m.get("outcome").map(String::as_str) == Some(outcome)
+        })
+        .filter_map(|m| m.get("resource").cloned())
+        .collect()
+}
+
+#[test]
+fn agent_hook_source_extracts_worktree_for_audit_attribution() {
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@/work/tree"),
+        Some("/work/tree")
+    );
+    assert_eq!(super::agent_hook_worktree("agent-hook:claude"), None);
+    assert_eq!(super::agent_hook_worktree("api"), None);
+}
+
 /// Regression (THE-3416): RFC 9110 auth schemes are case-insensitive, so the
 /// HTTP adapter accepts `bearer`/`BEARER` like `Bearer`.
 #[tokio::test]
@@ -4676,7 +4715,7 @@ async fn http_mutating_handlers_audit_their_target_resource() {
         (
             Verb::WorktreeCreate,
             "/v1/worktrees",
-            r#"{"repo":"/repo-a"}"#,
+            r#"{"repo":"/repo-a","branch":"feature-a"}"#,
             "/repo-a",
         ),
         (
@@ -4696,6 +4735,18 @@ async fn http_mutating_handlers_audit_their_target_resource() {
             "/v1/tools/run",
             r#"{"name":"t","worktree":"/w-tool"}"#,
             "/w-tool",
+        ),
+        (
+            Verb::NotifyPush,
+            "/v1/notify",
+            r#"{"title":"hook","body":"","source":"agent-hook:claude@/w-hook"}"#,
+            "/w-hook",
+        ),
+        (
+            Verb::NotifyPush,
+            "/v1/notify",
+            r#"{"title":"ordinary","body":""}"#,
+            "",
         ),
         (
             Verb::RecordSession,
@@ -4730,4 +4781,66 @@ async fn http_mutating_handlers_audit_their_target_resource() {
             "{path}: {recs:?}"
         );
     }
+    assert_eq!(
+        audit_resources(&recs, Verb::NotifyPush, "ok"),
+        vec!["/w-hook".to_string(), "".to_string()],
+        "agent-hook and ordinary notifications: {recs:?}"
+    );
+}
+
+/// Branch-only worktree creation deliberately leaves the audit resource empty
+/// when `repo` is omitted; the daemon still resolves its current repository.
+#[tokio::test]
+async fn http_branch_only_worktree_create_keeps_empty_audit_resource() {
+    use thegn_core::control::Verb;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let admin = token(&r, "admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/worktrees")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"branch":"feature-default-repo"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        r.api.calls(),
+        ["worktree_create:None:None:Some(\"feature-default-repo\")"]
+    );
+    assert_eq!(
+        audit_resource(&captured.records(), Verb::WorktreeCreate, "ok").as_deref(),
+        Some("")
+    );
+}
+
+/// Rejected requests preserve a bounded audit resource even when the parsed
+/// request target is much larger than normal.
+#[tokio::test]
+async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
+    use thegn_core::control::Verb;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let huge_target = "x".repeat(300_000);
+    let body = serde_json::json!({ "worktree": huge_target, "folder": "Agents" }).to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/worktrees/folder")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let resource = audit_resource(
+        &captured.records(),
+        Verb::FolderAssign,
+        "unauthorized",
+    )
+    .expect("unauthorized audit resource");
+    assert_eq!(resource.len(), super::http::MAX_AUDIT_RESOURCE_BYTES);
 }

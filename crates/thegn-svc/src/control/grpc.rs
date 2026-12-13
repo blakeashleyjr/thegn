@@ -154,7 +154,7 @@ impl GrpcControl {
         self.authed_target(req, verb, "")
     }
 
-    /// [`Self::authed`] naming the acted-on resource in the audit record, for
+    /// `authed` naming the acted-on resource in the audit record, for
     /// mutating verbs whose target is in the request body.
     #[allow(clippy::result_large_err)]
     fn authed_target<T>(
@@ -172,7 +172,7 @@ impl GrpcControl {
 
     #[allow(clippy::result_large_err)]
     fn authed_merge_add<T>(&self, req: &Request<T>, worktree: &str) -> Result<AuthCtx, Status> {
-        let ctx = self.checked_auth(req, Verb::MergeAdd, worktree)?;
+        let ctx = self.checked_auth(req, Verb::MergeAdd, "")?;
         if !thegn_core::control::route_to_host_token_allows_worktree(
             ctx.scopes, &ctx.label, worktree,
         ) {
@@ -180,7 +180,7 @@ impl GrpcControl {
                 &ctx.pairing_id,
                 &ctx.label,
                 Verb::MergeAdd,
-                worktree,
+                "",
                 AuditOutcome::NoScope,
             );
             return Err(Status::permission_denied(
@@ -191,7 +191,7 @@ impl GrpcControl {
             &ctx.pairing_id,
             &ctx.label,
             Verb::MergeAdd,
-            worktree,
+            "",
             AuditOutcome::Ok,
         );
         Ok(ctx)
@@ -1251,11 +1251,11 @@ impl Control for GrpcControl {
         req: Request<proto::SessionsRecordRequest>,
     ) -> Result<Response<proto::SessionsRecordReply>, Status> {
         // An oversize id is refused below; don't copy it into the audit log.
-        let session = &req.get_ref().session;
+        let session = req.get_ref().session.as_str();
         let target = if session.len() <= MAX_CONTROL_FIELD_BYTES {
-            session.clone()
+            session
         } else {
-            String::new()
+            ""
         };
         self.authed_target(&req, Verb::RecordSession, &target)?;
         let request = req.into_inner();

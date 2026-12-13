@@ -4227,10 +4227,8 @@ impl ControlApi for DaemonService {
                     let source = note.source.as_deref().unwrap_or("api");
                     // `thegn agent hook` carries its worktree as
                     // `agent-hook:<agent>@<path>`: the wire note has no field.
-                    let worktree = source
-                        .strip_prefix("agent-hook:")
-                        .and_then(|rest| rest.split_once('@'))
-                        .map(|(_, path)| path.to_string())
+                    let worktree = thegn_svc::control::agent_hook_worktree(source)
+                        .map(str::to_string)
                         .unwrap_or_default();
                     let message = if note.body.is_empty() {
                         note.title.clone()

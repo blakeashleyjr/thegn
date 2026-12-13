@@ -567,10 +567,18 @@ when no tracing subscriber is installed.
 #### Scenario: A body-addressed mutation names its resource on every transport
 
 - **WHEN** a client calls `sessions.record` or `dispatches.set_status` over
-  HTTP or gRPC, or `worktrees.create`, `folders.assign`, `zones.assign` or
-  `tools.run` over HTTP
+  HTTP or gRPC, or calls `worktrees.create` with a repo, `folders.assign` with
+  a worktree, `zones.assign` with a repo, or `tools.run` with a worktree over
+  HTTP
 - **THEN** the audit record's resource is the session id, dispatch id,
   worktree or repository the request acts on, not empty
+
+#### Scenario: Agent-hook notifications carry their worktree in audit
+
+- **WHEN** a client pushes a notification with source
+  `agent-hook:<agent>@<worktree>` over HTTP
+- **THEN** the audit record's resource is the worktree; an ordinary push with
+  no agent-hook source keeps an empty resource
 
 ### Requirement: Sessions record server-side as asciicast
 
