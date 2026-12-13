@@ -31,7 +31,7 @@ pub const SEAM: &str = "host_discovery";
 /// which must never hang discovery or `doctor`.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// The seam's error type. Carries the uniform [`ErrorClass`] every seam exposes:
+/// The seam's error type. Carries the uniform `ErrorClass` every seam exposes:
 /// `NotInstalled` (no client binary), `NotConfigured` (logged out), `Transient`
 /// (tailscaled unreachable), `Auth` (an ACL/sshd refusal at connect time — set
 /// by the connect path, not discovery), `Other`.
@@ -83,7 +83,7 @@ impl From<JoinFailure> for DiscoveryError {
 }
 
 /// The inbound host-discovery seam. Object-safe: async methods return
-/// [`BoxFuture`], so a caller holds a `Box<dyn HostDiscovery>`.
+/// `BoxFuture`, so a caller holds a `Box<dyn HostDiscovery>`.
 pub trait HostDiscovery: Send + Sync {
     /// Stable id (`"tailnet"`).
     fn kind(&self) -> &'static str;
@@ -91,8 +91,8 @@ pub trait HostDiscovery: Send + Sync {
     /// (blocking subprocess on the blocking pool). Logged-out ⇒ `NotConfigured`.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<HostCandidate>, DiscoveryError>>;
     /// The `thegn doctor` self-description (cheap, local — no network) with
-    /// explicit identity detail: [`IdentityDetail::Redacted`] is the paste-safe
-    /// default (doctor output gets pasted into issues); [`IdentityDetail::Full`]
+    /// explicit identity detail: `IdentityDetail::Redacted` is the paste-safe
+    /// default (doctor output gets pasted into issues); `IdentityDetail::Full`
     /// is the explicit `thegn doctor --full`/`--unredacted` opt-in.
     fn probe_with(&self, detail: IdentityDetail) -> ProbeReport;
     /// The doctor probe with the paste-safe default (
@@ -111,7 +111,7 @@ pub fn build(cfg: &HostDiscoveryConfig) -> Option<Box<dyn HostDiscovery>> {
     }
 }
 
-/// [`build`] keyed by kind alone (default config) — the seam's `kind_coverage`
+/// `build` keyed by kind alone (default config) — the seam's `kind_coverage`
 /// factory: `Some` exactly for the implemented kind.
 pub fn for_kind(kind: HostDiscoveryKind) -> Option<Box<dyn HostDiscovery>> {
     match kind {
@@ -277,8 +277,8 @@ struct Captured {
     stderr: String,
 }
 
-/// Run `argv` to completion or [`CLIENT_TIMEOUT`], killing a wedged child. A
-/// spawn failure or timeout is a `Transient` [`DiscoveryError`] (the local
+/// Run `argv` to completion or `CLIENT_TIMEOUT`, killing a wedged child. A
+/// spawn failure or timeout is a `Transient` `DiscoveryError` (the local
 /// daemon might come back); the child's own non-zero exit is reported via
 /// `ok=false` for the caller to classify.
 ///

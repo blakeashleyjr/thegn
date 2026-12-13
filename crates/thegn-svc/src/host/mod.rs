@@ -1,7 +1,7 @@
 //! Host provisioning **runners**: the impure executors behind the pure
-//! [`thegn_core::host_machine`] state machine. A runner turns each
+//! `thegn_core::host_machine` state machine. A runner turns each
 //! `HostEffect` into real work over a control channel — local subprocess or
-//! ssh (multiplexed `ControlMaster` via [`Placement::control_argv`]); iroh
+//! ssh (multiplexed `ControlMaster` via `Placement::control_argv`); iroh
 //! lowers to ssh over a local forward before a runner ever sees it. All
 //! methods are BLOCKING (subprocess + deadline, the `sandbox.rs` pattern) and
 //! run inside `spawn_blocking`/CLI threads — never on the compositor loop.
@@ -29,7 +29,7 @@ pub use cloud::cloud_runner_for;
 pub use deliver::stream_archive_over_ssh;
 
 /// Everything the host-flow driver needs to execute effects against one host.
-/// Implementations own their per-step deadlines; errors are [`ClassifiedErr`]s
+/// Implementations own their per-step deadlines; errors are `ClassifiedErr`s
 /// (transient network flap vs durable refusal) so the driver's retry ladder
 /// knows what's worth another attempt before an error flows into
 /// `HostEvent::*Failed` (and from there into actionable failures).
@@ -137,7 +137,7 @@ fn lower_iroh(i: &IrohReach) -> Result<(IrohTunnel, thegn_core::placement::SshPl
 /// The last few non-empty lines dumbpipe printed, kept for the error report.
 const IROH_TAIL_LINES: usize = 8;
 
-/// [`lower_iroh`] with the dumbpipe binary and the listen-address deadline
+/// `lower_iroh` with the dumbpipe binary and the listen-address deadline
 /// injectable (tests stand in a fake `dumbpipe`).
 fn lower_iroh_with(
     bin: &str,
@@ -147,23 +147,32 @@ fn lower_iroh_with(
     use std::io::BufRead;
     use std::process::{Command, Stdio};
     use std::sync::mpsc::RecvTimeoutError;
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(["connect-tcp", "--addr", "127.0.0.1:0", i.ticket.trim()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::plugin::proc::set_process_group(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("iroh: dumbpipe not runnable: {e}"))?;
 
     // dumbpipe prints its bound listen address; scrape the port off-thread
     // with a deadline (both streams — versions differ on where it lands). The
     // lines seen before then are kept so an early exit can say why.
-    let tail = std::sync::Arc::new(std::sync::Mutex::new(
+    let stdout_tail = std::sync::Arc::new(std::sync::Mutex::new(
         std::collections::VecDeque::<String>::new(),
     ));
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::<String>::new(),
+    ));
+    let ticket = i.ticket.trim().to_string();
     let (tx, rx) = std::sync::mpsc::channel::<u16>();
-    let scan = |r: Box<dyn std::io::Read + Send>, tx: std::sync::mpsc::Sender<u16>| {
-        let tail = std::sync::Arc::clone(&tail);
+    let scan = |r: Box<dyn std::io::Read + Send>,
+                tx: std::sync::mpsc::Sender<u16>,
+                tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>| {
+        let ticket = ticket.clone();
         thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
             let reader = std::io::BufReader::new(r);
             for line in reader.lines().map_while(Result::ok) {
@@ -179,27 +188,36 @@ fn lower_iroh_with(
                         return;
                     }
                 }
-                if !line.trim().is_empty()
+                let clean = line
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>();
+                let clean = if ticket.is_empty() {
+                    clean
+                } else {
+                    clean.replace(ticket.as_str(), "[redacted]")
+                };
+                if !clean.trim().is_empty()
                     && let Ok(mut kept) = tail.lock()
                 {
                     if kept.len() == IROH_TAIL_LINES {
                         kept.pop_front();
                     }
-                    kept.push_back(line.trim().to_string());
+                    kept.push_back(clean.trim().to_string());
                 }
             }
         });
     };
     if let Some(out) = child.stdout.take() {
-        scan(Box::new(out), tx.clone());
+        scan(Box::new(out), tx.clone(), std::sync::Arc::clone(&stdout_tail));
     }
     if let Some(err) = child.stderr.take() {
-        scan(Box::new(err), tx);
+        scan(Box::new(err), tx, std::sync::Arc::clone(&stderr_tail));
     }
     let port = match rx.recv_timeout(wait) {
         Ok(port) => port,
         Err(RecvTimeoutError::Timeout) => {
-            kill_exec_tree(&mut child);
+            kill_exec_tree(&mut child, true);
             return Err(format!(
                 "iroh: dumbpipe printed no local listen address within {}s \
                  (bad ticket, or the remote listener is down)",
@@ -209,11 +227,19 @@ fn lower_iroh_with(
         Err(RecvTimeoutError::Disconnected) => {
             // Both streams closed without a port: dumbpipe exited (or closed
             // its output). Report its own words rather than a deadline.
-            kill_exec_tree(&mut child);
-            let said = tail
+            kill_exec_tree(&mut child, true);
+            let said = stderr_tail
                 .lock()
                 .map(|kept| kept.iter().cloned().collect::<Vec<_>>().join(" | "))
                 .unwrap_or_default();
+            let said = if said.is_empty() {
+                stdout_tail
+                    .lock()
+                    .map(|kept| kept.iter().cloned().collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default()
+            } else {
+                said
+            };
             return Err(if said.is_empty() {
                 "iroh: dumbpipe exited before printing a local listen address \
                  (bad ticket?)"
@@ -266,7 +292,7 @@ pub fn local_caps() -> LocalCaps {
 }
 
 /// The single-shot probe script. Emits the `KEY=VALUE` contract parsed by
-/// [`HostCaps::parse_probe`] — extend both together.
+/// `HostCaps::parse_probe` — extend both together.
 const PROBE_SCRIPT: &str = r#"
 set -u
 echo "ARCH=$(uname -m)"
@@ -396,7 +422,7 @@ impl ExecOut {
         classify_exec(self.code, false, &self.stderr)
     }
 
-    /// The message + classification as one [`ClassifiedErr`].
+    /// The message + classification as one `ClassifiedErr`.
     pub(crate) fn cerr(&self, label: &str) -> ClassifiedErr {
         ClassifiedErr {
             class: self.class(),
@@ -437,7 +463,7 @@ impl ExecFail {
         }
     }
 
-    /// The message + classification as one [`ClassifiedErr`].
+    /// The message + classification as one `ClassifiedErr`.
     pub(crate) fn cerr(&self, label: &str) -> ClassifiedErr {
         ClassifiedErr {
             class: self.class(),
@@ -454,7 +480,7 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 /// caller can stop waiting at a deadline and still keep everything read so far
 /// (a descendant holding the pipe open must not block the caller).
 pub(crate) struct PipeDrain {
-    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    buf: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -463,7 +489,7 @@ impl PipeDrain {
         name: &'static str,
         pipe: Option<R>,
     ) -> PipeDrain {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
         let sink = std::sync::Arc::clone(&buf);
         let handle = thegn_core::thread_name::spawn_named(name, move || {
             let Some(mut reader) = pipe else {
@@ -474,7 +500,11 @@ impl PipeDrain {
                 match reader.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => match sink.lock() {
-                        Ok(mut kept) => kept.extend_from_slice(&chunk[..n]),
+                        Ok(mut kept) => {
+                            if let Some(kept) = kept.as_mut() {
+                                kept.extend_from_slice(&chunk[..n]);
+                            }
+                        }
                         Err(_) => break,
                     },
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -487,29 +517,30 @@ impl PipeDrain {
     }
 
     /// Wait for the reader to hit end-of-file, but no later than `until`, and
-    /// return what it read (lossy UTF-8). A reader still blocked at `until` is
-    /// left detached; it ends when the last holder of the pipe closes it.
+    /// return what it read (lossy UTF-8). At the cutoff, capture is disabled
+    /// and its buffer released even if the reader remains blocked on the pipe.
     pub(crate) fn finish_by(self, until: Instant) -> String {
         while !self.handle.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
+        let captured = match self.buf.lock() {
+            Ok(mut kept) => kept.take().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         if self.handle.is_finished() && self.handle.join().is_err() {
             tracing::debug!(target: "thegn::host", "pipe reader panicked");
         }
-        match self.buf.lock() {
-            Ok(kept) => String::from_utf8_lossy(&kept).into_owned(),
-            Err(_) => String::new(),
-        }
+        String::from_utf8_lossy(&captured).into_owned()
     }
 }
 
-/// Kill a control-plane child and every descendant it spawned, then reap it.
-/// The child stays in the caller's process group (so a terminal Ctrl-C during
-/// CLI provisioning still reaches it, and an ssh password prompt is not
-/// stopped by SIGTTIN), so the tree is found by walking descendants rather
-/// than by a group kill.
-fn kill_exec_tree(child: &mut std::process::Child) {
-    crate::plugin::platform::kill_descendants_of_child(child.id());
+/// Kill an owned command process group, then reap its leader. Local commands
+/// and dumbpipe get new groups; SSH retains its inherited group for signal
+/// behavior. Interactive SSH panes do not use this runner.
+fn kill_exec_tree(child: &mut std::process::Child, owns_process_group: bool) {
+    if owns_process_group {
+        crate::plugin::proc::kill_group(child.id());
+    }
     if let Err(error) = child.kill() {
         tracing::debug!(target: "thegn::host", %error, "failed to kill exec child");
     }
@@ -525,7 +556,7 @@ fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
     exec_argv_with(argv, timeout, std::process::Child::try_wait)
 }
 
-/// [`exec_argv`] with the child-status poll injectable (tests force a wait
+/// `exec_argv` with the child-status poll injectable (tests force a wait
 /// error, which a real child cannot be made to produce on demand).
 fn exec_argv_with(
     argv: &[String],
@@ -535,11 +566,17 @@ fn exec_argv_with(
     ) -> std::io::Result<Option<std::process::ExitStatus>>,
 ) -> Result<ExecOut, ExecFail> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let owns_process_group = argv[0] != "ssh";
+    if owns_process_group {
+        crate::plugin::proc::set_process_group(&mut command);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| ExecFail::Spawn(format!("{}: {e}", argv[0])))?;
     // Drain stdout and stderr on their own threads *while* waiting: reading only
@@ -565,7 +602,7 @@ fn exec_argv_with(
                 });
             }
             Ok(None) if Instant::now() >= deadline => {
-                kill_exec_tree(&mut child);
+                kill_exec_tree(&mut child, owns_process_group);
                 let until = Instant::now() + READER_GRACE;
                 out_h.finish_by(until);
                 err_h.finish_by(until);
@@ -577,7 +614,7 @@ fn exec_argv_with(
             Err(e) => {
                 // Unobservable child: stop it rather than leak it and the
                 // reader threads.
-                kill_exec_tree(&mut child);
+                kill_exec_tree(&mut child, owns_process_group);
                 let until = Instant::now() + READER_GRACE;
                 out_h.finish_by(until);
                 err_h.finish_by(until);
@@ -634,7 +671,7 @@ impl std::fmt::Display for PipeError {
 
 impl std::error::Error for PipeError {}
 
-/// How [`copy_bounded`] stopped.
+/// How `copy_bounded` stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyEnd {
     /// The reader hit end-of-file after forwarding this many bytes.
@@ -751,7 +788,7 @@ type CopyResult = (CopyEnd, Option<std::process::ChildStdin>);
 
 /// Spawn `producer_argv` and `consumer_argv`, each leading its own process
 /// group, and copy the producer's stdout into the consumer's stdin through a
-/// counter bounded by `max_bytes`. See [`OciRunner::pipe_local_to_host_bounded`].
+/// counter bounded by `max_bytes`. See `OciRunner::pipe_local_to_host_bounded`.
 fn pipe_argv_bounded(
     producer_argv: &[String],
     consumer_argv: &[String],
@@ -1129,7 +1166,7 @@ impl OciRunner {
 
     /// Run a shell command INSIDE a container on this host (the per-worktree
     /// provisioning applier's exec primitive). The runtime binary comes from
-    /// the probe; call after [`HostRunner::probe`].
+    /// the probe; call after `HostRunner::probe`.
     pub fn exec_in_container(
         &self,
         container: &str,
@@ -1164,7 +1201,7 @@ impl OciRunner {
             .map_err(|error| error.to_string())
     }
 
-    /// [`Self::pipe_local_to_host`] with a byte budget: the stream is copied
+    /// `Self::pipe_local_to_host` with a byte budget: the stream is copied
     /// through a counter, and a producer that emits more than `max_bytes`
     /// aborts the transfer before the host command sees end-of-input. Producer
     /// and host command each lead their own process group; on deadline or
@@ -1683,17 +1720,37 @@ mod tests {
         assert_eq!(out.stdout.len(), n, "all output must be captured");
     }
 
-    /// Whether `pid` is a live (non-zombie) process. Only Linux has the
-    /// `/proc` probe; elsewhere every pid reads as gone.
+    #[cfg(unix)]
+    #[test]
+    fn pipe_drain_releases_capture_while_writer_keeps_producing() {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "while :; do printf x; done"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        crate::plugin::proc::set_process_group(&mut command);
+        let mut child = command.spawn().expect("writer starts");
+        let drain = PipeDrain::spawn("thegn-test-pipe", child.stdout.take());
+        let captured = std::sync::Arc::clone(&drain.buf);
+
+        let output = drain.finish_by(Instant::now() + Duration::from_millis(100));
+
+        assert!(!output.is_empty(), "the reader should capture before cutoff");
+        assert!(pid_alive(child.id()), "writer must continue after cutoff");
+        assert!(captured.lock().unwrap().is_none(), "capture buffer is released");
+        kill_exec_tree(&mut child, true);
+    }
+
+    /// Whether `pid` is live and not a zombie, using the portable `ps` query.
     fn pid_alive(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(')')
-                    .map(|(_, rest)| rest.trim_start().chars().next())
-            })
-            .flatten()
-            .is_some_and(|state| state != 'Z' && state != 'X')
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return false;
+        };
+        let state = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !state.trim().is_empty() && !state.contains('Z')
     }
 
     /// Whether `pid` is still alive after up to 5 s for a just-sent kill to land.
@@ -1708,16 +1765,35 @@ mod tests {
         false
     }
 
-    /// Best-effort cleanup of a test's leftover process.
-    fn sigkill(pid: u32) {
-        let killed = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status();
-        assert!(killed.is_ok(), "could not run kill: {killed:?}");
+    /// Check and, only while still our unreaped direct child, clean up a child.
+    #[cfg(unix)]
+    fn child_was_reaped_or_reap(pid: u32) -> bool {
+        // SAFETY: pid is the direct child recorded from the still-live Child
+        // passed to exec_argv_with in this test.
+        let result = unsafe {
+            libc::waitpid(
+                pid as libc::pid_t,
+                std::ptr::null_mut(),
+                libc::WNOHANG,
+            )
+        };
+        if result == -1 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+        }
+        if result == pid as libc::pid_t {
+            return false;
+        }
+        if result == 0 {
+            // The child is still ours and unreaped, so the pid cannot have
+            // been recycled between this check and the signal.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        }
+        false
     }
 
     #[test]
+    #[cfg(unix)]
     fn exec_argv_timeout_kills_grandchildren_holding_the_pipes() {
         // Regression (HUNT-svc-22): the deadline killed only the direct child,
         // so `sh -lc "install...; long-step"` left `long-step` running — and
@@ -1739,7 +1815,6 @@ mod tests {
         let grandchild = wait_pid_file(&pid_file);
         let elapsed = started.elapsed();
         let survived = outlives_kill(grandchild);
-        sigkill(grandchild);
         assert!(
             matches!(result, Err(ExecFail::Timeout { secs: 1 })),
             "{result:?}"
@@ -1752,6 +1827,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn exec_argv_wait_error_kills_and_reaps_the_child() {
         // Regression (HUNT-svc-22): a try_wait error returned at once, leaking
         // the still-running child (and its reader threads).
@@ -1780,11 +1856,10 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(10));
         let pid = child_pid.get();
-        let survived = outlives_kill(pid);
-        sigkill(pid);
+        let reaped = child_was_reaped_or_reap(pid);
         assert!(
-            !survived,
-            "the child must be killed and reaped on a wait error"
+            reaped,
+            "waitpid must report ECHILD after exec_argv reaps the direct child"
         );
     }
 
@@ -1855,7 +1930,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_dumbpipe(
             dir.path(),
-            "echo 'Error: invalid ticket: bad base32 at 3' >&2; exit 1",
+            "printf 'Error: invalid ticket: bad base32 at 3: %s\\033[31m\\n' \"$4\" >&2; i=0; while [ $i -lt 12 ]; do echo 'stdout progress'; i=$((i + 1)); done; exit 1",
         );
         let started = Instant::now();
 
@@ -1864,6 +1939,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "{error}");
         assert!(error.contains("exited"), "{error}");
         assert!(error.contains("invalid ticket: bad base32"), "{error}");
+        assert!(!error.contains("stdout progress"), "stderr has priority: {error}");
+        assert!(!error.contains("not-a-ticket"), "ticket redacted: {error}");
+        assert!(!error.contains('\u{1b}'), "terminal controls stripped: {error}");
         assert!(!error.contains("within"), "not a deadline: {error}");
     }
 

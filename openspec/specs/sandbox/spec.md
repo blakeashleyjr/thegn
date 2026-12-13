@@ -1114,6 +1114,13 @@ of the same name.
 - **THEN** the config definition wins and `thegn host add`/`rm` refuse to
   override it
 
+#### Scenario: Dumbpipe failure keeps its diagnostic safe to report
+
+- **WHEN** provisioning with an Iroh ticket fails before dumbpipe opens its
+  local listener
+- **THEN** the reported error preserves dumbpipe's stderr explanation, omits
+  the resolved ticket, and contains no terminal control characters
+
 ### Requirement: Repo toolchains materialize automatically on hosts
 
 thegn SHALL detect a repo's stack (nix flake/devenv/shell.nix, tool-version
@@ -1672,6 +1679,13 @@ TUI picker is additive follow-up scope and is not required here.
 - **WHEN** `tailscale` is not on PATH (or tailscaled is not running)
 - **THEN** discovery fails with a classified error naming what is missing
   (`NotInstalled` / `Transient`), with no panic and no partial candidate list
+
+#### Scenario: Discovery respects its deadline when a helper holds output open
+
+- **WHEN** the local discovery client exits or times out while a descendant
+  keeps its output pipe open
+- **THEN** discovery returns within the configured client deadline and stops
+  retaining output after that deadline
 
 ### Requirement: Discovered hosts connect credential-free over Tailscale SSH
 
