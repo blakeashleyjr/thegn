@@ -232,7 +232,6 @@ fn clone_reap(reap: &Reap) -> Reap {
 /// call while the leader is unreaped: its zombie pins the pgid, so the group
 /// signal cannot reach a recycled, unrelated group.
 fn kill_tree(child: &mut Child) -> io::Result<()> {
-    #[cfg(unix)]
     crate::plugin::proc::kill_group(child.id());
     child.kill()
 }
