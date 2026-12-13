@@ -47,7 +47,11 @@ id, the panicking thread's name, the panic message and location, a
 backtrace captured regardless of the `RUST_BACKTRACE` environment variable,
 and the tail of the in-memory warning ring. The crash directory and report
 file MUST be owner-only before report content is written; failure to establish
-those permissions MUST stop persistence. Report writing MUST NOT itself panic
+those permissions MUST stop persistence. Concurrent panics that resolve to the
+same timestamped report name MUST each persist a report under a distinct
+name (bounded retries). A report whose body write fails MUST be removed rather
+than left truncated. Acknowledgement markers MUST be created exclusively, never
+following or truncating an existing path. Report writing MUST NOT itself panic
 or deadlock, MUST work with `THEGN_LOG` unset, and retention MUST be bounded
 (oldest reports pruned). Before the hook reports or prints panic text, it MUST
 scrub secret values. It MUST restore terminal state only for its owning UI
@@ -79,6 +83,22 @@ reports.
 
 - **WHEN** the crash directory or report file cannot be restricted to the owner
 - **THEN** no report content is persisted
+
+#### Scenario: Two panics land in the same millisecond
+
+- **WHEN** two threads of one process panic within the same millisecond
+- **THEN** both crash reports are persisted under distinct names
+
+#### Scenario: Report body write fails
+
+- **WHEN** writing the report body fails after the report file was created
+- **THEN** no empty or truncated report remains to be surfaced or retained
+
+#### Scenario: Acknowledgement marker path already exists
+
+- **WHEN** the report's `.ack` path already exists, including as a symlink
+- **THEN** acknowledging does not follow or truncate it and the report counts
+  as acknowledged
 
 #### Scenario: A daemon worker panics
 

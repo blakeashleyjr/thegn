@@ -193,6 +193,7 @@ static CRASH_RETENTION: AtomicUsize = AtomicUsize::new(DEFAULT_CRASH_RETENTION);
 #[cfg(test)]
 thread_local! {
     static REPORT_PERMISSION_FAILURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static REPORT_WRITE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn restrict_report_dir(dir: &Path) -> std::io::Result<()> {
@@ -329,6 +330,20 @@ pub fn write_crash_report(report: &CrashReport, retain: usize) -> Option<PathBuf
 
 /// Dir-explicit core used by tests without changing process environment.
 fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) -> Option<PathBuf> {
+    write_crash_report_at(dir, report, retain, chrono::Utc::now())
+}
+
+/// How many `-<n>` suffixed names to try when the timestamped report name is
+/// already taken (concurrent panics within one millisecond).
+const REPORT_NAME_ATTEMPTS: usize = 16;
+
+/// Write core with an explicit timestamp, so tests can force name collisions.
+fn write_crash_report_at(
+    dir: &Path,
+    report: &CrashReport,
+    retain: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     if !std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_dir())
@@ -337,16 +352,44 @@ fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) ->
         return None;
     }
     restrict_report_dir(dir).ok()?;
-    let path = dir.join(report.file_name(chrono::Utc::now()));
-    let mut report_file = create_report_file(&path).ok()?;
+    let base = report.file_name(now);
+    let (path, mut report_file) = (0..REPORT_NAME_ATTEMPTS).find_map(|n| {
+        let path = dir.join(suffixed_report_name(&base, n));
+        match create_report_file(&path) {
+            Ok(file) => Some(Some((path, file))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(_) => Some(None),
+        }
+    })??;
     if restrict_report_file(&path).is_err() {
         drop(report_file);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path); // best-effort: cleanup: never persist a report that is not owner-only
         return None;
     }
-    report_file.write_all(report.render().as_bytes()).ok()?;
+    if write_report_body(&mut report_file, report.render().as_bytes()).is_err() {
+        drop(report_file);
+        let _ = std::fs::remove_file(&path); // best-effort: cleanup: a truncated report must not count as a real one
+        return None;
+    }
     prune_reports(dir, retain.max(1));
     Some(path)
+}
+
+/// `base` for the first attempt, then `<stem>-<n>.txt` for collision retries.
+fn suffixed_report_name(base: &str, n: usize) -> String {
+    if n == 0 {
+        return base.to_string();
+    }
+    let stem = base.strip_suffix(".txt").unwrap_or(base);
+    format!("{stem}-{n}.txt")
+}
+
+fn write_report_body(file: &mut std::fs::File, body: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPORT_WRITE_FAILURE.get() {
+        return Err(std::io::Error::other("injected report write failure"));
+    }
+    file.write_all(body)
 }
 
 /// Create an empty report without following or overwriting an existing path.
@@ -443,11 +486,21 @@ pub fn unacknowledged_reports() -> Vec<PathBuf> {
 }
 
 /// Mark a crash report acknowledged so it is not surfaced again (writes an empty
-/// `<report>.ack` sibling). Best-effort.
+/// `<report>.ack` sibling). Best-effort. The marker is created exclusively, so
+/// an existing path (including a symlink) is never followed or truncated; an
+/// already-present marker counts as acknowledged.
 pub fn acknowledge(report: &Path) {
     let mut ack = report.as_os_str().to_os_string();
     ack.push(".ack");
-    let _ = std::fs::write(PathBuf::from(ack), b""); // best-effort: best-effort ack marker: absence just re-notifies
+    let _ = create_ack_marker(Path::new(&ack)); // best-effort: best-effort ack marker: absence just re-notifies
+}
+
+fn create_ack_marker(path: &Path) -> std::io::Result<()> {
+    match create_report_file(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// All retained crash reports, newest last (for `doctor` / bundle).
@@ -670,6 +723,88 @@ mod tests {
             assert!(files.is_empty(), "report content survived privacy failure");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tg-crash-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Two panics in the same millisecond share a timestamped name; the second
+    /// report must land under a suffixed name instead of being dropped.
+    #[test]
+    fn same_millisecond_reports_are_both_kept() {
+        let dir = scratch_dir("same-ms");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        let now = chrono::Utc::now();
+        let first = write_crash_report_at(&dir, &sample_report(), 5, now).expect("first report");
+        let second =
+            write_crash_report_at(&dir, &sample_report(), 5, now).expect("second report kept");
+        assert_ne!(first, second);
+        assert_eq!(report_names(&dir).len(), 2);
+        let body = std::fs::read_to_string(&second).unwrap();
+        assert!(body.contains("thegn crash report"));
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn suffixed_report_names_stay_reports() {
+        assert_eq!(suffixed_report_name("a-run.txt", 0), "a-run.txt");
+        assert_eq!(suffixed_report_name("a-run.txt", 3), "a-run-3.txt");
+    }
+
+    /// A body write that fails after the file was created must not leave an
+    /// empty report for `list_reports`/retention to count.
+    #[test]
+    fn failed_report_write_leaves_no_partial_file() {
+        let dir = scratch_dir("write-fail");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        REPORT_WRITE_FAILURE.set(true);
+        let written = write_crash_report_to_dir(&dir, &sample_report(), 5);
+        REPORT_WRITE_FAILURE.set(false);
+        assert!(written.is_none());
+        let files = std::fs::read_dir(&dir)
+            .expect("crash directory exists")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("directory entries readable");
+        assert!(files.is_empty(), "partial report survived write failure");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    /// `acknowledge` must not follow a pre-existing `.ack` symlink and truncate
+    /// its target; the existing marker still counts as acknowledged.
+    #[test]
+    fn acknowledge_does_not_follow_existing_symlink() {
+        let dir = scratch_dir("ack-link");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = dir.join("report.txt");
+        std::fs::write(&report, b"x").unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"must remain unchanged").unwrap();
+        let linked = std::process::Command::new("ln")
+            .args(["-s"])
+            .arg(&target)
+            .arg(dir.join("report.txt.ack"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !linked {
+            let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+            return;
+        }
+
+        acknowledge(&report);
+        assert_eq!(std::fs::read(&target).unwrap(), b"must remain unchanged");
+        assert!(create_ack_marker(&dir.join("report.txt.ack")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
     #[test]
