@@ -2102,29 +2102,41 @@ pub(crate) async fn open_stage_dispatch(
                 branch,
             })
         }
-        Err(e) => {
-            let (_reconciled, row_error) =
-                match fail_reserved_row(&db, row_id, &format!("open failed: {e}")) {
-                    Ok(session) => {
-                        let teardown = match session {
-                            Some(session) => match client.kill(&session).await {
-                                Ok(()) => format!("; bound session {session} torn down"),
-                                Err(kill) => format!(
-                                    "; teardown of bound session {session} failed: {kill:#}"
-                                ),
-                            },
-                            None => String::new(),
-                        };
-                        (teardown, None)
-                    }
-                    Err(error) => (String::new(), Some(error)),
-                };
-            match row_error {
-                Some(error) => Err(e).with_context(|| {
-                    format!("dispatch {row_id} failed; row reconciliation failed: {error:#}")
-                }),
-                None => Err(stage_open_public_refusal(row_id)),
-            }
+        Err(e) => Err(reconcile_failed_stage_open(&db, client, row_id, e).await),
+    }
+}
+
+/// Close the reserved row of a stage dispatch whose open failed, tear down any
+/// session the daemon bound to it, and build the caller's error. If teardown
+/// cannot be confirmed, the public refusal reports that its state may be
+/// unknown (THE-3309).
+async fn reconcile_failed_stage_open(
+    db: &Db,
+    client: &ControlClient,
+    row_id: i64,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let session = match fail_reserved_row(db, row_id, &format!("open failed: {e}")) {
+        Ok(session) => session,
+        Err(error) => {
+            return e.context(format!(
+                "dispatch {row_id} failed; row reconciliation failed: {error:#}"
+            ));
+        }
+    };
+    let Some(session) = session else {
+        return stage_open_public_refusal(row_id);
+    };
+    match client.kill(&session).await {
+        Ok(()) => stage_open_public_refusal(row_id),
+        Err(_) => {
+            tracing::warn!(
+                row_id,
+                session = %session,
+                "stage dispatch open failed and teardown of its bound session failed; \
+                 the worker may still be running under a failed row"
+            );
+            stage_open_teardown_failed_refusal(row_id, &session)
         }
     }
 }
@@ -2636,6 +2648,26 @@ pub(crate) fn is_public_request_error(error: &anyhow::Error) -> bool {
 pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
     crate::public_refusal(format!(
         "dispatch {row_id} session open did not complete; inspect the row status and daemon configuration"
+    ))
+}
+
+/// The stage-open refusal when the bound session could not be torn down. The
+/// session id is daemon-minted; it is named only when it is plainly
+/// terminal-safe, otherwise the clause stays generic.
+pub(crate) fn stage_open_teardown_failed_refusal(row_id: i64, session: &str) -> anyhow::Error {
+    let safe = !session.is_empty()
+        && session.len() <= 128
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    let who = if safe {
+        format!("bound session {session}")
+    } else {
+        "its bound session".to_string()
+    };
+    crate::public_refusal(format!(
+        "dispatch {row_id} session open did not complete and teardown failed for {who}; \
+         it may still be running: inspect the row status and stop the session"
     ))
 }
 
@@ -4192,7 +4224,7 @@ mod catalog_tests {
 
 #[cfg(test)]
 mod fail_reserved_row_tests {
-    use super::{close_unrendered_finisher, fail_reserved_row};
+    use super::{close_unrendered_finisher, fail_reserved_row, reconcile_failed_stage_open};
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
     use thegn_core::store::NotificationStore;
@@ -4219,6 +4251,115 @@ mod fail_reserved_row_tests {
             db.get_dispatch(row).expect("read row").unwrap().status,
             AgentDispatchStatus::Failed
         );
+    }
+
+    /// Serve `replies` HTTP responses with `status`, returning each request line.
+    async fn scripted_daemon(
+        status: &'static str,
+        replies: usize,
+    ) -> (
+        thegn_svc::control::client::ControlClient,
+        tokio::task::JoinHandle<Vec<String>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for _ in 0..replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request");
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let body = r#"{"error":"kill refused"}"#;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                lines.push(
+                    String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            lines
+        });
+        let client = thegn_svc::control::client::ControlClient::new(
+            thegn_svc::control::client::ControlAddr::HttpOrigin {
+                origin: format!("http://{addr}"),
+                token: "test-token".into(),
+            },
+        );
+        (client, server)
+    }
+
+    /// THE-3309: a failed teardown of the session bound to a failed stage
+    /// open must reach the caller, not be dropped behind the generic refusal.
+    #[tokio::test]
+    async fn failed_open_reports_a_failed_teardown_of_the_bound_session() {
+        let db = Db::open_memory().expect("memory db");
+        let row = staged_row(&db);
+        assert!(
+            db.bind_dispatch_session(row, "s-bound")
+                .expect("bind session")
+        );
+        let (client, server) = scripted_daemon("500 Internal Server Error", 1).await;
+
+        let error =
+            reconcile_failed_stage_open(&db, &client, row, anyhow::anyhow!("open lost")).await;
+
+        let refusal = error
+            .downcast_ref::<crate::PublicRefusal>()
+            .expect("stays a public refusal")
+            .to_string();
+        assert!(
+            refusal.contains("teardown failed for bound session s-bound"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("kill refused"), "{refusal}");
+        assert_eq!(
+            db.get_dispatch(row).expect("read row").unwrap().status,
+            AgentDispatchStatus::Failed
+        );
+        let lines = server.await.unwrap();
+        assert!(
+            lines[0].starts_with("DELETE /v1/sessions/s-bound "),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_open_with_a_clean_teardown_keeps_the_generic_refusal() {
+        let db = Db::open_memory().expect("memory db");
+        let row = staged_row(&db);
+        assert!(
+            db.bind_dispatch_session(row, "s-bound")
+                .expect("bind session")
+        );
+        let (client, server) = scripted_daemon("200 OK", 1).await;
+
+        let error =
+            reconcile_failed_stage_open(&db, &client, row, anyhow::anyhow!("open lost")).await;
+
+        assert_eq!(
+            error.to_string(),
+            super::stage_open_public_refusal(row).to_string()
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn teardown_refusal_omits_an_unsafe_session_id() {
+        let refusal = super::stage_open_teardown_failed_refusal(7, "s\x1b[2Jx").to_string();
+        assert!(refusal.contains("its bound session"), "{refusal}");
+        assert!(!refusal.contains('\x1b'), "{refusal}");
     }
 
     #[test]
