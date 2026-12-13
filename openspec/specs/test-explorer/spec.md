@@ -20,6 +20,23 @@ Worktree switches SHALL perform only cheap manifest sniffing; expensive test-tar
 - **THEN** only cheap manifest sniffing runs; full target discovery does not run
   until the panel opens or the user refreshes
 
+### Requirement: Discovery reports unusable remote scans
+
+An unsuccessful remote source scan with no usable test nodes SHALL surface an
+error to the user; a successful scan with no matches SHALL produce an empty
+tree without an error.
+
+#### Scenario: Remote source scan cannot run
+
+- **WHEN** remote test discovery cannot enter the worktree or start its scanner
+- **AND** the scan produces no usable nodes
+- **THEN** discovery reports an error instead of presenting an empty tree
+
+#### Scenario: Remote source scan finds no tests
+
+- **WHEN** a remote source scan runs successfully and finds no matches
+- **THEN** discovery produces an empty tree without an error
+
 ### Requirement: Multi-ecosystem ingestion with jumpable failures
 
 Test results SHALL be ingested via text, JSON, and report (JUnit XML / TRX) parsers across the supported ecosystems (cargo/nextest, go, pytest, jest/vitest, and others) with a nix-flake-check fallback, and failures MUST expose a jumpable `file:line` location.
