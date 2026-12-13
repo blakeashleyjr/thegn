@@ -48,6 +48,88 @@ fn with_edit_stop(
     })
 }
 
+/// Where [`PatchOps::move_patch_to_index`] parks its patch when the rewrite
+/// stops on a later commit. It sits inside git's `rebase-merge/` state
+/// directory, so git deletes it with the rest of the sequencer state when the
+/// rebase finishes, aborts or quits: an aborted rebase restores the original
+/// commit, which still holds the lines. `rebase_continue` / `rebase_skip`
+/// read it first and re-apply it once the rebase completes.
+pub(super) const PENDING_PATCH: &str = "rebase-merge/thegn-pending-patch";
+
+/// Where a pending patch is kept when it could not be re-applied after the
+/// rebase finished (git has removed `rebase-merge/` by then).
+const UNAPPLIED_PATCH: &str = "thegn-unapplied-patch";
+
+/// The patch a stopped `move_patch_to_index` left for the end of the rebase.
+pub(super) fn read_pending_patch(loc: &GitLoc) -> Result<Option<Vec<u8>>> {
+    loc.read_git_path_checked(PENDING_PATCH)
+        .with_context(|| format!("read the pending moved patch ({PENDING_PATCH})"))
+}
+
+/// Re-apply a pending patch to the index once the rebase it waited on has
+/// completed. Any other outcome leaves it parked in `rebase-merge/`.
+pub(super) fn finish_pending_patch(
+    loc: &GitLoc,
+    pending: Option<Vec<u8>>,
+    outcome: RebaseOutcome,
+) -> Result<RebaseOutcome> {
+    let Some(patch) = pending else {
+        return Ok(outcome);
+    };
+    if outcome != RebaseOutcome::Done {
+        return Ok(outcome);
+    }
+    if let Err(error) = apply_to_index(loc, &patch) {
+        return Err(match loc.write_git_path(UNAPPLIED_PATCH, &patch) {
+            Ok(()) => error.context(format!(
+                "the rebase finished, but the patch moved to the index could not be re-applied; it is saved in the git directory as {UNAPPLIED_PATCH} (apply it with `git apply --index --3way`), or undo with `z`"
+            )),
+            Err(save) => error.context(format!(
+                "the rebase finished, but the patch moved to the index could not be re-applied or saved ({save}); undo with `z` (reflog) to restore the commit"
+            )),
+        });
+    }
+    Ok(outcome)
+}
+
+fn apply_to_index(loc: &GitLoc, patch: &[u8]) -> Result<()> {
+    run_stdin(
+        loc,
+        &[],
+        &["apply", "--index", "--3way", "--whitespace=nowarn", "-"],
+        patch,
+    )
+    .map(|_| ())
+}
+
+/// At an edit stop, after reverse-applying a patch: true when the index now
+/// matches the stopped commit's parent, i.e. the patch was the commit's whole
+/// diff and an amend would leave it empty. A root commit has no parent to
+/// compare with and reports false.
+fn index_matches_parent(loc: &GitLoc) -> Result<bool> {
+    let has_parent = loc
+        .git_command(&["rev-parse", "--verify", "--quiet", "HEAD^"])
+        .output()
+        .context("git rev-parse HEAD^")?
+        .status
+        .success();
+    if !has_parent {
+        return Ok(false);
+    }
+    let out = loc
+        .git_command(&["diff", "--cached", "--quiet", "HEAD^", "--"])
+        .output()
+        .context("git diff --cached --quiet HEAD^")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git diff --cached --quiet HEAD^ failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
 pub trait PatchOps: GitBackend {
     /// Apply a rendered patch to the working tree (`reverse` undoes it).
     /// `three_way` falls back to 3-way merge when context drifted.
@@ -68,6 +150,8 @@ pub trait PatchOps: GitBackend {
     /// uses `--index` (index AND worktree): a `--cached`-only apply would
     /// leave the removed lines dangling in the worktree at the edit stop,
     /// and `git rebase --continue` refuses to proceed over unstaged changes.
+    /// A patch covering the commit's whole diff drops the commit instead of
+    /// amending it to empty.
     fn remove_patch_from_commit(
         &self,
         loc: &GitLoc,
@@ -82,6 +166,9 @@ pub trait PatchOps: GitBackend {
                 &["apply", "--index", "--reverse", "--whitespace=nowarn", "-"],
                 patch.as_bytes(),
             )?;
+            if index_matches_parent(loc)? {
+                return run_w(loc, &[], &["reset", "--soft", "HEAD^"]).map(|_| ());
+            }
             let mut args = gpg_args(opts.override_gpg).to_vec();
             args.extend(["commit", "--amend", "--no-edit", "--no-verify"]);
             run_w(loc, &[], &args).map(|_| ())
@@ -91,6 +178,8 @@ pub trait PatchOps: GitBackend {
     /// Split the patch out of `sha` into a NEW commit directly after it.
     /// Both applies use `--index` so the worktree tracks the index through
     /// the stop — `git rebase --continue` refuses over unstaged changes.
+    /// A patch covering the commit's whole diff leaves nothing to split off:
+    /// the commit's content is restored and it is kept unchanged.
     fn split_patch_into_commit(
         &self,
         loc: &GitLoc,
@@ -106,15 +195,21 @@ pub trait PatchOps: GitBackend {
                 &["apply", "--index", "--reverse", "--whitespace=nowarn", "-"],
                 patch.as_bytes(),
             )?;
-            let mut amend = gpg_args(opts.override_gpg).to_vec();
-            amend.extend(["commit", "--amend", "--no-edit", "--no-verify"]);
-            run_w(loc, &[], &amend)?;
+            let whole_commit = index_matches_parent(loc)?;
+            if !whole_commit {
+                let mut amend = gpg_args(opts.override_gpg).to_vec();
+                amend.extend(["commit", "--amend", "--no-edit", "--no-verify"]);
+                run_w(loc, &[], &amend)?;
+            }
             run_stdin(
                 loc,
                 &[],
                 &["apply", "--index", "--whitespace=nowarn", "-"],
                 patch.as_bytes(),
             )?;
+            if whole_commit {
+                return Ok(());
+            }
             let mut commit = gpg_args(opts.override_gpg).to_vec();
             commit.extend(["commit", "--no-verify", "-m", message]);
             run_w(loc, &[], &commit).map(|_| ())
@@ -126,7 +221,10 @@ pub trait PatchOps: GitBackend {
     /// the file's on-disk content ends up exactly where it started. Context
     /// may have shifted after the rewrite, so the final apply uses `--3way`;
     /// if even that fails the rewrite stands and the caller offers reflog
-    /// undo.
+    /// undo. When the rewrite stops (a later commit conflicts), the patch is
+    /// parked in `PENDING_PATCH` and re-applied to the index when
+    /// `rebase_continue` / `rebase_skip` complete the rebase; aborting
+    /// restores the original commit with the lines still in it.
     fn move_patch_to_index(
         &self,
         loc: &GitLoc,
@@ -137,14 +235,13 @@ pub trait PatchOps: GitBackend {
         with_mutation_txn(loc, &["rebase", "-i", "apply", "--index"], || {
             let outcome = self.remove_patch_from_commit(loc, sha, patch, opts)?;
             if outcome != RebaseOutcome::Done {
+                loc.write_git_path(PENDING_PATCH, patch.as_bytes())
+                    .context(
+                        "the rebase stopped after the patch was removed from the commit, and the patch could not be saved for re-applying: it was NOT moved to the index; abort the rebase, or undo with `z` (reflog) to restore the commit",
+                    )?;
                 return Ok(outcome);
             }
-            run_stdin(
-                loc,
-                &[],
-                &["apply", "--index", "--3way", "--whitespace=nowarn", "-"],
-                patch.as_bytes(),
-            )
+            apply_to_index(loc, patch.as_bytes())
             .context(
                 "the patch was removed from the commit but could not be re-applied to the index; undo with `z` (reflog) to restore the commit",
             )?;
@@ -207,6 +304,47 @@ mod tests {
 
     fn opts() -> RebaseOpts {
         RebaseOpts::default()
+    }
+
+    /// Render every changed line of `sha`'s diff as one custom patch (the
+    /// whole commit selected), with the same `reverse=true` rendering.
+    fn whole_commit_patch(r: &TestRepo, sha: &str) -> String {
+        let diff = CliGit.commit_diff(&r.loc(), sha, None).unwrap();
+        let files = parse_patch(&diff);
+        assert_eq!(files.len(), 1, "{diff}");
+        let f = &files[0];
+        let mut sel = Selection::default();
+        for (hi, h) in f.hunks.iter().enumerate() {
+            for (li, l) in h.lines.iter().enumerate() {
+                if l.kind != LineKind::Context {
+                    sel.insert(hi, li);
+                }
+            }
+        }
+        transform(f, &sel, true).expect("non-empty patch")
+    }
+
+    /// Like `fixture`, but c3 rewrites the `# redundant` line (and adds
+    /// b.txt), so removing that line from c2 makes c3's replay conflict.
+    fn conflict_fixture(tag: &str) -> TestRepo {
+        let r = TestRepo::new(tag);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@e"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git_in(&r.dir, &["config", k, v]);
+        }
+        r.commit_file("a.txt", "one\ntwo\nthree\nfour\nfive\n", "c1");
+        r.commit_file("a.txt", AFTER_C2, "c2");
+        std::fs::write(r.dir.join("b.txt"), "other\n").unwrap();
+        git_in(&r.dir, &["add", "b.txt"]);
+        r.commit_file(
+            "a.txt",
+            "one\ntwo\n# redundant v2\nreal\nthree\nfour\nfive\n",
+            "c3",
+        );
+        r
     }
 
     #[test]
@@ -277,6 +415,94 @@ mod tests {
             AFTER_C2
         );
         assert_eq!(r.out(&["diff"]), "");
+    }
+
+    /// THE-3432: removing a patch that is a commit's whole diff drops the
+    /// commit instead of failing the empty `commit --amend`.
+    #[test]
+    fn remove_whole_commit_patch_drops_the_commit() {
+        let r = fixture("rmwhole");
+        let c2 = r.sha_of("c2");
+        let patch = whole_commit_patch(&r, &c2);
+        let out = CliGit
+            .remove_patch_from_commit(&r.loc(), &c2, &patch, &opts())
+            .unwrap();
+        assert_eq!(out, RebaseOutcome::Done);
+        assert_eq!(r.subjects(), ["c3", "c1"]);
+        assert_eq!(
+            std::fs::read_to_string(r.dir.join("a.txt")).unwrap(),
+            "one\ntwo\nthree\nfour\nfive\n"
+        );
+        assert!(r.out(&["ls-tree", "--name-only", "HEAD"]).contains("b.txt"));
+        assert_eq!(r.out(&["status", "--porcelain"]), "");
+    }
+
+    /// THE-3432: splitting a commit's whole diff out leaves the commit as it
+    /// was (nothing remains to split from) instead of failing the amend.
+    #[test]
+    fn split_whole_commit_patch_keeps_the_commit() {
+        let r = fixture("splitwhole");
+        let old_head = r.head();
+        let c2 = r.sha_of("c2");
+        let patch = whole_commit_patch(&r, &c2);
+        let out = CliGit
+            .split_patch_into_commit(&r.loc(), &c2, &patch, "split out", &opts())
+            .unwrap();
+        assert_eq!(out, RebaseOutcome::Done);
+        assert_eq!(r.subjects(), ["c3", "c2", "c1"]);
+        assert_eq!(r.head(), old_head, "nothing to rewrite");
+        assert_eq!(r.out(&["status", "--porcelain"]), "");
+        assert!(matches!(
+            CliGit.rebase_status(&r.loc()).unwrap(),
+            RebaseState::NotRunning
+        ));
+    }
+
+    /// THE-3432: when the rewrite stops on a conflict, the patch survives it
+    /// and lands in the index once the rebase is continued to completion.
+    #[test]
+    fn move_patch_to_index_reapplies_the_patch_after_a_conflict_continue() {
+        let r = conflict_fixture("toindex-conflict");
+        let c2 = r.sha_of("c2");
+        let patch = line_patch(&r, &c2, "# redundant");
+        let out = CliGit
+            .move_patch_to_index(&r.loc(), &c2, &patch, &opts())
+            .unwrap();
+        assert_eq!(out, RebaseOutcome::Conflict);
+
+        // Resolve c3's replay by keeping the line removed, then continue.
+        std::fs::write(r.dir.join("a.txt"), "one\ntwo\nreal\nthree\nfour\nfive\n").unwrap();
+        git_in(&r.dir, &["add", "a.txt"]);
+        assert_eq!(
+            CliGit.rebase_continue(&r.loc()).unwrap(),
+            RebaseOutcome::Done
+        );
+        assert_eq!(r.subjects(), ["c3", "c2", "c1"]);
+
+        // The selected line is staged, not lost.
+        let staged = r.out(&["diff", "--cached"]);
+        assert!(staged.contains("+# redundant"), "{staged}");
+        assert_eq!(r.out(&["diff"]), "");
+        let c2_diff = CliGit.commit_diff(&r.loc(), &r.sha_of("c2"), None).unwrap();
+        assert!(!c2_diff.contains("# redundant"), "{c2_diff}");
+    }
+
+    /// An aborted stop restores the original commit, which still holds the
+    /// lines, so the parked patch must not outlive the rebase.
+    #[test]
+    fn move_patch_to_index_abort_after_conflict_restores_the_commit() {
+        let r = conflict_fixture("toindex-abort");
+        let old_head = r.head();
+        let c2 = r.sha_of("c2");
+        let patch = line_patch(&r, &c2, "# redundant");
+        let out = CliGit
+            .move_patch_to_index(&r.loc(), &c2, &patch, &opts())
+            .unwrap();
+        assert_eq!(out, RebaseOutcome::Conflict);
+        CliGit.rebase_abort(&r.loc()).unwrap();
+        assert_eq!(r.head(), old_head);
+        assert!(!r.dir.join(".git/rebase-merge").exists());
+        assert_eq!(r.out(&["status", "--porcelain"]), "");
     }
 
     #[test]

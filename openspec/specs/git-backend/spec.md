@@ -247,3 +247,25 @@ patch.
 
 - **WHEN** a caller selects only one line of a submodule pointer change
 - **THEN** selection validation rejects it before invoking Git
+
+### Requirement: Custom-patch rewrites never drop the selected lines
+
+Removing, splitting or moving a custom patch around an `edit` rebase stop
+SHALL keep the selected lines somewhere recoverable. A patch that covers the
+commit's whole diff SHALL drop the commit on remove and leave the commit
+unchanged on split, rather than failing an empty amend. When moving a patch to
+the index stops on a later conflict, the patch SHALL be parked inside the
+rebase's sequencer state and re-applied to the index when thegn's continue or
+skip completes the rebase; an abort discards it with the sequencer state,
+leaving the original commit intact.
+
+#### Scenario: Move to index survives a replay conflict
+
+- **WHEN** moving a patch to the index stops because a later commit conflicts
+- **AND** the user resolves the conflict and continues in thegn
+- **THEN** the rebase completes and the selected lines are staged in the index
+
+#### Scenario: Whole-commit removal drops the commit
+
+- **WHEN** every changed line of a commit is selected and removed
+- **THEN** the commit is dropped and later commits replay on its parent

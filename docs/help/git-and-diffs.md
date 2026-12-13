@@ -278,9 +278,14 @@ TTL, which defaults to ten minutes.
 — the undo for "the agent made a mess". It is palette-runnable and
 bindable like the sync actions.
 If snapshot creation fails, thegn restores the index; if that restoration also
-fails, the error says the changes are staged. If a patch cannot be reapplied
-after it is moved, the error says to undo with `z`; if `rebase --abort` fails
-after an edit stop, the error gives the command to run.
+fails, the error says the changes are staged. If moving a patch to the index
+stops on a conflict, the patch is kept and staged once you resolve and continue
+(or skip) in thegn; aborting leaves the original commit as it was. Continuing
+with `git rebase --continue` outside thegn does not restage it. If a patch
+cannot be reapplied after it is moved, the error says where it was saved and to
+undo with `z`; if `rebase --abort` fails after an edit stop, the error gives
+the command to run. Removing a patch that covers a whole commit drops that
+commit; splitting one out leaves the commit unchanged.
 
 ## Which git does what
 

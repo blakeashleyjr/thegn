@@ -648,18 +648,26 @@ pub trait RebaseOps: GitBackend {
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
     }
 
+    /// Continue a paused rebase. A patch that `move_patch_to_index` parked
+    /// for this rebase lands in the index once it completes.
     fn rebase_continue(&self, loc: &GitLoc) -> Result<RebaseOutcome> {
-        classify(
+        let pending = super::patch::read_pending_patch(loc)?;
+        let outcome = classify(
             loc,
             run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--continue"]),
-        )
+        )?;
+        super::patch::finish_pending_patch(loc, pending, outcome)
     }
 
+    /// Skip the stopped commit; like [`RebaseOps::rebase_continue`], a parked
+    /// moved patch lands in the index once the rebase completes.
     fn rebase_skip(&self, loc: &GitLoc) -> Result<RebaseOutcome> {
-        classify(
+        let pending = super::patch::read_pending_patch(loc)?;
+        let outcome = classify(
             loc,
             run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--skip"]),
-        )
+        )?;
+        super::patch::finish_pending_patch(loc, pending, outcome)
     }
 
     fn rebase_abort(&self, loc: &GitLoc) -> Result<()> {

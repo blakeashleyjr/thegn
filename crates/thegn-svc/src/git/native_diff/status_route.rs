@@ -81,6 +81,16 @@ impl StatusRoute {
         let Some((drivers, cache)) = self.state.as_mut() else {
             return Ok(true);
         };
+        if !may_clean_whole(
+            metadata.len(),
+            cache
+                .platform_mut()
+                .filter
+                .options
+                .large_file_threshold_bytes,
+        ) {
+            return Ok(true);
+        }
         let cleaned = match drivers.route_status_side(
             &self.repo,
             &self.workdir,
@@ -108,6 +118,19 @@ impl StatusRoute {
     }
 }
 
+/// gix's `FastEq` size shortcut, but with git's rule for the index's 32-bit
+/// size field: the index stores `st_size` truncated to u32, so the worktree
+/// length is truncated the same way (`(unsigned int) st_size`) before the
+/// comparison. Comparing the full u64 made every file of 4 GiB or more look
+/// dirty without the clean-filter check.
 pub(super) fn size_differs(entry_size: u32, empty_blob: bool, len: u64) -> bool {
-    u64::from(entry_size) != len && (empty_blob || entry_size != 0)
+    entry_size != len as u32 && (empty_blob || entry_size != 0)
+}
+
+/// Whether a worktree file of `len` bytes may be read whole for the
+/// clean-filter check. A length past the index's 32-bit size field passes
+/// only within an explicit large-file threshold (0 means unlimited, as in
+/// the routed clean); otherwise it stays reported dirty unread.
+pub(super) fn may_clean_whole(len: u64, large_file_threshold: u64) -> bool {
+    len <= u64::from(u32::MAX) || large_file_threshold == 0 || len <= large_file_threshold
 }
