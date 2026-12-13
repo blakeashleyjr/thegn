@@ -247,9 +247,11 @@ pub fn time_axis(span_secs: f32, w: usize) -> String {
             let n = span / u64::from(*s) + 1;
             n >= 2 && n <= max_ticks as u64
         })
+        .map(u64::from)
         // Nothing in the family divides this span sparsely enough (a span past a
-        // day, or a very narrow plot): fall back to labelling the two ends.
-        .unwrap_or(span.max(1) as u32);
+        // day, or a very narrow plot): fall back to labelling the two ends. Kept
+        // as u64 so a span of 2^32 s or more cannot wrap to a zero or tiny step.
+        .unwrap_or(span.max(1));
 
     // One unit for the whole row, chosen from the step. Formatting each label
     // independently would mix them — a 2-minute axis stepping by 30s would read
@@ -269,6 +271,11 @@ pub fn time_axis(span_secs: f32, w: usize) -> String {
             format!("{}{suffix}", age / div)
         };
         let len = label.len();
+        // Labels only grow older and longer, so once one cannot fit left of
+        // the placed labels none after it can either.
+        if len >= leftmost {
+            break;
+        }
         // The tick's own column, measured from the right edge.
         let frac = age as f32 / span_secs;
         let from_right = (frac * (w - 1) as f32).round() as usize;
@@ -284,9 +291,9 @@ pub fn time_axis(span_secs: f32, w: usize) -> String {
             }
             leftmost = start;
         }
-        age += u64::from(step);
-        if age > span || age > span_secs as u64 {
-            break;
+        match age.checked_add(step) {
+            Some(next) if next <= span => age = next,
+            _ => break,
         }
     }
     row.into_iter().collect()
@@ -296,10 +303,10 @@ pub fn time_axis(span_secs: f32, w: usize) -> String {
 ///
 /// Chosen from the step rather than per label, so one axis speaks one unit: a
 /// 30-second step reads `120s 90s 60s 30s`, never `2m 90s 1m 30s`.
-fn age_unit(step: u32) -> (u64, char) {
-    let step = u64::from(step.max(1));
+fn age_unit(step: u64) -> (u64, char) {
+    let step = step.max(1);
     for (div, suffix) in [(86_400u64, 'd'), (3_600, 'h'), (60, 'm')] {
-        if step % div == 0 {
+        if step.is_multiple_of(div) {
             return (div, suffix);
         }
     }
@@ -550,6 +557,26 @@ mod tests {
         assert_eq!(time_axis(100.0, 0), "");
         // Too narrow for a scale: blank beats a lone misleading word.
         assert_eq!(time_axis(100.0, 5), " ".repeat(5));
+    }
+
+    #[test]
+    fn time_axis_terminates_for_spans_past_u32_seconds() {
+        // THE-3290: the fallback step was `span as u32`, so a span of exactly
+        // 2^32 s wrapped to a zero step and the label loop never ended, and
+        // slightly larger spans stepped by a tiny wrapped remainder.
+        for span in [
+            4_294_967_296.0f32,
+            4_294_967_296.0 + 1024.0,
+            1.0e12,
+            f32::MAX,
+        ] {
+            let row = time_axis(span, 40);
+            assert_eq!(row.chars().count(), 40, "span {span}");
+            assert!(row.ends_with("now"), "span {span}: {row:?}");
+            if span == 4_294_967_296.0 {
+                assert!(row.starts_with("49710d"), "oldest tick missing: {row:?}");
+            }
+        }
     }
 
     #[test]
