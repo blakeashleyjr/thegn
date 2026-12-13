@@ -186,10 +186,10 @@ pub fn resolve_worktree(arg: Option<String>) -> PathBuf {
 /// unit-testable. A `$THEGN_WORKTREE` that doesn't exist locally (a remote
 /// sprite's host path) is skipped in favor of the cwd's git toplevel.
 ///
-/// An explicit worktree is made absolute against `cwd` and lexically cleaned
-/// (`.`, `..` and trailing separators), because records are keyed by the
-/// absolute worktree path: `--worktree .` or `--worktree wt/` must name the
-/// same record as the path the compositor stored.
+/// An explicit worktree is made absolute against `cwd` and normalized while
+/// resolving existing path components, because records are keyed by the
+/// absolute worktree path. Resolving components before applying `..` preserves
+/// filesystem traversal through symlinks.
 fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path) -> PathBuf {
     if let Some(arg) = arg {
         return absolute_clean(cwd, Path::new(&arg));
@@ -214,8 +214,8 @@ fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path
     }
 }
 
-/// `path` joined onto `cwd` when relative, with `.` dropped, `..` popped and
-/// trailing separators gone. Lexical only: symlinks are left as written.
+/// Join `path` onto `cwd` when relative, dropping `.` and applying `..` after
+/// resolving existing components so parent traversal follows symlinks.
 fn absolute_clean(cwd: &Path, path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -232,8 +232,12 @@ fn absolute_clean(cwd: &Path, path: &Path) -> PathBuf {
                     out.push(component);
                 }
             }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+            Component::Prefix(_) | Component::RootDir => out.push(component),
+            Component::Normal(_) => {
                 out.push(component);
+                if let Ok(canonical) = out.canonicalize() {
+                    out = canonical;
+                }
             }
         }
     }
@@ -307,6 +311,26 @@ mod resolve_worktree_tests {
         }
         let got = resolve_worktree_from(Some("wt/".into()), None, cwd);
         assert_eq!(got, PathBuf::from("/home/dev/repo/wt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_path_parent_traversal_follows_existing_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let child = temp.path().join("b").join("child");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        symlink(&child, a.join("link")).unwrap();
+        let arg = a.join("link").join("..").join("repo");
+        let got = resolve_worktree_from(
+            Some(arg.to_string_lossy().into_owned()),
+            None,
+            Path::new("/"),
+        );
+        assert_eq!(got, temp.path().join("b").join("repo"));
     }
 
     fn git_repo(dir: &Path) {

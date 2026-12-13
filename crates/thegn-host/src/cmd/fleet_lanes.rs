@@ -110,6 +110,18 @@ fn enqueue(
     if let Some(row) = db.lane_for_issue(queue, spec.issue)? {
         return Ok((row, false));
     }
+    // Rows written before queue normalization may retain padding. Treat those
+    // durable identities as the canonical queue too, so an upgrade does not
+    // create a duplicate attempt and queued event.
+    for existing in db
+        .lanes(None)?
+        .into_iter()
+        .filter(|row| row.queue.trim() == queue)
+    {
+        if let Some(row) = db.lane_for_issue(&existing.queue, spec.issue)? {
+            return Ok((row, false));
+        }
+    }
     let brief_path = brief_file.map(resolve_brief_file).transpose()?;
     db.add_lane(NewLane {
         queue,
@@ -190,7 +202,7 @@ mod tests {
     use super::{enqueue, resolve_brief_file};
     use super::{parse_spec, render_row_text};
     use clap::Parser;
-    use thegn_core::db::{Db, LaneRow};
+    use thegn_core::db::{Db, LaneRow, NewLane};
 
     #[test]
     fn parses_lane_issue_and_optional_model_reviewer_base() {
@@ -293,6 +305,30 @@ mod tests {
         assert!(!inserted);
         assert_eq!(again.id, first.id);
         assert!(enqueue(&db, spec, "   ", None, 0).is_err());
+    }
+
+    #[test]
+    fn enqueue_finds_pre_normalization_padded_queue_identity() {
+        let db = Db::open_memory().unwrap();
+        let (seeded, inserted) = db
+            .add_lane(NewLane {
+                queue: "default ",
+                issue: "THE-2963",
+                model: None,
+                reviewer: None,
+                base: None,
+                brief_path: None,
+                priority: 0,
+            })
+            .unwrap();
+        assert!(inserted);
+
+        let (again, inserted) =
+            enqueue(&db, parse_spec("THE-2963").unwrap(), "default", None, 0).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, seeded.id);
+        assert_eq!(again.queue, "default ");
+        assert_eq!(db.lanes(None).unwrap().len(), 1);
     }
 
     #[test]

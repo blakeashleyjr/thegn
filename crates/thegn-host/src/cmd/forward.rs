@@ -121,4 +121,26 @@ mod tests {
         assert!(db.list_forwards().unwrap().is_empty());
         assert_eq!(stop_in(&db, "/wt", 3000).unwrap(), StopOutcome::NotRecorded);
     }
+
+    #[test]
+    fn stop_removes_recorded_forward_for_trailing_slash_worktree_arg() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("forward.db")).unwrap();
+        let worktree = dir.path().join("repo");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let worktree = worktree.to_string_lossy().into_owned();
+        db.upsert_forward(&worktree, 3000, 8001, "http://127.0.0.1:8001")
+            .unwrap();
+
+        let resolved = super::super::resolve_worktree_from(
+            Some(format!("{worktree}/")),
+            None,
+            std::path::Path::new("/"),
+        );
+        assert_eq!(
+            stop_in(&db, &resolved.to_string_lossy(), 3000).unwrap(),
+            StopOutcome::Removed
+        );
+        assert!(db.list_forwards().unwrap().is_empty());
+    }
 }

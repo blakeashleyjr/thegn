@@ -746,9 +746,9 @@ fn remote_agents(view: &FleetView) -> std::collections::BTreeMap<String, FleetAg
     }
 }
 
-/// At most this many SSH probes run at once; each is bounded by the probe's
-/// own timeout, so the whole read takes about one probe per batch.
+/// At most this many SSH probes run at once under one shared phase deadline.
 const SSH_PROBE_CONCURRENCY: usize = 8;
+const SSH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// One registered SSH worktree awaiting its host probe.
 struct SshCandidate {
@@ -761,7 +761,10 @@ struct SshCandidate {
 /// and probe each distinct SSH placement once, concurrently, on the
 /// command/control worker only.
 fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> {
-    let rows = ssh_worktree_records(thegn_core::db::Db::open_read_only_current);
+    let (db, rows) = ssh_worktree_records(thegn_core::db::Db::open_read_only_current);
+    let Some(db) = db.as_ref() else {
+        return Vec::new();
+    };
     let candidates = rows
         .into_iter()
         .filter_map(|row| {
@@ -771,7 +774,7 @@ fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> 
                 thegn_core::remote::GitLoc::Local(_)
                 | thegn_core::remote::GitLoc::Provider { .. } => return None,
             };
-            let env = match super::env::resolve_for(cfg, Some(row.worktree.clone())) {
+            let env = match super::env::resolve_for_with_db(cfg, &row.worktree, Some(db)) {
                 Ok(env) => env,
                 Err(error) => {
                     tracing::debug!(target: "thegn::fleet", worktree = %row.worktree, %error, "SSH worktree env unresolved");
@@ -791,24 +794,35 @@ fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> 
             })
         })
         .collect();
-    probe_ssh_candidates(candidates, &|ssh, path| crate::ssh_probe::probe(ssh, path))
+    let deadline = std::time::Instant::now() + SSH_PROBE_TIMEOUT;
+    probe_ssh_candidates_until(
+        candidates,
+        &|ssh, path, deadline| crate::ssh_probe::probe_until(ssh, path, deadline),
+        deadline,
+    )
 }
 
 /// The registered worktree rows, read without creating or migrating the state
 /// DB: a fleet report is a read, and a missing DB simply has no SSH worktrees.
 fn ssh_worktree_records(
     open: impl FnOnce() -> Result<Option<thegn_core::db::Db>>,
-) -> Vec<thegn_core::models::WorktreeRow> {
+) -> (
+    Option<thegn_core::db::Db>,
+    Vec<thegn_core::models::WorktreeRow>,
+) {
     use thegn_core::store::WorkspaceStore;
     match open() {
-        Ok(Some(db)) => db.worktrees().unwrap_or_else(|error| {
-            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
-            Vec::new()
-        }),
-        Ok(None) => Vec::new(),
+        Ok(Some(db)) => {
+            let rows = db.worktrees().unwrap_or_else(|error| {
+                tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
+                Vec::new()
+            });
+            (Some(db), rows)
+        }
+        Ok(None) => (None, Vec::new()),
         Err(error) => {
             tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
-            Vec::new()
+            (None, Vec::new())
         }
     }
 }
@@ -823,6 +837,33 @@ fn probe_ssh_candidates(
              + Sync
      ),
 ) -> Vec<SshFleetWorktree> {
+    probe_ssh_candidates_with_budget(candidates, probe, SSH_PROBE_TIMEOUT)
+}
+
+fn probe_ssh_candidates_with_budget(
+    candidates: Vec<SshCandidate>,
+    probe: &(
+         dyn Fn(&thegn_core::placement::SshPlacement, Option<&str>) -> crate::ssh_probe::SshStatus
+             + Sync
+     ),
+    budget: std::time::Duration,
+) -> Vec<SshFleetWorktree> {
+    let deadline = std::time::Instant::now() + budget;
+    probe_ssh_candidates_until(candidates, &|ssh, path, _| probe(ssh, path), deadline)
+}
+
+fn probe_ssh_candidates_until(
+    candidates: Vec<SshCandidate>,
+    probe: &(
+         dyn Fn(
+        &thegn_core::placement::SshPlacement,
+        Option<&str>,
+        std::time::Instant,
+    ) -> crate::ssh_probe::SshStatus
+             + Sync
+     ),
+    deadline: std::time::Instant,
+) -> Vec<SshFleetWorktree> {
     let mut distinct: Vec<(String, &SshCandidate)> = Vec::new();
     for candidate in &candidates {
         let key = crate::ssh_probe::placement_key(&candidate.ssh);
@@ -832,11 +873,15 @@ fn probe_ssh_candidates(
     }
     let mut statuses = std::collections::HashMap::new();
     for batch in distinct.chunks(SSH_PROBE_CONCURRENCY) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         std::thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
                 .map(|(key, candidate)| {
-                    let handle = scope.spawn(move || probe(&candidate.ssh, Some(&candidate.path)));
+                    let handle =
+                        scope.spawn(move || probe(&candidate.ssh, Some(&candidate.path), deadline));
                     (key, handle)
                 })
                 .collect();
@@ -2091,6 +2136,15 @@ mod tests {
     }
 
     #[test]
+    fn control_report_on_empty_state_does_not_create_the_database() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = thegn_core::db::state_db_path();
+        assert!(!path.exists());
+        control_report(&Config::default()).expect("empty control report");
+        assert!(!path.exists(), "the read-only report created the state DB");
+    }
+
+    #[test]
     fn render_list_appends_agents_section_only_when_present() {
         let view = view();
         let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
@@ -2181,8 +2235,8 @@ mod tests {
 
     #[test]
     fn ssh_worktrees_on_one_host_share_one_probe() {
-        // Regression (THE-3296): ten worktrees on one unreachable host cost ten
-        // sequential probe timeouts.
+        // Identical placements are deduplicated before the worker batch is
+        // scheduled, so one host is probed once for all its worktrees.
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let candidates = (0..10)
             .map(|index| ssh_candidate(&format!("wt-{index}"), "build-host-1"))
@@ -2236,14 +2290,38 @@ mod tests {
     }
 
     #[test]
+    fn ssh_probe_budget_does_not_schedule_a_later_batch_after_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let candidates = (1..=SSH_PROBE_CONCURRENCY + 1)
+            .map(|index| ssh_candidate(&format!("wt-{index}"), &format!("build-host-{index}")))
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let rows = probe_ssh_candidates_until(
+            candidates,
+            &|ssh, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                unreachable_status(&ssh.host)
+            },
+            deadline,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), SSH_PROBE_CONCURRENCY);
+        assert_eq!(rows.len(), SSH_PROBE_CONCURRENCY + 1);
+        assert!(rows.last().is_some_and(|row| row.state == "unreachable"));
+    }
+
+    #[test]
     fn ssh_worktree_read_does_not_create_the_state_db() {
         // Regression (THE-3296): the SSH worktree read opened the state DB
         // read-write, creating it on a fresh machine as a side effect of
         // `fleet list`.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thegn").join("thegn.db");
-        let rows = ssh_worktree_records(|| thegn_core::db::Db::open_read_only_current_at(&path));
+        let (db, rows) =
+            ssh_worktree_records(|| thegn_core::db::Db::open_read_only_current_at(&path));
         assert!(rows.is_empty());
+        assert!(db.is_none());
         assert!(!path.exists(), "a read created the state DB");
         assert!(!path.parent().unwrap().exists());
     }

@@ -55,6 +55,13 @@ malformed supplied values.
 - **THEN** it is handled by that field's path validation and is not checked as
   a worktree, branch, environment, or agent name
 
+#### Scenario: Explicit worktree paths follow symlink traversal
+
+- **WHEN** an explicit worktree path contains an existing symlink followed by
+  `..`
+- **THEN** path resolution follows the symlink before applying the parent
+  component, matching filesystem traversal
+
 ### Requirement: Create a workspace from a path or git URL
 
 The native host SHALL let the user create a workspace by entering a local path or a git URL, cloning a URL into the workspaces directory and validating a path as an existing git repository before registering the workspace and switching to it, and MUST reject invalid input (empty, non-existent path, or failed clone) with a clear error rather than registering a broken workspace.
