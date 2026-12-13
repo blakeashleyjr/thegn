@@ -139,9 +139,9 @@ impl Db {
         Ok(())
     }
 
-    /// Resolve a presented token to the sandbox id it authorizes, or `None` if no
-    /// live token matches (unminted / revoked / forged). The presented plaintext
-    /// is hashed and matched against the stored sha-256 hex.
+    /// Resolve a presented token to its authorized sandbox id only when exactly
+    /// one live token matches, or `None` if there is no unique match. The
+    /// presented plaintext is hashed and matched against the stored sha-256 hex.
     ///
     /// `iroh_tokens.token` is not unique, so a token minted for two sandboxes
     /// (a reused env value, a copied fixture) would otherwise resolve to

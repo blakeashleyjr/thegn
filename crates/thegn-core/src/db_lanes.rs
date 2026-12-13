@@ -106,19 +106,22 @@ impl Db {
     }
 
     /// The first attempt for a canonical issue id. Issue keys compare
-    /// ASCII case-insensitively (as `pipeline_identity::same_issue` does), so
-    /// `THE-1` and `the-1` share one lane while the stored spelling stays the
-    /// canonical id every other roster table persists.
+    /// using Unicode lowercase conversion, so `ÉQUIPE-1` and `équipe-1` share
+    /// one lane while the stored spelling stays the canonical id every other
+    /// roster table persists.
     fn first_attempt(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
         let sql = format!(
             "SELECT {LANE_COLUMNS} FROM lanes
-             WHERE queue=?1 AND issue=?2 COLLATE NOCASE AND attempt=0
-             ORDER BY id LIMIT 1"
+             WHERE queue=?1 AND attempt=0
+             ORDER BY id"
         );
-        Ok(self
-            .conn()
-            .query_row(&sql, params![queue, issue], read_row)
-            .optional()?)
+        let mut statement = self.conn().prepare(&sql)?;
+        let rows = statement.query_map([queue], read_row)?;
+        let candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let wanted = issue.to_lowercase();
+        Ok(candidates
+            .into_iter()
+            .find(|row| row.issue.to_lowercase() == wanted))
     }
 
     /// Look up the first attempt for one normalized issue in a queue.
@@ -286,6 +289,57 @@ mod tests {
         assert!(inserted);
         assert_ne!(other_account.id, first.id);
         assert_eq!(db.lanes(Some("default")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unicode_case_variants_share_one_fresh_lane() {
+        let db = Db::open_memory().unwrap();
+        db.add_lane(lane("other-1")).unwrap();
+        let (first, inserted) = db.add_lane(lane("équipe-7")).unwrap();
+        assert!(inserted);
+        assert_eq!(first.issue, "équipe-7");
+
+        let (again, inserted) = db.add_lane(lane("ÉQUIPE-7")).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 2);
+        let event_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_count, 2);
+    }
+
+    #[test]
+    fn unicode_case_lookup_reuses_legacy_uppercase_lane() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'ÉQUIPE-7', 'queued', 0, 1)",
+                [],
+            )
+            .unwrap();
+        let legacy_id = db.conn().last_insert_rowid();
+        db.conn()
+            .execute(
+                "INSERT INTO lane_events (lane_id, at_ms, kind)
+                 VALUES (?1, 1, 'queued')",
+                [legacy_id],
+            )
+            .unwrap();
+
+        let (row, inserted) = db.add_lane(lane("équipe-7")).unwrap();
+        assert!(!inserted);
+        assert_eq!(row.id, legacy_id);
+        // The legacy spelling cannot be recovered, so preserve it on the row.
+        assert_eq!(row.issue, "ÉQUIPE-7");
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 1);
+        let event_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_count, 1);
     }
 
     #[test]
