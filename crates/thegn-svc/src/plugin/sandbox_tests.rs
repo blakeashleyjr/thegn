@@ -394,6 +394,44 @@ fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
     assert!(argv.iter().any(|a| a == "--new-session"));
 }
 
+/// Regression (THE-3342): a relative plugin cwd with a path-based command
+/// must start bwrap in that cwd, not the state directory, and mount the cwd
+/// among the plugin's own paths.
+#[test]
+fn bwrap_launch_resolves_a_relative_cwd_for_chdir_and_mounts() {
+    let fx = fixture();
+    let demo = fx._root.path().join("plugins/demo");
+    std::fs::create_dir_all(&demo).unwrap();
+    std::fs::write(demo.join("run.sh"), "#!/bin/sh\n").unwrap();
+    let here = std::env::current_dir().unwrap();
+    let relative = demo
+        .strip_prefix(&here)
+        .expect("scratch lives under the test's working directory");
+    assert!(relative.is_relative());
+    let mut plugin = loaded(spec("demo", &["./run.sh"], &[]));
+    plugin.spec.cwd = relative.display().to_string();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+    assert_eq!(launch.containment, CONTAINMENT_BWRAP);
+    let chdir = launch
+        .argv
+        .iter()
+        .position(|a| a == "--chdir")
+        .map(|i| launch.argv[i + 1].clone())
+        .expect("bwrap argv has --chdir");
+    assert_eq!(Path::new(&chdir), demo.as_path(), "{:?}", launch.argv);
+    let canonical = std::fs::canonicalize(&demo).unwrap();
+    let canonical = canonical.display().to_string();
+    assert!(
+        launch
+            .argv
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == canonical && w[2] == canonical),
+        "plugin cwd is not mounted: {:?}",
+        launch.argv
+    );
+}
+
 #[test]
 fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     let fx = fixture();

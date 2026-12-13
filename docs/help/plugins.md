@@ -312,8 +312,10 @@ under a Seatbelt profile thegn generates for that plugin and runs through
 - **Filesystem.** Your home directory, thegn's own config, state, data and
   cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
   `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
-  hidden. The plugin sees its own directory (or configured `cwd`) and its
-  program read-only by default, and its `THEGN_PLUGIN_STATE_DIR` read-write. A
+  hidden. The plugin sees its own directory (or configured `cwd`, a relative
+  one resolved against the host's working directory, where it also starts)
+  and its program read-only by default, and its `THEGN_PLUGIN_STATE_DIR`
+  read-write. A
   permitted writable grant can cover the plugin directory or program. An
   `fs` capability names an absolute path: `fs:/srv/notes` (read-only) or
   `fs:rw:/srv/out` (read-write). Ordinary subpaths of your home may be

@@ -621,23 +621,33 @@ fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf>
     }
 }
 
-/// The plugin's own paths: its directory or effective cwd, and its program
-/// when that is a path or resolves on `PATH`.
-fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
+/// The plugin's own paths: its directory, its effective cwd `cwd` (already
+/// absolute, see `absolute_cwd`), and its program when that is a path or
+/// resolves on `PATH`.
+fn own_paths(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut own = Vec::new();
-    let cwd = plugin.effective_cwd();
     if let Some(dir) = &plugin.dir {
         own.push(dir.clone());
     }
-    if let Some(cwd) = &cwd
-        && cwd.is_absolute()
-    {
-        own.push(cwd.clone());
+    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
+        own.push(cwd.to_path_buf());
     }
-    if let Some(path) = resolve_program(plugin, cwd.as_deref()) {
+    if let Some(path) = resolve_program(plugin, cwd) {
         own.push(path);
     }
     own
+}
+
+/// The plugin's effective cwd as an absolute path. A relative cwd is
+/// resolved against the host's working directory, exactly as the loader's
+/// command check and an unsandboxed spawn resolve it, so the sandbox starts
+/// the plugin in that same directory instead of its state directory.
+fn absolute_cwd(plugin: &LoadedPlugin) -> Option<PathBuf> {
+    let cwd = plugin.effective_cwd()?;
+    if cwd.is_absolute() {
+        return Some(cwd);
+    }
+    std::path::absolute(&cwd).ok().or(Some(cwd))
 }
 
 /// Resolve a plugin's launch: its environment and private state directory
@@ -673,6 +683,7 @@ pub fn resolve_launch_in(
             containment: CONTAINMENT_NONE,
         });
     }
+    let cwd = absolute_cwd(plugin);
     let refuse = |why: String| SpecProblem {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem: format!(
@@ -695,7 +706,14 @@ pub fn resolve_launch_in(
         .clone()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
-    let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    let plan = mount_plan(
+        host,
+        &needs,
+        &own_paths(plugin, cwd.as_deref()),
+        &state_dir,
+        &chdir,
+    )
+    .map_err(refuse)?;
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
             wrap_argv(launcher, &plan, &plugin.spec.command),
