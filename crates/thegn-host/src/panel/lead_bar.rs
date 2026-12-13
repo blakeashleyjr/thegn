@@ -102,6 +102,7 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         1 => vec![Line::segs(single_line(
             mark,
             mark_tok,
+            seg(word_tok, bar.state.word()),
             lanes_for_single(bar),
             chip_for_single(bar, g),
         ))],
@@ -127,6 +128,8 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
                     seg(Tok::Slot(S::Dim), "LEAD"),
                     sp(1),
                     seg(mark_tok, mark),
+                    sp(1),
+                    seg(word_tok, bar.state.word()),
                     sp(1),
                 ]),
             )
@@ -296,12 +299,22 @@ fn chip_for_single(bar: &LeadBar, g: &thegn_core::termcaps::GlyphSet) -> Option<
     }
 }
 
-fn single_line(mark: &str, mark_tok: Tok, lanes: Vec<Seg>, chip: Option<Seg>) -> Vec<Seg> {
+/// The one-row footer: `LEAD`, mark, state word, approvals chip, lanes
+/// (docs/help/lead.md "The indicator").
+fn single_line(
+    mark: &str,
+    mark_tok: Tok,
+    word: Seg,
+    lanes: Vec<Seg>,
+    chip: Option<Seg>,
+) -> Vec<Seg> {
     let mut out = vec![
         sp(1),
         seg(Tok::Slot(S::Dim), "LEAD").bold(),
         sp(1),
         seg(mark_tok, mark),
+        sp(1),
+        word,
         sp(1),
     ];
     if let Some(chip) = chip {
@@ -391,6 +404,44 @@ mod tests {
         assert!(text(&foot.rows[1].line).contains("y/n"));
         assert!(text(&foot.rows[1].line).contains("Alt i"));
         assert!(range.start < range.end);
+    }
+
+    /// Regression: the one-row footer (rows < 16) dropped the state word the
+    /// help documents, so idle, paused and not started all read as a bare
+    /// hollow dot. The approvals hit range must still cover the chip.
+    #[test]
+    fn single_row_footer_shows_state_word_and_tracks_the_chip() {
+        for state in [LeadState::Idle, LeadState::Paused, LeadState::NotStarted] {
+            let foot = footer(&bar(state, Some(0)), 44, 12, "Alt i");
+            assert_eq!(foot.rows.len(), 1);
+            assert!(
+                text(&foot.rows[0].line).contains(state.word()),
+                "{state:?}: {}",
+                text(&foot.rows[0].line)
+            );
+        }
+        let foot = footer(&bar(LeadState::WaitingOnYou, Some(2)), 44, 12, "Alt i");
+        let line = text(&foot.rows[0].line);
+        assert!(line.contains("needs you"), "{line}");
+        let (row, range) = foot.approvals.expect("approval chip");
+        assert_eq!(row, 0);
+        let Line::Segs(segs) = &foot.rows[0].line else {
+            panic!("single row is not a segment line");
+        };
+        let mut x = 0;
+        let chip: String = segs
+            .iter()
+            .filter_map(|s| {
+                let start = x;
+                x += seg::seg_width(std::slice::from_ref(s));
+                (start >= range.start && x <= range.end).then_some(s.text.as_str())
+            })
+            .collect();
+        assert!(chip.contains('2'), "{chip:?} in {line:?}");
+        assert!(
+            chip.contains(crate::caps::active_glyphs().attention),
+            "{chip:?}"
+        );
     }
 
     #[test]
