@@ -424,6 +424,7 @@ fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
 
     st.home = Tz::Pacific__Kiritimati;
     st.clocks[0].zone = Tz::Pacific__Pago_Pago;
+    st.clocks[2].zone = Tz::Pacific__Pago_Pago;
     let sections = render::sections_of(&st);
     let Some(Section::Table(table)) = sections.iter().find(|section| {
         matches!(section, Section::Table(table) if table.rows.len() == 3)
@@ -431,6 +432,8 @@ fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
         panic!("world-clock table missing")
     };
     assert!(matches!(&table.rows[0][5], Cell::Text(value, _) if value == "-2d"));
+    assert!(matches!(&table.rows[2][1], Cell::Text(value, _) if value == "2026-01-01"));
+    assert!(matches!(&table.rows[2][5], Cell::Text(value, _) if value.is_empty()));
 }
 
 fn status_state(
