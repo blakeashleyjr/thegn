@@ -326,18 +326,10 @@ pub(crate) fn exec_command_noshell(
             .map(|value| value.as_ptr())
             .chain(std::iter::once(std::ptr::null()))
             .collect();
-        let has_separator = program.as_bytes().contains(&b'/');
-        let path = environment
-            .get(std::ffi::OsStr::new("PATH"))
-            .cloned()
-            .unwrap_or_default();
-        let candidates: Vec<std::path::PathBuf> = if has_separator {
-            vec![program.into()]
-        } else {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(program))
-                .collect()
-        };
+        let candidates = noshell_exec_candidates(
+            program,
+            environment.get(std::ffi::OsStr::new("PATH")).map(|p| &**p),
+        );
         let mut last_error = None;
         for candidate in candidates {
             let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
@@ -396,6 +388,26 @@ pub(crate) fn exec_command_noshell(
         }
         exec_command(command, fallback_code)
     }
+}
+
+/// The pathnames `exec_command_noshell` tries for `program`, in order. A
+/// program containing `/` is used as given. Otherwise each `PATH` entry is
+/// searched; with `PATH` unset the search uses the same `/bin:/usr/bin`
+/// default as `execvp`, so an unset `PATH` never resolves a bare name against
+/// the current directory.
+#[cfg(unix)]
+fn noshell_exec_candidates(
+    program: &std::ffi::OsStr,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if program.as_bytes().contains(&b'/') {
+        return vec![program.into()];
+    }
+    let path = path.unwrap_or(std::ffi::OsStr::new("/bin:/usr/bin"));
+    std::env::split_paths(path)
+        .map(|dir| dir.join(program))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1235,19 +1247,24 @@ impl DesktopChild {
     }
 }
 
-/// Redirect process stderr to `$XDG_STATE_HOME/thegn/logs/thegn-stderr.log`
-/// for the compositor's lifetime. Returns a guard whose `Drop` restores the
-/// original stderr. `None` (no redirect) if any step fails — never blocks
-/// startup.
-pub fn redirect_stderr_to_logfile() -> Option<StderrGuard> {
-    let dir = thegn_core::util::xdg_state_home().join("thegn/logs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = std::fs::OpenOptions::new()
+/// Redirect process stderr to `thegn-stderr.log` in the configured log
+/// directory (`[log] dir` / `THEGN_LOG_DIR`, default
+/// `$XDG_STATE_HOME/thegn/logs`) for the compositor's lifetime. Returns a
+/// guard whose `Drop` restores the original stderr. `None` (no redirect) if
+/// any step fails — never blocks startup.
+pub fn redirect_stderr_to_logfile(log_dir: &std::path::Path) -> Option<StderrGuard> {
+    redirect_stderr_to(open_stderr_logfile(log_dir)?)
+}
+
+/// The stderr capture file, opened for append in `log_dir` — the same path
+/// startup rotation and `doctor` use, so the configured cap applies to it.
+fn open_stderr_logfile(log_dir: &std::path::Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(log_dir).ok()?;
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("thegn-stderr.log"))
-        .ok()?;
-    redirect_stderr_to(file)
+        .open(log_dir.join("thegn-stderr.log"))
+        .ok()
 }
 
 /// Whether a cached state file is restricted to its owner. Unix checks the
@@ -1302,6 +1319,60 @@ impl InterruptGuard {
     pub fn flag(&self) -> &'static std::sync::atomic::AtomicBool {
         static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         &NEVER
+    }
+}
+
+#[cfg(test)]
+mod stderr_log_tests {
+    /// Regression: the stderr capture used to hard-code
+    /// `$XDG_STATE_HOME/thegn/logs`, so with `[log] dir` / `THEGN_LOG_DIR` set
+    /// the startup rotation and `doctor` looked at a file that was never
+    /// written and the real capture grew without its cap.
+    #[test]
+    fn stderr_capture_lands_in_the_configured_log_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.log.dir = root.path().join("custom-logs").display().to_string();
+        let log_dir = cfg.log.dir_path();
+        assert!(super::open_stderr_logfile(&log_dir).is_some());
+        let sink = crate::cmd::doctor::log_sinks(&cfg)
+            .into_iter()
+            .find(|sink| sink.name == "thegn-stderr.log")
+            .unwrap();
+        assert_eq!(sink.path, log_dir.join("thegn-stderr.log"));
+        assert!(sink.path.is_file(), "doctor's stderr sink was not created");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod noshell_exec_tests {
+    use super::noshell_exec_candidates;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    /// Regression: an unset `PATH` used to split as one empty entry, so a bare
+    /// program name resolved against the current directory (a planted `git`
+    /// in a checkout would run). It now uses the `execvp` default.
+    #[test]
+    fn unset_path_never_searches_the_current_directory() {
+        let candidates = noshell_exec_candidates(OsStr::new("git"), None);
+        assert_eq!(
+            candidates,
+            vec![PathBuf::from("/bin/git"), PathBuf::from("/usr/bin/git")]
+        );
+        assert!(candidates.iter().all(|candidate| candidate.is_absolute()));
+    }
+
+    #[test]
+    fn explicit_path_and_separator_programs_are_kept() {
+        assert_eq!(
+            noshell_exec_candidates(OsStr::new("tool"), Some(OsStr::new("/a:/b"))),
+            vec![PathBuf::from("/a/tool"), PathBuf::from("/b/tool")]
+        );
+        assert_eq!(
+            noshell_exec_candidates(OsStr::new("./tool"), None),
+            vec![PathBuf::from("./tool")]
+        );
     }
 }
 

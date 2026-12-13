@@ -668,14 +668,17 @@ pub async fn main(
     // aside once at startup if it is over the cap, before fd 2 is redirected
     // into it. Config is not loaded yet here, so the cap comes from the env
     // overlay / default (`[log] stderr_cap_mb`, default 5 MiB).
-    {
+    // The redirect writes into the same directory the rotation inspects.
+    let log_dir = {
         let logcfg = thegn_core::config::log_config_from_env(&thegn_core::config::ProcessEnv);
+        let log_dir = logcfg.dir_path();
         thegn_core::log_trace::rotate_if_over(
-            &logcfg.dir_path().join("thegn-stderr.log"),
+            &log_dir.join("thegn-stderr.log"),
             logcfg.stderr_cap_mb,
         );
-    }
-    let _stderr_guard = crate::platform::redirect_stderr_to_logfile();
+        log_dir
+    };
+    let _stderr_guard = crate::platform::redirect_stderr_to_logfile(&log_dir);
     // Hand the panic hook a dup of the ORIGINAL (pre-redirect) stderr so its
     // one-line crash notice reaches the user's terminal even though fd 2 now
     // points at the log file.
