@@ -438,11 +438,59 @@ fn read_strict(path: &Path) -> Result<Option<String>, ()> {
 /// not reads.
 pub fn global_git_print(dir: &Path) -> Option<u64> {
     static CACHE: GlobalPrintCache = Mutex::new(None);
-    let env = |k: &str| std::env::var_os(k).and_then(|v| v.into_string().ok());
-    let sig = env_signature(&env);
-    stamp_memoised(&CACHE, (dir.to_path_buf(), sig), || {
-        global_git_print_inner(Some(dir), &env)
+    global_git_print_from(&CACHE, dir, &|k| std::env::var_os(k))
+}
+
+/// [`global_git_print`] with the cache and the raw process environment
+/// injected. A config-bearing variable that is set but not valid UTF-8 names a
+/// file git reads but we cannot: no print, rather than reading it as unset.
+fn global_git_print_from(
+    cache: &GlobalPrintCache,
+    dir: &Path,
+    raw: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<u64> {
+    let env = Utf8Env::new(raw);
+    let get = |k: &str| env.get(k);
+    // The signature reads every key the print does, so a non-UTF-8 one is seen
+    // before the cache is consulted.
+    let sig = env_signature(&get);
+    if env.saw_non_utf8() {
+        return None;
+    }
+    stamp_memoised(cache, (dir.to_path_buf(), sig), || {
+        global_git_print_inner(Some(dir), &get)
     })
+}
+
+/// The process environment read as UTF-8, remembering whether any lookup found
+/// a variable that is set but not valid UTF-8 (which a `String` view would
+/// otherwise report as unset).
+struct Utf8Env<'a> {
+    raw: &'a dyn Fn(&str) -> Option<std::ffi::OsString>,
+    non_utf8: std::cell::Cell<bool>,
+}
+
+impl<'a> Utf8Env<'a> {
+    fn new(raw: &'a dyn Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        Self {
+            raw,
+            non_utf8: std::cell::Cell::new(false),
+        }
+    }
+
+    fn get(&self, k: &str) -> Option<String> {
+        match (self.raw)(k)?.into_string() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.non_utf8.set(true);
+                None
+            }
+        }
+    }
+
+    fn saw_non_utf8(&self) -> bool {
+        self.non_utf8.get()
+    }
 }
 
 /// [`global_git_print`] without the memo and with an injectable environment.
@@ -619,8 +667,29 @@ fn global_git_print_inner(
     env_signature(env).hash(&mut h);
     let mut touched: Vec<PathBuf> = files.into_iter().map(|(p, _)| p).collect();
     touched.extend(candidates);
+    // Which repository's configs were read depends on the worktree's `.git`
+    // file and the `commondir` it points through: a rewrite of either must
+    // invalidate the memo even when the old repository's configs are untouched.
+    // A `.git` DIRECTORY is not stamped: its mtime moves on every index write,
+    // and its configs are found at a fixed path under it.
+    if let Some(dir) = dir {
+        let dot_git = dir.join(".git");
+        if dot_git.is_file() {
+            if let Some(gd) = std::fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|c| gitdir_from_dot_git_file(dir, &c))
+            {
+                touched.push(gd.join("commondir"));
+            }
+            touched.push(dot_git);
+        }
+    }
     Some((h.finish(), touched))
 }
+
+/// How many `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` pairs are folded into an
+/// origin print; a larger `GIT_CONFIG_COUNT` bypasses the memo.
+const MAX_ENV_CONFIG_PAIRS: usize = 256;
 
 /// Compute the [`OriginInputs`] for `dir`, reading the environment through
 /// `env` (injectable for tests). `None` = cannot be fingerprinted completely.
@@ -680,9 +749,13 @@ pub fn origin_inputs(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option
     .filter_map(|k| env(k).map(|v| (k.to_string(), v)))
     .collect();
     // GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> are open-ended: fold in as many
-    // as COUNT announces.
+    // as COUNT announces. Past the fold limit the print would be partial, so
+    // there is none.
     if let Some(n) = env("GIT_CONFIG_COUNT").and_then(|c| c.parse::<usize>().ok()) {
-        for i in 0..n.min(256) {
+        if n > MAX_ENV_CONFIG_PAIRS {
+            return None;
+        }
+        for i in 0..n {
             for p in ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"] {
                 let k = format!("{p}{i}");
                 if let Some(v) = env(&k) {
@@ -1016,18 +1089,31 @@ fn shared_origin_key(dir: &Path, inputs: &OriginInputs) -> Option<SharedOriginKe
 /// `compute` is the subprocess; it runs only on a miss or when the inputs
 /// cannot be fingerprinted completely.
 pub fn origin_url(dir: &Path, compute: impl FnOnce() -> (Option<String>, bool)) -> Option<String> {
-    origin_url_with(dir, &|k| std::env::var(k).ok(), compute)
+    origin_url_os(dir, &|k| std::env::var_os(k), compute)
 }
 
-/// Injectable form of [`origin_url`] for deterministic configuration tests.
-fn origin_url_with(
+/// [`origin_url`] over the raw environment: a config-bearing variable that is
+/// set but not valid UTF-8 bypasses the memo instead of reading as unset.
+fn origin_url_os(
+    dir: &Path,
+    raw: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    compute: impl FnOnce() -> (Option<String>, bool),
+) -> Option<String> {
+    let env = Utf8Env::new(raw);
+    origin_url_checked(dir, &|k| env.get(k), &|| env.saw_non_utf8(), compute)
+}
+
+/// The memo behind [`origin_url`]; `unprintable` is asked after the inputs are
+/// read and, when true, the memo is bypassed.
+fn origin_url_checked(
     dir: &Path,
     env: &dyn Fn(&str) -> Option<String>,
+    unprintable: &dyn Fn() -> bool,
     compute: impl FnOnce() -> (Option<String>, bool),
 ) -> Option<String> {
     static MEMO: Mutex<Option<Memo<Option<String>>>> = Mutex::new(None);
     static SHARED: Mutex<Option<SharedOriginMemo>> = Mutex::new(None);
-    let fp = origin_fingerprint(dir, env);
+    let fp = origin_fingerprint(dir, env).filter(|_| !unprintable());
     let Some(fp) = fp else {
         return compute().0;
     };
@@ -1075,6 +1161,15 @@ fn origin_url_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Injectable form of [`origin_url`] for deterministic configuration tests.
+    fn origin_url_with(
+        dir: &Path,
+        env: &dyn Fn(&str) -> Option<String>,
+        compute: impl FnOnce() -> (Option<String>, bool),
+    ) -> Option<String> {
+        origin_url_checked(dir, env, &|| false, compute)
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("tg-gmemo-{}-{}", std::process::id(), name));
@@ -1994,5 +2089,151 @@ mod tests {
         // A dir with no .git cannot be fingerprinted: always recomputed.
         assert_eq!(run(&base), 3);
         assert_eq!(run(&base), 4);
+    }
+
+    #[test]
+    fn non_utf8_config_env_bypasses_both_memos() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let base = tmp("nonutf8env");
+        let repo = repo_with_config(&base, "[remote \"origin\"]\n\turl = a\n");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bad = OsString::from_vec(b"/nonexistent/\xff".to_vec());
+        let env_with = |bad_key: Option<&'static str>| {
+            let (home, bad) = (home.clone(), bad.clone());
+            move |k: &str| -> Option<OsString> {
+                if Some(k) == bad_key {
+                    return Some(bad.clone());
+                }
+                match k {
+                    "HOME" => Some(home.clone().into_os_string()),
+                    "GIT_CONFIG_NOSYSTEM" => Some("1".into()),
+                    _ => None,
+                }
+            }
+        };
+        let origin_calls = |raw: &dyn Fn(&str) -> Option<OsString>| {
+            let calls = std::cell::Cell::new(0);
+            for _ in 0..2 {
+                origin_url_os(&repo, raw, || {
+                    calls.set(calls.get() + 1);
+                    (Some("a".into()), true)
+                });
+            }
+            calls.get()
+        };
+        for key in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            let raw = env_with(Some(key));
+            let cache: GlobalPrintCache = Mutex::new(None);
+            assert_eq!(
+                global_git_print_from(&cache, &repo, &raw),
+                None,
+                "non-UTF-8 {key} is not unset: no print"
+            );
+            assert_eq!(
+                origin_calls(&raw),
+                2,
+                "non-UTF-8 {key} bypasses the origin memo"
+            );
+        }
+        // Control: the same environment in UTF-8 prints and memoises.
+        let ok = env_with(None);
+        let cache: GlobalPrintCache = Mutex::new(None);
+        assert!(global_git_print_from(&cache, &repo, &ok).is_some());
+        assert_eq!(origin_calls(&ok), 1, "UTF-8 env is memoised");
+    }
+
+    #[test]
+    fn origin_config_count_past_the_fold_limit_bypasses() {
+        let base = tmp("countlimit");
+        let repo = repo_with_config(&base, "");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.to_str().unwrap().to_string();
+        let env_for = |count: usize, last: &str| {
+            let key = format!("GIT_CONFIG_KEY_{}", count - 1);
+            env_of(&[
+                ("HOME", h.as_str()),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", &count.to_string()),
+                (key.as_str(), last),
+            ])
+        };
+        // At the limit every pair is folded in: the last key still counts.
+        let a = origin_inputs(&repo, &env_for(MAX_ENV_CONFIG_PAIRS, "url.x.insteadOf"));
+        let b = origin_inputs(&repo, &env_for(MAX_ENV_CONFIG_PAIRS, "url.y.insteadOf"));
+        assert!(a.is_some() && b.is_some());
+        assert_ne!(a, b, "the last announced pair is fingerprinted");
+        // Past it the print would be partial (GIT_CONFIG_KEY_299 unseen): none.
+        assert_eq!(origin_inputs(&repo, &env_for(300, "url.x.insteadOf")), None);
+    }
+
+    #[test]
+    fn global_print_memo_follows_a_rewritten_dot_git_file() {
+        let base = tmp("dotgitretarget");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        let ignore_a = base.join("ignore-a");
+        let ignore_b = base.join("ignore-b");
+        std::fs::write(&ignore_a, "a\n").unwrap();
+        std::fs::write(&ignore_b, "b\n").unwrap();
+        let make_repo = |name: &str, ignore: &Path| {
+            let common = base.join(name).join(".git");
+            let gitdir = common.join("worktrees/wt");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(
+                common.join("config"),
+                format!("[core]\n\texcludesFile = {}\n", ignore.display()),
+            )
+            .unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            gitdir
+        };
+        let gd_a = make_repo("repo-a", &ignore_a);
+        let gd_b = make_repo("repo-b", &ignore_b);
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd_a.display())).unwrap();
+        let run = |cache: &GlobalPrintCache| {
+            // Far enough ahead that every file counts as settled and is cached.
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i64
+                + 60_000_000_000;
+            stamp_memoised_at(cache, (wt.clone(), 0), now_ns, || {
+                global_git_print_inner(Some(&wt), &env)
+            })
+        };
+        let cache: GlobalPrintCache = Mutex::new(None);
+        let a = run(&cache).expect("computable");
+        assert_eq!(run(&cache), Some(a));
+        // Retarget the worktree at another repository; repo-a stays untouched.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd_b.display())).unwrap();
+        let fresh = global_git_print_with(Some(&wt), &env).unwrap();
+        assert_ne!(a, fresh, "the other repository's configs print differently");
+        assert_eq!(
+            run(&cache),
+            Some(fresh),
+            "a rewritten .git file invalidates"
+        );
+        // A rewritten commondir (same .git file) invalidates too.
+        let b = fresh;
+        std::fs::write(
+            gd_b.join("commondir"),
+            format!("{}\n", base.join("repo-a/.git").display()),
+        )
+        .unwrap();
+        assert_ne!(run(&cache), Some(b), "a rewritten commondir invalidates");
     }
 }
