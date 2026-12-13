@@ -513,9 +513,20 @@ fn diagnostic_skips_banner_and_blank_lines_and_strips_control_bytes() {
         "ERROR pull denied"
     );
     assert_eq!(summary(b"step one\nstep two\n\n"), "step two");
+    assert_eq!(summary(b"provider broke\n\x1b[0m\n"), "provider broke");
     assert_eq!(
         summary(b"\x1b[31mError:\x1b[0m bad\tconfig\r\n"),
         "Error: badconfig"
+    );
+    assert_eq!(
+        summary(
+            "\u{009b}31mprovider\u{0085} broke\u{009d}0;hidden title\u{0007}".as_bytes()
+        ),
+        "provider broke"
+    );
+    assert_eq!(
+        summary(b"provider broke\x1b]0;hidden title\x07"),
+        "provider broke"
     );
     assert_eq!(summary(b"\r\n \x1b[0m\n"), "");
     let long = [b'x'; 2048];
@@ -1036,7 +1047,27 @@ mod unix {
         // The owner now sits in provider disposal: NOT_STARTED, not yet clean.
         gate.entered();
         assert!(!h.fixture.operation().clean.load(Ordering::Acquire));
-        match h.fixture.pending(Duration::from_millis(100)) {
+        let controller = h.fixture.controller.clone();
+        let workspace = h.fixture.workspace.clone();
+        let config_path = h.fixture.config_path.clone();
+        let config_identity = h.fixture.config_identity.clone();
+        let digest = h.fixture.digest;
+        let content = h.fixture.content.clone();
+        let env = h.fixture.env.clone();
+        let retry = std::thread::spawn(move || {
+            controller.start(
+                StartInputs {
+                    workspace: &workspace,
+                    config_path: &config_path,
+                    config_identity: &config_identity,
+                    digest: &digest,
+                    content: &content,
+                    env: &env,
+                },
+                Duration::from_secs(3),
+            )
+        });
+        match retry.join().unwrap() {
             Err(StartFailure::NotStarted(StartReason::Busy)) => {}
             Err(other) => panic!("NotStarted owner reported as: {other}"),
             Ok(_) => panic!("unready fixture produced success"),

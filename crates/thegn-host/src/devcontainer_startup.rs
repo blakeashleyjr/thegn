@@ -13,7 +13,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const STDERR_LIMIT: usize = 2 * 1024 * 1024;
-const DIAGNOSTIC_WINDOW: usize = 64 * 1024;
 const PENDING: u8 = 0;
 const READY: u8 = 1;
 const PUBLISHING: u8 = 2;
@@ -104,58 +103,101 @@ impl Diagnostic {
     /// failure. Control bytes (CR, ANSI escapes, tabs) are removed so the text
     /// is safe to show; long lines are truncated to the fixed buffer.
     fn summarize(&mut self, bytes: &[u8]) {
-        let mut chosen: Option<&[u8]> = None;
-        let mut error_line: Option<&[u8]> = None;
-        for line in bytes.split(|byte| *byte == b'\n') {
-            if line
-                .iter()
-                .all(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-            {
+        self.len = 0;
+        let text = String::from_utf8_lossy(bytes);
+        let text = strip_terminal_controls(&text);
+        let mut chosen: Option<String> = None;
+        let mut error_line: Option<String> = None;
+        for line in text.split('\n') {
+            let line = line.trim();
+            if line.is_empty() {
                 continue;
             }
-            chosen = Some(line);
-            if line
-                .windows(5)
-                .any(|window| window.eq_ignore_ascii_case(b"error"))
-            {
-                error_line = Some(line);
+            chosen = Some(line.to_owned());
+            if line.to_ascii_lowercase().contains("error") {
+                error_line = Some(line.to_owned());
             }
         }
-        self.len = 0;
         let Some(line) = error_line.or(chosen) else {
             return;
         };
-        let mut index = 0;
-        while index < line.len() && self.len < self.bytes.len() {
-            let byte = line[index];
-            index += 1;
-            if byte == 0x1b {
-                // CSI `ESC [ params final` and two-byte escapes: skip whole.
-                if line.get(index) == Some(&b'[') {
-                    index += 1;
-                    while index < line.len() && !(0x40..=0x7e).contains(&line[index]) {
+        let mut end = line.len().min(self.bytes.len());
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.bytes[..end].copy_from_slice(&line.as_bytes()[..end]);
+        self.len = end;
+    }
+}
+
+fn strip_terminal_controls(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut clean = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
+        if ch == '\u{1b}' || ch == '\u{009b}' {
+            let introducer = if ch == '\u{1b}' {
+                let Some(next) = chars.get(index).copied() else {
+                    continue;
+                };
+                index += 1;
+                next
+            } else {
+                '['
+            };
+            match introducer {
+                '[' => {
+                    while index < chars.len() {
+                        let final_byte = chars[index];
                         index += 1;
+                        if ('\u{40}'..='\u{7e}').contains(&final_byte) {
+                            break;
+                        }
                     }
                 }
-                index += 1;
-                continue;
+                ']' | 'P' | 'X' | '^' | '_' => {
+                    while index < chars.len() {
+                        let item = chars[index];
+                        index += 1;
+                        if item == '\u{7}' || item == '\u{009c}' {
+                            break;
+                        }
+                        if item == '\u{1b}' && chars.get(index) == Some(&'\\') {
+                            index += 1;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
-            if byte.is_ascii_control() {
-                continue;
-            }
-            self.bytes[self.len] = byte;
-            self.len += 1;
+            continue;
         }
-        // Truncation must not split a UTF-8 sequence into a replacement char.
-        while self.len > 0
-            && std::str::from_utf8(&self.bytes[..self.len]).is_err_and(|e| e.error_len().is_none())
+        if ch == '\u{009d}'
+            || matches!(
+                ch,
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
+            )
         {
-            self.len -= 1;
+            while index < chars.len() {
+                let item = chars[index];
+                index += 1;
+                if item == '\u{7}' || item == '\u{009c}' {
+                    break;
+                }
+            }
+            continue;
         }
-        while self.len > 0 && self.bytes[self.len - 1] == b' ' {
-            self.len -= 1;
+        if ch == '\n' {
+            clean.push(ch);
+            continue;
+        }
+        if !ch.is_control() {
+            clean.push(ch);
         }
     }
+    clean
 }
 impl StartFailure {
     fn held(reason: StartReason) -> Self {
@@ -309,8 +351,21 @@ impl StartupController {
             .slot
             .try_lock()
             .map_err(|_| StartFailure::held(StartReason::Busy))?;
-        if let Some(previous) = slot.as_ref() {
-            settle_not_started(previous, deadline)?;
+        if let Some(previous) = slot.as_ref().cloned() {
+            if previous.state.load(Ordering::Acquire) == NOT_STARTED {
+                drop(slot);
+                settle_not_started(&previous, deadline)?;
+                slot = self
+                    .slot
+                    .try_lock()
+                    .map_err(|_| StartFailure::held(StartReason::Busy))?;
+                if !slot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &previous))
+                {
+                    return Err(StartFailure::held(StartReason::Busy));
+                }
+            }
             if !previous.clean.load(Ordering::Acquire) {
                 return Err(StartFailure::held(StartReason::Busy));
             }
@@ -419,7 +474,7 @@ const NOT_STARTED_SETTLE: Duration = Duration::from_millis(500);
 
 /// A previous operation that reported NOT_STARTED has spawned nothing, but its
 /// owner publishes `clean` and exits only after dropping its resources. Wait,
-/// bounded by the caller deadline and [`NOT_STARTED_SETTLE`], for that owner;
+/// bounded by the caller deadline and `NOT_STARTED_SETTLE`, for that owner;
 /// if it is still disposing (or never existed), refuse as `NotStarted(Busy)` so
 /// callers may fall back instead of reporting possibly-running work.
 fn settle_not_started(previous: &Operation, deadline: Instant) -> Result<(), StartFailure> {
@@ -789,15 +844,19 @@ fn read_stderr(
             match pipe.read(&mut completion.bytes[completion.len..]) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let previous_len = completion.len;
                     completion.len += n;
-                    // Interim summary over a bounded tail keeps per-read cost
-                    // flat; the full stream is summarised once at EOF below.
-                    let tail = completion.len.saturating_sub(DIAGNOSTIC_WINDOW);
-                    operation
-                        .diagnostic
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .summarize(&completion.bytes[tail..completion.len]);
+                    // Each interim summary scans only the bytes from this read.
+                    let mut interim = Diagnostic::default();
+                    interim.summarize(&completion.bytes[previous_len..completion.len]);
+                    if interim.len > 0 {
+                        let mut diagnostic = operation
+                            .diagnostic
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        diagnostic.bytes = interim.bytes;
+                        diagnostic.len = interim.len;
+                    }
                     if completion.len > STDERR_LIMIT {
                         completion.failure = Some(StartReason::Overflow);
                         break;
@@ -810,11 +869,14 @@ fn read_stderr(
                 }
             }
         }
-        operation
+        let mut summary = Diagnostic::default();
+        summary.summarize(&completion.bytes[..completion.len.min(STDERR_LIMIT)]);
+        let mut diagnostic = operation
             .diagnostic
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .summarize(&completion.bytes[..completion.len.min(STDERR_LIMIT)]);
+            .unwrap_or_else(|e| e.into_inner());
+        diagnostic.bytes = summary.bytes;
+        diagnostic.len = summary.len;
     }));
     if let Err(payload) = result {
         completion._panic = Some(payload);
