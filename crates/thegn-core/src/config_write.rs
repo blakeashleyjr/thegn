@@ -443,7 +443,11 @@ fn typed_value(val: &str) -> Item {
             if bracketed && let Ok(v) = t.parse::<toml_edit::Value>() {
                 return Item::Value(v);
             }
-            if let Ok(n) = t.parse::<i64>() {
+            // TOML integers never carry leading zeros, so `02134` (a ZIP code,
+            // an id) is text: converting it would silently drop the zero.
+            if !has_leading_zero(t)
+                && let Ok(n) = t.parse::<i64>()
+            {
                 return value(n);
             }
             // Require a decimal point / exponent before treating as float, so a
@@ -459,10 +463,26 @@ fn typed_value(val: &str) -> Item {
     value(val)
 }
 
+/// A signed or unsigned digit run with a redundant leading zero (`007`, `-01`).
+fn has_leading_zero(t: &str) -> bool {
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    digits.len() > 1 && digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `text` deserializes as a whole [`crate::config::Config`] the way the
+/// loader reads it (legacy-key normalization first).
+fn parses_as_config(text: &str) -> bool {
+    crate::config_compat::normalize(text)
+        .is_ok_and(|n| toml::from_str::<crate::config::Config>(&n.body).is_ok())
+}
+
 /// Set one dotted key (`a.b.c = value`), creating intermediate tables. The
 /// value's type is inferred (see `typed_value`): `true`/`false` and bare
 /// integers/floats are written with their native TOML type, everything else as a
-/// string. The general `config set` counterpart to `config get`.
+/// string. A digit run with a leading zero stays a string, and an inferred
+/// scalar that the config schema rejects where the literal string fits (a
+/// string-typed key) is written as the string. The general `config set`
+/// counterpart to `config get`.
 pub fn set_key(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
     set_key_checked(config_path, dotted, val, |_, _| Ok(()))
 }
@@ -545,7 +565,27 @@ pub fn set_key_checked(
     for seg in &parts[..parts.len() - 1] {
         tbl = subtable(tbl, seg);
     }
-    tbl.insert(parts[parts.len() - 1], new_value);
+    let leaf = parts[parts.len() - 1];
+    // Inference is schema-blind: `weather.location 02134` or a numeric-looking
+    // name would land in a string-typed field as an integer/float/bool and make
+    // the whole file fail typed deserialization. When the inferred scalar breaks
+    // the schema but the literal string satisfies it, the field is a string —
+    // write what the user typed.
+    let scalar_non_string = new_value
+        .as_value()
+        .is_some_and(|v| v.is_integer() || v.is_float() || v.is_bool());
+    tbl.insert(leaf, new_value);
+    if scalar_non_string && !parses_as_config(&doc.to_string()) {
+        let mut as_string = doc.clone();
+        let mut t = as_string.as_table_mut();
+        for seg in &parts[..parts.len() - 1] {
+            t = subtable(t, seg);
+        }
+        t.insert(leaf, value(val));
+        if parses_as_config(&as_string.to_string()) {
+            doc = as_string;
+        }
+    }
     write_document_fenced_checked(config_path, &doc, expected.as_deref(), check)
 }
 
@@ -1540,6 +1580,39 @@ mod tests {
         // caused (typed field := quoted string ⇒ load_layered discards everything).
         toml::from_str::<crate::config::Config>(&text)
             .expect("config with a bool/int set must still parse");
+    }
+
+    #[test]
+    fn set_key_keeps_digit_strings_for_string_typed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_digits.toml");
+        // THE-3356: a ZIP code went in as the integer 2134 — leading zero lost
+        // and `weather.location` (a String) then failed typed deserialization.
+        set_key(&p, "weather.location", "02134").unwrap();
+        // No leading zero: still string-typed, so must not become an integer.
+        set_key(&p, "base_branch", "12345").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["weather"]["location"].as_str(), Some("02134"));
+        assert_eq!(doc["base_branch"].as_str(), Some("12345"));
+        let cfg: crate::config::Config =
+            toml::from_str(&text).expect("string-typed digits must keep the file parseable");
+        assert_eq!(cfg.weather.location, "02134");
+        // Integer-typed keys are still written as integers.
+        set_key(&p, "pr.ttl_secs", "120").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["pr"]["ttl_secs"].as_integer(), Some(120));
+    }
+
+    #[test]
+    fn typed_value_never_strips_leading_zeros() {
+        assert_eq!(typed_value("02134").as_str(), Some("02134"));
+        assert_eq!(typed_value("-01").as_str(), Some("-01"));
+        assert_eq!(typed_value("0").as_integer(), Some(0));
+        assert_eq!(typed_value("-7").as_integer(), Some(-7));
     }
 
     fn agent_names(text: &str) -> Vec<String> {

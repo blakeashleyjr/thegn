@@ -165,6 +165,15 @@ type, and `config set` MUST retain its atomic rollback behavior.
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
 
+#### Scenario: Digit-only value for a string key stays a string
+
+- **WHEN** `thegn config set weather.location 02134` targets a string-typed key
+- **THEN** the file holds `location = "02134"` (leading zero kept, not the
+  integer `2134`) and still deserializes as a whole config; a digit run with a
+  leading zero is never written as an integer, and any inferred
+  bool/integer/float the schema rejects where the literal string fits is
+  written as the string
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
