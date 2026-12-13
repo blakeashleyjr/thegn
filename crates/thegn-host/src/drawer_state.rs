@@ -9,18 +9,18 @@
 //!    as a tiny scope-keyed file under `~/.thegn/drawer/` so it survives
 //!    restarts. The global drawer slot is process-local because its PTY is
 //!    local to this process and cannot be restored after restart. The loop only
-//!    ever reads the in-process cache ([`desired_occupant`]); worktree writes
-//!    are write-through ([`set_desired_occupant`]: cache now, file off-loop),
+//!    ever reads the in-process cache (`desired_occupant`); worktree writes
+//!    are write-through (`set_desired_occupant`: cache now, file off-loop),
 //!    and the latest request for a scope key wins.
 //!    Before this cache every tab/worktree switch paid a synchronous
 //!    `read_to_string` on the loop.
 //! 2. **Cold spawns resolve off-loop.** Materializing a drawer pane means
 //!    resolving the manager's spawn spec + private config — so a cold
-//!    runtime transition only *requests* a spec ([`request_occupant_spawn`]); a
+//!    runtime transition only *requests* a spec (`request_occupant_spawn`); a
 //!    blocking task resolves it and the loop's drawer drain opens the pane when
 //!    it lands (or stashes it in the pool when the user has moved on).
 //! 3. **Panes are pooled.** Hiding stashes the live manager pane (position
-//!    survives); showing takes it back instantly ([`DrawerPool`]).
+//!    survives); showing takes it back instantly (`DrawerPool`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -105,14 +105,16 @@ impl FlagCache {
 
 /// Upper bound on one persisted drawer state value. The values are short
 /// occupant ids (`files`, `tool:<name>`); anything larger is not ours.
-const STATE_FILE_MAX_BYTES: u64 = 256;
+// Configured tool names are persisted verbatim as `tool:<name>`. Keep enough
+// room for long valid names while retaining a strict bound for stray files.
+const STATE_FILE_MAX_BYTES: u64 = 4096;
 
 /// Read `path` as UTF-8 if it holds at most `max` bytes. The read itself is
 /// bounded, so a file that grows after its metadata was checked still cannot
 /// make the caller read more than `max + 1` bytes.
 fn read_capped(path: &Path, max: u64) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = thegn_core::fsperm::open_regular_file_nofollow(path).ok()?;
     let mut buf = Vec::new();
     file.take(max.saturating_add(1))
         .read_to_end(&mut buf)
@@ -487,7 +489,7 @@ fn manager_available(program: &str) -> bool {
 
 struct RegistrySpawner {
     tx: tokio_mpsc::UnboundedSender<DrawerRegistryMsg>,
-    waker: TerminalWaker,
+    waker: Option<TerminalWaker>,
     pending: Mutex<HashSet<(String, String, u64)>>,
 }
 
@@ -500,7 +502,7 @@ pub(crate) fn install_registry_spawner(
 ) {
     let _ = REGISTRY_SPAWNER.set(RegistrySpawner {
         tx,
-        waker,
+        waker: Some(waker),
         pending: Mutex::new(HashSet::new()),
     });
 }
@@ -517,29 +519,48 @@ pub(crate) fn request_occupant_spawn(
         return;
     };
     let request = DrawerRequest::new(scope, drawer_scope_key(scope, dir), occupant_id, dir);
+    request_occupant_spawn_with(
+        cfg,
+        request,
+        &spawner.pending,
+        spawner.tx.clone(),
+        spawner.waker.clone(),
+        resolve_registry_launch,
+    );
+}
+
+fn request_occupant_spawn_with(
+    cfg: &thegn_core::config::Config,
+    request: DrawerRequest,
+    pending: &Mutex<HashSet<(String, String, u64)>>,
+    tx: tokio_mpsc::UnboundedSender<DrawerRegistryMsg>,
+    waker: Option<TerminalWaker>,
+    resolve: impl FnOnce(&thegn_core::config::Config, &DrawerRequest) -> Result<DrawerLaunch, String>
+    + Send
+    + 'static,
+) {
     let pending_key = (
         request.scope_key.clone(),
         request.occupant_id.clone(),
         request.generation,
     );
     {
-        let Ok(mut pending) = spawner.pending.lock() else {
+        let Ok(mut pending) = pending.lock() else {
             return;
         };
         if !pending.insert(pending_key) {
             return;
         }
     }
-    let tx = spawner.tx.clone();
-    let waker = spawner.waker.clone();
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
         // Always send a result: the loop clears the dedupe entry only in
         // `apply_result`, so a panic here must still produce an Err.
-        let result =
-            resolve_catching_panics(&request, |request| resolve_registry_launch(&cfg, request));
+        let result = resolve_catching_panics(&request, |request| resolve(&cfg, request));
         if tx.send((request, result)).is_ok() {
-            let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
+            if let Some(waker) = waker {
+                let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
+            }
         }
     });
 }
@@ -701,8 +722,8 @@ pub(crate) struct VisibleDrawer {
 pub(crate) struct DrawerRuntime {
     pub visible: Option<VisibleDrawer>,
     pub pool: DrawerPool,
-    /// Last selected occupant per scope key, stamped with `last_seq` so a
-    /// reopen can prefer whichever scope was chosen most recently.
+    /// Last remembered occupant per scope key, stamped with `last_seq` so a
+    /// reopen can prefer the most recently selected or closed scope occupant.
     last: HashMap<String, LastOccupant>,
     last_seq: u64,
     prewarming: HashSet<DrawerPoolKey>,
@@ -726,22 +747,34 @@ impl DrawerRuntime {
         );
     }
 
-    /// The occupant a toggle reopens: the more recently selected of the
-    /// active scope's slot and the global slot, else the built-in files.
-    fn reopen_occupant(&self, scope: DrawerScope, dir: &Path) -> String {
+    /// The most recently remembered occupant that remains available under the
+    /// current policy, else the built-in files occupant.
+    fn reopen_occupant(&self, scope: DrawerScope, dir: &Path, policy: &DrawerPolicy) -> String {
         let scoped = self.last.get(&drawer_scope_key(scope, dir));
         let global = self.last.get(GLOBAL_SCOPE_KEY);
-        match (scoped, global) {
+        let candidates = match (scoped, global) {
             (Some(a), Some(b)) => {
                 if b.seq > a.seq {
-                    b.id.clone()
+                    [(Some(b), DrawerScope::Global), (Some(a), scope)]
                 } else {
-                    a.id.clone()
+                    [(Some(a), scope), (Some(b), DrawerScope::Global)]
                 }
             }
-            (Some(one), None) | (None, Some(one)) => one.id.clone(),
-            (None, None) => FILES_OCCUPANT_ID.into(),
+            (Some(one), None) => [(Some(one), scope), (None, scope)],
+            (None, Some(one)) => [(Some(one), DrawerScope::Global), (None, scope)],
+            (None, None) => [(None, scope), (None, scope)],
+        };
+        for (candidate, expected_scope) in candidates {
+            if let Some(candidate) = candidate
+                && ((candidate.id == FILES_OCCUPANT_ID && expected_scope == DrawerScope::Worktree)
+                    || policy
+                        .occupant(&candidate.id)
+                        .is_some_and(|occupant| occupant.scope == Some(expected_scope)))
+            {
+                return candidate.id.clone();
+            }
         }
+        FILES_OCCUPANT_ID.into()
     }
 
     fn selection_scope(
@@ -924,6 +957,17 @@ impl DrawerRuntime {
         panes: &mut Panes,
         rect: Rect,
     ) {
+        let visible = self.visible.as_ref().map(|visible| {
+            (
+                visible.key.scope_key.clone(),
+                visible.key.occupant_id.clone(),
+            )
+        });
+        if let Some((scope_key, occupant_id)) = visible {
+            self.remember(scope_key, &occupant_id);
+        } else if let Some((_, key, id)) = Self::target(cfg, dir) {
+            self.remember(key.scope_key, &id);
+        }
         set_desired_occupant(scope, dir, None);
         self.reconcile(cfg, dir, panes, rect);
     }
@@ -965,7 +1009,8 @@ impl DrawerRuntime {
             self.close(cfg, target_scope, dir, panes, rect);
             return;
         }
-        let id = self.reopen_occupant(scope, dir);
+        let policy = DrawerPolicy::from_config(cfg);
+        let id = self.reopen_occupant(scope, dir, &policy);
         let _ = self.select(cfg, scope, &id, dir, panes, rect);
     }
 
@@ -1012,7 +1057,28 @@ impl DrawerRuntime {
         panes: &mut Panes,
         rect: Rect,
     ) {
-        request_done_occupant(&request);
+        self.apply_result_with_done(
+            cfg,
+            request,
+            result,
+            dir,
+            panes,
+            rect,
+            request_done_occupant,
+        );
+    }
+
+    fn apply_result_with_done(
+        &mut self,
+        cfg: &thegn_core::config::Config,
+        request: DrawerRequest,
+        result: Result<DrawerLaunch, String>,
+        dir: &Path,
+        panes: &mut Panes,
+        rect: Rect,
+        on_done: impl FnOnce(&DrawerRequest),
+    ) {
+        on_done(&request);
         if request.generation != scope_generation(&request.scope_key) {
             tracing::debug!(
                 target: "thegn::drawer",
@@ -1028,14 +1094,16 @@ impl DrawerRuntime {
         };
         let prewarming = self.prewarming.remove(&key);
         let desired = desired_occupant(request.scope, &request.worktree);
-        if desired.as_deref() != Some(request.occupant_id.as_str()) && !prewarming {
+        if desired.as_deref() != Some(request.occupant_id.as_str())
+            && (!prewarming || desired.is_some())
+        {
             return;
         }
         let launch = match result {
             Ok(launch) => launch,
             Err(error) => {
                 thegn_core::msg::warn(&format!("drawer {}: {error}", request.occupant_id));
-                set_desired_key(&request.scope_key, None);
+                clear_desired_if(&request.scope_key, &request.occupant_id);
                 if self
                     .visible
                     .as_ref()
@@ -1496,6 +1564,24 @@ mod tests {
         (Panes::new(tx), DrawerRuntime::default())
     }
 
+    fn drawer_tool(name: &str, scope: DrawerScope) -> thegn_core::config::NamedCommand {
+        thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            name: name.into(),
+            command: "tool-command".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: Some(scope),
+            drawer_cwd: None,
+        }
+    }
+
     #[test]
     fn workspace_removal_queue_evicts_only_the_requested_worktrees_on_drain() {
         let a = Path::new("/tmp/drawer-wsrm-a");
@@ -1870,25 +1956,29 @@ mod tests {
 
     #[test]
     fn flag_cache_skips_oversized_state_files() {
-        let store =
-            std::env::temp_dir().join(format!("tg-drawer-oversized-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&store); // best-effort: test scratch cleanup
-        std::fs::create_dir_all(&store).unwrap();
+        let store = tempfile::tempdir_in("/tmp").unwrap();
+        let store = store.path();
         let small = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/wt-small"));
         let huge = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/wt-huge"));
-        std::fs::write(store.join(&small), "tool:db").unwrap();
+        let long_name = "x".repeat(252);
+        let long_id = format!("tool:{long_name}");
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool(&long_name, DrawerScope::Worktree)],
+            ..Default::default()
+        };
+        assert!(DrawerPolicy::from_config(&cfg).occupant(&long_id).is_some());
+        std::fs::write(store.join(&small), &long_id).unwrap();
         let mut big = "tool:x".to_string();
         big.push_str(&" ".repeat(STATE_FILE_MAX_BYTES as usize * 4));
         std::fs::write(store.join(&huge), &big).unwrap();
 
-        let cache = FlagCache::load_from(&store);
-        assert_eq!(cache.occupant_for_key(&small), Some("tool:db".into()));
+        let cache = FlagCache::load_from(store);
+        assert_eq!(cache.occupant_for_key(&small), Some(long_id));
         assert!(
             !cache.map.contains_key(&huge),
             "a file over the cap is skipped, not read whole"
         );
         assert_eq!(read_capped(&store.join(&huge), STATE_FILE_MAX_BYTES), None);
-        let _ = std::fs::remove_dir_all(&store); // best-effort: test scratch cleanup
     }
 
     #[test]
@@ -1909,30 +1999,306 @@ mod tests {
         assert!(matches!(ok, Ok(DrawerLaunch::ShellFallback)));
     }
 
+    #[tokio::test]
+    async fn dispatched_resolve_panic_clears_dedupe_and_allows_retry() {
+        let dir = Path::new("/tmp/drawer-dispatch-panic");
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            FILES_OCCUPANT_ID,
+            dir,
+        );
+        let cfg = thegn_core::config::Config::default();
+        set_desired_occupant(DrawerScope::Worktree, dir, Some(FILES_OCCUPANT_ID));
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let pending = Mutex::new(HashSet::new());
+        assert!(
+            REGISTRY_SPAWNER
+                .set(RegistrySpawner {
+                    tx: tx.clone(),
+                    waker: None,
+                    pending,
+                })
+                .is_ok()
+        );
+        let spawner = REGISTRY_SPAWNER.get().expect("test spawner installed");
+        request_occupant_spawn_with(
+            &cfg,
+            request.clone(),
+            &spawner.pending,
+            tx.clone(),
+            spawner.waker.clone(),
+            |_, _| panic!("prepare() exploded"),
+        );
+        let (failed_request, result) = rx.recv().await.expect("panic result sent");
+        assert!(result.is_err());
+
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.apply_result(
+            &cfg,
+            failed_request,
+            result,
+            dir,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(spawner.pending.lock().unwrap().is_empty());
+
+        request_occupant_spawn_with(
+            &cfg,
+            request,
+            &spawner.pending,
+            tx,
+            spawner.waker.clone(),
+            |_, _| Ok(DrawerLaunch::ShellFallback),
+        );
+        let (_, retry_result) = rx.recv().await.expect("retry request accepted");
+        assert!(retry_result.is_ok());
+        request_done_occupant(&request);
+        assert!(spawner.pending.lock().unwrap().is_empty());
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
+    }
+
     #[test]
-    fn toggle_reopens_the_most_recently_selected_scope() {
-        let (_panes, mut runtime) = forget_fixture();
-        let w = Path::new("/tmp/drawer-toggle-reopen");
-        let w_key = drawer_scope_key(DrawerScope::Worktree, w);
-        assert_eq!(
-            runtime.reopen_occupant(DrawerScope::Worktree, w),
-            FILES_OCCUPANT_ID
+    fn stale_prewarm_error_does_not_clear_a_new_tool_selection() {
+        let dir = Path::new("/tmp/drawer-prewarm-new-selection");
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool("local", DrawerScope::Worktree)],
+            ..Default::default()
+        };
+        set_desired_occupant(DrawerScope::Worktree, dir, Some("tool:local"));
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            FILES_OCCUPANT_ID,
+            dir,
         );
-        // Files opened in W, then the global db tool selected and closed:
-        // reopening must restore db, not the older worktree choice.
-        runtime.remember(w_key.clone(), FILES_OCCUPANT_ID);
-        runtime.remember(GLOBAL_SCOPE_KEY.to_string(), "tool:db");
-        assert_eq!(runtime.reopen_occupant(DrawerScope::Worktree, w), "tool:db");
-        // A later worktree choice wins back.
-        runtime.remember(w_key, "tool:local");
-        assert_eq!(
-            runtime.reopen_occupant(DrawerScope::Worktree, w),
-            "tool:local"
+        let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.prewarming.insert(key.clone());
+        runtime.apply_result(
+            &cfg,
+            request,
+            Err("prewarm failed".into()),
+            dir,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
         );
-        // Another worktree only sees the global slot.
+
         assert_eq!(
-            runtime.reopen_occupant(DrawerScope::Worktree, Path::new("/tmp/drawer-toggle-other")),
-            "tool:db"
+            desired_occupant(DrawerScope::Worktree, dir).as_deref(),
+            Some("tool:local")
         );
+        assert!(!runtime.prewarming.contains(&key));
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
+    }
+
+    #[test]
+    fn toggling_remembers_the_occupant_reconciled_into_the_active_worktree() {
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool("db", DrawerScope::Global)],
+            ..Default::default()
+        };
+        let a = Path::new("/tmp/drawer-toggle-transition-a");
+        let b = Path::new("/tmp/drawer-toggle-transition-b");
+        set_desired_occupant(DrawerScope::Worktree, a, None);
+        set_desired_occupant(DrawerScope::Worktree, b, None);
+        set_desired_occupant(DrawerScope::Global, a, None);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.pool.stash_key(
+            DrawerPoolKey::worktree(a, FILES_OCCUPANT_ID),
+            61,
+            8,
+            &mut panes,
+        );
+        runtime
+            .pool
+            .stash_key(DrawerPoolKey::global("tool:db"), 62, 8, &mut panes);
+
+        assert!(runtime.select(
+            &cfg,
+            DrawerScope::Worktree,
+            FILES_OCCUPANT_ID,
+            a,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20
+            },
+        ));
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("files")
+        );
+
+        runtime.reconcile(
+            &cfg,
+            b,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.select(
+            &cfg,
+            DrawerScope::Worktree,
+            "tool:db",
+            b,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20
+            },
+        ));
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("tool:db")
+        );
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            b,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.visible.is_none());
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            b,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("tool:db")
+        );
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            b,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.visible.is_none());
+
+        runtime.reconcile(
+            &cfg,
+            a,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("files")
+        );
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            a,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.visible.is_none());
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            a,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("files")
+        );
+
+        set_desired_occupant(DrawerScope::Worktree, a, None);
+        set_desired_occupant(DrawerScope::Worktree, b, None);
+        set_desired_occupant(DrawerScope::Global, a, None);
+    }
+
+    #[test]
+    fn reopening_skips_a_removed_global_occupant_and_uses_valid_worktree_choice() {
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool("local", DrawerScope::Worktree)],
+            ..Default::default()
+        };
+        let dir = Path::new("/tmp/drawer-toggle-removed-global");
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
+        set_desired_occupant(DrawerScope::Global, dir, None);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.remember(drawer_scope_key(DrawerScope::Worktree, dir), "tool:local");
+        runtime.remember(GLOBAL_SCOPE_KEY.to_string(), "tool:removed");
+        runtime.pool.stash_key(
+            DrawerPoolKey::worktree(dir, "tool:local"),
+            63,
+            8,
+            &mut panes,
+        );
+
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            dir,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("tool:local")
+        );
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
     }
 }

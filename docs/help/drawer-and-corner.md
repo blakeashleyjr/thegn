@@ -70,8 +70,11 @@ without hiding the built-in files occupant.
 tools in config order. `drawer-pick` opens a searchable picker by name; Enter
 selects the highlighted occupant and Esc cancels without changing state. The
 selected occupant is remembered independently for each scope, and a live pane
-is pooled according to `[drawer].pool_limit` while switching worktrees. Global
-panes are process-local and do not survive detach or restart.
+is pooled according to `[drawer].pool_limit` while switching worktrees. Closing
+the drawer remembers the occupant that was visible, including one restored on a
+worktree switch; reopening uses that occupant when it remains in the current
+drawer configuration. Global panes are process-local and do not survive detach
+or restart.
 
 ## The corner pin
 
