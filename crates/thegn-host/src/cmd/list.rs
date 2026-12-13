@@ -83,7 +83,7 @@ pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>
     let mut git_cache = HashMap::new();
     for row in registry {
         let is_remote = crate::hydrate::row_is_remote_effective(
-            &db,
+            db,
             cfg,
             &row.location,
             row.env_name.as_deref(),

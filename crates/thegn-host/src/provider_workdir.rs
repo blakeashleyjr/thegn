@@ -293,7 +293,8 @@ pub fn resolve(pc: &EnvProviderConfig, id: &str) -> String {
 mod tests {
     use super::{
         EnvProviderConfig, cache_home, cached_home, clear_provisioned, default_workdir,
-        extract_home, is_provisioned_locally, is_valid_home, legacy_cache_dir,
+        extract_home, is_provisioned_locally, is_provisioned_locally_read_only, is_valid_home,
+        legacy_cache_dir,
         legacy_provisioned_dir, mark_provisioned, probe_and_resolve_with, provisioned_dir, resolve,
         with_workdir_cd,
     };
