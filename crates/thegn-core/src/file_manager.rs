@@ -280,7 +280,7 @@ impl DrawerControlStream {
 /// terminator, so re-scanning it can never fire a command twice.
 fn unterminated_osc_tail(bytes: &[u8]) -> &[u8] {
     let mut i = 0;
-    let mut tail = &[];
+    let mut tail: &[u8] = &[];
     while i < bytes.len() {
         if bytes[i] == 0x1b {
             match bytes.get(i + 1) {

@@ -2635,15 +2635,13 @@ pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
             ));
         }
     };
-    let name = path
-        .file_name()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} has no file name", path.display()),
-            )
-        })?
-        .to_string_lossy();
+    // Reject a destination without a file name before creating a temporary.
+    path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
+    })?;
     // Keep the temporary basename short regardless of the destination's valid
     // filesystem-specific name limit.
     let temporary = parent.join(format!(".thegn-tmp-{}", temp_token()));
