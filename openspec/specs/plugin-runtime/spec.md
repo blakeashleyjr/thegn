@@ -6,6 +6,26 @@ How thegn _runs_ plugins: discovery (`[[plugins]]` + `plugins/*/plugin.toml`), v
 
 ## Requirements
 
+### Requirement: Synthetic preview recordings contain replayable input
+
+When `thegn plugin preview` records a synthetic fixture, it SHALL validate
+each converted input with the same `ScriptInput` validation used by replay.
+Inputs that replay would reject SHALL be omitted, and a log warning SHALL be
+emitted while recording. Non-recording previews SHALL not emit this recording
+warning.
+
+#### Scenario: An oversized paste arrives during recording
+
+- **WHEN** a synthetic fixture recording receives a paste larger than 32 KiB
+- **THEN** that input is omitted from the trace and the trace remains replayable
+- **AND** the preview emits a log warning that the input was skipped
+
+#### Scenario: An unsupported key arrives without recording
+
+- **WHEN** a synthetic fixture preview receives a key that replay validation
+  would reject and no recording is active
+- **THEN** the preview does not emit a recording warning
+
 ### Requirement: Plugins load from config and plugin directories
 
 The host SHALL discover plugins from `[[plugins]]` config entries and from `<config_dir>/plugins/<dir>/plugin.toml` files (directory plugins defaulting `cwd` to their own directory), skip disabled entries, and validate each spec against the host contract (`HostContract::negotiate`): api compatibility, command presence, and contribution acceptance. `thegn plugin list` SHALL print the discovered set with mode/enabled/negotiation status, and `thegn plugin check` SHALL exit non-zero when any enabled spec fails validation, naming the problems.

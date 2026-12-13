@@ -233,21 +233,125 @@ fn prepare(o: PrepareOpts) -> Result<()> {
         bump_changelog(&befores[3], &old, &new, &date)?,
     ];
 
-    if !o.dry_run && target != current {
-        git_success(&root, &["switch", "-c", &target, &o.from])
-            .with_context(|| format!("creating release branch {target}"))?;
-    }
     let mut changed = Vec::new();
+    let mut writes = Vec::new();
     for ((name, before), text) in FILES.iter().zip(&befores).zip(&outputs) {
         if before != text {
             changed.push(*name);
-            if !o.dry_run {
-                std::fs::write(root.join(name), text).with_context(|| format!("writing {name}"))?;
-            }
+            writes.push((*name, text.as_str()));
         }
+    }
+    if !o.dry_run {
+        let created = target != current;
+        stage_switch_replace(&root, &writes, || {
+            if created {
+                git_success(&root, &["switch", "-c", &target, &o.from])
+                    .with_context(|| format!("creating release branch {target}"))?;
+            }
+            Ok(())
+        })
+        .map_err(|error| replacement_refusal(&target, created, &error))?;
     }
     report(&old, &new, &target, &changed, o.dry_run, o.json);
     Ok(())
+}
+
+struct StagedReleaseFile {
+    name: &'static str,
+    destination: PathBuf,
+    temp: tempfile::NamedTempFile,
+}
+
+#[derive(Debug)]
+struct ReplacementFailure {
+    failed: &'static str,
+    replaced: Vec<&'static str>,
+}
+
+impl std::fmt::Display for ReplacementFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "replacing {}", self.failed)
+    }
+}
+
+impl std::error::Error for ReplacementFailure {}
+
+/// Stage every sibling file, then switch branches, then replace the originals.
+/// A staging failure therefore leaves the user's branch and working files alone.
+fn stage_switch_replace(
+    root: &Path,
+    files: &[(&'static str, &str)],
+    switch: impl FnOnce() -> Result<()>,
+) -> std::result::Result<(), anyhow::Error> {
+    let staged = stage_release_files(root, files)?;
+    switch()?;
+    replace_staged_release_files(staged)
+        .map_err(|failure| anyhow::Error::new(failure))
+}
+
+fn stage_release_files(
+    root: &Path,
+    files: &[(&'static str, &str)],
+) -> Result<Vec<StagedReleaseFile>> {
+    use std::io::Write as _;
+    let mut staged = Vec::with_capacity(files.len());
+    for (name, text) in files {
+        let dest = root.join(name);
+        let dir = dest.parent().unwrap_or(root);
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!(".{name}."))
+            .suffix(".tg-release")
+            .tempfile_in(dir)
+            .with_context(|| format!("staging {name}: nothing was written"))?;
+        tmp.write_all(text.as_bytes())
+            .and_then(|()| tmp.as_file().sync_all())
+            .with_context(|| format!("staging {name}: nothing was written"))?;
+        if let Ok(meta) = std::fs::metadata(&dest) {
+            std::fs::set_permissions(tmp.path(), meta.permissions())
+                .with_context(|| format!("staging {name}: nothing was written"))?;
+        }
+        staged.push(StagedReleaseFile {
+            name,
+            destination: dest,
+            temp: tmp,
+        });
+    }
+    Ok(staged)
+}
+
+/// Replace staged files in order. A late rename can leave earlier replacements
+/// in place, so the returned error records the failed and completed file names.
+fn replace_staged_release_files(
+    staged: Vec<StagedReleaseFile>,
+) -> std::result::Result<(), ReplacementFailure> {
+    let mut replaced: Vec<&str> = Vec::new();
+    for file in staged {
+        if file.temp.persist(&file.destination).is_err() {
+            return Err(ReplacementFailure {
+                failed: file.name,
+                replaced,
+            });
+        }
+        replaced.push(file.name);
+    }
+    Ok(())
+}
+
+fn replacement_refusal(branch: &str, created: bool, failure: &anyhow::Error) -> anyhow::Error {
+    if let Some(failure) = failure.downcast_ref::<ReplacementFailure>() {
+        let branch = thegn_core::terminal_text::display_text(branch);
+        let replaced = if failure.replaced.is_empty() {
+            "no files were replaced".to_string()
+        } else {
+            format!("already replaced: {}", failure.replaced.join(", "))
+        };
+        let branch_state = if created { "created and checked out" } else { "checked out" };
+        return crate::public_refusal(format!(
+            "release branch {branch} was {branch_state}; could not replace {}; {replaced}",
+            failure.failed
+        ));
+    }
+    failure
 }
 
 fn report(
@@ -292,6 +396,106 @@ mod tests {
         assert_eq!(BumpKind::from(Bump::Beta), BumpKind::Beta);
         assert_eq!(BumpKind::from(Bump::Rc), BumpKind::Rc);
         assert_eq!(BumpKind::from(Bump::Patch), BumpKind::Patch);
+    }
+
+    #[test]
+    fn staging_failure_keeps_branch_and_files_untouched() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("Cargo.toml"), "old toml").unwrap();
+        std::fs::write(t.path().join("Cargo.lock"), "old lock").unwrap();
+        git_success(t.path(), &["init", "-q"]).unwrap();
+        git_success(t.path(), &["config", "user.email", "test@example.invalid"]).unwrap();
+        git_success(t.path(), &["config", "user.name", "Test"]).unwrap();
+        git_success(t.path(), &["add", "Cargo.toml", "Cargo.lock"]).unwrap();
+        git_success(t.path(), &["commit", "-qm", "initial"]).unwrap();
+        let branch_before = git_text(t.path(), &["branch", "--show-current"]).unwrap();
+        let mut switched = false;
+        // The third output's directory does not exist, so staging it fails
+        // before the callback can switch branches.
+        let err = stage_switch_replace(
+            t.path(),
+            &[
+                ("Cargo.toml", "new toml"),
+                ("Cargo.lock", "new lock"),
+                ("missing/README.md", "new readme"),
+            ],
+            || {
+                switched = true;
+                git_success(t.path(), &["switch", "-c", "release-test", "HEAD"])
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("missing/README.md"), "{err:#}");
+        assert!(!switched);
+        assert_eq!(
+            git_text(t.path(), &["branch", "--show-current"]).unwrap(),
+            branch_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("Cargo.toml")).unwrap(),
+            "old toml"
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("Cargo.lock")).unwrap(),
+            "old lock"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".tg-release"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn late_replacement_failure_is_a_public_refusal_with_partial_state() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("Cargo.toml"), "old toml").unwrap();
+        std::fs::create_dir(t.path().join("README.md")).unwrap();
+        let err = stage_switch_replace(
+            t.path(),
+            &[("Cargo.toml", "new toml"), ("README.md", "new readme")],
+            || Ok(()),
+        )
+        .unwrap_err();
+        let refusal = replacement_refusal("tg/release-1.2.3", true, &err);
+        let diagnostic = crate::user_error_message(&refusal);
+        assert!(diagnostic.contains(
+            "release branch tg/release-1.2.3 was created and checked out"
+        ));
+        assert!(diagnostic.contains("could not replace README.md"));
+        assert!(diagnostic.contains("already replaced: Cargo.toml"));
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("Cargo.toml")).unwrap(),
+            "new toml"
+        );
+    }
+
+    #[test]
+    fn staged_replacement_updates_every_file_and_keeps_permissions() {
+        let t = tempfile::tempdir().unwrap();
+        let readme = t.path().join("README.md");
+        std::fs::write(&readme, "old").unwrap();
+        if crate::platform::test_mode_bits_supported() {
+            crate::platform::test_set_mode(&readme, 0o644).unwrap();
+        }
+        stage_switch_replace(
+            t.path(),
+            &[("README.md", "new"), ("CHANGELOG.md", "log")],
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("CHANGELOG.md")).unwrap(),
+            "log"
+        );
+        if crate::platform::test_mode_bits_supported() {
+            assert_eq!(
+                thegn_core::fsperm::mode_bits(&readme).unwrap(),
+                Some(0o644)
+            );
+        }
     }
 
     #[test]
