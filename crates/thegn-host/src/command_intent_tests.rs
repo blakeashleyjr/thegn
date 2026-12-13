@@ -109,6 +109,49 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
         CommandIntent::Configured
     );
+    let cfg = thegn_core::config::Config::default();
+    assert_eq!(
+        classify_with_config(parse(&["mcp", "serve"]).command.as_ref(), &cfg, "default"),
+        CommandIntent::StateReadOnly
+    );
+    let mut read_ceiling = thegn_core::config::Config::default();
+    read_ceiling.mcp.serve.scopes = Some(vec!["read".to_string()]);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &read_ceiling,
+            "default",
+        ),
+        CommandIntent::StateReadOnly
+    );
+    let mut profile_ceiling = thegn_core::config::Config::default();
+    let mut profile = thegn_core::config::ProfileConfig::default();
+    profile.mcp_serve.scopes = Some(vec!["read".to_string()]);
+    profile_ceiling
+        .profiles
+        .insert("reader".to_string(), profile);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &profile_ceiling,
+            "reader",
+        ),
+        CommandIntent::StateReadOnly
+    );
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &cfg,
+            "default",
+        ),
+        CommandIntent::Configured
+    );
     case!(Command::Agent { .. }, ["agent", "list"]);
     case!(Command::Skills { .. }, ["skills", "list"]);
     case!(Command::Plugin { .. }, ["plugin", "list"]);

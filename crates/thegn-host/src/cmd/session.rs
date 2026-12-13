@@ -569,26 +569,23 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
 /// for writing. In a read-only sandbox, failed read-only discovery still falls
 /// back to the configured daemon socket.
 pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
-    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
-        let client = ControlClient::new(addr);
-        if client.health().await.is_err() {
-            anyhow::bail!(
-                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
-            );
-        }
-        return Ok(client);
-    }
     let scopes = crate::daemon::scope_aliases();
-    let addr = Db::open_read_only_current()
-        .ok()
-        .flatten()
-        .and_then(|db| {
-            scopes
-                .iter()
-                .find_map(|scope| thegn_svc::control::client::discover(&db, scope, now_ms()))
-        })
-        .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
-    crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
+    let (addr, explicit_control_addr) = match env_control_addr(&|k| std::env::var(k).ok()) {
+        Some(addr) => (addr, true),
+        None => {
+            let addr = Db::open_read_only_current()
+                .ok()
+                .flatten()
+                .and_then(|db| {
+                    scopes.iter().find_map(|scope| {
+                        thegn_svc::control::client::discover(&db, scope, now_ms())
+                    })
+                })
+                .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+            (addr, false)
+        }
+    };
+    connect_routed(addr, scopes, explicit_control_addr).await
 }
 
 /// Resolve daemon routing on the caller's thread before dispatching async work.

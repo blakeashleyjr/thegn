@@ -614,11 +614,11 @@ fn run_read_only_bwrap_with_stdin(
     capture_dir: &Path,
     label: &str,
     state_root: &Path,
-    runtime_dir: &Path,
-    cwd: &Path,
+    runtime_and_cwd: (&Path, &Path),
     args: &[&str],
     input: &str,
 ) -> Captured {
+    let (runtime_dir, cwd) = runtime_and_cwd;
     let mut command = Command::new(bwrap);
     command
         .args(["--unshare-user", "--die-with-parent", "--ro-bind", "/", "/"])
@@ -639,6 +639,8 @@ fn run_read_only_bwrap_with_stdin(
         .env_remove("THEGN_LOG")
         .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
         .env_remove("THEGN_DATABASE_MIGRATION_AUTHORITY")
+        .env_remove("THEGN_CONTROL_ADDR")
+        .env_remove("THEGN_CONTROL_TOKEN")
         .stdin(Stdio::piped());
     let stdout = capture_dir.join(format!("{label}.stdout"));
     let stderr = capture_dir.join(format!("{label}.stderr"));
@@ -651,6 +653,48 @@ fn run_read_only_bwrap_with_stdin(
         .write_all(input.as_bytes())
         .expect("write MCP request stream");
     wait_bounded(child, program, &stdout, &stderr, PROCESS_TIMEOUT)
+}
+
+fn assert_read_only_mcp_exchange(
+    responses: &[serde_json::Value],
+    worktree_text: &str,
+    expected_source: &str,
+) {
+    let response = |id| {
+        responses
+            .iter()
+            .find(|value| value["id"] == id)
+            .unwrap_or_else(|| panic!("missing MCP response {id}: {responses:?}"))
+    };
+    assert!(response(1)["result"]["protocolVersion"].is_string());
+    let listed = response(2)["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list failed: {}", response(2)));
+    assert!(
+        listed.iter().any(|tool| tool["name"] == "worktrees_list"),
+        "read scope omitted worktrees_list"
+    );
+    assert!(
+        !listed.iter().any(|tool| tool["name"] == "sessions_kill"),
+        "read scope listed a write tool"
+    );
+    let inventory: serde_json::Value = serde_json::from_str(
+        response(3)["result"]["content"][0]["text"]
+            .as_str()
+            .expect("worktree inventory is text"),
+    )
+    .expect("worktree inventory JSON");
+    assert_eq!(inventory["source"], expected_source);
+    assert!(
+        inventory["worktrees"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["path"] == worktree_text)),
+        "MCP omitted the seeded worktree: {inventory}"
+    );
+    assert_eq!(response(4)["error"]["code"], -32001);
+    assert!(response(4)["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("scope `write`")));
 }
 
 fn wait_exit_code(waited: &Captured) -> i64 {
@@ -897,8 +941,7 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         captures.path(),
         "readonly-mcp",
         state.root(),
-        &runtime,
-        &repo,
+        (runtime.path(), &repo),
         &["mcp", "serve", "--scopes", "read"],
         &format!("{mcp_input}\n"),
     );
@@ -913,40 +956,7 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("MCP response JSON"))
         .collect::<Vec<_>>();
-    let response = |id| {
-        responses
-            .iter()
-            .find(|value| value["id"] == id)
-            .unwrap_or_else(|| panic!("missing MCP response {id}: {responses:?}"))
-    };
-    assert!(response(1)["result"]["protocolVersion"].is_string());
-    let listed = &response(2)["result"]["tools"];
-    assert!(listed.as_array().is_some(), "tools/list failed: {}", response(2));
-    assert!(
-        !listed
-            .as_array()
-            .expect("tools list array")
-            .iter()
-            .any(|tool| tool["name"] == "sessions_kill"),
-        "read scope listed a write tool"
-    );
-    let inventory: serde_json::Value = serde_json::from_str(
-        response(3)["result"]["content"][0]["text"]
-            .as_str()
-            .expect("worktree inventory is text"),
-    )
-    .expect("worktree inventory JSON");
-    assert_eq!(inventory["source"], "db-cache");
-    assert!(
-        inventory["worktrees"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["path"] == worktree_text)),
-        "offline MCP omitted the seeded worktree: {inventory}"
-    );
-    assert_eq!(response(4)["error"]["code"], -32001);
-    assert!(response(4)["error"]["message"].as_str().is_some_and(|message| {
-        message.contains("scope `write`")
-    }));
+    assert_read_only_mcp_exchange(&responses, worktree_text, "db-cache");
     assert_eq!(
         tree_snapshot(&state_dir),
         before,
@@ -958,11 +968,15 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
             .any(|path| path.to_string_lossy().ends_with(".schema.lock")),
         "read-only MCP created a schema-lock file"
     );
+    let daemon_runtime = runtime.path().join("daemon");
+    let client_runtime = runtime.path().join("client");
+    fs::create_dir_all(&daemon_runtime).expect("create daemon runtime");
+    fs::create_dir_all(&client_runtime).expect("create client runtime");
     let mut daemon_command = Command::new(env!("CARGO_BIN_EXE_thegn"));
     daemon_command
         .arg("daemon")
         .envs(state_env_all(state.root()))
-        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_RUNTIME_DIR", &daemon_runtime)
         .env("DBUS_SESSION_BUS_ADDRESS", BUS_SENTINEL)
         .env_remove("THEGN_LOG")
         .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
@@ -971,14 +985,13 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .stderr(Stdio::null());
     let child = daemon_command.spawn().expect("start fixture daemon");
     let mut daemon = RunningDaemon { child };
-    wait_for_socket(runtime.path(), &mut daemon);
+    wait_for_socket(&daemon_runtime, &mut daemon);
     let mcp_with_daemon = run_read_only_bwrap_with_stdin(
         &bwrap,
         captures.path(),
         "readonly-mcp-daemon",
         state.root(),
-        runtime.path(),
-        &repo,
+        (&client_runtime, &repo),
         &["mcp", "serve", "--scopes", "read"],
         &format!("{mcp_input}\n"),
     );
@@ -993,23 +1006,8 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("MCP response JSON"))
         .collect::<Vec<_>>();
-    let daemon_inventory: serde_json::Value = serde_json::from_str(
-        daemon_responses
-            .iter()
-            .find(|value| value["id"] == 3)
-            .expect("daemon worktree-list response")
-            ["result"]["content"][0]["text"]
-                .as_str()
-                .expect("daemon inventory is text"),
-    )
-    .expect("daemon inventory JSON");
-    assert_eq!(daemon_inventory["source"], "daemon");
-    assert!(
-        daemon_inventory["worktrees"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["path"] == worktree_text)),
-        "daemon MCP omitted the seeded worktree: {daemon_inventory}"
-    );
+    assert_read_only_mcp_exchange(&daemon_responses, worktree_text, "daemon");
+    drop(daemon);
     drop(db);
 
     let profile_root = state.thegn_dir().join("profiles").join("readonly-profile");

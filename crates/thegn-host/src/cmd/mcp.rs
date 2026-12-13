@@ -261,11 +261,22 @@ fn resolve_serve_scopes(
     thegn_core::control::ScopeSet,
     thegn_core::control::ScopeClamp,
 ) {
+    resolve_serve_scopes_for_profile(cfg, flag, &thegn_core::profile::name())
+}
+
+fn resolve_serve_scopes_for_profile(
+    cfg: &Config,
+    flag: Option<&[String]>,
+    profile_name: &str,
+) -> (
+    thegn_core::control::ScopeSet,
+    thegn_core::control::ScopeClamp,
+) {
     use thegn_core::control::{Scope, ScopeSet};
     let global = cfg.mcp.serve.scope_set();
     let profile = cfg
         .profiles
-        .get(&thegn_core::profile::name())
+        .get(profile_name)
         .and_then(|p| p.mcp_serve.scope_set());
     let workspace = None;
     let flag = flag.map(|v| ScopeSet::parse(&v.join(",")));
@@ -276,6 +287,29 @@ fn resolve_serve_scopes(
         flag,
         ScopeSet::of(&[Scope::Read]),
     )
+}
+
+/// Whether MCP serve's effective grant contains only read-level scopes.
+/// Startup uses this for read-only DB admission and the worktree inventory
+/// cache; both resolve scopes through `resolve_serve_scopes` and its config
+/// ceilings/default read grant.
+pub(crate) fn serve_scope_is_read_only(
+    cfg: &Config,
+    flag: Option<&[String]>,
+    profile_name: &str,
+) -> bool {
+    use thegn_core::control::Scope;
+
+    let (scopes, _) = resolve_serve_scopes_for_profile(cfg, flag, profile_name);
+    ![
+        Scope::Write,
+        Scope::Git,
+        Scope::MergeAdd,
+        Scope::Exec,
+        Scope::Admin,
+    ]
+    .into_iter()
+    .any(|scope| scopes.contains(scope))
 }
 
 /// Serve the docs/help/config (+ scoped live-state) MCP endpoint over stdio
