@@ -343,8 +343,16 @@ impl MenuOverlay {
         // Terminal cells, not chars: a wide (CJK/emoji) label or branch name
         // occupies two cells per char, and sizing by char count clipped it.
         let cells = thegn_core::ui_text::text_cells;
+        let title = crate::chrome_text::chrome_safe_text(&self.title);
+        // `open_layer` paints the title from the left and the menu badge from
+        // the right. Keep both complete, with a gap between their padded text.
+        let title_and_badge = cells(&title)
+            .saturating_add(cells(" menu "))
+            .saturating_add(3);
         let row = |it: &MenuItem| {
-            2 + it.key.map_or(0, |_| 4)
+            2 + it
+                .key
+                .map_or(0, |key| cells(&format!(" {key} ")) + 1)
                 + cells(&it.label)
                 + it.note.as_ref().map_or(0, |n| 2 + cells(n))
         };
@@ -353,7 +361,7 @@ impl MenuOverlay {
             .map(row)
             .chain(self.body.iter().map(|b| cells(b)))
             .chain(self.body_lines.iter().map(|line| cells(line)))
-            .chain(cells(&self.title).checked_add(6))
+            .chain(std::iter::once(title_and_badge))
             .max()
             .unwrap_or(0)
             .max(24)
@@ -365,7 +373,7 @@ impl MenuOverlay {
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
         let body_rows = usize::from(self.body.is_some()) + self.body_lines.len();
         let spec = LayerSpec {
-            title: self.title.clone(),
+            title: crate::chrome_text::chrome_safe_text(&self.title).into_owned(),
             badge: Some(" menu ".into()),
             cols: self.content_cols(),
             rows: body_rows + self.items.len(),
@@ -1584,7 +1592,7 @@ pub fn revert_conflict_menu() -> MenuOverlay {
     )
 }
 
-/// The user's `[[commands]]` list from config: each row picks
+/// The user's `[[git_commands]]` list from config: each row picks
 /// `CustomCommand(i)` for its index.
 ///
 /// The keys come from user config, so one that collides with the menu's own
@@ -1843,11 +1851,14 @@ impl InputOverlay {
             Some(t) => t.badge(),
             None => " input ".into(),
         };
+        let title_and_badge = thegn_core::ui_text::text_cells(
+            &crate::chrome_text::chrome_safe_text(&self.title),
+        ) + thegn_core::ui_text::text_cells(&badge) + 3;
         let spec = LayerSpec {
-            title: self.title.clone(),
+            title: crate::chrome_text::chrome_safe_text(&self.title).into_owned(),
             badge: Some(badge),
             cols: (thegn_core::ui_text::text_cells(&self.value) + 8)
-                .max(thegn_core::ui_text::text_cells(&self.title) + 6)
+                .max(title_and_badge)
                 .max(40),
             rows: 1,
             anchor: Anchor::Center,
@@ -2644,12 +2655,19 @@ mod tests {
     fn custom_commands_menu_drops_reserved_config_hotkeys() {
         let mut m = custom_commands_menu(&[
             ('j', "jest".into()),
+            ('J', "jump".into()),
             ('K', "kill".into()),
             ('q', "quick".into()),
             ('t', "test".into()),
         ]);
         assert_eq!(hotkeys(&m), vec!['t']);
-        assert_eq!(m.items().len(), 4);
+        assert_eq!(m.items().len(), 5);
+        assert_eq!(
+            m.handle_key(&KeyCode::Char('J'), NONE),
+            MenuOutcome::Pending,
+            "uppercase reserved navigation key must not run a configured command"
+        );
+        assert_eq!(m.selected(), 0);
         assert_eq!(
             m.handle_key(&KeyCode::Char('j'), NONE),
             MenuOutcome::Pending
@@ -2697,13 +2715,74 @@ mod tests {
             .items()
             .iter()
             .map(|it| {
-                2 + it.key.map_or(0, |_| 4)
+                2 + it.key.map_or(0, |key| {
+                    thegn_core::ui_text::text_cells(&format!(" {key} ")) + 1
+                })
                     + thegn_core::ui_text::text_cells(&it.label)
                     + it.note.as_ref().map_or(0, |n| 2 + n.chars().count())
             })
             .max()
             .unwrap();
         assert!(m.content_cols() >= row, "{} < {row}", m.content_cols());
+    }
+
+    #[test]
+    fn custom_command_wide_hotkey_keeps_the_full_rendered_label() {
+        let label = "1234567890123456789";
+        let menu = custom_commands_menu(&[('界', label.into())]);
+        let mut surface = Surface::new(60, 12);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 60,
+                rows: 12,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains(" 界 "), "wide hotkey chip missing: {rendered:?}");
+        assert!(rendered.contains(label), "label was clipped: {rendered:?}");
+    }
+
+    #[test]
+    fn menu_render_keeps_title_clear_of_badge_and_sanitizes_newlines() {
+        let title = "012345678901234567890123456789012345";
+        let mut menu = custom_commands_menu(&[]);
+        menu.title = title.into();
+        let mut surface = Surface::new(80, 12);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 12,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(
+            rendered.contains(title),
+            "title was covered by badge: {rendered:?}"
+        );
+        assert!(rendered.contains("menu"), "badge missing: {rendered:?}");
+
+        menu.title = "bad\nline".into();
+        let mut surface = Surface::new(50, 12);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 50,
+                rows: 12,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(
+            rendered.contains("bad�line"),
+            "title not sanitized: {rendered:?}"
+        );
     }
 
     #[test]
@@ -2854,6 +2933,28 @@ mod tests {
                 rows: 3,
             },
         );
+    }
+
+    #[test]
+    fn input_overlay_sizes_wide_value_and_keeps_caret_visible() {
+        let value = "界".repeat(20);
+        let input = InputOverlay::new("commit message", value.clone());
+        let mut surface = Surface::new(80, 12);
+        input.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 12,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(
+            rendered.contains(value.as_str()),
+            "wide value was clipped: {rendered:?}"
+        );
+        assert!(rendered.contains('▏'), "caret was clipped: {rendered:?}");
     }
 
     #[test]
