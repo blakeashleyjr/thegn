@@ -2798,7 +2798,7 @@ pub(crate) async fn upload_tree<F: ProviderFiles + ?Sized>(
         id,
         local.to_path_buf(),
         remote,
-        collect_files,
+        |root: std::path::PathBuf| collect_files(&root),
         std::fs::read,
     )
     .await

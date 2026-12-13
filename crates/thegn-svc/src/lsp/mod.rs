@@ -5548,7 +5548,7 @@ mod tests {
             );
         }
         assert_eq!(scan_envelope(br#"{"id":-7,"result":null}"#).id, Some(-7));
-        for body in [br#"{"id":1x,"result":null}"#[..], br#"{"id":+1,"result":null}"#] {
+        for body in [&br#"{"id":1x,"result":null}"#[..], &br#"{"id":+1,"result":null}"#[..]] {
             assert_eq!(scan_envelope(body).id, None);
         }
         let env = scan_envelope(br#"{"id":12,"result":null}"#);

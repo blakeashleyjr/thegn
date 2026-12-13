@@ -281,7 +281,7 @@ fn parse_worktree_identity_records(
 
     // `-z` is an exact framing contract. Missing the final NUL is a truncated
     // capture, not permission to reinterpret path bytes as line records.
-    if !porcelain.last().is_some_and(|byte| *byte == 0) {
+    if porcelain.last().is_none_or(|byte| *byte != 0) {
         return Err(IdentityError::GitProbeFailed {
             operation: "truncated Git worktree framing",
         });

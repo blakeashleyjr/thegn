@@ -962,7 +962,7 @@ fn gated_scalar_string(
     key: &str,
     approvals: &Approvals,
     summary: fn(&str) -> String,
-    mut events: Option<&mut Vec<ClampEvent>>,
+    events: Option<&mut Vec<ClampEvent>>,
 ) {
     if let Some(s) = req {
         if s.is_empty() {
@@ -976,7 +976,7 @@ fn gated_scalar_string(
         if approvals.is_approved(&gr) {
             *slot = Some(s);
         } else {
-            if let Some(events) = events.as_deref_mut() {
+            if let Some(events) = events {
                 events.push(ClampEvent::deny(
                     TrustLevel::Repo,
                     key,
@@ -4303,7 +4303,7 @@ mod tests {
         let mut events = Vec::new();
         let kept = clamp_limits(&exponent, &trusted, &mut events, TrustLevel::Repo);
         assert_eq!(kept.memory.as_deref(), Some("4g"));
-        assert!(crate::sandbox_cpucap::systemd_cap_args(&kept)
+        assert!(crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept))
             .iter()
             .any(|arg| arg == "MemoryMax=4G"));
         assert_eq!(events.len(), 1, "{events:?}");

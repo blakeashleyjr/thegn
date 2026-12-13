@@ -221,7 +221,7 @@ fn process_revision_covers_values_attribution_name_and_birth_not_only_pids() {
     let screen = Rect::full(160, 48);
     let mut overlay = open_tab(MonitorTab::Procs, &model, &hist, screen);
     let changes: [fn(&mut thegn_metrics::ProcSample); 5] = [
-        |p| p.cpu_pct = 97.0,
+        |p| p.cpu_pct = Some(97.0),
         |p| p.rss_bytes = 9_876_543,
         |p| p.owner = thegn_metrics::ProcOwner::Pane(73),
         |p| p.name = "replacement-name-世".into(),

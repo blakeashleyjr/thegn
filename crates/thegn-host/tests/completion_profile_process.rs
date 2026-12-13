@@ -2,6 +2,10 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test runs the binary off any event loop"
+)]
 fn completing_profile_from_an_inherited_profile_reads_sibling_roots_without_rerooting() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().join("app");

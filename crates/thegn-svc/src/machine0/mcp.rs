@@ -322,10 +322,10 @@ impl Mcp0Client {
                         if status == reqwest::StatusCode::NOT_FOUND
                             && let Some(stale) = session.as_deref()
                         {
-                            drop(resp);
-                            drop(permit);
                             self.reset_session(stale).await;
                             if retry_ok && !session_refreshed {
+                                drop(resp);
+                                drop(permit);
                                 session_refreshed = true;
                                 session = self.ensure_initialized(priority).await;
                                 attempt = this_attempt;

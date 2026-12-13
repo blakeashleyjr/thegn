@@ -119,19 +119,15 @@ impl CpuFreqProbe {
         {
             // Without an online list (non-hotplug kernels, fixtures) the file
             // set stays as discovered.
-            let online = match std::fs::File::open(root.join("online")) {
-                Ok(file) => Some(file),
-                Err(_) => None,
-            };
+            let online = std::fs::File::open(root.join("online")).ok();
             let online_raw = online.as_ref().and_then(read_online).unwrap_or_default();
-            let mut probe = Self {
+            Self {
                 root: root.to_path_buf(),
                 files: open_frequency_files(root),
                 buffer: [0; 64],
                 online,
                 online_raw,
-            };
-            probe
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {

@@ -130,13 +130,12 @@ pub async fn poll_access_token(
     // The last transient server error, kept for the timeout message.
     let mut last_server_error: Option<reqwest::StatusCode> = None;
     loop {
-        if !first {
-            if tokio::time::timeout_at(deadline, tokio::time::sleep(interval))
+        if !first
+            && tokio::time::timeout_at(deadline, tokio::time::sleep(interval))
                 .await
                 .is_err()
-            {
-                return Err(device_timeout_error(last_server_error));
-            }
+        {
+            return Err(device_timeout_error(last_server_error));
         }
         first = false;
         if tokio::time::Instant::now() >= deadline {

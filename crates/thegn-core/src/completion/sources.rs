@@ -160,7 +160,7 @@ impl CompletionSource for DbSource {
         self.kind
     }
 
-    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
         let sql = self.query();
         if sql.is_empty() || deadline.expired() {
             return Vec::new();
@@ -353,7 +353,7 @@ impl CompletionSource for ConfigSource<'_> {
         self.kind
     }
 
-    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
         if deadline.expired() {
             return Vec::new();
         }

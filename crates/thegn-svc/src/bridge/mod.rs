@@ -1008,13 +1008,12 @@ impl BridgeClient {
         let Ok(payload) = serde_json::to_string(&request) else {
             return;
         };
-        if let Ok(mut writer) = self.writer.lock() {
-            if let Err(error) = writer
+        if let Ok(mut writer) = self.writer.lock()
+            && let Err(error) = writer
                 .write_all(&framing::encode(&payload))
                 .and_then(|()| writer.flush())
-            {
-                tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch write failed");
-            }
+        {
+            tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch write failed");
         }
     }
 
@@ -1208,13 +1207,12 @@ fn write_unwatch_frame(
     let Ok(payload) = serde_json::to_string(&request) else {
         return;
     };
-    if let Ok(mut writer) = writer.lock() {
-        if let Err(error) = writer
+    if let Ok(mut writer) = writer.lock()
+        && let Err(error) = writer
             .write_all(&framing::encode(&payload))
             .and_then(|()| writer.flush())
-        {
-            tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch write failed");
-        }
+    {
+        tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch write failed");
     }
 }
 
@@ -2637,6 +2635,7 @@ fn check_command_shape(argv: &[String], env: &[(String, String)]) -> Result<()> 
 /// Run `c` to completion, draining stdout/stderr on threads (so a full pipe never
 /// deadlocks) and killing the child if it outlives `deadline`. Mirrors the host's
 /// `git::output_bounded`. A killed child yields `exit = -1`.
+#[cfg(test)]
 fn output_bounded(
     c: Command,
     deadline: Duration,

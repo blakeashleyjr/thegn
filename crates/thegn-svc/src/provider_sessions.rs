@@ -498,7 +498,7 @@ mod tests {
             if expected_ok {
                 assert!(result.is_ok(), "status {status}: {result:?}");
             } else {
-                let error = result.err().expect("oversized success body must fail");
+                let error = result.expect_err("oversized success body must fail");
                 assert!(
                     error.to_string().contains("exceeds size limit"),
                     "status {status} returned the wrong error: {error}"

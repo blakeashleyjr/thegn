@@ -615,7 +615,7 @@ mod tests {
             assert!(ref_glob_error(bad).is_some(), "{bad:?} should be invalid");
             let refname = bad.trim_end_matches("/**").trim_end_matches("/*");
             assert!(
-                check_pull_ref(&SandboxGitConfig::default(), refname, None, None).is_err()
+                check_pull_ref(&SandboxGitConfig::default(), refname, None, None, false).is_err()
                     || !refname.starts_with("refs/heads/"),
                 "{refname:?}"
             );

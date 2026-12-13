@@ -248,7 +248,7 @@ impl<F: ThermalFs> ThermalZoneCollector<F> {
                     .and_then(|path| self.fs.entry_identity(path).ok())
                     == Some(identity)
             }) {
-                new_zone.plausibility = old_zone.plausibility.clone();
+                new_zone.plausibility = old_zone.plausibility;
                 new_zone.alarms.clone_from(&old_zone.alarms);
                 new_zone.zone.alarm_events = old_zone.zone.alarm_events;
             }
