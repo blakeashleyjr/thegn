@@ -1897,7 +1897,33 @@ async fn run(
     // configured `[jobs] runner`. One pass on the blocking pool; inert (no
     // thread, no I/O) with no runner configured.
     crate::selected_runner::spawn_startup_reconcile(cfg);
-    crate::automation_runtime::subscribe_daemon_events(svc.events.subscribe(), cfg);
+    let live_sessions: crate::automation_runtime::LiveSessions = {
+        let sessions = Arc::clone(&svc.sessions);
+        let tombs = Arc::clone(&svc.tombs);
+        Arc::new(move || {
+            let sessions = Arc::clone(&sessions);
+            let tombs = Arc::clone(&tombs);
+            Box::pin(async move {
+                let live = sessions.lock().await.keys().cloned().collect();
+                let exited = tombs
+                    .lock()
+                    .await
+                    .iter(thegn_core::util::now_ms())
+                    .map(|(id, tomb)| {
+                        (
+                            id.to_string(),
+                            crate::automation_runtime::SessionExitFacts {
+                                code: tomb.exit_code,
+                                worktree: tomb.meta.worktree.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                crate::automation_runtime::SessionLifecycle { live, exited }
+            })
+        })
+    };
+    crate::automation_runtime::subscribe_daemon_events(svc.events.subscribe(), cfg, live_sessions);
     // `schedule_due` producer (THE-2193): spawns nothing unless an enabled
     // rule has a schedule.
     crate::automation_schedule::spawn(cfg);
