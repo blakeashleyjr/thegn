@@ -380,7 +380,7 @@ pub(crate) struct AgentTaskRun<'a> {
     pub timeout_secs: u64,
     /// When `Some`, run the agent command INSIDE this resolved sandbox. `None`
     /// is reserved for an explicit, audited host opt-out. The floor decision
-    /// itself is made by [`agent_floor_gate`] before this run — a fail-closed
+    /// itself is made by `agent_floor_gate` before this run — a fail-closed
     /// miss never reaches here.
     pub sandbox: Option<thegn_core::sandbox::SandboxSpec>,
     /// Run with a credential-free environment. Every autonomous handoff
@@ -752,6 +752,31 @@ pub(crate) fn agent_floor_gate(
     agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
 }
 
+/// Resolve the same admission using a caller-owned state DB. CI autofix passes
+/// its blocking worker's DB so its dispatch checks do not open process-global
+/// state behind the fixture's isolation boundary.
+pub(crate) fn agent_floor_gate_with_db(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    db: &thegn_core::db::Db,
+) -> AgentDispatch {
+    if !sandbox_on {
+        let (effective, profile_known) =
+            match effective_uncontained_agent_sandbox_with_db(full, worktree, db) {
+                Ok(effective) => effective,
+                Err(reason) => return AgentDispatch::InfraHold(reason),
+            };
+        return uncontained_agent_gate(&effective, Some(worktree), profile_known);
+    }
+    let effective = effective_queue_fixer_sandbox(full, worktree).map(|sandbox| {
+        require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed))
+    });
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
+}
+
 /// Resolve a queued agent sandbox while requiring a particular profile. Used
 /// by merge gates, whose isolation policy is independent of the worktree's
 /// ordinary sandbox profile.
@@ -821,6 +846,14 @@ fn effective_uncontained_agent_sandbox(
 ) -> Result<(thegn_core::config::SandboxConfig, bool), String> {
     let db = thegn_core::db::Db::open()
         .map_err(|error| format!("could not read the worktree isolation pin: {error:#}"))?;
+    effective_uncontained_agent_sandbox_with_db(full, worktree, &db)
+}
+
+fn effective_uncontained_agent_sandbox_with_db(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    db: &thegn_core::db::Db,
+) -> Result<(thegn_core::config::SandboxConfig, bool), String> {
     let selection = db
         .worktree_sandbox_profile(worktree)
         .map_err(|error| format!("could not read the worktree isolation pin: {error:#}"))?;

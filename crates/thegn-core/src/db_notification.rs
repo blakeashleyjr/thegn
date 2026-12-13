@@ -181,6 +181,74 @@ impl NotificationStore for Db {
         )?)
     }
 
+    fn upsert_notification_by_source(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<()> {
+        self.transaction_immediate(|db| {
+            let mut stmt = db.conn().prepare(
+                "SELECT id, read FROM notifications
+                 WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map(params![kind, source_ref, worktree_path], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            if let Some((keep_id, _)) = rows.first().copied() {
+                let read = i64::from(rows.iter().all(|(_, read)| *read != 0));
+                db.conn().execute(
+                    "UPDATE notifications SET message=?2, read=?3
+                     WHERE id=?1",
+                    params![keep_id, message, read],
+                )?;
+                db.conn().execute(
+                    "DELETE FROM notifications
+                     WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 AND id<>?4",
+                    params![kind, source_ref, worktree_path, keep_id],
+                )?;
+            } else {
+                db.conn().execute(
+                    "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
+                     VALUES(?1,?2,?3,?4,0,?5)",
+                    params![kind, source_ref, message, util::now(), worktree_path],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn put_notification_if_source_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<bool> {
+        self.transaction_immediate(|db| {
+            let exists: bool = db.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM notifications
+                 WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3)",
+                params![kind, source_ref, worktree_path],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Ok(false);
+            }
+            db.conn().execute(
+                "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
+                 VALUES(?1,?2,?3,?4,0,?5)",
+                params![kind, source_ref, message, util::now(), worktree_path],
+            )?;
+            Ok(true)
+        })
+    }
+
     fn put_notification_once_id(
         &self,
         kind: &str,

@@ -171,6 +171,20 @@ impl CacheStore for Db {
         self.retain_ci_log_runs(worktree, run_ids)
     }
 
+    fn record_ci_run_failed_job(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        job_name: &str,
+    ) -> Result<()> {
+        Db::record_ci_run_failed_job(self, worktree, run_id, job_id, job_name)
+    }
+
+    fn list_ci_run_failed_jobs(&self, worktree: &str, run_id: &str) -> Result<Vec<String>> {
+        Db::list_ci_run_failed_jobs(self, worktree, run_id)
+    }
+
     fn claim_ci_autofix(&self, candidate: &crate::ci_log::CiLogCandidate) -> Result<bool> {
         Db::claim_ci_autofix(self, candidate)
     }

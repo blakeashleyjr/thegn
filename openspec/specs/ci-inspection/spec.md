@@ -296,16 +296,20 @@ SHA MUST equal the PR's current head and the worktree's HEAD, the PR MUST be
 open, the PR queue MUST be enabled with an agent configured, the row MUST not
 be settled, merging or already running an agent, and the row's
 `agent_max_attempts` budget MUST not be exhausted; every refusal raises or
-updates a single notification for the candidate and spends nothing. Each
-admitted run spends exactly one attempt of the row's budget (shared with the
-PR queue's own agent runs) under the row's PR-agent lease, and the same
-run/job/head candidate is never dispatched twice. The prompt excerpt MUST come
-from the redacted cache, never a fresh fetch, and the shell MUST remain fully
-functional with no agent configured.
+updates a single notification for the candidate and spends nothing, except
+that a duplicate claim exits silently and a cached-context mismatch leaves an
+existing candidate notification unchanged. Candidate identity includes the
+worktree, run, job, head SHA, provider attempt when known, and known provider
+context. Each admitted run spends exactly one attempt of the row's budget
+(shared with the PR queue's own agent runs) under the row's PR-agent lease, and
+a candidate with the same identity is never dispatched twice. The prompt
+excerpt MUST come from the redacted cache, never a fresh fetch, and the shell
+MUST remain fully functional with no agent configured.
 
-#### Scenario: Suggest mode waits for the human
+#### Scenario: Suggest mode waits for the human on an eligible handoff
 
 - **WHEN** `mode = "suggest"` and a run fails for a worktree's current branch
+- **AND** exactly one eligible PR-queue row and usable cached log evidence exist
 - **THEN** a notification and a fix action appear, and no agent runs until
   the user invokes the action
 

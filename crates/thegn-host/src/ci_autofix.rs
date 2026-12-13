@@ -1,7 +1,7 @@
 //! Guarded CI-failure handoff to the existing PR-queue agent seam.
 //!
 //! This coordinator is deliberately small: CI owns evidence collection, the
-//! PR queue owns agent policy, and [`crate::agent_run`] owns process mechanics.
+//! PR queue owns agent policy, and `crate::agent_run` owns process mechanics.
 //! Every entry point here is called from a blocking refresh worker.
 
 use std::path::Path;
@@ -52,7 +52,7 @@ pub(crate) fn authorize(
 }
 
 /// The notification source reference for one cached-log candidate. The format is parsed back by
-/// [`candidate_from_notification`].
+/// `candidate_from_notification`.
 fn candidate_ref_id(candidate: &thegn_core::ci_log::CiLogCandidate) -> String {
     let mut ref_id = format!(
         "ci-autofix:{}:{}:{}:{}",
@@ -95,16 +95,19 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
     if newer_exists {
         return;
     }
-    // The job set lives in the structured CI-log cache (one row per failed job,
-    // keyed by worktree and run; `consider` runs only after the entry is cached).
-    // The message is rendered from it and never parsed back, so job names with
-    // commas or unbalanced brackets cannot merge or duplicate entries.
-    let cached_jobs = match db.list_ci_logs(&entry.worktree) {
-        Ok(logs) => logs
-            .into_iter()
-            .filter(|log| log.run_id == entry.run_id)
-            .map(|log| log.job_name)
-            .collect::<Vec<_>>(),
+    // This ledger records only jobs verified as failed by CI refresh. It is
+    // independent of the user-facing log cache, which can also contain
+    // successful jobs and is pruned by retention.
+    if let Err(error) = db.record_ci_run_failed_job(
+        &entry.worktree,
+        &entry.run_id,
+        &entry.job_id,
+        &entry.job_name,
+    ) {
+        tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist the failed CI job identity");
+    }
+    let mut job_names = match db.list_ci_run_failed_jobs(&entry.worktree, &entry.run_id) {
+        Ok(jobs) => jobs,
         Err(error) => {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not read cached CI jobs for the run notification");
             let exists = notifications.iter().any(|notification| {
@@ -119,7 +122,6 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
             Vec::new()
         }
     };
-    let mut job_names = cached_jobs;
     job_names.push(entry.job_name.clone());
     job_names.sort();
     job_names.dedup();
@@ -148,9 +150,9 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
     upsert_notification(db, kind, &source_ref, &message, &entry.worktree);
 }
 
-/// Keep one notification per `(kind, source_ref)`: replace an existing row's
-/// message (re-arming it when the text changed) and insert only when none
-/// exists. Best-effort, like every notification write here.
+/// Keep one notification per `(kind, source_ref)`: replace the message while
+/// preserving its read state, consolidate legacy duplicates, and insert only
+/// when none exists. Best-effort, like every notification write here.
 fn upsert_notification(
     db: &thegn_core::db::Db,
     kind: &str,
@@ -158,22 +160,8 @@ fn upsert_notification(
     message: &str,
     worktree: &str,
 ) {
-    match db.update_notification_message_by_source(kind, source_ref, message, worktree) {
-        Ok(0) => match db.has_notification(kind, source_ref) {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(error) = db.put_notification_once(kind, source_ref, message, worktree) {
-                    tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not save CI notification");
-                }
-            }
-            Err(error) => {
-                tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not check CI notification");
-            }
-        },
-        Ok(_) => {}
-        Err(error) => {
-            tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not update CI notification");
-        }
+    if let Err(error) = db.upsert_notification_by_source(kind, source_ref, message, worktree) {
+        tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not upsert CI notification");
     }
 }
 
@@ -199,25 +187,16 @@ fn authorize_entry(
             "holding CI autofix authorization because cached provider context differs"
         );
         let ref_id = candidate_ref_id(&entry.candidate());
-        match db.has_notification("pr_queue_needs_human", &ref_id) {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::debug!(
-                    target: "thegn::ci_autofix",
-                    %error,
-                    "could not check for an existing CI autofix notification"
-                );
-                return;
-            }
-        }
         let message = format!(
             "CI job {} failed, but its cached log belongs to another provider context than this worktree's current one; autofix is held until the log is refreshed",
             entry.job_name
         );
-        if let Err(error) =
-            db.put_notification_once("pr_queue_needs_human", &ref_id, &message, &entry.worktree)
-        {
+        if let Err(error) = db.put_notification_if_source_absent(
+            "pr_queue_needs_human",
+            &ref_id,
+            &message,
+            &entry.worktree,
+        ) {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI autofix context notification");
         }
         return;
@@ -604,12 +583,13 @@ fn consider_candidate_with_forge(
         return;
     }
 
-    let dispatch = crate::agent_run::agent_floor_gate(
+    let dispatch = crate::agent_run::agent_floor_gate_with_db(
         full,
         worktree,
         pq.agent_sandbox,
         pq.agent_isolation_floor,
         pq.agent_on_floor_miss,
+        db,
     );
     let (sandbox, isolation) = match dispatch {
         crate::agent_run::AgentDispatch::InfraHold(reason) => (
@@ -1121,31 +1101,7 @@ mod tests {
         sentinel: std::path::PathBuf,
     }
 
-    /// The uncontained agent floor gate reads the worktree isolation pin from
-    /// the process-wide state DB (`Db::open`). Concurrent first opens of a fresh
-    /// state DB race: one opener sees tables without a stamped schema version and
-    /// refuses, which holds the dispatch as `IsolationRefused` before the agent
-    /// spawns. Initialize that DB once, serialized and retried, so no dispatch
-    /// fixture depends on winning the race under parallel load.
-    fn warm_process_state_db() {
-        static WARM: std::sync::Once = std::sync::Once::new();
-        WARM.call_once(|| {
-            let mut last_error = None;
-            for _ in 0..100 {
-                match thegn_core::db::Db::open() {
-                    Ok(_) => return,
-                    Err(error) => {
-                        last_error = Some(error);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                }
-            }
-            panic!("could not initialize the process state database: {last_error:?}");
-        });
-    }
-
     fn handoff(fixture: &Fixture, mode: CiAutofixMode, head_sha: &str) -> Handoff {
-        warm_process_state_db();
         let path = fixture.dir.path().to_str().unwrap();
         let db_path = fixture.dir.path().join("ci.db");
         let db = thegn_core::db::Db::open_at(&db_path).unwrap();
@@ -1606,6 +1562,10 @@ mod tests {
             ("job-2", "test (ubuntu-latest, stable)"),
             ("job-3", "lint"),
         ];
+        let mut successful = base.clone();
+        successful.job_id = "successful-job".into();
+        successful.job_name = "deploy-successfully".into();
+        db.put_ci_log(&successful).unwrap();
         let mut entries = Vec::new();
         for (job_id, job_name) in jobs {
             let mut entry = base.clone();
@@ -1626,6 +1586,101 @@ mod tests {
             notifications[0].message,
             "CI run 300 failed; failed jobs: deploy (, lint, test (ubuntu-latest, stable)"
         );
+        assert!(!notifications[0].message.contains("deploy-successfully"));
+    }
+
+    #[test]
+    fn ci_run_failed_job_list_survives_log_pruning_and_a_later_refresh() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut first = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "301".into(),
+            job_id: "job-1".into(),
+            job_name: "linux".into(),
+            ..Default::default()
+        };
+        db.put_ci_log(&first).unwrap();
+        notify_ci_run_failed(&db, &first);
+        db.retain_ci_logs("/wt/ci", &[]).unwrap();
+
+        first.job_id = "job-2".into();
+        first.job_name = "macos".into();
+        notify_ci_run_failed(&db, &first);
+
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("linux"));
+        assert!(notifications[0].message.contains("macos"));
+    }
+
+    #[test]
+    fn candidate_notification_upsert_consolidates_dismissed_legacy_rows() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let source = "ci-autofix:/wt/ci:run:job:head";
+        db.put_notification("pr_queue_needs_human", source, "old one", "/wt/ci")
+            .unwrap();
+        db.put_notification("pr_queue_needs_human", source, "old two", "/wt/ci")
+            .unwrap();
+        for notification in db.get_all_notifications(usize::MAX).unwrap() {
+            db.mark_notification_read(notification.id).unwrap();
+        }
+
+        upsert_notification(
+            &db,
+            "pr_queue_needs_human",
+            source,
+            "updated refusal",
+            "/wt/ci",
+        );
+
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].message, "updated refusal");
+        assert!(notifications[0].read);
+    }
+
+    #[test]
+    fn candidate_notification_upsert_serializes_competing_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notifications.db");
+        drop(thegn_core::db::Db::open_at(&path).unwrap());
+        let source = "ci-autofix:/wt/ci:run:job:head";
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let first_barrier = barrier.clone();
+        let second_barrier = barrier;
+        let first_path = path.clone();
+        let second_path = path.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                first_barrier.wait();
+                let db = thegn_core::db::Db::open_at(&first_path).unwrap();
+                upsert_notification(
+                    &db,
+                    "pr_queue_needs_human",
+                    source,
+                    "refresh refusal",
+                    "/wt/ci",
+                );
+            });
+            scope.spawn(move || {
+                second_barrier.wait();
+                let db = thegn_core::db::Db::open_at(&second_path).unwrap();
+                upsert_notification(
+                    &db,
+                    "pr_queue_needs_human",
+                    source,
+                    "human authorization refusal",
+                    "/wt/ci",
+                );
+            });
+        });
+        let first_db = thegn_core::db::Db::open_at(&path).unwrap();
+        let notifications = first_db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(matches!(
+            notifications[0].message.as_str(),
+            "refresh refusal" | "human authorization refusal"
+        ));
     }
 
     #[test]
