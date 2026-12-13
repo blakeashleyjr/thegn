@@ -1124,7 +1124,11 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     // Warn once per path per process, and never for the built-in agent-config
     // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
     let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home);
+        let keep = crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
+            m,
+            home,
+            &spec.worktree,
+        );
         if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
             warn_dropped_mount_once(
                 &m.host,
@@ -1137,7 +1141,9 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     if spec
         .mounts
         .iter()
-        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home))
+        .all(|m| {
+            crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(m, home, &spec.worktree)
+        })
     {
         return std::borrow::Cow::Borrowed(spec);
     }

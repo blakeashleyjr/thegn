@@ -181,6 +181,7 @@ fn compose_preset_command(
             stage: None,
             permissions: &[],
             widen_permissions: false,
+            handoff_issue: None,
         },
     )?;
     // Preset `cwd` is worktree-relative; overlay only a local (Some) cwd — a

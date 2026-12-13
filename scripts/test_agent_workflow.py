@@ -2,8 +2,10 @@
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -47,6 +49,15 @@ class AgentWorkflowTests(unittest.TestCase):
                         self.assertEqual(0, delivery_state.command_context(args))
                 self.assertIn(expected, out.getvalue())
                 if issue == "the-1":
+                    expected_handoff = (
+                        state_home / "thegn/worktrees"
+                        / hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+                        / "pipeline/THE-1"
+                    )
+                    self.assertEqual(
+                        delivery_state.issue_handoff_dir(root, "THE-1", state_home),
+                        expected_handoff,
+                    )
                     self.assertIn("Legacy handoffs: .thegn/pipeline/THE-1/", out.getvalue())
                     self.assertIn(
                         "Legacy handoff: openspec/changes/archive/old/handoff.md",

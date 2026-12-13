@@ -1159,6 +1159,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     stage: None,
                     permissions: &[],
                     widen_permissions: false,
+                    handoff_issue: None,
                 },
             ) {
                 Ok(spec) => spec,

@@ -6704,6 +6704,8 @@ pub struct LaunchExtras<'a> {
     pub permissions: &'a [String],
     /// Permit the per-launch grants to widen the configured baseline.
     pub widen_permissions: bool,
+    /// A pipeline issue whose host handoff directory is writable inside local bwrap.
+    pub handoff_issue: Option<&'a str>,
 }
 
 /// Why a settled sandbox must NOT compose an argv, if it can't reach its
@@ -7465,6 +7467,9 @@ pub fn launch_spec_full(
     }
     if let Some(spec) = outcome.spec.as_mut() {
         resolved.merge_into_spec(spec);
+        if let Some(issue) = extras.handoff_issue {
+            add_pipeline_handoff_mount(spec, worktree, issue)?;
+        }
         // Profile credential firewall (H): mount the active profile's git/gh/gpg
         // config dirs path-preservingly so the container sees the profile
         // identity its rerooted GIT_CONFIG_GLOBAL/GH_CONFIG_DIR env points at.
@@ -7705,6 +7710,28 @@ pub fn launch_spec_full(
         let _ = db.set_worktree_observed(worktree, &spec.backend); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     Ok(spec)
+}
+
+fn add_pipeline_handoff_mount(
+    spec: &mut sandbox::SandboxSpec,
+    worktree: &str,
+    issue: &str,
+) -> anyhow::Result<()> {
+    if spec.backend != sandbox::Backend::Bwrap || !spec.placement.is_local() {
+        return Ok(());
+    }
+    let handoff = crate::cmd::issue::issue_handoff_dir(Path::new(worktree), issue)?;
+    std::fs::create_dir_all(&handoff)
+        .map_err(|error| anyhow::Error::new(error).context("prepare issue handoff directory"))?;
+    let path = handoff.to_string_lossy().into_owned();
+    spec.mounts.retain(|mount| mount.dest != path);
+    spec.mounts.push(sandbox::Mount {
+        host: path.clone(),
+        dest: path,
+        ro: false,
+        cache: false,
+    });
+    Ok(())
 }
 
 fn apply_activation_sandbox(

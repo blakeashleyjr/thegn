@@ -917,3 +917,18 @@ a process exit.
   session
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
+
+### Requirement: Pipeline issue handoffs are writable in local bwrap
+
+`thegn issue handoff THE-123` SHALL return the current worktree's canonical
+per-issue handoff directory without opening the state database. A local bwrap
+pipeline agent SHALL receive a writable bind of only its issue directory, and
+the host SHALL provision that directory before the agent starts.
+
+#### Scenario: Pipeline handoff is visible on the host
+
+- WHEN a local bwrap pipeline agent writes a note under its returned handoff
+  directory
+- THEN the note is visible at the same host path printed by
+  `just agent-context`
+- AND another worktree's handoff state remains unwritable

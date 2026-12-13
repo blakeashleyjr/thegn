@@ -323,6 +323,7 @@ pub(crate) fn remembered_agent_relaunch(
             stage: stage.as_deref(),
             permissions: &[],
             widen_permissions: false,
+            handoff_issue: None,
         },
     )
     // Fail open: an unresolvable agent spec (provider down, sandbox error)

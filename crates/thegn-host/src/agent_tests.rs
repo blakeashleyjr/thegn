@@ -1,5 +1,57 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
+    if !thegn_core::testenv::require_or_skip("bwrap on PATH", thegn_core::util::have("bwrap")) {
+        return;
+    }
+    let _state = crate::testenv::IsolatedState::new();
+    let first = tempfile::tempdir().expect("first worktree");
+    let second = tempfile::tempdir().expect("second worktree");
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Bwrap,
+        placement: thegn_core::placement::Placement::Local,
+        worktree: first.path().to_path_buf(),
+        file_access: thegn_core::config::FileAccess::Worktree,
+        ..Default::default()
+    };
+    add_pipeline_handoff_mount(
+        &mut spec,
+        first.path().to_str().expect("UTF-8 fixture"),
+        "THE-3117",
+    )
+    .expect("prepare first handoff mount");
+    let first_handoff = crate::cmd::issue::issue_handoff_dir(first.path(), "THE-3117")
+        .expect("first handoff path");
+    let other_handoff = crate::cmd::issue::issue_handoff_dir(second.path(), "THE-3117")
+        .expect("other handoff path");
+    let note = first_handoff.join("pipeline-note.md");
+    let script = format!(
+        "printf 'pipeline note' > {}; cat {}; if printf 'wrong' > {} 2>/dev/null; then echo OTHER_WRITABLE; fi",
+        thegn_core::util::sh_quote(&note.to_string_lossy()),
+        thegn_core::util::sh_quote(&note.to_string_lossy()),
+        thegn_core::util::sh_quote(&other_handoff.join("must-not-exist").to_string_lossy()),
+    );
+    let argv = thegn_core::sandbox::enter_argv(&spec, &script).expect("compose bwrap argv");
+    let output = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .expect("start bwrap process");
+    if !output.status.success() {
+        assert!(!thegn_core::testenv::require_or_skip("working bwrap user namespaces", false));
+        return;
+    }
+
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pipeline note"));
+    assert_eq!(
+        std::fs::read_to_string(&note).expect("host note"),
+        "pipeline note"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("OTHER_WRITABLE"));
+    assert!(!other_handoff.join("must-not-exist").exists());
+}
+
 #[test]
 fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
     let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)

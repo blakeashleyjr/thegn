@@ -3,6 +3,7 @@
 //! list / view / create / comment over `thegn_core::forge`.
 
 use anyhow::Result;
+use sha2::Digest as _;
 use thegn_core::forge::{CreateIssueOpts, ForgeIssue as Issue};
 use thegn_core::remote::GitLoc;
 use thegn_core::{msg, outln};
@@ -65,6 +66,8 @@ pub enum Action {
         #[command(subcommand)]
         action: super::issue_tracker::TrackerAction,
     },
+    /// Print the writable per-worktree handoff directory for a Linear issue.
+    Handoff { issue: String },
 }
 
 pub fn run(
@@ -112,7 +115,92 @@ pub fn run(
             body,
         } => comment_issue(target.worktree, number, body),
         Action::Tracker { action } => super::issue_tracker::run(cfg, action, config_path),
+        Action::Handoff { issue } => print_handoff(&issue),
     }
+}
+
+/// Resolve the same per-worktree state path printed by `just agent-context`.
+pub(crate) fn issue_handoff_dir(root: &std::path::Path, issue: &str) -> Result<std::path::PathBuf> {
+    let issue = normalize_handoff_issue(issue)?;
+    let root = std::fs::canonicalize(root)?;
+    #[cfg(unix)]
+    let root_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        root.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let root_bytes = root.to_string_lossy().into_owned().into_bytes();
+    let digest = sha2::Sha256::digest(&root_bytes);
+    let worktree_id = format!("{digest:x}");
+
+    let state_home = handoff_state_home();
+    Ok(state_home
+        .join("thegn/worktrees")
+        .join(worktree_id)
+        .join("pipeline")
+        .join(issue))
+}
+
+fn handoff_state_home() -> std::path::PathBuf {
+    let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
+    let configured = if cfg!(windows) {
+        xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))
+    } else {
+        xdg
+    };
+    if let Some(path) = configured
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    let home = thegn_core::util::home();
+    if cfg!(windows) {
+        home.join("AppData/Local")
+    } else {
+        home.join(".local/state")
+    }
+}
+
+fn normalize_handoff_issue(issue: &str) -> Result<String> {
+    let issue = issue.to_ascii_uppercase();
+    let suffix = issue.strip_prefix("THE-").unwrap_or_default();
+    anyhow::ensure!(
+        suffix
+            .as_bytes()
+            .first()
+            .is_some_and(|first| (b'1'..=b'9').contains(first))
+            && suffix.bytes().all(|byte| byte.is_ascii_digit()),
+        "expected a Linear issue identifier such as THE-21"
+    );
+    Ok(issue)
+}
+
+pub(crate) fn handoff_issue_from_dispatch_id(issue_id: &str) -> Option<String> {
+    if let Some((provider, issue)) = issue_id.split_once(':') {
+        if !provider.eq_ignore_ascii_case("linear") {
+            return None;
+        }
+        return match normalize_handoff_issue(issue) {
+            Ok(issue) => Some(issue),
+            Err(_) => None,
+        };
+    }
+    match normalize_handoff_issue(issue_id) {
+        Ok(issue) => Some(issue),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn print_handoff(issue: &str) -> Result<()> {
+    let issue = normalize_handoff_issue(issue)?;
+    let cwd = std::env::current_dir()?;
+    let root = thegn_core::repo::worktree_root_for_cwd(&cwd)
+        .ok_or_else(|| anyhow::anyhow!("the current directory is not inside a git worktree"))?;
+    let directory = issue_handoff_dir(&root, &issue)?;
+    std::fs::create_dir_all(&directory)?;
+    outln!("{}", directory.display());
+    Ok(())
 }
 
 /// The worktree's forge (the process `ForgeSet`, routed by origin host).
@@ -656,5 +744,49 @@ mod repo_scope_tests {
     #[test]
     fn plugin_fetch_hint_is_empty_without_plugin_providers() {
         assert_eq!(plugin_fetch_hint(&[]), "");
+    }
+
+    #[test]
+    fn issue_handoff_dir_matches_the_canonical_worktree_layout() {
+        let _state = crate::testenv::IsolatedState::new();
+        let root = tempfile::tempdir().expect("temporary worktree");
+        let canonical = std::fs::canonicalize(root.path()).expect("canonical worktree");
+        let directory = issue_handoff_dir(root.path(), "the-3117").expect("handoff path");
+
+        assert_eq!(
+            directory.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("THE-3117")
+        );
+        assert_eq!(
+            directory
+                .parent()
+                .and_then(std::path::Path::file_name)
+                .and_then(std::ffi::OsStr::to_str),
+            Some("pipeline")
+        );
+        assert!(directory.starts_with(thegn_core::util::xdg_state_home().join("thegn/worktrees")));
+        assert!(!directory.starts_with(&canonical));
+    }
+
+    #[test]
+    fn issue_handoff_rejects_non_linear_or_zero_identifiers() {
+        for issue in ["THE-0", "THE-01", "ABC-12", "THE-12x", "THE-"] {
+            assert!(normalize_handoff_issue(issue).is_err(), "{issue}");
+        }
+        assert_eq!(
+            normalize_handoff_issue("the-12").expect("valid issue"),
+            "THE-12"
+        );
+    }
+
+    #[test]
+    fn pipeline_dispatch_identity_selects_only_linear_the_issues() {
+        assert_eq!(
+            handoff_issue_from_dispatch_id("linear:THE-9").as_deref(),
+            Some("THE-9")
+        );
+        assert_eq!(handoff_issue_from_dispatch_id("THE-9").as_deref(), Some("THE-9"));
+        assert_eq!(handoff_issue_from_dispatch_id("linear:OTHER-9"), None);
+        assert_eq!(handoff_issue_from_dispatch_id("jira:THE-9"), None);
     }
 }

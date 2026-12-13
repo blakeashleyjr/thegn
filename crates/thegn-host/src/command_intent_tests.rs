@@ -37,6 +37,15 @@ fn instance_commands_are_static_and_exec_preserves_literal_argv() {
 }
 
 #[test]
+fn issue_handoff_is_static_and_does_not_need_configured_state() {
+    let command = parse(&["issue", "handoff", "THE-3117"]);
+    assert!(matches!(
+        classify(command.command.as_ref()),
+        CommandIntent::Static(StaticIntent::IssueHandoff("THE-3117"))
+    ));
+}
+
+#[test]
 fn every_configured_top_level_variant_parses_without_static_authority() {
     macro_rules! case {
         ($pattern:pat, [$($arg:literal),*]) => {{
