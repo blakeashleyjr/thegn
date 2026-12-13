@@ -86,7 +86,7 @@ pub struct ManagedWorktree {
     pub tab: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     #[serde(default)]
     version: u32,
@@ -2645,6 +2645,7 @@ mod tests {
         let path = tmp("missing-live");
         let waiting = Snapshot {
             worktrees: BTreeMap::from([("/wt/a".into(), test_entry("app/fix", "waiting"))]),
+            ..Snapshot::default()
         };
         save(&path, &waiting);
         let mut newer = waiting.clone();
