@@ -52,6 +52,13 @@ degraded so it cannot authorize new launches; a later valid reload may recover.
 Byte and structure budgets SHALL be checked before TOML parsing. Final config
 file symlinks SHALL be refused by startup, reload and health validation.
 Diagnostics SHALL preserve source locations without echoing config values.
+Admission SHALL apply every `--set` override before checking cross-field
+semantics, so diagnostics name the override that leaves the final candidate
+invalid rather than an earlier override that only creates a temporary invalid
+state. Rejection details SHALL compose the base and selected profile layers
+when attributing overrides and SHALL report environment budget refusals without
+echoing values. A transient profile read failure SHALL remain retryable and
+MUST NOT be classified as an invalid profile.
 
 #### Scenario: Malformed sandbox policy
 
@@ -77,6 +84,32 @@ Diagnostics SHALL preserve source locations without echoing config values.
 
 - **WHEN** a config source is a final symlink, even when its target is an ordinary file
 - **THEN** startup, reload and health validation report a source refusal without following the link
+
+#### Scenario: Override attribution follows the composed layers
+
+- **WHEN** a map-keyed `--set` targets an entry declared in the base or profile
+  layer and another setting ultimately causes admission to refuse
+- **THEN** the diagnostic identifies the failing source or override and does
+  not call the valid map-keyed override invalid because the entry is absent
+  from built-in defaults
+
+#### Scenario: Temporary semantic errors do not stop override replay
+
+- **WHEN** an early `--set` temporarily conflicts with a later override and a
+  subsequent override is invalid
+- **THEN** the diagnostic names the invalid override after all assignments
+  have been applied
+
+#### Scenario: Environment budget refusal is identified
+
+- **WHEN** a captured `THEGN_*` value exceeds an admission size limit
+- **THEN** the refusal detail identifies the environment size limit without
+  including the variable's value
+
+#### Scenario: Transient profile read failure remains retryable
+
+- **WHEN** reading the selected profile overlay fails transiently
+- **THEN** admission reports a retryable I/O failure rather than `ProfileInvalid`
 
 ### Requirement: Every key is documented
 
