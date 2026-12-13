@@ -340,17 +340,20 @@ impl MenuOverlay {
     /// Content width: the widest `❯ [k] label … note` row (or the body),
     /// before open_layer's clamp-to-screen.
     fn content_cols(&self) -> usize {
+        // Terminal cells, not chars: a wide (CJK/emoji) label or branch name
+        // occupies two cells per char, and sizing by char count clipped it.
+        let cells = thegn_core::ui_text::text_cells;
         let row = |it: &MenuItem| {
             2 + it.key.map_or(0, |_| 4)
-                + it.label.chars().count()
-                + it.note.as_ref().map_or(0, |n| 2 + n.chars().count())
+                + cells(&it.label)
+                + it.note.as_ref().map_or(0, |n| 2 + cells(n))
         };
         self.items
             .iter()
             .map(row)
-            .chain(self.body.iter().map(|b| b.chars().count()))
-            .chain(self.body_lines.iter().map(|line| line.chars().count()))
-            .chain(self.title.chars().count().checked_add(6))
+            .chain(self.body.iter().map(|b| cells(b)))
+            .chain(self.body_lines.iter().map(|line| cells(line)))
+            .chain(cells(&self.title).checked_add(6))
             .max()
             .unwrap_or(0)
             .max(24)
@@ -407,13 +410,21 @@ impl MenuOverlay {
             rendered_body_rows += 1;
         }
 
-        for (row, it) in self
+        // Scroll the item window so the selected row stays visible when the
+        // list is taller than the layer (long keybinds/output/zone lists on a
+        // short terminal): otherwise j moves the cursor onto an unpainted row
+        // and Enter picks an item the user cannot see.
+        let visible = inner.rows.saturating_sub(rendered_body_rows);
+        let top = self.selected.saturating_sub(visible.saturating_sub(1));
+        for (row, (index, it)) in self
             .items
             .iter()
-            .take(inner.rows.saturating_sub(rendered_body_rows))
+            .enumerate()
+            .skip(top)
+            .take(visible)
             .enumerate()
         {
-            let selected = row == self.selected;
+            let selected = index == self.selected;
             let pad = if selected { Tok::SelAccent } else { panel };
             let mut left: Vec<Seg> = vec![if selected {
                 seg(Tok::Slot(S::Accent), "❯ ").bold()
@@ -1575,11 +1586,18 @@ pub fn revert_conflict_menu() -> MenuOverlay {
 
 /// The user's `[[commands]]` list from config: each row picks
 /// `CustomCommand(i)` for its index.
+///
+/// The keys come from user config, so one that collides with the menu's own
+/// navigation/cancel keys (j/k/q, any case) is dropped: the row stays
+/// reachable with j/k + Enter instead of tripping the reserved-hotkey assert.
 pub fn custom_commands_menu(cmds: &[(char, String)]) -> MenuOverlay {
     let items = cmds
         .iter()
         .enumerate()
-        .map(|(i, (key, label))| item(Some(*key), label.clone(), MenuChoice::CustomCommand(i)))
+        .map(|(i, (key, label))| {
+            let key = Some(*key).filter(|k| !RESERVED.contains(&k.to_ascii_lowercase()));
+            item(key, label.clone(), MenuChoice::CustomCommand(i))
+        })
         .collect();
     MenuOverlay::new(MenuKindTag::CustomCommands, "custom commands", items)
 }
@@ -1828,8 +1846,8 @@ impl InputOverlay {
         let spec = LayerSpec {
             title: self.title.clone(),
             badge: Some(badge),
-            cols: (self.value.chars().count() + 8)
-                .max(self.title.chars().count() + 6)
+            cols: (thegn_core::ui_text::text_cells(&self.value) + 8)
+                .max(thegn_core::ui_text::text_cells(&self.title) + 6)
                 .max(40),
             rows: 1,
             anchor: Anchor::Center,
@@ -2617,6 +2635,75 @@ mod tests {
         assert_eq!(m.items()[0].choice, MenuChoice::CustomCommand(0));
         assert_eq!(m.items()[1].choice, MenuChoice::CustomCommand(1));
         assert_eq!(m.items()[1].label, "fmt");
+    }
+
+    /// A `[[git_commands]]` key of j/k/q (any case) is user config, not a
+    /// constructor bug: it must not panic the debug-build reserved-key assert,
+    /// and j/k/q must keep navigating/cancelling while the row stays pickable.
+    #[test]
+    fn custom_commands_menu_drops_reserved_config_hotkeys() {
+        let mut m = custom_commands_menu(&[
+            ('j', "jest".into()),
+            ('K', "kill".into()),
+            ('q', "quick".into()),
+            ('t', "test".into()),
+        ]);
+        assert_eq!(hotkeys(&m), vec!['t']);
+        assert_eq!(m.items().len(), 4);
+        assert_eq!(
+            m.handle_key(&KeyCode::Char('j'), NONE),
+            MenuOutcome::Pending
+        );
+        assert_eq!(m.selected(), 1);
+        assert_eq!(
+            m.handle_key(&KeyCode::Enter, NONE),
+            MenuOutcome::Pick(MenuChoice::CustomCommand(1))
+        );
+        assert_eq!(m.handle_key(&KeyCode::Char('q'), NONE), MenuOutcome::Cancel);
+    }
+
+    /// A list taller than the layer scrolls so the selected row is painted:
+    /// before, rows past the layer height were never drawn, so j walked the
+    /// cursor onto invisible rows and Enter picked an unseen item.
+    #[test]
+    fn render_scrolls_to_keep_the_selected_row_visible() {
+        let names: Vec<String> = (0..20).map(|n| format!("zone-{n:02}")).collect();
+        let mut m = zone_pick_menu(&names, None);
+        for _ in 0..19 {
+            m.handle_key(&KeyCode::Char('j'), NONE);
+        }
+        assert_eq!(m.selected(), 19);
+        let mut surface = Surface::new(60, 10);
+        m.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 60,
+                rows: 10,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains("❯ zone-19"), "{rendered}");
+        assert!(!rendered.contains("zone-00"), "{rendered}");
+    }
+
+    /// Wide (CJK/emoji) labels are sized by terminal cells, not chars, so the
+    /// menu is wide enough to show the whole label next to its note.
+    #[test]
+    fn content_cols_counts_wide_label_cells() {
+        let m = branch_menu("功能分支功能分支", false);
+        let row = m
+            .items()
+            .iter()
+            .map(|it| {
+                2 + it.key.map_or(0, |_| 4)
+                    + thegn_core::ui_text::text_cells(&it.label)
+                    + it.note.as_ref().map_or(0, |n| 2 + n.chars().count())
+            })
+            .max()
+            .unwrap();
+        assert!(m.content_cols() >= row, "{} < {row}", m.content_cols());
     }
 
     #[test]
