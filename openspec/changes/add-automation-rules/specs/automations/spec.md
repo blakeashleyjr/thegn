@@ -75,8 +75,10 @@ origin-tagged `automation_failed` notification.
 `automations.list` SHALL report trusted rules, active/inert state, action, and
 recent outcome. `automations.test` SHALL evaluate one named rule against a
 typed JSON fixture with injected time, returning decisions while opening no
-runtime/store and executing no action. Both SHALL be capability-catalog entries
-projected to CLI, HTTP, gRPC, and MCP with their declared scopes.
+runtime/store and executing no action. A CLI fixture file larger than 64 KiB
+SHALL be refused before parsing rather than read without bound. Both SHALL be
+capability-catalog entries projected to CLI, HTTP, gRPC, and MCP with their
+declared scopes.
 
 #### Scenario: Test never executes
 

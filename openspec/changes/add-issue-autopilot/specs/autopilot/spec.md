@@ -150,6 +150,13 @@ disabled.
 - **THEN** every recorded run is reported with its issue, state, worktree,
   branch, attempt count, and pull request number when one exists
 
+#### Scenario: Ambiguous repository paths fail closed
+
+- **WHEN** a repository root is not valid UTF-8 or contains U+FFFD
+- **THEN** status, pickup admission, pipeline conflict checks, and workspace
+  forgetting refuse the root before reading or writing repository-keyed
+  journal rows, avoiding ambiguous legacy lossy keys
+
 #### Scenario: Stop halts, retry resumes deliberately
 
 - **WHEN** a user stops a working run and later retries it

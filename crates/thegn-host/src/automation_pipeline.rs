@@ -246,8 +246,12 @@ pub(crate) fn autopilot_owns(
 ) -> Result<bool> {
     use thegn_core::store::{AutopilotStore, WorkspaceStore};
     for ws in db.workspaces()?.into_iter().filter(|w| w.kind == "repo") {
+        let Some(repo_key) = crate::autopilot_driver::autopilot_repo_key(Path::new(&ws.repo_path))
+        else {
+            anyhow::bail!("pipeline.start refused: repository path has an ambiguous autopilot key");
+        };
         if db
-            .list_autopilot_runs(&ws.repo_path, 1_000)?
+            .list_autopilot_runs(&repo_key, 1_000)?
             .iter()
             .any(|run| autopilot_run_matches(run, key))
         {
@@ -646,6 +650,22 @@ fn floor_refusal(gate: crate::agent_run::AgentDispatch) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autopilot_ownership_rejects_ambiguous_workspace_keys() {
+        use thegn_core::autopilot::AutopilotIssueKey;
+        use thegn_core::store::WorkspaceStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo/with-\u{fffd}", "broken", "repo")
+            .unwrap();
+        let error = autopilot_owns(
+            &db,
+            &AutopilotIssueKey::new("linear", "work", "THE-1"),
+        )
+        .expect_err("pipeline admission must not read an ambiguous legacy journal key");
+        assert!(error.to_string().contains("ambiguous autopilot key"));
+    }
 
     #[test]
     fn pipeline_start_creates_new_lane_with_the_stage_exec_env() {

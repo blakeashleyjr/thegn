@@ -21,6 +21,15 @@ fn group(name: &str, worktree: &str) -> TabGroupRow {
     }
 }
 
+#[test]
+fn workspace_forget_refuses_ambiguous_autopilot_repository_keys() {
+    let db = Db::open_memory().unwrap();
+    let error = db
+        .forget_autopilot_open("/repo/with-\u{fffd}")
+        .expect_err("replacement character may alias a legacy lossy repository key");
+    assert!(error.to_string().contains("ambiguous repository path"));
+}
+
 fn tab(name: &str) -> GroupTabRow {
     GroupTabRow {
         group_name: name.into(),
