@@ -66,12 +66,9 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             action: cmd::wt::Action::List(_),
         }
         | Command::List { .. } => StateReadOnly,
-        Command::Mcp {
-            action: cmd::mcp::Action::Serve {
-                scopes: Some(scopes),
-                ..
-            },
-        } if mcp_flag_is_read_only(scopes) => StateReadOnly,
+        // MCP's effective scope depends on configuration ceilings as well as
+        // the flag. Without config, stay conservative; `classify_with_config`
+        // handles read-only serve after resolving the effective grant.
         Command::Mcp {
             action: cmd::mcp::Action::Serve { .. },
         } => Configured,
@@ -182,21 +179,6 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::SpriteExec { .. }
         | Command::VercelExec { .. } => Configured,
     }
-}
-
-fn mcp_flag_is_read_only(scopes: &[String]) -> bool {
-    use thegn_core::control::{Scope, ScopeSet};
-
-    let parsed = ScopeSet::parse(&scopes.join(","));
-    ![
-        Scope::Write,
-        Scope::Git,
-        Scope::MergeAdd,
-        Scope::Exec,
-        Scope::Admin,
-    ]
-    .into_iter()
-    .any(|scope| parsed.contains(scope))
 }
 
 pub(crate) fn dispatch_static(

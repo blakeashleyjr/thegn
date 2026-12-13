@@ -103,7 +103,8 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Mcp { .. }, ["mcp", "list"]);
     assert_eq!(
         classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
-        CommandIntent::StateReadOnly
+        CommandIntent::Configured,
+        "without configuration, the flag alone cannot establish the effective ceiling"
     );
     assert_eq!(
         classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
@@ -151,6 +152,19 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
             "default",
         ),
         CommandIntent::Configured
+    );
+    let mut write_ceiling = thegn_core::config::Config::default();
+    write_ceiling.mcp.serve.scopes = Some(vec!["read".to_string(), "write".to_string()]);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read"])
+                .command
+                .as_ref(),
+            &write_ceiling,
+            "default",
+        ),
+        CommandIntent::StateReadOnly,
+        "the effective grant is read-only after the flag narrows the configured ceiling"
     );
     case!(Command::Agent { .. }, ["agent", "list"]);
     case!(Command::Skills { .. }, ["skills", "list"]);
