@@ -242,7 +242,9 @@ the warning is kept off JSON stdout.
 broker without printing secret values. `rm` reports the keyring and file
 outcomes and exits nonzero if keyring removal fails, its outcome is unknown, or
 file removal fails; retry once the keyring responds when its outcome is unknown.
-A timed-out keyring write never falls back to the file store. `audit` shows
+A `set` trims surrounding whitespace and refuses a blank token; managed file
+writes are limited to 64 KiB so the returned reference can be resolved. A
+timed-out keyring write never falls back to the file store. `audit` shows
 managed SSH fingerprints in OpenSSH `SHA256:` form and labels older stored
 forms "legacy, unverified" (`fingerprint_verified` in `--json`).
 Only one `thegn secret ssh rotate` runs per key at a time; a second is refused
