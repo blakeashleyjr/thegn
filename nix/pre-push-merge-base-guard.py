@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Refuse branch pushes that have no history in common with origin/main.
 
-When run directly as a Git pre-push hook, all updates arrive on stdin. prek
-consumes that protocol before invoking configured hooks and exposes one update
-through PRE_COMMIT_* variables, so that mode can inspect only the exposed ref.
-With no local main ref available (as in a fresh clone), the check is skipped.
+Run as a Git pre-push hook before prek so all updates arrive on stdin. If the
+origin/main comparison ref is unavailable, the named override is required.
 """
 
 from __future__ import annotations
@@ -13,8 +11,8 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping, TextIO
-from typing import NamedTuple
+from collections.abc import Mapping
+from typing import NamedTuple, TextIO
 
 
 OVERRIDE_ENV = "THEGN_ALLOW_UNRELATED_PUSH"
@@ -60,18 +58,13 @@ def git(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def main_ref() -> str | None:
-    for candidate in ("refs/remotes/origin/main", "refs/heads/main"):
-        result = git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
-        if result.returncode == 0:
-            return result.stdout.strip()
-    print("thegn pre-push: cannot find origin/main; skipping merge-base check", file=sys.stderr)
-    return None
+    result = git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}")
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def is_exempt(update: Update) -> bool:
     return (
         bool(ZERO.fullmatch(update.local_sha))
-        or update.local_ref.startswith("refs/tags/")
         or update.remote_ref.startswith("refs/tags/")
     )
 
@@ -102,13 +95,28 @@ def main(stdin: TextIO = sys.stdin, env: Mapping[str, str] = os.environ) -> int:
 
     try:
         updates = collect_updates(stdin.read(), env)
-        base = main_ref()
-        if base is None:
-            return 0
-        offending = []
+        branches = []
         for update in updates:
             if is_exempt(update) or not is_commit(update.local_sha):
                 continue
+            branches.append(update)
+        if not branches:
+            return 0
+
+        base = main_ref()
+        if base is None:
+            for update in branches:
+                ref = update.remote_ref or update.local_ref
+                print(
+                    f"thegn pre-push: refusing {ref}: cannot verify history because "
+                    "origin/main is unavailable.",
+                    file=sys.stderr,
+                )
+            print(f"Set {OVERRIDE_ENV}=1 to push it on purpose.", file=sys.stderr)
+            return 1
+
+        offending = []
+        for update in branches:
             if not has_merge_base(update.local_sha, base):
                 ref = update.remote_ref or update.local_ref
                 offending.append((ref, update.local_sha[:12]))

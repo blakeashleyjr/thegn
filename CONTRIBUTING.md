@@ -77,9 +77,31 @@ Develop thegn in the dev instance (`just live` for a release build, `just devel`
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
 allow` to auto-enter per-cd). The dev shell exposes the generated prek config
-as `THEGN_PRE_COMMIT_CONFIG` but never writes into `.git/hooks`; install the
-generated hooks explicitly with
-`prek install -c "$THEGN_PRE_COMMIT_CONFIG" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push`.
+as `THEGN_PRE_COMMIT_CONFIG` but never writes into `.git/hooks`. Keep a durable
+checkout copy and install the hooks explicitly:
+
+```sh
+cp "$THEGN_PRE_COMMIT_CONFIG" .pre-commit-config.yaml
+test ! -e .git/hooks/pre-push || { echo "review existing pre-push hook first" >&2; exit 1; }
+test ! -e .git/hooks/pre-push.legacy || { echo "review existing pre-push.legacy first" >&2; exit 1; }
+cat > .git/hooks/pre-push <<'EOF'
+#!/bin/sh
+# thegn THE-3201 pre-push guard
+exec python3 nix/pre-push-merge-base-guard.py
+EOF
+chmod +x .git/hooks/pre-push
+prek install -c "$PWD/.pre-commit-config.yaml" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push
+```
+
+The guard is installed first so `prek install` migrates it to
+`.git/hooks/pre-push.legacy`; it receives Git's complete ref-update stream
+before prek selects refs for configured gates. Before setup, inspect existing
+`.git/hooks/pre-push` and `.git/hooks/pre-push.legacy` entries. If the legacy
+entry is the known Thegn guard from a prior setup (its contents are exactly the
+three lines above), remove only that file with
+`rm -- .git/hooks/pre-push.legacy` before reinstalling. Preserve every other
+legacy hook; stop and review it before retrying setup. Do not overwrite an
+existing direct pre-push hook: review and compose it with the guard first.
 A bare clone without that step has no local gates, so checks run when you push
 into CI. The dev shell does not install a `post-checkout` hook: checkout and
 worktree creation never execute scripts from the selected branch. Linked

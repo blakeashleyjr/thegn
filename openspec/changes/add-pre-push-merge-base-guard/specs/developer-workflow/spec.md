@@ -4,10 +4,10 @@
 
 The pre-push gate SHALL refuse each pushed branch ref whose commit has no merge
 base with `origin/main`. It SHALL name every refused ref and explain how to set
-`THEGN_ALLOW_UNRELATED_PUSH=1` for a deliberate push. Tags and branch deletions
-SHALL be unaffected. When neither `origin/main` nor local `main` resolves to a
-commit, the gate SHALL warn and allow the push. Entering the development shell
-MUST NOT write to `.git/hooks`.
+`THEGN_ALLOW_UNRELATED_PUSH=1` for a deliberate push. If `origin/main` is
+unavailable, the gate SHALL refuse branch updates unless the named override is
+set. Tags and branch deletions SHALL be unaffected by the baseline check.
+Entering the development shell MUST NOT write to `.git/hooks`.
 
 #### Scenario: An orphan-history branch is refused
 
@@ -23,6 +23,11 @@ MUST NOT write to `.git/hooks`.
 
 - **WHEN** a tag is pushed or a branch is deleted
 - **THEN** the hook allows the update without a merge-base refusal
+
+#### Scenario: The comparison baseline is missing
+
+- **WHEN** a branch is pushed without a resolvable `origin/main`
+- **THEN** the hook refuses it and names the override
 
 #### Scenario: An explicit override permits unrelated history
 

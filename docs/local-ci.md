@@ -30,10 +30,30 @@ the appropriate boundary.
 ## Checkout hooks and linked worktrees
 
 The dev shell exposes the generated config as `THEGN_PRE_COMMIT_CONFIG` but
-never writes into `.git/hooks`; run `prek install -c "$THEGN_PRE_COMMIT_CONFIG"
---hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push` to
-install those gates explicitly. It
-does not install a `post-checkout` hook or run a healer after checkout/worktree
+never writes into `.git/hooks`. Copy it into the checkout so the persistent
+prek shim does not point into a collectable Nix store path, install the
+checkout-relative guard first, then install the generated gates:
+
+```sh
+cp "$THEGN_PRE_COMMIT_CONFIG" .pre-commit-config.yaml
+test ! -e .git/hooks/pre-push || { echo "review existing pre-push hook first" >&2; exit 1; }
+test ! -e .git/hooks/pre-push.legacy || { echo "review existing pre-push.legacy first" >&2; exit 1; }
+cat > .git/hooks/pre-push <<'EOF'
+#!/bin/sh
+# thegn THE-3201 pre-push guard
+exec python3 nix/pre-push-merge-base-guard.py
+EOF
+chmod +x .git/hooks/pre-push
+prek install -c "$PWD/.pre-commit-config.yaml" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push
+```
+
+`prek install` migrates this direct guard to `pre-push.legacy`, which runs with
+Git's complete update stream before prek selects refs for configured gates.
+For a prior setup, remove `.git/hooks/pre-push.legacy` only after confirming it
+contains exactly the three lines above; preserve every other legacy hook and
+review existing direct hooks before composing them with the guard. The shell
+does not install the guard or write into `.git/hooks`. It does not install a
+`post-checkout` hook or run a healer after checkout/worktree
 creation. Git checkout and `git worktree
 add` therefore do not execute files selected by the branch being entered.
 

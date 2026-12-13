@@ -7,14 +7,15 @@ history with `origin/main`. Pushing it can publish many unrelated lanes.
 
 ## What changes
 
-The pre-push gate checks branch updates for a merge base with the local
-`origin/main` commit and refuses unrelated history. Tags and deletions remain
-available, and `THEGN_ALLOW_UNRELATED_PUSH=1` provides an explicit override.
-The guard is a git-hooks.nix hook whose script is resolved from the checkout at
-runtime. Entering the development shell does not write into `.git/hooks`.
+The pre-push guard checks branch updates for a merge base with `origin/main`
+and refuses unrelated history. If `origin/main` is unavailable, it refuses
+branch updates unless `THEGN_ALLOW_UNRELATED_PUSH=1` is set. Tags and deletions
+remain available. Install the checkout-relative guard as Git's legacy pre-push
+hook before installing the generated prek gates; this gives it the full update
+stream before prek selects refs. Entering the development shell does not write
+into `.git/hooks`.
 
 ## Non-goals
 
 - Refusing tag pushes or branch deletions.
-- Blocking pushes when neither `origin/main` nor local `main` is available.
 - Changing the repository's commit or merge policy.

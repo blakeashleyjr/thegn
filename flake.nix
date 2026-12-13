@@ -480,19 +480,6 @@
             # `just lint` / CI run plain `cargo clippy`, so match them.
             settings.offline = false;
           };
-          # Branches with unrelated history can publish many unrelated lanes.
-          # Tags and deletions are exempt; THEGN_ALLOW_UNRELATED_PUSH=1 is the
-          # deliberate override. prek exposes only one push ref to a hook.
-          no-unrelated-push = {
-            enable = true;
-            name = "refuse refs with no merge base with origin/main";
-            entry = "python3 nix/pre-push-merge-base-guard.py";
-            language = "system";
-            pass_filenames = false;
-            always_run = true;
-            stages = ["pre-push"];
-            before = ["clippy" "cargo-test" "smoke" "treefmt"];
-          };
           shellcheck.enable = true;
           yamllint.enable = true;
 
@@ -580,7 +567,6 @@
           # Mirrors the PREK_ALLOW_NO_CONFIG injected into thegn sandboxes
           # (crates/thegn-core/src/sandbox.rs).
           export PREK_ALLOW_NO_CONFIG=1
-          export THEGN_PRE_COMMIT_CONFIG="${preCommit.configFile}"
 
           # Do not install or invoke a checkout hook. Report an old exact legacy
           # installation only through immutable trusted code; cleanup is an
@@ -595,6 +581,7 @@
       # CARGO_BUILD_JOBS headroom, pinned yazi, OpenSpec seeding). Used by BOTH the
       # full `default` shell and the trimmed `sprite-full` shell so they never drift.
       devShellHook = ''
+        export THEGN_PRE_COMMIT_CONFIG="${preCommit.config.configFile}"
         # NOTE: this puts the DEBUG build on PATH, while `just live` runs a
         # release build of the dev instance. The two age independently and both print the same
         # `thegn --version` (the crate version rarely moves), so "I rebuilt it"

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -18,7 +17,11 @@ GUARD = ROOT / "nix/pre-push-merge-base-guard.py"
 
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_") and key != "THEGN_ALLOW_UNRELATED_PUSH"
+    }
     env.update(
         {
             "HOME": "/tmp/the3201-home",
@@ -53,6 +56,11 @@ def run(
 
 def git(*args: str, cwd: Path, env: dict[str, str]) -> str:
     return run("git", *args, cwd=cwd, env=env).stdout.strip()
+
+
+def hook_metadata(path: Path) -> tuple[int, int, int, int, int]:
+    entry = os.lstat(path)
+    return (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
 
 
 class PrePushGuardTest(unittest.TestCase):
@@ -93,8 +101,14 @@ class PrePushGuardTest(unittest.TestCase):
     def install_direct_hook(self) -> None:
         hooks = self.work / ".git/hooks"
         hooks.mkdir(exist_ok=True)
+        (self.work / "nix").mkdir()
+        shutil.copy2(GUARD, self.work / "nix/pre-push-merge-base-guard.py")
         hook = hooks / "pre-push"
-        hook.write_text(f"#!/bin/sh\nexec {sys.executable} {GUARD}\n")
+        hook.write_text(
+            "#!/bin/sh\n"
+            "# thegn THE-3201 pre-push guard\n"
+            "exec python3 nix/pre-push-merge-base-guard.py\n"
+        )
         hook.chmod(0o755)
 
     def make_orphan(self, name: str) -> str:
@@ -115,8 +129,9 @@ class PrePushGuardTest(unittest.TestCase):
         self.make_orphan("old")
         result = run("git", "push", "origin", "old", cwd=self.work, env=self.env, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("refs/heads/old", result.stderr)
-        self.assertIn("THEGN_ALLOW_UNRELATED_PUSH", result.stderr)
+        output = result.stdout + result.stderr
+        self.assertIn("refs/heads/old", output)
+        self.assertIn("THEGN_ALLOW_UNRELATED_PUSH", output)
         self.assertFalse(self.push_remote_ref_exists("refs/heads/old"))
 
     def test_guard_parser_self_test(self) -> None:
@@ -168,13 +183,40 @@ class PrePushGuardTest(unittest.TestCase):
         run("git", "push", "origin", ":good", cwd=self.work, env=self.env)
         self.assertFalse(self.push_remote_ref_exists("refs/heads/good"))
 
-    def test_missing_main_ref_allows(self) -> None:
-        self.make_orphan("old")
+    def test_missing_origin_main_requires_override(self) -> None:
+        orphan_sha = self.make_orphan("old")
         git("update-ref", "-d", "refs/remotes/origin/main", cwd=self.work, env=self.env)
-        git("update-ref", "-d", "refs/heads/main", cwd=self.work, env=self.env)
-        result = run("git", "push", "origin", "old", cwd=self.work, env=self.env)
-        self.assertIn("cannot find origin/main", result.stderr)
-        self.assertTrue(self.push_remote_ref_exists("refs/heads/old"))
+        git("tag", "orphan-tag", orphan_sha, cwd=self.work, env=self.env)
+        run("git", "push", "origin", "orphan-tag", cwd=self.work, env=self.env)
+        git("checkout", "-b", "good", "main", cwd=self.work, env=self.env)
+        run("git", "push", "origin", "good", cwd=self.work, env=self.env)
+        run("git", "push", "origin", ":refs/heads/good", cwd=self.work, env=self.env)
+        result = run("git", "push", "origin", "old", cwd=self.work, env=self.env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot verify history", result.stderr)
+        self.assertIn("THEGN_ALLOW_UNRELATED_PUSH", result.stderr)
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/old"))
+
+    def test_divergent_local_main_does_not_replace_origin_main(self) -> None:
+        orphan_sha = self.make_orphan("old")
+        git("update-ref", "refs/heads/main", orphan_sha, cwd=self.work, env=self.env)
+        result = run("git", "push", "origin", "old", cwd=self.work, env=self.env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refs/heads/old", result.stderr)
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/old"))
+
+    def test_tagged_orphan_renamed_as_branch_is_refused(self) -> None:
+        orphan_sha = self.make_orphan("old")
+        git("tag", "old-tag", orphan_sha, cwd=self.work, env=self.env)
+        run("git", "push", "origin", "old-tag", cwd=self.work, env=self.env)
+        result = run(
+            "git", "push", "origin", "refs/tags/old-tag:refs/heads/old",
+            cwd=self.work, env=self.env, check=False
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refs/heads/old", result.stderr)
+        self.assertTrue(self.push_remote_ref_exists("refs/tags/old-tag"))
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/old"))
 
     def test_prek_env_mode(self) -> None:
         orphan_sha = self.make_orphan("old")
@@ -198,60 +240,94 @@ class PrePushGuardTest(unittest.TestCase):
         prek = shutil.which("prek")
         if prek is None:
             self.skipTest("prek is not available in this environment")
+        source_config = os.environ.get("THEGN_PRE_COMMIT_CONFIG")
+        if not source_config or not Path(source_config).is_file():
+            self.skipTest("run in the development shell to exercise its generated hook config")
         config = self.work / ".pre-commit-config.yaml"
-        config.write_text(
-            "repos:\n"
-            "  - repo: local\n"
-            "    hooks:\n"
-            "      - id: guard\n"
-            "        name: merge base guard\n"
-            f"        entry: {sys.executable} {GUARD}\n"
-            "        language: system\n"
-            "        pass_filenames: false\n"
-            "        always_run: true\n"
-            "        stages: [pre-push]\n"
+        shutil.copyfile(source_config, config)
+        run(
+            prek, "install", "-c", str(config), "-t", "pre-push",
+            cwd=self.work, env=self.env
         )
-        run(prek, "install", "-c", str(config), "-t", "pre-push", cwd=self.work, env=self.env)
-        self.make_orphan("old")
-        refused = run("git", "push", "origin", "old", cwd=self.work, env=self.env, check=False)
+        migrated = self.work / ".git/hooks/pre-push.legacy"
+        self.assertTrue(migrated.is_file())
+        self.assertIn("thegn THE-3201 pre-push guard", migrated.read_text())
+        orphan_sha = self.make_orphan("old")
+        refused = run(
+            "git", "push", "origin", "old", cwd=self.work,
+            env=clean_env({**self.env, "SKIP": "clippy,cargo-test,smoke,treefmt"}),
+            check=False
+        )
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("refs/heads/old", refused.stderr)
+        self.assertIn("refs/heads/old", refused.stdout + refused.stderr)
 
-        # Pin the pre-commit-compatible environment that prek exposes for a
-        # multi-ref push. This guards the script's documented one-ref fallback.
-        recorder = self.root / "record_prek_env.py"
-        records = self.root / "prek-env.jsonl"
-        recorder.write_text(
-            "import json, os\n"
-            f"with open({str(records)!r}, 'a', encoding='utf-8') as output:\n"
-            "    json.dump({key: os.environ.get(key) for key in ("
-            "'PRE_COMMIT_LOCAL_BRANCH', 'PRE_COMMIT_TO_REF', 'PRE_COMMIT_REMOTE_BRANCH')}, output)\n"
-            "    output.write('\\n')\n"
+        git("tag", "old-tag", orphan_sha, cwd=self.work, env=self.env)
+        tag_push = run(
+            "git", "push", "origin", "old-tag", cwd=self.work,
+            env=clean_env({**self.env, "SKIP": "clippy,cargo-test,smoke,treefmt"}),
+            check=False
         )
-        config.write_text(
-            "repos:\n"
-            "  - repo: local\n"
-            "    hooks:\n"
-            "      - id: env-recorder\n"
-            "        name: record prek push refs\n"
-            f"        entry: {sys.executable} {recorder}\n"
-            "        language: system\n"
-            "        pass_filenames: false\n"
-            "        always_run: true\n"
-            "        stages: [pre-push]\n"
+        self.assertEqual(tag_push.returncode, 0, tag_push.stdout + tag_push.stderr)
+        renamed = run(
+            "git", "push", "origin", "refs/tags/old-tag:refs/heads/from-old-tag",
+            cwd=self.work,
+            env=clean_env({**self.env, "SKIP": "clippy,cargo-test,smoke,treefmt"}),
+            check=False
         )
-        run(prek, "install", "-c", str(config), "-t", "pre-push", cwd=self.work, env=self.env)
-        for branch in ("good", "good2"):
-            git("checkout", "-b", branch, "main", cwd=self.work, env=self.env)
-            (self.work / f"{branch}.txt").write_text("related\n")
-            self.commit(f"{branch} change")
-        run("git", "push", "origin", "good", "good2", cwd=self.work, env=self.env)
-        observed = [json.loads(line) for line in records.read_text().splitlines()]
-        self.assertEqual(len(observed), 1)
-        self.assertIn(observed[0]["PRE_COMMIT_TO_REF"], {
-            git("rev-parse", "good", cwd=self.work, env=self.env),
-            git("rev-parse", "good2", cwd=self.work, env=self.env),
-        })
+        self.assertNotEqual(renamed.returncode, 0)
+        self.assertIn("refs/heads/from-old-tag", renamed.stdout + renamed.stderr)
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/from-old-tag"))
+
+        self.make_orphan("old2")
+        git("checkout", "-b", "good", "main", cwd=self.work, env=self.env)
+        (self.work / "good.txt").write_text("related\n")
+        self.commit("good change")
+        mixed = run(
+            "git", "push", "origin", "old", "old2", "good", cwd=self.work,
+            env=clean_env({**self.env, "SKIP": "clippy,cargo-test,smoke,treefmt"}),
+            check=False
+        )
+        self.assertNotEqual(mixed.returncode, 0)
+        self.assertIn("refs/heads/old", mixed.stdout + mixed.stderr)
+        self.assertIn("refs/heads/old2", mixed.stdout + mixed.stderr)
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/old"))
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/old2"))
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/good"))
+        normal = run(
+            "git", "push", "origin", "good", cwd=self.work,
+            env=clean_env({**self.env, "SKIP": "clippy,cargo-test,smoke,treefmt"}),
+            check=False
+        )
+        self.assertEqual(normal.returncode, 0, normal.stdout + normal.stderr)
+        self.assertTrue(self.push_remote_ref_exists("refs/heads/good"))
+
+    def test_composed_dev_shell_entry_preserves_existing_hook(self) -> None:
+        nix = shutil.which("nix")
+        if nix is None:
+            self.skipTest("nix is not available; this fixture runs on the Linux VM")
+        hooks = self.work / ".git/hooks"
+        sentinel_hook = hooks / "pre-existing-foreign-hook"
+        sentinel_hook.write_text("#!/bin/sh\nexit 0\n")
+        sentinel_hook.chmod(0o755)
+        before = (
+            hook_metadata(hooks),
+            {path.name: hook_metadata(path) for path in hooks.iterdir()},
+        )
+        result = subprocess.run(
+            [nix, "develop", str(ROOT), "--command", "sh", "-c", "true"],
+            cwd=self.work,
+            env=self.env,
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = (
+            hook_metadata(hooks),
+            {path.name: hook_metadata(path) for path in hooks.iterdir()},
+        )
+        self.assertEqual(after, before)
 
 
 class ShellHookTest(unittest.TestCase):
@@ -264,7 +340,7 @@ class ShellHookTest(unittest.TestCase):
         self.assertIn("preCommit.shellHook", shell_hook)
         self.assertNotIn(".git/hooks", shell_hook)
         self.assertNotIn(".git/hooks", dev_shell_body)
-        self.assertIn("entry = \"python3 nix/pre-push-merge-base-guard.py\";", precommit)
+        self.assertNotIn("no-unrelated-push", precommit)
 
         with tempfile.TemporaryDirectory(prefix="the3201-shell-hook-") as temporary:
             repo = Path(temporary)
@@ -275,7 +351,6 @@ class ShellHookTest(unittest.TestCase):
             before = {path.name: path.read_bytes() for path in hooks.iterdir()}
             source = flake.split("      hookExtras = ''\n", 1)[1].split("\n      '';", 1)[0]
             source = source.replace("${pkgs.python3}/bin/python3", sys.executable)
-            source = source.replace("${preCommit.configFile}", str(repo / "pre-commit-config.json"))
             source = source.replace(
                 "${./nix/detect-legacy-post-checkout.py}",
                 str(ROOT / "nix/detect-legacy-post-checkout.py"),
