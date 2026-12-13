@@ -47,7 +47,10 @@ the cap is hit).
 Each match snapshots the line it sat on. When you apply, every file is re-read
 and any match whose line **changed since the scan** is skipped and reported
 (never clobbered) — so a concurrent agent edit can't be lost. Writes are
-atomic (temp-then-rename, permissions preserved); a read-only file is reported
+atomic (temp-then-rename, permissions preserved). A match reached through a
+symlink inside the worktree edits the file the link points at and leaves the
+link in place; a link that resolves out of the worktree or into `.git/` is
+refused before it is read. A read-only file is reported
 per-file and the rest of the batch still applies. Deselected matches are left
 byte-identical.
 
