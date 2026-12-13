@@ -289,12 +289,27 @@ fn num(n: Option<u32>) -> String {
     }
 }
 
+/// Display form of one diff body line, clipped to `max` chars: a CRLF file's
+/// trailing `\r` (kept by `parse_patch` for apply fidelity) is dropped and
+/// tabs expand to four spaces like the preview pane, so neither reaches the
+/// seg layer's control-character sanitizer as a replacement glyph.
 fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        s.chars().take(max).collect()
+    let s = s.strip_suffix('\r').unwrap_or(s);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let (piece, w) = if ch == '\t' { ("    ", 4) } else { ("", 1) };
+        if used + w > max {
+            break;
+        }
+        if piece.is_empty() {
+            out.push(ch);
+        } else {
+            out.push_str(piece);
+        }
+        used += w;
     }
+    out
 }
 
 /// Render the doc as panel rows: `±` gutter (green/red), dim old/new line
@@ -730,6 +745,47 @@ mod tests {
         );
         assert_eq!(rows[2].bg, Some(Tok::Sel(Hue::Blue, 10)));
         assert_eq!(rows[3].bg, None);
+    }
+
+    /// Tab-indented (Makefile, Go) and CRLF files must render their bodies as
+    /// text: a raw `\t` or trailing `\r` reaching the seg layer becomes a
+    /// U+FFFD replacement glyph on every such line.
+    #[test]
+    fn rows_expand_tabs_and_drop_crlf_carriage_returns() {
+        let doc = build(
+            "Makefile",
+            &diff(&[
+                "diff --git a/Makefile b/Makefile",
+                "--- a/Makefile",
+                "+++ b/Makefile",
+                "@@ -1,2 +1,2 @@",
+                " all:\r",
+                "-\tcc -o a a.c\r",
+                "+\tcc -O2 -o a a.c\r",
+            ]),
+        );
+        let (rows, _) = rows(
+            &doc,
+            &RenderOpts {
+                cursor: 1,
+                sel: None,
+                marks: None,
+                focused: true,
+                cols: 80,
+            },
+        );
+        for row in &rows[1..] {
+            let t = text(row);
+            assert!(!t.contains('\u{FFFD}'), "replacement glyph in {t:?}");
+        }
+        assert!(
+            text(&rows[3]).ends_with("+     cc -O2 -o a a.c"),
+            "{:?}",
+            text(&rows[3])
+        );
+        assert!(text(&rows[1]).ends_with("all:"), "{:?}", text(&rows[1]));
+        // The parse itself keeps the raw bytes for the apply path.
+        assert_eq!(doc.lines[3].text, "\tcc -O2 -o a a.c\r");
     }
 
     #[test]
