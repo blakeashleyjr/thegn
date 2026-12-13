@@ -918,18 +918,18 @@ a process exit.
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
 
-### Requirement: A headless resume never falls back to the interactive form
+### Requirement: A blank-prompt headless resume is refused
 
-A resume launched headless SHALL use the harness's non-interactive resume form
-(`Harness::headless_resume_template`) with the prompt inside it, so the worker
-exits when done and never waits on input. When that form exists but the
-prompt is empty or whitespace, the launch MUST be refused with an error naming
-the headless resume — never resolved to the interactive resume form, which
-would leave a session meant to run unattended waiting on input forever.
+An explicit resume launched headless with an empty or whitespace prompt MUST
+be refused with an error naming the headless resume, regardless of whether its
+harness provides a non-interactive resume form. It MUST NOT resolve to an
+interactive resume command, which could leave a session meant to run unattended
+waiting on input forever. For harnesses that provide a non-interactive resume
+form (`Harness::headless_resume_template`), a headless resume with a nonblank
+prompt SHALL use that form with the prompt inside it.
 
 #### Scenario: Headless resume without a prompt is refused
 
 - **WHEN** an agent launch carries `resume` with a valid session id,
-  `headless: true` and an empty prompt, for a harness with a non-interactive
-  resume form
+  `headless: true` and an empty or whitespace prompt
 - **THEN** the launch is refused and no interactive resume command is rendered

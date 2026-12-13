@@ -732,18 +732,18 @@ fn command_for_with(
         }
         let harness = harness_for_agent_stage(cfg, agent, stage)
             .with_context(|| format!("unknown agent `{agent}` — cannot resume"))?;
-        // A headless resume (an autonomous retry) uses the harness's
-        // non-interactive form so the worker exits when done and never waits on
-        // a permission prompt; the prompt rides inside the template. Without a
-        // prompt there is nothing to hand the non-interactive form, and falling
-        // back to the interactive resume would park a session meant to run
-        // unattended on an input prompt forever — refuse instead.
+        // A blank explicit headless resume must not fall back to an interactive
+        // command, including for harnesses without a non-interactive resume
+        // template. Such a command could wait on input forever.
+        if headless && prompt.trim().is_empty() {
+            bail!(
+                "a headless resume of agent `{agent}` needs a prompt: pass one, or resume interactively"
+            );
+        }
+        // Harnesses with a non-interactive resume form carry the prompt inside
+        // the template so the worker exits when done instead of waiting on a
+        // permission prompt.
         if headless && let Some(template) = harness.headless_resume_template(id) {
-            if prompt.trim().is_empty() {
-                bail!(
-                    "a headless resume of agent `{agent}` needs a prompt: pass one, or resume interactively"
-                );
-            }
             let cmd = thegn_core::agent_task::substitute_command(
                 &template,
                 prompt,
@@ -1732,6 +1732,13 @@ mod tests {
                 err.to_string().contains("headless resume"),
                 "names the refusal: {err}"
             );
+
+            let err = command_for(&cfg(), "codex", prompt, true, Some("sess-1"), false, None)
+                .expect_err("a blank headless resume without a template must not resolve");
+            assert!(
+                err.to_string().contains("headless resume"),
+                "names the refusal: {err}"
+            );
         }
         // The interactive resume with no prompt is still the plain resume form.
         let interactive = command_for(&cfg(), "claude", "", false, Some("sess-1"), false, None)
@@ -1740,6 +1747,9 @@ mod tests {
             interactive.starts_with("claude --resume "),
             "got {interactive}"
         );
+        let interactive = command_for(&cfg(), "codex", "", false, Some("sess-1"), false, None)
+            .expect("resolves");
+        assert_eq!(interactive, "codex resume sess-1");
     }
 
     /// A headless resume (the autonomous retry) is the non-interactive form
