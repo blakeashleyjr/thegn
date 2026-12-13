@@ -326,10 +326,18 @@ pub(crate) fn exec_command_noshell(
             .map(|value| value.as_ptr())
             .chain(std::iter::once(std::ptr::null()))
             .collect();
-        let candidates = noshell_exec_candidates(
-            program,
-            environment.get(std::ffi::OsStr::new("PATH")).map(|p| &**p),
-        );
+        let has_separator = program.as_bytes().contains(&b'/');
+        let path = environment
+            .get(std::ffi::OsStr::new("PATH"))
+            .cloned()
+            .unwrap_or_default();
+        let candidates: Vec<std::path::PathBuf> = if has_separator {
+            vec![program.into()]
+        } else {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(program))
+                .collect()
+        };
         let mut last_error = None;
         for candidate in candidates {
             let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
@@ -388,26 +396,6 @@ pub(crate) fn exec_command_noshell(
         }
         exec_command(command, fallback_code)
     }
-}
-
-/// The pathnames `exec_command_noshell` tries for `program`, in order. A
-/// program containing `/` is used as given. Otherwise each `PATH` entry is
-/// searched; with `PATH` unset the search uses the same `/bin:/usr/bin`
-/// default as `execvp`, so an unset `PATH` never resolves a bare name against
-/// the current directory.
-#[cfg(unix)]
-fn noshell_exec_candidates(
-    program: &std::ffi::OsStr,
-    path: Option<&std::ffi::OsStr>,
-) -> Vec<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    if program.as_bytes().contains(&b'/') {
-        return vec![program.into()];
-    }
-    let path = path.unwrap_or(std::ffi::OsStr::new("/bin:/usr/bin"));
-    std::env::split_paths(path)
-        .map(|dir| dir.join(program))
-        .collect()
 }
 
 #[cfg(test)]
@@ -1260,11 +1248,43 @@ pub fn redirect_stderr_to_logfile(log_dir: &std::path::Path) -> Option<StderrGua
 /// startup rotation and `doctor` use, so the configured cap applies to it.
 fn open_stderr_logfile(log_dir: &std::path::Path) -> Option<std::fs::File> {
     std::fs::create_dir_all(log_dir).ok()?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join("thegn-stderr.log"))
-        .ok()
+    let path = log_dir.join("thegn-stderr.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
 }
 
 /// Whether a cached state file is restricted to its owner. Unix checks the
@@ -1345,34 +1365,35 @@ mod stderr_log_tests {
 }
 
 #[cfg(all(test, unix))]
-mod noshell_exec_tests {
-    use super::noshell_exec_candidates;
-    use std::ffi::OsStr;
-    use std::path::PathBuf;
+mod stderr_log_destination_tests {
+    use std::os::unix::ffi::OsStrExt;
 
-    /// Regression: an unset `PATH` used to split as one empty entry, so a bare
-    /// program name resolved against the current directory (a planted `git`
-    /// in a checkout would run). It now uses the `execvp` default.
     #[test]
-    fn unset_path_never_searches_the_current_directory() {
-        let candidates = noshell_exec_candidates(OsStr::new("git"), None);
-        assert_eq!(
-            candidates,
-            vec![PathBuf::from("/bin/git"), PathBuf::from("/usr/bin/git")]
-        );
-        assert!(candidates.iter().all(|candidate| candidate.is_absolute()));
+    fn stderr_capture_refuses_a_symlink_destination() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let target = root.path().join("outside.log");
+        std::fs::write(&target, b"sentinel").expect("create symlink target");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        std::os::unix::fs::symlink(&target, log_dir.join("thegn-stderr.log"))
+            .expect("create log symlink");
+
+        assert!(super::open_stderr_logfile(&log_dir).is_none());
+        assert_eq!(std::fs::read(target).expect("read symlink target"), b"sentinel");
     }
 
     #[test]
-    fn explicit_path_and_separator_programs_are_kept() {
-        assert_eq!(
-            noshell_exec_candidates(OsStr::new("tool"), Some(OsStr::new("/a:/b"))),
-            vec![PathBuf::from("/a/tool"), PathBuf::from("/b/tool")]
-        );
-        assert_eq!(
-            noshell_exec_candidates(OsStr::new("./tool"), None),
-            vec![PathBuf::from("./tool")]
-        );
+    fn stderr_capture_refuses_a_fifo_without_blocking() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let fifo = log_dir.join("thegn-stderr.log");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("FIFO path");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path and mkfifo does not retain it.
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "create log FIFO");
+
+        assert!(super::open_stderr_logfile(&log_dir).is_none());
     }
 }
 

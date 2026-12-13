@@ -79,6 +79,44 @@ fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
         .is_ok()
 }
 
+fn prepare_stderr_capture(log: &thegn_core::config::LogConfig) -> PathBuf {
+    let log_dir = log.dir_path();
+    thegn_core::log_trace::rotate_if_over(&log_dir.join("thegn-stderr.log"), log.stderr_cap_mb);
+    log_dir
+}
+
+#[cfg(test)]
+mod stderr_capture_startup_tests {
+    #[test]
+    fn startup_rotates_toml_configured_stderr_log_at_its_configured_cap() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let configured_dir = root.path().join("custom-logs");
+        std::fs::create_dir_all(&configured_dir).expect("create configured log directory");
+        let active_log = configured_dir.join("thegn-stderr.log");
+        std::fs::File::create(&active_log)
+            .and_then(|file| file.set_len(1024 * 1024 + 1))
+            .expect("create oversized stderr log");
+
+        let configured_dir_text = configured_dir.to_string_lossy();
+        let source = format!("dir = {configured_dir_text:?}\nstderr_cap_mb = 1\n");
+        let log = toml::from_str::<thegn_core::config::LogConfig>(&source)
+            .expect("TOML-only log configuration");
+        let actual_dir = super::prepare_stderr_capture(&log);
+
+        assert_eq!(actual_dir, configured_dir);
+        assert!(
+            !active_log.exists(),
+            "oversized configured log was not rotated"
+        );
+        assert_eq!(
+            std::fs::metadata(configured_dir.join("thegn-stderr.log.1"))
+                .expect("rotated log")
+                .len(),
+            1024 * 1024 + 1
+        );
+    }
+}
+
 struct ClipboardPasteAdmissionGuard;
 
 impl Drop for ClipboardPasteAdmissionGuard {
@@ -666,18 +704,10 @@ pub async fn main(
     // session; the guard restores it on exit so post-exit errors still print.
     // Bound the otherwise-uncapped stderr capture across restarts: rotate it
     // aside once at startup if it is over the cap, before fd 2 is redirected
-    // into it. Config is not loaded yet here, so the cap comes from the env
-    // overlay / default (`[log] stderr_cap_mb`, default 5 MiB).
-    // The redirect writes into the same directory the rotation inspects.
-    let log_dir = {
-        let logcfg = thegn_core::config::log_config_from_env(&thegn_core::config::ProcessEnv);
-        let log_dir = logcfg.dir_path();
-        thegn_core::log_trace::rotate_if_over(
-            &log_dir.join("thegn-stderr.log"),
-            logcfg.stderr_cap_mb,
-        );
-        log_dir
-    };
+    // into it. Config admission already resolved the TOML and environment
+    // overlay, so rotation and redirection use the same configured log path
+    // and cap as doctor and the support bundle.
+    let log_dir = prepare_stderr_capture(&admitted.config().log);
     let _stderr_guard = crate::platform::redirect_stderr_to_logfile(&log_dir);
     // Hand the panic hook a dup of the ORIGINAL (pre-redirect) stderr so its
     // one-line crash notice reaches the user's terminal even though fd 2 now
