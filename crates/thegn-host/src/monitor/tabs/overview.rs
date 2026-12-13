@@ -269,13 +269,28 @@ impl OverviewModel {
         self.net_ifaces = frame.parts.netdev.ifaces.len();
         self.disk_read_bps = frame.parts.diskstats.aggregate.read_bps;
         self.disk_write_bps = frame.parts.diskstats.aggregate.write_bps;
+        // hwmon values run parallel to the layout's sensors and mix fan RPM,
+        // volts, watts and MHz with temperatures: only temperature inputs may
+        // feed the "hottest" reading.
+        let hwmon_temps = frame
+            .parts
+            .hwmon
+            .layout
+            .as_deref()
+            .into_iter()
+            .flat_map(|layout| layout.sensors.iter().zip(&frame.parts.hwmon.values))
+            .filter(|(sensor, _)| {
+                sensor.kind == thegn_metrics::collect::model::hwmon::SensorKind::Temp
+                    && sensor.role == thegn_metrics::collect::model::hwmon::SensorRole::Input
+            })
+            .filter_map(|(_, reading)| reading.value);
         self.hottest_c = frame
             .parts
             .thermal_zone
             .zones
             .iter()
             .filter_map(|z| z.temp_c)
-            .chain(frame.parts.hwmon.values.iter().filter_map(|v| v.value))
+            .chain(hwmon_temps)
             .reduce(f32::max);
         self.thermal_zones = frame.parts.thermal_zone.zones.len();
         self.battery = frame
@@ -283,7 +298,12 @@ impl OverviewModel {
             .power_supply
             .supplies
             .iter()
-            .find(|s| s.kind == thegn_metrics::collect::model::power_supply::SupplyKind::Battery)
+            // Peripheral (device-scope) batteries such as a wireless mouse are
+            // not the machine's battery; every other power reader skips them.
+            .find(|s| {
+                s.kind == thegn_metrics::collect::model::power_supply::SupplyKind::Battery
+                    && !s.device_scope
+            })
             .map(|s| (s.capacity_pct, s.status));
         self.health.copy_from_slice(&frame.health);
     }
