@@ -102,29 +102,25 @@ pub fn normalize_ext(ext: &str) -> String {
 ///    runtime the first-declared entry still wins, so a bad config degrades
 ///    rather than failing.
 pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
 
     let mut errs = Vec::new();
 
-    // Collect the effective (extension → key) claims in declaration order. A
-    // built-in key with its own `extensions` replaces the built-in set; a
-    // built-in key without `extensions` keeps the built-in set; a non-built-in
-    // key contributes exactly what it declares.
-    let mut claims: Vec<(String, String)> = Vec::new(); // (ext, key), in order
-
-    // Seed with built-ins that the config does not re-declare extensions for.
-    let overridden: HashSet<&str> = servers
+    // Fold entries per key exactly as the runtime registry does
+    // (`thegn_svc::lsp::registry::Registry::build`): built-ins are seeded in
+    // order, a later entry for an existing key replaces that key's extensions
+    // only when it declares some (last non-empty list wins), and a new key is
+    // appended with exactly what it declares. Claims come from the folded
+    // result, so a superseded duplicate's extensions are not counted.
+    let mut folded: Vec<(String, Vec<String>)> = BUILTIN_SERVERS
         .iter()
-        .filter(|s| !s.extensions.is_empty())
-        .map(|s| s.lang.trim())
+        .map(|b| {
+            (
+                b.key.to_string(),
+                b.extensions.iter().map(|e| (*e).to_string()).collect(),
+            )
+        })
         .collect();
-    for b in BUILTIN_SERVERS {
-        if !overridden.contains(b.key) {
-            for e in b.extensions {
-                claims.push(((*e).to_string(), b.key.to_string()));
-            }
-        }
-    }
 
     for s in servers {
         let key = s.lang.trim();
@@ -144,10 +140,18 @@ pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
                  `extensions` (add e.g. `extensions = [\"{key}\"]`)"
             ));
         }
-        for ext in declared {
-            claims.push((ext, key.to_string()));
+        if let Some((_, exts)) = folded.iter_mut().find(|(k, _)| k == key) {
+            if !declared.is_empty() {
+                *exts = declared;
+            }
+        } else {
+            folded.push((key.to_string(), declared));
         }
     }
+
+    let claims = folded
+        .into_iter()
+        .flat_map(|(key, exts)| exts.into_iter().map(move |ext| (ext, key.clone())));
 
     // Rule 2: any extension claimed by two or more distinct keys.
     let mut by_ext: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -303,6 +307,26 @@ mod tests {
             cfg("other", "x", &["rlib"]),
         ]);
         assert!(errs.iter().any(|e| e.contains(".rlib")), "{errs:?}");
+    }
+
+    #[test]
+    fn superseded_duplicate_key_extensions_do_not_collide() {
+        // THE-3391: at runtime the second `foo` replaces the first one's
+        // extensions, so `.x` resolves to `bar` only; validate must agree.
+        let errs = validate_servers(&[
+            cfg("foo", "a", &["x"]),
+            cfg("foo", "a", &["y"]),
+            cfg("bar", "b", &["x"]),
+        ]);
+        assert!(errs.is_empty(), "{errs:?}");
+        // A later duplicate with no extensions keeps the earlier list, so the
+        // collision is still real.
+        let errs = validate_servers(&[
+            cfg("foo", "a", &["x"]),
+            cfg("foo", "a2", &[]),
+            cfg("bar", "b", &["x"]),
+        ]);
+        assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
     }
 
     #[test]

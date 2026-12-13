@@ -84,6 +84,31 @@ of the outer layer color default or ambient NO_COLOR environment variable.
 - **WHEN** a JSON event is emitted through a color-capable outer layer
 - **THEN** it SHALL remain valid JSON without formatter-generated field styling
 
+### Requirement: Text log records cannot forge or lose rows
+
+The plain text log sink SHALL write each event as exactly one physical line,
+escaping embedded carriage returns and newlines (after redaction) so a message
+or field value cannot inject a Brand-shaped row. The log parser SHALL take a
+level from a text line only when the line is Brand-shaped (a leading
+timestamp); any other text line SHALL read as Info. The size-capped file sink
+SHALL NOT rotate while its active file is empty, so a single event larger than
+the cap never displaces a rotated generation.
+
+#### Scenario: Embedded newline in a log message
+
+- **WHEN** an event's message contains a newline followed by a Brand-shaped ERROR line tagged with another worktree
+- **THEN** the text sink SHALL write one line with the newline escaped, and reading it back SHALL yield no ERROR row and no worktree attribution
+
+#### Scenario: Continuation line mentions an error
+
+- **WHEN** a non-timestamped text line such as "the error was retried" is parsed
+- **THEN** its level SHALL be Info
+
+#### Scenario: Oversized event into an empty log file
+
+- **WHEN** the active log file is empty and a single event exceeds the rotation cap
+- **THEN** the event SHALL be appended without rotating, leaving the existing `.1` generation intact
+
 ### Requirement: Persisted diagnostics redact secret-bearing text
 
 Before writing tracing events or audit records to logs, the diagnostic pipeline

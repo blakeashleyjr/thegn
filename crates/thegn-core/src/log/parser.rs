@@ -80,10 +80,17 @@ pub fn parse_log(line: &str) -> ParsedLog {
     let target = is_brand.then(|| parts[2].to_string());
     let (timestamp, level, message) = if parts.len() >= 3 {
         // Use parts[0] as the timestamp when it parses as an ISO instant (the
-        // Brand file format), else fall back to wall-clock now. parts[1] is the
-        // level; parts[2..] (target + message) becomes the message body.
+        // Brand file format), else fall back to wall-clock now. parts[2..]
+        // (target + message) becomes the message body. Only a Brand-shaped
+        // line carries a level in parts[1]; anything else (a continuation line
+        // of a multi-line event, stray output) is Info, so prose such as "the
+        // error was retried" cannot inflate error counts.
         let ts = normalize_text_timestamp(parts[0]).unwrap_or_else(|| Local::now().to_rfc3339());
-        let lvl = LogLevel::parse(parts[1]);
+        let lvl = if is_brand {
+            LogLevel::parse(parts[1])
+        } else {
+            LogLevel::Info
+        };
         (ts, lvl, parts[2..].join(" "))
     } else {
         (Local::now().to_rfc3339(), LogLevel::Info, original.clone())
@@ -284,12 +291,28 @@ mod spec {
 
     #[test]
     fn text_line_non_timestamp_first_token_falls_back_to_now() {
-        // A line whose first token isn't a timestamp still parses (level from
-        // parts[1]) but gets a fresh `now` stamp rather than garbage.
+        // A line whose first token isn't a timestamp still parses but gets a
+        // fresh `now` stamp rather than garbage. It is not Brand-shaped, so its
+        // second word is not trusted as a level (THE-3391): it reads as Info.
         let p = parse_log("nonts WARN some message here");
-        assert_eq!(p.level, LogLevel::Warn);
+        assert_eq!(p.level, LogLevel::Info);
         // now() in local tz — current year, not the token.
         assert!(!p.timestamp.starts_with("nonts"), "{}", p.timestamp);
+    }
+
+    #[test]
+    fn non_brand_continuation_line_is_not_guessed_as_error() {
+        // THE-3391: a continuation line of a multi-line event used to become an
+        // ERROR row because "error" substring-matched its second word.
+        let p = parse_log("the error was retried");
+        assert_eq!(p.level, LogLevel::Info);
+        assert_eq!(
+            parse_log("  fatal: not a git repository").level,
+            LogLevel::Info
+        );
+        // Brand-shaped lines still carry their real level.
+        let p = parse_log("2026-07-03T10:00:00  ERROR thegn::host  boom");
+        assert_eq!(p.level, LogLevel::Error);
     }
 
     #[test]
