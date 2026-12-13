@@ -460,7 +460,10 @@ mod tests {
                 Path::new("/wt/tg-b144-x")
             )
             .unwrap(),
-            format!("/home/u/thegn-worktrees/thegn/tg-b144-x-{}", hash("/wt/tg-b144-x"))
+            format!(
+                "/home/u/thegn-worktrees/thegn/tg-b144-x-{}",
+                hash("/wt/tg-b144-x")
+            )
         );
         assert_eq!(
             remote_workdir(
@@ -469,7 +472,10 @@ mod tests {
                 Path::new("/wt/a;b'c")
             )
             .unwrap(),
-            format!("/home/u/thegn-worktrees/my-repo--x-/a-b-c-{}", hash("/wt/a;b'c"))
+            format!(
+                "/home/u/thegn-worktrees/my-repo--x-/a-b-c-{}",
+                hash("/wt/a;b'c")
+            )
         );
         assert!(remote_workdir("home/u", Path::new("/r"), Path::new("/w")).is_err());
         assert!(remote_workdir("", Path::new("/r"), Path::new("/w")).is_err());
