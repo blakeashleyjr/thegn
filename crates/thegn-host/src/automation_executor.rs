@@ -28,6 +28,9 @@ pub async fn execute(
     run_id: i64,
     timeout_secs: u64,
 ) -> Result<()> {
+    // The runtime's outer timeout starts with this call, so every inner
+    // deadline is measured from here, not from when its own step begins.
+    let started = std::time::Instant::now();
     anyhow::ensure!(
         action_known(&action.cap),
         "automation action {} is absent from the capability catalog",
@@ -99,27 +102,11 @@ pub async fn execute(
                 .as_deref()
                 .context("merge.add requires event.worktree")?;
             let origin_json = serde_json::to_string(&origin)?;
-            let worktree_owned = worktree.to_string();
-            let handoff_key = worktree_owned.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                use thegn_core::store::WorkspaceStore;
-                let db = thegn_core::db::Db::open()?;
-                db.set_ui_state("automation_merge_origin", &handoff_key, &origin_json)?;
+            with_merge_origin(worktree.to_string(), origin_json, async {
+                client().await?.merge_add(worktree).await?;
                 Ok(())
             })
-            .await??;
-            let client = match client().await {
-                Ok(client) => client,
-                Err(error) => {
-                    clear_merge_origin(&worktree_owned).await;
-                    return Err(error);
-                }
-            };
-            if let Err(error) = client.merge_add(worktree).await {
-                clear_merge_origin(&worktree_owned).await;
-                return Err(error);
-            }
-            Ok(())
+            .await
         }
         "notify.push" => {
             let body = required(&action, "body")?;
@@ -155,21 +142,25 @@ pub async fn execute(
                     automation_origin: Some(wire_origin),
                 })
                 .await?;
-            let outcome = match tokio::time::timeout(
-                std::time::Duration::from_secs(timeout_secs),
+            let session = opened.id.clone();
+            let outcome = wait_or_kill(
                 client.wait(&opened.id, serde_json::json!({"kind": "exited"}), None),
+                remaining(started, timeout_secs, std::time::Instant::now()),
+                || async {
+                    let _ = client.kill(&session).await;
+                },
             )
             .await
-            {
-                Ok(outcome) => outcome?,
-                Err(_) => {
-                    let _ = client.kill(&opened.id).await;
-                    return Err(anyhow::Error::new(ActionTimedOut(format!(
-                        "tools.run deadline {timeout_secs}s; session {} terminated",
-                        opened.id
-                    ))));
-                }
-            };
+            .map_err(|end| match end {
+                WaitEnd::TimedOut => anyhow::Error::new(ActionTimedOut(format!(
+                    "tools.run deadline {timeout_secs}s; session {} terminated",
+                    opened.id
+                ))),
+                WaitEnd::Failed(error) => error.context(format!(
+                    "tools.run wait failed; session {} terminated",
+                    opened.id
+                )),
+            })?;
             anyhow::ensure!(
                 outcome.get("matched").and_then(serde_json::Value::as_bool) == Some(true),
                 "configured tool did not reach an exit outcome"
@@ -227,27 +218,154 @@ fn action_known(cap: &str) -> bool {
         || thegn_core::automation::RULE_ONLY_ACTIONS.contains(&cap)
 }
 
-async fn clear_merge_origin(worktree: &str) {
-    let worktree = worktree.to_string();
-    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+/// How `wait_or_kill` ended without a result.
+#[derive(Debug)]
+enum WaitEnd {
+    TimedOut,
+    Failed(anyhow::Error),
+}
+
+/// Time left before the action's own deadline, `timeout_secs` after
+/// `started`. The runtime's outer timeout fires 5 s after that deadline, which
+/// leaves the kill room to run before the future is dropped.
+fn remaining(
+    started: std::time::Instant,
+    timeout_secs: u64,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    (started + std::time::Duration::from_secs(timeout_secs)).saturating_duration_since(now)
+}
+
+/// Await `wait` for at most `limit`; on a timeout or an error run `kill`
+/// first, so a supervised session never outlives a failed supervision.
+async fn wait_or_kill<T, W, K, KF>(
+    wait: W,
+    limit: std::time::Duration,
+    kill: K,
+) -> std::result::Result<T, WaitEnd>
+where
+    W: std::future::Future<Output = Result<T>>,
+    K: FnOnce() -> KF,
+    KF: std::future::Future<Output = ()>,
+{
+    let end = match tokio::time::timeout(limit, wait).await {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => WaitEnd::Failed(error),
+        Err(_) => WaitEnd::TimedOut,
+    };
+    kill().await;
+    Err(end)
+}
+
+const MERGE_ORIGIN_SCOPE: &str = "automation_merge_origin";
+
+/// Persist `origin_json` as `worktree`'s merge ancestry, then run `dispatch`.
+/// The stored origin is kept only when `dispatch` succeeds: an error, or the
+/// future being dropped (the runtime's outer timeout), clears it, so a later
+/// unrelated merge of that worktree is not mistaken for an automation
+/// descendant.
+async fn with_merge_origin<F>(worktree: String, origin_json: String, dispatch: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let handoff = Arc::new(std::sync::Mutex::new(Handoff {
+        worktree,
+        origin_json,
+        written: false,
+        abandoned: false,
+    }));
+    // Armed before the write: a cancel while the blocking write is still in
+    // flight must clear the origin too, once that write lands.
+    let mut guard = MergeOriginGuard {
+        handoff: Some(Arc::clone(&handoff)),
+    };
+    tokio::task::spawn_blocking(move || -> Result<()> {
         use thegn_core::store::WorkspaceStore;
+        let (key, value) = {
+            let h = lock(&handoff);
+            (h.worktree.clone(), h.origin_json.clone())
+        };
         let db = thegn_core::db::Db::open()?;
-        db.del_ui_state("automation_merge_origin", &worktree)?;
+        db.set_ui_state(MERGE_ORIGIN_SCOPE, &key, &value)?;
+        let abandoned = {
+            let mut h = lock(&handoff);
+            h.written = true;
+            h.abandoned
+        };
+        if abandoned {
+            clear_merge_origin_if(&key, &value);
+        }
         Ok(())
     })
-    .await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(
+    .await??;
+    dispatch.await?;
+    guard.handoff = None;
+    Ok(())
+}
+
+/// The shared state between a `merge.add` origin write and its guard. The
+/// lock is held only for flag updates, never across I/O; whichever side
+/// finishes second (write landed / guard dropped) clears the origin.
+struct Handoff {
+    worktree: String,
+    origin_json: String,
+    written: bool,
+    abandoned: bool,
+}
+
+fn lock(handoff: &std::sync::Mutex<Handoff>) -> std::sync::MutexGuard<'_, Handoff> {
+    handoff
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Clears a stored merge origin on drop unless disarmed. Only the value this
+/// action wrote is removed, so a newer `merge.add`'s origin survives.
+struct MergeOriginGuard {
+    handoff: Option<Arc<std::sync::Mutex<Handoff>>>,
+}
+
+impl Drop for MergeOriginGuard {
+    fn drop(&mut self) {
+        let Some(handoff) = self.handoff.take() else {
+            return;
+        };
+        let target = {
+            let mut h = lock(&handoff);
+            h.abandoned = true;
+            h.written
+                .then(|| (h.worktree.clone(), h.origin_json.clone()))
+        };
+        let Some((worktree, origin_json)) = target else {
+            // Not written yet: the write task clears it when it lands.
+            return;
+        };
+        let cleanup = move || clear_merge_origin_if(&worktree, &origin_json);
+        // Keep the DB write off the event loop when a runtime is present.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(cleanup);
+            }
+            Err(_) => cleanup(),
+        }
+    }
+}
+
+fn clear_merge_origin_if(worktree: &str, origin_json: &str) {
+    let result = (|| -> Result<()> {
+        use thegn_core::store::WorkspaceStore;
+        let db = thegn_core::db::Db::open()?;
+        if db.get_ui_state(MERGE_ORIGIN_SCOPE, worktree)?.as_deref() == Some(origin_json) {
+            db.del_ui_state(MERGE_ORIGIN_SCOPE, worktree)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(
             target: "thegn::automation",
             %error,
-            "failed to clear merge ancestry after dispatch failure"
-        ),
-        Err(error) => tracing::warn!(
-            target: "thegn::automation",
-            %error,
-            "failed to join merge ancestry cleanup"
-        ),
+            "failed to clear merge ancestry after an unfinished dispatch"
+        );
     }
 }
 
@@ -290,5 +408,149 @@ mod tests {
             assert!(action_known(cap), "{cap}");
         }
         assert!(!action_known("shell.exec"));
+    }
+
+    #[test]
+    fn tools_run_deadline_counts_from_the_start_of_execute() {
+        let started = std::time::Instant::now();
+        let setup_done = started + std::time::Duration::from_secs(7);
+        // Slow setup eats into the wait: 10 s budget, 7 s spent, 3 s left
+        // (not a fresh 10 s that would outlast the runtime's outer timeout).
+        assert_eq!(
+            remaining(started, 10, setup_done),
+            std::time::Duration::from_secs(3)
+        );
+        let late = started + std::time::Duration::from_secs(12);
+        assert_eq!(remaining(started, 10, late), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn wait_or_kill_kills_on_a_wait_error_and_on_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let kills = AtomicUsize::new(0);
+        let kill = || async {
+            kills.fetch_add(1, Ordering::SeqCst);
+        };
+        let failed = wait_or_kill(
+            async { Err::<(), _>(anyhow::anyhow!("socket closed")) },
+            std::time::Duration::from_secs(5),
+            kill,
+        )
+        .await;
+        assert!(matches!(failed, Err(WaitEnd::Failed(_))));
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+
+        let timed_out = wait_or_kill(
+            std::future::pending::<Result<()>>(),
+            std::time::Duration::ZERO,
+            kill,
+        )
+        .await;
+        assert!(matches!(timed_out, Err(WaitEnd::TimedOut)));
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+
+        let ok = wait_or_kill(async { Ok(7) }, std::time::Duration::from_secs(5), kill).await;
+        assert_eq!(ok.unwrap(), 7);
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+    }
+
+    fn stored_origin(worktree: &str) -> Option<String> {
+        use thegn_core::store::WorkspaceStore;
+        thegn_core::db::Db::open()
+            .unwrap()
+            .get_ui_state(MERGE_ORIGIN_SCOPE, worktree)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_origin_is_cleared_when_the_outer_timeout_drops_the_dispatch() {
+        let _state = crate::testenv::IsolatedState::new();
+        drop(thegn_core::db::Db::open().unwrap());
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            with_merge_origin("/wt/a".into(), "{\"run\":1}".into(), std::future::pending()),
+        )
+        .await;
+        assert!(dropped.is_err());
+        let mut cleared = false;
+        for _ in 0..200 {
+            if stored_origin("/wt/a").is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cleared, "a cancelled merge.add left its origin behind");
+    }
+
+    #[tokio::test]
+    async fn merge_origin_survives_success_and_clears_on_error() {
+        let _state = crate::testenv::IsolatedState::new();
+        drop(thegn_core::db::Db::open().unwrap());
+        with_merge_origin("/wt/ok".into(), "{\"run\":2}".into(), async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(stored_origin("/wt/ok").as_deref(), Some("{\"run\":2}"));
+
+        let failed = with_merge_origin("/wt/err".into(), "{\"run\":3}".into(), async {
+            Err(anyhow::anyhow!("no daemon"))
+        })
+        .await;
+        assert!(failed.is_err());
+        let mut cleared = false;
+        for _ in 0..200 {
+            if stored_origin("/wt/err").is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cleared);
+    }
+
+    #[test]
+    fn merge_origin_cleanup_spares_a_newer_origin() {
+        use thegn_core::store::WorkspaceStore;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.set_ui_state(MERGE_ORIGIN_SCOPE, "/wt/b", "newer")
+            .unwrap();
+        drop(MergeOriginGuard {
+            handoff: Some(Arc::new(std::sync::Mutex::new(Handoff {
+                worktree: "/wt/b".into(),
+                origin_json: "older".into(),
+                written: true,
+                abandoned: false,
+            }))),
+        });
+        assert_eq!(stored_origin("/wt/b").as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn merge_origin_is_cleared_when_cancelled_during_its_write() {
+        let _state = crate::testenv::IsolatedState::new();
+        drop(thegn_core::db::Db::open().unwrap());
+        // A zero timeout drops the future right after its first poll, while
+        // the blocking origin write is still in flight.
+        let dropped = tokio::time::timeout(
+            std::time::Duration::ZERO,
+            with_merge_origin("/wt/c".into(), "{\"run\":4}".into(), async { Ok(()) }),
+        )
+        .await;
+        assert!(dropped.is_err());
+        // Let the in-flight write (and its own cleanup) land.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut cleared = false;
+        for _ in 0..200 {
+            if stored_origin("/wt/c").is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            cleared,
+            "a merge.add cancelled mid-write left its origin behind"
+        );
     }
 }

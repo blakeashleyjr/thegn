@@ -118,13 +118,14 @@ pub(crate) async fn on_approved(
         .context("joining the proposal re-validation")??;
 
     let id = row.id;
+    let claim_row = row.clone();
     let claimed = svc
-        .with_db(move |db| db.set_proposal_state(id, PENDING, STARTED))
+        .with_db(move |db| claim_and_record(db, &claim_row, thegn_core::util::now()))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if !claimed {
+    let Some(run_id) = claimed else {
         bail!("the proposal was already settled by another answer");
-    }
+    };
 
     let origin = thegn_svc::control::AutomationOrigin {
         root_event_id: format!("proposal:{id}"),
@@ -141,6 +142,29 @@ pub(crate) async fn on_approved(
         revalidated.target,
     )
     .await;
+    let (outcome, run_error) = match &started {
+        Ok(()) => ("succeeded", None),
+        Err(error) => ("failed", Some(format!("{error:#}"))),
+    };
+    let finished = svc
+        .with_db(move |db| {
+            use thegn_core::store::AutomationStore;
+            db.finish_automation_run(
+                run_id,
+                outcome,
+                None,
+                run_error.as_deref(),
+                thegn_core::util::now(),
+            )
+        })
+        .await;
+    if let Err(e) = finished {
+        tracing::warn!(
+            target: "thegn::automation",
+            error = %e,
+            "failed to finish an approved proposal's spawn row"
+        );
+    }
     if let Err(error) = started {
         let message: String = format!(
             "Approved proposal for {} ({}) failed to start: {error:#}",
@@ -170,6 +194,31 @@ pub(crate) async fn on_approved(
         return Err(error);
     }
     Ok(())
+}
+
+/// Claim the proposal (`pending -> started`) and, in the same call, record
+/// its start as a `pipeline.start` spawn row (autonomy `review`, the
+/// proposal's rule). The original `propose` run was exempt from the spawn
+/// budget, so without this row approving proposals would never count toward
+/// `max_spawns_per_day`. `None` when another answer already settled it.
+fn claim_and_record(db: &Db, row: &ProposalRow, now: i64) -> anyhow::Result<Option<i64>> {
+    use thegn_core::store::{AutomationStore, NewAutomationRun};
+    if !db.set_proposal_state(row.id, PENDING, STARTED)? {
+        return Ok(None);
+    }
+    let event_id = format!("proposal:{}", row.id);
+    let run = db.start_automation_run(&NewAutomationRun {
+        rule_id: row.rule_id.clone(),
+        event_id: event_id.clone(),
+        event_key: event_id,
+        trigger_kind: "approval".into(),
+        event_summary: format!("approved proposal for {}", row.issue_id),
+        action_cap: PIPELINE_START.into(),
+        action_summary: format!("start {} for {}", row.stage, row.issue_id),
+        started_at: now,
+        autonomy: Some(Autonomy::Review.as_str().into()),
+    })?;
+    Ok(Some(run))
 }
 
 /// Re-check every start-time fact against the current config and DB. Runs
@@ -371,6 +420,33 @@ mod tests {
             check_proposal(None, "linear:THE-7", "start.plan", &r.approval_sha, NOW),
             ProposalCheck::Unknown
         );
+    }
+
+    #[test]
+    fn an_approved_start_counts_as_a_spawn() {
+        use thegn_core::store::AutomationStore;
+        let db = Db::open_memory().unwrap();
+        let r = row();
+        assert!(db.put_proposal(&r).unwrap());
+        let stored = db
+            .proposal_for(&r.approval_issue, &r.approval_stage, &r.approval_sha)
+            .unwrap()
+            .unwrap();
+        let now_ms = thegn_core::util::now_ms();
+        let before = db.automation_budget_usage(now_ms).unwrap();
+        let run = claim_and_record(&db, &stored, now_ms / 1000)
+            .unwrap()
+            .expect("first answer claims");
+        let after = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(after.spawns_24h, before.spawns_24h + 1);
+        let runs = db.automation_runs(Some("triage"), 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run);
+        assert_eq!(runs[0].action_cap, PIPELINE_START);
+        assert_eq!(runs[0].autonomy.as_deref(), Some("review"));
+        // A second answer neither claims nor records another spawn.
+        assert_eq!(claim_and_record(&db, &stored, now_ms / 1000).unwrap(), None);
+        assert_eq!(db.automation_runs(Some("triage"), 10).unwrap().len(), 1);
     }
 
     #[test]

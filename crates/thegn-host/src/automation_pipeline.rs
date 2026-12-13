@@ -245,16 +245,21 @@ pub(crate) fn autopilot_owns(
     key: &thegn_core::autopilot::AutopilotIssueKey,
 ) -> Result<bool> {
     use thegn_core::store::{AutopilotStore, WorkspaceStore};
-    for ws in db.workspaces()?.into_iter().filter(|w| w.kind == "repo") {
-        if db
-            .list_autopilot_runs(&ws.repo_path, 1_000)?
-            .iter()
-            .any(|run| autopilot_run_matches(run, key))
-        {
-            return Ok(true);
-        }
+    // Query the live runs directly: a bounded "newest N" scan would miss an
+    // old non-terminal run behind a long autopilot history.
+    let live = db.list_active_autopilot_runs(&key.provider, &key.account)?;
+    if !live.iter().any(|run| autopilot_run_matches(run, key)) {
+        return Ok(false);
     }
-    Ok(false)
+    let repos: std::collections::HashSet<String> = db
+        .workspaces()?
+        .into_iter()
+        .filter(|w| w.kind == "repo")
+        .map(|w| w.repo_path)
+        .collect();
+    Ok(live
+        .iter()
+        .any(|run| repos.contains(&run.repo_root) && autopilot_run_matches(run, key)))
 }
 
 fn autopilot_run_matches(
@@ -746,6 +751,27 @@ mod tests {
                 StartPlan::Refuse(r) if r.contains("issue_matched")
             ));
         }
+    }
+
+    #[test]
+    fn autopilot_owns_sees_a_live_run_behind_long_history() {
+        use thegn_core::autopilot::AutopilotIssueKey;
+        use thegn_core::store::{AutopilotStore, WorkspaceStore};
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        let key = AutopilotIssueKey::new("linear", "work", "THE-1");
+        db.claim_autopilot(&key, "/repo", 10_000, 3, 1).unwrap();
+        // 1000 newer runs push the live THE-1 run out of any newest-1000 scan.
+        for n in 0..1_000 {
+            let other = AutopilotIssueKey::new("linear", "work", format!("THE-{}", n + 2));
+            db.claim_autopilot(&other, "/repo", 10_000, 3, 2 + n)
+                .unwrap();
+        }
+        assert!(autopilot_owns(&db, &key).unwrap());
+        let unclaimed = AutopilotIssueKey::new("linear", "work", "THE-99999");
+        assert!(!autopilot_owns(&db, &unclaimed).unwrap());
+        let other_account = AutopilotIssueKey::new("linear", "home", "THE-1");
+        assert!(!autopilot_owns(&db, &other_account).unwrap());
     }
 
     #[test]

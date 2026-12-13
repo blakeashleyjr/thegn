@@ -318,12 +318,21 @@ fn fallback_decision(kind: &str, source_ref: &str, message: &str, worktree: &str
     }
 }
 
+/// A fact event's id. `occurred_at` has one-second resolution, so a
+/// process-wide sequence number is hashed in as well: two facts with the same
+/// kind and key in the same second still get distinct ids (audit rows and
+/// `root_event_id` lineage tell them apart).
 fn event_id(kind: AutomationEventKind, key: &str, occurred_at: i64) -> String {
     use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     kind.hash(&mut hash);
     key.hash(&mut hash);
     occurred_at.hash(&mut hash);
+    seq.hash(&mut hash);
+    std::process::id().hash(&mut hash);
     format!("ae-{occurred_at}-{:016x}", hash.finish())
 }
 
@@ -331,6 +340,15 @@ fn event_id(kind: AutomationEventKind, key: &str, occurred_at: i64) -> String {
 mod tests {
     use super::*;
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn fact_event_ids_differ_within_one_second() {
+        let kind = AutomationEventKind::ALL[0];
+        let first = event_id(kind, "worktree:/wt", 1_700_000_000);
+        let second = event_id(kind, "worktree:/wt", 1_700_000_000);
+        assert_ne!(first, second);
+        assert!(first.starts_with("ae-1700000000-"));
+    }
 
     #[test]
     fn once_preserves_store_idempotence() {
