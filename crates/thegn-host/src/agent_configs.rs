@@ -43,20 +43,45 @@ fn is_executable(_md: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Upload `data` to `dest` in the sandbox, preserving the executable bit: an
-/// executable source (a hook script) goes via `write_exec` (mode 0755) so it's
-/// runnable in-sandbox; everything else via `write` (0644).
-async fn write_preserving_mode(
+/// How an agent login/account file lands in the sandbox. Agent homes carry
+/// credentials and tokens well beyond the Phase 1 allowlist, so every
+/// non-executable file is owner-only; an executable source (a hook script)
+/// stays runnable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxFileMode {
+    /// `write_exec` / tar mode 0755.
+    Exec,
+    /// `write_private` / tar mode 0600.
+    Private,
+}
+
+impl SandboxFileMode {
+    fn for_source(exec: bool) -> Self {
+        if exec { Self::Exec } else { Self::Private }
+    }
+
+    /// The ustar mode recorded for an archive member.
+    fn tar_mode(self) -> u64 {
+        match self {
+            Self::Exec => 0o755,
+            Self::Private => 0o600,
+        }
+    }
+}
+
+/// Upload `data` to `dest` in the sandbox with `SandboxFileMode::for_source`:
+/// an executable source goes via `write_exec` (0755) so it's runnable
+/// in-sandbox; everything else via `write_private` (0600 where supported).
+async fn write_agent_file(
     provider: &thegn_svc::provider::Provider,
     id: &str,
     dest: &str,
     data: &[u8],
     exec: bool,
 ) -> anyhow::Result<()> {
-    if exec {
-        provider.write_exec(id, dest, data).await
-    } else {
-        provider.write(id, dest, data).await
+    match SandboxFileMode::for_source(exec) {
+        SandboxFileMode::Exec => provider.write_exec(id, dest, data).await,
+        SandboxFileMode::Private => provider.write_private(id, dest, data).await,
     }
 }
 
@@ -207,7 +232,8 @@ fn tar_octal(field: &mut [u8], value: u64) -> Result<(), String> {
 }
 
 /// Build the 512-byte ustar header for a regular file (type `'0'`, uid/gid 0,
-/// mtime 0, mode 0755/0644). A path over 100 bytes is split across the
+/// mtime 0, mode from `SandboxFileMode`: 0755 executable, 0600 otherwise —
+/// extraction keeps agent secrets owner-only). A path over 100 bytes is split across the
 /// `prefix` (≤155) and `name` (≤100) fields at a `/`; anything that can't be
 /// split that way (over 255 bytes, or no usable `/`) is an `Err`, as is a
 /// path that isn't `rel_is_confined`.
@@ -234,7 +260,10 @@ fn ustar_header(rel: &str, size: usize, exec: bool) -> Result<[u8; TAR_BLOCK], S
     };
     let mut h = [0u8; TAR_BLOCK];
     h[..name.len()].copy_from_slice(name);
-    tar_octal(&mut h[100..108], if exec { 0o755 } else { 0o644 })?;
+    tar_octal(
+        &mut h[100..108],
+        SandboxFileMode::for_source(exec).tar_mode(),
+    )?;
     tar_octal(&mut h[108..116], 0)?; // uid
     tar_octal(&mut h[116..124], 0)?; // gid
     tar_octal(&mut h[124..136], size as u64)?;
@@ -407,7 +436,9 @@ fn content_hash(entries: &[PackEntry]) -> String {
     let mut order: Vec<&PackEntry> = entries.iter().collect();
     order.sort();
     let mut h = Sha256::new();
-    h.update(b"thegn-agent-configs-v1\0");
+    // v2: members became owner-only (0600); a sandbox synced under v1 holds
+    // 0644 copies, so its marker must not short-circuit the re-sync.
+    h.update(b"thegn-agent-configs-v2\0");
     for (rel, data, exec) in order {
         h.update((rel.len() as u64).to_le_bytes());
         h.update(rel.as_bytes());
@@ -558,16 +589,24 @@ fn collect_agent_config_files_for(
                     continue;
                 }
                 if let Ok(rel) = path.strip_prefix(dir) {
-                    out.push((
-                        path.clone(),
-                        rel.to_string_lossy().replace('\\', "/"),
-                        is_executable(&md),
-                    ));
+                    out.push((path.clone(), slash_rel(rel), is_executable(&md)));
                 }
             }
         }
     }
     out
+}
+
+/// `rel` as a `/`-separated sandbox path. Only a `\`-separator host (Windows)
+/// rewrites `\`; on unix `\` is an ordinary file-name byte, and rewriting it
+/// would mangle the name and let `a\b` collide with `a/b`.
+fn slash_rel(rel: &Path) -> String {
+    let rel = rel.to_string_lossy();
+    if std::path::MAIN_SEPARATOR == '\\' {
+        rel.replace('\\', "/")
+    } else {
+        rel.into_owned()
+    }
 }
 
 pub(crate) fn collect_agent_config_files(dir: &Path) -> Vec<(std::path::PathBuf, String, bool)> {
@@ -1261,7 +1300,7 @@ pub(crate) fn upload_agent_configs(
                 futs.push(async move {
                     let r = tokio::time::timeout(
                         AGENT_CONFIG_UPLOAD_TIMEOUT,
-                        write_preserving_mode(provider, id, &dest, data, *exec),
+                        write_agent_file(provider, id, &dest, data, *exec),
                     )
                     .await;
                     (dest, r)
@@ -1406,6 +1445,13 @@ fn account_discard_script(stage_root: &str) -> String {
         "exec 2>&1; rm -rf -- {}",
         thegn_core::util::sh_quote(stage_root)
     )
+}
+
+/// Whether a failed account upload must run the stage discard script. Any
+/// attempted write may have created the stage dir — a timed-out first write
+/// included — so only an upload that never wrote anything skips the exec.
+fn account_stage_needs_discard(attempted_writes: usize) -> bool {
+    attempted_writes > 0
 }
 
 fn account_cleanup_timeout(deadline: std::time::Instant) -> Option<std::time::Duration> {
@@ -1569,6 +1615,7 @@ pub(crate) fn upload_agent_accounts(
             let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
             let mut failure = upload.read_failure.clone();
             let mut written = 0;
+            let mut attempted = 0;
             if failure.is_none() {
                 for (rel, data, exec) in &upload.files {
                     let now = std::time::Instant::now();
@@ -1576,11 +1623,12 @@ pub(crate) fn upload_agent_accounts(
                         failure = Some("account upload step budget exhausted".to_string());
                         break;
                     }
+                    attempted += 1;
                     let remaining = deadline.saturating_duration_since(now);
                     let write_timeout = AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining);
                     match tokio::time::timeout(
                         write_timeout,
-                        write_preserving_mode(
+                        write_agent_file(
                             provider,
                             id,
                             &format!("{}/{rel}", upload.stage_root),
@@ -1641,7 +1689,7 @@ pub(crate) fn upload_agent_accounts(
                 publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
                 continue;
             };
-            if written == 0 {
+            if !account_stage_needs_discard(attempted) {
                 tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
                 publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
                 continue;
@@ -2655,6 +2703,38 @@ mod tests {
     }
 
     #[test]
+    fn account_stage_is_discarded_after_a_first_write_that_timed_out() {
+        // One write attempted, none confirmed (a timeout): the stage dir may
+        // already exist remotely, so the discard script must still run.
+        assert!(account_stage_needs_discard(1));
+        assert!(account_stage_needs_discard(3));
+        // A read failure before any write never touched the sandbox.
+        assert!(!account_stage_needs_discard(0));
+    }
+
+    #[test]
+    fn agent_and_account_files_upload_owner_only_unless_executable() {
+        assert_eq!(SandboxFileMode::for_source(false), SandboxFileMode::Private);
+        assert_eq!(SandboxFileMode::for_source(true), SandboxFileMode::Exec);
+        assert_eq!(SandboxFileMode::Private.tar_mode(), 0o600);
+        assert_eq!(SandboxFileMode::Exec.tar_mode(), 0o755);
+    }
+
+    #[test]
+    fn collected_rel_keeps_backslash_on_unix_hosts() {
+        if std::path::MAIN_SEPARATOR == '\\' {
+            return; // `\` is a separator there, never a file-name byte.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a\\b.json"), b"{}").unwrap();
+        let rels: Vec<String> = collect_agent_config_files(dir.path())
+            .into_iter()
+            .map(|(_, rel, _)| rel)
+            .collect();
+        assert_eq!(rels, vec!["a\\b.json".to_string()]);
+    }
+
+    #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "test drives the publish script in a real shell"
@@ -2858,9 +2938,9 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (".claude/settings.json".to_string(), 0o644, b"{}\n".to_vec()),
+                (".claude/settings.json".to_string(), 0o600, b"{}\n".to_vec()),
                 (".claude/hooks/a.sh".to_string(), 0o755, noise(700, 3)),
-                (".claude/empty".to_string(), 0o644, Vec::new()),
+                (".claude/empty".to_string(), 0o600, Vec::new()),
             ]
         );
     }
@@ -2873,7 +2953,7 @@ mod tests {
         tar.add(&long, b"x", false).unwrap();
         let bytes = tar.finish();
         assert!(!cstr(&bytes[345..500]).is_empty(), "prefix field used");
-        assert_eq!(parse_tar(&bytes), vec![(long, 0o644, b"x".to_vec())]);
+        assert_eq!(parse_tar(&bytes), vec![(long, 0o600, b"x".to_vec())]);
 
         let mut tar = TarPack::new();
         // Over 255 bytes, or a >100-byte final component: no ustar split.
@@ -2938,7 +3018,7 @@ mod tests {
                 let (rel, data, exec) = &entries[idx];
                 assert_eq!(&m.0, rel);
                 assert_eq!(&m.2, data);
-                assert_eq!(m.1, if *exec { 0o755 } else { 0o644 });
+                assert_eq!(m.1, if *exec { 0o755 } else { 0o600 });
             }
             seen.extend_from_slice(&a.members);
         }
@@ -3025,6 +3105,15 @@ mod tests {
         );
         let md = std::fs::metadata(base.join(".claude/hooks/a.sh")).unwrap();
         assert!(is_executable(&md), "exec bit survives extraction");
+        if let Some(mode) =
+            thegn_core::fsperm::mode_bits(&base.join(".claude/settings.json")).unwrap()
+        {
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "non-exec members extract owner-only, got {mode:o}"
+            );
+        }
         assert!(!stage.exists(), "stage removed");
 
         // A failing extract still removes the stage and reports non-zero.

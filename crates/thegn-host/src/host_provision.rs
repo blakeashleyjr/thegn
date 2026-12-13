@@ -231,13 +231,22 @@ pub(crate) fn provision_worktree_on_host(
     let host_dotfiles = if sealed { dotfiles.clone() } else { Vec::new() };
     let dropped_dotfiles = host_dotfiles.len();
     let (dotfiles, atuin) = personal_host_layer(sealed, dotfiles, home_cfg.atuin);
+    let setup = match crate::agent_home::resolve_setup(home_cfg) {
+        Ok(setup) => setup,
+        Err(error) => {
+            thegn_core::msg::warn(&format!(
+                "host worktree pipeline: {error:#}; provisioning skipped"
+            ));
+            return None;
+        }
+    };
     let opts = envplan::PlanOpts {
         workdir: worktree.to_string(),
         origin: None,
         dotfiles,
         tools: home_cfg.tools.clone(),
         dotfiles_repo: home_cfg.dotfiles_repo.clone(),
-        setup: crate::agent_home::resolve_setup(home_cfg),
+        setup,
         agents: crate::agent::provisioned_agent_kinds(cfg),
         allow_nix: true,
         checkpoint: false,
