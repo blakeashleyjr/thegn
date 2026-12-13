@@ -186,22 +186,59 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
         ts_files = outcome.ts_files;
         rows = db.entities_under(&root_s).unwrap_or_default();
     }
-    // Partial iff the listing outran the cap (independent of empty-entity files).
-    let partial = ts_files > cap.max(1);
+    load_map_from_rows(root, cap, db, file_filter, rows, Some(ts_files))
+}
 
-    // Degrees for the ranking signal, indexed by entity id.
+/// Read a repo map without writing to the persisted state database. A cold
+/// index is built in an isolated in-memory database and discarded after the
+/// map has been rendered.
+pub fn load_repo_map_read_only(
+    root: &Path,
+    cap: usize,
+    db: Option<&Db>,
+    file_filter: Option<&str>,
+) -> anyhow::Result<MapLoad> {
+    if let Some(db) = db {
+        let rows = db.entities_under(&root.to_string_lossy())?;
+        if !rows.is_empty() {
+            return Ok(load_map_from_rows(root, cap, db, file_filter, rows, None));
+        }
+    }
+
+    let scratch = Db::open_memory()?;
+    let outcome = crawl_worktree(root, cap, &scratch);
+    let rows = scratch.entities_under(&root.to_string_lossy())?;
+    Ok(load_map_from_rows(
+        root,
+        cap,
+        &scratch,
+        file_filter,
+        rows,
+        Some(outcome.ts_files),
+    ))
+}
+
+fn load_map_from_rows(
+    root: &Path,
+    cap: usize,
+    db: &Db,
+    file_filter: Option<&str>,
+    rows: Vec<SemEntityRow>,
+    listed_ts_files: Option<usize>,
+) -> MapLoad {
+    let root_s = root.to_string_lossy().into_owned();
+    let ts_files = listed_ts_files
+        .unwrap_or_else(|| git_ts_files(root).map_or(0, |listing| listing.files.len()));
+    let partial = ts_files > cap.max(1);
     let degrees: std::collections::HashMap<String, u32> = db
         .caller_degrees()
         .unwrap_or_default()
         .into_iter()
         .collect();
-
     let root_prefix = format!("{root_s}/");
     let want_file = file_filter.map(|f| f.trim_start_matches("./").to_string());
-
     let mut entities: Vec<MapEntity> = Vec::new();
     for r in rows {
-        // Relativize the absolute store path for display.
         let rel = r
             .file
             .strip_prefix(&root_prefix)
@@ -220,7 +257,6 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
             degree: degrees.get(&r.id).copied().unwrap_or(0),
         });
     }
-
     MapLoad {
         map: RepoMap::new(entities, partial),
         has_ts_files: ts_files > 0,

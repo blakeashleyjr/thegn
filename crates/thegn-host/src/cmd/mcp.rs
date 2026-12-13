@@ -1566,8 +1566,14 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
         .map(|b| (b as usize).max(1))
         .unwrap_or_else(|| cfg.semantic.budget());
     let cap = cfg.semantic.file_cap();
-    let db = thegn_core::db::Db::open().map_err(|e| e.to_string())?;
-    let load = crate::repo_index::load_repo_map(&root, cap, &db, str_arg(args, "file"));
+    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let load = crate::repo_index::load_repo_map_read_only(
+        &root,
+        cap,
+        db.as_ref(),
+        str_arg(args, "file"),
+    )
+    .map_err(|e| e.to_string())?;
     let rows = load.map.rows(budget);
     Ok(json!({
         "worktree": root.to_string_lossy(),
@@ -1586,8 +1592,11 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
 fn semantic_blast_radius(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let root = semantic_root(args);
-    let db = thegn_core::db::Db::open().map_err(|e| e.to_string())?;
-    match crate::blast_radius::blast_report_for_worktree(&root, &db) {
+    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    match db
+        .as_ref()
+        .and_then(|db| crate::blast_radius::blast_report_for_worktree(&root, db))
+    {
         Some(report) => {
             let mut v = serde_json::to_value(&report).map_err(|e| e.to_string())?;
             if let Some(obj) = v.as_object_mut() {
@@ -2631,6 +2640,113 @@ api_key = "mcp-token-sentinel-9e0"
                 .expect_err("unsafe name should be rejected before the daemon call");
             assert!(error.contains(expected), "{cap}: {error}");
         }
+    }
+
+    fn semantic_router(cfg: &Config) -> thegn_core::mcp::state::StateRouter<'static> {
+        let config = cfg.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        thegn_core::mcp::state::StateRouter::new(
+            vec!["semantic.map", "semantic.blast_radius"],
+            move |cap, args| runtime.block_on(fetch_state(&config, cap, args, "")),
+        )
+    }
+
+    fn git(root: &std::path::Path, args: &[&str]) {
+        #[expect(clippy::disallowed_methods)]
+        let status = thegn_core::util::git_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn seed_semantic_repo(root: &std::path::Path) {
+        std::fs::create_dir_all(root).expect("repository directory");
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.name", "Semantic Test"]);
+        git(root, &["config", "user.email", "semantic@example.invalid"]);
+        std::fs::write(root.join("lib.rs"), "pub fn semantic_answer() -> u8 { 42 }\n")
+            .expect("write source");
+        git(root, &["add", "lib.rs"]);
+        git(root, &["commit", "-qm", "seed"]);
+    }
+
+    fn state_snapshot(path: &std::path::Path) -> (Vec<u8>, Vec<std::ffi::OsString>) {
+        let bytes = std::fs::read(path).expect("read state database");
+        let mut entries = std::fs::read_dir(path.parent().expect("state directory"))
+            .expect("list state directory")
+            .map(|entry| entry.expect("state entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        (bytes, entries)
+    }
+
+    fn semantic_payload(
+        router: &thegn_core::mcp::state::StateRouter<'_>,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let reply = router
+            .call(tool, &args)
+            .expect("known semantic tool")
+            .expect("MCP call");
+        serde_json::from_str(
+            reply["content"][0]["text"]
+                .as_str()
+                .expect("text response"),
+        )
+        .expect("JSON payload")
+    }
+
+    #[test]
+    fn read_scope_semantic_tools_use_saved_and_cold_maps_without_state_writes() {
+        let state_home = tempfile::tempdir().expect("state home");
+        let state_home_s = state_home.path().to_str().expect("UTF-8 state path");
+        let _env = thegn_core::testenv::EnvGuard::set(&[("XDG_STATE_HOME", state_home_s)]);
+        let repo_parent = tempfile::tempdir().expect("repo parent");
+        let warm_repo = repo_parent.path().join("warm");
+        let cold_repo = repo_parent.path().join("cold");
+        seed_semantic_repo(&warm_repo);
+        seed_semantic_repo(&cold_repo);
+
+        let db = thegn_core::db::Db::open().expect("create test state DB");
+        let indexed = crate::repo_index::crawl_worktree(&warm_repo, 32, &db);
+        assert!(indexed.indexed > 0);
+        drop(db);
+        let db_path = thegn_core::db::state_db_path();
+        let before = state_snapshot(&db_path);
+
+        let router = semantic_router(&Config::default());
+        for (repo, expected) in [
+            (&warm_repo, "semantic_answer"),
+            (&cold_repo, "semantic_answer"),
+        ] {
+            let worktree = repo.to_str().expect("UTF-8 repo path");
+            let map = semantic_payload(
+                &router,
+                "semantic_map",
+                serde_json::json!({ "worktree": worktree }),
+            );
+            assert_eq!(map["shown"], 1);
+            assert_eq!(map["rows"][0]["name"], expected);
+            assert_eq!(map["has_indexable_files"], true);
+
+            let blast = semantic_payload(
+                &router,
+                "semantic_blast_radius",
+                serde_json::json!({ "worktree": worktree }),
+            );
+            assert_eq!(blast["available"], false);
+            assert!(blast["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("graph unavailable")));
+        }
+        assert_eq!(state_snapshot(&db_path), before);
     }
 
     #[test]
