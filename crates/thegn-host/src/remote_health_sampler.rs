@@ -222,7 +222,23 @@ pub(crate) fn raise_lifetime(db: &Db, target: &Target, now_ms: i64) -> Result<bo
     );
     let source = format!("remote:{}:lifetime:{}", target.key(), expiry_ms / 60_000);
     let kind = NotificationKind::ResourceAlert.as_str();
+    // The previous sampler derived this minute from the tick. Rounding the
+    // remaining lifetime up to whole seconds could put its source in the next
+    // minute when the true expiry was just before a boundary. Check that
+    // legacy source too so an upgrade does not notify twice for this lifetime.
+    let legacy_source = (expiry_ms.rem_euclid(60_000) >= 59_000).then(|| {
+        format!(
+            "remote:{}:lifetime:{}",
+            target.key(),
+            expiry_ms / 60_000 + 1
+        )
+    });
     if db.has_notification(kind, &source)? {
+        return Ok(false);
+    }
+    if let Some(legacy_source) = legacy_source
+        && db.has_notification(kind, &legacy_source)?
+    {
         return Ok(false);
     }
     db.put_notification(kind, &source, &message, &target.worktree)?;
@@ -848,6 +864,34 @@ mod tests {
         assert!(raise_lifetime(&db, &t, NOW - 100).unwrap());
         assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
         assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lifetime_warning_recognizes_legacy_source_without_suppressing_recreated_sandbox() {
+        let db = Db::open_memory().unwrap();
+        let mut t = target("running");
+        t.max_lifetime_secs = 3600;
+        let boundary = NOW + 600_000;
+        t.created_ms = Some(boundary - 500 - 3_600_000);
+        let legacy_minute = boundary / 60_000;
+        db.put_notification(
+            NotificationKind::ResourceAlert.as_str(),
+            &format!("remote:{}:lifetime:{legacy_minute}", t.key()),
+            "sprite reaches its maximum lifetime in 10m",
+            &t.worktree,
+        )
+        .unwrap();
+        db.add_remote_event(&t.key(), NOW, "lifetime", "{\"left_secs\":300}")
+            .unwrap();
+
+        assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+        assert_eq!(db.remote_events(&t.key(), 10).unwrap().len(), 1);
+
+        t.created_ms = Some(t.created_ms.unwrap() + 120_000);
+        assert!(raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+        assert_eq!(db.remote_events(&t.key(), 10).unwrap().len(), 2);
     }
 
     #[test]

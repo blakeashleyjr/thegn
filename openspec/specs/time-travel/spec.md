@@ -127,7 +127,7 @@ thegn SHALL export the focused pane's retained time-travel recording as an
 asciicast v2 file (header with the pane's geometry at the earliest retained
 event, output events with times rebased to zero), triggered from the replay
 overlay and a palette action, written under the per-profile recordings
-directory with owner-only permissions. The export MUST be bounded by the
+directory with owner-only permissions on Unix. The export MUST be bounded by the
 existing replay budget and MUST be honest about it: the destination path and
 the covered timespan are reported to the user. When replay is disabled or the
 ring is empty the action MUST fail with a clear message rather than writing
@@ -179,8 +179,9 @@ remain unaffected.
 The native `toggle-recorder` action SHALL report when a whole-session
 asciicast recording starts and when it has been flushed and finalized. A
 recording write or finalization failure SHALL stop the recorder and be shown
-to the user in a transient status message. Each start SHALL create a fresh
-recording file.
+to the user in a transient status message. On Unix, the whole-session cast
+file SHALL be created with owner-only permissions. Each start SHALL create a
+fresh recording file.
 
 #### Scenario: Start and stop produce a playable recording
 

@@ -720,7 +720,8 @@ fn ssh_install_script(worktree: &str) -> String {
         "umask 077; d=\"$HOME/{CREDENTIAL_DIR}\"; p=\"$HOME/{path}\"; \
          mkdir -p \"$d\" && chmod 700 \"$d\" || exit 73; \
          t=$(mktemp \"$p.tmp.XXXXXX\") || exit 74; trap 'rm -f \"$t\"' EXIT HUP INT TERM; \
-         IFS= read -r origin && IFS= read -r token && [ -n \"$origin\" ] && [ -n \"$token\" ] || exit 65; \
+         IFS= read -r origin && IFS= read -r token && ! IFS= read -r extra && \
+         [ -n \"$origin\" ] && [ -n \"$token\" ] || exit 65; \
          printf '%s\\n%s\\n' \"$origin\" \"$token\" > \"$t\" && chmod 600 \"$t\" && mv -f \"$t\" \"$p\"; \
          rc=$?; trap - EXIT HUP INT TERM; [ $rc -eq 0 ] || {{ rm -f \"$t\"; exit $rc; }}"
     )
@@ -1794,6 +1795,29 @@ mod tests {
         let error =
             stream_credential_within(rejects, &credential, Duration::from_secs(5)).unwrap_err();
         assert!(error.to_string().contains("exit 65"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_install_waits_for_stdin_eof_before_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let credential = RouteCredential {
+            origin: "https://control.example".into(),
+            token: "tg_1_token".into(),
+            pairing_id: "public-id".into(),
+        };
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(ssh_install_script("/host/worktree-a"));
+        command.env("HOME", temp.path());
+
+        stream_credential_within(command, &credential, Duration::from_secs(5))
+            .expect("install succeeds after consuming stdin through EOF");
+
+        let installed = temp.path().join(credential_path("/host/worktree-a"));
+        assert_eq!(
+            std::fs::read_to_string(installed).unwrap(),
+            "https://control.example\ntg_1_token\n"
+        );
     }
 
     #[test]

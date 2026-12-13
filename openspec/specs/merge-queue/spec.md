@@ -596,7 +596,9 @@ it before owner metadata disappears. The secret MUST NOT appear in argv, logs,
 DB audit text, transcripts, or generated artifacts, and the endpoint MUST
 satisfy the remote control confidentiality policy. A serving-daemon registry
 row is live only when its heartbeat is not in the future and is within the
-heartbeat freshness window.
+heartbeat freshness window. SSH credential installation SHALL complete or
+fail within 60 seconds. A failed or timed out installation SHALL preserve any
+previous grant and revoke the newly minted grant.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -610,6 +612,13 @@ heartbeat freshness window.
   still valid for the same origin, account/host, and worktree
 - **THEN** the credential is reused without exposing it in argv or revoking the
   token already exported by a live pane
+
+#### Scenario: SSH credential installation stalls
+
+- **WHEN** the SSH connection or remote filesystem stalls while installing a
+  replacement credential
+- **THEN** installation fails within 60 seconds, the previous grant remains
+  live, and the newly minted grant is revoked
 
 ### Requirement: Host enqueue resolves registered remote metadata
 

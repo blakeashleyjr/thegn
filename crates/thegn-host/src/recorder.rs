@@ -31,7 +31,7 @@ impl Recorder {
             .find_map(|suffix| {
                 let path = dir.join(format!("thegn_{timestamp}_{suffix}.cast"));
                 // Casts hold raw terminal output (echoed secrets included), so
-                // they are owner-only like every other thegn recording.
+                // create them with the platform's private-file policy.
                 match crate::platform::create_private_file_new(&path) {
                     Ok(file) => Some(Ok((path, file))),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
