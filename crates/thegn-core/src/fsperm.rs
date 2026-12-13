@@ -150,6 +150,15 @@ pub fn create_symlink(_target: &Path, _link: &Path, _is_dir: bool) -> std::io::R
     }
 }
 
+/// True when `mode`'s whole file-format field (`S_IFMT`) equals `kind`. A
+/// `contains` test is wrong here: `S_IFSOCK` and `S_IFLNK` include the
+/// `S_IFREG` bit and `S_IFBLK` includes the `S_IFDIR` bit.
+#[cfg(unix)]
+fn mode_is_file_type(mode: nix::sys::stat::mode_t, kind: nix::sys::stat::SFlag) -> bool {
+    use nix::sys::stat::SFlag;
+    SFlag::from_bits_truncate(mode) & SFlag::S_IFMT == kind
+}
+
 /// Open an existing regular file without following its final path component.
 ///
 /// The returned descriptor is checked after opening, so callers can safely
@@ -194,17 +203,17 @@ fn open_regular_file(path: &Path, nofollow: bool) -> std::io::Result<std::fs::Fi
             }
         })?;
         let stat = fstat(&fd).map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
-        let file_type = SFlag::from_bits_truncate(stat.st_mode);
-        if !file_type.contains(SFlag::S_IFREG) {
-            let kind = if file_type.contains(SFlag::S_IFIFO) {
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG) {
+            let file_type = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+            let kind = if file_type == SFlag::S_IFIFO {
                 "FIFO"
-            } else if file_type.contains(SFlag::S_IFSOCK) {
+            } else if file_type == SFlag::S_IFSOCK {
                 "socket"
-            } else if file_type.contains(SFlag::S_IFBLK) {
+            } else if file_type == SFlag::S_IFBLK {
                 "block device"
-            } else if file_type.contains(SFlag::S_IFCHR) {
+            } else if file_type == SFlag::S_IFCHR {
                 "character device"
-            } else if file_type.contains(SFlag::S_IFDIR) {
+            } else if file_type == SFlag::S_IFDIR {
                 "directory"
             } else {
                 "non-regular file"
@@ -1732,7 +1741,7 @@ pub fn ensure_private_dir_beneath(anchor: &Path, rel: &Path) -> std::io::Result<
                 Err(error) => return Err(map_directory_open_error(error)),
             };
             let stat = fstat(&opened).map_err(nix_io_error)?;
-            if !SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFDIR) {
+            if !mode_is_file_type(stat.st_mode, SFlag::S_IFDIR) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("{} is not a directory", name.to_string_lossy()),
@@ -2611,14 +2620,21 @@ fn map_directory_open_error(error: nix::errno::Errno) -> std::io::Error {
 /// file or the new private file, never a normal-umask intermediate. Windows
 /// uses `MoveFileExW` with replace-existing semantics because Rust's standard
 /// `rename` does not replace there.
+///
+/// The parent directory's mode is left unchanged: it may be shared (a
+/// repository's git common dir, for example). A caller that needs a private
+/// directory makes it one first with [`ensure_private_dir`].
 pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} has no parent directory", path.display()),
-        )
-    })?;
-    restrict_dir_to_owner(parent)?;
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            ));
+        }
+    };
     let name = path
         .file_name()
         .ok_or_else(|| {
@@ -2628,7 +2644,9 @@ pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
             )
         })?
         .to_string_lossy();
-    let temporary = parent.join(format!(".{name}.tmp-{}", temp_token()));
+    // Keep the temporary basename short regardless of the destination's valid
+    // filesystem-specific name limit.
+    let temporary = parent.join(format!(".thegn-tmp-{}", temp_token()));
     let file = write_owner_only_new_handle(&temporary, bytes)?;
 
     match std::fs::symlink_metadata(path) {
@@ -2721,6 +2739,20 @@ pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
+/// The permission bits including setuid/setgid/sticky (`mode & 0o7777`), or
+/// `None` on platforms with no mode bits.
+fn full_mode_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(_metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     before.len() != after.len()
         || before.modified().ok() != after.modified().ok()
@@ -2741,7 +2773,9 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let probe = parent.join(format!(".thegn-dir-mode-{}", temp_token()));
     std::fs::create_dir(&probe)?;
-    let mode_result = mode_bits(&probe);
+    // Keep setuid/setgid/sticky too (`mode & 0o7777`): under a setgid parent a
+    // normal mkdir inherits S_ISGID, and later files need the shared group.
+    let mode_result = std::fs::metadata(&probe).map(|metadata| full_mode_bits(&metadata));
     let remove_result = std::fs::remove_dir(&probe);
     remove_result?;
     let mode = mode_result?;
@@ -3518,6 +3552,105 @@ mod tests {
         assert_eq!(mode_bits(&path).unwrap(), Some(0o600));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_only_atomic_leaves_the_parent_directory_mode_alone() {
+        // THE-3379: the worktree rename intent lives in the git common dir; the
+        // path-based writer must not chmod that (possibly shared) `.git` to 0700.
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared-git-dir");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let before = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
+        write_owner_only_atomic(&shared.join("intent.json"), b"{}").unwrap();
+        let after = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            after, before,
+            "parent mode changed: {before:o} -> {after:o}"
+        );
+        assert_eq!(mode_bits(&shared.join("intent.json")).unwrap(), Some(0o600));
+    }
+
+    #[test]
+    fn owner_only_atomic_accepts_long_destination_names() {
+        // THE-3379: keep within eCryptfs's 143-byte limit while ensuring the
+        // old destination-derived temporary name would exceed that limit.
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a".repeat(128), "é".repeat(60)] {
+            let destination = temp.path().join(&name);
+            write_owner_only_atomic(&destination, b"long").unwrap();
+            assert_eq!(std::fs::read(&destination).unwrap(), b"long");
+            std::fs::remove_file(&destination).unwrap();
+        }
+        assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn restore_normal_directory_mode_keeps_inherited_setgid() {
+        // THE-3379: under a setgid (group-shared) parent a normal mkdir keeps
+        // S_ISGID; restoring the normal mode must not strip it.
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("group-shared");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let full_mode =
+            |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            full_mode(&parent) & 0o2000,
+            0o2000,
+            "Linux must allow the setgid test fixture"
+        );
+        let normal = parent.join("normal");
+        let staging = parent.join("staging");
+        std::fs::create_dir(&normal).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            full_mode(&normal) & 0o2000,
+            0o2000,
+            "Linux mkdir under a setgid directory must inherit setgid"
+        );
+        ensure_private_dir(&staging).unwrap();
+        restore_normal_directory_mode(&staging).unwrap();
+        assert_eq!(full_mode(&staging), full_mode(&normal));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_atomic_publishes_bare_relative_name_and_syncs_current_dir() {
+        // THE-3379: `Path::parent()` for a bare filename is an empty path.
+        let name = format!(
+            "thegn-relative-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let destination = Path::new(&name);
+        write_owner_only_atomic(destination, b"relative").unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"relative");
+        assert_eq!(mode_bits(destination).unwrap(), Some(0o600));
+        std::fs::remove_file(destination).unwrap();
+    }
+
+    #[test]
+    fn file_type_checks_compare_the_whole_format_field() {
+        // THE-3379: S_IFSOCK and S_IFLNK share bits with S_IFREG, and S_IFBLK
+        // with S_IFDIR, so a `contains` test misclassifies them.
+        use nix::sys::stat::SFlag;
+        let sock = SFlag::S_IFSOCK.bits() | 0o600;
+        let link = SFlag::S_IFLNK.bits() | 0o777;
+        let blk = SFlag::S_IFBLK.bits() | 0o600;
+        assert!(!mode_is_file_type(sock, SFlag::S_IFREG));
+        assert!(!mode_is_file_type(link, SFlag::S_IFREG));
+        assert!(!mode_is_file_type(blk, SFlag::S_IFDIR));
+        assert!(mode_is_file_type(
+            SFlag::S_IFREG.bits() | 0o644,
+            SFlag::S_IFREG
+        ));
+        assert!(mode_is_file_type(
+            SFlag::S_IFDIR.bits() | 0o700,
+            SFlag::S_IFDIR
+        ));
     }
 
     #[test]

@@ -2428,8 +2428,8 @@ fn abort_child(mut child: Child, grouping: ProcessGrouping) {
     }
 }
 
-/// Longest accepted `SharePlanFile::dest`, in bytes. Well under the common
-/// 255-byte NAME_MAX so the sibling temp name (`.<dest>.tmp-…`) also fits.
+/// Longest accepted `SharePlanFile::dest`, in bytes. The path-based atomic
+/// writer uses a short sibling temporary name independent of this value.
 const MAX_DEST_BYTES: usize = 200;
 
 /// Pure check that `dest` is exactly one plain, non-empty path component: no
