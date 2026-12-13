@@ -1,5 +1,6 @@
 //! `notifications.list` / `notifications.ack` (THE-2172).
 
+use super::approvals::is_request_row;
 use super::{JsonResult, decode, encode, feed};
 use crate::daemon::service::DaemonService;
 use thegn_core::db::Db;
@@ -17,24 +18,25 @@ fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_js
 }
 
 /// Apply an ack; returns the number of rows that were unread beforehand
-/// (best effort).
+/// (best effort). Approval-request rows are never acked through this capability,
+/// so neither the Lead nor an "ack all" can hide a request from the owner (THE-3421).
 fn ack_sync(db: &Db, target: &AckTarget) -> anyhow::Result<usize> {
-    let unread = db.get_unread_notifications()?;
-    let acked = match target {
-        AckTarget::One(id) => {
-            db.mark_notification_read(*id)?;
-            unread.iter().filter(|n| n.id == *id).count()
+    db.transaction_immediate(|db| {
+        let ackable: Vec<_> = db
+            .get_unread_notifications()?
+            .into_iter()
+            .filter(|n| !is_request_row(n))
+            .filter(|n| match target {
+                AckTarget::One(id) => n.id == *id,
+                AckTarget::All => true,
+                AckTarget::Worktree(w) => n.worktree_path == *w,
+            })
+            .collect();
+        for n in &ackable {
+            db.mark_notification_read(n.id)?;
         }
-        AckTarget::All => {
-            db.mark_all_notifications_read()?;
-            unread.len()
-        }
-        AckTarget::Worktree(w) => {
-            db.mark_notifications_read_for_worktree(w)?;
-            unread.iter().filter(|n| n.worktree_path == *w).count()
-        }
-    };
-    Ok(acked)
+        Ok(ackable.len())
+    })
 }
 
 /// Answer `notifications.list`.
@@ -60,6 +62,77 @@ pub(crate) async fn ack(svc: &DaemonService, req: serde_json::Value) -> JsonResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ask(db: &Db, worktree: &str) -> i64 {
+        let source = thegn_core::approval_request::source_ref(
+            "linear:THE-1",
+            "code",
+            "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901",
+        );
+        db.put_notification("agent_attention", &source, "Approval requested", worktree)
+            .unwrap()
+    }
+
+    fn unread_ids(db: &Db) -> Vec<i64> {
+        db.get_unread_notifications()
+            .unwrap()
+            .iter()
+            .map(|n| n.id)
+            .collect()
+    }
+
+    #[test]
+    fn ack_never_retires_an_approval_request() {
+        // THE-3421: only approvals.resolve / redeem may retire a request.
+        let db = Db::open_memory().unwrap();
+        let req = ask(&db, "/a");
+        let other = db.put_notification("agent_done", "i", "m", "/a").unwrap();
+
+        assert_eq!(ack_sync(&db, &AckTarget::One(req)).unwrap(), 0);
+        assert_eq!(unread_ids(&db), vec![other, req]);
+
+        assert_eq!(ack_sync(&db, &AckTarget::Worktree("/a".into())).unwrap(), 1);
+        assert_eq!(unread_ids(&db), vec![req]);
+
+        db.put_notification("agent_done", "i", "m", "/b").unwrap();
+        assert_eq!(ack_sync(&db, &AckTarget::All).unwrap(), 1);
+        assert_eq!(unread_ids(&db), vec![req]);
+    }
+
+    #[test]
+    fn ack_still_retires_a_malformed_approval_ref() {
+        let db = Db::open_memory().unwrap();
+        let forged = db
+            .put_notification("agent_attention", "approval:garbage", "x", "")
+            .unwrap();
+        assert_eq!(ack_sync(&db, &AckTarget::One(forged)).unwrap(), 1);
+        assert!(unread_ids(&db).is_empty());
+    }
+
+    #[test]
+    fn ack_rolls_back_the_batch_when_a_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let failing = db.put_notification("agent_done", "first", "x", "/a").unwrap();
+        let first_written = db
+            .put_notification("agent_done", "second", "x", "/a")
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_notification_ack BEFORE UPDATE OF read ON notifications \
+                 WHEN OLD.id = {failing} AND NEW.read = 1 BEGIN \
+                 SELECT RAISE(ABORT, 'injected notification ack failure'); END;"
+            ))
+            .unwrap();
+
+        assert!(ack_sync(&db, &AckTarget::All).is_err());
+        let unread = unread_ids(&db);
+        assert_eq!(unread.len(), 2);
+        assert!(unread.contains(&first_written));
+        assert!(unread.contains(&failing));
+    }
 
     #[test]
     fn list_and_ack_against_an_isolated_db() {

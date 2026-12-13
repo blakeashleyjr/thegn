@@ -165,7 +165,8 @@ impl Db {
     ) -> Result<usize> {
         Ok(self.conn().execute(
             "UPDATE approval_push_nonces SET used_at_ms=?4 \
-             WHERE issue_id=?1 AND stage=?2 AND commit_sha=?3 AND used_at_ms IS NULL",
+             WHERE issue_id=?1 AND stage=?2 AND lower(commit_sha)=lower(?3) \
+             AND used_at_ms IS NULL",
             params![issue, stage, sha, now_ms],
         )?)
     }
