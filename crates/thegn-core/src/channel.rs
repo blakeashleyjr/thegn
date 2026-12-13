@@ -81,20 +81,26 @@ pub enum Stability {
 /// enumerated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
-    /// The remaining experimental remote surface: Kubernetes placements
+    /// The remote surface: remote worktrees over SSH/mosh (`[sandbox.remote]`,
+    /// `[env.*] placement = "ssh"`), Kubernetes placements
     /// (`[env.*] placement = "k8s"`) and the direct-iroh control listener
-    /// (`serve --iroh-direct`, `pair direct`). Remote worktrees over SSH/mosh
-    /// (`[sandbox.remote]`, `[env.*] placement = "ssh"`) graduated out of this
-    /// gate and are stable; the clamp keeps them and drops only the rest.
+    /// (`serve --iroh-direct`, `pair direct`). Graduated to
+    /// [`Stable`](Stability::Stable) with remote offload (THE-2633): the clamp
+    /// keeps all of it and the verbs run on stable. The gate stays so the
+    /// verbs remain intent-tagged and doctor can report it.
     Remote,
-    /// Cloud execution providers (Fly / DO / VPS / Machine0 / Daytona / custom)
-    /// and the managed-sprite pool (`[host.*]`). Sprites and Vercel `[env.*]`
-    /// environments graduated out of this gate and are stable
-    /// (`EnvProviderKind::stable_channel`; the clamp keeps them).
+    /// Cloud execution providers (Sprites / Vercel / Fly / DO / VPS / Machine0 /
+    /// Daytona / custom) and the managed host pool (`[host.*]`, `thegn host`).
+    /// Graduated to [`Stable`](Stability::Stable) with remote offload
+    /// (THE-2633): the config clamp keeps every provider env and `[host.*]`.
+    /// The env wizard and `thegn fleet` still offer only the kinds
+    /// `EnvProviderKind::stable_channel` names (Sprites and Vercel) on stable;
+    /// that is their own guard, not this gate.
     Providers,
     /// The Observe dashboards + fleet-view app tab (`[observe]`).
     Observe,
-    /// The multi-host placement / host-as-resource engine (`[placement]`).
+    /// The multi-host placement / host-as-resource engine (`[placement]`,
+    /// `thegn placement`). Stable since remote offload graduated (THE-2633).
     Placement,
     /// Voice dictation (`[voice]`): stable, opt-in by config.
     Voice,
@@ -196,8 +202,9 @@ impl Feature {
     /// graduates from dev-only to shippable.
     pub const fn stability(self) -> Stability {
         match self {
-            // Remote offload graduated (THE-2633): Sprites/Vercel envs and
-            // placement ship on stable.
+            // Remote offload graduated (THE-2633): the whole remote surface
+            // (SSH, k8s, direct iroh), every provider env plus `[host.*]`, and
+            // placement ship on stable. Nothing for them is clamped or refused.
             Feature::Remote | Feature::Providers | Feature::Placement => Stability::Stable,
             // Observe stays dev-only until its dashboards are redesigned.
             // The confirmed experimental set for the pre-alpha.

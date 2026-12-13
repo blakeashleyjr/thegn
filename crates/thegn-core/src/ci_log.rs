@@ -18,10 +18,11 @@ pub const HARD_MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 pub const HARD_MAX_LOG_LINES: usize = 100_000;
 /// Version of the redaction rules applied to an entry's text. 0 = never
 /// redacted (or unknown), 1 = every cached row written before versioning (the
-/// integer `redacted` column held 1), 2 = the current `redact` rules. Bump it
+/// integer `redacted` column held 1), 2 = rules before unterminated quoted
+/// values were masked, 3 = the current `redact` rules. Bump it
 /// whenever `redact`/`redact_stream_line` learn a new secret shape, so cached
 /// rows are re-redacted on their next read.
-pub const REDACTION_POLICY_VERSION: u32 = 2;
+pub const REDACTION_POLICY_VERSION: u32 = 3;
 
 /// Sanitize CI log text through the shared terminal text policy while
 /// preserving line formatting.
@@ -175,15 +176,19 @@ static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*)[^\s]+(?:\s+[^\s]+)?").unwrap()
 });
 static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer\s+)[^\s]+").unwrap());
+// The quoted forms consume through a closing quote even across lines. When no
+// closing quote exists, `$` masks only through the current line; this keeps
+// whole-text redaction safe for closed multiline values and consistent with
+// streaming redaction for unterminated values.
 static DOUBLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)"[^"]*""#,
+        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)(?:"[^"]*"|"[^"\r\n]*$)"#,
     )
     .unwrap()
 });
 static SINGLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)'[^']*'"#,
+        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)(?:'[^']*'|'[^'\r\n]*$)"#,
     )
     .unwrap()
 });
@@ -1288,6 +1293,67 @@ mod tests {
         assert!(out.contains("ordinary diagnostic"));
         assert!(out.contains("ordinary-diagnostic"));
         assert_eq!(out.lines().count(), text.lines().count());
+    }
+
+    #[test]
+    fn unterminated_quoted_secret_is_masked_to_end_of_line() {
+        for (text, value) in [
+            ("secret=\"abc\nnext line\n", "abc"),
+            ("api_key='xyz\nnext line\n", "xyz"),
+            ("PASSWORD: \"hunter2\r\nnext line\r\n", "hunter2"),
+            // Closing quote on a later line: only the first line is masked and
+            // line structure survives.
+            ("db_password=\"p4ss\ncontinued\" done\nnext line\n", "p4ss"),
+        ] {
+            let out = redact(text);
+            assert!(!out.contains(value), "{text:?} -> {out:?}");
+            assert!(out.contains(REDACTION_MARKER), "{out:?}");
+            assert!(out.contains("next line"), "{out:?}");
+            assert_eq!(out.lines().count(), text.lines().count(), "{out:?}");
+            assert_eq!(out.matches("\r\n").count(), text.matches("\r\n").count());
+
+            let mut in_pem = false;
+            let streamed = text
+                .split_inclusive('\n')
+                .map(|line| redact_stream_line(line.as_bytes(), &mut in_pem))
+                .collect::<String>();
+            assert!(!streamed.contains(value), "{text:?} -> {streamed:?}");
+        }
+        // A row cached under the previous rules is re-redacted on read.
+        let cached = CiLogEntry {
+            text: "secret=\"abc\nnext line\n".into(),
+            policy_version: 2,
+            ..CiLogEntry::default()
+        }
+        .revalidated();
+        assert!(!cached.text.contains("abc"), "{:?}", cached.text);
+        assert_eq!(cached.policy_version, REDACTION_POLICY_VERSION);
+        // Terminated quoted values on one line are unchanged in behaviour.
+        assert_eq!(
+            redact("token=\"abc\" tail"),
+            format!("token=\"{REDACTION_MARKER}\" tail")
+        );
+    }
+
+    #[test]
+    fn closed_multiline_quoted_secrets_are_masked_through_the_closing_quote() {
+        for (text, fragments) in [
+            (
+                "secret=\"first-fragment\ncontinued-fragment\" ordinary text\n",
+                ["first-fragment", "continued-fragment"],
+            ),
+            (
+                "password='first-single\ncontinued-single' ordinary text\n",
+                ["first-single", "continued-single"],
+            ),
+        ] {
+            let out = redact(text);
+            for fragment in fragments {
+                assert!(!out.contains(fragment), "{text:?} -> {out:?}");
+            }
+            assert!(out.contains("ordinary text"), "{out:?}");
+            assert!(out.contains(REDACTION_MARKER), "{out:?}");
+        }
     }
 
     #[test]

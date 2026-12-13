@@ -1851,9 +1851,10 @@ fn channel_report(cfg: &Config) {
     }
 }
 
-/// One feature row's state text for the `doctor` release-channel table. The
-/// sandbox + remote programme features (WS00-P1-01) read "not yet implemented"
-/// until each owner item replaces the text.
+/// One feature row's state text for the `doctor` release-channel table. Stable
+/// graduated features report as enabled; only experimental features report as
+/// dev-only on stable. The sandbox programme row still notes that its future
+/// config-defined/plugin backends are not yet implemented.
 fn feature_state_line(
     feature: thegn_core::channel::Feature,
     channel: thegn_core::channel::Channel,
