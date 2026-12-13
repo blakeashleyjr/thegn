@@ -188,6 +188,16 @@ their count; `fleet list --all` SHALL show them.
 - **THEN** it reports the cost using the published Sprites CPU and memory
   rates, matching the pricing source used by the fleet cost report
 
+#### Scenario: Partial Sprites usage window is a lower bound
+
+- **WHEN** the Sprites usage API marks any of the account usage windows
+  (today, month to date, recent) as `partial`
+- **THEN** the account-usage spend is still priced from the readings, but the
+  masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
+  "sprites usage: partial window: lower bound" total, `thegn fleet cost`
+  appends "partial usage window (lower bound)" to its sprites line, and the
+  JSON report sets `cost.sprites.partial` to `true`
+
 #### Scenario: Fleet list hides down records by default
 
 - **WHEN** the fleet contains down records and the user runs `fleet list`

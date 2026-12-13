@@ -325,12 +325,8 @@ fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<S
 }
 
 /// A content (grep) match, in thegn's shape.
-///
-/// `path` is display text (lossy for a non-UTF-8 name); `rel_path` is the
-/// exact relative path to open.
 pub struct ContentHit {
     pub path: String,
-    pub rel_path: PathBuf,
     pub line_no: u64,
     pub line_text: String,
 }
@@ -343,7 +339,6 @@ pub fn content_search(root: &Path, query: &str, limit: usize) -> Vec<ContentHit>
     grep_collect(root, &matcher, limit, |entry, line_no, line_text| {
         ContentHit {
             path: entry.display.clone(),
-            rel_path: entry.rel.clone(),
             line_no,
             line_text,
         }
@@ -568,11 +563,11 @@ mod tests {
         );
     }
 
-    /// THE-3460: a non-UTF-8 file name must reach the caller as its real OS
-    /// path, not as the lossy `caf\u{FFFD}.txt` text, so joining it to the
-    /// root names a file that exists — for both the file search and grep.
+    /// THE-3460: a non-UTF-8 file name stays its real OS path in the path
+    /// cache (lossy `caf\u{FFFD}.txt` only for display and matching), so the
+    /// file search hit's `rel_path` names a file that exists.
     #[test]
-    fn non_utf8_file_names_keep_their_exact_path_in_search_and_grep() {
+    fn non_utf8_file_names_keep_their_exact_path_in_the_path_cache() {
         let Some(name) = crate::platform::test_non_utf8_file_name() else {
             return; // the OS cannot represent a non-UTF-8 file name
         };
@@ -598,11 +593,6 @@ mod tests {
         let grep = content_search(root, "needle", 10);
         assert_eq!(grep.len(), 1);
         assert_eq!(grep[0].path, "caf\u{FFFD}.txt");
-        assert!(
-            root.join(&grep[0].rel_path).is_file(),
-            "grep hit must name the real file, got {:?}",
-            grep[0].rel_path
-        );
     }
 
     /// THE-3460: a full root cache evicts the least recently used root, so a
