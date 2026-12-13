@@ -118,6 +118,8 @@ explicit user-gesture path.
 
 - **WHEN** reattach, fallback or exit ends a pane generation
 - **THEN** partial and unadmitted pending clipboard state SHALL be cleared without joining queued old bytes to the new generation
+- **AND** when an unadmitted pending clipboard set is discarded, the status line SHALL show a fixed, payload-free notice at most once
+- **AND** fallback SHALL retain its fresh-session or relaunch status alongside the notice, while reattach or exit with no new status SHALL replace the old status with the notice
 
 #### Scenario: Writer ownership
 

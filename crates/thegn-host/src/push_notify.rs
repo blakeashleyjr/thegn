@@ -136,7 +136,7 @@ fn acquire_rate_limit(
             Decision::Send => return true,
             Decision::Defer(delay) => {
                 snapshot.event(sink, DeliveryEvent::Retry);
-                rt.block_on(tokio::time::sleep(delay));
+                rt.block_on(async { tokio::time::sleep(delay).await });
             }
             Decision::Drop => {
                 snapshot.event(sink, DeliveryEvent::RateLimitDrop);
@@ -245,5 +245,22 @@ mod tests {
             rate_limit_decision(&mut limiter, Duration::ZERO),
             Decision::Drop
         );
+    }
+
+    #[test]
+    fn deferred_rate_limit_wait_runs_on_a_plain_worker_thread() {
+        let snapshot = DeliverySnapshot::default();
+        snapshot.configure([(String::from("slack"), String::from("slack"))]);
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut limiter = TokenBucket::for_kind(PushKind::Slack);
+            assert!(acquire_rate_limit(&mut limiter, &rt, &snapshot, "slack"));
+            assert!(acquire_rate_limit(&mut limiter, &rt, &snapshot, "slack"));
+        });
+
+        assert!(worker.join().is_ok(), "deferred wait must not panic");
     }
 }
