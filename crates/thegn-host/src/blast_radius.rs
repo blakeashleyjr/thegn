@@ -193,11 +193,22 @@ fn build_graph_with_file_persist_hook(
     lsp: &LspInner,
     db: &Db,
     cancel: &CancelToken,
-    mut after_file_persist: impl FnMut(),
+    after_file_persist: impl FnMut(),
 ) -> Option<bool> {
     let loc = GitLoc::for_worktree(root);
+    build_graph_with_loc_and_file_persist_hook(root, &loc, lsp, db, cancel, after_file_persist)
+}
+
+fn build_graph_with_loc_and_file_persist_hook(
+    root: &Path,
+    loc: &GitLoc,
+    lsp: &LspInner,
+    db: &Db,
+    cancel: &CancelToken,
+    mut after_file_persist: impl FnMut(),
+) -> Option<bool> {
     let root_s = root.to_string_lossy().into_owned();
-    let diff = head_diff_text(&loc)?;
+    let diff = head_diff_text(loc)?;
     let files = thegn_core::patch::parse_patch(&diff);
     if files.is_empty() || files.len() > MAX_CHANGED_FILES {
         return Some(false);
@@ -221,16 +232,21 @@ fn build_graph_with_file_persist_hook(
             continue;
         };
         let hash = source_hash(&src);
-        // Incremental skip: unchanged source ⇒ its edges are already current.
-        if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(hash.as_str()) {
+        // The prefix invalidates hashes written before outgoing edges were
+        // reconciled. Those entries must pass through reconciliation once.
+        let completed_hash = format!("semantic-graph-v2:{hash}");
+        if db.file_source_hash(&abs_s).ok().flatten().as_deref()
+            == Some(completed_hash.as_str())
+        {
             continue;
         }
 
         let file_entities = semantic::parse_entities(&src, lang);
         let changed = semantic::entities_for_diff(&src, lang, &f.hunks);
 
-        // Persist this file's entities (drops entities that vanished) + hash.
-        let rows = entity_rows(&root_s, &abs_s, &file_entities, &hash);
+        // Persist entities with an incomplete marker. The completed hash is
+        // recorded only after all outgoing edges have been reconciled.
+        let rows = entity_rows(&root_s, &abs_s, &file_entities, "");
         let _ = db.replace_file_entities(&abs_s, &rows); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         after_file_persist();
         if invalidate_cancelled_file(db, cancel, &root_s, &abs_s, &file_entities) {
@@ -240,6 +256,8 @@ fn build_graph_with_file_persist_hook(
         cache.insert(
             abs_s.clone(),
             FileParse {
+                // Caller upserts must not make a later changed-file turn look
+                // reconciled before that file has had its own pass.
                 hash: hash.clone(),
                 entities: file_entities.clone(),
             },
@@ -247,9 +265,19 @@ fn build_graph_with_file_persist_hook(
 
         // Outgoing edges from this re-parsed caller file to callees that are not
         // re-queried below would otherwise outlive a dropped call.
-        changed_any |= prune_stale_caller_edges(db, &root_s, &abs_s, &src, &file_entities);
+        match prune_stale_caller_edges(db, &root_s, &abs_s, &src, &file_entities) {
+            Ok(removed) => changed_any |= removed,
+            Err(error) => {
+                tracing::debug!(target: "thegn::blast_radius", %error, file = %abs_s, "failed to reconcile outgoing semantic edges");
+                return None;
+            }
+        }
 
         if changed.is_empty() {
+            let rows = entity_rows(&root_s, &abs_s, &file_entities, &completed_hash);
+            if db.replace_file_entities(&abs_s, &rows).is_err() {
+                return None;
+            }
             continue;
         }
 
@@ -370,6 +398,10 @@ fn build_graph_with_file_persist_hook(
             let _ = db.upsert_entity(c); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         }
         let _ = db.replace_edges_for_dsts(&callee_ids, &edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        let rows = entity_rows(&root_s, &abs_s, &file_entities, &completed_hash);
+        if db.replace_file_entities(&abs_s, &rows).is_err() {
+            return None;
+        }
         changed_any = true;
     }
 
@@ -389,12 +421,23 @@ fn prune_stale_caller_edges(
     abs_file: &str,
     src: &str,
     entities: &[Entity],
-) -> bool {
-    let Ok(edges) = db.edges_from_file(abs_file) else {
-        return false;
-    };
+) -> anyhow::Result<bool> {
+    let edges = db.edges_from_file(abs_file)?;
+    prune_edge_rows(edges, root, abs_file, src, entities, |stale| {
+        db.delete_edges(stale)
+    })
+}
+
+fn prune_edge_rows(
+    edges: Vec<(SemEdgeRow, String)>,
+    root: &str,
+    abs_file: &str,
+    src: &str,
+    entities: &[Entity],
+    delete_edges: impl FnOnce(&[(String, String)]) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     if edges.is_empty() {
-        return false;
+        return Ok(false);
     }
     let lines: Vec<&str> = src.lines().collect();
     let by_id: HashMap<String, &Entity> = entities
@@ -411,10 +454,10 @@ fn prune_stale_caller_edges(
         .map(|(edge, _)| (edge.src_id, edge.dst_id))
         .collect();
     if stale.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let _ = db.delete_edges(&stale); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
-    true
+    delete_edges(&stale)?;
+    Ok(true)
 }
 
 /// Whether `entity`'s 1-based inclusive line span in `lines` contains `name`
@@ -833,30 +876,21 @@ mod tests {
 
     #[test]
     fn head_diff_only_treats_an_unborn_head_as_an_empty_pass() {
-        fn git(root: &Path, args: &[&str]) {
-            let mut cmd = thegn_core::util::git_cmd(root);
-            cmd.args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null");
-            crate::bounded_git_probe::capture(cmd, None, "blast-radius test fixture")
-                .unwrap_or_else(|error| panic!("git {args:?} failed: {error}"));
-        }
-
         let unborn = tempfile::tempdir().unwrap();
-        git(unborn.path(), &["init", "-q"]);
+        fixture_git(unborn.path(), &["init", "-q"]);
         let loc = GitLoc::Local(unborn.path().to_path_buf());
         assert_eq!(head_diff_text(&loc).as_deref(), Some(""));
 
         let committed = tempfile::tempdir().unwrap();
-        git(committed.path(), &["init", "-q"]);
-        git(committed.path(), &["config", "user.name", "Test"]);
-        git(
+        fixture_git(committed.path(), &["init", "-q"]);
+        fixture_git(committed.path(), &["config", "user.name", "Test"]);
+        fixture_git(
             committed.path(),
             &["config", "user.email", "test@example.invalid"],
         );
         std::fs::write(committed.path().join("tracked.txt"), "tracked\n").unwrap();
-        git(committed.path(), &["add", "tracked.txt"]);
-        git(
+        fixture_git(committed.path(), &["add", "tracked.txt"]);
+        fixture_git(
             committed.path(),
             &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
         );
@@ -870,8 +904,14 @@ mod tests {
         cmd.args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null");
-        crate::bounded_git_probe::capture(cmd, None, "blast-radius test fixture")
-            .unwrap_or_else(|error| panic!("git {args:?} failed: {error}"));
+        let output = cmd
+            .output()
+            .unwrap_or_else(|error| panic!("git {args:?} failed to start: {error}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -971,7 +1011,14 @@ mod tests {
         let supervisor = crate::lsp::LspSupervisor::from_config(&config);
         let lsp = supervisor.handle();
         assert_eq!(
-            build_graph(repo.path(), &lsp, &db, &CancelToken::new()),
+            build_graph_with_loc_and_file_persist_hook(
+                repo.path(),
+                &GitLoc::Local(repo.path().to_path_buf()),
+                &lsp,
+                &db,
+                &CancelToken::new(),
+                || {},
+            ),
             Some(true)
         );
         let callers: Vec<String> = db
@@ -995,6 +1042,55 @@ mod tests {
         assert!(!entity_mentions(&lines, &ent(1, 2), "g"));
         assert!(entity_mentions(&lines, &ent(1, 4), "g"));
         assert!(!entity_mentions(&lines, &ent(4, 9), "g"));
+    }
+
+    #[test]
+    fn failed_outgoing_edge_deletion_stays_retryable() {
+        let root = "/wt";
+        let file = "/wt/src/a.rs";
+        let src_id = entity_id(
+            root,
+            file,
+            "caller",
+            thegn_core::semantic::EntityKind::Function,
+        );
+        let edge = SemEdgeRow {
+            src_id: src_id.clone(),
+            dst_id: "callee-id".into(),
+            kind: "ref".into(),
+        };
+        let stale = vec![(edge.clone(), "g".to_string())];
+        let entity = Entity {
+            kind: thegn_core::semantic::EntityKind::Function,
+            name: "caller".into(),
+            start_line: 1,
+            end_line: 1,
+        };
+
+        let failed = prune_edge_rows(
+            stale.clone(),
+            root,
+            file,
+            "fn caller() { h(); }",
+            std::slice::from_ref(&entity),
+            |_| Err(anyhow::anyhow!("injected transient write failure")),
+        );
+        assert!(failed.is_err());
+
+        let mut deleted = Vec::new();
+        let retried = prune_edge_rows(
+            stale,
+            root,
+            file,
+            "fn caller() { h(); }",
+            std::slice::from_ref(&entity),
+            |edges| {
+                deleted.extend_from_slice(edges);
+                Ok(())
+            },
+        );
+        assert!(matches!(retried, Ok(true)));
+        assert_eq!(deleted, vec![(src_id, edge.dst_id)]);
     }
 
     #[test]
