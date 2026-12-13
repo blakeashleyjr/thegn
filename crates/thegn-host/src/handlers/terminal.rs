@@ -43,6 +43,22 @@ pub(crate) fn taken_names(
     taken
 }
 
+/// Choose a terminal name by exact equality. Git branch nesting rules do not
+/// apply to terminal registry names, where `ops` and `ops/shell` are distinct.
+pub(crate) fn unique_name(seed: &str, taken: &[String]) -> String {
+    if !taken.iter().any(|name| name == seed) {
+        return seed.to_string();
+    }
+    let mut suffix = 1;
+    loop {
+        let candidate = format!("{seed}-{suffix}");
+        if !taken.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 /// Open the new-terminal wizard, seeding it with existing terminal names so its
 /// random default slug is deduped (back-to-back creates would otherwise collide).
 pub(crate) fn open_wizard(
@@ -441,6 +457,51 @@ mod tests {
             !taken.contains(&"home".to_string()),
             "a worktree group is not a terminal name"
         );
+    }
+
+    #[test]
+    fn submitting_a_nested_terminal_name_preserves_the_existing_row_and_group() {
+        use thegn_core::store::WorkspaceStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        write_terminal_row(&db, &choice("ops", "local", "")).unwrap();
+        write_terminal_row(&db, &choice("ops/shell", "ssh", "bwrap")).unwrap();
+        let original = db
+            .terminals()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "ops/shell")
+            .unwrap();
+        let mut session = test_session();
+        session
+            .worktrees
+            .push(crate::session::WorktreeGroup::terminal("ops"));
+        session
+            .worktrees
+            .push(crate::session::WorktreeGroup::terminal("ops/shell"));
+        let names = taken_names(&session, &db.terminals().unwrap());
+        let mut submitted = choice("ops/shell", "local", "");
+        submitted.name = unique_name(&submitted.name, &names);
+        assert_eq!(submitted.name, "ops/shell-1");
+
+        write_terminal_row(&db, &submitted).unwrap();
+        let mut panes = test_panes();
+        push_terminal_group(&mut session, &mut panes, &submitted);
+
+        let rows = db.terminals().unwrap();
+        let preserved = rows.iter().find(|row| row.name == "ops/shell").unwrap();
+        assert_eq!(preserved.kind, original.kind);
+        assert_eq!(preserved.connection_string, original.connection_string);
+        assert!(rows.iter().any(|row| row.name == "ops/shell-1"));
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .filter(|group| group.kind == GroupKind::Terminal && group.name == "ops/shell")
+                .count(),
+            1
+        );
+        assert!(session.worktrees.iter().any(|group| group.name == "ops/shell-1"));
     }
 
     #[test]

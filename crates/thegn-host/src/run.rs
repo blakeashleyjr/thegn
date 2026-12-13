@@ -21944,8 +21944,8 @@ async fn event_loop<T: Terminal>(
                                         .map(|g| g.name.clone()),
                                 );
                                 names.extend(workspace_pool.resident_terminal_names());
-                                let taken = thegn_core::worktree::BranchSet::from_names(names);
-                                choice.name = thegn_core::worktree::dedupe(&choice.name, &taken);
+                                choice.name =
+                                    crate::handlers::terminal::unique_name(&choice.name, &names);
                             }
                             // The live spawn reads the in-process choice registry;
                             // persistence runs on the FIFO writer and reports failures asynchronously.
