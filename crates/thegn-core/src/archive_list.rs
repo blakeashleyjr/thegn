@@ -423,7 +423,6 @@ pub fn tar_listing<R: Read>(
                     {
                         None => listing.truncated = Some(Truncation::Cancelled),
                         Some(got) => {
-                            scanned = scanned.saturating_add(got);
                             if got < room {
                                 return Err("tar data truncated".into());
                             }
@@ -444,7 +443,6 @@ pub fn tar_listing<R: Read>(
                     {
                         None => listing.truncated = Some(Truncation::Cancelled),
                         Some(got) => {
-                            scanned = scanned.saturating_add(got);
                             if got < room {
                                 return Err("tar data truncated".into());
                             }
@@ -465,7 +463,6 @@ pub fn tar_listing<R: Read>(
                     {
                         None => listing.truncated = Some(Truncation::Cancelled),
                         Some(got) => {
-                            scanned = scanned.saturating_add(got);
                             if got < room {
                                 return Err("tar data truncated".into());
                             }
