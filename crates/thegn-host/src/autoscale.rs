@@ -74,6 +74,45 @@ fn forget_engine_host_def(db: &Db, name: &str) {
     }
 }
 
+fn forget_engine_host_def_if_matches(db: &Db, name: &str, expected: &HostConfig) -> Result<bool> {
+    use thegn_core::host_config::same_host_authority;
+    let Some((_, actual)) = db
+        .host_defs()?
+        .into_iter()
+        .find(|(stored, _)| stored == name)
+    else {
+        return Ok(false);
+    };
+    if !same_host_authority(&actual, expected) {
+        tracing::warn!(
+            target: "thegn::placement",
+            host = name,
+            "not removing persisted host definition because its authority changed"
+        );
+        return Ok(false);
+    }
+    db.host_delete(&HostId::named(name))?;
+    Ok(true)
+}
+
+fn destroy_orphan_and_cleanup(
+    name: &str,
+    cleanup: impl FnOnce() -> Result<()>,
+    destroy: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    cleanup().with_context(|| format!("clean up reaped engine host definition {name}"))?;
+    destroy()?;
+    Ok(())
+}
+
+fn clear_lane_marker(db: &Db, key: &str) -> Result<bool> {
+    let cleared = db.health_clear(key)?;
+    if cleared {
+        note_capacity_freed();
+    }
+    Ok(cleared)
+}
+
 /// Synthetic provider config for a template lane (the engine has no env; the
 /// lane carries everything the VPS driver needs).
 fn lane_provider_config(cfg: &Config, t: &ManagedTemplate) -> EnvProviderConfig {
@@ -157,8 +196,14 @@ pub(crate) fn provision_managed(
         }
     };
     // A successful create clears the lane's marker (explicit fail-back).
-    let _ = db.health_clear(&template.lane_key()); // best-effort: cache write: the successful create already reported; the marker clear is bookkeeping
-    note_capacity_freed();
+    if let Err(error) = clear_lane_marker(db, &template.lane_key()) {
+        tracing::warn!(
+            target: "thegn::placement",
+            lane = %template.lane_key(),
+            %error,
+            "could not clear autoscale lane marker"
+        );
+    }
     // Fixed-cost meter: an engine host bills from create to destroy. Rate
     // from [placement.price."provider:size"] (fallback "provider"); unpriced
     // meters at 0 with a one-time warn (placement list shows "unpriced").
@@ -341,21 +386,12 @@ pub(crate) fn scaledown_tick(cfg: &Config) {
     if !cfg.placement.enabled || !a.enabled {
         return;
     }
-    let db = match Db::open() {
-        Ok(db) => db,
-        Err(error) => {
-            warn_scaledown_unreadable("the database could not be opened", &error);
-            return;
-        }
+    let Some((db, rows)) =
+        scaledown_state(Db::open, |db| db.capacity_all(), warn_scaledown_unreadable)
+    else {
+        return;
     };
     let now = unix_now();
-    let rows = match db.capacity_all() {
-        Ok(rows) => rows,
-        Err(error) => {
-            warn_scaledown_unreadable("host capacity could not be read", &error);
-            return;
-        }
-    };
     let mut inputs = Vec::new();
     for row in &rows {
         if row.ownership != HostOwnership::Managed || row.template.is_empty() {
@@ -383,6 +419,27 @@ pub(crate) fn scaledown_tick(cfg: &Config) {
         destroy_engine_host(cfg, &db, &host, &rows);
     }
     reap_unregistered(cfg, &db, &rows);
+}
+
+fn scaledown_state(
+    open: impl FnOnce() -> Result<Db>,
+    read_capacity: impl FnOnce(&Db) -> Result<Vec<HostCapacityRow>>,
+    mut warn: impl FnMut(&str, &anyhow::Error),
+) -> Option<(Db, Vec<HostCapacityRow>)> {
+    let db = match open() {
+        Ok(db) => db,
+        Err(error) => {
+            warn("the database could not be opened", &error);
+            return None;
+        }
+    };
+    match read_capacity(&db) {
+        Ok(rows) => Some((db, rows)),
+        Err(error) => {
+            warn("host capacity could not be read", &error);
+            None
+        }
+    }
 }
 
 /// How often a scale-down tick that cannot read its state warns (the tick
@@ -562,9 +619,20 @@ fn reaper_lanes(managed: &[ManagedTemplate]) -> Vec<&ManagedTemplate> {
     let mut seen = std::collections::BTreeSet::new();
     managed
         .iter()
-        .filter(|t| thegn_core::config::vps_provider_kind(&t.provider))
-        .filter(|t| seen.insert(t.provider.trim().to_string()))
+        .filter(|t| {
+            let Some(identity) = canonical_vps_provider(&t.provider) else {
+                return false;
+            };
+            seen.insert(identity.to_string())
+        })
         .collect()
+}
+
+fn canonical_vps_provider(provider: &str) -> Option<&'static str> {
+    match thegn_svc::vps::VpsKind::parse(provider.trim())? {
+        thegn_svc::vps::VpsKind::Hetzner => Some("hetzner"),
+        thegn_svc::vps::VpsKind::DigitalOcean => Some("digitalocean"),
+    }
 }
 
 /// Destroy `tg-auto-*` instances that exist at the vendor but have no
@@ -583,7 +651,10 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
     let now = unix_now();
     let ours = thegn_svc::vps::host_label();
     for t in reaper_lanes(&cfg.placement.autoscale.managed) {
-        let pc = lane_provider_config(cfg, t);
+        let mut pc = lane_provider_config(cfg, t);
+        if let Some(provider) = canonical_vps_provider(&t.provider) {
+            pc.provider = provider.to_string();
+        }
         let Some(provider) = crate::provider_factory::vps_provider_for(&pc, "reap-probe") else {
             continue;
         };
@@ -601,18 +672,39 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
                 )),
                 AutoOrphan::Reap => {
                     let name = inst.name.clone();
-                    match crate::agent::block_on_provider(|| async {
-                        use thegn_svc::provider::RemoteProvider;
-                        provider.destroy(&name).await
-                    }) {
+                    let Some(ip) = inst.ip.as_deref() else {
+                        thegn_core::msg::warn(&format!(
+                            "placement: cannot reap unregistered engine host {name}: provider did not report its address; will retry next scan"
+                        ));
+                        continue;
+                    };
+                    let expected = match engine_host_config(&name, ip) {
+                        Ok(expected) => expected,
+                        Err(error) => {
+                            thegn_core::msg::warn(&format!(
+                                "placement: cannot reap unregistered engine host {name}: could not verify its host definition ({error:#}); will retry next scan"
+                            ));
+                            continue;
+                        }
+                    };
+                    let destroy = || {
+                        crate::agent::block_on_provider(|| async {
+                            use thegn_svc::provider::RemoteProvider;
+                            provider.destroy(&name).await
+                        })
+                    };
+                    match destroy_orphan_and_cleanup(
+                        &name,
+                        || forget_engine_host_def_if_matches(db, &name, &expected).map(|_| ()),
+                        destroy,
+                    ) {
                         Ok(()) => {
-                            forget_engine_host_def(db, &name);
                             thegn_core::msg::warn(&format!(
                                 "placement: reaped unregistered engine host {name} (crashed create?)"
                             ));
                         }
                         Err(error) => thegn_core::msg::warn(&format!(
-                            "placement: destroy of unregistered engine host {name} failed: {error:#}; will retry next scan"
+                            "placement: destroy or cleanup of unregistered engine host {name} failed: {error:#}; will retry next scan"
                         )),
                     }
                 }
@@ -641,12 +733,29 @@ pub(crate) fn note_capacity_freed() {
     CAPACITY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Release a tenancy and notify queued worktrees only when a live row changed.
+pub(crate) fn release_tenancy(db: &Db, sandbox: &str, now: i64) -> Result<bool> {
+    let released = db.tenancy_release(sandbox, now)?;
+    if released {
+        note_capacity_freed();
+    }
+    Ok(released)
+}
+
 pub(crate) fn queue_worktree(worktree: &str) {
     let epoch = CAPACITY_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     QUEUED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(worktree.to_string(), epoch);
+}
+
+/// Remove a queued placement after it succeeds or its worktree is deleted.
+pub(crate) fn forget_queued_worktree(worktree: &str) {
+    QUEUED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(worktree);
 }
 
 /// Drain the queued worktrees whose placement could now succeed: those queued
@@ -1091,9 +1200,12 @@ mod tests {
 
     #[test]
     fn queue_nudges_only_worktrees_queued_before_capacity_freed() {
+        use thegn_core::capacity::ResourceReq;
+        use thegn_core::store::{PlacementStore, TenancyMode, TenancyRow, TenancyState};
         // One test owns the process-wide queue + epoch so parallel tests
         // cannot race each other's assertions.
         let _ = nudge_queued();
+        let db = Db::open_memory().expect("in-memory database");
         queue_worktree("/wt/q1");
         queue_worktree("/wt/q2");
         queue_worktree("/wt/q1");
@@ -1101,13 +1213,68 @@ mod tests {
             nudge_queued().is_empty(),
             "nothing freed since queueing: no 'capacity may have freed' hint"
         );
-        note_capacity_freed();
+        assert!(!release_tenancy(&db, "missing", 2).unwrap());
+        assert!(!clear_lane_marker(&db, "tpl:hetzner/missing").unwrap());
+        assert!(
+            nudge_queued().is_empty(),
+            "missing state does not advance capacity"
+        );
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "live".into(),
+                host: HostId::named("host-a"),
+                worktree: "/wt/live".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: ResourceReq::default(),
+                state: TenancyState::Active,
+                reserved_at: 1,
+                activated_at: Some(1),
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert!(release_tenancy(&db, "live", 2).unwrap());
+        assert!(
+            !release_tenancy(&db, "live", 3).unwrap(),
+            "already released is a no-op"
+        );
         queue_worktree("/wt/q3"); // queued after the release
         let drained = nudge_queued();
         assert_eq!(drained, vec!["/wt/q1".to_string(), "/wt/q2".to_string()]);
         assert!(nudge_queued().is_empty(), "q3 waits for the next release");
-        note_capacity_freed();
+        db.health_mark(&HealthMarker {
+            key: "tpl:hetzner/cx22".into(),
+            kind: "create_failure".into(),
+            reason: "test marker".into(),
+            since_ms: 1,
+            retry_at_ms: 10,
+            consecutive: 1,
+        })
+        .unwrap();
+        assert!(clear_lane_marker(&db, "tpl:hetzner/cx22").unwrap());
         assert_eq!(nudge_queued(), vec!["/wt/q3".to_string()]);
+        // A worktree can succeed on a manual re-open while it is waiting in
+        // the queue; a later unrelated capacity event must not hint it again.
+        queue_worktree("/wt/manual-retry");
+        forget_queued_worktree("/wt/manual-retry");
+        queue_worktree("/wt/deleted");
+        forget_queued_worktree("/wt/deleted");
+        db.health_mark(&HealthMarker {
+            key: "tpl:hetzner/cx23".into(),
+            kind: "create_failure".into(),
+            reason: "test marker".into(),
+            since_ms: 1,
+            retry_at_ms: 10,
+            consecutive: 1,
+        })
+        .unwrap();
+        assert!(clear_lane_marker(&db, "tpl:hetzner/cx23").unwrap());
+        assert!(
+            nudge_queued().is_empty(),
+            "a successful manual retry is removed before the next capacity event"
+        );
         assert!(nudge_queued().is_empty());
     }
 
@@ -1164,6 +1331,69 @@ mod tests {
     }
 
     #[test]
+    fn orphan_cleanup_only_removes_the_matching_engine_authority() {
+        use thegn_core::host_config::EnvSshConfig;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let name = "tg-auto-cx22-0000000000000009";
+        let expected = engine_host_config(name, "203.0.113.9").unwrap();
+        db.put_host_def(name, &expected, 1).unwrap();
+        assert!(forget_engine_host_def_if_matches(&db, name, &expected).unwrap());
+        assert!(db_host_def(&db, name).unwrap().is_none());
+
+        let independent = HostConfig {
+            ssh: EnvSshConfig {
+                host: "root@198.51.100.44".into(),
+                ..Default::default()
+            },
+            ..HostConfig::default()
+        };
+        db.put_host_def(name, &independent, 2).unwrap();
+        assert!(!forget_engine_host_def_if_matches(&db, name, &expected).unwrap());
+        assert!(db_host_def(&db, name).unwrap().is_some());
+    }
+
+    #[test]
+    fn reaper_cleanup_failure_keeps_vendor_instance_for_retry() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let name = "tg-auto-cx22-0000000000000010";
+        let expected = engine_host_config(name, "203.0.113.10").unwrap();
+        db.put_host_def(name, &expected, 1).unwrap();
+        let mut destroyed = false;
+
+        let result = destroy_orphan_and_cleanup(
+            name,
+            || Err(anyhow!("database is locked")),
+            || {
+                destroyed = true;
+                Ok(())
+            },
+        );
+        assert!(
+            !destroyed,
+            "the reaper preserves the vendor record when cleanup fails"
+        );
+        assert!(result.is_err());
+        assert!(db_host_def(&db, name).unwrap().is_some());
+
+        destroy_orphan_and_cleanup(
+            name,
+            || forget_engine_host_def_if_matches(&db, name, &expected).map(|_| ()),
+            || {
+                destroyed = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            destroyed,
+            "the reaper destroys only after local cleanup succeeds"
+        );
+        assert!(db_host_def(&db, name).unwrap().is_none());
+    }
+
+    #[test]
     fn reaper_lists_each_provider_account_once() {
         let lane = |provider: &str, size: &str| ManagedTemplate {
             provider: provider.into(),
@@ -1172,10 +1402,10 @@ mod tests {
         };
         let managed = vec![
             lane("hetzner", "cx22"),
-            lane(" hetzner ", "cx32"),
+            lane(" HETZNER ", "cx32"),
+            lane("hetzner", "cx42"),
             lane("sprites", "big"),
             lane("digitalocean", "s-1vcpu-1gb"),
-            lane("hetzner", "cx42"),
         ];
 
         let lanes: Vec<(String, String)> = reaper_lanes(&managed)
@@ -1216,5 +1446,28 @@ mod tests {
         );
         let later = start + SCALEDOWN_UNREADABLE_WARN_EVERY;
         assert!(scaledown_unreadable_warning(&mut last, later, "x", &error).is_some());
+    }
+
+    #[test]
+    fn scaledown_preflight_warns_on_open_and_capacity_read_errors() {
+        let mut warnings = Vec::new();
+        let opened = scaledown_state(
+            || Err(anyhow!("database open denied")),
+            |_| Ok(Vec::new()),
+            |what, error| warnings.push(format!("{what}: {error:#}")),
+        );
+        assert!(opened.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("database open denied"));
+
+        let db = Db::open_memory().expect("in-memory database");
+        let read = scaledown_state(
+            || Ok(db),
+            |_| Err(anyhow!("capacity read denied")),
+            |what, error| warnings.push(format!("{what}: {error:#}")),
+        );
+        assert!(read.is_none());
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[1].contains("capacity read denied"));
     }
 }

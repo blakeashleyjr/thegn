@@ -679,6 +679,11 @@ provider and saying the host keeps running and billing.
 Scale-down also keeps and warns by name about an engine
 host whose tenant count or last use cannot be read, or whose creation time and
 use are both unrecorded; it never treats that missing age as idle.
+If the scale-down tick cannot open its database or read host capacity, it
+warns with the error and says idle engine hosts remain running and billing;
+repeated warnings are quieted for 15 minutes. Queued worktrees receive a
+retry hint only after an observed capacity change, and a successful retry or
+worktree deletion removes them from the queue.
 
 `thegn fleet list [--env <name>] [--all] [--json]` lists every
 sandbox the configured `[env.<name>]` providers report (Sprites and Vercel
