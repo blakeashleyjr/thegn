@@ -109,7 +109,8 @@ state, language, model, native build, live preview and credential status. Its
 Document preview renderers block reports containment, where `pdftoppm`,
 `pdftotext` and `mmdc` resolve, and whether each would run under `bwrap`. On
 Linux, PDF previews require usable `bwrap`; Mermaid previews are refused as
-uncontained and fall back to source text. Other platforms mark an uncontained
+uncontained and fall back to source text, and the row for each renderer a
+preview would refuse reads `refused: …`. Other platforms mark an uncontained
 preview with `(renderer ran uncontained)`. Provider bridge (local artifact)
 reports whether the bridge is `none`, unreadable or present with its path, size,
 SHA-256 and content-addressed resident path. These checks only read; they do

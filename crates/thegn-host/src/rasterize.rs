@@ -254,11 +254,16 @@ impl RendererLookup {
     }
 }
 
-/// The nearest ancestor of `previewed` (a file) that holds a `.git` entry (directory or gitfile):
-/// the repository or worktree whose content is being previewed. `None` outside any repository.
+/// The nearest ancestor of `previewed` that holds a `.git` entry (directory or gitfile): the
+/// repository or worktree whose content is being previewed. A directory `previewed` (the doctor's
+/// working-directory fallback) is itself a candidate. `None` outside any repository.
 fn untrusted_root_for(previewed: &Path) -> Option<PathBuf> {
     let start = previewed.canonicalize().ok()?;
-    let dir = start.parent()?;
+    let dir = if start.is_dir() {
+        start.as_path()
+    } else {
+        start.parent()?
+    };
     dir.ancestors()
         .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
         .map(Path::to_path_buf)
@@ -616,17 +621,29 @@ fn bwrap_usable(
         .env_clear()
         .envs(renderer_env(std::env::vars_os(), stage.path()));
     let result = crate::preview_jobs::run_renderer_quiet(&mut command, cancel);
-    if matches!(&result, Err(crate::preview_jobs::CaptureError::Cancelled))
-        || cancel.load(std::sync::atomic::Ordering::Acquire)
-    {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let usable = result.is_ok();
+    let Some(usable) = cacheable_probe_verdict(&result) else {
+        return false;
+    };
     probes
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(probe_key, usable);
     usable
+}
+
+/// The process-lifetime verdict a bwrap probe outcome supports. A cancelled or
+/// timed-out probe (a loaded machine) says nothing about bwrap itself, so it is
+/// not cached: caching it would refuse every Linux PDF preview until restart.
+fn cacheable_probe_verdict(result: &Result<(), crate::preview_jobs::CaptureError>) -> Option<bool> {
+    use crate::preview_jobs::CaptureError as C;
+    match result {
+        Ok(()) => Some(true),
+        Err(C::Cancelled | C::Timeout) => None,
+        Err(C::Spawn(_) | C::Failed | C::Capped(_)) => Some(false),
+    }
 }
 
 fn renderer_launch(
@@ -716,7 +733,8 @@ pub(crate) struct RendererDoctorRow {
     /// `RendererLookup::describe` text when not ready.
     pub(crate) detail: Option<String>,
     pub(crate) contained: bool,
-    /// "bwrap" | "uncontained: no usable bwrap" | "uncontained: Mermaid containment is not implemented" | "not run"
+    /// "bwrap" | "uncontained: no usable bwrap" | "uncontained: Mermaid containment is not implemented"
+    /// | "refused: no usable bwrap" | "refused: Mermaid containment is not implemented" (Linux) | "not run"
     pub(crate) containment: &'static str,
 }
 
@@ -727,18 +745,25 @@ pub(crate) struct RendererDoctorReport {
     pub(crate) rows: Vec<RendererDoctorRow>,
 }
 
-/// Pure: classify resolved lookups. Order of `lookups` is kept.
+/// Pure: classify resolved lookups. Order of `lookups` is kept. On Linux an
+/// uncontained renderer is refused (see `containment_policy`), so the row
+/// says so instead of implying the preview would run uncontained.
 fn renderer_doctor_rows(
     lookups: Vec<(&'static str, Result<PathBuf, RendererLookup>)>,
     bwrap_usable: bool,
+    os_is_linux: bool,
 ) -> Vec<RendererDoctorRow> {
     lookups
         .into_iter()
         .map(|(program, lookup)| match lookup {
             Ok(path) => {
                 let (contained, containment) = match program {
+                    "mmdc" if os_is_linux => {
+                        (false, "refused: Mermaid containment is not implemented")
+                    }
                     "mmdc" => (false, "uncontained: Mermaid containment is not implemented"),
                     "pdftoppm" | "pdftotext" if bwrap_usable => (true, "bwrap"),
+                    _ if os_is_linux => (false, "refused: no usable bwrap"),
                     _ => (false, "uncontained: no usable bwrap"),
                 };
                 RendererDoctorRow {
@@ -794,7 +819,7 @@ pub(crate) fn renderer_doctor_report(previewed: &Path) -> RendererDoctorReport {
     RendererDoctorReport {
         bwrap: bwrap.ok(),
         bwrap_usable: usable,
-        rows: renderer_doctor_rows(lookups, usable),
+        rows: renderer_doctor_rows(lookups, usable, std::env::consts::OS == "linux"),
     }
 }
 
@@ -2233,7 +2258,11 @@ mod tests {
 
     #[test]
     fn renderer_doctor_rows_never_report_mermaid_contained() {
-        let rows = renderer_doctor_rows(vec![("mmdc", Ok(PathBuf::from("/usr/bin/mmdc")))], true);
+        let rows = renderer_doctor_rows(
+            vec![("mmdc", Ok(PathBuf::from("/usr/bin/mmdc")))],
+            true,
+            false,
+        );
         assert!(!rows[0].contained);
         assert_eq!(
             rows[0].containment,
@@ -2249,11 +2278,11 @@ mod tests {
                 ("pdftotext", Ok(PathBuf::from("/usr/bin/pdftotext"))),
             ]
         };
-        let contained = renderer_doctor_rows(lookups(), true);
+        let contained = renderer_doctor_rows(lookups(), true, false);
         assert!(contained.iter().all(|row| row.contained));
         assert!(contained.iter().all(|row| row.containment == "bwrap"));
 
-        let uncontained = renderer_doctor_rows(lookups(), false);
+        let uncontained = renderer_doctor_rows(lookups(), false, false);
         assert!(uncontained.iter().all(|row| !row.contained));
         assert!(
             uncontained
@@ -2274,6 +2303,7 @@ mod tests {
                     Err(RendererLookup::Unverifiable("fixture failure".to_string())),
                 ),
             ],
+            true,
             true,
         );
         assert_eq!(rows[0].state, "missing");
@@ -2318,5 +2348,63 @@ mod tests {
             ["pdftoppm", "pdftotext", "mmdc"]
         );
         assert!(!report.rows[2].contained);
+    }
+
+    #[test]
+    fn renderer_doctor_rows_on_linux_report_refusal_not_uncontained_runs() {
+        // Linux refuses every uncontained renderer (`containment_policy`), and
+        // Mermaid is never contained; the doctor must not imply these would run.
+        let lookups = || {
+            vec![
+                ("pdftoppm", Ok(PathBuf::from("/usr/bin/pdftoppm"))),
+                ("pdftotext", Ok(PathBuf::from("/usr/bin/pdftotext"))),
+                ("mmdc", Ok(PathBuf::from("/usr/bin/mmdc"))),
+            ]
+        };
+        let no_bwrap = renderer_doctor_rows(lookups(), false, true);
+        assert_eq!(no_bwrap[0].containment, "refused: no usable bwrap");
+        assert_eq!(no_bwrap[1].containment, "refused: no usable bwrap");
+        assert_eq!(
+            no_bwrap[2].containment,
+            "refused: Mermaid containment is not implemented"
+        );
+        assert!(no_bwrap.iter().all(|row| !row.contained));
+
+        let with_bwrap = renderer_doctor_rows(lookups(), true, true);
+        assert!(with_bwrap[0].contained && with_bwrap[1].contained);
+        assert!(!with_bwrap[2].contained);
+        assert_eq!(
+            with_bwrap[2].containment,
+            "refused: Mermaid containment is not implemented"
+        );
+    }
+
+    #[test]
+    fn untrusted_roots_for_a_repository_directory_include_that_repository() {
+        // The doctor falls back to the working directory (a directory, not a
+        // file); a repo-local renderer must still count as shadowed there.
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = renderer_fixture(temp.path());
+        let repo = fixture.repo.canonicalize().unwrap();
+        let roots = untrusted_roots_for(&fixture.repo).unwrap();
+        assert!(roots.contains(&repo), "{roots:?}");
+        let path = std::env::join_paths([fixture.repo_bin.as_os_str()]).unwrap();
+        assert!(matches!(
+            resolve_renderer("pdftoppm", Some(&path), &roots),
+            Err(RendererLookup::Shadowed(_))
+        ));
+    }
+
+    #[test]
+    fn bwrap_probe_timeouts_and_cancels_are_not_cached_as_unusable() {
+        use crate::preview_jobs::CaptureError as C;
+        assert_eq!(cacheable_probe_verdict(&Ok(())), Some(true));
+        assert_eq!(cacheable_probe_verdict(&Err(C::Failed)), Some(false));
+        assert_eq!(
+            cacheable_probe_verdict(&Err(C::Spawn(std::io::Error::other("missing")))),
+            Some(false)
+        );
+        assert_eq!(cacheable_probe_verdict(&Err(C::Timeout)), None);
+        assert_eq!(cacheable_probe_verdict(&Err(C::Cancelled)), None);
     }
 }
