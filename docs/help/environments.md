@@ -888,6 +888,11 @@ the same cases with a local pane on both sides, using no provider and no
 network. `just remote-parity` runs it. Each case prints PASS, WARN or FAIL;
 THE-2450 is reported as a WARN.
 
+The local self-test allows up to five minutes for the daemon to answer its
+first session-list request. Attached output waits up to 30 seconds for its
+first repaint, then gives output a short quiet period to collect frames that
+arrive after a command's completion marker.
+
 Use `THEGN_CHANNEL=stable` for an SSH or mosh environment. Provider parity
 still follows the channel's provider support, so the dev channel remains the
 default for experimental providers.

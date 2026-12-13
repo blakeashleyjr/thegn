@@ -157,6 +157,27 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `ssh`, and the harness runs its remote commands through that environment's
   configured SSH target without treating it as a provider-ledger sandbox
 
+### Requirement: Remote parity self-test tolerates host load
+
+The local remote-parity self-test SHALL allow up to five minutes for daemon
+startup and up to 30 seconds for an attached session's initial repaint. The
+driver SHALL wait for a bounded quiet period after command completion markers
+before comparing captured output, so delayed terminal frames are included.
+
+#### Scenario: Daemon becomes ready after a slow start
+
+- **WHEN** the local daemon answers its first session-list request within five
+  minutes
+- **THEN** the self-test continues without failing on the previous 60-second
+  startup deadline
+
+#### Scenario: A final terminal frame arrives after the command marker
+
+- **WHEN** attached output receives another frame after a command completion
+  marker
+- **THEN** the parity driver includes that frame before normalizing and
+  comparing output
+
 ### Requirement: TUI parity probe reports skipped runs consistently
 
 The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell

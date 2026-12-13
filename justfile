@@ -1561,6 +1561,7 @@ test-nix-metadata:
 # HOME, config and state so the owner's thegn is never written. Pure Python.
 test-remote-parity-selftest:
     bash test/remote-parity-startup-test.sh
+    python3 -B test/remote_parity_driver_test.py
     test/remote-parity.sh --self-test
 
 test-remote-parity-tui:

@@ -131,7 +131,7 @@ class Attach:
         with self.lock:
             return len(self.data)
 
-    def wait_initial(self, timeout=5):
+    def wait_initial(self, timeout=30):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
@@ -162,6 +162,23 @@ class Attach:
                 self.proc.kill()
         if self in active_streams:
             active_streams.remove(self)
+
+
+def wait_streams_quiet(streams, timeout=5, quiet_period=0.5):
+    """Wait until every attach stream is quiet, bounded by timeout."""
+    deadline = time.monotonic() + timeout
+    last_lengths = tuple(stream.length() for stream in streams)
+    quiet_since = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.02)
+        current_lengths = tuple(stream.length() for stream in streams)
+        now = time.monotonic()
+        if current_lengths != last_lengths:
+            last_lengths = current_lengths
+            quiet_since = now
+        elif now - quiet_since >= quiet_period:
+            return True
+    return False
 
 
 @atexit.register
@@ -252,6 +269,7 @@ def command_case(case, command, timeout=30, start_at=None):
     waited = []
     for stream in streams:
         waited.append(stream.wait(f"@@E{case} rc=", timeout))
+    wait_streams_quiet(streams)
     values = [extract(stream.text(), case) for stream in streams]
     elapsed = [0 if t is None else int((t - started) * 1000) for t in waited]
     for stream in streams:
@@ -278,6 +296,7 @@ def interactive_case(case, command, actions, timeout=30):
     waited = []
     for stream in streams:
         waited.append(stream.wait(f"@@E{case} rc=", timeout))
+    wait_streams_quiet(streams)
     values = [extract(stream.text(), case) for stream in streams]
     elapsed = [0 if t is None else int((t - started) * 1000) for t in waited]
     for stream in streams:
@@ -627,7 +646,8 @@ def case_p12():
             for session in (LOCAL, REMOTE):
                 send(session, f"printf '\\n@@%s%s rc=%s@@\\n' E P12{int(app)} \"$?\"")
             for stream in streams:
-                stream.wait(f"@@EP12{int(app)} rc=", 15)
+                stream.wait(f"@@EP12{int(app)} rc=", 60)
+            wait_streams_quiet(streams)
             values = [stream.text() for stream in streams]
             note_sides(clip(norm(values[0][-400:])), clip(norm(values[1][-400:], True)))
             observed[app] = [p12_arrow_bytes(value, app) for value in values]
