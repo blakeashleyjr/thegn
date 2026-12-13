@@ -83,8 +83,13 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
 /// Answer `approvals.request`: record (once) an `agent_attention` row asking a
 /// human to approve. Idempotent while the request is unanswered.
 pub(crate) async fn request(svc: &DaemonService, req: serde_json::Value) -> JsonResult {
-    let request: ApprovalRequest = decode(req)?;
+    let mut request: ApprovalRequest = decode(req)?;
     approval_request::validate_request(&request).map_err(ControlError::InvalidArgument)?;
+    canonicalize_rule_arm_sha(
+        &mut request.issue_id,
+        &mut request.stage,
+        &mut request.commit_sha,
+    );
     if matches!(
         thegn_core::approval_digest::effect_kind(&request.issue_id, &request.stage),
         thegn_core::approval_digest::EffectKind::Lane
@@ -165,9 +170,10 @@ async fn require_current_lane_head(
 #[allow(dead_code, reason = "called by b155 lanes 2, 3 and 4")]
 pub(crate) async fn raise(
     svc: &DaemonService,
-    req: ApprovalRequest,
+    mut req: ApprovalRequest,
 ) -> anyhow::Result<(bool, i64)> {
     approval_request::validate_request(&req).map_err(anyhow::Error::msg)?;
+    canonicalize_rule_arm_sha(&mut req.issue_id, &mut req.stage, &mut req.commit_sha);
     let stored = req.clone();
     let (inserted, id) = svc
         .with_db(move |db| request_in(db, &stored))
@@ -280,8 +286,13 @@ pub(crate) async fn after_request(svc: &DaemonService, req: &ApprovalRequest, in
 
 /// Answer `approvals.resolve` (Admin; HTTP and CLI only, never MCP).
 pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> JsonResult {
-    let request: ApprovalResolve = decode(req)?;
+    let mut request: ApprovalResolve = decode(req)?;
     approval_request::validate_resolve(&request).map_err(ControlError::InvalidArgument)?;
+    canonicalize_rule_arm_sha(
+        &mut request.issue_id,
+        &mut request.stage,
+        &mut request.commit_sha,
+    );
     let stored = request.clone();
     svc.with_db(move |db| resolve_in(db, &stored, thegn_core::util::now_ms()))
         .await?;
@@ -311,7 +322,7 @@ fn request_in(db: &Db, request: &ApprovalRequest) -> anyhow::Result<(bool, i64)>
         approval_request::source_ref(&request.issue_id, &request.stage, &request.commit_sha);
     if let Some(existing) = unread_requests(db)?
         .into_iter()
-        .find(|n| n.source_ref == source)
+        .find(|n| same_request_source(&n.source_ref, &source, &request.issue_id, &request.stage))
     {
         return Ok((false, existing.id));
     }
@@ -323,6 +334,13 @@ fn request_in(db: &Db, request: &ApprovalRequest) -> anyhow::Result<(bool, i64)>
 
 /// Apply a human decision and retire every unread request row for it.
 pub(super) fn resolve_in(db: &Db, request: &ApprovalResolve, now_ms: i64) -> anyhow::Result<()> {
+    let mut canonical = request.clone();
+    canonicalize_rule_arm_sha(
+        &mut canonical.issue_id,
+        &mut canonical.stage,
+        &mut canonical.commit_sha,
+    );
+    let request = &canonical;
     match request.decision {
         Decision::Approve => db.grant_approval(&Approval {
             issue_id: request.issue_id.clone(),
@@ -339,23 +357,64 @@ pub(super) fn resolve_in(db: &Db, request: &ApprovalResolve, now_ms: i64) -> any
         }
     }
     // A decision made anywhere kills every outstanding phone nonce for it.
-    db.void_push_nonces(
-        &request.issue_id,
-        &request.stage,
-        &request.commit_sha,
-        now_ms,
-    )?;
+    if matches!(
+        thegn_core::approval_digest::effect_kind(&request.issue_id, &request.stage),
+        thegn_core::approval_digest::EffectKind::RuleArm
+    ) {
+        db.void_push_nonces_case_insensitive(
+            &request.issue_id,
+            &request.stage,
+            &request.commit_sha,
+            now_ms,
+        )?;
+    } else {
+        db.void_push_nonces(
+            &request.issue_id,
+            &request.stage,
+            &request.commit_sha,
+            now_ms,
+        )?;
+    }
     let source =
         approval_request::source_ref(&request.issue_id, &request.stage, &request.commit_sha);
     // By id rather than `mark_notification_read_by_source`: that one also
     // keys on the worktree, which the resolver does not know.
     for row in unread_requests(db)?
         .into_iter()
-        .filter(|n| n.source_ref == source)
+        .filter(|n| same_request_source(&n.source_ref, &source, &request.issue_id, &request.stage))
     {
         db.mark_notification_read(row.id)?;
     }
     Ok(())
+}
+
+/// Rule arming digests are hex identities; use one lowercase spelling across
+/// requests, pushes and decisions. Other approval kinds keep their input.
+fn canonicalize_rule_arm_sha(issue: &mut String, stage: &mut String, sha: &mut String) {
+    if matches!(
+        thegn_core::approval_digest::effect_kind(issue, stage),
+        thegn_core::approval_digest::EffectKind::RuleArm
+    ) {
+        sha.make_ascii_lowercase();
+    }
+}
+
+/// Match a request source ref, including uppercase legacy rule-arm digests.
+fn same_request_source(source: &str, wanted: &str, issue: &str, stage: &str) -> bool {
+    if matches!(
+        thegn_core::approval_digest::effect_kind(issue, stage),
+        thegn_core::approval_digest::EffectKind::RuleArm
+    ) {
+        return approval_request::parse_source_ref(source).is_some_and(
+            |(got_issue, got_stage, sha)| {
+                let wanted_sha = wanted.rsplit_once('@').map(|(_, sha)| sha);
+                got_issue == issue
+                    && got_stage == stage
+                    && wanted_sha.is_some_and(|wanted| sha.eq_ignore_ascii_case(wanted))
+            },
+        );
+    }
+    source == wanted
 }
 
 /// The outstanding approval requests, newest first, for the overview, under
@@ -460,6 +519,57 @@ mod tests {
 
     fn pending_now(db: &Db) -> Vec<PendingApproval> {
         pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50).unwrap()
+    }
+
+    #[test]
+    fn rule_arm_case_equivalent_request_and_nonce_are_retired_together() {
+        let db = Db::open_memory().unwrap();
+        let issue = "rule:lead:start";
+        let stage = "arm";
+        let upper = SHA.to_ascii_uppercase();
+        let (_, notification_id) = request_in(
+            &db,
+            &ApprovalRequest {
+                issue_id: issue.into(),
+                stage: stage.into(),
+                commit_sha: upper.clone(),
+                worktree: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+        db.put_push_nonce("phone", issue, stage, &upper, 100, 10_000)
+            .unwrap();
+
+        // Different hex spelling denotes the same rule/body approval.
+        let (inserted, same_id) = request_in(
+            &db,
+            &ApprovalRequest {
+                issue_id: issue.into(),
+                stage: stage.into(),
+                commit_sha: SHA.into(),
+                worktree: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+        assert!(!inserted);
+        assert_eq!(same_id, notification_id);
+
+        resolve_in(
+            &db,
+            &ApprovalResolve {
+                issue_id: issue.into(),
+                stage: stage.into(),
+                commit_sha: SHA.into(),
+                decision: Decision::Reject,
+                approver: "owner".into(),
+            },
+            150,
+        )
+        .unwrap();
+        assert!(db.get_unread_notifications().unwrap().is_empty());
+        assert_eq!(db.consume_push_nonce("phone", 160).unwrap(), None);
     }
 
     #[test]
