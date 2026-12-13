@@ -941,6 +941,7 @@ pub async fn main(
     // DB-stored hosts were composed into the admitted generation already.
     crate::e2e_freeze::pin_locale(&mut cfg.ui.language);
     let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
     let lang = std::env::var("LANG").ok();
     let pseudolocale_requested = cfg!(debug_assertions)
         && std::env::var_os("THEGN_PSEUDOLOCALE")
@@ -948,6 +949,7 @@ pub async fn main(
     thegn_core::i18n::init(
         &cfg.ui.language,
         lc_all.as_deref(),
+        lc_messages.as_deref(),
         lang.as_deref(),
         crate::e2e_freeze::active(),
         pseudolocale_requested,

@@ -34,6 +34,7 @@ static ACTIVE_LOCALE: OnceCell<ActiveLocale> = OnceCell::new();
 pub fn init(
     config_language: &str,
     lc_all: Option<&str>,
+    lc_messages: Option<&str>,
     lang: Option<&str>,
     freeze: bool,
     pseudolocale_requested: bool,
@@ -42,6 +43,7 @@ pub fn init(
         &ACTIVE_LOCALE,
         config_language,
         lc_all,
+        lc_messages,
         lang,
         freeze,
         pseudolocale_requested,
@@ -52,6 +54,7 @@ fn init_cell<'a>(
     cell: &'a OnceCell<ActiveLocale>,
     config_language: &str,
     lc_all: Option<&str>,
+    lc_messages: Option<&str>,
     lang: Option<&str>,
     freeze: bool,
     pseudolocale_requested: bool,
@@ -60,6 +63,7 @@ fn init_cell<'a>(
         let resolution = resolve_locale(
             Some(config_language),
             lc_all,
+            lc_messages,
             lang,
             freeze,
             pseudolocale_requested,
@@ -166,11 +170,11 @@ mod tests {
     #[test]
     fn initialization_is_once_only() {
         let cell = OnceCell::new();
-        let first = init_cell(&cell, "ja-JP", None, None, false, false);
+        let first = init_cell(&cell, "ja-JP", None, None, None, false, false);
         assert_eq!(first.language.to_string(), "ja-JP");
         assert!(!first.pseudolocale);
 
-        let second = init_cell(&cell, "en-US", None, None, false, true);
+        let second = init_cell(&cell, "en-US", None, None, None, false, true);
         assert!(std::ptr::eq(first, second));
         assert_eq!(second.language.to_string(), "ja-JP");
         assert!(!second.pseudolocale);

@@ -275,9 +275,12 @@ pub fn diff(
         PageMode::Snapshot => page_ids.collect(),
         PageMode::Delta => {
             let base = if baseline { &[][..] } else { prev_seen };
+            // Ids on this page move to the tail (newest last), so an item the
+            // page shows as updated is not the first one the cap evicts.
+            let on_page: HashSet<&str> = ordered.iter().map(|i| i.id.as_str()).collect();
             let mut seen: Vec<String> = base
                 .iter()
-                .filter(|id| !removed.contains(id.as_str()))
+                .filter(|id| !removed.contains(id.as_str()) && !on_page.contains(id.as_str()))
                 .cloned()
                 .collect();
             let mut have: HashSet<String> = seen.iter().cloned().collect();
@@ -558,7 +561,8 @@ mod tests {
         let d = diff(&prev, true, false, &page);
         assert!(!d.baseline);
         assert_eq!(ids(&d.new), ["c"], "b seen, x removed");
-        assert_eq!(d.seen, strs(&["b", "c"]));
+        // b is on the page (newest first), so it moves to the newest end.
+        assert_eq!(d.seen, strs(&["c", "b"]));
     }
 
     #[test]
@@ -589,6 +593,36 @@ mod tests {
         assert_eq!(d.seen.len(), MAX_SEEN);
         assert_eq!(d.seen.first().map(String::as_str), Some("p2"));
         assert!(d.seen.iter().any(|s| s == "n1") && d.seen.iter().any(|s| s == "n2"));
+    }
+
+    #[test]
+    fn diff_delta_moves_updated_ids_to_the_newest_end() {
+        // p0 is the oldest seen id; a delta shows it as updated alongside a
+        // new id. It must move to the tail so the cap does not evict it.
+        let prev: Vec<String> = (0..MAX_SEEN).map(|i| format!("p{i}")).collect();
+        let page = InboxPage {
+            items: vec![item("p0"), item("n1")],
+            mode: PageMode::Delta,
+            ..Default::default()
+        };
+        let d = diff(&prev, true, false, &page);
+        assert_eq!(ids(&d.new), ["n1"], "p0 was already seen");
+        assert_eq!(d.seen.len(), MAX_SEEN);
+        assert!(
+            d.seen.iter().any(|s| s == "p0"),
+            "updated id survives the cap"
+        );
+        assert_eq!(d.seen.first().map(String::as_str), Some("p2"));
+        assert_eq!(d.seen.iter().filter(|s| *s == "p0").count(), 1);
+
+        // The next delta showing p0 again is not a duplicate notification.
+        let again = InboxPage {
+            items: vec![item("p0")],
+            mode: PageMode::Delta,
+            ..Default::default()
+        };
+        let d2 = diff(&d.seen, true, false, &again);
+        assert!(d2.new.is_empty(), "p0 must not re-notify");
     }
 
     #[test]

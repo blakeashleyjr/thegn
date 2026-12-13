@@ -197,7 +197,7 @@ pub fn independent_effective_ceiling(
     Some(HostSpec {
         cpu_milli: (u64::from(base.cpu_milli) * oc(overcommit_cpu_pct) / 100 * safety / 100)
             .min(u64::from(u32::MAX)) as u32,
-        mem_mb: base.mem_mb * oc(overcommit_mem_pct) / 100 * safety / 100,
+        mem_mb: base.mem_mb.saturating_mul(oc(overcommit_mem_pct)) / 100 * safety / 100,
     })
 }
 
@@ -319,6 +319,19 @@ mod tests {
         assert_eq!(floor, spec(80, 320));
         let full = independent_effective_ceiling(None, Some(&probed), 100, 100, 500).unwrap();
         assert_eq!(full, spec(8000, 32_000));
+    }
+
+    #[test]
+    fn ceiling_mem_math_saturates_instead_of_overflowing() {
+        // A huge declared mem_mb times overcommit must not panic (debug) or
+        // wrap to a tiny ceiling (release).
+        let huge = spec(1000, u64::MAX / 100 + 1);
+        let c = independent_effective_ceiling(Some(huge), None, 100, 200, 100).unwrap();
+        assert_eq!(c.mem_mb, u64::MAX / 100);
+        assert!(c.mem_mb >= u64::MAX / 200, "no wrap to a tiny ceiling");
+        let c = independent_effective_ceiling(Some(spec(1000, 1 << 40)), None, 100, u32::MAX, 100)
+            .unwrap();
+        assert!(c.mem_mb >= 1 << 40, "large overcommit saturates upward");
     }
 
     #[test]
