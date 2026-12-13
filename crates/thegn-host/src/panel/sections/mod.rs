@@ -324,9 +324,7 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
 pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
     let w = w.max(4);
     let mut out = Vec::new();
-    // Leading whitespace would otherwise be the first chunk's only break
-    // point and emit an empty first line.
-    let mut rest = s.trim_start();
+    let mut rest = s;
     while !rest.is_empty() {
         let chunk = seg::take_cols(rest, w);
         if chunk.len() == rest.len() {
@@ -350,7 +348,12 @@ pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
             }
         };
         let end = if end == 0 { chunk.len() } else { end };
-        out.push(rest[..end].trim_end().to_string());
+        let line = rest[..end].trim_end();
+        // A leading whitespace-only chunk is only a wrap boundary, not a
+        // display line. Keep indentation above when the full line fits.
+        if !line.is_empty() {
+            out.push(line.to_string());
+        }
         rest = rest[end..].trim_start();
         if out.len() >= 12 {
             break;
@@ -708,9 +711,14 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                 // outlive a worktree switch or a removed `[[tasks]]` entry,
                 // and the body lists specs, so a stale record must not light
                 // the chip (or count past the `/N` denominator).
+                let mut seen = std::collections::HashSet::new();
                 let current: Vec<_> = specs
                     .iter()
-                    .filter_map(|spec| runs.get(&spec.name))
+                    .filter_map(|spec| {
+                        seen.insert(spec.name.as_str())
+                            .then(|| runs.get(&spec.name))
+                            .flatten()
+                    })
                     .collect();
                 let running = current.iter().filter(|r| r.running).count();
                 let failed = current
@@ -1909,10 +1917,28 @@ mod spec {
     }
 
     #[test]
-    fn wrap_text_leading_whitespace_does_not_emit_an_empty_first_line() {
-        let out = wrap_text("  alpha beta gamma", 8);
+    fn wrap_text_skips_whitespace_only_wrap_chunk() {
+        let out = wrap_text("  alphabet", 8);
         assert!(out.iter().all(|line| !line.is_empty()), "{out:?}");
-        assert_eq!(out.first().map(String::as_str), Some("alpha"));
+        assert_eq!(out, vec!["alphabet".to_string()]);
+    }
+
+    #[test]
+    fn wrap_text_preserves_indentation_when_line_fits() {
+        assert_eq!(wrap_text("  short", 8), vec!["  short".to_string()]);
+        assert_eq!(wrap_text("   ", 8), vec!["   ".to_string()]);
+    }
+
+    #[test]
+    fn jobs_summary_counts_duplicate_specs_once_per_run_record() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = model(); // one `build` spec with a passing run
+        let duplicate = m.panel.task_specs[0].clone();
+        m.panel.task_specs.push(duplicate);
+        if let Some(run) = m.panel.task_last_runs.get_mut("build") {
+            run.running = true;
+        }
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "… 1/2");
     }
 
     #[test]
