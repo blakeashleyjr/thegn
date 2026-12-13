@@ -515,8 +515,8 @@ fn source_location(body: &str, offset: usize) -> String {
 /// distinguishes repeated array elements.
 fn locate_diagnostic(body: &str, message: String) -> String {
     let diagnostic = message
-        .split_once("config would be rejected on load: ")
-        .map_or(message.as_str(), |(_, detail)| {
+        .strip_prefix("config would be rejected on load: ")
+        .map_or(message.as_str(), |detail| {
             detail.split_once("; ").map_or(detail, |(_, raw)| raw)
         });
     let Some((path, _)) = split_diagnostic_path(diagnostic) else {
@@ -585,7 +585,7 @@ enum DiagnosticPathPart<'a> {
 
 /// Split a diagnostic into its rendered path and the rest at the first `": "`
 /// that is not inside a quoted key (see `join_key`).
-fn split_diagnostic_path(diagnostic: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_diagnostic_path(diagnostic: &str) -> Option<(&str, &str)> {
     let bytes = diagnostic.as_bytes();
     let mut in_quotes = false;
     let mut index = 0;
@@ -850,12 +850,18 @@ fn validate_normalized(body: &str) -> Vec<String> {
         let schema_errors = &errs[before_schema..];
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": unknown key"))
+            .filter(|message| {
+                split_diagnostic_path(message)
+                    .is_some_and(|(_, detail)| detail.starts_with("unknown key"))
+            })
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": expected "))
+            .filter(|message| {
+                split_diagnostic_path(message)
+                    .is_some_and(|(_, detail)| detail.starts_with("expected "))
+            })
             .cloned()
             .collect();
         errs.truncate(before_schema);
@@ -971,8 +977,12 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     batch!(cfg.jobs.validate("jobs", &cfg.env));
     for (slug, ws) in &cfg.workspace {
-        batch!(ws.autopilot.validate(&format!("project.{slug}.autopilot")),);
-        batch!(ws.jobs.validate(&format!("project.{slug}.jobs"), &cfg.env),);
+        batch!(ws
+            .autopilot
+            .validate(&format!("{}.autopilot", join_key("project", slug))),);
+        batch!(ws
+            .jobs
+            .validate(&format!("{}.jobs", join_key("project", slug)), &cfg.env),);
     }
     // `[[presets]]` semantic checks (empty preset, template `preset`
     // exclusivity) — strings to the schema, so only checkable post-parse.
@@ -1495,7 +1505,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         let p = &ws.pr_queue;
         if let Some(c) = p.agent_command.as_deref() {
             check(
-                &format!("project.{slug}.pr_queue.agent_command"),
+                &format!("{}.pr_queue.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1503,7 +1513,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(c) = ws.autopilot.agent_command.as_deref() {
             check(
-                &format!("project.{slug}.autopilot.agent_command"),
+                &format!("{}.autopilot.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1516,7 +1526,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         ] {
             if let Some(t) = template.as_deref() {
                 check(
-                    &format!("project.{slug}.pr_queue.prompts.{name}"),
+                    &format!(
+                        "{}.pr_queue.prompts.{name}",
+                        join_key("project", slug)
+                    ),
                     t,
                     kind.prompt_vars(),
                     false,
@@ -1527,7 +1540,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         let o = &ws.merge_queue;
         if let Some(c) = o.agent_command.as_deref() {
             check(
-                &format!("project.{slug}.merge_queue.agent_command"),
+                &format!("{}.merge_queue.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1535,7 +1548,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.conflict.as_deref() {
             check(
-                &format!("project.{slug}.merge_queue.prompts.conflict"),
+                &format!(
+                    "{}.merge_queue.prompts.conflict",
+                    join_key("project", slug)
+                ),
                 t,
                 TaskKind::MergeConflict.prompt_vars(),
                 false,
@@ -1543,7 +1559,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.gate_failure.as_deref() {
             check(
-                &format!("project.{slug}.merge_queue.prompts.gate_failure"),
+                &format!(
+                    "{}.merge_queue.prompts.gate_failure",
+                    join_key("project", slug)
+                ),
                 t,
                 TaskKind::GateFailure.prompt_vars(),
                 false,
@@ -1551,7 +1570,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.land_message.as_deref() {
             check(
-                &format!("project.{slug}.merge_queue.land_message"),
+                &format!("{}.merge_queue.land_message", join_key("project", slug)),
                 t,
                 LAND_MESSAGE_VARS,
                 false,
@@ -2850,6 +2869,15 @@ template = "image:registry.example/dev:1"
             ]
         );
         assert_eq!(
+            validate_str(
+                "[env.\"config would be rejected on load: example\"]\nhots = \"box\"\n"
+            ),
+            vec![
+                "env.\"config would be rejected on load: example\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
             validate_str("[env.\"q\\\"[0]\"]\nhots = \"box\"\n"),
             vec![
                 "env.\"q\\\"[0]\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
@@ -2878,6 +2906,29 @@ template = "image:registry.example/dev:1"
             "{errs:?}"
         );
         assert!(errs.iter().all(|e| !e.contains("workspace.x")), "{errs:?}");
+
+        let errs = validate_str("[project.'q\"r'.autopilot]\nmax_concurrent = 0\n");
+        assert!(
+            errs.iter().any(|error| {
+                error.contains("project.\"q\\\"r\".autopilot.max_concurrent")
+                    && error.contains("(line 2, column 18)")
+            }),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn load_rejection_detail_uses_the_delimiter_after_quoted_keys() {
+        let errors = validate_str(
+            "[env.\"x: expected y\"]\nhoss = \"box\"\nhost = 42\n",
+        );
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("env.\"x: expected y\".host: expected string")
+                    && error.contains("(line 3, column 8)")
+            }),
+            "{errors:?}"
+        );
     }
 
     #[test]
