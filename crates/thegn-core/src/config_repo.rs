@@ -516,13 +516,13 @@ mod tests {
                 "{format}: {errors:?}"
             );
         }
-        // A document-level diagnostic carries an empty path and the whole
-        // message, even though the message itself contains ": ".
+        // A document-level diagnostic carries an empty path and its complete
+        // type error message.
         let errors = validate_repo_overlay("[1]", OverlayFormat::Json);
         assert!(!errors.is_empty(), "{errors:?}");
         for e in &errors {
             assert!(e.path.is_empty(), "{e:?}");
-            assert!(e.message.starts_with("expected "), "{e:?}");
+            assert_eq!(e.message, "expected table/object, got array", "{e:?}");
         }
     }
 

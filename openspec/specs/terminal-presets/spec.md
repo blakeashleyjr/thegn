@@ -87,16 +87,26 @@ its `layout` and `commands` (validation MUST reject combinations and warn on
 an unknown preset name). Creating a worktree from such a template SHALL apply
 the referenced preset as the initial layout; the template's own `agent` field,
 when set, still governs the remembered agent. With no template `agent`, the
-preset's first agent-resolving command claims the remembered agent only when
-the preset sets no `layout`: a layout preset runs its saved layout, and its
-`commands` are only the fallback for a missing layout, so it claims none.
+preset's first agent-resolving command claims the remembered agent when the
+preset has no `layout`, or when its named layout is missing and its fallback
+`commands` run. A resolved saved layout claims no agent from the preset's
+fallback commands.
 
-#### Scenario: A layout preset claims no remembered agent
+#### Scenario: A resolved layout preset claims no fallback agent
 
 - **WHEN** a template with no `agent` sets `preset = "ide"`, and that preset
-  sets `layout = "ide"` and `commands = ["claude"]`
+  sets `layout = "ide"`, `commands = ["claude"]`, and the saved `ide` layout
+  resolves
 - **THEN** creating a worktree from it does not record `claude` as the
   worktree's remembered agent
+
+#### Scenario: A missing layout preset claims its fallback agent
+
+- **WHEN** a template with no `agent` sets `preset = "ide"`, and that preset
+  sets `layout = "ide"` and `commands = ["claude"]`, but no saved `ide` layout
+  resolves
+- **THEN** creating a worktree from it records `claude` as the worktree's
+  remembered agent
 
 #### Scenario: One definition serves creation and runtime
 

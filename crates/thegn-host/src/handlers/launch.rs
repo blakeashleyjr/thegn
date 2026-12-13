@@ -204,17 +204,12 @@ fn surface_warnings(worktree: &str, warnings: &[String], post: impl Fn(&str, &st
 }
 
 /// The name of the first preset command that resolves to a configured agent
-/// (not a tool/shell/raw) — the remembered agent a template's preset claims
-/// when the template sets no explicit `agent`.
+/// (not a tool/shell/raw) — a candidate remembered agent when a template sets
+/// no explicit `agent`.
 ///
-/// A preset that names a layout claims no agent: the layout runs instead of
-/// its `commands`, which only matter as the fallback for a missing saved
-/// layout. Whether that layout exists is a DB read that cannot happen on the
-/// event loop, so the commands are not trusted to describe what runs.
+/// Find the first agent command, including fallback commands for a named
+/// layout. Callers that know a saved layout resolved must suppress this claim.
 pub(crate) fn first_agent_of_preset(cfg: &Config, preset: &Preset) -> Option<String> {
-    if preset.uses_layout() {
-        return None;
-    }
     preset
         .resolved_commands(&cfg.agents, &cfg.tools)
         .into_iter()
@@ -471,14 +466,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(first_agent_of_preset(&cfg, &preset), None);
-        // A layout preset runs its layout, not its commands → no claim.
+        // A named layout's commands remain a candidate for when the saved
+        // layout is missing; the off-loop lookup decides whether to claim it.
         let preset = Preset {
             name: "ide".into(),
             layout: Some("ide".into()),
             commands: vec!["claude".into()],
             ..Default::default()
         };
-        assert_eq!(first_agent_of_preset(&cfg, &preset), None);
+        assert_eq!(first_agent_of_preset(&cfg, &preset), Some("claude".into()));
         // A blank layout is no layout: the commands decide.
         let preset = Preset {
             name: "blank".into(),
