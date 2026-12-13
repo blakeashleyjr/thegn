@@ -244,6 +244,39 @@ and MUST NOT offer or submit a partial line patch.
 - **WHEN** the user stages a submodule row
 - **THEN** the recorded gitlink is staged atomically
 
+### Requirement: Compact test failures retain typed source locations
+
+The compact Tests snapshot SHALL retain a failing test's optional typed source
+location separately from its display text. Enter SHALL open only a captured
+source location; failure messages SHALL remain display text.
+
+#### Scenario: A failure message resembles a file location
+
+- **WHEN** a location-less failure message ends in `:3` and the user presses Enter
+- **THEN** the editor is not opened from that message
+
+#### Scenario: A source path ends in whitespace
+
+- **WHEN** the selected failure has a captured source path ending in whitespace
+- **THEN** Enter opens that exact path at its captured line
+
+### Requirement: Staging rows preserve meaningful whitespace
+
+Staging and custom-patch rows SHALL make tabs and literal carriage returns
+visible so whitespace-only edits remain distinguishable. Ordinary CRLF
+carriage returns SHALL stay hidden in the display, and rendered indicators
+MUST NOT alter the raw patch text used for apply.
+
+#### Scenario: A recipe tab changes to spaces
+
+- **WHEN** a staged diff replaces a leading tab with spaces
+- **THEN** the tab is shown with a visible marker and the spaces remain spaces
+
+#### Scenario: An unterminated line contains a carriage return
+
+- **WHEN** a diff row ending in a literal carriage return is followed by a no-newline marker
+- **THEN** the row shows a visible carriage-return marker while ordinary CRLF rows omit it
+
 ### Requirement: Full-screen diffs separate local changes from PR-head feedback
 
 The full-screen diff SHALL retain **Worktree** as its default source with local

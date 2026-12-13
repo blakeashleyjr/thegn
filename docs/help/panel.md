@@ -534,7 +534,9 @@ keep the start only.
 `f` reruns every failing test; `R` reruns the whole suite; `O` opens the
 last run's output; `/` filters results (Enter commits the filter; Esc clears
 it while editing); `u` rediscovers tests. The view also offers file and
-package selection, debug launch, editor opening, and output peeking.
+package selection, debug launch, editor opening, and output peeking. Enter on a
+failure opens its captured source location when one is available; failure text
+is never treated as a path.
 
 {{keys:tests}}
 

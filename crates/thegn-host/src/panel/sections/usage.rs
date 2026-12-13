@@ -394,6 +394,10 @@ mod tests {
         };
         let m = FrameModel {
             model_proxy_spend: Some(spend),
+            usage_cfg: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..FrameModel::default()
         };
         let u = PanelUi {

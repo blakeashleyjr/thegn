@@ -2754,7 +2754,7 @@ pub(crate) fn switch_workspace(
 }
 
 use crate::panel_util::{
-    file_entry_at, open_editor, parse_file_line, persist_panel_state, toggle_files_collapse,
+    file_entry_at, open_editor, persist_panel_state, toggle_files_collapse,
 };
 
 /// The docs-fetch wiring a panel transition needs: generation + channel +
@@ -25728,8 +25728,19 @@ async fn event_loop<T: Terminal>(
                                                     .panel
                                                     .tests
                                                     .as_ref()
-                                                    .and_then(|t| t.failures.get(panel_ui.cursor))
-                                                    .and_then(|(_, at)| parse_file_line(at))
+                                                    .and_then(|tests| {
+                                                        crate::panel_util::compact_test_target(
+                                                            tests,
+                                                            panel_ui.cursor,
+                                                        )
+                                                    })
+                                                    .map(|(path, line)| {
+                                                        let worktree = active_tab_path(&session);
+                                                        (
+                                                            resolve_loc_path(&worktree, &path),
+                                                            line,
+                                                        )
+                                                    })
                                             };
                                             if let Some((path, line)) = target {
                                                 let cwd = active_cwd(&session);

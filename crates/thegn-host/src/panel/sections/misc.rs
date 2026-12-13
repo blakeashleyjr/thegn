@@ -706,11 +706,11 @@ pub(super) fn tests(ctx: &SectionCtx) -> Vec<PanelRow> {
             rows.push(PanelRow::plain(Line::segs(bar)));
             if !t.failures.is_empty() {
                 rows.push(PanelRow::blank());
-                for (i, (name, at)) in t.failures.iter().enumerate() {
+                for (i, (name, _, display)) in t.failures.iter().enumerate() {
                     rows.push(
                         PanelRow::plain(Line::split(
                             vec![seg(hue(Hue::Red), "✗ "), seg(d(), name.clone())],
-                            vec![seg(g(), at.clone())],
+                            vec![seg(g(), display.clone())],
                         ))
                         .with_hit(PanelHit::Row(Section::Tests, i)),
                     );
