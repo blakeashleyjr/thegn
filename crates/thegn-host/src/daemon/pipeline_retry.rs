@@ -962,6 +962,7 @@ mod tests {
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
             accepting: AtomicBool::new(true),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 MAX_TOMBSTONES,
                 TOMBSTONE_TTL_MS,
@@ -1066,7 +1067,8 @@ mod tests {
 
     async fn publish_late(svc: &Arc<DaemonService>, row_id: i64, session: &'static str) {
         let task_svc = svc.clone();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).expect("get row").expect("row");
@@ -1306,12 +1308,13 @@ mod tests {
         let (svc, _profile) = test_service(thegn_core::config::Config::default());
         let row_id = running_row(&svc, "linear:THE-239-no-code", "claude");
         let session = "s-unreapable-exit";
-        assert!(svc
-            .db
-            .lock()
-            .unwrap()
-            .bind_dispatch_session(row_id, session)
-            .unwrap());
+        assert!(
+            svc.db
+                .lock()
+                .unwrap()
+                .bind_dispatch_session(row_id, session)
+                .unwrap()
+        );
         bury(&svc, session, b"connection error", None).await;
 
         handle_exit(&svc, session, None, None).await.unwrap();
@@ -1321,11 +1324,12 @@ mod tests {
         assert_eq!(row.exit_code, None);
         assert!(row.exited_at_ms.is_some());
         assert_eq!(row.status, St::WaitingHuman);
-        assert!(row
-            .note
-            .as_deref()
-            .unwrap_or_default()
-            .contains("unknown worker exit category"));
+        assert!(
+            row.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unknown worker exit category")
+        );
         assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
     }
 
@@ -1616,7 +1620,8 @@ mod tests {
             .insert(session.into(), "native-id".into());
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1663,7 +1668,8 @@ mod tests {
         let tomb_guard = svc.tombs.lock().await;
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
         {
             let row = svc
                 .db
@@ -1780,7 +1786,9 @@ mod tests {
         let (svc, _profile) = test_service(Default::default());
         let started = std::time::Instant::now();
 
-        handle_exit(&svc, "plain-pane", Some(1), None).await.unwrap();
+        handle_exit(&svc, "plain-pane", Some(1), None)
+            .await
+            .unwrap();
 
         assert!(
             started.elapsed() < Duration::from_millis(250),

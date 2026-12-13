@@ -370,10 +370,9 @@ async fn drive(h: &Handles, issue: &str) {
         let open_db = Arc::clone(&h.open_db);
         let clock = Arc::clone(&h.clock);
         let want = issue.to_owned();
-        let planned = tokio::task::spawn_blocking(
-            move || planning_input(&open_db, &clock, &cfg, &want),
-        )
-        .await;
+        let planned =
+            tokio::task::spawn_blocking(move || planning_input(&open_db, &clock, &cfg, &want))
+                .await;
         let planned = match planned {
             Ok(Ok(Some(planned))) => planned,
             Ok(Ok(None)) => {
@@ -484,15 +483,7 @@ async fn act(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
                 Some(ctx) => ctx,
                 None => return Step::Unchanged,
             };
-            match super::stage_land::on_escalate(
-                &h.svc,
-                &h.cfg,
-                &h.open_db,
-                &ctx,
-                why,
-            )
-            .await
-            {
+            match super::stage_land::on_escalate(&h.svc, &h.cfg, &h.open_db, &ctx, why).await {
                 Ok(()) => log_action(issue, row, why.token(), "escalated"),
                 Err(error) => {
                     tracing::warn!(target: "thegn::supervise", issue, row, error = %format!("{error:#}"), "stage executor escalation failed");
@@ -724,13 +715,7 @@ fn paused_now(open_db: &DbOpener) -> bool {
     }
 }
 
-async fn validate(
-    h: &Handles,
-    lane: &Lane,
-    row: i64,
-    tasks: &[String],
-    commit_sha: &str,
-) -> Step {
+async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_sha: &str) -> Step {
     let issue = lane.facts.issue_id.as_str();
     let Ok(_permit) = Arc::clone(&h.permits).acquire_owned().await else {
         return Step::Stop;
@@ -1084,8 +1069,12 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
         return Step::Stop;
     }
     let dispatch_cfg = Arc::clone(&h.cfg);
-    let (d_next, d_issue, d_wt, d_launch_id) =
-        (next.to_owned(), issue.clone(), worktree.clone(), launch_id.clone());
+    let (d_next, d_issue, d_wt, d_launch_id) = (
+        next.to_owned(),
+        issue.clone(),
+        worktree.clone(),
+        launch_id.clone(),
+    );
     let handle = h.rt.clone();
     // `open_stage_dispatch` holds a `Db` borrow across awaits (`!Send`): drive
     // it on a blocking thread so this future stays `Send`.
@@ -1219,16 +1208,7 @@ async fn terminal(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let Some(ctx) = lane_ctx(&h.open_db, lane).await else {
         return Step::Unchanged;
     };
-    match super::stage_land::on_terminal(
-        &h.svc,
-        &h.cfg,
-        &h.open_db,
-        &h.clock,
-        &ctx,
-        action,
-    )
-    .await
-    {
+    match super::stage_land::on_terminal(&h.svc, &h.cfg, &h.open_db, &h.clock, &ctx, action).await {
         Ok(TerminalOutcome::Landed { drain_started }) => log_action(
             issue,
             row,
@@ -1392,21 +1372,19 @@ mod tests {
         let argv = ["systemd-run", "--scope", "--", "cargo", "test"].map(str::to_owned);
         let text = "running 1 test\ntest dbus_client ... FAILED\n\
                     Failed to connect to bus: No such file or directory\n";
-        assert!(scope_setup_failure(
-            &argv,
-            &ValidationEnd::Exited(Some(101)),
-            false,
-            text,
-        )
-        .is_none());
+        assert!(
+            scope_setup_failure(&argv, &ValidationEnd::Exited(Some(101)), false, text,).is_none()
+        );
         // Retained tails can begin with the bus line after earlier stderr is clipped.
-        assert!(scope_setup_failure(
-            &argv,
-            &ValidationEnd::Exited(Some(101)),
-            true,
-            "Failed to connect to bus: payload test output",
-        )
-        .is_none());
+        assert!(
+            scope_setup_failure(
+                &argv,
+                &ValidationEnd::Exited(Some(101)),
+                true,
+                "Failed to connect to bus: payload test output",
+            )
+            .is_none()
+        );
         // Leading whitespace before systemd-run's own line is still bring-up.
         assert!(
             scope_setup_failure(

@@ -1747,8 +1747,8 @@ mod tests {
             interactive.starts_with("claude --resume "),
             "got {interactive}"
         );
-        let interactive = command_for(&cfg(), "codex", "", false, Some("sess-1"), false, None)
-            .expect("resolves");
+        let interactive =
+            command_for(&cfg(), "codex", "", false, Some("sess-1"), false, None).expect("resolves");
         assert_eq!(interactive, "codex resume sess-1");
     }
 

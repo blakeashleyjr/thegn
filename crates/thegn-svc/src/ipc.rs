@@ -815,6 +815,36 @@ fn bind_lock(sock: &Path) -> io::Result<std::fs::File> {
     bind_lock_with_wait(sock, BIND_LOCK_WAIT)
 }
 
+/// Remove a Unix socket only when it is still the bound endpoint identified by
+/// `dev` and `ino`. The identity check and unlink share the bind lock with
+/// endpoint creation, so cleanup cannot remove a replacement daemon's socket.
+#[cfg(unix)]
+pub async fn remove_bound_unix_socket_if_unchanged(
+    sock: &Path,
+    dev: u64,
+    ino: u64,
+) -> io::Result<bool> {
+    let sock = sock.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+        let _lock = bind_parent_and_lock(&sock)?;
+        let metadata = match std::fs::symlink_metadata(&sock) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_socket() && metadata.dev() == dev && metadata.ino() == ino {
+            std::fs::remove_file(&sock)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 /// Verify the control socket's parent directory, then take the bind lock. An
 /// idle-prune pass can remove an empty control directory between the parent
 /// check and the lock open (or a second pruner can race the first), which
@@ -1928,6 +1958,34 @@ fn verify_unix_owner_mode(path: &Path, expected_mode: u32, directory: bool) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_preserves_a_replacement_bound_socket() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private socket directory");
+        let sock = dir.path().join("daemon.sock");
+        let original = std::os::unix::net::UnixListener::bind(&sock).expect("original bind");
+        let metadata = std::fs::symlink_metadata(&sock).expect("original socket metadata");
+        let identity = (metadata.dev(), metadata.ino());
+
+        // Model the daemon dropping its listener while a competing binder
+        // replaces the stale path before teardown gets the bind lock.
+        std::fs::remove_file(&sock).expect("unlink original socket");
+        let replacement = std::os::unix::net::UnixListener::bind(&sock).expect("replacement bind");
+        assert!(
+            !remove_bound_unix_socket_if_unchanged(&sock, identity.0, identity.1)
+                .await
+                .expect("identity-checked cleanup")
+        );
+        assert!(probe_unix_listener(&sock).is_ok(), "replacement stays live");
+
+        drop(replacement);
+        drop(original);
+    }
 
     #[test]
     fn windows_pipe_dacl_is_protected_and_owner_scoped() {

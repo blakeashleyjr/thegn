@@ -250,9 +250,7 @@ fn reap_running(
         };
         match &r.verdict {
             ReapVerdict::CloseDone => {
-                let Some(fence) = evidence
-                    .get(&r.id)
-                    .and_then(|row| row.done_fence.as_ref())
+                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
                 else {
                     tracing::debug!(
                         target: "thegn::pipeline", row = r.id,

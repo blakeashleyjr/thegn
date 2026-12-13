@@ -325,16 +325,11 @@ fn unread_requests(db: &Db) -> anyhow::Result<Vec<Notification>> {
 fn request_in(db: &Db, request: &ApprovalRequest) -> anyhow::Result<(bool, i64)> {
     let sha = canonical_sha(&request.commit_sha);
     let source = approval_request::source_ref(&request.issue_id, &request.stage, &sha);
-    if let Some(existing) = unread_requests(db)?
-        .into_iter()
-        .find(|n| {
-            approval_request::parse_source_ref(&n.source_ref).is_some_and(|(issue, stage, commit)| {
-                issue == request.issue_id
-                    && stage == request.stage
-                    && commit.eq_ignore_ascii_case(&sha)
-            })
+    if let Some(existing) = unread_requests(db)?.into_iter().find(|n| {
+        approval_request::parse_source_ref(&n.source_ref).is_some_and(|(issue, stage, commit)| {
+            issue == request.issue_id && stage == request.stage && commit.eq_ignore_ascii_case(&sha)
         })
-    {
+    }) {
         return Ok((false, existing.id));
     }
     let message = approval_request::request_message(&ApprovalRequest {
@@ -413,14 +408,11 @@ pub(crate) fn pending_with_ttl(
         };
         // Rows are newest first: a duplicate source is an older copy. Legacy
         // rows may have stored upper-case hex before request refs were canonical.
-        if out
-            .iter()
-            .any(|p| {
-                p.issue_id == issue_id
-                    && p.stage == stage
-                    && p.commit_sha.eq_ignore_ascii_case(&commit_sha)
-            })
-        {
+        if out.iter().any(|p| {
+            p.issue_id == issue_id
+                && p.stage == stage
+                && p.commit_sha.eq_ignore_ascii_case(&commit_sha)
+        }) {
             continue;
         }
         let latest = db.latest_approval(&issue_id, &stage)?;
@@ -669,10 +661,11 @@ mod tests {
                 .iter()
                 .all(|n| n.id != id)
         );
-        assert!(db
-            .consume_push_nonce("legacy-mixed-case", now + 1)
-            .unwrap()
-            .is_none());
+        assert!(
+            db.consume_push_nonce("legacy-mixed-case", now + 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -689,12 +682,11 @@ mod tests {
     #[test]
     fn retry_reuses_a_legacy_request_with_an_upper_case_sha() {
         let db = Db::open_memory().unwrap();
-        let legacy = approval_request::source_ref(
-            "linear:THE-1",
-            "code",
-            &SHA.to_ascii_uppercase(),
-        );
-        let id = db.put_notification(KIND, &legacy, "legacy request", "/wt").unwrap();
+        let legacy =
+            approval_request::source_ref("linear:THE-1", "code", &SHA.to_ascii_uppercase());
+        let id = db
+            .put_notification(KIND, &legacy, "legacy request", "/wt")
+            .unwrap();
 
         let (inserted, retried_id) = ask(&db, SHA);
 
@@ -707,11 +699,8 @@ mod tests {
     #[test]
     fn pending_deduplicates_legacy_and_canonical_sha_rows() {
         let db = Db::open_memory().unwrap();
-        let legacy = approval_request::source_ref(
-            "linear:THE-1",
-            "code",
-            &SHA.to_ascii_uppercase(),
-        );
+        let legacy =
+            approval_request::source_ref("linear:THE-1", "code", &SHA.to_ascii_uppercase());
         db.put_notification(KIND, &legacy, "legacy request", "/old")
             .unwrap();
         let canonical = approval_request::source_ref("linear:THE-1", "code", SHA);

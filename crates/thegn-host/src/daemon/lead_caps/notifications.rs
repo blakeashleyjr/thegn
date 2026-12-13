@@ -114,7 +114,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notifications.sqlite");
         let db = Db::open_at(&path).unwrap();
-        let failing = db.put_notification("agent_done", "first", "x", "/a").unwrap();
+        let failing = db
+            .put_notification("agent_done", "first", "x", "/a")
+            .unwrap();
         let first_written = db
             .put_notification("agent_done", "second", "x", "/a")
             .unwrap();

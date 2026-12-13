@@ -63,7 +63,9 @@ impl HandoffOwner {
     }
 
     fn publish(state: &Arc<Mutex<HandoffCleanupState>>, path: PathBuf) -> bool {
-        let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.path = Some(path.clone());
         if state.cancelled {
             let _ = std::fs::remove_file(path);
@@ -92,7 +94,10 @@ impl HandoffOwner {
 impl Drop for HandoffOwner {
     fn drop(&mut self) {
         let path = {
-            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.transferred {
                 return;
             }
@@ -208,6 +213,11 @@ pub(crate) async fn spawn_session(
             draft: Default::default(),
         },
     );
+    // Still under both registration locks, so idle-exit's fenced recheck
+    // (which takes the same locks) sees either this bump or the live entry.
+    service
+        .session_opens
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     drop(sessions);
     actor_tasks.retain(|task| !task.is_finished());
     let task = tokio::spawn(actor.run(pane_rx, msg_rx));
@@ -632,9 +642,7 @@ pub(crate) fn agent_recipe(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        cleanup_handoff, handoff_path, persist_handoff, source_geometry, write_handoff,
-    };
+    use super::{cleanup_handoff, handoff_path, persist_handoff, source_geometry, write_handoff};
     use crate::daemon::session::LiveMeta;
 
     #[test]

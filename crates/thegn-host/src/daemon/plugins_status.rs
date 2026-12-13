@@ -58,19 +58,18 @@ fn publisher_live(
     if !crate::platform::pid_alive(i64::from(pid)) {
         return false;
     }
-    match (recorded_start, recorded_boot_id, crate::platform::process_boot_id()) {
-        (Some(start), Some(boot_id), Some(current_boot_id)) => {
-            recorded_identity_matches(
-                Some(start),
-                Some(boot_id),
-                crate::platform::proxy_process_start_time(pid),
-                Some(current_boot_id.as_str()),
-            )
-        }
-        _ => {
-            now_ms >= published_at_ms
-                && now_ms.saturating_sub(published_at_ms) <= STATUS_FRESH_MS
-        }
+    match (
+        recorded_start,
+        recorded_boot_id,
+        crate::platform::process_boot_id(),
+    ) {
+        (Some(start), Some(boot_id), Some(current_boot_id)) => recorded_identity_matches(
+            Some(start),
+            Some(boot_id),
+            crate::platform::proxy_process_start_time(pid),
+            Some(current_boot_id.as_str()),
+        ),
+        _ => now_ms >= published_at_ms && now_ms.saturating_sub(published_at_ms) <= STATUS_FRESH_MS,
     }
 }
 

@@ -1056,7 +1056,9 @@ impl SessionActor {
             return;
         }
         self.last_state = state;
-        if self.has_agent && let Ok(mut live) = self.live.lock() {
+        if self.has_agent
+            && let Ok(mut live) = self.live.lock()
+        {
             live.agent_state = Some(state);
         }
         self.last_published_error_active = self.error_state.error_active;
@@ -2972,7 +2974,8 @@ mod tests {
         // after the actor has left its main loop, where only the exit drain can
         // release it.
         let (reply, mut waiter) = oneshot::channel();
-        harness.msg_tx
+        harness
+            .msg_tx
             .send(SessionMsg::WatchOutput {
                 re: Box::new(regex::Regex::new("NEVER-APPEARS").expect("valid pattern")),
                 reply,
@@ -2993,7 +2996,12 @@ mod tests {
             "the matcher sender closes without a match"
         );
         assert_eq!(
-            harness.tombs.lock().await.get("s1", now_ms()).map(|t| t.exit_code),
+            harness
+                .tombs
+                .lock()
+                .await
+                .get("s1", now_ms())
+                .map(|t| t.exit_code),
             Some(Some(23)),
             "the released waiter can read the tombstone's nonzero exit status"
         );
@@ -3128,12 +3136,9 @@ mod tests {
     /// exit from a lost connection.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lagged_subscriber_still_receives_the_exit_frame() {
-        let BuiltActor { mut actor, harness, .. } = build_actor_cfg(
-            "cat",
-            Some(2),
-            "sh",
-            Config::default(),
-        );
+        let BuiltActor {
+            mut actor, harness, ..
+        } = build_actor_cfg("cat", Some(2), "sh", Config::default());
         let mut r = actor
             .on_attach("slow".into(), AttachKind::Interactive, 24, 80, false)
             .expect("attach succeeds");

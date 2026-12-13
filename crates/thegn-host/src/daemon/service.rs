@@ -322,6 +322,10 @@ pub(crate) struct DaemonService {
     pub shutdown_serial: tokio::sync::Mutex<()>,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
+    /// Bumped each time a session is admitted to `sessions` (under the
+    /// registration locks). Idle-exit compares it between samples, so a
+    /// session that opens and closes between two samples still counts as use.
+    pub session_opens: std::sync::atomic::AtomicU64,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
     /// moment late still gets the exit code and the final screen instead of a
     /// 404. Deliberately a *separate* map from `sessions`: the idle-exit check
@@ -3104,8 +3108,7 @@ impl ControlApi for DaemonService {
                     let Ok(pane_id) = u32::try_from(index) else {
                         break;
                     };
-                    let mut history =
-                        thegn_core::history::HistoryBuffer::new(lines.len().max(1));
+                    let mut history = thegn_core::history::HistoryBuffer::new(lines.len().max(1));
                     for line in lines {
                         history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
                     }
@@ -5847,10 +5850,8 @@ mod tests {
         release: std::sync::mpsc::Receiver<()>,
     }
 
-    static FORK_WRITER_GATE: std::sync::Mutex<Option<ForkWriterGate>> =
-        std::sync::Mutex::new(None);
-    static FORK_WRITER_TEST_LOCK: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
+    static FORK_WRITER_GATE: std::sync::Mutex<Option<ForkWriterGate>> = std::sync::Mutex::new(None);
+    static FORK_WRITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn controlled_fork_handoff(child: &str, text: &str) -> anyhow::Result<std::path::PathBuf> {
         let path = super::super::fork::write_handoff(child, text)?;
@@ -5894,15 +5895,16 @@ mod tests {
             .expect("open fork history source");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if let EventFrame::PaneSnapshot { bytes, .. } = service
-                .snapshot(&source.id)
-                .await
-                .expect("source snapshot")
+            if let EventFrame::PaneSnapshot { bytes, .. } =
+                service.snapshot(&source.id).await.expect("source snapshot")
                 && String::from_utf8_lossy(&bytes).contains(FORK_WRITER_MARKER)
             {
                 return source;
             }
-            assert!(std::time::Instant::now() < deadline, "source history arrived");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "source history arrived"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
@@ -6045,14 +6047,17 @@ mod tests {
         let closed_at_ms = loop {
             let closed_at_ms = {
                 let tombs = svc.tombs.lock().await;
-                tombs.get(&session.id, now_ms()).map(|tomb| {
-                    u64::try_from(tomb.exited_at_ms).expect("positive close timestamp")
-                })
+                tombs
+                    .get(&session.id, now_ms())
+                    .map(|tomb| u64::try_from(tomb.exited_at_ms).expect("positive close timestamp"))
             };
             if let Some(closed_at_ms) = closed_at_ms {
                 break closed_at_ms;
             }
-            assert!(std::time::Instant::now() < deadline, "pane exits and is retained");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane exits and is retained"
+            );
             tokio::task::yield_now().await;
         };
 
@@ -6090,10 +6095,7 @@ mod tests {
         let (msg_tx, _msg_rx) = mpsc::channel(1);
         let mut live = shutdown_test_entry(msg_tx);
         live.meta.id = "closed-pane".into();
-        svc.sessions
-            .lock()
-            .await
-            .insert("closed-pane".into(), live);
+        svc.sessions.lock().await.insert("closed-pane".into(), live);
         let locator = TombstoneMatchLocator {
             daemon_id: svc.daemon_id.clone(),
             session_id: "closed-pane".into(),
@@ -6609,6 +6611,291 @@ mod tests {
 
         assert_eq!(tokio::time::Instant::now(), started);
         assert!(svc.sessions.lock().await.is_empty());
+    }
+    /// THE-3423: a real PTY session that opens and exits between samples is
+    /// real use. Sampling only `sessions.len()` would miss that admission.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let window = std::time::Duration::from_secs(30);
+        let janitor = tokio::spawn(super::super::idle_exit_loop(
+            Arc::clone(&svc),
+            shutdown.clone(),
+            window,
+        ));
+        // Samples at 10s and 20s: idle since 10s.
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "brief-use".into(),
+                argv: vec![sh, "-c".into(), "exit 0".into()],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "sh".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+            },
+        )
+        .await
+        .expect("short-lived session admitted");
+        for _ in 0..100 {
+            if svc.sessions.lock().await.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            svc.sessions.lock().await.is_empty(),
+            "child exited between samples"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert!(
+            !shutdown.is_cancelled(),
+            "a short-lived session must reset the idle window"
+        );
+        assert!(svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        // Idle again from the 40s sample: the window ends at 70s.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
+        assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        janitor.await.expect("idle-exit loop ends after cancelling");
+    }
+
+    /// THE-3423: admission and the final idle check contend on the production
+    /// registration locks. The winner stays alive; a later open is refused.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_exit_fence_serializes_real_admission_and_refuses_loser() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let order = std::sync::atomic::Ordering::Acquire;
+        let sampled = svc.session_opens.load(order);
+        let registration = svc.actor_tasks.lock().await;
+        let opening = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+                crate::daemon::fork::spawn_session(
+                    &svc,
+                    crate::daemon::fork::SpawnRequest {
+                        id: "wins-fence".into(),
+                        argv: vec![sh, "-c".into(), "sleep 30".into()],
+                        cwd: None,
+                        env: Vec::new(),
+                        rows: 24,
+                        cols: 80,
+                        worktree: None,
+                        program: "sh".into(),
+                        recipe: None,
+                        forked_from: None,
+                        handoff: None,
+                    },
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let fence = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { super::super::close_admission_if_idle(&svc, sampled).await })
+        };
+        tokio::task::yield_now().await;
+        drop(registration);
+        opening
+            .await
+            .expect("open task joins")
+            .expect("open wins admission");
+        assert!(!fence.await.expect("fence joins"));
+        assert!(
+            svc.accepting.load(order),
+            "an admitted open keeps admission open"
+        );
+        svc.shutdown_sessions().await;
+        let sampled = svc.session_opens.load(order);
+        assert!(super::super::close_admission_if_idle(&svc, sampled).await);
+        assert!(
+            !svc.accepting.load(order),
+            "idle-exit closes the gate before it cancels"
+        );
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let refused = crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "loses-fence".into(),
+                argv: vec![sh, "-c".into(), "sleep 30".into()],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "sh".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(thegn_svc::control::ControlError::Conflict(message))
+                if message == "daemon is shutting down"
+        ));
+    }
+
+    /// THE-3423: the lease pass waits for the DB mutex on the blocking pool.
+    /// On a single-worker runtime, a pass that locked it inline parked the
+    /// only worker until the holder let go, so nothing else could run.
+    #[test]
+    fn lease_pass_waits_for_the_db_off_the_async_worker() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (watchdog_tx, watchdog_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let db = Arc::clone(&svc.db);
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                let guard = db.lock().expect("db lock");
+                held_tx.send(()).expect("signal held");
+                if watchdog_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok()
+                {
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_millis(500));
+                }
+                released.store(true, std::sync::atomic::Ordering::Release);
+                drop(guard);
+            })
+        };
+        held_rx.recv().expect("holder took the db lock");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let worker_stayed_free = runtime.block_on(async {
+            let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
+            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx));
+            let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
+            let progress = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let _ = progress_tx.send(());
+            });
+            watchdog_tx.send(()).expect("start bounded watchdog");
+            let acknowledged =
+                tokio::time::timeout(std::time::Duration::from_millis(250), progress_rx)
+                    .await
+                    .is_ok();
+            lease.abort();
+            progress.abort();
+            acknowledged && !released.load(std::sync::atomic::Ordering::Acquire)
+        });
+        release_tx.send(()).expect("release db lock holder");
+        holder.join().expect("holder thread");
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            worker_stayed_free,
+            "the lease pass blocked the async worker on the DB mutex"
+        );
+    }
+
+    /// THE-3423: post-bind teardown retires the row and its leases and unlinks
+    /// only the bound Unix socket.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_teardown_runs_when_post_bind_startup_fails() {
+        use std::os::unix::fs::MetadataExt as _;
+        use thegn_core::store::ControlStore as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bound socket");
+        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
+        let identity = (metadata.dev(), metadata.ino());
+        {
+            let db = svc.db.lock().expect("db lock");
+            db.put_daemon(&thegn_core::store::DaemonRow {
+                daemon_id: svc.daemon_id.clone(),
+                pid: i64::from(std::process::id()),
+                scope: "v1-scope-a".into(),
+                endpoint: sock.display().to_string(),
+                tcp_addr: None,
+                control_origin: None,
+                hostname: "build-host-1".into(),
+                version: "test".into(),
+                started_at: now_ms(),
+                heartbeat_at: now_ms(),
+            })
+            .expect("daemon row");
+            db.put_lease("s1", &svc.daemon_id, None, "relay", None, now_ms())
+                .expect("lease row");
+        }
+
+        let result = super::super::with_daemon_teardown(
+            async { Err(anyhow::anyhow!("bind 127.0.0.1:7777: address in use")) },
+            &svc,
+            &sock,
+            Some(identity),
+        )
+        .await;
+
+        let error = result.expect_err("the startup error is returned");
+        assert!(format!("{error:#}").contains("address in use"));
+        let db = svc.db.lock().expect("db lock");
+        assert!(
+            db.daemons()
+                .expect("daemons")
+                .iter()
+                .all(|row| row.daemon_id != svc.daemon_id),
+            "registry row retired"
+        );
+        assert!(db.leases(&svc.daemon_id).expect("leases").is_empty());
+        assert!(!sock.exists(), "socket file removed");
+        assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        assert!(svc.shutdown.is_cancelled());
+        drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_teardown_preserves_replacement_socket() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        let original = std::os::unix::net::UnixListener::bind(&sock).expect("original socket");
+        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
+        let identity = (metadata.dev(), metadata.ino());
+        std::fs::remove_file(&sock).expect("unlink old path");
+        let replacement =
+            std::os::unix::net::UnixListener::bind(&sock).expect("replacement socket");
+
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, &sock, Some(identity))
+            .await
+            .expect("teardown succeeds");
+
+        assert!(
+            sock.exists(),
+            "teardown must leave the replacement endpoint"
+        );
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        drop(replacement);
+        drop(original);
     }
 
     #[tokio::test(start_paused = true)]
@@ -7423,7 +7710,11 @@ mod tests {
 
         let registered = service_with_registered(&root, &root).await;
         let rows = registered.merge_list(&root_s).await.unwrap();
-        assert_eq!(rows.len(), 1, "unregistered queue paths are ignored: {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "unregistered queue paths are ignored: {rows:?}"
+        );
         assert_eq!(rows[0].worktree, root_s);
     }
 
@@ -8178,12 +8469,11 @@ mod tests {
             "the created worktree is rolled back: {listed}"
         );
 
-        let rollback_failure = worktree_create_control_error(anyhow::Error::new(
-            WorktreeCreateRegistrationFailure {
+        let rollback_failure =
+            worktree_create_control_error(anyhow::Error::new(WorktreeCreateRegistrationFailure {
                 path: "/safe/recovery/path".into(),
                 rollback_failed: true,
-            },
-        ));
+            }));
         match rollback_failure {
             ControlError::FailedPrecondition(message) => {
                 assert!(message.contains("rollback failed"), "{message}");
@@ -8756,6 +9046,7 @@ mod tests {
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
@@ -10449,10 +10740,12 @@ mod tests {
         registration.await.expect("registration completes");
 
         assert!(svc.sessions.lock().await.contains_key("fresh"));
-        assert!(svc.layout_owners.lock().unwrap().contains_key(&(
-            "fresh".into(),
-            "client".into()
-        )));
+        assert!(
+            svc.layout_owners
+                .lock()
+                .unwrap()
+                .contains_key(&("fresh".into(), "client".into()))
+        );
         assert!(svc.shared_layouts.lock().unwrap().contains_key("fresh"));
     }
 
@@ -13246,7 +13539,10 @@ mod tests {
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).expect("UTF-8 log");
         assert!(log.contains("WARN"), "log: {log}");
         assert!(log.contains(&child.id), "log: {log}");
-        assert!(log.contains("injected lineage database cause"), "log: {log}");
+        assert!(
+            log.contains("injected lineage database cause"),
+            "log: {log}"
+        );
         assert!(!log.contains("the daemon could not complete the request"));
         service.kill(&child.id).await.expect("kill child");
         service.kill(&source.id).await.expect("kill source");
@@ -13297,8 +13593,14 @@ mod tests {
             .expect("sibling task ran while writer was blocked")
             .expect("progress signal");
         release_tx.send(()).expect("release blocked handoff writer");
-        let child = fork.await.expect("fork task joined").expect("fork succeeded");
-        assert!(path.exists(), "child actor owns the handoff after fork succeeds");
+        let child = fork
+            .await
+            .expect("fork task joined")
+            .expect("fork succeeded");
+        assert!(
+            path.exists(),
+            "child actor owns the handoff after fork succeeds"
+        );
         service.kill(&child.id).await.expect("kill child");
         let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while path.exists() {
@@ -13348,11 +13650,18 @@ mod tests {
             .expect("handoff writer started")
             .expect("writer returned its path");
         fork.abort();
-        assert!(fork.await.expect_err("fork task is cancelled").is_cancelled());
+        assert!(
+            fork.await
+                .expect_err("fork task is cancelled")
+                .is_cancelled()
+        );
         release_tx.send(()).expect("release blocked handoff writer");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while path.exists() {
-            assert!(std::time::Instant::now() < deadline, "orphan handoff was removed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "orphan handoff was removed"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         service.kill(&source.id).await.expect("kill source");
