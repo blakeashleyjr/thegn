@@ -510,6 +510,7 @@ pub struct LayoutSnapshot {
 pub(crate) struct PreparedWorkspaceSwitch {
     pub(crate) worktrees: Vec<WorktreeGroup>,
     pub(crate) active: usize,
+    pub(crate) orphaned_daemon_sessions: Vec<String>,
 }
 
 /// Adopt every registry row belonging to `session`'s workspace that `worktrees`
@@ -632,16 +633,31 @@ impl Session {
 
     /// [`resurrect_with_cfg`](Self::resurrect_with_cfg) with an explicit
     /// runtime for the fire-and-forget kill of daemon sessions owned by pruned
-    /// foreign groups. Callers on the DB writer thread (which has no ambient
-    /// runtime) must pass the loop's handle, captured before they left it;
-    /// otherwise the kill is a no-op and the sessions leak once the next
-    /// layout persist drops their only record.
+    /// foreign groups. Cold workspace preparation uses the deferred variant
+    /// below so its caller can wait until the apply fence before scheduling it.
     pub(crate) fn resurrect_with_cfg_on(
         db: &Db,
         session: &str,
         cfg: &thegn_core::config::Config,
         rt: Option<tokio::runtime::Handle>,
     ) -> Result<Session> {
+        let (resurrected, orphaned_sids) = Self::resurrect_with_cfg_on_deferred(db, session, cfg)?;
+        crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions_on(
+            rt,
+            cfg.daemon.clone(),
+            orphaned_sids,
+        );
+        Ok(resurrected)
+    }
+
+    /// Resurrect a workspace and return daemon sessions made orphaned by
+    /// pruning, leaving their cleanup to the caller that decides whether the
+    /// prepared workspace will actually be installed.
+    fn resurrect_with_cfg_on_deferred(
+        db: &Db,
+        session: &str,
+        cfg: &thegn_core::config::Config,
+    ) -> Result<(Session, Vec<String>)> {
         let tab_rows = db.group_tabs_for_session(session)?;
         let mut worktrees: Vec<WorktreeGroup> = db
             .groups_for_session(session)?
@@ -697,6 +713,7 @@ impl Session {
                 None
             }
         };
+        let mut orphaned_sids = Vec::new();
 
         // Also adopt worktrees recorded for this session that aren't in
         // tab_groups yet (state from sessions that predate layout persistence).
@@ -743,7 +760,6 @@ impl Session {
             // if their tab name has an older prefix.
             if let Some(registry_rows) = registry_rows.as_deref() {
                 let registered_paths = registered_group_paths(registry_rows, session);
-                let mut orphaned_sids = Vec::new();
                 worktrees.retain(|g| {
                     if matches!(g.kind, GroupKind::Terminal | GroupKind::Home) {
                         return true;
@@ -764,11 +780,6 @@ impl Session {
                     }
                     keep
                 });
-                crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions_on(
-                    rt,
-                    cfg.daemon.clone(),
-                    orphaned_sids,
-                );
             }
         }
 
@@ -808,11 +819,14 @@ impl Session {
                 })
             })
             .unwrap_or(0);
-        Ok(Session {
-            id: session.to_string(),
-            worktrees,
-            active,
-        })
+        Ok((
+            Session {
+                id: session.to_string(),
+                worktrees,
+                active,
+            },
+            orphaned_sids,
+        ))
     }
 
     /// Persist the full layout snapshot + active group (debounced by the caller
@@ -1260,32 +1274,25 @@ impl Session {
         if !crate::db_task::flush(std::time::Duration::from_millis(300)) {
             tracing::debug!(target: "thegn::workspace_switch", "workspace switch layout barrier timed out");
         }
-        let prepared = Self::prepare_workspace_switch(
-            repo_path,
-            db,
-            cfg,
-            tokio::runtime::Handle::try_current().ok(),
-        )?;
-        self.apply_workspace_switch(repo_path, prepared);
+        let prepared = Self::prepare_workspace_switch(repo_path, db, cfg)?;
+        self.apply_workspace_switch(repo_path, prepared, cfg);
         Ok(())
     }
 
     /// Read and seed a cold workspace on the DB writer. FIFO ordering after the
-    /// outgoing layout persist replaces the old loop-side flush barrier. `rt`
-    /// is the loop's runtime handle, captured before the job left it (the
-    /// writer thread has none), for killing pruned groups' daemon sessions.
+    /// outgoing layout persist replaces the old loop-side flush barrier.
     pub(crate) fn prepare_workspace_switch(
         repo_path: &str,
         db: &thegn_core::db::Db,
         cfg: &thegn_core::config::Config,
-        rt: Option<tokio::runtime::Handle>,
     ) -> Result<PreparedWorkspaceSwitch> {
         // Switching to a workspace is explicit intent to keep it, so remove a
         // prior removal tombstone and let the workspace reappear in the tree.
         if let Err(error) = db.clear_workspace_tombstone(repo_path) {
             tracing::debug!(target: "thegn::workspace_switch", %error, "failed to clear workspace tombstone");
         }
-        let new_session = Session::resurrect_with_cfg_on(db, repo_path, cfg, rt)?;
+        let (new_session, orphaned_daemon_sessions) =
+            Session::resurrect_with_cfg_on_deferred(db, repo_path, cfg)?;
         let mut worktrees = new_session.worktrees;
         let active = new_session.active;
         if worktrees.is_empty() {
@@ -1319,18 +1326,30 @@ impl Session {
                 tracing::debug!(target: "thegn::workspace_switch", %error, "failed to seed workspace repo row");
             }
         }
-        Ok(PreparedWorkspaceSwitch { worktrees, active })
+        Ok(PreparedWorkspaceSwitch {
+            worktrees,
+            active,
+            orphaned_daemon_sessions,
+        })
     }
 
-    /// Install prepared rows without performing DB work.
+    /// Install prepared rows without performing DB work, then clean up any
+    /// daemon sessions owned by groups pruned from the accepted cold layout.
     pub(crate) fn apply_workspace_switch(
         &mut self,
         repo_path: &str,
         prepared: PreparedWorkspaceSwitch,
+        cfg: &thegn_core::config::Config,
     ) {
+        let orphaned_daemon_sessions = prepared.orphaned_daemon_sessions.clone();
         self.id = repo_path.to_string();
         self.worktrees = prepared.worktrees;
         self.active = prepared.active;
+        crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions_on(
+            crate::handlers::daemon_lifecycle::current_runtime(),
+            cfg.daemon.clone(),
+            orphaned_daemon_sessions,
+        );
     }
 
     /// Cycle to the next tab within the active group (wraps).
@@ -2551,13 +2570,13 @@ mod tests {
     }
 
     #[test]
-    fn workspace_switch_prune_kills_daemon_sessions_with_the_loop_handle() {
-        // `prepare_workspace_switch` runs on the DB writer thread, which has no
-        // ambient tokio runtime. The daemon sessions of a pruned foreign group
-        // lose their only record at the next persist, so the kill must be
-        // dispatched on the loop handle the caller passes, not dropped.
+    fn accepted_workspace_switch_prune_kills_daemon_sessions_after_apply() {
         let db = temp_db();
-        let repo = "/r/prune-kill";
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().to_string_lossy().into_owned();
+        let home = thegn_core::repo::home_tab(
+            &thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo)),
+        );
         let sid = format!("pruned-foreign-{}", std::process::id());
         let mut foreign = WorktreeGroup::new("lib/feat", GroupKind::Branch, "/wt/lib-feat");
         foreign.tabs[0].pane_sessions.insert(
@@ -2569,27 +2588,23 @@ mod tests {
             },
         );
         let legacy = Session {
-            id: repo.into(),
+            id: repo.clone(),
             worktrees: vec![
-                WorktreeGroup::new("prune-kill/home", GroupKind::Home, repo),
+                WorktreeGroup::new(home, GroupKind::Home, &repo),
                 foreign,
             ],
             active: 0,
         };
-        legacy.persist(&db, repo, 1).unwrap();
+        legacy.persist(&db, &repo, 1).unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let handle = runtime.handle().clone();
-        // The test thread, like the DB writer, has no ambient runtime.
-        assert!(tokio::runtime::Handle::try_current().is_err());
         let prepared = Session::prepare_workspace_switch(
-            repo,
+            &repo,
             &db,
             &thegn_core::config::Config::default(),
-            Some(handle),
         )
         .unwrap();
 
@@ -2597,9 +2612,72 @@ mod tests {
             prepared.worktrees.iter().all(|g| g.name != "lib/feat"),
             "the foreign group is pruned"
         );
+        assert!(!crate::handlers::daemon_lifecycle::take_latched_orphan_kill(&sid));
+        let mut session = Session::default();
+        let _entered = runtime.enter();
+        session.apply_workspace_switch(&repo, prepared, &thegn_core::config::Config::default());
         assert!(
             crate::handlers::daemon_lifecycle::take_latched_orphan_kill(&sid),
-            "the pruned group's daemon session kill was dispatched"
+            "accepted cold apply dispatches the pruned group's daemon session kill"
+        );
+    }
+
+    #[test]
+    fn discarded_workspace_switch_prune_does_not_kill_daemon_sessions() {
+        let db = temp_db();
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().to_string_lossy().into_owned();
+        let home = thegn_core::repo::home_tab(
+            &thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo)),
+        );
+        let sid = format!("pruned-discarded-{}", std::process::id());
+        let mut foreign = WorktreeGroup::new("lib/feat", GroupKind::Branch, "/wt/lib-feat");
+        foreign.tabs[0].pane_sessions.insert(
+            0,
+            ProviderSession {
+                provider: "daemon".into(),
+                id: String::new(),
+                session: sid.clone(),
+            },
+        );
+        Session {
+            id: repo.clone(),
+            worktrees: vec![WorktreeGroup::new(home, GroupKind::Home, &repo), foreign],
+            active: 0,
+        }
+        .persist(&db, &repo, 1)
+        .unwrap();
+
+        let prepared = Session::prepare_workspace_switch(
+            &repo,
+            &db,
+            &thegn_core::config::Config::default(),
+        )
+        .unwrap();
+        assert!(prepared.worktrees.iter().all(|g| g.name != "lib/feat"));
+        let mut pending = crate::workspace_switch_prep::PendingSwitch::default();
+        let request = pending.begin(crate::workspace_switch_prep::SwitchRequestSpec {
+            target: repo.clone(),
+            group: None,
+            after: crate::workspace_switch_prep::AfterSwitch::default(),
+        });
+        let route = crate::workspace_switch_prep::route_created(
+            request.clone(),
+            Ok(crate::workspace_switch_prep::CreateOutcome::Repo {
+                root: repo.clone(),
+                prepared,
+                sidebar_entry: None,
+            }),
+            pending.current(request.seq),
+            &repo,
+        );
+        assert!(matches!(
+            route,
+            crate::workspace_switch_prep::CreatedRoute::AlreadyOpen { .. }
+        ));
+        assert!(
+            !crate::handlers::daemon_lifecycle::take_latched_orphan_kill(&sid),
+            "discarding a cold result preserves the daemon session"
         );
     }
 
@@ -3039,10 +3117,13 @@ mod tests {
             &repo,
             &db,
             &thegn_core::config::Config::default(),
-            None,
         )
         .unwrap();
-        split.apply_workspace_switch(&repo, prepared);
+        split.apply_workspace_switch(
+            &repo,
+            prepared,
+            &thegn_core::config::Config::default(),
+        );
         let expected =
             Session::resurrect_with_cfg(&db, &repo, &thegn_core::config::Config::default())
                 .unwrap();
@@ -3063,7 +3144,6 @@ mod tests {
             &repo,
             &db,
             &thegn_core::config::Config::default(),
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -3262,7 +3342,6 @@ mod tests {
                 "/home/me/code/same-name",
                 &ro,
                 &thegn_core::config::Config::default(),
-                None,
             )
             .is_err()
         );

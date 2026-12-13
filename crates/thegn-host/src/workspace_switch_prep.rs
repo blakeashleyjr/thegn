@@ -211,12 +211,11 @@ pub(crate) fn request_workspace_create(
                     tracing::debug!(target: "thegn::workspace_switch", %error, "workspace create preview wake failed");
                 }
                 let enqueued_at = std::time::Instant::now();
-                let rt = crate::handlers::daemon_lifecycle::current_runtime();
                 crate::db_task::persist_critical(move |db| {
                     let queue_wait_ms = enqueued_at.elapsed().as_millis() as u64;
                     let seed_started = std::time::Instant::now();
                     let result =
-                        crate::workspace_create::seed_workspace_create(db, &root, &name, &cfg, rt);
+                        crate::workspace_create::seed_workspace_create(db, &root, &name, &cfg);
                     let seed_ms = seed_started.elapsed().as_millis() as u64;
                     tracing::debug!(
                         target: "thegn::workspace_switch",
@@ -318,11 +317,8 @@ pub(crate) fn request_workspace_switch(
     let job_tx = tx.clone();
     let wake = waker.clone();
     let cfg = cfg.clone();
-    // The DB writer has no ambient runtime: hand it the loop's handle so the
-    // resurrect can kill daemon sessions of the foreign groups it prunes.
-    let rt = crate::handlers::daemon_lifecycle::current_runtime();
     crate::db_task::persist_critical(move |db| {
-        let result = Session::prepare_workspace_switch(&job_request.target, db, &cfg, rt);
+        let result = Session::prepare_workspace_switch(&job_request.target, db, &cfg);
         if let Err(error) = job_tx.send(SwitchResult::Cold {
             request: job_request,
             result,
@@ -940,6 +936,7 @@ mod tests {
                 "/r/new",
             )],
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         let route = route_created(
             request.clone(),
@@ -993,6 +990,7 @@ mod tests {
         let prepared = PreparedWorkspaceSwitch {
             worktrees: Vec::new(),
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         assert!(matches!(
             route_created(
@@ -1054,6 +1052,7 @@ mod tests {
         let prepared = PreparedWorkspaceSwitch {
             worktrees: Vec::new(),
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         assert!(matches!(
             route_created(
