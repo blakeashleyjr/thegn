@@ -336,7 +336,7 @@ fn load_capturing(body: &str) -> (Config, Vec<String>) {
 }
 
 #[test]
-fn smol_config_value_warns_reserved_and_resolves_auto() {
+fn smol_config_value_warns_reserved_and_is_retained() {
     for spelling in ["smol", "smolmachines"] {
         let (cfg, warnings) = load_capturing(&format!("[sandbox]\nbackend = \"{spelling}\"\n"));
         // Kept (not defaulted) so backend resolution can name it as reserved

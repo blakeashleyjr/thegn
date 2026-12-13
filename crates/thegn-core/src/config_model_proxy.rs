@@ -435,7 +435,7 @@ impl ModelProxyConfig {
                 } else if !parsed.is_configured() {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: api_key secret reference {raw:?} \
-                         names no variable, file or keyring account",
+                         names no variable or file path (use env:VAR or file:PATH)",
                         p.name
                     ));
                 }
@@ -682,6 +682,20 @@ mod tests {
                 errs.iter()
                     .any(|e| e.contains("anthropic") && e.contains("names no variable")),
                 "{raw:?}: {errs:?}"
+            );
+
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            let mut entry = provider("anthropic", "");
+            entry.api_keys = vec![raw.into()];
+            c.providers.push(entry);
+            let errs = c.validate();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("anthropic") && e.contains("names no variable")),
+                "api_keys {raw:?}: {errs:?}"
             );
         }
     }

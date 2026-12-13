@@ -312,7 +312,7 @@ fn azure_chat_completions_url(
         !api_version.trim().is_empty(),
         "Azure OpenAI api_version is required"
     );
-    let mut url = reqwest::Url::parse(base).context("parse Azure OpenAI endpoint")?;
+    let mut url = reqwest::Url::parse(base.trim()).context("parse Azure OpenAI endpoint")?;
     anyhow::ensure!(
         url.username().is_empty()
             && url.password().is_none()
@@ -480,6 +480,28 @@ fn merge_anthropic_cache_tokens(anthropic_raw: &[u8], openai: &mut serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn azure_endpoint_validation_and_dispatch_both_trim_unicode_whitespace() {
+        let base_url = "\u{00a0}https://res.openai.azure.com";
+        let config = thegn_core::config::ModelProxyConfig {
+            enabled: true,
+            providers: vec![thegn_core::config::ProviderEntry {
+                name: "azure".into(),
+                kind: thegn_core::config::ModelProviderKind::AzureOpenai,
+                base_url: base_url.into(),
+                api_version: "2024-10-21".into(),
+                api_key: "env:AZURE_KEY".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(config.validate().is_empty());
+        let url = azure_chat_completions_url(base_url, "model", "2024-10-21")
+            .expect("validated endpoint should dispatch");
+        assert_eq!(url.host_str(), Some("res.openai.azure.com"));
+    }
 
     #[test]
     fn registry_dispatches_by_wire() {

@@ -188,9 +188,9 @@ pub fn ambiguous_yazi_command(cfg: &Config) -> bool {
     matches!(cfg.drawer.kind, Some(DrawerKind::Yazi)) && !cfg.drawer.command.trim().is_empty()
 }
 
-/// Resolve the file manager the drawer runs for this config. Reserved kinds
-/// never reach here (the loader remaps them to the default), so this always
-/// yields a runnable provider.
+/// Resolve the file manager the drawer runs for this config. A reserved kind
+/// is retained by the loader and falls back to yazi here, so this always yields
+/// a runnable provider.
 pub fn file_manager_for(cfg: &Config) -> Box<dyn FileManager> {
     file_manager_for_kind(effective_kind(cfg), cfg).unwrap_or_else(|| Box::new(Yazi::from_cfg(cfg)))
 }
