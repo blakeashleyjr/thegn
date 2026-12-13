@@ -231,10 +231,11 @@ The Disk masthead chip expands into this tab.
 On Linux, `thegn doctor` also reports Disk health from UDisks2 when available,
 including health, critical warnings, wear, spare, read/write totals, power-on
 time, and the last four serial characters. Missing serial or health values
-show `n/a`. A partial report still lists the drives it could read and gives the
-reason; if UDisks2 is unavailable, it says `n/a (udisks2 unavailable)` and
-gives the reason. On other platforms the reason is `unsupported on this
-platform`. The check does not prompt.
+show `n/a`; temperature also shows `n/a` when UDisks2 has no valid reading. A
+partial report still lists the drives it could read and gives the reason; if
+UDisks2 is unavailable, it says `n/a (udisks2 unavailable)` and gives the
+reason. On other platforms the reason is `unsupported on this platform`. The
+check does not prompt.
 
 ## GPU
 

@@ -916,22 +916,18 @@ pub fn signal_pid(pid: u32, sig: super::ProcSignal) -> Result<(), String> {
     })
 }
 
-/// Create a fresh file readable/writable only by the owner (mode `0600`),
-/// truncating any prior contents. Session recordings are terminal output and
-/// can contain secrets echoed by tools, so their `.cast` files must never be
-/// group/world readable.
+/// Create a new file readable/writable only by the owner (mode `0600`).
+/// Session recordings are terminal output and can contain secrets echoed by
+/// tools, so their `.cast` files must never be group/world readable. Existing
+/// paths are rejected so open readers of an old recording cannot observe new
+/// terminal output through the same inode.
 pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
-    // `mode` applies only when the file is created. A pre-existing file keeps
-    // its old (possibly group/world-readable) mode across the truncate, so
-    // narrow it on the opened descriptor before any content is written.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -1606,35 +1602,70 @@ mod private_open_tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("report.fifo");
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        let probe = fifo.clone();
-        std::thread::spawn(move || {
-            let opened = super::open_read_nofollow(&probe)
-                .map(|file| file.metadata().map(|metadata| metadata.is_file()));
-            let _ = send.send(opened.is_ok());
-        });
-        let result = receive.recv_timeout(std::time::Duration::from_secs(5));
-        if result.is_err() {
-            // Release the blocked opener so the test thread does not linger.
-            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "platform::unix::private_open_tests::fifo_probe_child_opens_nonblocking",
+                "--nocapture",
+            ])
+            .env("THEGN_FIFO_PROBE_PATH", &fifo)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "FIFO probe child failed: {status}");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                panic!("FIFO probe child timed out and was reaped: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(
-            result.is_ok(),
-            "open_read_nofollow blocked on a FIFO with no writer"
-        );
     }
 
     #[test]
-    fn create_private_file_narrows_a_preexisting_readable_file() {
+    fn fifo_probe_child_opens_nonblocking() {
+        let Ok(path) = std::env::var("THEGN_FIFO_PROBE_PATH") else {
+            return;
+        };
+        let file = super::open_read_nofollow(std::path::Path::new(&path)).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert!(!metadata.is_file());
+    }
+
+    #[test]
+    fn create_private_file_rejects_existing_inode_with_open_readers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.cast");
         std::fs::write(&path, b"old secret output").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let file = super::create_private_file(&path).unwrap();
-        drop(file);
+        let mut old_reader = std::fs::File::open(&path).unwrap();
+        let error = super::create_private_file(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let mut observed = Vec::new();
+        std::io::Read::read_to_end(&mut old_reader, &mut observed).unwrap();
+        assert_eq!(observed, b"old secret output");
+
+        let new_path = dir.path().join("session-next.cast");
+        let mut new_recording = super::create_private_file(&new_path).unwrap();
+        std::io::Write::write_all(&mut new_recording, b"new terminal output").unwrap();
+        let mut old_observed = Vec::new();
+        std::io::Read::read_to_end(&mut old_reader, &mut old_observed).unwrap();
+        assert!(old_observed.is_empty(), "the old descriptor cannot read the new inode");
+        drop(new_recording);
+
         let metadata = std::fs::metadata(&path).unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        assert_eq!(metadata.len(), 0, "prior contents are truncated");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        assert_eq!(metadata.len(), b"old secret output".len() as u64);
+        let new_metadata = std::fs::metadata(new_path).unwrap();
+        assert_eq!(new_metadata.permissions().mode() & 0o777, 0o600);
     }
 }
 
