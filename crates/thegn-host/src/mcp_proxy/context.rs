@@ -39,11 +39,18 @@ pub fn resolve(cwd: &Path) -> WorktreeContext {
         .and_then(basename);
     let worktree = toplevel.as_deref().map(Path::new).and_then(basename);
 
+    // Absolute identities key the partitions (THE-3403): basenames collide
+    // across repos, paths do not. A repo whose common dir cannot be read falls
+    // back to its toplevel, matching `repo_root` above.
+    let repo_common_dir = common.or_else(|| toplevel.clone());
+
     WorktreeContext {
         workspace,
         worktree,
-        repo_root: repo_root.or(toplevel),
+        repo_root: repo_root.or_else(|| toplevel.clone()),
         branch,
+        repo_common_dir,
+        worktree_root: toplevel,
     }
 }
 
@@ -63,4 +70,53 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thegn_core::mcp::config::ProxyScope;
+    use thegn_core::mcp::proxy::partition::partition_key;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture builds a throwaway repo; not the event loop"
+    )]
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ok = thegn_core::util::git_cmd(dir)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git init {}", dir.display());
+    }
+
+    // THE-3403: two repos with the same basename (`/a/acme`, `/b/acme`) must
+    // resolve to distinct workspace and worktree partition keys.
+    #[test]
+    fn same_named_repos_resolve_to_distinct_partition_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a").join("acme");
+        let b = tmp.path().join("b").join("acme");
+        init_repo(&a);
+        init_repo(&b);
+        let ca = resolve(&a);
+        let cb = resolve(&b);
+        assert_eq!(ca.workspace.as_deref(), Some("acme"));
+        assert_eq!(ca.workspace, cb.workspace, "names collide by construction");
+        for scope in [ProxyScope::Workspace, ProxyScope::Worktree] {
+            assert_ne!(
+                partition_key(scope, &ca).unwrap(),
+                partition_key(scope, &cb).unwrap(),
+                "{scope:?} key collided across same-named repos"
+            );
+        }
+        // {worktree_root} is the worktree's absolute toplevel.
+        let root = ca.worktree_root.expect("worktree_root");
+        assert_eq!(
+            Path::new(&root).canonicalize().unwrap(),
+            a.canonicalize().unwrap()
+        );
+    }
 }

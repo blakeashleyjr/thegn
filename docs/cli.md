@@ -758,7 +758,10 @@ thegn mcp emit --proxy         # print the single secret-free entry (what `wire`
   values).
 - **Partitioning.** `[mcp_servers.<name>.proxy] scope = "global"|"workspace"|
 "worktree"` runs one instance per scope key, templating `{workspace}` /
-  `{worktree}` / `{repo_root}` / `{branch}` into the server's env/args.
+  `{worktree}` / `{repo_root}` / `{worktree_root}` / `{branch}` into the server's
+  env/args. `{worktree_root}` is the connecting worktree's absolute path; the
+  scope key is the repo's git common dir or the worktree's absolute path, so
+  same-named repos never share an instance.
 - **Presets.** `thegn mcp preset list | show <name> [--write]` ships vetted
   `[mcp_servers]` blocks (memory servers among them, at least one fully local and
   offline) — references, not bundled dependencies.

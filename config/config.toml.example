@@ -1495,8 +1495,9 @@ command = "aider --model sonnet"
 # tools = ["git_status", "git_log", "git_diff*"]  # globs; ["*"] = everything (opt-in)
 # scope = "global"    # global | workspace | worktree — one instance per scope key.
 #                     # workspace/worktree template {workspace}/{worktree}/
-#                     # {repo_root}/{branch} into the server's env/args (per-project
-#                     # memory namespaces); a context that can't resolve them
+#                     # {repo_root}/{worktree_root}/{branch} into the server's
+#                     # env/args ({worktree_root} = the worktree's absolute path;
+#                     # per-project memory namespaces); a context that can't resolve them
 #                     # WITHHOLDS the server (never launched empty).
 
 # [mcp_proxy]                       # hub tuning (inert until a server opts in)
