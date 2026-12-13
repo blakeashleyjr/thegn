@@ -70,7 +70,7 @@ fn stage_local_archive_with(
     local_storage: &mut dyn FnMut() -> Option<String>,
     exec: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(PathBuf, Digest, u64), String> {
-    std::fs::create_dir_all(&dir).map_err(|e| format!("archive cache: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("archive cache: {e}"))?;
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
@@ -482,9 +482,6 @@ pub fn stream_archive_over_ssh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
     use std::process::Command;
 
     #[test]
@@ -507,46 +504,33 @@ mod tests {
         d
     }
 
-    #[cfg(unix)]
-    fn fake_tool(dir: &Path, name: &str, script: &str) {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).unwrap();
-    }
-
-    #[cfg(unix)]
-    fn run_staging_command(cmd: &str, tools: &Path) -> bool {
+    fn run_staging_command(cmd: &str, functions: &str) -> bool {
+        if !cfg!(unix) {
+            return false;
+        }
         Command::new("/bin/sh")
             .arg("-c")
-            .arg(cmd)
-            .env("PATH", tools)
+            .arg(format!("{functions}\n{cmd}"))
             .status()
             .is_ok_and(|status| status.success())
     }
 
-    #[cfg(unix)]
     #[test]
     fn stage_local_archive_preserves_podman_argv_for_quoted_cache_path() {
+        if !cfg!(unix) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("archive cache 'quoted");
-        let tools = temp.path().join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
         let log = temp.path().join("podman argv.log");
         let log_literal = thegn_core::util::sh_quote(&log.to_string_lossy());
-        fake_tool(
-            &tools,
-            "podman",
-            &format!(
-                "printf '%s\\n' \"$@\" >> {log_literal}\n\
-                 if [ \"$1\" = image ]; then exit 0; fi\n\
-                 if [ \"$1\" = save ]; then\n\
-                   shift; while [ \"$1\" != -o ]; do shift; done; shift\n\
-                   printf archive > \"$1\"; exit 0;\n\
-                 fi\n\
-                 exit 1"
-            ),
+        let functions = format!(
+            "podman() {{\n  printf '%s\\n' \"$@\" >> {log_literal}\n  \
+             if [ \"$1\" = image ]; then return 0; fi\n  \
+             if [ \"$1\" = save ]; then\n    \
+               shift; while [ \"$1\" != -o ]; do shift; done; shift\n    \
+               printf archive > \"$1\"; return 0\n  \
+             fi\n  return 1\n}}"
         );
         let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
         let digest = Digest::parse(
@@ -555,7 +539,7 @@ mod tests {
         .unwrap();
 
         let staged = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
-            run_staging_command(cmd, &tools)
+            run_staging_command(cmd, &functions)
         })
         .unwrap();
 
@@ -584,25 +568,21 @@ mod tests {
         assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
     }
 
-    #[cfg(unix)]
     #[test]
     fn stage_local_archive_preserves_composed_skopeo_argv_operands() {
+        if !cfg!(unix) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("archive cache 'quoted");
-        let tools = temp.path().join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
         let log = temp.path().join("skopeo argv.log");
         let log_literal = thegn_core::util::sh_quote(&log.to_string_lossy());
-        fake_tool(&tools, "podman", "exit 1");
-        fake_tool(
-            &tools,
-            "skopeo",
-            &format!(
-                "printf '%s\\n' \"$@\" >> {log_literal}\n\
-                 for arg do last=$arg; done\n\
-                 out=${{last#oci-archive:}}\n\
-                 printf archive > \"$out\""
-            ),
+        let functions = format!(
+            "podman() {{ return 1; }}\nskopeo() {{\n  \
+             printf '%s\\n' \"$@\" >> {log_literal}\n  \
+             for arg do last=$arg; done\n  \
+             out=${{last#oci-archive:}}\n  \
+             printf archive > \"$out\"\n}}"
         );
         let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
         let digest = Digest::parse(
@@ -616,7 +596,7 @@ mod tests {
             &image,
             &digest,
             &mut || Some(source.to_string()),
-            &mut |cmd| run_staging_command(cmd, &tools),
+            &mut |cmd| run_staging_command(cmd, &functions),
         )
         .unwrap();
 
@@ -635,6 +615,38 @@ mod tests {
             )
         );
         assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn stage_local_archive_parses_digest_for_backslash_cache_path() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("archive\\cache");
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let functions = "podman() {\n  if [ \"$1\" = image ]; then return 0; fi\n  \
+            if [ \"$1\" = save ]; then\n    \
+              shift; while [ \"$1\" != -o ]; do shift; done; shift\n    \
+              printf archive > \"$1\"; return 0\n  \
+            fi\n  return 1\n}";
+
+        let staged = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
+            run_staging_command(cmd, functions)
+        })
+        .unwrap();
+
+        assert!(staged.0.is_file());
+        let recorded = std::fs::read_to_string(cache.join(format!(
+            "{}.tar.sha256",
+            &digest.as_str()["sha256:".len()..]
+        )))
+        .unwrap();
+        assert!(Digest::parse(recorded.trim()).is_ok());
     }
 
     #[test]
