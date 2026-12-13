@@ -117,29 +117,40 @@ impl StderrCapture {
     }
 }
 
+/// Render one captured stderr line for the host debug log. Control characters
+/// (C0, DEL, C1: ANSI/OSC escape introducers and the like) are escaped so a
+/// plugin cannot inject terminal sequences into a log viewer, and the byte
+/// budget applies to the rendered text, after lossy decoding and escaping.
 fn framed_stderr_line(bytes: &[u8], truncated: bool) -> String {
-    let content = if truncated {
-        let content_limit = MAX_STDERR_LINE_BYTES - STDERR_TRUNCATION_MARKER.len();
-        let raw_prefix = &bytes[..bytes.len().min(content_limit)];
-        let mut line = String::from_utf8_lossy(raw_prefix).into_owned();
-        if line.len() > content_limit {
-            let boundary = (0..=content_limit)
-                .rev()
-                .find(|&index| line.is_char_boundary(index))
-                .unwrap_or(0);
-            line.truncate(boundary);
+    let marked_limit = MAX_STDERR_LINE_BYTES - STDERR_TRUNCATION_MARKER.len();
+    let mut line = String::with_capacity(MAX_STDERR_LINE_BYTES);
+    let mut marked_cut = None;
+    let mut piece = String::new();
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        piece.clear();
+        if ch.is_control() {
+            piece.extend(ch.escape_default());
+        } else {
+            piece.push(ch);
         }
-        line
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    if truncated {
-        let mut line = content;
-        line.push_str(STDERR_TRUNCATION_MARKER);
-        line
-    } else {
-        content
+        let end = line.len() + piece.len();
+        if end > marked_limit && marked_cut.is_none() {
+            marked_cut = Some(line.len());
+        }
+        if end > MAX_STDERR_LINE_BYTES {
+            line.truncate(marked_cut.unwrap_or(line.len()));
+            line.push_str(STDERR_TRUNCATION_MARKER);
+            return line;
+        }
+        line.push_str(&piece);
     }
+    if truncated {
+        if let Some(cut) = marked_cut {
+            line.truncate(cut);
+        }
+        line.push_str(STDERR_TRUNCATION_MARKER);
+    }
+    line
 }
 
 pub(super) struct HeldProcess {
@@ -672,5 +683,55 @@ mod stderr_tests {
         assert_eq!(capture.lines, 2);
         assert_eq!(capture.truncated_lines, 1);
         assert_eq!(capture.partial, b"");
+    }
+
+    #[test]
+    fn control_characters_are_escaped_before_logging() {
+        let rendered = framed_stderr_line(
+            b"red\x1b[31m\x1b]0;title\x07 tab\tcr\r del\x7f c1\xc2\x9b",
+            false,
+        );
+        assert!(
+            !rendered.chars().any(char::is_control),
+            "rendered line keeps raw control characters: {rendered:?}"
+        );
+        assert_eq!(
+            rendered,
+            "red\\u{1b}[31m\\u{1b}]0;title\\u{7} tab\\tcr\\r del\\u{7f} c1\\u{9b}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_line_is_bounded_after_lossy_decoding() {
+        let mut capture = StderrCapture::new();
+        capture.feed(&vec![0xff; MAX_STDERR_LINE_BYTES]);
+        assert!(!capture.truncating);
+        let rendered = framed_stderr_line(&capture.partial, capture.truncating);
+        assert!(
+            rendered.len() <= MAX_STDERR_LINE_BYTES,
+            "rendered {} bytes",
+            rendered.len()
+        );
+        assert!(rendered.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn escaped_controls_count_against_the_line_budget() {
+        let rendered = framed_stderr_line(&vec![0x1b; MAX_STDERR_LINE_BYTES], false);
+        assert!(rendered.len() <= MAX_STDERR_LINE_BYTES);
+        assert!(rendered.ends_with("...[truncated]"));
+        let body = rendered.trim_end_matches("...[truncated]");
+        assert!(
+            body.split("\\u{1b}").all(str::is_empty),
+            "split escape: {body:?}"
+        );
+    }
+
+    #[test]
+    fn short_valid_line_is_rendered_unchanged() {
+        assert_eq!(
+            framed_stderr_line("plain ünïcode".as_bytes(), false),
+            "plain ünïcode"
+        );
     }
 }
