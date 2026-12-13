@@ -2,6 +2,40 @@ use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
 #[test]
+fn remote_ssh_and_kubernetes_placements_reject_provider_home_passthrough() {
+    let ssh = Placement::Ssh(crate::placement::SshPlacement::plain(
+        "build-host-1".into(),
+        22,
+        false,
+        crate::placement::TransportKind::Ssh,
+    ));
+    let kubernetes = Placement::K8s(crate::placement::K8sPlacement {
+        kubectl: "kubectl".into(),
+        context: None,
+        namespace: None,
+        pod: "build-pod".into(),
+        container: None,
+        pod_template: None,
+        image: None,
+    });
+
+    for placement in [&ssh, &kubernetes] {
+        assert!(!passthrough_key_allowed_for_placement(
+            placement,
+            "CODEX_HOME"
+        ));
+        assert!(passthrough_key_allowed_for_placement(
+            placement,
+            "ANTHROPIC_API_KEY"
+        ));
+    }
+    assert!(passthrough_key_allowed_for_placement(
+        &Placement::Local,
+        "CODEX_HOME"
+    ));
+}
+
+#[test]
 fn stable_mount_plan_is_reused_and_changed_inputs_rebuild_it() {
     let cache = std::sync::Mutex::new(StableMountPlanCache::default());
     let mut builds = 0;

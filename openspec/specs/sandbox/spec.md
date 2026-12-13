@@ -1182,7 +1182,8 @@ blocking the pane).
   VM, an ssh host) and the active bundle or account selection names a
   provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …)
 - **THEN** that host path and the mounts carved for it are not exported into
-  the target, so the agent uses the target's own default home, where an
+  the target; native provider exec uses the selected remote account path when
+  one exists, otherwise the agent uses the target's default home, where an
   uploaded login lands
 
 ### Requirement: Sprite checkpoints are captured and spares recycle in place

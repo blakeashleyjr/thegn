@@ -7364,15 +7364,7 @@ pub fn launch_spec_full(
             )?,
         }
     }
-    let mut resolved = (!loc.is_remote())
-        .then_some(db.as_ref())
-        .flatten()
-        .map(|db| {
-            let slug = repo_slug(db, &repo_root);
-            // At launch (off the event loop) so secret resolvers may run.
-            bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
-        })
-        .unwrap_or_default();
+    let mut resolved = compose_launch_bundle(cfg, db.as_ref(), &loc, worktree, &repo_root, choice);
     if !loc.is_remote()
         && let Some(provider) = thegn_core::account::provider_for(cfg, choice)
     {
@@ -7718,6 +7710,25 @@ pub fn launch_spec_full(
         let _ = db.set_worktree_observed(worktree, &spec.backend); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     Ok(spec)
+}
+
+/// Resolve the active bundle for a pane launch. Recorded remote locations still
+/// compose bundles: ordinary values belong in the remote environment, while
+/// `ResolvedEnv::merge_into_spec` removes host provider homes and their mounts.
+fn compose_launch_bundle(
+    cfg: &Config,
+    db: Option<&Db>,
+    _loc: &GitLoc,
+    worktree: &str,
+    repo_root: &Path,
+    choice: &str,
+) -> bundle::ResolvedEnv {
+    db.map(|db| {
+        let slug = repo_slug(db, repo_root);
+        // At launch (off the event loop) so secret resolvers may run.
+        bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
+    })
+    .unwrap_or_default()
 }
 
 fn apply_activation_sandbox(

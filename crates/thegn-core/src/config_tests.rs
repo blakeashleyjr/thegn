@@ -61,6 +61,23 @@ fn forward_allow_external_bind_defaults_off_and_parses() {
 }
 
 #[test]
+fn remote_passthrough_drops_configured_provider_homes_and_keeps_api_keys() {
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("CODEX_HOME", "/home/example/.codex"),
+        ("ANTHROPIC_API_KEY", "confidential-test-value"),
+    ]);
+    let sandbox = SandboxConfig {
+        env_passthrough: vec!["CODEX_HOME".into(), "ANTHROPIC_API_KEY".into()],
+        ..SandboxConfig::default()
+    };
+
+    assert_eq!(
+        sandbox.passthrough_env_remote(),
+        vec![("ANTHROPIC_API_KEY".into(), "confidential-test-value".into())]
+    );
+}
+
+#[test]
 fn forward_reverse_tunnel_deadlines_default_parse_and_zero_rules() {
     let defaults = ForwardConfig::default();
     assert_eq!(defaults.reverse_write_stall_secs, 60);

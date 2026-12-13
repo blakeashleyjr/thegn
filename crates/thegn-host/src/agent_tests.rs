@@ -4110,6 +4110,70 @@ fn record_provider_worktree() -> (tempfile::TempDir, String) {
 }
 
 #[test]
+fn recorded_provider_launch_keeps_bundle_values_and_drops_host_provider_home() {
+    use thegn_core::config::{Bundle, Config};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    let mut bundle = Bundle::default();
+    bundle
+        .env
+        .insert("API_BASE".into(), "https://proxy.internal".into());
+    bundle
+        .env
+        .insert("CODEX_HOME".into(), "/home/example/.codex".into());
+    let mut cfg = Config::default();
+    cfg.bundle.insert("remote-agent".into(), bundle);
+    thegn_core::bundle::set_active(
+        &db,
+        thegn_core::bundle::Bind::Worktree,
+        &wt,
+        None,
+        "remote-agent",
+    )
+    .unwrap();
+    let loc = provider_pane_loc_in(&db, &wt, "agent launch").expect("recorded remote location");
+    assert!(loc.is_remote());
+
+    let resolved = compose_launch_bundle(&cfg, Some(&db), &loc, &wt, Path::new(&wt), "codex");
+    let mut remote_spec = provider_spec_without_transport();
+    resolved.merge_into_spec(&mut remote_spec);
+    remote_spec.placement =
+        thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {
+            provider: "sprites".into(),
+            id: "dev".into(),
+            interactive_prefix: vec!["sprite".into(), "exec".into()],
+            control_prefix: vec!["sprite".into(), "exec".into()],
+            up_command: Vec::new(),
+            down_command: Vec::new(),
+        });
+    assert_eq!(
+        remote_spec
+            .env_overrides
+            .get("API_BASE")
+            .map(String::as_str),
+        Some("https://proxy.internal")
+    );
+    assert!(!remote_spec.env_overrides.contains_key("CODEX_HOME"));
+    let outcome = outcome_for(Some(remote_spec), true, None);
+    let launch = compose_spec(
+        &cfg,
+        &wt,
+        None,
+        "shell",
+        &loc,
+        &outcome,
+        LaunchExtras::default(),
+    )
+    .expect("recorded remote bundle composes into a provider command");
+    let remote_command = launch.argv.join(" ");
+    assert!(remote_command.contains("API_BASE"), "{remote_command}");
+    assert!(!remote_command.contains("CODEX_HOME"), "{remote_command}");
+}
+
+#[test]
 fn native_exec_without_a_provider_env_is_unavailable_like_the_full_resolution() {
     use thegn_core::config::PlacementMode;
 
@@ -4169,10 +4233,15 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 
 #[test]
 fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
-    let env = remote_provider_exec_env(vec![
-        ("CODEX_HOME".to_string(), "/home/example/.codex".to_string()),
-        ("ANTHROPIC_API_KEY".to_string(), "secret-value".to_string()),
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("CODEX_HOME", "/home/example/.codex"),
+        ("ANTHROPIC_API_KEY", "secret-value"),
     ]);
+    let sandbox = thegn_core::config::SandboxConfig {
+        env_passthrough: vec!["CODEX_HOME".into(), "ANTHROPIC_API_KEY".into()],
+        ..Default::default()
+    };
+    let env = remote_provider_exec_env(sandbox.passthrough_env_remote());
 
     assert!(!env.iter().any(|(key, _)| key == "CODEX_HOME"));
     assert_eq!(
