@@ -275,7 +275,13 @@ fn build_graph_with_loc_and_file_persist_hook(
 
         if changed.is_empty() {
             let rows = entity_rows(&root_s, &abs_s, &file_entities, &completed_hash);
-            if db.replace_file_entities(&abs_s, &rows).is_err() {
+            // A zero-entity file still records its hash so it is skipped while unchanged.
+            let persisted = if rows.is_empty() {
+                db.replace_file_without_entities(&abs_s, &completed_hash)
+            } else {
+                db.replace_file_entities(&abs_s, &rows)
+            };
+            if persisted.is_err() {
                 return None;
             }
             continue;
@@ -399,7 +405,13 @@ fn build_graph_with_loc_and_file_persist_hook(
         }
         let _ = db.replace_edges_for_dsts(&callee_ids, &edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         let rows = entity_rows(&root_s, &abs_s, &file_entities, &completed_hash);
-        if db.replace_file_entities(&abs_s, &rows).is_err() {
+        // A zero-entity file still records its hash so it is skipped while unchanged.
+        let persisted = if rows.is_empty() {
+            db.replace_file_without_entities(&abs_s, &completed_hash)
+        } else {
+            db.replace_file_entities(&abs_s, &rows)
+        };
+        if persisted.is_err() {
             return None;
         }
         changed_any = true;

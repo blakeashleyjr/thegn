@@ -201,6 +201,28 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
 - **THEN** only files whose `source_hash` differs are re-parsed, and
   entities that vanished from a re-parsed file are removed
 
+#### Scenario: A file with no entities is not re-parsed while unchanged
+
+- **WHEN** a git-listed tree-sitter file parses to zero entities (an empty
+  module, an import-only file) and a later crawl finds it unchanged
+- **THEN** its recorded `source_hash` skips the re-parse and the crawl does
+  not report a change for it
+
+#### Scenario: Sweeps keep files whose existence cannot be determined
+
+- **WHEN** a missing-file sweep cannot stat an indexed file (a permission or
+  I/O error rather than "not found")
+- **THEN** the file's rows are kept; only a positively absent file is pruned,
+  and the unreadable worktree remains protected
+
+#### Scenario: Equivalent worktree roots share semantic index ownership
+
+- **WHEN** a semantic crawl uses a symlinked or trailing-slash spelling of a
+  registered worktree root
+- **THEN** indexed rows under its canonical spelling are selected and stale
+  rows owned by that worktree are pruned
+- **AND** stale rows owned by a nested registered worktree are preserved
+
 ### Requirement: The repo map is rendered by pure ranked logic
 
 thegn SHALL render a worktree repo map — a ranked, line-budgeted outline of

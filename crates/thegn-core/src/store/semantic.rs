@@ -50,6 +50,12 @@ pub trait SemanticStore {
     /// file/name/kind.
     fn upsert_entity(&self, entity: &SemEntityRow) -> Result<()>;
 
+    /// Record that `file` parsed to zero entities at `source_hash`: drops its
+    /// entity rows (as `replace_file_entities(file, &[])` would) and keeps a
+    /// hash-only marker so [`SemanticStore::file_source_hash`] still answers and
+    /// an unchanged empty file is skipped on the next crawl.
+    fn replace_file_without_entities(&self, file: &str, source_hash: &str) -> Result<()>;
+
     /// The stored `source_hash` for a file (any of its rows share it), or `None`
     /// if the file has no rows — the fast skip-on-unchanged check.
     fn file_source_hash(&self, file: &str) -> Result<Option<String>>;
