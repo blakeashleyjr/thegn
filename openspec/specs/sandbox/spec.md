@@ -1518,6 +1518,22 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
   result (`structuredContent` or the text content block), and surfaces an
   `isError` result or a JSON-RPC error as a failure
 
+#### Scenario: Notifications on the SSE stream are not taken as the response
+
+- **WHEN** a `text/event-stream` answer to a `tools/call` carries
+  notifications or server requests alongside the response, in any order
+- **THEN** thegn uses the event whose JSON-RPC `id` equals the request id and
+  carries a `result` or `error`, and ignores the rest
+
+#### Scenario: An expired MCP session is refreshed
+
+- **WHEN** a stateful MCP endpoint answers HTTP 404 to a `tools/call` that
+  carried an `Mcp-Session-Id`
+- **THEN** thegn clears the session, re-runs the `initialize` handshake, and
+  retries the call once if the tool is idempotent (never a `*_create*` verb);
+  a transport failure during `initialize` leaves the handshake to be retried
+  on the next call rather than spending it
+
 #### Scenario: Destroy is idempotent
 
 - **WHEN** a machine0 sandbox is destroyed but the VM no longer exists

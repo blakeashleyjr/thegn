@@ -16,9 +16,18 @@ servers (rust, typescript, tsx, javascript, python, go) MUST be expressed as
 registry entries in the same shape, and a user entry with a built-in key
 MUST override the built-in field-wise with today's semantics preserved: an
 override command is used as given, a built-in default command is used only
-when its binary is on PATH, and `command = ""` disables the language. A
-non-built-in entry with no `extensions` MUST be rejected by config
-validation.
+when its binary is on PATH, and `command = ""` disables the language. "On
+PATH" means an executable file: on Unix a same-named file without an execute
+bit MUST be skipped and the PATH walk MUST continue past it, so doctor and
+resolution agree with what a spawn would find. A non-built-in entry with no
+`extensions` MUST be rejected by config validation.
+
+#### Scenario: A non-executable shadow on PATH is skipped
+
+- **WHEN** a non-executable file named `rust-analyzer` precedes an executable
+  `rust-analyzer` on PATH
+- **THEN** the built-in rust server resolves (the later executable is found),
+  and with only the non-executable file present doctor reports it Missing
 
 #### Scenario: A non-built-in server is registered
 

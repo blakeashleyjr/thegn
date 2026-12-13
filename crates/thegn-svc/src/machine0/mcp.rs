@@ -10,10 +10,12 @@
 //! frame carrying the same JSON-RPC response. machine0's server is documented as
 //! *stateless* JSON-over-HTTP, so the `initialize` handshake is best-effort: we
 //! run it once (capturing any `Mcp-Session-Id`) but never let its absence block a
-//! `tools/call`.
+//! `tools/call`. A transport failure does not spend the one-shot, and a 404 to a
+//! request that carried a session id (an expired session on a stateful server)
+//! clears it and re-runs the handshake before one retry of an idempotent tool.
 //!
 //! Request/response shaping lives in **pure** functions (`tools_call_body`,
-//! `sse_last_data`, `unwrap_tool_result`) so the wire format is unit-tested
+//! `parse_rpc_body`, `sse_data_events`, `unwrap_tool_result`) so the wire format is unit-tested
 //! without a live endpoint; the async methods are thin reqwest wrappers.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,7 +169,6 @@ impl Mcp0Client {
         let Ok(_permit) = init_permit else {
             return;
         };
-        *done = true; // attempt at most once regardless of outcome
         let body = json!({
             "jsonrpc": "2.0",
             "id": self.id(),
@@ -192,6 +193,9 @@ impl Mcp0Client {
             .send()
             .await;
         if let Ok(r) = resp {
+            // Any HTTP answer (even a stateless server's 4xx) settles the
+            // handshake; a transport failure leaves it for the next call.
+            *done = true;
             if let Some(sid) = r
                 .headers()
                 .get("mcp-session-id")
@@ -220,6 +224,19 @@ impl Mcp0Client {
         }
     }
 
+    /// Forget an expired session so the next [`Self::ensure_initialized`]
+    /// re-runs the handshake. Only clears when the stored session is still the
+    /// `stale` one: a concurrent call that already re-handshook keeps its fresh
+    /// session.
+    async fn reset_session(&self, stale: &str) {
+        let mut done = self.initialized.lock().await;
+        let mut session = self.session.lock().await;
+        if session.as_deref() == Some(stale) {
+            *session = None;
+            *done = false;
+        }
+    }
+
     /// Call an MCP tool by name and return its **unwrapped** result value
     /// (`structuredContent` when present, else the parsed text content). Errors
     /// on a JSON-RPC error, an `isError` tool result, or a non-success HTTP
@@ -240,7 +257,7 @@ impl Mcp0Client {
         priority: bool,
     ) -> Result<Value> {
         self.ensure_initialized(priority).await;
-        let session = self.session.lock().await.clone();
+        let mut session = self.session.lock().await.clone();
         let authority = crate::provider::authority_key(&self.endpoint)
             .with_context(|| format!("machine0 mcp {name}: endpoint"))?;
         // Non-idempotent tools (create verbs) must never be retried after an
@@ -249,7 +266,14 @@ impl Mcp0Client {
         // image (or fail spuriously on a name conflict). Reads/upserts retry.
         let retry_ok = is_idempotent_tool(name);
         let mut last = String::new();
-        for attempt in 0..ATTEMPTS {
+        // A stateful server answers 404 to a request carrying an expired
+        // `Mcp-Session-Id`; we re-handshake once per call and retry (idempotent
+        // tools only). That retry does not spend the transient-retry budget.
+        let mut session_refreshed = false;
+        let mut attempt = 0;
+        while attempt < ATTEMPTS {
+            let this_attempt = attempt;
+            attempt += 1;
             let permit = if priority {
                 crate::provider::CONTROL_GATE
                     .acquire_priority(&authority)
@@ -258,7 +282,8 @@ impl Mcp0Client {
                 crate::provider::CONTROL_GATE.acquire(&authority).await
             }
             .with_context(|| format!("machine0 mcp {name}"))?;
-            let body = tools_call_body(self.id(), name, arguments.clone());
+            let request_id = self.id();
+            let body = tools_call_body(request_id, name, arguments.clone());
             let mut req = self
                 .http
                 .post(&self.endpoint)
@@ -290,6 +315,20 @@ impl Mcp0Client {
                                 status,
                             ));
                         }
+                        if status == reqwest::StatusCode::NOT_FOUND
+                            && retry_ok
+                            && !session_refreshed
+                            && let Some(stale) = session.as_deref()
+                        {
+                            session_refreshed = true;
+                            drop(resp);
+                            drop(permit);
+                            self.reset_session(stale).await;
+                            self.ensure_initialized(priority).await;
+                            session = self.session.lock().await.clone();
+                            attempt = this_attempt;
+                            continue;
+                        }
                         let text = match crate::provider::response_text(
                             resp,
                             "machine0",
@@ -301,7 +340,7 @@ impl Mcp0Client {
                             Err(error) => format!("(error body unavailable: {error})"),
                         };
                         last = format!("machine0 mcp {name}: HTTP {status}: {text}");
-                        if retry_ok && transient_status(status) && attempt + 1 < ATTEMPTS {
+                        if retry_ok && transient_status(status) && this_attempt + 1 < ATTEMPTS {
                             drop(permit);
                             tokio::time::sleep(BACKOFF).await;
                             continue;
@@ -315,7 +354,7 @@ impl Mcp0Client {
                         crate::provider::response_text(resp, "machine0", &format!("mcp {name}"))
                             .await
                             .with_context(|| format!("machine0 mcp {name}: read response"))?;
-                    let rpc = parse_rpc_body(&ctype, &text)
+                    let rpc = parse_rpc_body(&ctype, &text, request_id)
                         .with_context(|| format!("machine0 mcp {name}: decode response"))?;
                     if let Some(err) = rpc.error {
                         return Err(anyhow!(
@@ -331,7 +370,7 @@ impl Mcp0Client {
                         .with_context(|| format!("machine0 mcp {name}: tool error"));
                 }
                 Err(e) => {
-                    let should_retry = retry_ok && retryable_err(&e) && attempt + 1 < ATTEMPTS;
+                    let should_retry = retry_ok && retryable_err(&e) && this_attempt + 1 < ATTEMPTS;
                     last = format!(
                         "machine0 mcp {name}: {}",
                         crate::provider::redacted_transport_error(
@@ -382,22 +421,48 @@ pub fn tools_call_body(id: u64, name: &str, arguments: Value) -> Value {
     })
 }
 
-/// Parse a JSON-RPC response body that is either a plain `application/json`
-/// object or a `text/event-stream` (SSE) frame carrying it.
-pub fn parse_rpc_body(content_type: &str, body: &str) -> Result<JsonRpcResponse> {
-    let payload = if content_type.contains("text/event-stream") {
-        sse_last_data(body).ok_or_else(|| anyhow!("empty SSE stream"))?
-    } else {
-        body.trim().to_string()
-    };
-    serde_json::from_str::<JsonRpcResponse>(&payload).context("json-rpc decode")
+/// Parse the JSON-RPC response to request `request_id` from a body that is
+/// either a plain `application/json` object or a `text/event-stream` (SSE)
+/// stream. Streamable HTTP lets the server interleave notifications and its own
+/// requests with the response on one SSE stream, so every `data:` event is
+/// decoded and the one whose `id` equals `request_id` and that carries a
+/// `result` or `error` is chosen; anything else on the stream is ignored.
+pub fn parse_rpc_body(content_type: &str, body: &str, request_id: u64) -> Result<JsonRpcResponse> {
+    if !content_type.contains("text/event-stream") {
+        return serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode");
+    }
+    let events = sse_data_events(body);
+    if events.is_empty() {
+        return Err(anyhow!("empty SSE stream"));
+    }
+    events
+        .iter()
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|message| {
+            rpc_id_matches(message.get("id"), request_id)
+                && (message.get("result").is_some() || message.get("error").is_some())
+        })
+        .ok_or_else(|| anyhow!("SSE stream carried no response for request id {request_id}"))
+        .and_then(|message| {
+            serde_json::from_value::<JsonRpcResponse>(message).context("json-rpc decode")
+        })
 }
 
-/// Extract the final event's concatenated `data:` payload from an SSE stream.
+/// Whether a JSON-RPC `id` equals the numeric id we sent (servers echo it back
+/// verbatim, but tolerate a stringified echo). Pure.
+fn rpc_id_matches(id: Option<&Value>, request_id: u64) -> bool {
+    match id {
+        Some(Value::Number(n)) => n.as_u64() == Some(request_id),
+        Some(Value::String(s)) => s.parse::<u64>().ok() == Some(request_id),
+        _ => false,
+    }
+}
+
+/// Every event's concatenated `data:` payload from an SSE stream, in order.
 /// Events are separated by blank lines; `data:` lines within an event are joined
 /// with newlines (per the SSE spec). Non-`data:` fields (`event:`, `id:`, …) are
 /// ignored. Pure.
-pub fn sse_last_data(body: &str) -> Option<String> {
+pub fn sse_data_events(body: &str) -> Vec<String> {
     let mut events: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut have = false;
@@ -419,7 +484,7 @@ pub fn sse_last_data(body: &str) -> Option<String> {
     if have {
         events.push(cur);
     }
-    events.pop()
+    events
 }
 
 /// Unwrap an MCP `tools/call` result into the useful value:
@@ -535,7 +600,7 @@ mod tests {
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut buffer = [0_u8; 4096];
-        let (header_end, body_end) = loop {
+        let body_end = loop {
             if let Some(header_start) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
                 let header_end = header_start + 4;
                 let headers = String::from_utf8_lossy(&bytes[..header_start]);
@@ -547,7 +612,7 @@ mod tests {
                 })?;
                 let body_end = header_end.checked_add(content_length)?;
                 if bytes.len() >= body_end {
-                    break (header_end, body_end);
+                    break body_end;
                 }
             }
             let count = stream.read(&mut buffer).await.ok()?;
@@ -556,11 +621,202 @@ mod tests {
             }
             bytes.extend_from_slice(&buffer[..count]);
         };
-        Some(bytes.drain(header_end..body_end).collect())
+        // The whole request (headers + body), so a scripted server can read headers.
+        bytes.truncate(body_end);
+        Some(bytes)
     }
 
     fn torn_success_response() -> Vec<u8> {
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n1234567890".to_vec()
+    }
+
+    /// A server that hands every request (lower-cased headers + body) to
+    /// `reply`; `None` drops the connection unanswered (a transport blip).
+    /// Returns the endpoint and a handle yielding how many requests it saw.
+    async fn scripted_server(
+        mut reply: impl FnMut(&str) -> Option<Vec<u8>> + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut seen = 0;
+            loop {
+                let accepted =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                        .await;
+                let (mut stream, _) = match accepted {
+                    Ok(Ok(accepted)) => accepted,
+                    Ok(Err(_)) | Err(_) => break,
+                };
+                let Some(request) = read_http_request(&mut stream).await else {
+                    continue;
+                };
+                seen += 1;
+                let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                match reply(&request) {
+                    Some(response) => {
+                        let _ = stream.write_all(&response).await;
+                    }
+                    None => drop(stream),
+                }
+            }
+            seen
+        });
+        (format!("http://{address}/mcp"), task)
+    }
+
+    fn http_response(status: &str, extra_headers: &str, content_type: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// The JSON-RPC `id` of a lower-cased request body.
+    fn request_rpc_id(request: &str) -> u64 {
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        serde_json::from_str::<Value>(body).unwrap()["id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn ok_result(id: u64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"ok":true}}}}}}"#)
+    }
+
+    #[tokio::test]
+    async fn call_tool_reinitializes_after_an_expired_session_404() {
+        // HUNT-svc-32: a stateful server expires session s1 (404); the client
+        // must drop it, re-handshake to get s2, and retry the idempotent tool.
+        let mut inits = 0;
+        let (endpoint, server) = scripted_server(move |request| {
+            Some(if request.contains(r#""method":"initialize""#) {
+                inits += 1;
+                http_response(
+                    "200 OK",
+                    &format!("Mcp-Session-Id: s{inits}\r\n"),
+                    "application/json",
+                    r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
+                )
+            } else if request.contains("notifications/initialized") {
+                http_response("202 Accepted", "", "application/json", "")
+            } else if request.contains("mcp-session-id: s1\r\n") {
+                http_response("404 Not Found", "", "text/plain", "session expired")
+            } else if request.contains("mcp-session-id: s2\r\n") {
+                http_response(
+                    "200 OK",
+                    "",
+                    "application/json",
+                    &ok_result(request_rpc_id(request)),
+                )
+            } else {
+                http_response("400 Bad Request", "", "text/plain", "no session")
+            })
+        })
+        .await;
+        let result = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool("vm_list", json!({}))
+            .await
+            .expect("expired session must be refreshed");
+        assert_eq!(result, json!({"ok": true}));
+        // init, initialized, call(404), init, initialized, call(200)
+        assert_eq!(server.await.unwrap(), 6);
+    }
+
+    #[tokio::test]
+    async fn call_tool_does_not_refresh_a_session_for_a_create_verb() {
+        let (endpoint, server) = scripted_server(move |request| {
+            Some(if request.contains(r#""method":"initialize""#) {
+                http_response(
+                    "200 OK",
+                    "Mcp-Session-Id: s1\r\n",
+                    "application/json",
+                    r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
+                )
+            } else if request.contains("notifications/initialized") {
+                http_response("202 Accepted", "", "application/json", "")
+            } else {
+                http_response("404 Not Found", "", "text/plain", "session expired")
+            })
+        })
+        .await;
+        let error = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool("vm_create", json!({}))
+            .await
+            .expect_err("a create verb is never re-sent");
+        assert!(error.to_string().contains("404"));
+        assert_eq!(server.await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn call_tool_retries_initialize_after_a_transport_failure() {
+        // HUNT-svc-32: a blip on the first initialize must not leave the client
+        // without a session for its lifetime.
+        let mut inits = 0;
+        let (endpoint, server) = scripted_server(move |request| {
+            if request.contains(r#""method":"initialize""#) {
+                inits += 1;
+                if inits == 1 {
+                    return None;
+                }
+                return Some(http_response(
+                    "200 OK",
+                    "Mcp-Session-Id: s1\r\n",
+                    "application/json",
+                    r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
+                ));
+            }
+            Some(if request.contains("notifications/initialized") {
+                http_response("202 Accepted", "", "application/json", "")
+            } else if request.contains("mcp-session-id: s1\r\n") {
+                http_response(
+                    "200 OK",
+                    "",
+                    "application/json",
+                    &ok_result(request_rpc_id(request)),
+                )
+            } else {
+                http_response("400 Bad Request", "", "text/plain", "no session")
+            })
+        })
+        .await;
+        let client = Mcp0Client::new(&endpoint, "test-api-key");
+        let first = client.call_tool("vm_list", json!({})).await;
+        assert!(first.unwrap_err().to_string().contains("400"));
+        let second = client
+            .call_tool("vm_list", json!({}))
+            .await
+            .expect("the handshake is retried on the next call");
+        assert_eq!(second, json!({"ok": true}));
+        // init(dropped), call(400), init, initialized, call(200)
+        assert_eq!(server.await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn call_tool_takes_the_sse_event_matching_its_request_id() {
+        // HUNT-svc-32: a log notification after the response on the same SSE
+        // stream must not be decoded as the result.
+        let (endpoint, server) = scripted_server(move |request| {
+            Some(if request.contains("tools/call") {
+                let id = request_rpc_id(request);
+                let body = format!(
+                    "event: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                    ok_result(id),
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"done"}}"#
+                );
+                http_response("200 OK", "", "text/event-stream", &body)
+            } else {
+                http_response("200 OK", "", "application/json", "")
+            })
+        })
+        .await;
+        let result = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool("vm_list", json!({}))
+            .await
+            .expect("the matching response is used");
+        assert_eq!(result, json!({"ok": true}));
+        assert_eq!(server.await.unwrap(), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -646,23 +902,52 @@ mod tests {
     }
 
     #[test]
-    fn sse_last_data_takes_final_event() {
+    fn sse_data_events_splits_events() {
         let stream = "event: message\ndata: {\"a\":1}\n\nevent: message\ndata: {\"b\":2}\n\n";
-        assert_eq!(sse_last_data(stream).as_deref(), Some("{\"b\":2}"));
+        assert_eq!(sse_data_events(stream), vec!["{\"a\":1}", "{\"b\":2}"]);
         // consecutive data: lines within one event are newline-joined (SSE spec)
         let multi = "data: a\ndata: b\n\n";
-        assert_eq!(sse_last_data(multi).as_deref(), Some("a\nb"));
-        assert_eq!(sse_last_data(""), None);
+        assert_eq!(sse_data_events(multi), vec!["a\nb"]);
+        assert!(sse_data_events("").is_empty());
     }
 
     #[test]
     fn parse_rpc_body_json_and_sse() {
         let json_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
-        let r = parse_rpc_body("application/json", json_body).unwrap();
+        let r = parse_rpc_body("application/json", json_body, 1).unwrap();
         assert_eq!(r.result.unwrap()["ok"], true);
         let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
-        let r = parse_rpc_body("text/event-stream; charset=utf-8", sse).unwrap();
+        let r = parse_rpc_body("text/event-stream; charset=utf-8", sse, 1).unwrap();
         assert_eq!(r.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn parse_rpc_body_sse_picks_the_response_matching_the_request_id() {
+        // HUNT-svc-32: a trailing notification (or a server request, or a stale
+        // response for another id) must not be decoded as the tool response.
+        let sse = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"stale\":true}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\"}}\n\n",
+        );
+        let r = parse_rpc_body("text/event-stream", sse, 7).unwrap();
+        assert_eq!(r.result.unwrap(), json!({"ok": true}));
+
+        let error = "data: {\"jsonrpc\":\"2.0\",\"id\":\"8\",\"error\":{\"code\":-32000,\"message\":\"nope\"}}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+        let r = parse_rpc_body("text/event-stream", error, 8).unwrap();
+        assert_eq!(r.error.unwrap().message, "nope");
+
+        let only_notifications =
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+        let e = parse_rpc_body("text/event-stream", only_notifications, 1).unwrap_err();
+        assert!(e.to_string().contains("no response for request id 1"));
     }
 
     #[test]
