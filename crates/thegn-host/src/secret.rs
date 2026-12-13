@@ -291,7 +291,15 @@ fn explain_file_ref(
         .iter()
         .map(|p| {
             let candidate = std::path::Path::new(p);
-            let outcome = if std::fs::symlink_metadata(candidate).is_err() {
+            // Only a genuinely absent entry is "not found"; any other lstat
+            // error (unsearchable parent, a path through a regular file) is
+            // what `resolve_file_ref` reports as refused, so classify it by
+            // the same read below rather than hiding it.
+            let absent = matches!(
+                std::fs::symlink_metadata(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+            let outcome = if absent {
                 "not found".to_string()
             } else {
                 // The value (if any) is dropped here; only its class is kept.
@@ -382,10 +390,28 @@ fn presence_memo()
 /// (`keyring:<name>` or `file:<path>`), so the token itself never lands in
 /// `config.toml`.
 pub fn store(name: &str, token: &str) -> Result<String> {
+    store_with_dir(name, token, keyring_set, secrets_dir_path)
+}
+
+/// Drop every memoized presence answer. Mutations call this both before and
+/// after they touch a backend: a hydration that runs while the write is in
+/// flight could otherwise re-memoize the pre-write answer for the full TTL.
+fn invalidate_presence_memo() {
     if let Ok(mut m) = presence_memo().lock() {
         m.clear();
     }
-    store_with_dir(name, token, keyring_set, secrets_dir_path)
+}
+
+/// The `file:` ref for a managed token path. A ref is a config string, so a
+/// non-UTF-8 path is refused rather than rendered lossily into a ref that can
+/// never resolve back to the file.
+fn managed_file_ref(path: &std::path::Path) -> Result<String> {
+    path.to_str().map(|p| format!("file:{p}")).with_context(|| {
+        format!(
+            "secrets directory path {} is not valid UTF-8; a file secret ref cannot name it",
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -404,6 +430,25 @@ fn store_with_dir(
     set: impl FnOnce(&str, &str, Option<KeyringHold>) -> KeyringMutation,
     dir: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<String> {
+    invalidate_presence_memo();
+    let result = store_with_dir_uncached(name, token, set, dir);
+    invalidate_presence_memo();
+    result
+}
+
+fn store_with_dir_uncached(
+    name: &str,
+    token: &str,
+    set: impl FnOnce(&str, &str, Option<KeyringHold>) -> KeyringMutation,
+    dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<String> {
+    // Both backends store the same value: the file leg trims, so the keyring
+    // leg must too, or a pasted trailing newline reaches the keyring and every
+    // later resolve hands it to the provider verbatim.
+    let token = token.trim();
+    if token.is_empty() {
+        anyhow::bail!("refusing to store an empty secret for `{name}`");
+    }
     // Lock FIRST and hand a clone of the cross-process lock to the keyring job:
     // the keyring write and the file fallback for one account are then one
     // serialized mutation across thegn processes, and a write that times out
@@ -430,12 +475,12 @@ fn store_with_dir(
     }
     let private = open_secrets_in(&dir)?;
     let token_name = resolve_token_name(&private, name)?;
+    let reference = managed_file_ref(&private.path().join(&token_name))?;
     write_account_sidecar_with(&private, &token_name, name)?;
     write_private_with(&private, &token_name, token)?;
     private.sync()?;
     drop(lock);
-    let path = private.path().join(token_name);
-    Ok(format!("file:{}", path.display()))
+    Ok(reference)
 }
 
 /// Persist a token to a `0600` **file** only (never the keyring), returning a
@@ -452,18 +497,21 @@ fn store_with_dir(
 /// configs; pointing it at [`store`] instead is a separate, opt-in change. CI
 /// tokens are what genuinely still require this path.
 pub fn store_file(name: &str, token: &str) -> Result<String> {
-    if let Ok(mut m) = presence_memo().lock() {
-        m.clear();
-    }
-    let dir = secrets_dir()?;
-    let _lock = lock_secrets_in(&dir)?;
-    let private = open_secrets_in(&dir)?;
+    invalidate_presence_memo();
+    let result = secrets_dir().and_then(|dir| store_file_in(&dir, name, token));
+    invalidate_presence_memo();
+    result
+}
+
+fn store_file_in(dir: &std::path::Path, name: &str, token: &str) -> Result<String> {
+    let _lock = lock_secrets_in(dir)?;
+    let private = open_secrets_in(dir)?;
     let token_name = resolve_token_name(&private, name)?;
+    let reference = managed_file_ref(&private.path().join(&token_name))?;
     write_account_sidecar_with(&private, &token_name, name)?;
     write_private_with(&private, &token_name, token)?;
     private.sync()?;
-    let path = private.path().join(token_name);
-    Ok(format!("file:{}", path.display()))
+    Ok(reference)
 }
 
 /// Remove a stored secret (best-effort, both backends) — used when an env is
@@ -525,16 +573,15 @@ impl ForgetReport {
 /// Remove a stored secret and retain the outcome from each backend for callers
 /// that need to report uncertainty (notably `thegn secret rm`).
 pub fn forget_with_report(name: &str) -> ForgetReport {
-    if let Ok(mut m) = presence_memo().lock() {
-        m.clear();
-    }
     let dir = match secrets_dir_path() {
         Ok(dir) => dir,
         Err(error) => {
             // No secrets dir means no lock file to serialize on; the keyring
             // removal still runs (unlocked, as before) so an env deletion does
             // not strand a keyring credential.
+            invalidate_presence_memo();
             let keyring = keyring_removal(keyring_del(name, None));
+            invalidate_presence_memo();
             return ForgetReport {
                 keyring,
                 file: ForgetFileOutcome::Failed(error.to_string()),
@@ -545,6 +592,17 @@ pub fn forget_with_report(name: &str) -> ForgetReport {
 }
 
 fn forget_in(
+    dir: &std::path::Path,
+    name: &str,
+    del: impl FnOnce(&str, Option<KeyringHold>) -> KeyringMutation,
+) -> ForgetReport {
+    invalidate_presence_memo();
+    let report = forget_in_uncached(dir, name, del);
+    invalidate_presence_memo();
+    report
+}
+
+fn forget_in_uncached(
     dir: &std::path::Path,
     name: &str,
     del: impl FnOnce(&str, Option<KeyringHold>) -> KeyringMutation,
@@ -2933,6 +2991,104 @@ mod tests {
         .unwrap();
         assert_eq!(result, "keyring:acct");
         assert_eq!(non_lock_entries(temp.path()), 0);
+    }
+
+    /// HUNT-host-171: the file leg trimmed the token but the keyring leg got
+    /// it verbatim, so a pasted trailing newline landed in the keyring.
+    #[test]
+    fn store_trims_token_before_keyring_write_and_refuses_empty() {
+        let temp = private_temp();
+        let seen = std::cell::RefCell::new(None::<String>);
+        let result = store_in(temp.path(), "acct", "  tok\n", |_, token, _| {
+            *seen.borrow_mut() = Some(token.to_string());
+            KeyringOutcome::Completed(Ok(()))
+        })
+        .unwrap();
+        assert_eq!(result, "keyring:acct");
+        assert_eq!(seen.borrow().as_deref(), Some("tok"));
+
+        let mut called = false;
+        let empty = store_in(temp.path(), "acct", " \n\t", |_, _, _| {
+            called = true;
+            KeyringOutcome::Completed(Ok(()))
+        });
+        assert!(empty.is_err(), "whitespace-only token must be refused");
+        assert!(!called, "an empty token must never reach the keyring");
+        assert_eq!(non_lock_entries(temp.path()), 0);
+    }
+
+    /// HUNT-host-171: the presence memo was cleared only BEFORE the mutation,
+    /// so a hydration racing the write re-memoized the stale answer for 60s.
+    #[test]
+    fn store_and_forget_drop_presence_answers_memoized_during_the_mutation() {
+        let temp = private_temp();
+        let key = "keyring:tg-host171-presence-race";
+        let memoize = |present: bool| {
+            presence_memo()
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), (present, std::time::Instant::now()));
+        };
+        let memoized = || presence_memo().lock().unwrap().contains_key(key);
+
+        store_in(temp.path(), "tg-host171-presence-race", "tok", |_, _, _| {
+            // A concurrent hydration resolves before the write lands.
+            memoize(false);
+            KeyringOutcome::Completed(Ok(()))
+        })
+        .unwrap();
+        assert!(!memoized(), "pre-write `absent` answer survived the store");
+
+        let report = forget_in(temp.path(), "tg-host171-presence-race", |_, _| {
+            memoize(true);
+            KeyringOutcome::Completed(Ok(()))
+        });
+        assert_eq!(report.keyring, ForgetKeyringOutcome::Removed);
+        assert!(!memoized(), "pre-removal `present` answer survived forget");
+    }
+
+    /// HUNT-host-171: a non-UTF-8 secrets directory produced a lossy
+    /// `file:` ref (U+FFFD) that never resolves back to the written file.
+    #[cfg(unix)]
+    #[test]
+    fn file_fallback_refuses_non_utf8_secrets_dir_instead_of_lossy_ref() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = private_temp();
+        let dir = temp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"secrets-\xff"));
+        let result = store_in(&dir, "acct", "tok", |_, _, _| {
+            KeyringOutcome::Completed(Err(KeyringWriteError::Denied("denied".into())))
+        });
+        let error = result.expect_err("lossy file ref must not be returned");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert_eq!(non_lock_entries(&dir), 0, "nothing may be written");
+
+        let error = store_file_in(&dir, "acct", "tok").expect_err("store_file lossy ref");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert_eq!(non_lock_entries(&dir), 0, "nothing may be written");
+    }
+
+    /// HUNT-host-171: any lstat error was reported as "not found", while the
+    /// resolver itself refuses such a path; the explanation hid the reason.
+    #[test]
+    fn explain_file_ref_reports_unreachable_path_as_refused_like_resolver() {
+        let temp = private_temp();
+        open_secrets_in(temp.path())
+            .unwrap()
+            .write_owner_only_atomic("plain", b"x")
+            .unwrap();
+        let through_file = temp.path().join("plain").join("tok");
+        let path = through_file.to_str().unwrap();
+        let env_home = std::path::Path::new("/nonexistent-home");
+
+        let (value, outcome) = resolve_file_ref(path, None, env_home);
+        assert!(value.is_none());
+        assert!(matches!(outcome, SecretOutcome::Denied));
+
+        let message = explain_file_ref(path, None, env_home);
+        assert!(message.starts_with("token file unusable ("), "{message}");
+        assert!(message.contains("refused:"), "{message}");
     }
 
     /// Entries in a secrets dir other than the (persistent) lock file.
