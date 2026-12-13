@@ -246,7 +246,7 @@ mod tests {
     /// and `tools_run` were missing). A new session-creating client method
     /// must either run `check_honoured` through `open` or be listed.
     #[test]
-    fn every_session_creating_client_path_is_open_or_a_listed_bypass() {
+    fn single_line_session_creators_are_open_or_listed_bypasses() {
         let client = include_str!("client.rs");
         let module_doc: String = include_str!("open_fields.rs")
             .lines()
@@ -257,6 +257,12 @@ mod tests {
             .split("Known bypasses of rule 2")
             .nth(1)
             .expect("open_fields documents its known bypasses");
+        for name in ["split", "fork", "tools_run"] {
+            assert!(
+                bypasses.contains(&format!("ControlClient::{name}")),
+                "known session creator ControlClient::{name} must remain documented"
+            );
+        }
         let mut creators = Vec::new();
         for line in client.lines() {
             let line = line.trim();

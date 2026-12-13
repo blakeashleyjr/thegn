@@ -548,6 +548,8 @@ fn audit_anon(verb: Verb, target: &str, outcome: AuditOutcome) {
 
 fn emit_audit(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: AuditOutcome) {
     let rec = AuditRecord::for_verb(pairing_id, label, verb, target, outcome);
+    #[cfg(test)]
+    let _audit_lock = super::audit_capture_lock();
     tracing::info!(
         target: "thegn::control::audit",
         pairing_id = rec.pairing_id,

@@ -179,6 +179,8 @@ impl GrpcControl {
 /// secret — only the public pairing id half.
 fn grpc_audit(pairing_id: &str, label: &str, verb: Verb, outcome: AuditOutcome) {
     let rec = AuditRecord::for_verb(pairing_id, label, verb, "", outcome);
+    #[cfg(test)]
+    let _audit_lock = super::audit_capture_lock();
     tracing::info!(
         target: "thegn::control::audit",
         pairing_id = rec.pairing_id,

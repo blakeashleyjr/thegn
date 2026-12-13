@@ -42,6 +42,15 @@ pub mod routes;
 #[cfg(test)]
 mod tests;
 
+/// Serialize audit emissions with test subscriber installation. The tracing
+/// registry can otherwise register a callsite against the old dispatcher set
+/// while an audit-capture test is rebuilding its interests.
+#[cfg(test)]
+pub(super) fn audit_capture_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+}
+
 /// One worktree registered with thegn (the `worktrees.list` capability). A
 /// wire type, not the DB row: clients see what they can act on, not sort
 /// keys and tab names.

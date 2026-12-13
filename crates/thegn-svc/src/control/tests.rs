@@ -1703,8 +1703,8 @@ async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
 /// THE-3417 guard: a route-to-host token (the only target-bound credential)
 /// holds just `merge_add`, so every gRPC session verb, `split` included, is
 /// refused by the scope check before the API — the same as its HTTP twin.
-/// Target binding only narrows `merge.add`/`merge.drain`, which gRPC checks in
-/// `authed_merge_add`.
+/// Target binding only narrows `merge.add`/`merge.drain`. gRPC has no
+/// `merge.drain` RPC and checks `merge.add` in `authed_merge_add`.
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
@@ -3309,12 +3309,25 @@ mod audit_capture {
     /// thread's capture is the only registered dispatcher, caching
     /// `Interest::never` and silently dropping this test's records. A second,
     /// process-lifetime dispatcher keeps the registry out of that one-
-    /// dispatcher path, so interest is computed over every live dispatcher
-    /// (this capture included) whichever thread registers the callsite.
+    /// dispatcher path, while a shared lock prevents audit callsites from
+    /// registering during the dispatcher's interest rebuild.
     pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        let _audit_lock = super::super::audit_capture_lock();
+        install_locked(captured)
+    }
+
+    pub(super) fn install_locked(captured: &Captured) -> tracing::subscriber::DefaultGuard {
         static KEEPALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
         KEEPALIVE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         tracing::subscriber::set_default(AuditSubscriber(captured.clone()))
+    }
+
+    pub fn emit_probe() {
+        let _audit_lock = super::super::audit_capture_lock();
+        tracing::info!(
+            target: "thegn::control::audit",
+            capability = "the-3417-probe",
+        );
     }
 
     pub struct AuditSubscriber(pub Captured);
@@ -3340,24 +3353,22 @@ mod audit_capture {
     }
 }
 
-/// THE-3417 regression: an audit callsite first reached on a thread with no
-/// capture subscriber must not cache `Interest::never` for a test that has one
-/// installed. Without `audit_capture::install`'s second dispatcher this fails
-/// deterministically when run alone (the capture is then the only registered
-/// dispatcher) and intermittently under the parallel run.
+/// THE-3417 regression: an audit callsite registering while the capture
+/// dispatcher is being installed must wait until interest rebuilding finishes.
 #[test]
 fn audit_capture_survives_a_callsite_first_hit_on_another_thread() {
-    fn emit() {
-        tracing::info!(
-            target: "thegn::control::audit",
-            capability = "the-3417-probe",
-        );
-    }
     let captured = audit_capture::Captured::default();
-    let _guard = audit_capture::install(&captured);
-    // First hit of this callsite, from a thread whose default is no subscriber.
-    std::thread::spawn(emit).join().expect("probe thread");
-    emit();
+    let setup_lock = super::audit_capture_lock();
+    let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let emitter_started = started.clone();
+    let emitter = std::thread::spawn(move || {
+        emitter_started.wait();
+        audit_capture::emit_probe();
+    });
+    started.wait();
+    let _guard = audit_capture::install_locked(&captured);
+    drop(setup_lock);
+    emitter.join().expect("probe thread");
     let recs = captured.records();
     assert_eq!(
         recs.iter()
