@@ -674,11 +674,28 @@ fn linked_worktree_paths_prefer_recent_links_for_the_same_account() {
     ];
     assert_eq!(
         linked_worktree_paths(&links, "linear:ENG-1", Some(&work)),
-        vec!["/wt/new", "/wt/legacy", "/wt/old"]
+        vec!["/wt/new", "/wt/old"]
     );
     // An unscoped issue matches every link for its id.
     assert_eq!(linked_worktree_paths(&links, "linear:ENG-1", None).len(), 4);
     assert!(linked_worktree_paths(&links, "linear:ENG-9", None).is_empty());
+}
+
+#[test]
+fn mine_global_worktree_path_is_ambiguous_when_accounts_share_an_issue_id() {
+    let work = thegn_core::work::WorkRow {
+        provider: "linear".into(),
+        issue_id: Some("linear:ENG-1".into()),
+        account: Some("work".into()),
+        worktree_path: Some("/wt/work".into()),
+        ..Default::default()
+    };
+    let home = thegn_core::work::WorkRow {
+        account: Some("home".into()),
+        ..work.clone()
+    };
+    assert!(mine_issue_id_has_multiple_accounts(&[work.clone(), home], "linear:ENG-1"));
+    assert!(!mine_issue_id_has_multiple_accounts(&[work], "linear:ENG-1"));
 }
 
 fn seed() -> IssueAgentContext {
@@ -748,38 +765,38 @@ fn a_started_shell_pane_gets_no_agent_context() {
     assert_eq!(env, vec![("THEGN_WORKTREE".to_string(), "/wt".to_string())]);
 }
 
-#[cfg(unix)]
 #[test]
 fn another_creations_done_leaves_the_pending_start_untouched() {
-    let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
-    let (refresh_tx, _refresh_rx) = tokio_mpsc::unbounded_channel();
     let pending = PendingIssueStart {
         issue_id: "linear:ENG-42".into(),
         issue_ref: None,
         agent: Some(seed()),
     };
-    let mut slot = Some((7, pending.clone()));
-    let mut spec = crate::agent::LaunchSpec {
-        argv: vec!["claude".into()],
-        cwd: None,
-        env: Vec::new(),
-        backend: "host".into(),
-        warnings: Vec::new(),
-        degraded: false,
-        remote: false,
+    let by_generation = std::collections::HashMap::from([(7, pending.clone())]);
+    assert!(pending_issue_start(&by_generation, 8).is_none());
+    assert_eq!(pending_issue_start(&by_generation, 7), Some(pending));
+}
+
+#[test]
+fn repeated_start_for_the_same_account_issue_is_rejected_while_pending() {
+    let issue_ref = thegn_core::issue::IssueRef::new("linear", "work", "linear:ENG-42").unwrap();
+    let pending = PendingIssueStart {
+        issue_id: issue_ref.id.clone(),
+        issue_ref: Some(issue_ref.clone()),
+        agent: Some(seed()),
     };
-    on_worktree_created(
-        &mut slot,
-        8,
-        "/wt/other",
-        "other",
-        "claude",
-        &mut spec,
-        refresh_tx,
-        waker,
-    );
-    assert_eq!(slot, Some((7, pending)));
-    assert!(spec.env.is_empty(), "a foreign Done must not be seeded");
+    let by_generation = std::collections::HashMap::from([(7, pending)]);
+    assert!(issue_start_is_pending(
+        &by_generation,
+        "linear:ENG-42",
+        Some(&issue_ref)
+    ));
+    let other_account = thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-42").unwrap();
+    assert!(!issue_start_is_pending(
+        &by_generation,
+        "linear:ENG-42",
+        Some(&other_account)
+    ));
 }
 
 #[test]

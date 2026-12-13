@@ -12,30 +12,25 @@
 
 ## 2. Issue → worktree action (thegn-host)
 
-- [x] 2.1 Add the `s` ("start") action over a selected issue in both the Issues
-      and Mine sections (existing `b`/`D` keys unchanged), with key handling in
-      `crates/thegn-host/src/handlers/tracker.rs` (not `run.rs` — god-file
-      ratchet): generalize `pending_issue_link` to `pending_issue_start:
-Option<(u64, IssueStartCtx { issue_id, title, body, url, launch_agent })>`
-      resolved at `CreateEvent::Done`; create the worktree off-loop via
-      `begin_worktree_preset` with `NameSpec::Fixed`, add+focus the group
-      (`session::add_group`), and record the `issue_links` binding — **render
-      test**: opening the tab is a chrome repaint; gated by `auto_create_worktree`.
-      As built: `pending_issue_link: Option<(u64, PendingIssueStart { issue_id,
-      issue_ref, agent })>`; an already-linked worktree that is open or
-      registered is focused through the sidebar activation door instead of
-      creating another; the binding is account-scoped (`link_issue_ref`) when
-      the row has an account. Covered by `tracker_tests` plan/link tests; the
-      tab open itself is the existing preset path (no new render code).
+- [ ] 2.1 Add the `s` ("start") action over a selected issue in both the Issues
+      and Mine sections (existing `b`/`D` keys unchanged). Create the worktree
+      off-loop, focus an existing linked worktree, and record the `issue_links`
+      binding. Existing tests cover the pure plan and link selection. Add
+      render or end-to-end coverage for both entry points, existing-tab focus,
+      shell-tab creation, reopening the DB link, and creation failure before
+      marking this task complete. The implementation carries a
+      generation-tagged `PendingIssueStart` and uses the sidebar activation
+      door for focus.
 
 ## 3. Optional agent launch + context seeding (thegn-host)
 
-- [x] 3.1 When `auto_launch_agent` is on, spawn the agent as a visible pane
-      reusing the existing `D`-dispatch body: `THEGN_ISSUE_ID`/`TITLE`/`BODY`/
-      `URL` env + initial prompt via `direnv_warm::launch_spec_synced` →
-      `attach_agent_pane`. Skipped entirely when off or no agent is configured.
-      As built: the preset launches the agent; `on_worktree_created` seeds the
-      `Done` payload's launch env (`seed_issue_agent_env`) before the pane spawns.
+- [ ] 3.1 When `auto_launch_agent` is on, seed the agent with bounded issue
+      context and spawn it as a visible pane; skip agent launch when disabled
+      or unavailable. Current host-PTY completion seeds the `Done` payload
+      before spawn. Add coverage for a Mine issue with a cold Issues cache and
+      verify the launched agent receives context through host,
+      native-provider, OCI, and Compose launch paths before marking this task
+      complete.
 
 ## 4. Config + docs + validate
 

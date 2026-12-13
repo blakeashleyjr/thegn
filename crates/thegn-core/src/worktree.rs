@@ -595,10 +595,31 @@ pub fn issue_branch_name(template: &str, provider: &str, identifier: &str, title
     } else {
         provider
     };
-    let expanded = template
-        .replace("{identifier}", identifier)
-        .replace("{slug}", title)
-        .replace("{provider}", provider);
+    let mut expanded = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        expanded.push_str(&rest[..open]);
+        let token_start = open + 1;
+        let Some(close_offset) = rest[token_start..].find('}') else {
+            expanded.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let close = token_start + close_offset;
+        let value = match &rest[token_start..close] {
+            "identifier" => Some(identifier),
+            "slug" => Some(title),
+            "provider" => Some(provider),
+            _ => None,
+        };
+        if let Some(value) = value {
+            expanded.push_str(value);
+        } else {
+            expanded.push_str(&rest[open..=close]);
+        }
+        rest = &rest[close + 1..];
+    }
+    expanded.push_str(rest);
     let slug: String = util::slugify(&expanded)
         .chars()
         .take(ISSUE_BRANCH_MAX_CHARS)
@@ -2292,6 +2313,14 @@ mod tests {
         assert_eq!(
             issue_branch_name("wip {identifier} {owner}", "jira", "OPS-3", "x"),
             "wip-ops-3-owner"
+        );
+    }
+
+    #[test]
+    fn issue_title_tokens_are_not_reinterpreted_as_template_directives() {
+        assert_eq!(
+            issue_branch_name("{identifier}-{slug}", "linear", "ENG-42", "fix {provider}"),
+            "eng-42-fix-provider"
         );
     }
 

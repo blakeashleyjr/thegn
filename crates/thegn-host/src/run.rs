@@ -7748,9 +7748,12 @@ async fn event_loop<T: Terminal>(
     // its layout + starts its pins.
     let mut pending_template: std::collections::HashMap<u64, thegn_core::config::WorktreeTemplate> =
         std::collections::HashMap::new();
-    // Branch/start-from-issue: `(creation generation, pending link)`. When the
-    // matching `CreateEvent::Done` arrives, the new worktree is linked to it.
-    let mut pending_issue_link: Option<(u64, crate::handlers::tracker::PendingIssueStart)> = None;
+    // Branch/start-from-issue links are retained independently until their
+    // matching generation completes.
+    let mut pending_issue_starts: std::collections::HashMap<
+        u64,
+        crate::handlers::tracker::PendingIssueStart,
+    > = std::collections::HashMap::new();
     let mut create_gen: u64 = 0;
     // Top-level app tabs (chat/agent) hosted as tiles above the worktree
     // IDE. A tile's ChangeHook posts its slot index here and pulses the waker,
@@ -14622,6 +14625,15 @@ async fn event_loop<T: Terminal>(
         for ev in create_batch {
             loop_perf.tick(crate::perf::WakeSource::Create);
             match ev {
+                wizard::CreateEvent::IssueLinkPersisted { generation, error } => {
+                    pending_issue_starts.remove(&generation);
+                    if let Some(error) = error {
+                        model.status = format!(
+                            "worktree created, but its issue link could not be saved: {error}"
+                        );
+                    }
+                    dirty = true;
+                }
                 wizard::CreateEvent::Preflight {
                     generation,
                     suggested,
@@ -14680,6 +14692,7 @@ async fn event_loop<T: Terminal>(
                     step,
                     error,
                 } => {
+                    pending_issue_starts.remove(&generation);
                     let error = crate::provision_recover::sanitize_detail(&error);
                     discard_pending_folder(&mut pending_folder, generation);
                     // Worker cleaned up + exited; surface it, drop only THIS
@@ -14720,6 +14733,23 @@ async fn event_loop<T: Terminal>(
                         &mut wizard_cmd_tx,
                         generation,
                     ) {
+                        if let Some(path) = session
+                            .worktrees
+                            .iter()
+                            .find(|group| group.name == key.0)
+                            .map(|group| group.path.clone())
+                        {
+                            crate::handlers::tracker::on_worktree_retained(
+                                &pending_issue_starts,
+                                generation,
+                                &path,
+                                create_tx.clone(),
+                                refresh_tx.clone(),
+                                waker.clone(),
+                            );
+                        } else {
+                            pending_issue_starts.remove(&generation);
+                        }
                         let is_active = session
                             .worktrees
                             .get(session.active)
@@ -14760,6 +14790,7 @@ async fn event_loop<T: Terminal>(
                         need_relayout = true;
                         dirty = true;
                     } else {
+                        pending_issue_starts.remove(&generation);
                         discard_pending_folder(&mut pending_folder, generation);
                     }
                 }
@@ -14795,12 +14826,10 @@ async fn event_loop<T: Terminal>(
                     // Branch/start-from-issue: link the new worktree to its issue
                     // (tab badge) and seed a started agent before its pane spawns.
                     crate::handlers::tracker::on_worktree_created(
-                        &mut pending_issue_link,
+                        &mut pending_issue_starts,
                         generation,
-                        &payload.path,
-                        &payload.branch,
-                        &payload.agent,
-                        &mut payload.spec,
+                        &mut payload,
+                        create_tx.clone(),
                         refresh_tx.clone(),
                         waker.clone(),
                     );
@@ -25906,7 +25935,7 @@ async fn event_loop<T: Terminal>(
                                                     create_tx: &create_tx,
                                                     inflight: &mut inflight,
                                                     wizard_ui: &mut wizard_ui,
-                                                    pending_issue_link: &mut pending_issue_link,
+                                                    pending_issue_starts: &mut pending_issue_starts,
                                                     host_input: &mut host_input,
                                                     active_menu: &mut active_menu,
                                                 },
@@ -27461,7 +27490,7 @@ async fn event_loop<T: Terminal>(
                                     create_tx: &create_tx,
                                     inflight: &mut inflight,
                                     wizard_ui: &mut wizard_ui,
-                                    pending_issue_link: &mut pending_issue_link,
+                                    pending_issue_starts: &mut pending_issue_starts,
                                     host_input: &mut host_input,
                                     active_menu: &mut active_menu,
                                 },
@@ -27484,7 +27513,7 @@ async fn event_loop<T: Terminal>(
                                     create_tx: &create_tx,
                                     inflight: &mut inflight,
                                     wizard_ui: &mut wizard_ui,
-                                    pending_issue_link: &mut pending_issue_link,
+                                    pending_issue_starts: &mut pending_issue_starts,
                                     host_input: &mut host_input,
                                     active_menu: &mut active_menu,
                                 },
@@ -27521,7 +27550,7 @@ async fn event_loop<T: Terminal>(
                                 create_tx: &create_tx,
                                 inflight: &mut inflight,
                                 wizard_ui: &mut wizard_ui,
-                                pending_issue_link: &mut pending_issue_link,
+                                pending_issue_starts: &mut pending_issue_starts,
                                 host_input: &mut host_input,
                                 active_menu: &mut active_menu,
                             },
@@ -31235,7 +31264,7 @@ async fn event_loop<T: Terminal>(
                                             create_tx: &create_tx,
                                             inflight: &mut inflight,
                                             wizard_ui: &mut wizard_ui,
-                                            pending_issue_link: &mut pending_issue_link,
+                                            pending_issue_starts: &mut pending_issue_starts,
                                             host_input: &mut host_input,
                                             active_menu: &mut active_menu,
                                         },
