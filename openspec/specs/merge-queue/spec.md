@@ -107,6 +107,41 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Worktree removal retires merge-queue state
+
+When a worktree is closed by tab or removed from a workspace, thegn SHALL
+remove its unclaimed merge-queue row and the row's audit events. A claimed row
+MUST remain until the active drain releases its claim, and a recognized
+`BranchRetained` cleanup hold MUST remain as retained history. Bulk workspace
+removal applies this rule even when the user keeps the worktree files on disk.
+Offline `thegn repo forget` SHALL retain the audit event it records when it
+removes a queue row, even though the worktree registry is also removed.
+
+#### Scenario: Closing a tab retires its unclaimed queue row
+
+- **WHEN** a user closes a tab whose worktree has an unclaimed merge-queue row
+- **THEN** the worktree registration, queue row, and that row's audit events
+  are removed
+
+#### Scenario: Worktree removal preserves claimed and retained rows
+
+- **WHEN** a tab or workspace is removed while its queue row is claimed by an
+  active drain or marked as a recognized cleanup hold
+- **THEN** the claimed row remains for the drain to release and the cleanup
+  hold remains as retained history
+
+#### Scenario: Keep-files workspace removal retires queue rows
+
+- **WHEN** a user removes a workspace while keeping its worktree files
+- **THEN** unclaimed queue rows and their audit events are removed with the
+  workspace registrations, while the worktree files remain on disk
+
+#### Scenario: Offline forget keeps its removal history
+
+- **WHEN** `thegn repo forget --apply` removes a workspace queue row
+- **THEN** the queue row is removed and its forget audit event remains in
+  merge-queue history
+
 ### Requirement: The queue drains branches one at a time and auto-lands the clean ones
 
 thegn SHALL drain the queue serially, one branch at a time, oldest-queued
