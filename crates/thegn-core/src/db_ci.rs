@@ -22,6 +22,35 @@ pub(crate) fn ci_autofix_attempt_key(candidate: &CiLogCandidate) -> i64 {
 }
 
 impl Db {
+    pub(crate) fn record_ci_run_failed_job(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        job_name: &str,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO ci_run_failed_jobs(worktree,run_id,job_id,job_name)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(worktree,run_id,job_id) DO UPDATE SET job_name=excluded.job_name",
+            params![worktree, run_id, job_id, job_name],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn list_ci_run_failed_jobs(
+        &self,
+        worktree: &str,
+        run_id: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT job_name FROM ci_run_failed_jobs
+             WHERE worktree=?1 AND run_id=?2 ORDER BY job_name, job_id",
+        )?;
+        let rows = stmt.query_map(params![worktree, run_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn get_ci_log_entry(
         &self,
         worktree: &str,
