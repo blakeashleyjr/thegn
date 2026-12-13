@@ -60,8 +60,19 @@ class IrohRelayTemplateTests(unittest.TestCase):
         self.assertEqual(config["relay_urls"], ["https://relay.example.net/"])
         self.assertIs(config["enable_quic_addr_discovery"], True)
         self.assertTrue(config["metrics_bind_addr"].startswith("127.0.0.1:"))
+        self.assertEqual(
+            config["limits"]["client"]["rx"],
+            {"bytes_per_second": 1048576, "max_burst_bytes": 5242880},
+        )
         # Default access (everyone); any lock-down is an explicit owner choice.
         self.assertNotIn("access", config)
+
+    def test_shared_token_mode_requires_environment_secret(self):
+        token_template = self.template.replace("# access.shared_token = []", "access.shared_token = []")
+        config = tomllib.loads(self.render.render(token_template, "relay.example.net", "ops@example.net"))
+        self.assertEqual(config["access"]["shared_token"], [])
+        self.assertIn("EnvironmentFile=-/etc/iroh-relay/env", UNIT.read_text(encoding="utf-8"))
+        self.assertIn("refuses to start if the secret is missing", self.template)
 
     def test_no_placeholder_left(self):
         self.assertNotIn("@@", self.rendered())
@@ -131,6 +142,9 @@ class IrohRelayTemplateTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(service.get(key), value)
         self.assertIn("--config-path /etc/iroh-relay/config.toml", service["ExecStart"])
+        self.assertEqual(
+            parser["Unit"]["ConditionFileNotEmpty"], "/etc/iroh-relay/config.toml"
+        )
         self.assertNotIn("User", service)
         self.assertEqual(parser["Install"]["WantedBy"], "multi-user.target")
 

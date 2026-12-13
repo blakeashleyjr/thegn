@@ -25,6 +25,8 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         status = server.status if self.path == "/healthz" else 404
         body = b'{"status":"ok"}' if status == 200 else b"no"
         self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "/login")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -52,12 +54,14 @@ def free_port() -> int:
 
 @unittest.skipUnless(shutil.which("curl") and shutil.which("bash"), "check.sh selftest needs curl and bash")
 class IrohRelayCheckSelftest(unittest.TestCase):
-    def run_check(self, *args: str, allow_http: bool = True):
+    def run_check(self, *args: str, allow_http: bool = True, extra_env: dict[str, str] | None = None):
         # The stub is local; keep any ambient proxy out of the way.
         env = {**os.environ, "IROH_RELAY_CHECK_TIMEOUT": "3", "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
         env.pop("IROH_RELAY_CHECK_ALLOW_HTTP", None)
         if allow_http:
             env["IROH_RELAY_CHECK_ALLOW_HTTP"] = "1"
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             ["bash", str(CHECK), *args], capture_output=True, text=True, env=env, check=False, timeout=30
         )
@@ -83,6 +87,13 @@ class IrohRelayCheckSelftest(unittest.TestCase):
         self.assertIn("down:", result.stderr)
         self.assertIn("unhealthy HTTP status", result.stderr)
 
+    def test_redirect_is_not_healthy(self):
+        server = self.serve(302)
+        result = self.run_check(f"http://127.0.0.1:{server.server_port}")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unhealthy HTTP status", result.stderr)
+        self.assertEqual(server.hits, ["/healthz"])
+
     def test_down(self):
         result = self.run_check(f"http://127.0.0.1:{free_port()}")
         self.assertEqual(result.returncode, 1)
@@ -96,7 +107,16 @@ class IrohRelayCheckSelftest(unittest.TestCase):
         self.assertEqual(server.hits, [])
 
     def test_rejects_non_local_http_even_with_escape(self):
-        for url in ("http://example.invalid", "http://127.0.0.1.example.invalid", "ftp://127.0.0.1"):
+        for url in (
+            "http://example.invalid",
+            "http://127.0.0.1.example.invalid",
+            "http://localhost:secret@example.invalid",
+            "http://127.0.0.1/path",
+            "http://127.0.0.1?next=example.invalid",
+            "https://example.invalid?next=relay.example.com",
+            "https://example.invalid/#fragment",
+            "ftp://127.0.0.1",
+        ):
             with self.subTest(url=url):
                 result = self.run_check(url)
                 self.assertEqual(result.returncode, 1)
@@ -121,8 +141,15 @@ class IrohRelayCheckSelftest(unittest.TestCase):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         server = self.serve(200, context)
+        curl_home = tmp / "curl-home"
+        curl_home.mkdir()
+        (curl_home / ".curlrc").write_text("insecure\n", encoding="utf-8")
         # https needs no escape hatch: this is the production path, and curl must reject the self-signed cert.
-        result = self.run_check(f"https://127.0.0.1:{server.server_port}", allow_http=False)
+        result = self.run_check(
+            f"https://127.0.0.1:{server.server_port}",
+            allow_http=False,
+            extra_env={"CURL_HOME": str(curl_home), "HOME": str(curl_home)},
+        )
         self.assertEqual(result.returncode, 1)
         self.assertIn("TLS or certificate failure", result.stderr)
 

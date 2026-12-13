@@ -3,6 +3,7 @@ Description=iroh relay server (self-hosted, optional for thegn)
 Documentation=https://github.com/n0-computer/iroh
 After=network-online.target
 Wants=network-online.target
+ConditionFileNotEmpty=/etc/iroh-relay/config.toml
 
 [Service]
 Type=simple

@@ -11,9 +11,10 @@ it is the separate upstream `iroh-relay` binary.
 
 ## Before you start
 
+- Python 3.11+ to render the config and curl to run the health probe.
 - A DNS `A`/`AAAA` record for the relay host pointing at the machine.
-- Open the firewall: TCP 80 (ACME HTTP-01 challenge and captive-portal probe; LetsEncrypt needs it reachable),
-  TCP 443 (relay over HTTPS), UDP 7842 (QUIC address discovery).
+- Open the firewall: TCP 443 (relay HTTPS and TLS-ALPN-01 certificate issuance/renewal), TCP 80 (captive portal),
+  UDP 7842 (QUIC address discovery).
 
 ## Install the relay binary
 
@@ -50,12 +51,12 @@ It prints `ok: <url>` and exits 0 when the relay answers `/healthz` with a valid
 
 ## Optional: restrict who can relay
 
-By default anyone may relay through the server. To require a shared bearer token, set `access.shared_token` in
-`/etc/iroh-relay/config.toml` (see the comment in the template) and put the real token in `/etc/iroh-relay/env`
-instead of the config:
+By default anyone may relay through the server. To require a shared bearer token, uncomment
+`access.shared_token = []` in `/etc/iroh-relay/config.toml` and create the secret file before restarting. Upstream
+applies the environment override and refuses to start if the secret is missing:
 
 ```sh
-sudo install -m 0600 /dev/stdin /etc/iroh-relay/env <<<'IROH_RELAY_ACCESS_TOKEN=<long random token>'
+sudo sh -c 'umask 077; printf "IROH_RELAY_ACCESS_TOKEN=%s\n" "$(openssl rand -hex 32)" > /etc/iroh-relay/env'
 sudo systemctl restart iroh-relay
 ```
 
@@ -64,4 +65,4 @@ Clients must then send `Authorization: Bearer <token>` (or `?token=` in the rela
 ## Troubleshooting
 
 - Crash at start-up mentioning memory mappings: remove `MemoryDenyWriteExecute=yes` from the unit first.
-- No certificate: check that TCP 80 is reachable from the internet and the DNS record resolves to this host.
+- No certificate: check that public TCP 443 reaches the relay's TLS listener and the DNS record resolves to this host.

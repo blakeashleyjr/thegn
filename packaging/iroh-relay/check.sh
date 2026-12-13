@@ -20,25 +20,25 @@ usage() {
 }
 
 [[ $# -eq 1 ]] || usage
-url="$1"
-url="${url%/}"
+url="${1%/}"
 timeout="${IROH_RELAY_CHECK_TIMEOUT:-10}"
 protos='=https'
 
-case "$url" in
-https://?*) ;;
-http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*)
+https_authority='^https://([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(:[0-9]{1,5})?$'
+http_loopback='^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?$'
+
+if [[ $url =~ $https_authority ]]; then
+  :
+elif [[ $url =~ $http_loopback ]]; then
   if [[ ${IROH_RELAY_CHECK_ALLOW_HTTP:-} != 1 ]]; then
     echo "down: $url: refusing plain http; the relay must be probed over https" >&2
     exit 1
   fi
   protos='=http,https'
-  ;;
-*)
+else
   echo "down: $url: not an https:// URL" >&2
   exit 1
-  ;;
-esac
+fi
 
 if ! curl --version >/dev/null 2>&1; then
   echo "check.sh: curl is required but was not found on PATH" >&2
@@ -46,13 +46,20 @@ if ! curl --version >/dev/null 2>&1; then
 fi
 
 status=0
-err="$(curl --silent --show-error --fail --output /dev/null \
+response="$(curl --disable --silent --show-error --fail --globoff --output /dev/null \
   --max-time "$timeout" --proto "$protos" --proto-redir "$protos" \
-  "$url/healthz" 2>&1)" || status=$?
+  --write-out '%{http_code}' "$url/healthz" 2>&1)" || status=$?
 
-if [[ $status -eq 0 ]]; then
+if [[ $status -eq 0 && $response =~ ^2[0-9][0-9]$ ]]; then
   echo "ok: $url"
   exit 0
+fi
+
+if [[ $status -eq 0 ]]; then
+  status=22
+  err="HTTP status $response"
+else
+  err="$response"
 fi
 
 case "$status" in

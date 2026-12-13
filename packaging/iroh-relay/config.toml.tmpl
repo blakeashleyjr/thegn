@@ -5,7 +5,8 @@
 
 enable_relay = true
 
-# Plain HTTP: ACME HTTP-01 challenges and the captive-portal probe.
+# Plain HTTP: captive portal. Certificate issuance and renewal use TLS-ALPN-01
+# on the TLS listener at public TCP 443.
 http_bind_addr = "[::]:80"
 
 # QUIC address discovery listens on UDP 7842 (DEFAULT_RELAY_QUIC_PORT).
@@ -17,13 +18,17 @@ metrics_bind_addr = "127.0.0.1:9090"
 
 relay_urls = ["https://@@HOSTNAME@@/"]
 
+# Per-client receive cap for this open relay: 1 MiB/s with a 5 MiB burst.
+[limits.client.rx]
+bytes_per_second = 1048576
+max_burst_bytes = 5242880
+
 # Access defaults to everyone. To lock the relay down to clients holding a
-# shared bearer token, either uncomment the line below or (preferred, keeps
-# the secret out of this file) set IROH_RELAY_ACCESS_TOKEN in
-# /etc/iroh-relay/env, which overrides the list with a single token. The env
-# override only applies once `access` is set to shared_token here.
+# shared bearer token, uncomment the empty list and set IROH_RELAY_ACCESS_TOKEN
+# in /etc/iroh-relay/env. Upstream applies the environment override before
+# validating it and refuses to start if the secret is missing.
 #
-# access.shared_token = ["replace-me"]
+# access.shared_token = []
 
 [tls]
 cert_mode = "LetsEncrypt"
