@@ -3386,6 +3386,83 @@ mod tests {
     }
 
     #[test]
+    fn log_graph_routes_through_provider_with_signature_and_color_configured() {
+        use crate::git::{GitBackend, GixGit};
+        use thegn_core::remote::GitLoc;
+
+        let dir = std::env::temp_dir().join(format!("tg-bridge-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+
+        let client = Arc::new(connect());
+        client
+            .exec(&["git", "init", "-q", "-b", "main"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "user.name", "Bridge Test"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "user.email", "bridge@example.invalid"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "log.showSignature", "true"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        client
+            .exec(&["git", "config", "color.ui", "always"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(
+                &[
+                    "git",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "provider graph row",
+                ],
+                Some(&path),
+                &[
+                    ("GIT_AUTHOR_NAME".into(), "Bridge Test".into()),
+                    ("GIT_AUTHOR_EMAIL".into(), "bridge@example.invalid".into()),
+                    ("GIT_COMMITTER_NAME".into(), "Bridge Test".into()),
+                    (
+                        "GIT_COMMITTER_EMAIL".into(),
+                        "bridge@example.invalid".into(),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let loc = GitLoc::provider(vec!["test-bridge".into(), path.clone()], path);
+        let key = bridge_key(&loc).unwrap();
+        register(&key, client);
+
+        let rows = GixGit::new().log_graph(&loc, 6).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "provider graph row");
+        assert!(!rows[0].subject.contains('\u{1b}'));
+        drop_key(&key);
+        assert!(for_loc(&loc).is_none());
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+    }
+
+    #[test]
     fn proc_list_includes_this_process_cwd() {
         let c = connect();
         let cwd = std::env::current_dir()

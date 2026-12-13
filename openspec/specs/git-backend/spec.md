@@ -247,3 +247,16 @@ patch.
 
 - **WHEN** a caller selects only one line of a submodule pointer change
 - **THEN** selection validation rejects it before invoking Git
+
+### Requirement: Commit detail reads suppress signature verification
+
+The commit detail read SHALL pass `--no-show-signature`, even when the
+repository enables `log.showSignature`, so opening a commit detail does not
+execute the configured `gpg.program` or display verifier text.
+
+#### Scenario: Opening a signed commit detail does not invoke the signer
+
+- **WHEN** a repository has `log.showSignature=true` and a commit with a
+  signature is opened in the detail view
+- **THEN** the detail read returns commit metadata without invoking the
+  repository's configured signer or including verifier output
