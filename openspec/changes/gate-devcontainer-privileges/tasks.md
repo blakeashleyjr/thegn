@@ -13,6 +13,10 @@
 
 - [x] Pure parsers `requests_from_merged`, `requests_from_inspect` and
       `compare` in `thegn-core`, failing closed on unparseable input.
+- [x] Inspect parsing identifies host PID, IPC, network, user, and UTS
+      namespace modes, device requests, and device cgroup rules as explicit
+      privilege requests; keep this contract scoped to the parser until host
+      provider wiring is implemented.
 - [ ] Capture pinned `@devcontainers/cli` transcripts and check the parsers
       against them.
 - [ ] Host wiring: merged pre-check before `up`, `--docker-path`, digest
