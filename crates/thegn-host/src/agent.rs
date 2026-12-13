@@ -7659,7 +7659,10 @@ pub fn launch_spec_full(
             .into_iter()
             .map(|(_, dest)| PathBuf::from(dest))
             .collect();
-        let common = crate::stage_worker_hold::stage_git_common_dir(&sandbox_spec.worktree);
+        let common = crate::stage_worker_hold::stage_git_common_dir(
+            &sandbox_spec.worktree,
+            &sandbox_spec.mounts,
+        );
         let callback_ok =
             thegn_core::util::self_exe_path().is_some() && !thegn_core::util::self_exe_is_stale();
         if let Some(hold) = crate::stage_worker_hold::stage_worker_hold(

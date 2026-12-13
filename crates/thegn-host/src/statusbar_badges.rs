@@ -196,6 +196,7 @@ fn push_mq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
 /// the normal resting state of a healthy pull request, and a permanently red
 /// statusbar teaches people to ignore it.
 pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
+    let glyphs = crate::caps::active_glyphs();
     let q = &model.panel.pr_queue;
     let blocked = q
         .iter()
@@ -219,7 +220,7 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Hue(Hue::Red),
-                format!(" {} {blocked} PR ", crate::caps::active_glyphs().flag),
+                format!(" {} {blocked} PR ", glyphs.flag),
             )],
         ));
     } else if working > 0 {
@@ -227,7 +228,7 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Hue(Hue::Amber),
-                format!(" {} {working} PR ", prq_glyph()),
+                format!(" {} {working} PR ", glyphs.pr_queue),
             )],
         ));
     } else if idle > 0 {
@@ -235,20 +236,9 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Slot(crate::chrome::S::Dim),
-                format!(" {} {idle} PR ", prq_glyph()),
+                format!(" {} {idle} PR ", glyphs.pr_queue),
             )],
         ));
-    }
-}
-
-/// The PR-queue marker. `⧉` has no `GlyphSet` entry, so under
-/// `[theme] glyphs = "ascii"` it falls back to the open-PR glyph (`#`) rather
-/// than painting a non-ASCII cell on a terminal that cannot render it.
-fn prq_glyph() -> &'static str {
-    if crate::caps::unicode_level() == thegn_core::termcaps::UnicodeLevel::Ascii {
-        crate::caps::active_glyphs().hex
-    } else {
-        "\u{29c9}" // ⧉
     }
 }
 
@@ -818,6 +808,7 @@ mod tests {
                 assert!(text.contains("1 PR"), "{status}: {text:?}");
                 assert!(text.is_ascii(), "{status}: {text:?}");
             }
+            assert_eq!(crate::caps::active_glyphs().pr_queue, "#");
             let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
             assert!(text.is_ascii(), "{text:?}");
             assert!(text.contains("13%") && text.contains("5h"), "{text:?}");
@@ -829,6 +820,7 @@ mod tests {
             let mut items = Vec::new();
             push_prq_badge(&model, &mut items);
             assert_eq!(chip_text(&items), " \u{29c9} 1 PR ");
+            assert_eq!(crate::caps::active_glyphs().pr_queue, "\u{29c9}");
         });
     }
 

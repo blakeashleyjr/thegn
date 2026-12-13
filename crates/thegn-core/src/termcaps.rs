@@ -374,6 +374,7 @@ pub struct GlyphSet {
     pub emdash: &'static str,         // — hint separator
     pub warn: &'static str,           // ⚠ alert badge
     pub hex: &'static str,            // ⬡ open-PR badge
+    pub pr_queue: &'static str,       // ⧉ pull-request queue badge
     pub mail: &'static str,           // ✉ unread-notification badge
     pub moon: &'static str,           // ⏾ hibernated worktree badge
     pub jj: &'static str,             // ĵ jujutsu-colocated worktree marker
@@ -483,6 +484,7 @@ pub const UNICODE: GlyphSet = GlyphSet {
     emdash: "\u{2014}",         // —
     warn: "\u{26a0}",           // ⚠
     hex: "\u{2b21}",            // ⬡
+    pr_queue: "\u{29c9}",       // ⧉
     mail: "\u{2709}",           // ✉
     moon: "\u{23fe}",           // ⏾
     jj: "\u{0135}",             // ĵ (Latin j-with-circumflex: BMP, width-1)
@@ -587,6 +589,7 @@ pub const ASCII: GlyphSet = GlyphSet {
     emdash: "-",
     warn: "!",
     hex: "#",
+    pr_queue: "#",
     mail: "@",
     moon: "z",
     jj: "j",
