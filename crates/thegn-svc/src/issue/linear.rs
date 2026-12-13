@@ -520,7 +520,6 @@ const ISSUE_MUTATION_FIELDS: &str = r#"
 
 #[derive(Deserialize, Default)]
 struct LinearAttachmentList {
-    #[serde(default)]
     nodes: Vec<LinearAttachment>,
     #[serde(default, rename = "pageInfo")]
     page_info: Option<LinearPageInfo>,
@@ -911,9 +910,9 @@ async fn complete_attachment_pages(
     op: &mut TrackerHttpOperation<'_>,
     issue: &mut LinearIssue,
 ) -> Result<(), IssueError> {
-    let Some(page) = issue.attachments.take() else {
-        return Ok(());
-    };
+    let page = issue.attachments.take().ok_or_else(|| {
+        IssueError::Parse("Linear attachment pagination incomplete: missing page".into())
+    })?;
     let identifier = issue.identifier.clone();
     let (nodes, info) = collect_connection_pages(
         op,
@@ -1070,7 +1069,24 @@ where
                 .ok_or_else(|| IssueError::Parse("Linear issue omitted inverseRelations".into()))?;
             issue.inverse_relations =
                 Some(collect_relation_pages(op, &issue.identifier, first_relations).await?);
-            complete_attachment_pages(op, issue).await?;
+            match complete_attachment_pages(op, issue).await {
+                Err(IssueError::Timeout(_)) if !all.is_empty() => {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason: reasons.deadline,
+                    });
+                }
+                Err(IssueError::BodyLimit(why))
+                    if why == super::http::OPERATION_BYTES_REASON && !all.is_empty() =>
+                {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason: reasons.byte_cap,
+                    });
+                }
+                Err(error) => return Err(error),
+                Ok(()) => {}
+            }
         }
         let nodes = linear_issues
             .into_iter()
@@ -1312,7 +1328,6 @@ impl IssueBackend for LinearBackend {
                 .issue_create
                 .issue
                 .ok_or_else(|| IssueError::Api("issueCreate returned no issue".into()))?;
-            complete_attachment_pages(&mut op, &mut created).await?;
             linear_issue_to_domain(created)
         })
     }
@@ -1953,6 +1968,36 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn get_issue_rejects_missing_or_null_attachment_connection() {
+        for omitted in [true, false] {
+            let mut issue = list_item(1);
+            if omitted {
+                assert!(issue.as_object_mut().unwrap().remove("attachments").is_some());
+            } else {
+                issue["attachments"] = serde_json::Value::Null;
+            }
+            issue["comments"] = json!({
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            });
+            let (result, _) = run_get(vec![json!({"data": {"issue": issue}})]).await;
+            assert!(matches!(
+                result,
+                Err(IssueError::Parse(ref message))
+                    if message == "Linear attachment pagination incomplete: missing page"
+            ));
+        }
+    }
+
+    #[test]
+    fn attachment_connection_requires_nodes() {
+        let page = json!({
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        assert!(serde_json::from_value::<LinearAttachmentList>(page).is_err());
+    }
+
     fn list_item(n: usize) -> serde_json::Value {
         json!({
             "id": format!("linear-id-{n}"),
@@ -1963,6 +2008,10 @@ mod tests {
             "priority": 2,
             "assignee": null,
             "labels": {"nodes": []},
+            "attachments": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "inverseRelations": {
                 "nodes": [],
                 "pageInfo": {"hasNextPage": false, "endCursor": null}
@@ -2787,6 +2836,30 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 
+    #[tokio::test]
+    async fn attachment_deadline_on_later_issue_page_keeps_completed_rows() {
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(2);
+        let mut second_issue = list_item(2);
+        second_issue["attachments"] = json!({
+            "nodes": [{"url": "https://github.com/acme/repo/pull/2"}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "attachment-1"}
+        });
+        let responses = vec![
+            json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}}),
+            json!({"data":{"issues":{"nodes":[second_issue],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
+        ];
+        let (result, queries) = run_list(0, responses, budget).await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear listing deadline reached"
+        ));
+        assert_eq!(queries.len(), 2);
+    }
+
     #[test]
     fn map_state_covers_all_types_and_fallback() {
         assert_eq!(map_state(state("triage").as_ref()), IssueStatus::Backlog);
@@ -2872,7 +2945,10 @@ mod tests {
             "priority": 2,
             "assignee": { "name": "Fox Mulder" },
             "labels": { "nodes": [{ "name": "feature" }] },
-            "attachments": { "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }] },
+            "attachments": {
+                "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "branchName": "abc-123-ship-it",
             "url": "https://linear.app/x/issue/ABC-123",
             "updatedAt": "1970-01-01T00:00:04Z"
