@@ -497,13 +497,7 @@ pub fn origin_nwo(loc: &GitLoc) -> Option<String> {
 
 fn scope_for_identity(identity: &ForgeRepoIdentity) -> Option<String> {
     let path = identity.path.clone();
-    (path.matches('/').count() == 1).then(|| {
-        if identity.host.eq_ignore_ascii_case("github.com") {
-            path
-        } else {
-            format!("{}/{}", identity.host, path)
-        }
-    })
+    (path.matches('/').count() == 1).then(|| format!("{}/{}", identity.host, path))
 }
 
 fn gh_repo_scope_origin(loc: &GitLoc) -> Result<String, GhError> {
@@ -729,7 +723,7 @@ esac
         assert_eq!(status.number, 42);
         assert_eq!(status.head_ref_name, "123");
         let args = std::fs::read_to_string(&log).unwrap();
-        assert!(args.contains("--repo\norg/base\n"));
+        assert!(args.contains("--repo\ngithub.com/org/base\n"));
     }
 }
 
@@ -1134,6 +1128,110 @@ pub fn merge_pr(
 ) -> Result<(), GhError> {
     let target = current_pr_target(loc)?;
     gh_run_owned(loc, &merge_args(&target, method, delete_branch, None, auto))
+        .map(|()| cleanup_current_branch_after_merge(loc, &target, delete_branch, auto))
+}
+
+/// Best-effort local branch cleanup after an immediate merge. `gh pr merge`
+/// disables its local cleanup whenever `--repo` is set, so keep that verified
+/// selector on the merge and reproduce the safe primary-worktree case here.
+fn cleanup_current_branch_after_merge(
+    loc: &GitLoc,
+    target: &[String],
+    delete_branch: bool,
+    auto: bool,
+) {
+    if !delete_branch || auto {
+        return;
+    }
+    let view = pr_cmd("view", target, &["--json", "state,headRefName,baseRefName"]);
+    let Ok(json) = gh_out_owned(loc, &view) else {
+        return;
+    };
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CleanupPr {
+        state: String,
+        head_ref_name: String,
+        base_ref_name: String,
+    }
+    let Ok(pr) = serde_json::from_str::<CleanupPr>(&json) else {
+        return;
+    };
+    if pr.state != "MERGED" || pr.head_ref_name.is_empty() || pr.base_ref_name.is_empty() {
+        return;
+    }
+    let Ok(worktrees) = loc.git_text(&["worktree", "list", "--porcelain", "-z"]) else {
+        return;
+    };
+    let Some(entries) = crate::util::parse_worktree_entries(&worktrees) else {
+        return;
+    };
+    let current_path = loc.path();
+    let Some(current) = entries.iter().find(|entry| entry.path == current_path) else {
+        return;
+    };
+    let checked_out_head = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(pr.head_ref_name.as_str())
+            && entry.path != current_path
+    });
+    let base_checked_out_elsewhere = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(pr.base_ref_name.as_str())
+            && entry.path != current_path
+    });
+    if checked_out_head || base_checked_out_elsewhere {
+        return;
+    }
+    if current.branch.as_deref() == Some(pr.head_ref_name.as_str()) {
+        // gh leaves the branch alone in linked worktrees. In the primary
+        // worktree, switch to the base only when the checkout is clean.
+        let Ok(status) = loc.git_text(&["status", "--porcelain", "--untracked-files=all"])
+        else {
+            return;
+        };
+        if entries.first().is_none_or(|entry| entry.path != current_path)
+            || !status.is_empty()
+            || !git_action(
+                loc,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "switch",
+                    "--quiet",
+                    &pr.base_ref_name,
+                ],
+            )
+        {
+            return;
+        }
+    }
+    let _deleted = git_action(
+        loc,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "branch",
+            "-D",
+            "--",
+            &pr.head_ref_name,
+        ],
+    );
+}
+
+fn git_action(loc: &GitLoc, args: &[&str]) -> bool {
+    let mut command = loc.git_command(args);
+    let limits = thegn_proc::Limits::silent(Duration::from_secs(60));
+    let run = thegn_proc::run(
+        &mut command,
+        &limits,
+        &AtomicBool::new(false),
+    );
+    matches!(run.end, thegn_proc::End::LeaderExited)
+        && matches!(run.leader, thegn_proc::Leader::Reaped(status) if status.success())
+        && run.group == thegn_proc::GroupState::Drained
 }
 
 /// Convert the worktree's PR to a draft (`draft = true`) or mark it ready for
@@ -1578,11 +1676,20 @@ impl Forge for GithubCli {
         expected_head: Option<&str>,
         auto: bool,
     ) -> Result<(), GhError> {
+        let branch = match pr {
+            PrRef::Current => Some(checkout_scope(loc)?.branch),
+            PrRef::Number(_) => None,
+        };
         let target = pr_target(loc, pr)?;
         gh_run_owned(
             loc,
             &merge_args(&target, method, delete_branch, expected_head, auto),
         )
+        .map(|()| {
+            if branch.is_some() {
+                cleanup_current_branch_after_merge(loc, &target, delete_branch, auto);
+            }
+        })
     }
     fn set_draft(&self, loc: &GitLoc, pr: PrRef, draft: bool) -> Result<(), GhError> {
         let target = pr_target(loc, pr)?;
@@ -1881,7 +1988,7 @@ mod numbered_rerun_tests {
     fn current_rerun_resolves_the_current_pr_head_and_reruns_only_its_failed_runs() {
         let mut commands = Vec::<Vec<String>>::new();
         let mut reruns = Vec::<Vec<String>>::new();
-        let target = ["42", "--repo", "org/base"].map(str::to_owned);
+        let target = ["42", "--repo", "github.com/org/base"].map(str::to_owned);
         let count = rerun_failed_for_pr(
             &target,
             |args| {
@@ -1913,7 +2020,7 @@ mod numbered_rerun_tests {
                     "view",
                     "42",
                     "--repo",
-                    "org/base",
+                    "github.com/org/base",
                     "--json",
                     "headRefName,headRefOid"
                 ]
@@ -2175,7 +2282,7 @@ for arg in "$@"; do printf '%s|' "$arg" >> "$FAKE_GH_LOG"; done
 printf '\n' >> "$FAKE_GH_LOG"
 case "$1 $2" in
   "pr list") printf '%s\n' "$FAKE_GH_ROWS" ;;
-  "pr view") printf '%s\n' '{"number":42,"title":"t","state":"OPEN","url":"https://github.com/org/base/pull/42","headRefName":"feature","headRefOid":"abc123","baseRefName":"main"}' ;;
+  "pr view") state=$(cat "$FAKE_GH_STATE_FILE"); printf '%s\n' "{\"number\":42,\"title\":\"t\",\"state\":\"$state\",\"url\":\"https://github.com/org/base/pull/42\",\"headRefName\":\"feature\",\"headRefOid\":\"abc123\",\"baseRefName\":\"main\"}" ;;
   "run list") printf '%s\n' '[{"databaseId":7,"conclusion":"FAILURE","headSha":"abc123"}]' ;;
   "issue create") printf '%s\n' 'https://github.com/org/base/issues/9' ;;
   "issue view") printf '%s\n' '{"number":9,"title":"t","state":"OPEN","url":"https://github.com/org/base/issues/9"}' ;;
@@ -2199,6 +2306,9 @@ esac
             if self.log().exists() {
                 std::fs::remove_file(self.log()).unwrap();
             }
+        }
+        fn set_pr_state(&self, state: &str) {
+            std::fs::write(self.bin.path().join("pr-state"), state).unwrap();
         }
         fn calls(&self) -> Vec<String> {
             std::fs::read_to_string(self.log())
@@ -2242,10 +2352,15 @@ esac
         };
         let path = format!("{}:{}", bin.path().display(), old_path.to_string_lossy());
         let log = bin.path().join("calls").to_string_lossy().into_owned();
+        let state_file = bin.path().join("pr-state");
+        std::fs::write(&state_file, "OPEN").unwrap();
+        let state_file = state_file.to_string_lossy().into_owned();
         let env = crate::testenv::EnvGuard::set(&[
             ("PATH", &path),
             ("FAKE_GH_LOG", &log),
             ("FAKE_GH_ROWS", rows),
+            ("FAKE_GH_STATE_FILE", &state_file),
+            ("GH_HOST", "enterprise.example.invalid"),
         ]);
         let dir = repo.path();
         git(dir, &["init", "-q"]);
@@ -2254,7 +2369,9 @@ esac
         std::fs::write(dir.join("README"), "scope\n").unwrap();
         git(dir, &["add", "README"]);
         git(dir, &["commit", "-qm", "scope"]);
-        git(dir, &["branch", "-M", "feature"]);
+        git(dir, &["branch", "-M", "main"]);
+        git(dir, &["branch", "feature"]);
+        git(dir, &["checkout", "-q", "feature"]);
         git(
             dir,
             &["remote", "add", "origin", "https://github.com/org/base.git"],
@@ -2362,7 +2479,7 @@ esac
             assert!(!acting.is_empty(), "{name}: no gh call ran: {calls:?}");
             for call in acting {
                 assert!(
-                    call.contains("|--repo|org/base|"),
+                    call.contains("|--repo|github.com/org/base|"),
                     "{name}: call is not repo-scoped: {call}"
                 );
                 if call.starts_with("pr|") {
@@ -2388,6 +2505,82 @@ esac
                 "{name}: acted without a verified PR: {calls:?}"
             );
         }
+    }
+
+    #[test]
+    fn public_checkout_scope_overrides_enterprise_default_for_pr_and_actions() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+        assert_eq!(forge.rerun_failed(&fx.loc, PrRef::Current).unwrap(), 1);
+
+        let calls = fx.calls();
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "pr|list|--head|feature|--state|all|--json|number,state,headRefName,headRepository,headRepositoryOwner|--limit|20|--repo|github.com/org/base|"
+            )),
+            "branch lookup lost the public GitHub host: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "pr|view|42|--repo|github.com/org/base|--json|headRefName,headRefOid|"
+            )),
+            "PR view lost its verified public repository: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "run|list|--branch|feature|--json|databaseId,conclusion,headSha|--limit|20|--repo|github.com/org/base|"
+            )),
+            "Actions lookup lost the public repository: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "run|rerun|7|--failed|--repo|github.com/org/base|"
+            )),
+            "Actions mutation lost the public repository: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn current_merge_cleans_the_local_branch_only_after_confirmed_merge() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+
+        forge
+            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .unwrap();
+        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "feature");
+        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_some());
+
+        fx.set_pr_state("MERGED");
+        forge
+            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .unwrap();
+        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "main");
+        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_none());
+    }
+
+    #[test]
+    fn current_merge_skips_local_cleanup_for_a_linked_worktree() {
+        let Some(mut fx) = fixture(ROWS_42) else { return };
+        let root = match &fx.loc {
+            GitLoc::Local(path) => path.clone(),
+            GitLoc::Remote { .. } | GitLoc::Provider { .. } => return,
+        };
+        git(&root, &["checkout", "-q", "main"]);
+        let linked = fx._repo.path().join("linked-feature");
+        git(
+            &root,
+            &["worktree", "add", "--quiet", linked.to_str().unwrap(), "feature"],
+        );
+        fx.loc = GitLoc::Local(linked);
+        fx.set_pr_state("MERGED");
+
+        GithubCli::new()
+            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .unwrap();
+
+        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "feature");
+        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_some());
     }
 
     #[test]
