@@ -1743,7 +1743,15 @@ sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
-because the optional cache is absent.
+because the optional cache is absent. The fail-soft wrapper a sandbox executes
+SHALL be private to that sandbox and bound read-only; only its own fallback log
+directory SHALL be writable. Private cache sources SHALL stay distinct for
+distinct sandbox names and destinations, even when their sanitized names match.
+
+#### Scenario: One sandbox cannot replace another's compiler wrapper
+
+- **WHEN** two sandboxes launch with compiler cache auto and one renames a file over its wrapper path
+- **THEN** the attempt fails on the read-only bind, and the other sandbox runs only the host-written wrapper from its own private directory
 
 #### Scenario: The dev shell injects a disabled wrapper
 
