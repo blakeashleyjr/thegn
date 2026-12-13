@@ -335,10 +335,19 @@ fn prune_host(cfg: &Config, name: &str, kinds: PruneKinds, yes: bool, dry_run: b
     let binding = cfg.host_binding(name).ok_or_else(|| {
         anyhow::anyhow!("no usable [host.{name}] in the global config (see `thegn config path`)")
     })?;
-    let runner = thegn_svc::host::oci_runner_for(&binding.reach)
-        .map_err(|e| anyhow::anyhow!("cannot reach host {name}: {e}"))?;
-    let Some(backend) = detect_host_backend(&runner)? else {
-        anyhow::bail!("no podman/docker runtime found on host {name}");
+    let runner = thegn_svc::host::oci_runner_for(&binding.reach).map_err(|_| {
+        crate::public_refusal(format!(
+            "cannot reach host {name}: host transport setup failed; check the host connection and retry"
+        ))
+    })?;
+    let Some(backend) = detect_host_backend(&runner).map_err(|_| {
+        crate::public_refusal(format!(
+            "host runtime probe failed for {name}: host transport failed; check the host connection and retry"
+        ))
+    })? else {
+        return Err(crate::public_refusal(format!(
+            "no podman/docker runtime found on host {name}"
+        )));
     };
 
     // Plan from ownership-filtered listings run on the host.
@@ -364,18 +373,27 @@ fn prune_host(cfg: &Config, name: &str, kinds: PruneKinds, yes: bool, dry_run: b
 /// Which container runtime the host has, as a [`Backend`] whose `sandbox_manage`
 /// argv dialect matches. Podman preferred (the provisioning default).
 fn detect_host_backend(runner: &thegn_svc::host::OciRunner) -> Result<Option<Backend>> {
-    let (_ok, out, _err) = runner
+    let (ok, out, _err) = runner
         .host_exec(
             "command -v podman >/dev/null 2>&1 && echo podman || \
              (command -v docker >/dev/null 2>&1 && echo docker || echo none)",
             HOST_TIMEOUT,
         )
-        .map_err(|e| anyhow::anyhow!("host runtime probe failed: {e}"))?;
+        .map_err(|_| host_runtime_probe_failure())?;
+    if !ok {
+        return Err(host_runtime_probe_failure());
+    }
     Ok(match out.trim() {
         "podman" => Some(Backend::Podman),
         "docker" => Some(Backend::Docker),
         _ => None,
     })
+}
+
+fn host_runtime_probe_failure() -> anyhow::Error {
+    crate::public_refusal(
+        "host runtime probe failed: host transport or runtime lookup was unsuccessful",
+    )
 }
 
 /// The host `bin` for `backend` (no `sudo` wrap over the control channel).
@@ -391,12 +409,12 @@ fn host_bin(backend: Backend) -> &'static str {
 /// or `Err` when the transport itself failed (`OciRunner::host_exec`'s shape).
 type HostExecResult = std::result::Result<(bool, String, String), String>;
 
-/// Run a management argv on the host, returning stdout. A transport error or a
-/// non-zero exit is an `Err` carrying the reason (the host's stderr when it has
-/// one), never an empty listing.
+/// Run a management argv on the host, returning stdout. Failures carry a safe
+/// diagnostic and the requested listing kind, never raw remote output.
 fn host_run(
     exec: &dyn Fn(&str) -> HostExecResult,
     backend: Backend,
+    kind: &str,
     argv: &[String],
 ) -> Result<String> {
     let cmd = std::iter::once(host_bin(backend).to_string())
@@ -405,14 +423,12 @@ fn host_run(
         .join(" ");
     match exec(&cmd) {
         Ok((true, out, _err)) => Ok(out),
-        Ok((false, _out, err)) => {
-            let err = err.trim();
-            if err.is_empty() {
-                anyhow::bail!("`{cmd}` failed on the host (no stderr)")
-            }
-            anyhow::bail!("`{cmd}` failed on the host: {err}")
-        }
-        Err(e) => anyhow::bail!("`{cmd}` could not run on the host: {e}"),
+        Ok((false, _out, _err)) => Err(crate::public_refusal(format!(
+            "host {kind} listing failed: command exited unsuccessfully on the host"
+        ))),
+        Err(_e) => Err(crate::public_refusal(format!(
+            "host {kind} listing failed: host transport failed; check the host connection and retry"
+        ))),
     }
 }
 
@@ -430,8 +446,7 @@ fn host_plan(
     if kinds.containers
         && let Some(argv) = manage::mgmt_list_argv(backend)
     {
-        let out = host_run(exec, backend, &argv)
-            .map_err(|e| e.context("listing host containers failed"))?;
+        let out = host_run(exec, backend, "containers", &argv)?;
         let rows = if backend == Backend::Docker {
             thegn_core::sandbox::parse_docker_ps(&out)
         } else {
@@ -447,8 +462,7 @@ fn host_plan(
     if kinds.images
         && let Some(argv) = manage::mgmt_image_list_argv(backend)
     {
-        let out =
-            host_run(exec, backend, &argv).map_err(|e| e.context("listing host images failed"))?;
+        let out = host_run(exec, backend, "images", &argv)?;
         for img in manage::parse_owned_images(&out) {
             rep.bytes += img.size_bytes.unwrap_or(0);
             rep.images.push(img.reference);
@@ -457,8 +471,7 @@ fn host_plan(
     if kinds.volumes
         && let Some(argv) = manage::mgmt_volume_list_argv(backend)
     {
-        let out =
-            host_run(exec, backend, &argv).map_err(|e| e.context("listing host volumes failed"))?;
+        let out = host_run(exec, backend, "volumes", &argv)?;
         for vol in manage::parse_owned_volumes(&out) {
             if vol.is_persistent() {
                 rep.kept_volumes.push(vol.name().to_string());
@@ -558,7 +571,7 @@ mod tests {
 
     #[test]
     fn host_plan_fails_when_a_requested_listing_fails() {
-        // Non-zero listing exit: the host's stderr surfaces, not "nothing to remove".
+        // Non-zero listing exit identifies its kind without exposing raw host output.
         let broken = |cmd: &str| -> HostExecResult {
             if cmd.starts_with("podman 'images'") {
                 Ok((false, String::new(), "Error: database is locked".into()))
@@ -568,13 +581,26 @@ mod tests {
         };
         let err = host_plan(&broken, Backend::Podman, PruneKinds::all()).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("listing host images failed"), "{msg}");
-        assert!(msg.contains("database is locked"), "{msg}");
+        assert!(msg.contains("host images listing failed"), "{msg}");
+        assert!(!msg.contains("database is locked"), "{msg}");
+        let rendered = crate::user_error_message(&err);
+        assert!(rendered.contains("host images listing failed"), "{rendered}");
+        assert!(!rendered.contains("database is locked"), "{rendered}");
 
         // Transport failure is an error too.
         let unreachable = |_cmd: &str| -> HostExecResult { Err("ssh: connect refused".into()) };
         let err = host_plan(&unreachable, Backend::Podman, PruneKinds::all()).unwrap_err();
-        assert!(format!("{err:#}").contains("connect refused"), "{err:#}");
+        assert!(format!("{err:#}").contains("host transport failed"), "{err:#}");
+        let rendered = crate::user_error_message(&err);
+        assert!(rendered.contains("host transport failed"), "{rendered}");
+    }
+
+    #[test]
+    fn runtime_probe_failure_is_rendered_safely() {
+        let error = host_runtime_probe_failure();
+        let rendered = crate::user_error_message(&error);
+        assert!(rendered.contains("runtime probe failed"), "{rendered}");
+        assert!(!rendered.contains("ssh:"), "{rendered}");
     }
 
     #[test]

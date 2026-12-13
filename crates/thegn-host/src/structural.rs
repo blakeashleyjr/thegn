@@ -23,7 +23,7 @@ use thegn_core::search_replace::{
 
 /// Upper bound on structural matches parsed from one invocation — bounds memory
 /// against a pathological pattern.
-const MAX_STRUCTURAL_MATCHES: usize = 5_000;
+pub(crate) const MAX_STRUCTURAL_MATCHES: usize = 5_000;
 
 /// The ast-grep provider. Resolves the vendor binary (`ast-grep`, else `sg`) at
 /// call time so a mid-session install is picked up without a restart.
@@ -97,7 +97,10 @@ impl AstGrep {
                 tail
             }));
         }
-        parse_ast_grep_json(&out.stdout, MAX_STRUCTURAL_MATCHES).map_err(StructuralError::other)
+        // Keep one sentinel beyond the retained bound so callers can tell
+        // whether the parser stopped because it discarded an actual hit.
+        parse_ast_grep_json(&out.stdout, MAX_STRUCTURAL_MATCHES + 1)
+            .map_err(StructuralError::other)
     }
 }
 

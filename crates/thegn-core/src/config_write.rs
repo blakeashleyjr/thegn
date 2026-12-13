@@ -720,14 +720,62 @@ pub fn upsert_issue_account(
     })
 }
 
-/// Rewrite ONLY the `token` of an existing `[[issue_accounts]]` entry (keyed by
-/// `name`), preserving every other field + comments. Used by
-/// `thegn secret migrate` to replace a pasted plaintext token with the
-/// SecretRef the broker returns.
+/// Upsert the `token` of a `[[issue_accounts]]` entry (keyed by `name`),
+/// preserving every other field + comments. Migration uses the fenced writer
+/// below so it cannot create an account or overwrite a concurrent edit.
 pub fn set_issue_account_token(config_path: &Path, name: &str, token_ref: &str) -> Result<()> {
     upsert_named_array_entry(config_path, "issues.issue_accounts", name, |t| {
         put_str_ref(t, "token", token_ref);
     })
+}
+
+/// Read an issue account's token and the exact config generation it came from.
+/// The generation is passed back to the fenced migration writer after the
+/// secret has been stored, so a concurrent edit cannot be overwritten.
+pub fn issue_account_token_snapshot(
+    config_path: &Path,
+    name: &str,
+) -> Result<(Option<String>, Vec<u8>)> {
+    let (doc, expected) = read_doc(config_path)?;
+    Ok((
+        named_entry_token(&doc, "issues", "issue_accounts", name),
+        expected.unwrap_or_default(),
+    ))
+}
+
+/// Rewrite an existing issue account token only if the config still has the
+/// exact generation checked before storing the replacement secret.
+pub fn set_issue_account_token_fenced(
+    config_path: &Path,
+    name: &str,
+    expected_token: &str,
+    expected_config: &[u8],
+    token_ref: &str,
+) -> Result<()> {
+    let (mut doc, current) = read_doc(config_path)?;
+    anyhow::ensure!(
+        current.as_deref().unwrap_or_default() == expected_config,
+        "config changed while migrating issue account token; retry the migration"
+    );
+    let account = doc
+        .get_mut("issues")
+        .and_then(Item::as_table_mut)
+        .and_then(|issues| issues.get_mut("issue_accounts"))
+        .and_then(Item::as_array_of_tables_mut)
+        .and_then(|accounts| {
+            accounts
+                .iter_mut()
+                .find(|account| account.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
+        });
+    let Some(account) = account else {
+        anyhow::bail!("issue account {name:?} is no longer defined in the config")
+    };
+    anyhow::ensure!(
+        account.get("token").and_then(Item::as_str) == Some(expected_token),
+        "issue account token changed while migrating; retry the migration"
+    );
+    put_str_ref(account, "token", token_ref);
+    write_doc(config_path, &doc, current.as_deref())
 }
 
 /// The `name`d entry of the `[[<section>.<key>]]` array of tables in `doc`.
@@ -785,6 +833,57 @@ pub fn issue_account_in_file(config_path: &Path, name: &str) -> Result<bool> {
 pub fn issue_account_token_in_file(config_path: &Path, name: &str) -> Result<Option<String>> {
     let (doc, _) = read_doc(config_path)?;
     Ok(named_entry_token(&doc, "issues", "issue_accounts", name))
+}
+
+/// Whether the account definition in this file supplies the effective
+/// account's identity and scope. This prevents a profile overlay with the same
+/// name and token but a different team or workspace from authorizing a rewrite.
+pub fn issue_account_matches_in_file(
+    config_path: &Path,
+    expected: &crate::config::IssueAccount,
+) -> Result<bool> {
+    let (doc, _) = read_doc(config_path)?;
+    let Some(entry) = named_entry(&doc, "issues", "issue_accounts", &expected.name) else {
+        return Ok(false);
+    };
+    let str_matches = |field: &str, value: &str| {
+        entry
+            .get(field)
+            .and_then(Item::as_str)
+            .unwrap_or_default()
+            == value
+    };
+    let provider = entry
+        .get("provider")
+        .and_then(Item::as_str)
+        .unwrap_or("none");
+    let enabled = entry
+        .get("enabled")
+        .and_then(Item::as_bool)
+        .unwrap_or(true);
+    let flags: Vec<String> = entry
+        .get("extra_flags")
+        .and_then(Item::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(provider == expected.provider.as_str()
+        && enabled == expected.enabled
+        && str_matches("token", &expected.token)
+        && str_matches("team_id", &expected.team_id)
+        && str_matches("workspace_slug", &expected.workspace_slug)
+        && str_matches("base_url", &expected.base_url)
+        && str_matches("email", &expected.email)
+        && str_matches("project_key", &expected.project_key)
+        && str_matches("workspace_id", &expected.workspace_id)
+        && str_matches("project_id", &expected.project_id)
+        && str_matches("forge", &expected.forge)
+        && flags == expected.extra_flags)
 }
 
 /// Rewrite only the token of an existing `[[calendar.accounts]]` entry.

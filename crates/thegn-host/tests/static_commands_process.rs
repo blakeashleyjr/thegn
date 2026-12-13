@@ -670,10 +670,7 @@ fn doctor_json_schema() {
         assert!(report[key].is_object(), "{key} must be an object");
     }
     // One row per SSH host, SSH env and remote sandbox placement.
-    assert!(
-        report["ssh_persistence"].is_array(),
-        "ssh_persistence must be an array"
-    );
+    assert!(report["ssh_persistence"].is_array(), "ssh_persistence must be an array");
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
@@ -688,10 +685,7 @@ fn doctor_json_schema() {
         for key in ["color", "glyphs"] {
             assert!(caps[key].is_string(), "{key} must be a string");
         }
-        assert!(
-            caps["undercurl"].is_boolean(),
-            "undercurl must be a boolean"
-        );
+        assert!(caps["undercurl"].is_boolean(), "undercurl must be a boolean");
     }
     assert!(report["agents"].as_array().unwrap().iter().all(|row| {
         row["name"].is_string()
@@ -726,6 +720,32 @@ fn json_has_no_ansi_or_color() {
             "JSON command {args:?} emitted an ANSI escape"
         );
     }
+    fixture.close();
+}
+
+#[test]
+fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
+    let mut fixture = Fixture::new();
+    let root = fixture.path("cwd/search-root");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("matches.txt");
+    fs::write(&file, "foo\nfoo\n").unwrap();
+    let config = fixture.path("search.toml");
+    fs::write(&config, "[search]\nmax_results = 1\n").unwrap();
+
+    let root_arg = root.to_string_lossy().into_owned();
+    let output = fixture.run(
+        &[
+            "search", "foo", "--replace", "bar", "--apply", "--max", "1", "--path",
+            &root_arg,
+        ],
+        Some(&config),
+        false,
+    );
+    assert!(!output.status.success());
+    assert!(output.stderr.contains("capped at 1"), "{}", output.stderr);
+    assert!(output.stderr.contains("--max 0"), "{}", output.stderr);
+    assert_eq!(fs::read_to_string(file).unwrap(), "foo\nfoo\n");
     fixture.close();
 }
 

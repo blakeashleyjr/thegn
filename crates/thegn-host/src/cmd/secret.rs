@@ -257,16 +257,23 @@ fn audit(cfg: &Config, json: bool) -> Result<()> {
 fn migrate(cfg: &Config, config_path: &std::path::Path, dry_run: bool) -> Result<()> {
     let mut moved = 0usize;
     let mut embedded_mpd_host_remains = false;
+    let mut skipped_plaintext = 0usize;
 
-    moved += migrate_issue_tokens(cfg, config_path, dry_run, &mut |name: &str, value: &str| {
-        // Issue tokens now resolve `keyring:` too (THE-72: the svc resolver in
-        // `thegn_svc::issue::secret`, installed from `main.rs`/`run.rs`), so
-        // `store` would also work here. Migration keeps writing a 0600 file:
-        // it is the form that resolves on every box including a headless one
-        // with no Secret Service, and changing what `migrate` emits is a
-        // separate, opt-in decision — not a side effect of the resolver landing.
-        secret::store_file(name, value)
-    })?;
+    moved += migrate_issue_tokens_tracking(
+        cfg,
+        config_path,
+        dry_run,
+        &mut skipped_plaintext,
+        &mut |name: &str, value: &str| {
+            // Issue tokens now resolve `keyring:` too (THE-72: the svc resolver in
+            // `thegn_svc::issue::secret`, installed from `main.rs`/`run.rs`), so
+            // `store` would also work here. Migration keeps writing a 0600 file:
+            // it is the form that resolves on every box including a headless one
+            // with no Secret Service, and changing what `migrate` emits is a
+            // separate, opt-in decision — not a side effect of the resolver landing.
+            secret::store_file(name, value)
+        },
+    )?;
 
     // GitLab CI token (bare = literal).
     {
@@ -286,9 +293,13 @@ fn migrate(cfg: &Config, config_path: &std::path::Path, dry_run: bool) -> Result
         }
     }
 
-    moved += migrate_calendar_tokens(cfg, config_path, dry_run, &mut |name: &str, value: &str| {
-        secret::store_file(name, value)
-    })?;
+    moved += migrate_calendar_tokens_tracking(
+        cfg,
+        config_path,
+        dry_run,
+        &mut skipped_plaintext,
+        &mut |name: &str, value: &str| secret::store_file(name, value),
+    )?;
 
     // MPD config password (bare = historical literal). The stable config key
     // remains unchanged so existing daemon credentials continue to work.
@@ -341,10 +352,17 @@ fn migrate(cfg: &Config, config_path: &std::path::Path, dry_run: bool) -> Result
         );
     }
 
-    if moved == 0 {
+    if moved == 0 && skipped_plaintext == 0 {
         if !embedded_mpd_host_remains {
             outln!("no plaintext secrets to migrate — config is clean");
         }
+    } else if moved == 0 {
+        msg::info(&format!(
+            concat!(
+                "{skipped_plaintext} plaintext secret(s) were skipped; move them by hand ",
+                "into the config layer that defines each account"
+            )
+        ));
     } else if dry_run {
         msg::info(&format!(
             "{moved} plaintext secret(s) would move; re-run without --dry-run to apply"
@@ -355,9 +373,6 @@ fn migrate(cfg: &Config, config_path: &std::path::Path, dry_run: bool) -> Result
     Ok(())
 }
 
-/// Migrate literal tokens for remote calendar accounts. The account must be
-/// present in this file before anything is stored, because another config
-/// layer may own the effective account definition.
 /// Migrate plaintext issue-account tokens. Like calendar tokens, only an
 /// account defined in `config_path` whose token there IS the effective one is
 /// touched: an account from another config layer is skipped (the upsert would
@@ -369,6 +384,17 @@ fn migrate_issue_tokens(
     dry_run: bool,
     store: &mut dyn FnMut(&str, &str) -> Result<String>,
 ) -> Result<usize> {
+    let mut skipped = 0;
+    migrate_issue_tokens_tracking(cfg, config_path, dry_run, &mut skipped, store)
+}
+
+fn migrate_issue_tokens_tracking(
+    cfg: &Config,
+    config_path: &std::path::Path,
+    dry_run: bool,
+    skipped: &mut usize,
+    store: &mut dyn FnMut(&str, &str) -> Result<String>,
+) -> Result<usize> {
     let mut moved = 0;
     for acct in &cfg.issues.issue_accounts {
         let r = SecretRef::parse(&acct.token, BareAs::Literal);
@@ -376,20 +402,22 @@ fn migrate_issue_tokens(
             continue;
         }
         let path = format!("issues.issue_accounts[{}].token", acct.name);
-        if !config_write::issue_account_in_file(config_path, &acct.name)? {
+        let (file_token, generation) =
+            config_write::issue_account_token_snapshot(config_path, &acct.name)?;
+        if !config_write::issue_account_matches_in_file(config_path, acct)? {
             outln!(
-                "skipped {path}: the account is not defined in {}; move its token by hand",
-                config_path.display()
+                "skipped {path}: this file does not define the effective account; \
+                 move its token by hand"
             );
+            *skipped += 1;
             continue;
         }
-        if config_write::issue_account_token_in_file(config_path, &acct.name)?.as_deref()
-            != Some(acct.token.as_str())
-        {
+        if file_token.as_deref() != Some(acct.token.as_str()) {
             outln!(
                 "skipped {path}: the token in {} is not the effective one; move it by hand",
                 config_path.display()
             );
+            *skipped += 1;
             continue;
         }
         if dry_run {
@@ -401,18 +429,38 @@ fn migrate_issue_tokens(
             &format!("issue-{}", acct.name),
             r.expose_literal().unwrap_or_default(),
         )?;
-        config_write::set_issue_account_token(config_path, &acct.name, &new_ref)
-            .with_context(|| format!("stored {new_ref} but could not rewrite {path}"))?;
+        config_write::set_issue_account_token_fenced(
+            config_path,
+            &acct.name,
+            &acct.token,
+            &generation,
+            &new_ref,
+        )
+        .with_context(|| format!("stored {new_ref} but could not rewrite {path}"))?;
         outln!("migrated {path} -> {new_ref}");
         moved += 1;
     }
     Ok(moved)
 }
 
+/// Migrate literal tokens for remote calendar accounts. The account must be
+/// present in this file before anything is stored, because another config
+/// layer may own the effective account definition.
 fn migrate_calendar_tokens(
     cfg: &Config,
     config_path: &std::path::Path,
     dry_run: bool,
+    store: &mut dyn FnMut(&str, &str) -> Result<String>,
+) -> Result<usize> {
+    let mut skipped = 0;
+    migrate_calendar_tokens_tracking(cfg, config_path, dry_run, &mut skipped, store)
+}
+
+fn migrate_calendar_tokens_tracking(
+    cfg: &Config,
+    config_path: &std::path::Path,
+    dry_run: bool,
+    skipped: &mut usize,
     store: &mut dyn FnMut(&str, &str) -> Result<String>,
 ) -> Result<usize> {
     let mut moved = 0;
@@ -434,6 +482,7 @@ fn migrate_calendar_tokens(
                 "skipped {path}: the account is not defined in {}; move its token by hand",
                 config_path.display()
             );
+            *skipped += 1;
             continue;
         }
         if config_write::calendar_account_token_in_file(config_path, &acct.name)?.as_deref()
@@ -443,6 +492,7 @@ fn migrate_calendar_tokens(
                 "skipped {path}: the token in {} is not the effective one; move it by hand",
                 config_path.display()
             );
+            *skipped += 1;
             continue;
         }
         if dry_run {
@@ -707,6 +757,25 @@ mod tests {
     }
 
     #[test]
+    fn issue_migration_counts_skipped_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[issues]\n").unwrap();
+        let cfg: Config = toml::from_str(ISSUE_ACCT).unwrap();
+        let mut skipped = 0;
+        let moved = super::migrate_issue_tokens_tracking(
+            &cfg,
+            &path,
+            false,
+            &mut skipped,
+            &mut |_name, _value| Ok("file:/unused".into()),
+        )
+        .unwrap();
+        assert_eq!(moved, 0);
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
     fn issue_migrate_skips_a_token_defined_in_another_layer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -718,5 +787,34 @@ mod tests {
         assert_eq!(moved, 0);
         assert!(calls.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn issue_migrate_skips_same_name_and_token_with_different_team_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let base = ISSUE_ACCT.replace("team_id = \"T1\"", "team_id = \"T2\"");
+        std::fs::write(&path, &base).unwrap();
+        let effective: Config = toml::from_str(ISSUE_ACCT).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (moved, calls) = run_issue_migrate(&effective, &path);
+        assert_eq!(moved, 0);
+        assert!(calls.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn issue_migrate_fence_preserves_edit_made_during_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, ISSUE_ACCT).unwrap();
+        let cfg: Config = toml::from_str(ISSUE_ACCT).unwrap();
+        let edited = ISSUE_ACCT.replace("token = \"pasted\"", "token = \"new-token\"");
+        let result = migrate_issue_tokens(&cfg, &path, false, &mut |_name, _value| {
+            std::fs::write(&path, &edited)?;
+            Ok("file:/fake/issue-work".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
     }
 }

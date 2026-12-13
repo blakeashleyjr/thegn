@@ -40,7 +40,8 @@ Toggle with `Alt` chords while the surface is open:
 
 `.git/` is always excluded, symlinks out of the worktree are never followed, and
 results are bounded by `[search] max_results` (a `truncated` marker shows when
-the cap is hit).
+the cap is exceeded). Structural search also has a 5,000 match provider bound;
+when that bound is exceeded, `--apply` is refused and the query must be narrowed.
 
 ## Applying safely
 
@@ -75,3 +76,7 @@ When more matches exist than `--max` (default `[search] max_results`) allows,
 the output is marked `(truncated)` and `--apply` is refused rather than
 replacing only the first matches — re-run with `--max 0` (no cap) or a larger
 `--max` to replace every match.
+Structural results have a separate 5,000 match provider bound that `--max 0`
+cannot raise; narrow the structural query when that limit is reported. For
+structural JSON queries, the array stays on stdout and a truncation notice goes
+to stderr.

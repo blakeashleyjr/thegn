@@ -4,7 +4,7 @@
 //! rows. Query mode prints matches (JSON with `--json`); `--replace <tpl>`
 //! prints a plan (dry run, scooter's `--no-tui` analogue); adding `--apply`
 //! performs the replacement through the SAME guarded write path
-//! ([`crate::search_apply::apply`]) the overlay uses. `--structural` routes
+//! (`crate::search_apply::apply`) the overlay uses. `--structural` routes
 //! through the ast-grep seam (rewrites still land via the guarded path).
 
 use anyhow::{Context, bail};
@@ -174,12 +174,33 @@ fn run_structural(
             .search(root, &spec)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
     };
-    let (matches, truncated) = cap_matches(matches, max);
+    run_structural_results(root, args, max, matches)
+}
+
+fn run_structural_results(
+    root: &std::path::Path,
+    args: &Args,
+    max: usize,
+    matches: Vec<thegn_core::search_replace::StructuralMatch>,
+) -> anyhow::Result<()> {
+    let provider_truncated = matches.len() > crate::structural::MAX_STRUCTURAL_MATCHES;
+    let matches: Vec<_> = matches
+        .into_iter()
+        .take(crate::structural::MAX_STRUCTURAL_MATCHES)
+        .collect();
+    let (matches, cli_truncated) = cap_matches(matches, max);
+    let truncated = provider_truncated || cli_truncated;
 
     let Some(_tpl) = &args.replace else {
         // Query mode.
         if args.json {
             super::emit_json(&matches)?;
+            if truncated {
+                thegn_core::msg::write_stderr_line(&structural_truncation_hint(
+                    provider_truncated,
+                    max,
+                ));
+            }
         } else {
             for m in &matches {
                 outln!("{}:{}: {}", m.path, m.line, m.text.replace('\n', "⏎"));
@@ -190,13 +211,23 @@ fn run_structural(
                 if truncated { " (truncated)" } else { "" }
             );
             if truncated {
-                outln!("{}", truncation_hint(max));
+                outln!("{}", structural_truncation_hint(provider_truncated, max));
             }
         }
         return Ok(());
     };
 
     if args.apply {
+        if provider_truncated {
+            return Err(crate::public_refusal(format!(
+                concat!(
+                    "refusing to --apply: structural results exceeded the {}-match result cap; ",
+                    "the provider stops after {} matches, so narrow the query and apply in smaller batches"
+                ),
+                structural_limit(max),
+                crate::structural::MAX_STRUCTURAL_MATCHES
+            )));
+        }
         refuse_truncated_apply(truncated, max)?;
     }
 
@@ -231,7 +262,7 @@ fn run_structural(
             if truncated { " (truncated)" } else { "" }
         );
         if truncated {
-            outln!("{}", truncation_hint(max));
+            outln!("{}", structural_truncation_hint(provider_truncated, max));
         }
         return Ok(());
     }
@@ -261,6 +292,29 @@ fn cap_matches<T>(mut matches: Vec<T>, max: usize) -> (Vec<T>, bool) {
     (matches, truncated)
 }
 
+fn structural_limit(max: usize) -> usize {
+    if max == 0 {
+        crate::structural::MAX_STRUCTURAL_MATCHES
+    } else {
+        max.min(crate::structural::MAX_STRUCTURAL_MATCHES)
+    }
+}
+
+fn structural_truncation_hint(provider_truncated: bool, max: usize) -> String {
+    if provider_truncated {
+        format!(
+            concat!(
+                "note: structural results capped at {} matches; provider bound is {}, ",
+                "so narrow the query to inspect all matches"
+            ),
+            structural_limit(max),
+            crate::structural::MAX_STRUCTURAL_MATCHES
+        )
+    } else {
+        truncation_hint(max)
+    }
+}
+
 fn truncation_hint(max: usize) -> String {
     format!(
         "note: results capped at {max} (`--max` / `[search] max_results`); pass `--max 0` to see every match"
@@ -271,11 +325,11 @@ fn truncation_hint(max: usize) -> String {
 /// silently leave the rest, so it is refused rather than half-applied.
 fn refuse_truncated_apply(truncated: bool, max: usize) -> anyhow::Result<()> {
     if truncated {
-        bail!(
+        return Err(crate::public_refusal(format!(
             "refusing to --apply: more than {max} match(es) and the result was capped at {max} \
              (`--max` / `[search] max_results`), so only part of them would be replaced; \
              re-run with `--max 0` (or a larger `--max`) to replace every match"
-        );
+        )));
     }
     Ok(())
 }
@@ -403,5 +457,37 @@ mod tests {
         std::fs::write(&file, "foo\nfoo\nfoo\n").unwrap();
         run_textual(dir.path(), &args("foo", "bar", true, 0), &filter(), 0).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar\nbar\nbar\n");
+    }
+
+    #[test]
+    fn textual_apply_allows_exactly_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "foo\n").unwrap();
+        run_textual(dir.path(), &args("foo", "bar", true, 1), &filter(), 1).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar\n");
+    }
+
+    #[test]
+    fn structural_apply_refuses_provider_truncation_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "foo\n").unwrap();
+        let mut command = args("foo", "bar", true, 0);
+        command.structural = true;
+        let matches = (0..=crate::structural::MAX_STRUCTURAL_MATCHES)
+            .map(|line| thegn_core::search_replace::StructuralMatch {
+                path: "a.rs".into(),
+                line,
+                byte_start: 0,
+                byte_end: 3,
+                text: "foo".into(),
+                replacement: Some("bar".into()),
+            })
+            .collect();
+
+        let error = run_structural_results(dir.path(), &command, 0, matches).unwrap_err();
+        assert!(error.to_string().contains("5000-match result cap"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
     }
 }

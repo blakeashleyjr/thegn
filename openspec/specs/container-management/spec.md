@@ -122,9 +122,10 @@ persistent user state SHALL be skipped and named in the listing. With
 provisioned host over its existing control channel with bounded timeouts.
 A prune MUST report a resource as removed only when its removal command
 exited zero; resources the runtime refused SHALL be named and the command
-SHALL exit non-zero. A listing that fails (transport error or non-zero exit)
-for a requested kind MUST fail the prune with the runtime's error rather than
-read as "nothing to remove". Cleanup MUST only ever run when explicitly invoked (or the specced startup
+SHALL exit non-zero. For `--host <name>`, a listing that fails (transport
+error or non-zero exit) for a requested kind MUST fail the prune with a safe
+diagnostic naming the failed kind rather than read as "nothing to remove".
+Cleanup MUST only ever run when explicitly invoked (or the specced startup
 sweep) — never on a background schedule.
 
 #### Scenario: On-demand GC removes an orphan
@@ -152,11 +153,11 @@ sweep) — never on a background schedule.
 - **THEN** that image is listed as failed, is not counted in the removed
   totals or reclaimed size, and the command exits non-zero
 
-#### Scenario: An unreachable host is not "nothing to remove"
+#### Scenario: A host listing failure is not "nothing to remove"
 
 - **WHEN** the user runs `thegn sandbox prune --host build1` and a requested
   listing fails on that host
-- **THEN** the prune fails with the host's error and exits non-zero
+- **THEN** the prune names the failed listing kind and exits non-zero
 
 ### Requirement: Container management projects three scoped catalog rows
 
