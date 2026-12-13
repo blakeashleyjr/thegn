@@ -164,12 +164,21 @@ pub(crate) fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>, log: WriterL
 /// its tail is interpreted as keystrokes (bracketed-paste command injection); a
 /// stray start marker is dropped too so the payload can't re-open a nested
 /// bracket.
+///
+/// Stripping repeats until no marker remains: a single pass is not idempotent,
+/// because removing one marker can splice its neighbours into a new one
+/// (`ESC[201` + `ESC[200~` + `~` collapses to `ESC[201~`).
 pub(crate) fn neutralize_paste_markers(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("\x1b[201~") || text.contains("\x1b[200~") {
-        std::borrow::Cow::Owned(text.replace("\x1b[201~", "").replace("\x1b[200~", ""))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+    let has_marker = |s: &str| s.contains("\x1b[201~") || s.contains("\x1b[200~");
+    if !has_marker(text) {
+        return std::borrow::Cow::Borrowed(text);
     }
+    let mut out = text.to_owned();
+    // Each pass removes at least one marker (6 bytes), so this terminates.
+    while has_marker(&out) {
+        out = out.replace("\x1b[201~", "").replace("\x1b[200~", "");
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Build the byte chunk for one paste: `ESC[200~` + payload + `ESC[201~` when
@@ -387,6 +396,29 @@ mod tests {
             inner.contains("rm -rf ~"),
             "content preserved (just defused)"
         );
+    }
+
+    #[test]
+    fn neutralize_paste_markers_resists_spliced_markers() {
+        // Removing an inner marker must not splice the surrounding bytes into a
+        // fresh end marker that then closes the bracket early.
+        for hostile in [
+            "x\x1b[201\x1b[200~~\nrm -rf ~\n",
+            "x\x1b[20\x1b[201~1~\nrm -rf ~\n",
+            "x\x1b[20\x1b[20\x1b[200~0~1~\nrm -rf ~\n",
+        ] {
+            let safe = neutralize_paste_markers(hostile);
+            assert!(
+                !safe.contains("\x1b[201~") && !safe.contains("\x1b[200~"),
+                "spliced marker survived: {safe:?}"
+            );
+            let out = String::from_utf8(build_paste_bytes(hostile, true)).unwrap();
+            let inner = &out["\x1b[200~".len()..out.len() - "\x1b[201~".len()];
+            assert!(
+                !inner.contains("\x1b[201~"),
+                "bracket closed early: {out:?}"
+            );
+        }
     }
 
     #[test]

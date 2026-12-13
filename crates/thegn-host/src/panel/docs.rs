@@ -45,9 +45,13 @@ pub fn git_docs_from(
             .collect()
     });
 
+    // The headline counts the same window the bars do. `git log --since N.weeks`
+    // reaches back further than the calendar's Monday-aligned first week and
+    // also returns clock-skewed future commits, neither of which is bucketed.
+    let weekly = thegn_core::gitviz::weekly_counts(&epochs, now, weeks);
     GitDocs {
-        weekly: thegn_core::gitviz::weekly_counts(&epochs, now, weeks),
-        total: epochs.len() as u32,
+        total: weekly.iter().sum(),
+        weekly,
         log,
         error,
     }
@@ -185,6 +189,22 @@ mod tests {
         assert!(!reason.contains('\n'));
         assert!(!reason.contains('\u{1b}'));
         assert!(reason.chars().count() <= 120);
+    }
+
+    #[test]
+    fn total_counts_only_commits_inside_the_weekly_window() {
+        // 2026-06-08 (a Monday) 00:00 UTC, plus an hour.
+        let now = 1_780_876_800 + 3600;
+        let week = 7 * 86_400;
+        let epochs = vec![
+            now - 60,           // this week
+            now - 2 * week,     // inside a 4-week window
+            now - 4 * week + 1, // `--since 4.weeks` returns it; before the first bar
+            now + 30 * 86_400,  // clock-skewed future commit
+        ];
+        let docs = git_docs_from(Ok(epochs), Ok(Vec::new()), now, 4);
+        assert_eq!(docs.total, docs.weekly.iter().sum::<u32>());
+        assert_eq!(docs.total, 2);
     }
 
     #[test]
