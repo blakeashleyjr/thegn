@@ -468,6 +468,14 @@ sandbox binding, and branch-tip stability.
   bounded unique-commit limit
 - **THEN** it is classified `empty`, `unknown`, or `unknown`, respectively
 
+#### Scenario: Local branch of a remote target is kept
+
+- **WHEN** `--target` names a remote-tracking branch such as `origin/main` and
+  a linked worktree is on the local branch that tracks it as upstream or has
+  the same name (`main`)
+- **THEN** the worktree is kept as the target branch, even with `--cherry`
+  and a tip equal to the target
+
 ### Requirement: Worktree pruning recognizes contained trees and missing rows
 
 `thegn wt prune --merged --contained` SHALL allow a branch when merging its tip
