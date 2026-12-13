@@ -435,15 +435,35 @@ fn adopt_concurrent(
     worktree: &str,
     on_exhaustion: OnExhaustion,
 ) -> Result<Option<HostBinding>, HostFailure> {
-    match db.tenancy_for(worktree) {
-        Ok(Some(t)) if t.state != TenancyState::Released => {
-            match sticky_binding(cfg, db, &t, on_exhaustion)? {
-                StickyBinding::Found(binding) => Ok(Some(binding)),
-                StickyBinding::Missing | StickyBinding::Unavailable => Ok(None),
+    // Reserve diagnostics may race a release. Re-read a few times so a
+    // transiently missing row returns to the outer placement retry instead of
+    // falling through to unaccounted legacy provisioning.
+    for _ in 0..RESERVE_ROUNDS {
+        match db.tenancy_for(worktree) {
+            Ok(Some(t)) if t.state != TenancyState::Released => {
+                match sticky_binding(cfg, db, &t, on_exhaustion)? {
+                    StickyBinding::Found(binding) => return Ok(Some(binding)),
+                    StickyBinding::Missing => continue,
+                    StickyBinding::Unavailable => {
+                        return Err(HostFailure {
+                            step: HostStep::Connect,
+                            error: "placement: could not resolve concurrent reservation host".into(),
+                            retryable: true,
+                        });
+                    }
+                }
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                return Err(HostFailure {
+                    step: HostStep::Connect,
+                    error: format!("placement: could not resolve concurrent reservation: {error:#}"),
+                    retryable: true,
+                });
             }
         }
-        _ => Ok(None),
     }
+    fresh_host_unreserved(on_exhaustion, "concurrent placement", "its reservation disappeared")
 }
 
 fn with_fresh_host(mut hosts: Vec<HostSnapshot>, fresh: HostSnapshot) -> Vec<HostSnapshot> {
@@ -1519,6 +1539,40 @@ mod tests {
 
         assert_eq!(placed, Some(host_a.clone()));
         assert_eq!(db.tenancy_for("/wt/raced").unwrap().unwrap().host, host_a);
+    }
+
+    #[test]
+    fn concurrent_adoption_returns_the_winning_host_binding() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let host_a_name = "build-host-1";
+        let host_a = HostId::named(host_a_name);
+        let resolved = resolve_placement(&Config::default(), None, None);
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "/wt/raced".into(),
+                host: host_a.clone(),
+                worktree: "/wt/raced".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: resolved.req,
+                state: TenancyState::Reserved,
+                reserved_at: 1,
+                activated_at: None,
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.host.insert(host_a_name.into(), HostConfig::default());
+
+        let binding = adopt_concurrent(&cfg, &db, "/wt/raced", OnExhaustion::Error)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(binding.id, host_a);
+        assert_eq!(db.tenancy_for("/wt/raced").unwrap().unwrap().host, binding.id);
     }
 
     #[test]

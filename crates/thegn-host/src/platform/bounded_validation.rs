@@ -90,9 +90,23 @@ fn end_of(outcome: &crate::agent_run::bounded::AgentRunOutcome) -> ValidationEnd
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{ValidationEnd, end_of, join_output};
+    use super::{ValidationEnd, end_of, join_output, run};
     use crate::agent_run::bounded::AgentRunOutcome;
     use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn run_keeps_unterminated_stdout_separate_from_stderr() {
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'out tail'; printf 'err line\\n' >&2"]);
+
+        let result = run(&mut cmd, 5, &cancel);
+
+        assert_eq!(result.end, ValidationEnd::Exited(Some(0)));
+        assert_eq!(result.text, "out tail\nerr line\n");
+    }
 
     #[test]
     fn stdout_and_stderr_never_fuse_into_one_line() {

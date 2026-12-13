@@ -411,7 +411,7 @@ fn a_click_on_the_frame_right_of_the_body_selects_nothing() {
         d(2, Some("code"), Some(1)),
         d(4, Some("review"), Some(2)),
     ]);
-    let (mut b, _h) = open_on(Rect::full(140, 40), &r);
+    let (mut b, _h) = open_on(Rect::full(142, 40), &r);
     assert_eq!(b.board.mode, layout::Mode::Columns);
     let boxr = b.box_rect(b.screen).expect("a box fits");
     let inner = b.inner_rect().expect("a box fits");
@@ -422,10 +422,34 @@ fn a_click_on_the_frame_right_of_the_body_selects_nothing() {
         assert_eq!(b.handle_click(x, y), BoardOutcome::Pending);
         assert_eq!((b.col, b.cursor), before, "click at x={x} selected a row");
     }
+    // The spare gutter after the last column is also outside the hit map.
+    let past_last = inner.x + 3 * b.board.col_w;
+    if past_last < inner.x + inner.cols {
+        assert_eq!(b.handle_click(past_last, y), BoardOutcome::Pending);
+        assert_eq!((b.col, b.cursor), before);
+    }
     // A press inside the last column still selects its row.
     let x = inner.x + 2 * b.board.col_w + 1;
     assert_eq!(b.handle_click(x, y), BoardOutcome::Pending);
     assert_eq!((b.col, b.cursor), (2, Some(4)));
+}
+
+#[test]
+fn resizing_a_frozen_board_reflows_the_hit_map() {
+    let (mut b, _h) = open_board();
+    ch(&mut b, ' ');
+    let old_right_border = b.box_rect(b.screen).unwrap().x + b.box_rect(b.screen).unwrap().cols - 1;
+    assert_eq!(old_right_border, 136);
+
+    b.reflow(Rect::full(100, 40), &config());
+
+    let boxr = b.box_rect(b.screen).unwrap();
+    assert_eq!(boxr.x + boxr.cols - 1, 98);
+    let inner = b.inner_rect().unwrap();
+    let y = inner.y + view::RAIL_ROWS;
+    let before = (b.col, b.cursor);
+    assert_eq!(b.handle_click(98, y), BoardOutcome::Pending);
+    assert_eq!((b.col, b.cursor), before);
 }
 
 #[test]

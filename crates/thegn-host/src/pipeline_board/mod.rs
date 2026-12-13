@@ -289,6 +289,29 @@ impl PipelineBoard {
         }
     }
 
+    /// Reflow the cached view after a terminal resize, including hit-test lines.
+    pub(crate) fn reflow(&mut self, screen: Rect, cfg: &Config) {
+        let (cols, rows) = Self::dims(screen);
+        if (cols, rows) == (self.cols, self.rows) {
+            self.screen = screen;
+            return;
+        }
+        self.resize(screen);
+        let now = self.frozen_now_ms.unwrap_or(self.last_now_ms);
+        let names: Vec<String> = cfg
+            .pipeline
+            .stages
+            .iter()
+            .filter_map(|s| s.stage_name())
+            .map(str::to_string)
+            .collect();
+        let rows = crate::monitor_pipeline::ordered_rows(&self.shown.rows, &names, now);
+        self.board = layout::board(&rows, cfg, self.cols, now, self.hide_finished);
+        self.resolve_cursor();
+        self.relines();
+        self.clamp_scroll();
+    }
+
     fn scroll_max(&self) -> usize {
         self.lines.len().saturating_sub(self.body_rows)
     }
