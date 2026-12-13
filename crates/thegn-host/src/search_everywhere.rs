@@ -1699,10 +1699,8 @@ fn classify_ref(full: &str) -> Option<(GitRefKind, &str)> {
         (GitRefKind::Branch, n)
     } else if let Some(n) = full.strip_prefix("refs/remotes/") {
         (GitRefKind::RemoteBranch, n)
-    } else if let Some(n) = full.strip_prefix("refs/tags/") {
-        (GitRefKind::Tag, n)
     } else {
-        return None;
+        (GitRefKind::Tag, full.strip_prefix("refs/tags/")?)
     };
     (!name.is_empty()).then_some((kind, name))
 }
