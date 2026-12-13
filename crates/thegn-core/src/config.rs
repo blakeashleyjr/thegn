@@ -379,7 +379,8 @@ pub use crate::editor::EditorProvider;
 pub use crate::account::Account;
 pub use crate::config_activity::ActivityConfig;
 pub use crate::config_daemon::{
-    DaemonConfig, ServeConfig, ServeExposure, ServeTopology, ServeTransportPolicy,
+    DaemonConfig, ServeConfig, ServeExposure, ServeIrohConfig, ServeIrohDiagnostics,
+    ServeRelayMode, ServeTopology, ServeTransportPolicy,
 };
 pub use crate::config_drawer::{DrawerOccupant, DrawerPolicy, DrawerScope};
 pub use crate::config_notifications::{

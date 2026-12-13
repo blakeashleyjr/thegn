@@ -308,6 +308,40 @@ These keys are accepted only from trusted user/profile config (or the
 `THEGN_DATABASE_MIGRATION_EXECUTABLE` launcher overrides), never from a repo
 overlay, so code in a worktree cannot grant itself authority.
 
+## Iroh relays: `[serve.iroh]`
+
+`[serve.iroh]` chooses which relay the Iroh listener for `thegn serve` may
+use. A relay helps two endpoints connect when they cannot reach each other
+directly.
+
+```toml
+[serve.iroh]
+relay = "custom"
+relay_urls = ["https://relay.example.com"]
+```
+
+- `relay = "off"` (default): no relay. Any `relay_urls` are ignored, and
+  `thegn config validate` warns that they are.
+- `relay = "custom"`: use your own self-hosted `iroh-relay` servers, listed in
+  `relay_urls`. At least one URL is required.
+- `relay = "n0"`: opt in to n0's public relays. `relay_urls` must be empty;
+  listing URLs here is an error, because it is unclear whether you meant n0's
+  relays or your own.
+
+Each `relay_urls` entry must be an `https://` URL with a host and an optional
+port, such as `https://relay.example.com:8443`. It may not have a path beyond
+`/`, a query, a fragment or a username and password. `thegn config validate`
+reports each bad entry by its index, for example `serve.iroh.relay_urls[1]`.
+
+n0's relays are third-party servers run by n0, not by you. They see connection
+metadata: which endpoints connect, their IP addresses, and the timing and
+volume of traffic. They do not see content, which stays end-to-end encrypted.
+Use `custom` with your own relay if that metadata must stay on your servers.
+
+These keys are validated today, but `thegn serve` does not use them yet. Like
+the rest of `[serve]`, they are accepted only from your user config, never
+from a repo overlay, and a change needs a restart.
+
 ## Quit confirmation: `[ui] confirm_quit`
 
 `[ui] confirm_quit = true` (default) makes `Ctrl-q` ask before the UI closes.

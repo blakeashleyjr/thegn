@@ -349,6 +349,12 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(serve_iroh_warnings(&cfg).into_iter().map(|message| {
+            ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message,
+            }
+        }));
         diagnostics.extend(list_value_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -1528,7 +1534,9 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
 
 /// `[serve]` invariants the schema walk cannot express. A wildcard CORS origin
 /// is rejected: the control API is bearer-token authenticated, and `*` must
-/// never be paired with credentialed cross-origin fetch.
+/// never be paired with credentialed cross-origin fetch. `[serve.iroh]` relay
+/// errors (custom without valid https URLs, n0 with explicit URLs) land here;
+/// its warnings come from `serve_iroh_warnings`.
 fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
     if let Err(error) = cfg.serve.resolve_transport(None, false) {
         errs.push(format!("serve transport: {error}"));
@@ -1542,6 +1550,12 @@ fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
             );
         }
     }
+    errs.extend(cfg.serve.iroh.diagnostics().errors);
+}
+
+/// `[serve.iroh]` advisories, e.g. `relay_urls` set while `relay = "off"`.
+fn serve_iroh_warnings(cfg: &Config) -> Vec<String> {
+    cfg.serve.iroh.diagnostics().warnings
 }
 
 /// Resolve a `$ref` (`#/definitions/Name`) to its definition name.
@@ -2365,9 +2379,11 @@ mod tests {
         // 116 → 118 (THE-2820): `[client.scope]` Scope and
         // `[client.consent]` ClientConsent — per-host surface placement and
         // per-capability consent policy.
+        // 118 → 119 (THE-3130): `[serve.iroh] relay` (ServeRelayMode) — Iroh
+        // relay policy; self-hosted (or none) by default, n0 opt-in.
         assert_eq!(
             defs.len(),
-            118,
+            119,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3548,6 +3564,32 @@ sidebar_workspace_sort = "attention"
         assert!(ok.is_empty(), "{ok:#?}");
         // Empty (the default) is clean.
         assert!(validate_str("[serve]\ncors_origins = []\n").is_empty());
+    }
+
+    #[test]
+    fn serve_iroh_diagnostics_reach_config_validate() {
+        let bad =
+            validate_str("[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [\"http://r.example\"]\n");
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("serve.iroh.relay_urls[0]") && e.contains("must use https")),
+            "{bad:#?}"
+        );
+        let off = validate_diagnostics("[serve.iroh]\nrelay_urls = [\"https://r.example\"]\n");
+        assert!(
+            off.iter().any(|d| d.severity == ValidationSeverity::Warning
+                && d.message.contains("ignored while relay = \"off\"")),
+            "{off:#?}"
+        );
+        assert!(
+            !off.iter().any(|d| d.severity == ValidationSeverity::Error),
+            "{off:#?}"
+        );
+        assert!(!validate_str("[serve.iroh]\nrelay = \"bogus\"\n").is_empty());
+        let ok = validate_str(
+            "[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [\"https://r.example:8443\"]\n",
+        );
+        assert!(ok.is_empty(), "{ok:#?}");
     }
 
     #[test]
