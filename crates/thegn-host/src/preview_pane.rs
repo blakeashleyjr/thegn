@@ -552,7 +552,10 @@ pub fn prepare_preview(bytes: &[u8]) -> Result<Vec<String>, String> {
     let mut lines = bounded_lines(&text);
     // A trailing newline splits into a spurious empty final element — drop it,
     // but keep a single empty line for a genuinely empty file.
-    if text.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
+    if text.ends_with('\n')
+        && lines.len() < PREVIEW_MAX_LINES
+        && lines.last().is_some_and(|l| l.is_empty())
+    {
         lines.pop();
     }
     if lines.is_empty() {
@@ -602,8 +605,27 @@ pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
             // Only the empty tail after a final newline may be dropped
             // silently; any other remaining line is cut-off content.
             let only_trailing_newline = line.is_empty() && split.peek().is_none();
-            if !only_trailing_newline && let Some(last) = lines.last_mut() {
-                *last = crate::caps::active_glyphs().ellipsis.to_string();
+            if !only_trailing_newline {
+                let marker = crate::caps::active_glyphs().ellipsis;
+                if let Some(last) = lines.pop() {
+                    retained_bytes -= last.len();
+                }
+                while retained_bytes.saturating_add(marker.len()) > PREVIEW_MAX_TOTAL_BYTES {
+                    let excess = retained_bytes + marker.len() - PREVIEW_MAX_TOTAL_BYTES;
+                    let Some(index) = lines.iter().rposition(|line| !line.is_empty()) else {
+                        break;
+                    };
+                    let last = &mut lines[index];
+                    let target = last.len().saturating_sub(excess);
+                    let boundary = (0..=target)
+                        .rev()
+                        .find(|index| last.is_char_boundary(*index))
+                        .unwrap_or(0);
+                    retained_bytes -= last.len() - boundary;
+                    last.truncate(boundary);
+                }
+                retained_bytes += marker.len();
+                lines.push(marker.to_string());
             }
             break;
         }
@@ -809,6 +831,38 @@ mod tests {
         let lines = prepare_preview("x\n".repeat(PREVIEW_MAX_LINES).as_bytes()).unwrap();
         assert_eq!(lines.len(), PREVIEW_MAX_LINES);
         assert!(lines.iter().all(|line| line == "x"));
+    }
+
+    #[test]
+    fn prepare_preview_keeps_real_blank_line_at_exact_line_cap() {
+        let mut text = "x\n".repeat(PREVIEW_MAX_LINES - 1);
+        text.push('\n');
+
+        let lines = prepare_preview(text.as_bytes()).unwrap();
+
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert_eq!(lines.last(), Some(&String::new()));
+    }
+
+    #[test]
+    fn bounded_lines_reserves_marker_when_line_and_byte_caps_are_reached() {
+        let full_line = "\t".repeat(1024);
+        let full_lines = std::iter::repeat_n(full_line.as_str(), 1024)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut input = format!("{full_lines}\n");
+        input.push_str(&"\n".repeat(48_976));
+        input.push_str("after caps\n");
+
+        let lines = bounded_lines(&input);
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert!(total_bytes <= PREVIEW_MAX_TOTAL_BYTES);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(crate::caps::active_glyphs().ellipsis)
+        );
     }
 
     #[test]
