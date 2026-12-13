@@ -135,10 +135,11 @@ persist_registers = true` opts in to keeping it across restarts; turning it
 ### On by default, when the matching local setup exists
 
 - **Release availability — stable builds by default (`[update] check = true`):** a background,
-  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases/latest`
-  reads the latest public release tag from the GitHub releases API. The application headers are
+  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases?per_page=10`
+  reads the public release list and selects the newest applicable tag. The application headers are
   `Accept: */*` and `User-Agent: thegn/<running version>`; HTTP also includes
-  the destination `Host` header. Redirects, retries and system proxies are
+  the destination `Host` header and `If-None-Match` when a cached ETag is available.
+  Redirects, retries and system proxies are
   disabled, so the request stays a single direct connection to this endpoint.
   No request body, account credentials, cookies, proxy credentials, or other
   application data are sent. One five-second deadline covers the request and
