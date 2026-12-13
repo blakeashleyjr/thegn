@@ -165,3 +165,39 @@ fn containers_ingest_is_visible_unpaused_and_absent_stats_keep_inventory_painted
     assert_eq!(foreign_cell.attrs().intensity(), Intensity::Bold);
     assert_eq!(foreign_cell.attrs().foreground(), ghost_fg);
 }
+
+#[test]
+fn remove_confirm_rearms_when_the_row_changes_between_presses() {
+    use crate::monitor::{ContainerRowMeta, MonitorOutcome};
+    let meta = |backend: &str, running: bool| ContainerRowMeta {
+        name: "owned-one".into(),
+        backend: backend.into(),
+        ours: true,
+        running,
+    };
+    let mut ov = overlay();
+    ov.sel = 0;
+
+    // Armed on a STOPPED row; a refresh flips it to running before the second
+    // `x`. Remove is always `rm -f`, so this must re-prompt with the RUNNING
+    // warning rather than force-remove a container the prompt called stopped.
+    ov.container_rows = vec![meta("podman", false)];
+    assert!(matches!(ov.container_key('x'), MonitorOutcome::Pending));
+    ov.container_rows = vec![meta("podman", true)];
+    assert!(matches!(ov.container_key('x'), MonitorOutcome::Pending));
+    assert!(ov.pending_action.is_none());
+    assert!(
+        ov.notice.as_deref().is_some_and(|n| n.contains("RUNNING")),
+        "{:?}",
+        ov.notice
+    );
+
+    // A same-named container from another backend under the cursor re-arms too.
+    ov.container_rows = vec![meta("docker", true)];
+    assert!(matches!(ov.container_key('x'), MonitorOutcome::Pending));
+    assert!(ov.pending_action.is_none());
+
+    // The unchanged row confirms on the next press.
+    assert!(matches!(ov.container_key('x'), MonitorOutcome::Action));
+    assert!(ov.pending_action.is_some());
+}

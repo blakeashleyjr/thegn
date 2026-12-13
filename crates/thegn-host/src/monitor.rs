@@ -478,9 +478,10 @@ pub struct MonitorOverlay {
     /// drained via [`Self::take_action`]. ONE slot for both families — a key
     /// raises at most one action, and the loop drains after every keystroke.
     pending_action: Option<MonitorAction>,
-    /// The container name armed for removal (first `x`); a second `x` on the
-    /// same row confirms. Any other key disarms it.
-    remove_armed: Option<String>,
+    /// The container row armed for removal (first `x`); a second `x` on the
+    /// same row — same name, backend and running state as the prompt showed —
+    /// confirms. Any other key disarms it.
+    remove_armed: Option<ContainerRowMeta>,
     /// A transient one-keystroke footer notice — the remove confirm prompt, or
     /// an action outcome the loop pushed via [`Self::set_notice`].
     notice: Option<String>,
@@ -1211,8 +1212,9 @@ impl MonitorOverlay {
         //     pending remove. That is safe because filtering/confirm live on the
         //     Processes and Disk tabs while remove-arming lives on Containers —
         //     they cannot be active at the same time in practice. (And a stale
-        //     arm is harmless: `container_key` re-checks the armed NAME against
-        //     the selected row, so it can only ever confirm the same container.)
+        //     arm is harmless: `container_key` re-checks the armed row identity
+        //     against the selected row, so it can only ever confirm the same
+        //     container in the state its prompt described.)
         self.notice = None;
         if self.filtering {
             return self.filter_key(key);

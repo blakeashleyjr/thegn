@@ -171,10 +171,13 @@ impl MonitorOverlay {
         }
         // Remove is a two-press confirm; a running container gets a force
         // warning (the "second confirmation when running" the spec calls for).
-        if kind == ContainerReqKind::Remove
-            && self.remove_armed.as_deref() != Some(row.name.as_str())
-        {
-            self.remove_armed = Some(row.name.clone());
+        // The arm is the whole row identity, not just the name: a refresh
+        // between the presses can put a same-named container from another
+        // backend under the cursor, or flip a stopped container to running
+        // (remove is always `rm -f`), and either must re-prompt rather than
+        // confirm what the user never saw.
+        if kind == ContainerReqKind::Remove && self.remove_armed.as_ref() != Some(&row) {
+            self.remove_armed = Some(row.clone());
             self.notice = Some(if row.running {
                 format!("remove RUNNING {}? press x again to force-remove", row.name)
             } else {
