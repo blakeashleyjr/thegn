@@ -14,6 +14,7 @@ use thegn_svc::vps::registry::VpsRecord;
 /// A `creating` ledger entry older than this is stale.
 const STALE_CREATING_SECS: i64 = 3600;
 const SPRITES_REVIEW_COMMAND: &str = "thegn env reap --provider sprites --unrecorded";
+const MAX_UNREADABLE_JOURNAL_NAMES: usize = 4;
 
 fn clean(value: &str) -> String {
     crate::merge_sweep::safe_display(value)
@@ -113,11 +114,35 @@ fn channel_warning(clamped: bool, rows_empty: bool) -> Option<String> {
 /// entries are still reported.
 fn unreadable_journal_warning(unreadable: &[String]) -> Option<serde_json::Value> {
     (!unreadable.is_empty()).then(|| {
+        let names = unreadable
+            .iter()
+            .take(MAX_UNREADABLE_JOURNAL_NAMES)
+            .map(|name| escape_filename(name))
+            .collect::<Vec<_>>();
+        let omitted = unreadable.len().saturating_sub(names.len());
+        let omitted_note = if omitted == 0 {
+            String::new()
+        } else {
+            format!(", {omitted} more omitted")
+        };
         serde_json::json!({
             "warning": "sync journal has unreadable entries",
-            "sync_journal_error": clean(&unreadable.join(", ")),
+            "sync_journal_error": format!("{}{}", names.join(", "), omitted_note),
         })
     })
+}
+
+fn escape_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
 }
 
 fn report_preamble(rows: &[serde_json::Value]) -> Vec<String> {
@@ -906,12 +931,15 @@ mod tests {
     fn doctor_warns_about_unreadable_journal_entries() {
         assert_eq!(unreadable_journal_warning(&[]), None);
 
-        let warning =
-            unreadable_journal_warning(&["aa.json".into(), "b\u{1b}b.json".into()]).unwrap();
+        let mut names = vec!["aa.json".into(), "b\u{1b}b.json".into()];
+        names.extend((0..MAX_UNREADABLE_JOURNAL_NAMES).map(|index| format!("other-{index}.json")));
+        let warning = unreadable_journal_warning(&names).unwrap();
 
         assert_eq!(warning["warning"], "sync journal has unreadable entries");
         let error = warning["sync_journal_error"].as_str().unwrap();
         assert!(error.contains("aa.json"));
+        assert!(error.contains("b\\u{1b}b.json"));
+        assert!(error.contains("2 more omitted"));
         assert!(!error.chars().any(char::is_control));
         let preamble = report_preamble(&[warning]);
         assert_eq!(preamble.len(), 1);

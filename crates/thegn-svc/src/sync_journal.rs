@@ -148,6 +148,13 @@ pub fn remove_at(directory: &Path, worktree: &str) -> Result<bool> {
 /// unexpectedly large store. Only a root or directory traversal failure (or
 /// too many entries) fails the whole listing.
 pub fn list_at(directory: &Path) -> Result<SyncJournalView> {
+    list_with_after_enumeration(directory, || {})
+}
+
+fn list_with_after_enumeration(
+    directory: &Path,
+    after_enumeration: impl FnOnce(),
+) -> Result<SyncJournalView> {
     let Some(root) = open_root(directory, false)? else {
         return Ok(SyncJournalView::default());
     };
@@ -168,13 +175,19 @@ pub fn list_at(directory: &Path) -> Result<SyncJournalView> {
         "provider sync journal contains more than {MAX_ENTRIES} entries"
     );
     names.sort_unstable();
+    after_enumeration();
 
     let mut view = SyncJournalView::default();
     for name in names {
-        let entry = root
-            .open_regular_nofollow(&name)
-            .with_context(|| format!("open provider sync journal entry {name}"))
-            .and_then(|mut file| read_entry(&mut file, &name));
+        let mut file = match root.open_regular_nofollow(&name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                view.unreadable.push(name);
+                continue;
+            }
+        };
+        let entry = read_entry(&mut file, &name);
         match entry {
             Ok(entry) if file_name(&entry.worktree) == name => view.entries.push(entry),
             Ok(_) | Err(_) => view.unreadable.push(name),
@@ -474,9 +487,10 @@ mod tests {
         newer.updated_at_ms = 150;
 
         let directory = temp.path().to_path_buf();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root = thegn_core::fsperm::open_private_dir(temp.path()).unwrap();
+        let lock_probe = root.open_regular_nofollow(JOURNAL_LOCK).unwrap();
         let mut writer = None;
-        let mut writer_finished_during_update = false;
+        let mut journal_lock_held_during_update = false;
         set_state_with(
             temp.path(),
             &original.worktree,
@@ -487,19 +501,22 @@ mod tests {
                 let published = newer.clone();
                 writer = Some(std::thread::spawn(move || {
                     record_at(&directory, &published).unwrap();
-                    done_tx.send(()).expect("the test keeps the receiver alive");
                 }));
-                // Without the journal lock the writer finishes here; with it, it waits.
-                writer_finished_during_update = done_rx
-                    .recv_timeout(std::time::Duration::from_millis(500))
-                    .is_ok();
+                journal_lock_held_during_update = match lock_probe.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) => true,
+                    Ok(()) => {
+                        lock_probe.unlock().unwrap();
+                        false
+                    }
+                    Err(std::fs::TryLockError::Error(_)) => false,
+                };
             },
         )
         .unwrap();
         writer.unwrap().join().unwrap();
 
         assert!(
-            !writer_finished_during_update,
+            journal_lock_held_during_update,
             "record_at must wait for the journal lock held by set_state_at"
         );
 
@@ -537,6 +554,23 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(view.unreadable, expected);
+    }
+
+    #[test]
+    fn sync_journal_list_skips_entry_removed_after_enumeration() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let entry = entry("/worktrees/removed");
+        record_at(temp.path(), &entry).unwrap();
+        let path = entry_path(temp.path(), &entry.worktree);
+
+        let view = list_with_after_enumeration(temp.path(), || {
+            std::fs::remove_file(path).unwrap();
+        })
+        .unwrap();
+
+        assert!(view.entries.is_empty());
+        assert!(view.unreadable.is_empty());
     }
 
     #[test]
