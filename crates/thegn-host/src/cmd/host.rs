@@ -366,6 +366,10 @@ fn drain(cfg: &Config, name: &str) -> Result<()> {
 }
 
 fn list(cfg: &Config, json: bool) -> Result<()> {
+    let db = Db::open()?;
+    let defs = db.host_defs()?;
+    let mut cfg = cfg.clone();
+    thegn_core::host_config::merge_host_defs(&mut cfg, &defs);
     if cfg.host.is_empty() {
         if json {
             return super::emit_json(&Vec::<()>::new());
@@ -373,7 +377,6 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         outln!("no [host.*] hosts defined");
         return Ok(());
     }
-    let db = Db::open()?;
     let t = now();
     let mut rows_out = Vec::new();
     for (name, hc) in &cfg.host {
@@ -770,10 +773,17 @@ fn check_tailnet_node_identity(
             // An unpinned SSH host (e.g. `thegn host add me@box.tailnet.ts.net`)
             // has no identity to compare against, so it is not a node-id
             // conflict; but promoting would define the same machine twice.
-            None => anyhow::bail!(
-                "tailnet host {fqdn:?} is already defined as host {alias} without a node id; \
-                 use `{alias}`, or remove it (`thegn host rm {alias}`) and promote again to pin node {node_id}"
-            ),
+            None => {
+                let safe_alias = if thegn_core::host_config::validate_host_alias(alias).is_ok() {
+                    alias
+                } else {
+                    "an existing host"
+                };
+                return Err(crate::public_refusal(format!(
+                    "tailnet candidate conflicts with host alias {safe_alias}, which has no node ID; \
+                     resolve that host definition before promoting this candidate"
+                )));
+            }
         }
     }
     Ok(())
@@ -909,32 +919,51 @@ mod tests {
         let (_, existing) =
             thegn_core::host_config::parse_host_target("me@box.tailnet.ts.net", None).unwrap();
         assert_eq!(existing.tailnet_node_id, None);
-        let check = |cfg: &Config, defs: &[(String, _)]| {
-            format!(
-                "{:#}",
-                check_tailnet_node_identity(cfg, "box.tailnet.ts.net.", "node:abc", defs)
-                    .unwrap_err()
-            )
-        };
         let definitions = vec![("box".to_string(), existing.clone())];
-        let message = check(&Config::default(), &definitions);
-        assert!(!message.contains("different node id"), "{message}");
-        assert!(message.contains("already defined as host box without a node id"));
+        let rendered = crate::user_error_message(&check_tailnet_node_identity(
+            &Config::default(),
+            "box.tailnet.ts.net.",
+            "node:abc",
+            &definitions,
+        )
+        .unwrap_err());
+        assert_eq!(
+            rendered,
+            "tailnet candidate conflicts with host alias box, which has no node ID; resolve that host definition before promoting this candidate"
+        );
+        assert!(!rendered.contains("host rm"));
         let mut cfg = Config::default();
         cfg.host.insert("cfg-box".into(), existing);
-        let message = check(&cfg, &[]);
-        assert!(!message.contains("different node id"), "{message}");
-        assert!(message.contains("already defined as host cfg-box without a node id"));
+        let rendered = crate::user_error_message(
+            &check_tailnet_node_identity(&cfg, "box.tailnet.ts.net.", "node:abc", &[])
+                .unwrap_err(),
+        );
+        assert_eq!(
+            rendered,
+            "tailnet candidate conflicts with host alias cfg-box, which has no node ID; resolve that host definition before promoting this candidate"
+        );
     }
 
     #[test]
     fn host_list_surfaces_an_unreadable_state_db() {
-        let error = recorded_state::<Option<()>>("box", Err(anyhow::anyhow!("database is locked")))
-            .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("could not read host box's recorded state"));
-        assert!(message.contains("database is locked"));
-        assert_eq!(recorded_state("box", Ok(Some(7))).unwrap(), Some(7));
+        let state = thegn_core::testenv::IsolatedState::new();
+        let db_path = state.state_home().join("thegn/thegn.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        std::fs::create_dir(&db_path).unwrap();
+
+        let result = run(&Config::default(), Action::List { json: false });
+        assert!(
+            result.is_err(),
+            "host list must fail when its state DB is unreadable"
+        );
+    }
+
+    #[test]
+    fn host_list_succeeds_for_an_empty_catalog() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+
+        assert!(run(&Config::default(), Action::List { json: false }).is_ok());
+        assert!(run(&Config::default(), Action::List { json: true }).is_ok());
     }
 
     #[test]

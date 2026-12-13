@@ -87,3 +87,22 @@ node-ID conflict.
   SSH host added without a node ID (e.g. `thegn host add me@box.tailnet.ts.net`)
 - **THEN** promotion fails with a message that names the existing alias and
   says it has no node ID, and the saved host definition is unchanged
+
+### Requirement: Host listing reports catalog read failures
+
+`thegn host list` SHALL read stored host definitions before deciding that the
+catalog is empty. A database open or host-definition query failure MUST return
+an error instead of printing an empty catalog and succeeding. A readable
+database with no config- or DB-defined hosts remains a successful empty list.
+
+#### Scenario: Stored host catalog cannot be read
+
+- **WHEN** the user runs `thegn host list` with no configured hosts and the
+  state database cannot be opened
+- **THEN** the command returns a failure instead of reporting no hosts
+
+#### Scenario: Host catalog is genuinely empty
+
+- **WHEN** the user runs `thegn host list` with no configured or stored hosts
+  and the database is readable
+- **THEN** the command succeeds with an empty catalog
