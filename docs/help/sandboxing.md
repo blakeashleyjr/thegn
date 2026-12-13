@@ -562,6 +562,9 @@ set `[merge_queue] gate_sandbox = "off"`.
   "sandboxed gate (network: none)" and never lands.
 - **Backend:** local bwrap. A sandbox with the Nix daemon socket or
   any socket or device mount is refused, so `nix develop` gates cannot run sealed.
+  A directory mount that holds a socket is refused too, as is one that covers
+  `/run`, `/var/run`, `/dev`, `/tmp/.X11-unix`, `/tmp/.ICE-unix` or an
+  ssh-agent dir `/tmp/ssh-*` (so a `/tmp` mount is refused).
 
 If no supported sandbox can start, install bubblewrap or set
 `[merge_queue] gate_sandbox = "off"` to opt out. A refused sandbox is an

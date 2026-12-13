@@ -19,8 +19,9 @@
 //! qualifies. OCI containers are refused because their mounts are fixed before
 //! the throwaway gate checkout exists. Remote placement runs the gate on another
 //! host, and a bound socket (the Nix daemon, a `[sandbox] mounts` socket or
-//! device, or a mounted `/run`, `/var/run` or `/dev` tree) reaches a host service
-//! that the network boundary does not block.
+//! device, a mounted directory holding a socket, or a mounted `/run`,
+//! `/var/run`, `/dev`, `/tmp/.X11-unix`, `/tmp/.ICE-unix` or `/tmp/ssh-*` tree)
+//! reaches a host service that the network boundary does not block.
 //!
 //! The guarded entry masks the daemon socket, state run dir, runtime dir and
 //! Lead control dir; the sealed floor hides `$HOME`. The sealed command
@@ -87,7 +88,8 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
             match spec.mounts.iter().find(|m| {
                 m.host != "/dev/null"
                     && (reaches_host_services(&m.host)
-                        || std::fs::metadata(&m.host).is_ok_and(|md| !md.is_dir() && !md.is_file()))
+                        || std::fs::metadata(&m.host).is_ok_and(|md| !md.is_dir() && !md.is_file())
+                        || contains_socket(Path::new(&m.host)))
             }) {
                 Some(m) => Err(format!(
                     "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
@@ -117,7 +119,15 @@ fn with_runtime_remedy(reason: String) -> String {
 /// canonical spelling (`/var/run` -> `/run`). `/run/current-system` (a
 /// store symlink) is exempt.
 fn reaches_host_services(host: &str) -> bool {
-    const SERVICE_TREES: &[&str] = &["/run", "/var/run", "/dev"];
+    // `/tmp/.X11-unix`, `/tmp/.ICE-unix` and `/tmp/ssh-*/agent.*` hold
+    // display and ssh-agent sockets, so a `/tmp` (or `/`) mount reaches them.
+    const SERVICE_TREES: &[&str] = &[
+        "/run",
+        "/var/run",
+        "/dev",
+        "/tmp/.X11-unix",
+        "/tmp/.ICE-unix",
+    ];
     let raw = Path::new(host);
     if raw.starts_with("/run/current-system") {
         return false;
@@ -128,8 +138,61 @@ fn reaches_host_services(host: &str) -> bool {
             .iter()
             .map(Path::new)
             .any(|tree| p.starts_with(tree) || tree.starts_with(p))
+            || is_under_ssh_agent_dir(p)
     })
 }
+
+/// Whether `path` is or lies under an ssh-agent socket dir (`/tmp/ssh-*`).
+fn is_under_ssh_agent_dir(path: &Path) -> bool {
+    path.strip_prefix("/tmp")
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("ssh-"))
+}
+
+/// Whether a directory mount holds a unix socket within a bounded walk
+/// (symlinks are not followed). The walk stops after `SOCKET_WALK_DEPTH`
+/// levels or `SOCKET_WALK_ENTRIES` entries; well-known socket trees are
+/// refused by `reaches_host_services` regardless of the bound.
+fn contains_socket(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let mut budget = SOCKET_WALK_ENTRIES;
+        let mut stack = vec![(root.to_path_buf(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_socket() {
+                    return true;
+                }
+                if kind.is_dir() && depth + 1 < SOCKET_WALK_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+/// Directory levels `contains_socket` descends into a mount.
+const SOCKET_WALK_DEPTH: usize = 4;
+/// Directory entries `contains_socket` inspects before giving up.
+const SOCKET_WALK_ENTRIES: usize = 10_000;
 
 /// Why `spec` cannot carry the sealed gate, or `None`. Bwrap receives the
 /// gate's re-rooted mounts and worktree at launch. OCI mounts are fixed when
@@ -483,6 +546,10 @@ mod tests {
             "/dev",
             "/var",
             "/",
+            "/tmp",
+            "/tmp/.X11-unix",
+            "/tmp/ssh-XXXXabcd",
+            "/tmp/ssh-XXXXabcd/agent.123",
         ] {
             assert!(reaches_host_services(host), "{host} refused");
         }
@@ -493,6 +560,26 @@ mod tests {
             "/etc/static",
             "/home/u/.cargo/registry",
         ] {
+            assert!(!reaches_host_services(host), "{host} allowed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_mount_holding_a_socket_is_detected() {
+        // THE-3461: the refusal said "is, or contains, a host socket" but a
+        // directory with a socket inside (e.g. an ssh-agent dir) passed.
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(!contains_socket(dir.path()), "no socket yet");
+        let _listener = std::os::unix::net::UnixListener::bind(nested.join("agent.1")).unwrap();
+        assert!(contains_socket(dir.path()), "nested socket found");
+    }
+
+    #[test]
+    fn tmp_lookalikes_that_hold_no_socket_tree_are_allowed() {
+        for host in ["/tmpfoo", "/tmp/build-cache", "/tmp/sshx"] {
             assert!(!reaches_host_services(host), "{host} allowed");
         }
     }

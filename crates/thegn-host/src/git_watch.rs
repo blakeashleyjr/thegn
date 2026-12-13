@@ -470,9 +470,7 @@ pub(crate) fn spawn_main_checkout_heal(
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| std::path::PathBuf::from(s.trim()))
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .and_then(|o| common_dir_parent(o.stdout))
         else {
             return;
         };
@@ -484,9 +482,51 @@ pub(crate) fn spawn_main_checkout_heal(
     });
 }
 
+/// The parent of the `git rev-parse --git-common-dir` path printed in `stdout`,
+/// built from the raw bytes so a non-UTF-8 repo path still resolves (unix).
+/// Only the trailing line ending is trimmed: a path may legally end in spaces.
+fn common_dir_parent(mut stdout: Vec<u8>) -> Option<std::path::PathBuf> {
+    if stdout.last() == Some(&b'\n') {
+        stdout.pop();
+        if stdout.last() == Some(&b'\r') {
+            stdout.pop();
+        }
+    }
+    if stdout.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(stdout))
+    };
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(String::from_utf8(stdout).ok()?);
+    path.parent().map(std::path::Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_dir_parent_trims_the_newline_and_keeps_utf8_paths() {
+        assert_eq!(
+            common_dir_parent(b"/repo/.git\n".to_vec()),
+            Some(std::path::PathBuf::from("/repo"))
+        );
+        assert_eq!(common_dir_parent(b"\n".to_vec()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn common_dir_parent_accepts_a_non_utf8_repo_path() {
+        // THE-3461: `String::from_utf8` dropped these, so the main checkout
+        // of a repo at a non-UTF-8 path never self-healed.
+        use std::os::unix::ffi::OsStrExt;
+        let parent = common_dir_parent(b"/srv/r\xffpo/.git\n".to_vec()).expect("resolved");
+        assert_eq!(parent.as_os_str().as_bytes(), b"/srv/r\xffpo");
+    }
 
     #[test]
     fn git_state_paths_signal_commits_and_branch_moves() {

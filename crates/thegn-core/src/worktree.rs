@@ -882,6 +882,54 @@ impl std::fmt::Display for AddError {
 
 impl std::error::Error for AddError {}
 
+/// Keep `.worktrees/` out of git locally (`<root>/.git/info/exclude`) without
+/// touching a tracked `.gitignore`. Best-effort: a failure is only logged; the
+/// worst case is `.worktrees/` showing in `git status`.
+pub fn exclude_in_repo_worktrees(root: &Path) {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        return;
+    }
+    if let Err(error) = append_exclude_line(&git_dir.join("info/exclude"), ".worktrees/") {
+        tracing::debug!(%error, "could not add .worktrees/ to .git/info/exclude");
+    }
+}
+
+/// Append `pattern` as its own line to the exclude file at `path` unless a line
+/// already equals it. A last line without a trailing newline is terminated
+/// first (so `*.swp` never fuses into `*.swp.worktrees/`), and a missing file
+/// (and `info/` dir) is created.
+pub(crate) fn append_exclude_line(path: &Path, pattern: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let contents = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
+    if contents
+        .split(|&b| b == b'\n')
+        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes())
+    {
+        return Ok(());
+    }
+    let mut line = Vec::with_capacity(pattern.len() + 2);
+    if !contents.is_empty() && !contents.ends_with(b"\n") {
+        line.push(b'\n');
+    }
+    line.extend_from_slice(pattern.as_bytes());
+    line.push(b'\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(&line)
+}
+
 /// [`add`] with the failure reason returned instead of warned, for callers
 /// that surface errors in their own UI (the new-worktree progress overlay).
 pub fn add_checked(
@@ -904,16 +952,7 @@ pub fn add_checked_with_state(
     cfg: &Config,
 ) -> Result<(), AddError> {
     if cfg.worktree_mode == WorktreeMode::InRepo {
-        // Keep .worktrees out of git locally without touching tracked .gitignore.
-        let excl = root.join(".git/info/exclude");
-        if let Ok(contents) = std::fs::read_to_string(&excl)
-            && !contents.lines().any(|l| l == ".worktrees/")
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&excl) {
-                let _ = writeln!(f, ".worktrees/"); // best-effort: exclude-file append: advisory; worst case .worktrees/ shows in git status
-            }
-        }
+        exclude_in_repo_worktrees(root);
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent); // best-effort: dir prep: a later write reports the real failure
@@ -1656,6 +1695,37 @@ mod hook_fence_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclude_append_terminates_an_unterminated_last_line() {
+        // THE-3461: `*.swp` without a trailing newline fused into
+        // `*.swp.worktrees/`, breaking both patterns.
+        let dir = tempfile::tempdir().unwrap();
+        let exclude = dir.path().join("exclude");
+        std::fs::write(&exclude, "*.swp").unwrap();
+        append_exclude_line(&exclude, ".worktrees/").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            "*.swp\n.worktrees/\n"
+        );
+        // Idempotent once present.
+        append_exclude_line(&exclude, ".worktrees/").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            "*.swp\n.worktrees/\n"
+        );
+    }
+
+    #[test]
+    fn exclude_append_creates_a_missing_exclude_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        exclude_in_repo_worktrees(dir.path());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap(),
+            ".worktrees/\n"
+        );
+    }
 
     fn temp_repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tg-wt-{tag}-{}", std::process::id()));
