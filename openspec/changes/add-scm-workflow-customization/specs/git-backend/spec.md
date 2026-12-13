@@ -59,7 +59,10 @@ floor (git ≥ 2.38), jj colocation per workspace, whether the repo declares
 custom `.gitattributes` merge drivers, and — only when `[merge_queue]
 sign_commits` is enabled — whether a commit can be signed non-interactively
 under the active identity. The posture checks MUST be cheap and local (no
-network), and `--json` output MUST carry the same facts.
+network), and `--json` output MUST carry the same facts. The custom merge-driver
+probe MUST have a three-second deadline and bounded output; a timeout reports an
+empty driver list, and output that exceeds the cap is reported as an incomplete
+probe rather than as a complete list.
 
 #### Scenario: Old git fails the fold floor
 
