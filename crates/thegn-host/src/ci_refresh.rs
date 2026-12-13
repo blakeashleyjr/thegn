@@ -517,6 +517,13 @@ pub(crate) fn daemon_ci_runs_limit(limit: usize, max_runs: usize) -> Result<usiz
     }
 }
 
+/// How many runs `ci.runs` asks the provider for: never fewer than the
+/// configured `[ci] max_runs`, because a complete provider list replaces the
+/// shared cache row. A smaller `limit` only truncates the reply.
+pub(crate) fn daemon_ci_provider_limit(requested: usize, max_runs: usize) -> usize {
+    requested.max(max_runs.clamp(1, thegn_core::config_ci::MAX_CI_RUNS))
+}
+
 /// A cached run list the daemon may fall back to: recorded for the same known
 /// branch and the same known provider context as the request, at any age.
 #[derive(Debug, Clone, PartialEq, Eq)]
