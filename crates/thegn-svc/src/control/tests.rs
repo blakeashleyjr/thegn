@@ -3235,6 +3235,15 @@ mod audit_capture {
     /// registration then consults every live dispatcher, this capture
     /// included, and installing a capture rebuilds every cached interest.
     pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        install_with_setup(captured, || {})
+    }
+
+    fn install_with_setup(
+        captured: &Captured,
+        during_setup: impl FnOnce(),
+    ) -> tracing::subscriber::DefaultGuard {
+        let _setup = super::http::AUDIT_CAPTURE_SETUP.lock().unwrap();
+        during_setup();
         static KEEP_ALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
         KEEP_ALIVE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
@@ -3271,16 +3280,28 @@ mod audit_capture {
 /// `never` for the callsite and the record below is silently dropped.
 #[test]
 fn audit_capture_survives_a_callsite_first_hit_on_another_thread() {
-    fn emit(tag: &str) {
-        tracing::info!(target: "thegn::control::audit", outcome = tag);
-    }
     let captured = audit_capture::Captured::default();
-    let _guard = audit_capture::install(&captured);
-    std::thread::spawn(|| emit("elsewhere")).join().unwrap();
-    emit("here");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let mut emitter = None;
+    let _guard = audit_capture::install_with_setup(&captured, || {
+        emitter = Some(std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            super::http::audit_lead_refusal(
+                "pairing",
+                "test",
+                thegn_core::control::Verb::OpenSession,
+                "worktree",
+            );
+        }));
+        started_rx.recv().unwrap();
+    });
+    emitter.unwrap().join().unwrap();
     let recs = captured.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
-    assert_eq!(recs[0].get("outcome").map(String::as_str), Some("here"));
+    assert_eq!(
+        recs[0].get("outcome").map(String::as_str),
+        Some("lead_confined")
+    );
 }
 
 /// Every mutating control call, the network-reaching read-scoped preview fetch,
