@@ -261,6 +261,49 @@ impl AutomationStore for Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn lead_automation_runs(
+        &self,
+        limit: usize,
+        now_secs: i64,
+    ) -> Result<Vec<AutomationRunRow>> {
+        let limit =
+            i64::try_from(limit.clamp(1, MAX_AUDIT_QUERY)).unwrap_or(MAX_AUDIT_QUERY as i64);
+        let prefix = crate::automation_authoring::LEAD_RULE_PREFIX;
+        let mut stmt = self.conn().prepare(
+            "SELECT id,rule_id,event_id,event_key,trigger_kind,event_summary,action_cap, \
+                    action_summary,outcome,skip_reason,error,started_at,finished_at,autonomy \
+             FROM automation_runs \
+             WHERE (substr(rule_id,1,length(?1))=?1 OR action_cap='lead.wake') \
+               AND outcome NOT IN ('skipped','dropped') \
+             ORDER BY started_at DESC, id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![prefix, limit], run_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The history window is capped, but an unfinished wake must remain
+        // visible even when newer Lead rows fill that window.
+        let mut active = self.conn().prepare(
+            "SELECT id,rule_id,event_id,event_key,trigger_kind,event_summary,action_cap, \
+                    action_summary,outcome,skip_reason,error,started_at,finished_at,autonomy \
+             FROM automation_runs \
+             WHERE action_cap='lead.wake' AND outcome='started' AND finished_at IS NULL \
+               AND started_at > ?1 AND started_at <= ?2 \
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+        )?;
+        let active_rows = active
+            .query_map(
+                params![now_secs.saturating_sub(crate::lead_bar::HEADLESS_FLIGHT_SECS), now_secs],
+                run_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(run) = active_rows.into_iter().next()
+            && !rows.iter().any(|row| row.id == run.id)
+        {
+            rows.push(run);
+        }
+        Ok(rows)
+    }
+
     fn automation_budget_usage(
         &self,
         now_ms: i64,
@@ -1217,6 +1260,29 @@ mod tests {
         assert_eq!(db.prune_automation_runs(2).unwrap(), 1);
         assert_eq!(db.automation_runs(Some("r1"), 99).unwrap().len(), 2);
         assert_eq!(db.automation_runs(Some("r2"), 99).unwrap().len(), 1);
+    }
+
+    /// THE-3389: Lead runs are read on their own, newest first, so other
+    /// rules' runs cannot crowd them out of the Lead bar's window.
+    #[test]
+    fn lead_automation_runs_selects_lead_rules_and_wakes_only() {
+        let db = Db::open_memory().unwrap();
+        let mut wake = run("wake-lead", "w", 10);
+        wake.action_cap = "lead.wake".into();
+        db.start_automation_run(&wake).unwrap();
+        db.start_automation_run(&run("lead:triage", "l", 20))
+            .unwrap();
+        for i in 0..30 {
+            db.start_automation_run(&run("spawner", &format!("s{i}"), 100 + i))
+                .unwrap();
+        }
+        // Neither a near-miss prefix nor a LIKE wildcard counts.
+        db.start_automation_run(&run("leader:x", "n", 200)).unwrap();
+        db.start_automation_run(&run("leadx", "n2", 201)).unwrap();
+        let rows = db.lead_automation_runs(20, 10_000).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(ids, ["lead:triage", "wake-lead"]);
+        assert_eq!(db.lead_automation_runs(1, 10_000).unwrap().len(), 1);
     }
 
     #[test]

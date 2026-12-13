@@ -133,6 +133,15 @@ pub trait AutomationStore {
     fn automation_runs(&self, rule_id: Option<&str>, limit: usize)
     -> Result<Vec<AutomationRunRow>>;
 
+    /// Newest-first Lead runs only: a Lead-authored rule (`lead:` prefix) or
+    /// a `lead.wake` action, so the Lead bar is not crowded out by other
+    /// rules' runs. Capped internally like [`Self::automation_runs`].
+    fn lead_automation_runs(
+        &self,
+        limit: usize,
+        now_secs: i64,
+    ) -> Result<Vec<AutomationRunRow>>;
+
     /// Keep at most `retain_per_rule` newest rows for each stable rule id.
     fn prune_automation_runs(&self, retain_per_rule: usize) -> Result<usize>;
 
