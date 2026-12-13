@@ -98,8 +98,8 @@ fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacit
             }),
             _ => None,
         },
-        // A negative or oversized stored percentage reads as 0 (the 100%
-        // default) instead of wrapping to ~4.29e9.
+        // A negative or oversized stored percentage reads as 0 (inherit the
+        // resolved configuration) instead of wrapping to ~4.29e9.
         overcommit_cpu_pct: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
         overcommit_mem_pct: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
         provider: r.get(6)?,
@@ -281,8 +281,8 @@ impl PlacementStore for Db {
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
                 t.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
-                ceilings.0 as i64,
-                ceilings.1 as i64,
+                ceilings.0.min(i64::MAX as u64) as i64,
+                ceilings.1.min(i64::MAX as u64) as i64,
             ],
         )?;
         if inserted == 1 {

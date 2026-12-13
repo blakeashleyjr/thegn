@@ -211,10 +211,14 @@ impl HostCapacity {
     /// unknown.
     pub fn ceilings(&self) -> Option<(u64, u64)> {
         let spec = self.spec?;
-        let pct = |p: u32| if p == 0 { 100 } else { p } as u64;
+        let pct = |p: u32| if p == 0 { 100 } else { p };
+        let scaled = |value: u64, percent: u32| {
+            ((u128::from(value) * u128::from(pct(percent))) / 100)
+                .min(u128::from(u64::MAX)) as u64
+        };
         Some((
-            u64::from(spec.cpu_milli).saturating_mul(pct(self.overcommit_cpu_pct)) / 100,
-            spec.mem_mb.saturating_mul(pct(self.overcommit_mem_pct)) / 100,
+            scaled(u64::from(spec.cpu_milli), self.overcommit_cpu_pct),
+            scaled(spec.mem_mb, self.overcommit_mem_pct),
         ))
     }
 }
@@ -407,9 +411,9 @@ mod tests {
     }
 
     #[test]
-    fn extreme_spec_times_overcommit_saturates_instead_of_overflowing() {
-        // u64::MAX mb × a wrapped-negative pct used to overflow (debug
-        // panic, release wrap to a tiny ceiling).
+    fn extreme_spec_times_overcommit_saturates_after_scaling() {
+        // The unscaled product can exceed u64 even when division by 100
+        // brings the ceiling back into range.
         let huge = HostCapacity {
             ownership: HostOwnership::Managed,
             spec: Some(HostSpec {
@@ -423,8 +427,33 @@ mod tests {
         };
         let (cpu, mem) = huge.ceilings().unwrap();
         assert_eq!(cpu, u64::from(u32::MAX) * u64::from(u32::MAX) / 100);
-        assert_eq!(mem, u64::MAX / 100);
+        assert_eq!(mem, u64::MAX);
         assert!(fits(&huge, &req(1, 1)));
+
+        let exact_i64_max = HostCapacity {
+            spec: Some(HostSpec {
+                cpu_milli: 1,
+                mem_mb: i64::MAX as u64,
+            }),
+            overcommit_cpu_pct: 100,
+            overcommit_mem_pct: 100,
+            ..huge
+        };
+        assert_eq!(exact_i64_max.ceilings(), Some((1, i64::MAX as u64)));
+
+        let half_max_at_200 = HostCapacity {
+            spec: Some(HostSpec {
+                cpu_milli: 1,
+                mem_mb: u64::MAX / 2,
+            }),
+            overcommit_cpu_pct: 100,
+            overcommit_mem_pct: 200,
+            ..exact_i64_max
+        };
+        assert_eq!(
+            half_max_at_200.ceilings(),
+            Some((1, (u64::MAX / 2) * 2))
+        );
     }
 
     #[test]

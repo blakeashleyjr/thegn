@@ -193,6 +193,15 @@ mod tests {
         db.add_remote_event("e/old", now - EVENT_MAX_AGE_MS - 1, "restart", "{}")
             .unwrap();
         db.add_remote_event("e/old", now, "oom_kill", "{}").unwrap();
+        let stored: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM remote_events WHERE sandbox_key=?1 AND at_ms < ?2",
+                params!["e/old", now - EVENT_MAX_AGE_MS],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0, "append physically deletes stale rows");
         let kept = db.remote_events("e/old", now, 10).unwrap();
         assert_eq!(kept.len(), 1, "the 30-day-old row is trimmed");
         assert_eq!(kept[0].kind, "oom_kill");
