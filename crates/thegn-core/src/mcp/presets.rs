@@ -88,7 +88,7 @@ scope = "uvx"
         toml: r#"# Filesystem tools rooted at the current worktree. Local; no API key.
 # Default-deny keeps writes off unless you list them — start read-only.
 [mcp_servers.filesystem]
-command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "{worktree}"]
+command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "{worktree_root}"]
 
 [mcp_servers.filesystem.proxy]
 tools = ["read_file", "read_multiple_files", "list_directory", "search_files", "directory_tree"]
@@ -183,6 +183,22 @@ mod tests {
             local_memory,
             "at least one memory preset must be fully local (no API key)"
         );
+    }
+
+    #[test]
+    fn filesystem_preset_roots_at_the_worktree_absolute_path() {
+        // THE-3403: `{worktree}` is a bare name (relative to the proxy's cwd),
+        // which is wrong once the daemon owns upstreams; the root must be the
+        // connecting worktree's absolute toplevel.
+        use crate::mcp::proxy::partition::{WorktreeContext, expand_spec};
+        let servers = parse(find("filesystem").unwrap());
+        let ctx = WorktreeContext {
+            worktree: Some("feature-x".into()),
+            worktree_root: Some("/repos/acme-wt/feature-x".into()),
+            ..Default::default()
+        };
+        let spec = expand_spec("filesystem", &servers["filesystem"], &ctx).unwrap();
+        assert_eq!(spec.argv.last().unwrap(), "/repos/acme-wt/feature-x");
     }
 
     #[test]
