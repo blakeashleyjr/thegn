@@ -42,15 +42,27 @@ pub fn resolve_difft(cfg: &Config) -> Option<String> {
     }
 }
 
-/// The difft path a read-only diff surface should use under `mode`, or `None` to
-/// render internally. `Off` never uses difft; `Auto`/`Difft` both require the
-/// tool to resolve (the difference — whether to show a "falling back" notice on
-/// a miss — is the caller's, keyed on the mode).
+/// The difft command a read-only diff surface should use under `mode`, or
+/// `None` to render internally. `Off` never uses difft; `Auto`/`Difft` both
+/// require the tool to resolve (the difference — whether to show a "falling
+/// back" notice on a miss — is the caller's, keyed on the mode).
+///
+/// The value is the resolved path shell-quoted for `GIT_EXTERNAL_DIFF`, which
+/// git runs through `sh -c`: an unquoted path with a space (an override under
+/// `/opt/My Tools/`, a home directory with a space) would be split.
 pub fn choose(cfg: &Config, mode: StructuralDiff) -> Option<String> {
     match mode {
         StructuralDiff::Off => None,
-        StructuralDiff::Auto | StructuralDiff::Difft => resolve_difft(cfg),
+        StructuralDiff::Auto | StructuralDiff::Difft => {
+            resolve_difft(cfg).map(|path| external_diff_command(&path))
+        }
     }
+}
+
+/// `path` as a `GIT_EXTERNAL_DIFF` command: quoted so git's shell runs exactly
+/// that binary.
+fn external_diff_command(path: &str) -> String {
+    thegn_core::util::sh_quote(path)
 }
 
 /// Bounds for a modal structural render.
@@ -454,6 +466,35 @@ mod tests {
         }
         let result = capture_with("/definitely/missing/thegn-difft", Duration::from_secs(5));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn chosen_difft_path_with_a_space_runs_through_git() {
+        if !shell_available() {
+            return;
+        }
+        // Regression: git runs GIT_EXTERNAL_DIFF through `sh -c`, so an
+        // unquoted override path containing a space was split at the space
+        // and every structural render fell back.
+        let tools = tempfile::tempdir().unwrap();
+        let bin_dir = tools.path().join("My Tools");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let script = bin_dir.join("difft");
+        std::fs::write(&script, "#!/bin/sh\necho structural-ok\n").unwrap();
+        if !thegn_core::testenv::set_executable(&script).unwrap() {
+            return;
+        }
+        let mut cfg = Config::default();
+        cfg.managed_tools.insert(
+            thegn_core::difft::difft_tool().name.clone(),
+            thegn_core::managed_tool::ToolOverride {
+                path: script.to_string_lossy().into_owned(),
+                args: Vec::new(),
+            },
+        );
+        let difft = choose(&cfg, StructuralDiff::Difft).unwrap();
+        let lines = capture_with(&difft, Duration::from_secs(10)).unwrap();
+        assert_eq!(lines[0][0].text, "structural-ok");
     }
 
     #[test]

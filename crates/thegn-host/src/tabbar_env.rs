@@ -5,8 +5,9 @@
 //! `(backend) [placement]` reading order. Kept in a sibling module (rather than
 //! in the pinned god-file `chrome.rs`) so the tab bar can surface them without
 //! growing `chrome.rs`. The chips reuse `chrome`'s draw primitives; the width
-//! math matches `pin_chips_start`/`strip_chip_spans` (char count), so the tab
-//! boundary the three share can never drift.
+//! math matches `pin_chips_start`/`strip_chip_spans` (display cells of the
+//! sanitized text `draw_text` paints), so the tab boundary the three share can
+//! never drift.
 
 use crate::chrome::{FrameModel, S, col, draw_text};
 use crate::compositor::Rect;
@@ -76,7 +77,7 @@ pub(crate) fn env_cluster_width(model: &FrameModel) -> usize {
         return 0;
     }
     // Each chip is joined by a single space, plus a leading gap before the group.
-    let inner: usize = chips.iter().map(|c| c.chars().count()).sum();
+    let inner: usize = chips.iter().map(|c| chip_cells(c)).sum();
     1 + inner + chips.len().saturating_sub(1)
 }
 
@@ -107,14 +108,20 @@ pub(crate) fn draw_env_chips(
         }
         let avail = pins_start.saturating_sub(x);
         draw_text(surface, x, strip.y, chip, dim, bg, avail);
-        x += chip.chars().count();
+        x += chip_cells(chip);
     }
     start
 }
 
+/// Columns `draw_text` paints for `chip`: display cells of its sanitized text,
+/// so a wide glyph (a CJK devcontainer folder or provider name) counts 2.
+fn chip_cells(chip: &str) -> usize {
+    crate::seg::cells(&crate::chrome_text::chrome_safe_text(chip))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{env_chips, runtime_sandbox_chips};
+    use super::{env_chips, env_cluster_width, runtime_sandbox_chips};
     use crate::chrome::FrameModel;
 
     #[test]
@@ -183,5 +190,33 @@ mod tests {
         };
 
         assert_eq!(env_chips(&model), [status]);
+    }
+
+    #[test]
+    fn cluster_width_counts_display_cells_of_wide_chips() {
+        // Regression: the width was a char count while the pin strip and
+        // `draw_text` use display cells, so a wide-glyph chip under-reserved
+        // its columns and the last chip was clipped into the tab chips.
+        let status = "dc:.devcontainer/開発/devcontainer.json [ready]";
+        let model = FrameModel {
+            active_sandbox_backend: "devcontainer".into(),
+            active_placement_kind: Some("ssh".into()),
+            sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
+                active: true,
+                devcontainer_status: Some(status.into()),
+                ..crate::sidebar::SidebarRow::base(
+                    crate::sidebar::RowKind::PipelineWorktree,
+                    3,
+                    "feature",
+                    "repo",
+                )
+            }],
+            ..FrameModel::default()
+        };
+        let cells = crate::seg::cells(status) + "[ssh]".len();
+        assert_eq!(cells, status.chars().count() + 2 + 5);
+        // Leading gap + the two chips + one joining space.
+        assert_eq!(env_cluster_width(&model), 1 + cells + 1);
     }
 }
