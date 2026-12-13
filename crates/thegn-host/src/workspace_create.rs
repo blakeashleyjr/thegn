@@ -419,9 +419,12 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
             && repo.len() <= 128,
         "unsafe or overlong repository name in git URL"
     );
+    // Strip one `.git`, as `repo` does: `repo.git.git` and `repo` are
+    // different repositories and must not share an origin identity.
+    let canonical_origin = canonical_origin.trim_end_matches('/');
     let canonical_origin = canonical_origin
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
+        .strip_suffix(".git")
+        .unwrap_or(canonical_origin)
         .to_owned();
     let slug: String = repo
         .chars()
@@ -534,34 +537,6 @@ fn map_probe(run: thegn_proc::Run, what: &str) -> Result<(ExitStatus, String)> {
         }
         Leader::ReapFailed(error) => Err(error).with_context(|| format!("reap {what}")),
         Leader::Detached | Leader::NotSpawned => anyhow::bail!("{what} was not reaped"),
-    }
-}
-
-fn configured_clone_remote_name(dest: &std::path::Path) -> Result<String> {
-    clone_remote_name_with(thegn_core::util::git_cmd(dest))
-}
-
-fn clone_remote_name_with(mut command: Command) -> Result<String> {
-    command
-        .arg("config")
-        .arg("--get")
-        .arg("clone.defaultRemoteName");
-    let (status, output) = run_git_probe(
-        &mut command,
-        "read configured clone remote name",
-        PROBE_TIMEOUT,
-    )?;
-    if status.success() {
-        let name = output.trim();
-        anyhow::ensure!(
-            !name.is_empty() && !name.contains(['[', ']', '\n', '\r']),
-            "configured clone.defaultRemoteName is invalid"
-        );
-        Ok(name.to_string())
-    } else if status.code() == Some(1) {
-        Ok("origin".to_string())
-    } else {
-        anyhow::bail!("could not read clone.defaultRemoteName")
     }
 }
 
@@ -728,15 +703,7 @@ fn clone_workspace_repo_with_deadline(
         staging = Some(staging_path.clone());
         // Via the scrubbed git_cmd so a stray GIT_DIR can't redirect the
         // clone; the staging path is absolute, so the `-C` only sets the working dir.
-        let cwd = &parent;
-        // `--progress` forces git to emit its transfer counters even though stderr
-        // is a pipe, not a TTY; we stream them to the picker's cloning panel.
-        let mut command = thegn_core::util::git_cmd(cwd);
-        command
-            .arg("clone")
-            .arg("--progress")
-            .arg(url)
-            .arg(&staging_path);
+        let mut command = workspace_clone_command(&parent, url, &staging_path);
         // thegn_proc owns the group: it terminates it on cancel, idle or total
         // expiry, and terminates any pipe-holding helper as soon as git exits.
         let run_limits = thegn_proc::Limits {
@@ -810,6 +777,22 @@ fn clone_workspace_repo_with_deadline(
     result
 }
 
+/// The `git clone` for a workspace. `--progress` forces git to emit its
+/// transfer counters even though stderr is a pipe, not a TTY; we stream them to
+/// the picker's cloning panel. `--origin origin` pins the remote name: reuse
+/// (`existing_origin_matches`, `thegn repos`) and the spec read `origin`, so a
+/// user's `clone.defaultRemoteName` must not rename it.
+fn workspace_clone_command(cwd: &std::path::Path, url: &str, staging: &std::path::Path) -> Command {
+    let mut command = thegn_core::util::git_cmd(cwd);
+    command
+        .arg("clone")
+        .arg("--progress")
+        .args(["--origin", "origin"])
+        .arg(url)
+        .arg(staging);
+    command
+}
+
 fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str>) -> Result<()> {
     let head = std::fs::symlink_metadata(staging.join(".git/HEAD"))
         .with_context(|| format!("staged clone has no .git/HEAD: {}", staging.display()))?;
@@ -839,9 +822,8 @@ fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str
         staging.display()
     );
     if let Some(expected) = expected_origin {
-        let remote_name = configured_clone_remote_name(staging)?;
         anyhow::ensure!(
-            configured_origin(staging, &remote_name)?.as_deref() == Some(expected),
+            configured_origin(staging, "origin")?.as_deref() == Some(expected),
             "staged clone origin does not match the requested origin: {}",
             staging.display()
         );
@@ -2133,27 +2115,6 @@ mod tests {
     }
 
     #[test]
-    fn configured_clone_remote_name_reads_config_or_defaults_to_origin() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let output = fixture_git(&repo, &["init", "-q"]);
-        assert!(output.status.success());
-        let isolated = || {
-            let mut command = thegn_core::util::git_cmd(&repo);
-            command
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
-            command
-        };
-        let name = clone_remote_name_with(isolated()).unwrap();
-        assert_eq!(name, "origin");
-        let output = fixture_git(&repo, &["config", "clone.defaultRemoteName", "upstream"]);
-        assert!(output.status.success());
-        assert_eq!(clone_remote_name_with(isolated()).unwrap(), "upstream");
-    }
-
-    #[test]
     fn progress_lines_split_on_cr_and_lf() {
         // git rewrites the transfer counter in place with '\r', then ends the
         // final line with '\n'. Each rewrite is a distinct segment; blanks and
@@ -2868,6 +2829,19 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
+    fn parse_workspace_url_strips_only_one_git_suffix_from_the_origin() {
+        let plain = parse_workspace_url("https://github.com/acme/repo").unwrap();
+        let suffixed = parse_workspace_url("https://github.com/acme/repo.git").unwrap();
+        let doubled = parse_workspace_url("https://github.com/acme/repo.git.git").unwrap();
+        assert_eq!(plain.canonical_origin, suffixed.canonical_origin);
+        assert_eq!(doubled.label, "repo.git");
+        assert_eq!(doubled.canonical_origin, "https://github.com/acme/repo.git");
+        assert_ne!(doubled.canonical_origin, plain.canonical_origin);
+        let scp = parse_workspace_url("git@github.com:acme/repo.git.git").unwrap();
+        assert_eq!(scp.canonical_origin, "ssh://github.com/acme/repo.git");
+    }
+
+    #[test]
     fn parse_workspace_url_keeps_credentials_and_separators_out_of_identity() {
         for input in [
             "https://user:secret@github.com/acme/repo.git",
@@ -3526,6 +3500,8 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         assert!(validate_staged_clone(&staging, Some(&other_origin)).is_ok());
         let error = validate_staged_clone(&staging, Some(&acme_origin)).unwrap_err();
         assert!(error.to_string().contains("origin does not match"));
+        // Clones always name the remote `origin` now, so a configured
+        // `clone.defaultRemoteName` remote no longer satisfies validation.
         let output = fixture_git(&staging, &["config", "clone.defaultRemoteName", "upstream"]);
         assert!(output.status.success());
         let output = fixture_git(
@@ -3537,7 +3513,35 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             ],
         );
         assert!(output.status.success());
-        assert!(validate_staged_clone(&staging, Some(&acme_origin)).is_ok());
+        assert!(validate_staged_clone(&staging, Some(&acme_origin)).is_err());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "run the workspace clone command against an isolated temporary fixture"
+    )]
+    fn workspace_clone_names_the_remote_origin_despite_default_remote_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = committed_fixture_repo(temp.path());
+        let source_url = source.to_string_lossy().into_owned();
+        let global = temp.path().join("gitconfig");
+        std::fs::write(&global, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
+        let staging = temp.path().join("staging");
+        let output = workspace_clone_command(temp.path(), &source_url, &staging)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git clone: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = fixture_git(&staging, &["config", "--get", "remote.origin.url"]);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), source_url);
+        let output = fixture_git(&staging, &["config", "--get", "remote.upstream.url"]);
+        assert!(!output.status.success(), "no `upstream` remote expected");
     }
 
     #[test]
