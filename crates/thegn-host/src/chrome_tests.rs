@@ -65,6 +65,30 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     assert!(rendered.contains("LAYOUT KEYS"));
 }
 
+#[test]
+fn layout_hint_label_budget_matches_the_rendered_keycap_padding() {
+    let mut model = layout_hint_model();
+    model
+        .chord_hints
+        .insert("resize-left".into(), "Ctrl Alt Shift Left".into());
+    let pairs = crate::panel::layout_hints::rows(&model, 30, 4);
+    let resize_index = pairs
+        .iter()
+        .position(|(chord, label)| chord.starts_with("Ctrl") && label.ends_with('…'))
+        .expect("resize hint is clipped to the producer's width budget");
+    let expected_label = &pairs[resize_index].1;
+
+    let rect = Rect::full(30, pairs.len() + 1);
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_panel_hints(&mut surface, rect, " LAYOUT KEYS ", &pairs);
+
+    assert!(
+        lines(&surface)[resize_index + 1].contains(expected_label),
+        "label {expected_label:?} must survive painter fitting: {:?}",
+        lines(&surface)[resize_index + 1]
+    );
+}
+
 fn lines(s: &Surface) -> Vec<String> {
     s.screen_chars_to_string()
         .lines()

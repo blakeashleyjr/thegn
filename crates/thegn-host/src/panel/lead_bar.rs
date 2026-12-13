@@ -98,14 +98,16 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
 
     let line_a = Line::segs(status);
     let line_b = Line::split(last_segs(bar, g), hint_segs(bar, jump_chord, narrow, g));
+    let (single, single_approvals) = single_line(
+        mark,
+        mark_tok,
+        seg(word_tok, bar.state.word()),
+        lanes_for_single(bar),
+        chip_for_single(bar, g),
+        cols,
+    );
     let lines = match height {
-        1 => vec![Line::segs(single_line(
-            mark,
-            mark_tok,
-            seg(word_tok, bar.state.word()),
-            lanes_for_single(bar),
-            chip_for_single(bar, g),
-        ))],
+        1 => vec![Line::segs(single)],
         2 => vec![line_a, line_b],
         _ => vec![
             Line::segs(vec![
@@ -119,25 +121,14 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         ],
     };
 
-    let approvals = chip_width.map(|width| {
-        let (row, start) = if height == 1 {
-            (
-                0,
-                seg::seg_width(&[
-                    sp(1),
-                    seg(Tok::Slot(S::Dim), "LEAD"),
-                    sp(1),
-                    seg(mark_tok, mark),
-                    sp(1),
-                    seg(word_tok, bar.state.word()),
-                    sp(1),
-                ]),
-            )
-        } else {
-            (height - 2, chip_start)
-        };
-        (row, start..start + width)
-    });
+    let approvals = if height == 1 {
+        single_approvals.map(|range| (0, range))
+    } else {
+        chip_width.map(|width| {
+            let row = height - 2;
+            (row, chip_start..chip_start + width)
+        })
+    };
     LeadFoot {
         rows: lines
             .into_iter()
@@ -307,22 +298,43 @@ fn single_line(
     word: Seg,
     lanes: Vec<Seg>,
     chip: Option<Seg>,
-) -> Vec<Seg> {
+    cols: usize,
+) -> (Vec<Seg>, Option<std::ops::Range<usize>>) {
     let mut out = vec![
         sp(1),
         seg(Tok::Slot(S::Dim), "LEAD").bold(),
         sp(1),
         seg(mark_tok, mark),
-        sp(1),
-        word,
-        sp(1),
     ];
-    if let Some(chip) = chip {
+    let prefix_width = seg::seg_width(&out);
+    let chip_width = chip
+        .as_ref()
+        .map(|chip| seg::seg_width(std::slice::from_ref(chip)))
+        .unwrap_or(0);
+    let word_width = if chip.is_some() {
+        cols.saturating_sub(prefix_width + 2 + chip_width)
+    } else if !lanes.is_empty() {
+        cols.saturating_sub(prefix_width + 1)
+    } else {
+        cols.saturating_sub(prefix_width)
+    };
+    out.extend(seg::cut(std::slice::from_ref(&word), word_width));
+    let approvals = if let Some(chip) = chip {
+        out.push(sp(1));
+        let start = seg::seg_width(&out);
+        let width = seg::seg_width(std::slice::from_ref(&chip));
         out.push(chip);
         out.push(sp(1));
-    }
-    out.extend(lanes);
-    out
+        Some(start..start + width)
+    } else {
+        if !lanes.is_empty() {
+            out.push(sp(1));
+        }
+        None
+    };
+    let used = seg::seg_width(&out);
+    out.extend(seg::cut(&lanes, cols.saturating_sub(used)));
+    (out, approvals)
 }
 
 #[cfg(test)]
@@ -442,6 +454,73 @@ mod tests {
             chip.contains(crate::caps::active_glyphs().attention),
             "{chip:?}"
         );
+    }
+
+    #[test]
+    fn compact_ascii_footer_fits_and_routes_the_whole_approval_chip() {
+        with_unicode(UnicodeLevel::Ascii, || {
+            let lead = bar(LeadState::WaitingOnYou, Some(99));
+            let foot = footer(&lead, 22, 12, "Alt i");
+            let (row, range) = foot.approvals.expect("approval chip");
+            assert_eq!(row, 0);
+
+            let mut rendered = termwiz::surface::Surface::new(22, 1);
+            crate::seg::draw_line(
+                &mut rendered,
+                0,
+                0,
+                22,
+                &foot.rows[0].line,
+                Tok::Slot(S::Panel2),
+            );
+            let rendered = rendered.screen_chars_to_string();
+            assert!(rendered.contains("99"), "{rendered:?}");
+            assert!(rendered.contains("..."), "{rendered:?}");
+            assert_eq!(&rendered[range.clone()], " ! 99 ");
+
+            let model = crate::chrome::FrameModel {
+                sidebar_status: crate::sidebar::SidebarStatus {
+                    lead: Some(lead),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ui = crate::panel::PanelUi::default();
+            let rect = Rect::full(22, 12);
+            for x in range.clone() {
+                assert_eq!(
+                    crate::chrome::panel_hit_at(
+                        &model,
+                        &ui,
+                        rect,
+                        x,
+                        rect.y + rect.rows - 1,
+                    ),
+                    Some(PanelHit::LeadApprovals),
+                    "chip cell {x}"
+                );
+            }
+            assert_eq!(
+                crate::chrome::panel_hit_at(
+                    &model,
+                    &ui,
+                    rect,
+                    range.start - 1,
+                    rect.y + rect.rows - 1,
+                ),
+                Some(PanelHit::LeadJump)
+            );
+            assert_eq!(
+                crate::chrome::panel_hit_at(
+                    &model,
+                    &ui,
+                    rect,
+                    range.end,
+                    rect.y + rect.rows - 1,
+                ),
+                Some(PanelHit::LeadJump)
+            );
+        });
     }
 
     #[test]

@@ -126,12 +126,12 @@ impl MediaPanelState {
         if self.art_identity.as_deref() != state.art_url.as_deref() {
             self.art = None;
             self.art_identity = None;
-            // Keep an in-flight fetch for this same URL: clearing it on every
-            // loop turn made `wants_art` respawn (and supersede) the fetch on
-            // each wake, so slow cover art never arrived.
-            if self.art_requested.as_deref() != state.art_url.as_deref() {
-                self.art_requested = None;
-            }
+        }
+        // Pending fetches track the snapshot URL independently of the cached
+        // artwork. In particular, an in-flight URL must be released when the
+        // snapshot removes art even though both cached URLs are `None`.
+        if self.art_requested.as_deref() != state.art_url.as_deref() {
+            self.art_requested = None;
         }
     }
 
@@ -420,6 +420,39 @@ mod tests {
         assert_eq!(
             panel.wants_art(Some(&changed), true).as_deref(),
             Some("file:///other.jpg")
+        );
+    }
+
+    #[test]
+    fn removed_art_url_releases_request_and_allows_a_returning_url() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.set_art_enabled(true);
+        panel.sync_snapshot(Some(&current), Some(MediaCaps::default()), 0);
+        assert_eq!(
+            panel.wants_art(Some(&current), true).as_deref(),
+            Some("file:///cover.jpg")
+        );
+
+        let removed = MediaState {
+            art_url: None,
+            ..current.clone()
+        };
+        panel.sync_snapshot(Some(&removed), Some(MediaCaps::default()), 0);
+        assert!(panel.art_requested.is_none());
+        panel.set_art(
+            Some(&removed),
+            ArtMosaic {
+                url: "file:///cover.jpg".into(),
+                lines: Vec::new(),
+            },
+        );
+        assert!(panel.art.is_none());
+
+        panel.sync_snapshot(Some(&current), Some(MediaCaps::default()), 0);
+        assert_eq!(
+            panel.wants_art(Some(&current), true).as_deref(),
+            Some("file:///cover.jpg")
         );
     }
 
