@@ -77,7 +77,13 @@ impl FlagCache {
                 if key == GLOBAL_SCOPE_KEY {
                     continue;
                 }
-                if let Ok(s) = std::fs::read_to_string(path) {
+                // Values are tiny occupant ids; a large stray file in this
+                // user-writable directory must not stall startup or be held
+                // in memory, so only small files are read, and through a cap.
+                if metadata.len() > STATE_FILE_MAX_BYTES {
+                    continue;
+                }
+                if let Some(s) = read_capped(&path, STATE_FILE_MAX_BYTES) {
                     let value = match s.trim() {
                         "true" => Some(FILES_OCCUPANT_ID.to_string()),
                         "false" | "" => None,
@@ -95,6 +101,26 @@ impl FlagCache {
     pub(crate) fn set_key(&mut self, key: &str, occupant: Option<String>) {
         self.map.insert(key.to_string(), occupant);
     }
+}
+
+/// Upper bound on one persisted drawer state value. The values are short
+/// occupant ids (`files`, `tool:<name>`); anything larger is not ours.
+const STATE_FILE_MAX_BYTES: u64 = 256;
+
+/// Read `path` as UTF-8 if it holds at most `max` bytes. The read itself is
+/// bounded, so a file that grows after its metadata was checked still cannot
+/// make the caller read more than `max + 1` bytes.
+fn read_capped(path: &Path, max: u64) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn store_dir() -> PathBuf {
@@ -508,11 +534,30 @@ pub(crate) fn request_occupant_spawn(
     let waker = spawner.waker.clone();
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
-        let result = resolve_registry_launch(&cfg, &request);
+        // Always send a result: the loop clears the dedupe entry only in
+        // `apply_result`, so a panic here must still produce an Err.
+        let result =
+            resolve_catching_panics(&request, |request| resolve_registry_launch(&cfg, request));
         if tx.send((request, result)).is_ok() {
             let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
         }
     });
+}
+
+/// Run a cold resolve, turning a panic (e.g. inside a file manager's
+/// `prepare()`) into an `Err` so the caller still reports a result.
+fn resolve_catching_panics(
+    request: &DrawerRequest,
+    resolve: impl FnOnce(&DrawerRequest) -> Result<DrawerLaunch, String>,
+) -> Result<DrawerLaunch, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve(request))).unwrap_or_else(
+        |_| {
+            Err(format!(
+                "resolving drawer occupant {:?} panicked",
+                request.occupant_id
+            ))
+        },
+    )
 }
 
 pub(crate) fn request_done_occupant(request: &DrawerRequest) {
@@ -656,11 +701,49 @@ pub(crate) struct VisibleDrawer {
 pub(crate) struct DrawerRuntime {
     pub visible: Option<VisibleDrawer>,
     pub pool: DrawerPool,
-    last: HashMap<String, String>,
+    /// Last selected occupant per scope key, stamped with `last_seq` so a
+    /// reopen can prefer whichever scope was chosen most recently.
+    last: HashMap<String, LastOccupant>,
+    last_seq: u64,
     prewarming: HashSet<DrawerPoolKey>,
 }
 
+#[derive(Debug, Clone)]
+struct LastOccupant {
+    id: String,
+    seq: u64,
+}
+
 impl DrawerRuntime {
+    fn remember(&mut self, scope_key: String, occupant_id: &str) {
+        self.last_seq = self.last_seq.wrapping_add(1);
+        self.last.insert(
+            scope_key,
+            LastOccupant {
+                id: occupant_id.to_string(),
+                seq: self.last_seq,
+            },
+        );
+    }
+
+    /// The occupant a toggle reopens: the more recently selected of the
+    /// active scope's slot and the global slot, else the built-in files.
+    fn reopen_occupant(&self, scope: DrawerScope, dir: &Path) -> String {
+        let scoped = self.last.get(&drawer_scope_key(scope, dir));
+        let global = self.last.get(GLOBAL_SCOPE_KEY);
+        match (scoped, global) {
+            (Some(a), Some(b)) => {
+                if b.seq > a.seq {
+                    b.id.clone()
+                } else {
+                    a.id.clone()
+                }
+            }
+            (Some(one), None) | (None, Some(one)) => one.id.clone(),
+            (None, None) => FILES_OCCUPANT_ID.into(),
+        }
+    }
+
     fn selection_scope(
         policy: &DrawerPolicy,
         requested: DrawerScope,
@@ -818,8 +901,7 @@ impl DrawerRuntime {
             return false;
         };
         let id = occupant_id;
-        self.last
-            .insert(drawer_scope_key(state_scope, dir), id.to_string());
+        self.remember(drawer_scope_key(state_scope, dir), id);
         if state_scope == DrawerScope::Global {
             // An explicit global picker/cycle choice must become visible even
             // when the active worktree has an older remembered occupant. The
@@ -883,13 +965,7 @@ impl DrawerRuntime {
             self.close(cfg, target_scope, dir, panes, rect);
             return;
         }
-        let key = drawer_scope_key(scope, dir);
-        let id = self
-            .last
-            .get(&key)
-            .cloned()
-            .or_else(|| self.last.get(GLOBAL_SCOPE_KEY).cloned())
-            .unwrap_or_else(|| FILES_OCCUPANT_ID.into());
+        let id = self.reopen_occupant(scope, dir);
         let _ = self.select(cfg, scope, &id, dir, panes, rect);
     }
 
@@ -1432,7 +1508,7 @@ mod tests {
         runtime.pool.stash_key(b_files.clone(), 13, 8, &mut panes);
         runtime.pool.stash_key(global.clone(), 14, 8, &mut panes);
         let a_scope = drawer_scope_key(DrawerScope::Worktree, a);
-        runtime.last.insert(a_scope.clone(), "tool:db".into());
+        runtime.remember(a_scope.clone(), "tool:db");
 
         let before = scope_generation(&a_scope);
         request_worktree_eviction(a);
@@ -1468,11 +1544,9 @@ mod tests {
             .insert(DrawerPoolKey::worktree(a, "tool:x"));
         let a_scope = drawer_scope_key(DrawerScope::Worktree, a);
         let b_scope = drawer_scope_key(DrawerScope::Worktree, b);
-        runtime.last.insert(a_scope.clone(), "tool:db".into());
-        runtime.last.insert(b_scope.clone(), "tool:db".into());
-        runtime
-            .last
-            .insert(GLOBAL_SCOPE_KEY.to_string(), "tool:db".into());
+        runtime.remember(a_scope.clone(), "tool:db");
+        runtime.remember(b_scope.clone(), "tool:db");
+        runtime.remember(GLOBAL_SCOPE_KEY.to_string(), "tool:db");
 
         assert!(runtime.forget_worktree_panes(a, &mut panes));
         assert!(!runtime.pool.contains_key(&a_files));
@@ -1792,5 +1866,73 @@ mod tests {
         });
 
         assert_eq!(std::fs::read_to_string(file).unwrap(), "v16");
+    }
+
+    #[test]
+    fn flag_cache_skips_oversized_state_files() {
+        let store =
+            std::env::temp_dir().join(format!("tg-drawer-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store); // best-effort: test scratch cleanup
+        std::fs::create_dir_all(&store).unwrap();
+        let small = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/wt-small"));
+        let huge = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/wt-huge"));
+        std::fs::write(store.join(&small), "tool:db").unwrap();
+        let mut big = "tool:x".to_string();
+        big.push_str(&" ".repeat(STATE_FILE_MAX_BYTES as usize * 4));
+        std::fs::write(store.join(&huge), &big).unwrap();
+
+        let cache = FlagCache::load_from(&store);
+        assert_eq!(cache.occupant_for_key(&small), Some("tool:db".into()));
+        assert!(
+            !cache.map.contains_key(&huge),
+            "a file over the cap is skipped, not read whole"
+        );
+        assert_eq!(read_capped(&store.join(&huge), STATE_FILE_MAX_BYTES), None);
+        let _ = std::fs::remove_dir_all(&store); // best-effort: test scratch cleanup
+    }
+
+    #[test]
+    fn resolve_panic_becomes_an_error_result() {
+        let dir = Path::new("/tmp/drawer-resolve-panic");
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            FILES_OCCUPANT_ID,
+            dir,
+        );
+        let result = resolve_catching_panics(&request, |_| panic!("prepare() exploded"));
+        let Err(error) = result else {
+            panic!("a panicking resolve must yield an Err result");
+        };
+        assert!(error.contains("panicked"), "{error}");
+        let ok = resolve_catching_panics(&request, |_| Ok(DrawerLaunch::ShellFallback));
+        assert!(matches!(ok, Ok(DrawerLaunch::ShellFallback)));
+    }
+
+    #[test]
+    fn toggle_reopens_the_most_recently_selected_scope() {
+        let (_panes, mut runtime) = forget_fixture();
+        let w = Path::new("/tmp/drawer-toggle-reopen");
+        let w_key = drawer_scope_key(DrawerScope::Worktree, w);
+        assert_eq!(
+            runtime.reopen_occupant(DrawerScope::Worktree, w),
+            FILES_OCCUPANT_ID
+        );
+        // Files opened in W, then the global db tool selected and closed:
+        // reopening must restore db, not the older worktree choice.
+        runtime.remember(w_key.clone(), FILES_OCCUPANT_ID);
+        runtime.remember(GLOBAL_SCOPE_KEY.to_string(), "tool:db");
+        assert_eq!(runtime.reopen_occupant(DrawerScope::Worktree, w), "tool:db");
+        // A later worktree choice wins back.
+        runtime.remember(w_key, "tool:local");
+        assert_eq!(
+            runtime.reopen_occupant(DrawerScope::Worktree, w),
+            "tool:local"
+        );
+        // Another worktree only sees the global slot.
+        assert_eq!(
+            runtime.reopen_occupant(DrawerScope::Worktree, Path::new("/tmp/drawer-toggle-other")),
+            "tool:db"
+        );
     }
 }
