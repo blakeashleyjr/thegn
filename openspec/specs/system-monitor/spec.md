@@ -183,6 +183,35 @@ interval, and SHALL use the current energy counter as the next baseline.
 - **THEN** that sample has no watts reading and its current energy starts the
   next delta baseline
 
+### Requirement: GPU metrics recover across power transitions and late driver data
+
+GPU sampling SHALL continue while at least one listed NVIDIA device is awake.
+If NVML cannot reopen within its watchdog after a device wakes, sampling SHALL
+fall back to `nvidia-smi`. NVIDIA helper output SHALL use the busiest row with
+valid utilization so an unavailable or idle first device cannot hide an awake
+busy device. AMD sysfs discovery SHALL retry incomplete hwmon sensors, VRAM
+totals, and APU GTT totals on slow samples up to its retry cap, and SHALL report
+the newly available metrics after the driver publishes them.
+
+#### Scenario: One NVIDIA device is suspended
+
+- **WHEN** a system has multiple listed NVIDIA devices and at least one is
+  awake
+- **THEN** GPU sampling continues and reports the busiest usable NVIDIA row
+
+#### Scenario: NVML does not reopen after wake
+
+- **WHEN** a suspended NVIDIA device wakes and NVML initialization exceeds its
+  watchdog
+- **THEN** the monitor samples through `nvidia-smi`
+
+#### Scenario: AMD metrics arrive after initial discovery
+
+- **WHEN** an AMD hwmon sensor or required memory total appears after initial
+  discovery but before the retry cap
+- **THEN** a later slow sample reports the available temperature, power, and
+  memory metrics
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,
