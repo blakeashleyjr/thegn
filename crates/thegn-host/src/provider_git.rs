@@ -597,10 +597,19 @@ pub(crate) fn seed_from_bundle_with(
             let dir = stage_dir_with(t)?;
             let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
             let staged_shallow = syncstate::staged_artifact_path(&dir, "seed.shallow");
-            t.write(&staged_pack, &bytes)
-                .with_context(|| format!("upload the repository pack to {staged_pack}"))?;
-            t.write(&staged_shallow, &boundaries)
-                .with_context(|| format!("upload the shallow boundary to {staged_shallow}"))?;
+            if let Err(error) = t
+                .write(&staged_pack, &bytes)
+                .with_context(|| format!("upload the repository pack to {staged_pack}"))
+                .and_then(|()| {
+                    t.write(&staged_shallow, &boundaries)
+                        .with_context(|| format!("upload the shallow boundary to {staged_shallow}"))
+                })
+            {
+                // Nothing ran yet: a partial upload is useless, so do not
+                // leave it in the remote temp directory.
+                remove_stage_dir_with(t, &dir);
+                return Err(error);
+            }
             let script = syncstate::shallow_seed_script(
                 workdir,
                 &staged_pack,
@@ -645,8 +654,13 @@ pub(crate) fn seed_from_bundle_with(
 
         let dir = stage_dir_with(t)?;
         let staged = syncstate::staged_artifact_path(&dir, "seed.bundle");
-        t.write(&staged, &bytes)
-            .with_context(|| format!("upload the repository bundle to {staged}"))?;
+        if let Err(error) = t
+            .write(&staged, &bytes)
+            .with_context(|| format!("upload the repository bundle to {staged}"))
+        {
+            remove_stage_dir_with(t, &dir);
+            return Err(error);
+        }
         let script = syncstate::bundle_seed_script(workdir, &staged, branch, &tip);
         let (code, out) = t
             .sh(&script)
@@ -889,63 +903,14 @@ pub(crate) fn pull_back_counted(
     let (provider, id, workdir) = provider_target(cfg, worktree, env_name)?;
 
     let result = pull_from_sandbox(&provider, &id, &workdir, wt, &branch, &local_tip);
-    let (outcome_label, to) = match &result {
-        Ok((outcome, _)) => (
-            outcome.label(),
-            match outcome {
-                PullOutcome::FastForwarded { to, .. } => to.clone(),
-                PullOutcome::Diverged { vm_head, .. } => vm_head.clone(),
-                PullOutcome::UpToDate | PullOutcome::LocalDirty { .. } => String::new(),
-            },
-        ),
-        Err(_) => ("error", String::new()),
-    };
-    tracing::info!(
-        target: "thegn::git_audit",
-        worktree,
-        branch = %branch,
-        from = %local_tip,
-        to = %to,
-        outcome = outcome_label,
-        "env pull"
-    );
-    crate::git_audit::record(&crate::git_audit::GitAuditEvent {
-        ts_ms: thegn_core::util::now_ms(),
-        action: "pull",
-        worktree,
-        branch: &branch,
-        from: &local_tip,
-        to: &to,
-        outcome: outcome_label,
-    });
+    record_pull_audit(worktree, &branch, &local_tip, &result);
     let (outcome, dirty) = result?;
     let push = match (
         &outcome,
         push_decision(&git, &branch, known_default, &merge_target),
     ) {
         (PullOutcome::FastForwarded { .. }, Some(Ok(()))) => {
-            let push = push_lane_branch(wt, &branch);
-            tracing::info!(
-                target: "thegn::git_audit",
-                worktree,
-                branch = %branch,
-                result = %push,
-                "env pull push-lane"
-            );
-            crate::git_audit::record(&crate::git_audit::GitAuditEvent {
-                ts_ms: thegn_core::util::now_ms(),
-                action: "push-lane",
-                worktree,
-                branch: &branch,
-                from: "",
-                to: "",
-                outcome: if push.starts_with("pushed ") {
-                    "ok"
-                } else {
-                    "error"
-                },
-            });
-            Some(push)
+            Some(push_lane_branch_audited(wt, worktree, &branch))
         }
         (PullOutcome::FastForwarded { .. }, Some(Err(refusal))) => {
             Some(format!("not pushed: {refusal}"))
@@ -960,6 +925,70 @@ pub(crate) fn pull_back_counted(
         },
         dirty,
     ))
+}
+
+/// Log and append the `pull` git-audit event for one pull-back result.
+fn record_pull_audit(
+    worktree: &str,
+    branch: &str,
+    local_tip: &str,
+    result: &anyhow::Result<(PullOutcome, Option<u64>)>,
+) {
+    let (outcome_label, to) = match result {
+        Ok((outcome, _)) => (
+            outcome.label(),
+            match outcome {
+                PullOutcome::FastForwarded { to, .. } => to.as_str(),
+                PullOutcome::Diverged { vm_head, .. } => vm_head.as_str(),
+                PullOutcome::UpToDate | PullOutcome::LocalDirty { .. } => "",
+            },
+        ),
+        Err(_) => ("error", ""),
+    };
+    tracing::info!(
+        target: "thegn::git_audit",
+        worktree,
+        branch = %branch,
+        from = %local_tip,
+        to = %to,
+        outcome = outcome_label,
+        "env pull"
+    );
+    crate::git_audit::record(&crate::git_audit::GitAuditEvent {
+        ts_ms: thegn_core::util::now_ms(),
+        action: "pull",
+        worktree,
+        branch,
+        from: local_tip,
+        to,
+        outcome: outcome_label,
+    });
+}
+
+/// `push_lane_branch` plus its `push-lane` git-audit event.
+fn push_lane_branch_audited(wt: &Path, worktree: &str, branch: &str) -> String {
+    let push = push_lane_branch(wt, branch);
+    tracing::info!(
+        target: "thegn::git_audit",
+        worktree,
+        branch = %branch,
+        result = %push,
+        "env pull push-lane"
+    );
+    crate::git_audit::record(&crate::git_audit::GitAuditEvent {
+        ts_ms: thegn_core::util::now_ms(),
+        action: "push-lane",
+        worktree,
+        branch,
+        from: "",
+        to: "",
+        outcome: if push.starts_with("pushed ") {
+            "ok"
+        } else {
+            "error"
+        },
+    });
+    push
 }
 
 pub(crate) fn pull_back(
@@ -981,12 +1010,12 @@ pub(crate) fn pull_back_ssh(
 ) -> anyhow::Result<CountedPull> {
     let _lock = pull_lock(worktree)?;
     let wt = Path::new(worktree);
+    // `symbolic-ref -q` exits 1 on a detached HEAD: that is "not on a
+    // branch", not a git failure (same as the provider path).
     let branch = git_read(wt, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .context("read the local branch for SSH pull-back")?;
-    anyhow::ensure!(
-        !branch.is_empty(),
-        "{worktree} is not on a branch; nothing to pull into"
-    );
+        .ok()
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{worktree} is not on a branch; nothing to pull into"))?;
     let default_branch = thegn_core::worktree::default_branch_checked(wt);
     let merge_target = crate::integrate::main_checkout(wt)
         .map(|root| cfg.repo_merge_queue(&root).target_branch)
@@ -1050,12 +1079,15 @@ pub(crate) fn pull_back_ssh(
         }
     })();
     remove_stage_dir_with(&transport, &dir);
+    record_pull_audit(worktree, &branch, &local_tip, &result);
     let (outcome, dirty) = result?;
     let push = match (
         &outcome,
         push_decision(&git, &branch, known_default, &merge_target),
     ) {
-        (PullOutcome::FastForwarded { .. }, Some(Ok(()))) => Some(push_lane_branch(wt, &branch)),
+        (PullOutcome::FastForwarded { .. }, Some(Ok(()))) => {
+            Some(push_lane_branch_audited(wt, worktree, &branch))
+        }
         (PullOutcome::FastForwarded { .. }, Some(Err(refusal))) => {
             Some(format!("not pushed: {refusal}"))
         }
@@ -2040,6 +2072,61 @@ mod tests {
         assert_eq!(value["outcome"], "ok");
     }
 
+    /// Records every remote script and fails every upload.
+    #[derive(Default)]
+    struct FailingUploadTransport {
+        scripts: std::cell::RefCell<Vec<String>>,
+        writes: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl SeedTransport for FailingUploadTransport {
+        fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+            self.scripts.borrow_mut().push(script.to_string());
+            Ok((0, String::new()))
+        }
+
+        fn write(&self, path: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+            self.writes.borrow_mut().push(path.to_string());
+            anyhow::bail!("upload interrupted")
+        }
+
+        fn label(&self) -> String {
+            "failing upload".to_string()
+        }
+    }
+
+    #[test]
+    fn seed_upload_failure_removes_the_staging_dir() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        git(&worktree, &["init", "-q", "-b", "lane"]);
+        git(&worktree, &["config", "user.name", "Seed Test"]);
+        git(&worktree, &["config", "user.email", "seed@example.invalid"]);
+        std::fs::write(worktree.join("seed.txt"), "seed\n").unwrap();
+        git(&worktree, &["add", "seed.txt"]);
+        git(&worktree, &["commit", "-q", "-m", "seed"]);
+
+        let transport = FailingUploadTransport::default();
+        let error =
+            seed_from_bundle_with(&transport, worktree.to_str().unwrap(), "/workspace", "lane")
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("upload interrupted"),
+            "{error:#}"
+        );
+        let writes = transport.writes.borrow();
+        let staged = Path::new(writes.first().expect("an upload was attempted"));
+        let dir = staged.parent().unwrap().to_str().unwrap();
+        let cleanup = format!("rm -rf -- {}", thegn_core::util::sh_quote(dir));
+        assert!(
+            transport.scripts.borrow().iter().any(|s| s == &cleanup),
+            "the staging dir {dir} is removed after a failed upload: {:?}",
+            transport.scripts.borrow()
+        );
+    }
+
     #[test]
     fn session_exit_pulls_only_after_the_last_provider_session() {
         for (provider, others, in_flight, expected) in [
@@ -2234,6 +2321,64 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(git(&local, &["rev-parse", "HEAD"]), remote_head);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_pull_back_records_a_pull_audit_event() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = ssh_pull_repos(root.path());
+        let local_tip = git(&local, &["rev-parse", "HEAD"]);
+        git(&remote, &["config", "user.name", "SSH Pull Test"]);
+        git(
+            &remote,
+            &["config", "user.email", "ssh-pull@example.invalid"],
+        );
+        std::fs::write(remote.join("remote.txt"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote.txt"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let remote_head = git(&remote, &["rev-parse", "HEAD"]);
+        pull_back_ssh(
+            &thegn_core::config::Config::default(),
+            local.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .expect("SSH worktree pull succeeds");
+
+        let audit = state.state_home().join("thegn/provider/git-audit.jsonl");
+        let text = std::fs::read_to_string(&audit).expect("the SSH pull is audited");
+        let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(value["action"], "pull");
+        assert_eq!(value["branch"], "lane");
+        assert_eq!(value["from"], local_tip);
+        assert_eq!(value["to"], remote_head);
+        assert_eq!(value["outcome"], "fast_forwarded");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_pull_back_on_a_detached_head_says_not_on_a_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = ssh_pull_repos(root.path());
+        git(&local, &["checkout", "-q", "--detach"]);
+        let error = pull_back_ssh(
+            &thegn_core::config::Config::default(),
+            local.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("is not on a branch; nothing to pull into"),
+            "{error:#}"
+        );
     }
 
     #[test]
