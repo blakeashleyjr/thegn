@@ -6177,9 +6177,8 @@ fn drain_drag_events(
         (first.x as usize).saturating_sub(1),
     );
     let mut last = first;
-    let mut crossed_slop = press.is_some_and(|(y, x)| {
-        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
-    });
+    let mut crossed_slop = press
+        .is_some_and(|(y, x)| first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1);
     loop {
         match next() {
             Some(InputEvent::Mouse(m))
