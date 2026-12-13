@@ -309,7 +309,7 @@ async fn process_event(
     Ok(())
 }
 
-/// The per-admission effects of [`process_event`]'s loop, injected so the
+/// The per-admission effects of the `process_event` loop, injected so the
 /// loop's failure handling is testable without a database or an executor.
 trait AdmissionSink: Send + Sync {
     /// Run the action; always yields a terminal outcome (never `started`).
@@ -325,6 +325,8 @@ trait AdmissionSink: Send + Sync {
         outcome: &'static str,
         error: Option<String>,
     ) -> BoxFuture<'_, anyhow::Result<()>>;
+    /// Publish the terminal audit result to the Lead feed after persistence.
+    fn publish(&self, rule_id: &str, run_id: i64, outcome: &'static str);
     /// File the run's inbox notification (`automation` / `automation_failed`).
     fn notify(
         &self,
@@ -358,17 +360,23 @@ async fn run_admissions(admissions: Vec<AutomationAdmission>, sink: &dyn Admissi
             "automation action dispatched"
         );
         let (outcome, error) = sink.execute(action.clone(), run_id).await;
-        if let Err(error) = sink.finish(run_id, outcome, error.clone()).await {
-            tracing::warn!(
-                target: "thegn::automation",
-                rule = %action.rule_id,
-                run_id,
-                outcome,
-                error = %format!("{error:#}"),
-                "failed to persist the automation run outcome"
-            );
+        let persisted = match sink.finish(run_id, outcome, error.clone()).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::automation",
+                    rule = %action.rule_id,
+                    run_id,
+                    outcome,
+                    error = %format!("{error:#}"),
+                    "failed to persist the automation run outcome"
+                );
+                false
+            }
+        };
+        if persisted {
+            sink.publish(&action.rule_id, run_id, outcome);
         }
-        crate::daemon::lead_caps::feed::automation_run(&action.rule_id, run_id, outcome);
         tracing::info!(
             target: "thegn::automation",
             rule = %action.rule_id,
@@ -511,6 +519,10 @@ impl AdmissionSink for LiveAdmissionSink {
             })
             .await?
         })
+    }
+
+    fn publish(&self, rule_id: &str, run_id: i64, outcome: &'static str) {
+        crate::daemon::lead_caps::feed::automation_run(rule_id, run_id, outcome);
     }
 }
 
@@ -666,7 +678,7 @@ pub(crate) fn refuse_over_budget(
     Ok(kept)
 }
 
-/// The injected budget policy of [`refuse_over_budget`]: one spawn of a kind
+/// The injected budget policy of `refuse_over_budget`: one spawn of a kind
 /// on top of the usage this event's kept rules already add.
 pub(crate) type BudgetAdmit<'a> = dyn Fn(
         thegn_core::automation_budget::SpawnKind,
@@ -883,18 +895,36 @@ fn spawn_exit_pull_back(boot: &Arc<Config>, worktree: &str, other_live_sessions:
     });
 }
 
-/// The daemon's live session ids, read when the event feed lagged (THE-3415).
+/// Lifecycle state used to reconcile a lagged event feed. Recent exits carry
+/// authoritative facts from the daemon graveyard; an id in neither set may
+/// still be in the launch window and must keep its automation origin.
+#[derive(Clone, Debug, Default)]
+pub struct SessionLifecycle {
+    /// Sessions still present in the daemon's live table.
+    pub live: std::collections::BTreeSet<String>,
+    /// Recent exits retained in the daemon graveyard.
+    pub exited: BTreeMap<String, SessionExitFacts>,
+}
+
+/// Authoritative facts retained for one recently exited session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionExitFacts {
+    /// The PTY child's exit code, if available.
+    pub code: Option<i32>,
+    /// The worktree associated with the session at launch.
+    pub worktree: Option<String>,
+}
+
+/// Asynchronous source of the daemon's session lifecycle state.
 pub type LiveSessions =
-    Arc<dyn Fn() -> BoxFuture<'static, std::collections::BTreeSet<String>> + Send + Sync>;
+    Arc<dyn Fn() -> BoxFuture<'static, SessionLifecycle> + Send + Sync>;
 
 /// The subscriber's view of one session: worktree, error flag, last state.
 type SessionView = (Option<String>, bool, String);
 
-/// How long an automation origin with no session in the live list may stay
-/// before a lag reconcile drops it. The origin is registered before the PTY
-/// is opened and the session inserted, so a session still spawning is absent
-/// from the first live read; the re-check after this grace tells it apart
-/// from one whose exit frame was lost.
+/// How long to wait before retrying lifecycle reads after a lag. Origins are
+/// registered before PTY open, and exits are tombstoned before live-table
+/// removal, so this separates a slow launch from a completed teardown.
 const ORPHAN_ORIGIN_GRACE: Duration = Duration::from_secs(30);
 
 /// How many frames after a lag reconcile a late `SessionExit` for a session
@@ -904,48 +934,50 @@ const ORPHAN_ORIGIN_GRACE: Duration = Duration::from_secs(30);
 /// delivered within the broadcast's capacity (1024) or lost to a new lag.
 const RECONCILED_EXIT_HORIZON: u64 = 4096;
 
-/// What a lag reconcile found: sessions the subscriber tracked that are no
-/// longer live (exit now), and origins of sessions it never saw that are not
-/// live (re-check after [`ORPHAN_ORIGIN_GRACE`]).
+/// Recent exits and sessions whose lifecycle needs another read after the
+/// orphan grace period.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LagReconcile {
-    exited: Vec<String>,
-    unseen_origins: std::collections::BTreeSet<String>,
+    exited: Vec<(String, SessionExitFacts)>,
+    recheck_sessions: std::collections::BTreeSet<String>,
 }
 
 fn reconcile_lagged(
     sessions: &BTreeMap<String, SessionView>,
     origins: &std::collections::BTreeSet<String>,
-    live: &std::collections::BTreeSet<String>,
+    lifecycle: &SessionLifecycle,
 ) -> LagReconcile {
     LagReconcile {
-        exited: sessions
-            .keys()
-            .filter(|session| !live.contains(*session))
-            .cloned()
-            .collect(),
-        unseen_origins: origins
+        exited: lifecycle
+            .exited
             .iter()
-            .filter(|session| !live.contains(*session) && !sessions.contains_key(*session))
+            .map(|(session, facts)| (session.clone(), facts.clone()))
+            .collect(),
+        recheck_sessions: sessions
+            .keys()
+            .chain(origins.iter())
+            .filter(|session| !lifecycle.exited.contains_key(*session))
             .cloned()
             .collect(),
     }
 }
 
-/// One session exit, from its `SessionExit` frame or from a lag reconcile
-/// (`code` then unknown): pull back, release its automation origin and submit
-/// the exit facts.
+/// One session exit, from its frame or authoritative daemon exit record.
 fn on_session_exit(
     boot: &Arc<Config>,
     sessions: &mut BTreeMap<String, SessionView>,
     session: &str,
     code: Option<i32>,
+    fallback_worktree: Option<String>,
 ) {
     use thegn_core::automation::AutomationEventKind;
-    let (worktree, error_was_active, final_state) =
+    let (mut worktree, error_was_active, final_state) =
         sessions
             .remove(session)
             .unwrap_or((None, false, String::new()));
+    if worktree.is_none() {
+        worktree = fallback_worktree;
+    }
     if let Some(wt) = worktree.as_deref() {
         let others = sessions
             .values()
@@ -955,13 +987,10 @@ fn on_session_exit(
     }
     let origin = take_session_origin(session);
     let succeeded = code.unwrap_or(1) == 0;
-    if !((succeeded && final_state == "done") || (!succeeded && error_was_active)) {
+    let order = session_exit_fact_order(code, &final_state, error_was_active);
+    if let Some(kind) = order.first() {
         crate::automation_events::submit_fact(
-            if succeeded {
-                AutomationEventKind::AgentFinished
-            } else {
-                AutomationEventKind::AgentFailed
-            },
+            kind.clone(),
             format!("session:{session}:exit"),
             worktree.clone(),
             Some(format!(
@@ -985,12 +1014,31 @@ fn on_session_exit(
     ));
 }
 
+fn session_exit_fact_order(
+    code: Option<i32>,
+    final_state: &str,
+    error_was_active: bool,
+) -> Vec<thegn_core::automation::AutomationEventKind> {
+    use thegn_core::automation::AutomationEventKind;
+    let succeeded = code.unwrap_or(1) == 0;
+    let mut order = Vec::with_capacity(2);
+    if !((succeeded && final_state == "done") || (!succeeded && error_was_active)) {
+        order.push(if succeeded {
+            AutomationEventKind::AgentFinished
+        } else {
+            AutomationEventKind::AgentFailed
+        });
+    }
+    order.push(AutomationEventKind::SessionExited);
+    order
+}
+
 /// Subscribe once at the daemon service edge. Activity transitions are already
 /// coalesced by `SessionActor`; this adapter never inspects PTY text. When the
 /// bounded broadcast overruns (`Lagged`), the skipped frames may include
-/// session exits, so the subscriber rebuilds its view from `live_sessions`:
-/// tracked sessions and automation origins with no live session are exited
-/// with an unknown code (THE-3415).
+/// session exits, so the subscriber reconciles tracked sessions and recent
+/// daemon exit records, then rechecks sessions whose exit may still be in
+/// progress (THE-3415).
 pub fn subscribe_daemon_events(
     mut rx: tokio::sync::broadcast::Receiver<Arc<thegn_core::control_wire::EventFrame>>,
     cfg: &Config,
@@ -1039,23 +1087,32 @@ pub fn subscribe_daemon_events(
                             // Origins first: one registered after this read
                             // cannot be mistaken for an orphan.
                             let origins = origin_session_ids();
-                            let live = live_sessions().await;
-                            let lag = reconcile_lagged(&sessions, &origins, &live);
+                            let lifecycle = live_sessions().await;
+                            let lag = reconcile_lagged(&sessions, &origins, &lifecycle);
                             tracing::warn!(
                                 target: "thegn::automation",
                                 missed,
                                 exited = lag.exited.len(),
-                                unseen_origins = lag.unseen_origins.len(),
+                                recheck_sessions = lag.recheck_sessions.len(),
                                 "daemon event feed lagged; reconciling sessions from the live list"
                             );
-                            for session in lag.exited {
-                                on_session_exit(&boot, &mut sessions, &session, None);
+                            for (session, facts) in lag.exited {
+                                if reconciled.contains_key(&session) {
+                                    continue;
+                                }
+                                on_session_exit(
+                                    &boot,
+                                    &mut sessions,
+                                    &session,
+                                    facts.code,
+                                    facts.worktree,
+                                );
                                 reconciled.insert(session, position);
                             }
-                            if !lag.unseen_origins.is_empty() {
+                            if !lag.recheck_sessions.is_empty() {
                                 let deadline = tokio::time::Instant::now() + ORPHAN_ORIGIN_GRACE;
                                 let (_, pending) = orphan_check.get_or_insert_with(|| (deadline, Default::default()));
-                                pending.extend(lag.unseen_origins);
+                                pending.extend(lag.recheck_sessions);
                             }
                             continue;
                         }
@@ -1066,6 +1123,9 @@ pub fn subscribe_daemon_events(
                     match frame.as_ref() {
                         EventFrame::Activity { json } => {
                             let Ok(activity) = serde_json::from_str::<SessionActivityEvent>(json) else { continue };
+                            if reconciled.contains_key(&activity.session) {
+                                continue;
+                            }
                             let previous_error = sessions.get(&activity.session).is_some_and(|(_, error, _)| *error);
                             let origin = session_origin(&activity.session);
                             sessions.insert(activity.session.clone(), (activity.worktree.clone(), activity.error_active, activity.state.clone()));
@@ -1096,13 +1156,14 @@ pub fn subscribe_daemon_events(
                         EventFrame::SessionExit { session, code } => {
                             // Already exited by a lag reconcile: the frame
                             // was still in the broadcast when it ran.
-                            if reconciled.remove(session).is_some() {
+                            if reconciled.contains_key(session) {
                                 continue;
                             }
                             if let Some((_, pending)) = orphan_check.as_mut() {
                                 pending.remove(session);
                             }
-                            on_session_exit(&boot, &mut sessions, session, *code);
+                            on_session_exit(&boot, &mut sessions, session, *code, None);
+                            reconciled.insert(session.clone(), position);
                         }
                         _ => {}
                     }
@@ -1112,16 +1173,30 @@ pub fn subscribe_daemon_events(
                 } => {
                     let now = tokio::time::Instant::now();
                     if let Some((_, pending)) = orphan_check.take_if(|(deadline, _)| *deadline <= now) {
-                        let live = live_sessions().await;
+                        let lifecycle = live_sessions().await;
+                        let mut still_unresolved = std::collections::BTreeSet::new();
                         for session in pending {
-                            if live.contains(&session)
+                            if let Some(facts) = lifecycle.exited.get(&session) {
+                                on_session_exit(
+                                    &boot,
+                                    &mut sessions,
+                                    &session,
+                                    facts.code,
+                                    facts.worktree.clone(),
+                                );
+                                reconciled.insert(session, position);
+                            } else if lifecycle.live.contains(&session)
                                 || sessions.contains_key(&session)
-                                || session_origin(&session).is_none()
+                                || session_origin(&session).is_some()
                             {
-                                continue;
+                                still_unresolved.insert(session);
                             }
-                            on_session_exit(&boot, &mut sessions, &session, None);
-                            reconciled.insert(session, position);
+                        }
+                        if !still_unresolved.is_empty() {
+                            orphan_check = Some((
+                                now + ORPHAN_ORIGIN_GRACE,
+                                still_unresolved,
+                            ));
                         }
                     }
                     let due: Vec<(String, String)> = idle_deadlines.iter().filter(|(_, (deadline, _))| *deadline <= now).map(|(key, _)| key.clone()).collect();
@@ -1162,6 +1237,8 @@ pub fn subscribe_daemon_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ORIGIN_TEST_LOCK: Mutex<()> = Mutex::new(());
     use thegn_core::store::{AutomationStore, AutopilotStore, NotificationStore, WorkspaceStore};
 
     fn autopilot_fixture() -> AutomationEvent {
@@ -1741,6 +1818,7 @@ mod tests {
 
     #[test]
     fn live_session_tracking_is_per_rule() {
+        let _origin_guard = ORIGIN_TEST_LOCK.lock().unwrap();
         let origin = |rule: &str| thegn_core::automation::AutomationOrigin {
             root_event_id: "root".into(),
             rule_id: rule.into(),
@@ -1766,7 +1844,7 @@ mod tests {
     }
 
     #[test]
-    fn lag_reconcile_exits_tracked_sessions_missing_from_the_live_list() {
+    fn lag_reconcile_recovers_tombstone_facts_and_untracked_exits() {
         let sessions: BTreeMap<String, SessionView> = [
             (
                 "gone",
@@ -1777,15 +1855,56 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
+        let lifecycle = SessionLifecycle {
+            live: ids(&["live", "unseen-live"]),
+            exited: [
+                (
+                    "gone".into(),
+                    SessionExitFacts {
+                        code: Some(7),
+                        worktree: Some("/wt/a".into()),
+                    },
+                ),
+                (
+                    "untracked-exit".into(),
+                    SessionExitFacts {
+                        code: None,
+                        worktree: Some("/wt/untracked".into()),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
         let lag = reconcile_lagged(
             &sessions,
             &ids(&["gone", "live", "unseen-gone", "unseen-live"]),
-            &ids(&["live", "unseen-live"]),
+            &lifecycle,
         );
-        assert_eq!(lag.exited, vec!["gone".to_string()]);
-        // A tracked session's origin is released by its exit; only untracked
-        // origins wait for the grace re-check.
-        assert_eq!(lag.unseen_origins, ids(&["unseen-gone"]));
+        assert_eq!(lag.exited[0].0, "gone");
+        assert_eq!(lag.exited[0].1.code, Some(7));
+        assert_eq!(lag.exited[0].1.worktree.as_deref(), Some("/wt/a"));
+        assert_eq!(lag.exited[1].0, "untracked-exit");
+        assert_eq!(
+            session_exit_fact_order(Some(0), "busy", false),
+            vec![
+                thegn_core::automation::AutomationEventKind::AgentFinished,
+                thegn_core::automation::AutomationEventKind::SessionExited,
+            ],
+            "retained exits publish the agent result before session_exited"
+        );
+        assert_eq!(
+            session_exit_fact_order(Some(9), "busy", false),
+            vec![
+                thegn_core::automation::AutomationEventKind::AgentFailed,
+                thegn_core::automation::AutomationEventKind::SessionExited,
+            ],
+            "a lost failure exit retains its code and failure fact order"
+        );
+        assert_eq!(
+            lag.recheck_sessions,
+            ids(&["live", "unseen-gone", "unseen-live"])
+        );
     }
 
     /// THE-3415: a burst that overruns the daemon event broadcast must not
@@ -1796,6 +1915,7 @@ mod tests {
     async fn lagged_event_feed_drops_origins_of_exited_sessions() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use thegn_core::control_wire::EventFrame;
+        let _origin_guard = ORIGIN_TEST_LOCK.lock().unwrap();
         register_session_origin("lag-exited", test_origin("lag-exited-rule"));
         register_session_origin("lag-live", test_origin("lag-live-rule"));
         register_session_origin("lag-spawning", test_origin("lag-spawning-rule"));
@@ -1806,9 +1926,31 @@ mod tests {
                 let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
                 Box::pin(async move {
                     if first {
-                        ids(&["lag-live"])
+                        SessionLifecycle {
+                            live: ids(&["lag-live"]),
+                            exited: [(
+                                "lag-exited".into(),
+                                SessionExitFacts {
+                                    code: Some(0),
+                                    worktree: Some("/wt/lag".into()),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                        }
                     } else {
-                        ids(&["lag-live", "lag-spawning"])
+                        SessionLifecycle {
+                            live: ids(&["lag-live", "lag-spawning"]),
+                            exited: [(
+                                "lag-exited".into(),
+                                SessionExitFacts {
+                                    code: Some(0),
+                                    worktree: Some("/wt/lag".into()),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                        }
                     }
                 })
             })
@@ -1841,11 +1983,65 @@ mod tests {
         clear_session_origin("lag-spawning");
     }
 
+    /// A lost exit can be reconciled while the actor still occupies the live
+    /// table. Its tombstone appears only after teardown, so the scheduled
+    /// lifecycle re-check must recover it without requiring another lag.
+    #[tokio::test(start_paused = true)]
+    async fn lag_rechecks_a_live_session_after_teardown_without_another_lag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::control_wire::EventFrame;
+        let _origin_guard = ORIGIN_TEST_LOCK.lock().unwrap();
+        register_session_origin("lag-teardown", test_origin("lag-teardown-rule"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live: LiveSessions = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        SessionLifecycle {
+                            live: ids(&["lag-teardown"]),
+                            exited: BTreeMap::new(),
+                        }
+                    } else {
+                        SessionLifecycle {
+                            live: Default::default(),
+                            exited: [(
+                                "lag-teardown".into(),
+                                SessionExitFacts {
+                                    code: Some(0),
+                                    worktree: Some("/wt/teardown".into()),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                        }
+                    }
+                })
+            })
+        };
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        for _ in 0..3 {
+            tx.send(Arc::new(EventFrame::Sessions)).unwrap();
+        }
+        subscribe_daemon_events(rx, &Config::default(), live);
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while rule_has_live_session("lag-teardown-rule") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the post-teardown check clears the origin without another lag");
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        drop(tx);
+    }
+
     #[derive(Default)]
     struct FlakySink {
         executed: Mutex<Vec<i64>>,
         finished: Mutex<Vec<(i64, &'static str)>>,
         notified: Mutex<Vec<i64>>,
+        published: Mutex<Vec<(i64, &'static str)>>,
     }
 
     impl AdmissionSink for FlakySink {
@@ -1881,6 +2077,10 @@ mod tests {
                 anyhow::ensure!(run_id != 2, "database is locked");
                 Ok(())
             })
+        }
+
+        fn publish(&self, _rule_id: &str, run_id: i64, outcome: &'static str) {
+            self.published.lock().unwrap().push((run_id, outcome));
         }
     }
 
@@ -1921,6 +2121,11 @@ mod tests {
             vec![(1, "failed"), (2, "failed"), (3, "failed")]
         );
         assert_eq!(*sink.notified.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            *sink.published.lock().unwrap(),
+            vec![(2, "failed"), (3, "failed")],
+            "failed terminal writes are not announced as persisted outcomes"
+        );
     }
 
     /// THE-3415: an event refused because the runtime has exited is audited

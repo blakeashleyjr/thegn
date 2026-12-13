@@ -68,32 +68,36 @@ origin-tagged `automation_failed` notification.
 
 - **WHEN** a producer submits beyond the bounded runtime queue
 - **THEN** it continues without waiting and a `queue_overflow` audit outcome is
-  persisted best-effort
+  attempted best-effort; persistence errors are logged by the audit worker,
+  while failure to start that worker may leave no terminal audit row
 
 #### Scenario: A dead runtime is audited distinctly
 
 - **WHEN** a producer submits after the automation runtime thread has exited
   (the queue is closed)
 - **THEN** it continues without waiting, logs at error level, and persists a
-  `dropped` audit with skip reason `runtime_closed` (not `queue_overflow`)
+  best-effort `dropped` audit with skip reason `runtime_closed` (not
+  `queue_overflow`); the audit may be absent if its worker cannot start, and
+  persistence errors are logged by the worker
 
 #### Scenario: One persistence failure does not abandon an event's plans
 
 - **WHEN** an event admits several planned actions and writing one action's
   terminal audit row or inbox notification fails
 - **THEN** the failure is logged and every remaining planned action still
-  executes and is finished; an action that cannot run to an outcome is
-  finished `failed`, never left `started`
+  executes; an action that cannot run to an outcome is finished `failed`; if
+  writing a terminal row itself fails, the stored row may remain `started`,
+  and its Lead feed notice is withheld
 
 #### Scenario: A lagged daemon event feed is reconciled
 
 - **WHEN** the daemon event broadcast overruns and the automation subscriber
   skips frames
-- **THEN** it reads the live session list, exits every tracked session that
-  is no longer live (submitting its exit facts with an unknown code and
-  releasing its automation origin), and after a grace re-check drops the
-  origins of untracked sessions that are still not live, so a lost
-  `SessionExit` cannot keep a rule `skipped_live`
+- **THEN** it reads the live session list and recent daemon exit records,
+  recovers exit facts (including exit code and worktree) for retained exits,
+  and releases their automation origins; origins absent from both sources
+  remain protected as possibly starting sessions, including through the grace
+  re-check, until a later exit record or launch failure resolves them
 
 ### Requirement: Current inspection and pure-test surfaces are cataloged
 
