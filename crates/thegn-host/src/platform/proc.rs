@@ -154,12 +154,22 @@ fn stat_ppid(pid: u32) -> Option<u32> {
 /// trailing entries. `None` when unreadable or empty (e.g. a kernel thread).
 #[cfg(target_os = "linux")]
 pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let argv: Vec<String> = raw
+    parse_cmdline(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+}
+
+/// Split a `/proc/<pid>/cmdline` blob into argv. Interior empty arguments are
+/// real argv entries (`grep "" file`) and are kept, so a relaunch reproduces
+/// the original command; only the trailing empties left by the final NUL (or
+/// by `setproctitle` NUL padding) are dropped.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cmdline(raw: &[u8]) -> Option<Vec<String>> {
+    let mut argv: Vec<String> = raw
         .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
+    while argv.last().is_some_and(String::is_empty) {
+        argv.pop();
+    }
     (!argv.is_empty()).then_some(argv)
 }
 
@@ -484,14 +494,19 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let start = rest.iter().position(|&b| b != 0)?;
     let rest = &rest[start..];
 
-    let argv: Vec<String> = rest
-        .split(|&b| b == 0)
+    let mut pieces: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
+    // The last piece is whatever follows the final NUL: empty for a complete
+    // blob, a cut-off fragment for a truncated one. Never a whole argument.
+    pieces.pop();
+    // Only NUL-terminated strings count. Interior empty arguments are real argv
+    // entries (`grep "" file`) and are kept, so a relaunch reproduces the
+    // command. A truncated blob can yield fewer entries than argc promised;
+    // take what is there rather than dropping the whole answer.
+    let argv: Vec<String> = pieces
+        .into_iter()
         .take(argc)
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
-    // A truncated blob can yield fewer entries than argc promised; take what is
-    // there rather than dropping the whole answer.
-    let argv: Vec<String> = argv.into_iter().filter(|s| !s.is_empty()).collect();
     (!argv.is_empty()).then_some(argv)
 }
 
@@ -682,6 +697,38 @@ mod tests {
             parse_procargs2(&b),
             Some(vec!["sh".to_string(), "-c".to_string()])
         );
+    }
+
+    #[test]
+    fn procargs2_keeps_interior_empty_arguments() {
+        // `grep "" file`: dropping the empty pattern would relaunch `grep file`,
+        // which reads stdin instead of matching every line of `file`.
+        let b = blob(3, "/usr/bin/grep", 3, &["grep", "", "file"], &["HOME=/h"]);
+        assert_eq!(
+            parse_procargs2(&b),
+            Some(vec!["grep".to_string(), String::new(), "file".to_string()])
+        );
+        // A genuine trailing empty argument is inside argc, so it stays too.
+        let b = blob(3, "/usr/bin/printf", 0, &["printf", "x", ""], &["HOME=/h"]);
+        assert_eq!(
+            parse_procargs2(&b),
+            Some(vec!["printf".to_string(), "x".to_string(), String::new()])
+        );
+    }
+
+    #[test]
+    fn cmdline_keeps_interior_empty_arguments_and_drops_trailing_padding() {
+        assert_eq!(
+            parse_cmdline(b"grep\0\0file\0"),
+            Some(vec!["grep".to_string(), String::new(), "file".to_string()])
+        );
+        // setproctitle-style NUL padding after the last argument is not argv.
+        assert_eq!(
+            parse_cmdline(b"nginx: worker\0\0\0\0"),
+            Some(vec!["nginx: worker".to_string()])
+        );
+        assert_eq!(parse_cmdline(b""), None);
+        assert_eq!(parse_cmdline(b"\0\0"), None);
     }
 
     #[test]
