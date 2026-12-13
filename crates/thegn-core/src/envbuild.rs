@@ -115,7 +115,7 @@ fn effective_provider_id_with_hash_len(
     repo: Option<&str>,
     hash_len: usize,
 ) -> ProviderId {
-    let base = worktree
+    let mut base = worktree
         .file_name()
         .map(|n| util::slugify(&n.to_string_lossy()))
         .unwrap_or_default();
@@ -125,6 +125,11 @@ fn effective_provider_id_with_hash_len(
     // A non-UTF-8 path hashes its raw bytes, so paths that differ only in
     // invalid bytes do not collapse onto one lossy rendering (and one sandbox).
     let hash = util::path_short_hash(worktree, hash_len);
+    // The basename is lossy too. Preserve UTF-8 IDs while distinguishing
+    // native paths whose basename contains invalid bytes.
+    if worktree.to_str().is_none() {
+        base = format!("{base}-{hash}");
+    }
     // `{slug}` is readable, hence lossy; a non-UTF-8 path carries the raw-byte
     // hash too so the slug stays unique. UTF-8 paths are unchanged.
     let path_slug = match worktree.to_str() {

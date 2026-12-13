@@ -2445,7 +2445,28 @@ fn connect_worktree_bridge(
                 return;
             }
         };
-        let env = cfg.resolve_env(&repo_root, &loc, &wt, &selection);
+        let mut env = cfg.resolve_env(&repo_root, &loc, &wt, &selection);
+        if let thegn_core::placement::Placement::Provider(placement) = &mut env.placement {
+            let repo_name = repo_root.file_name().and_then(|name| name.to_str());
+            match crate::provider_factory::provider_sandbox_name_for_path(
+                &cfg,
+                &wt,
+                repo_name,
+                &env.name,
+                &placement.id,
+            ) {
+                Ok(id) => placement.id = id,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thegn::bridge",
+                        worktree = %wt.display(),
+                        error = %format!("{error:#}"),
+                        "resident bridge connect skipped because provider identity resolution failed"
+                    );
+                    return;
+                }
+            }
+        }
         let host_cache_port = cfg
             .env
             .get(&env.name)

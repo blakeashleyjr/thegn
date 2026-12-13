@@ -524,9 +524,12 @@ fn identity_outcome(run: thegn_proc::Run) -> (Result<Vec<u8>, String>, bool) {
     (result, withhold)
 }
 
+/// Why a native path could not be captured within a caller's byte bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NativePathError {
+pub enum NativePathError {
+    /// The native path representation exceeds the requested bound.
     TooLong,
+    /// This platform has no supported native byte representation.
     #[allow(
         dead_code,
         reason = "constructed only on targets that are neither unix nor windows"
@@ -537,7 +540,7 @@ pub(crate) enum NativePathError {
 /// Capture the platform representation only after checking its borrowed size.
 /// This keeps a hostile path from forcing an allocation before the identity
 /// bound has been established.
-pub(crate) fn native_path_bytes_bounded(
+pub fn native_path_bytes_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, NativePathError> {
@@ -662,18 +665,19 @@ pub fn short_hash(s: &str, len: usize) -> String {
 }
 
 /// [`short_hash`] of a path. A UTF-8 path hashes exactly as its string does, so
-/// existing digests are unchanged. A path that is not UTF-8 hashes its raw
-/// encoded bytes behind a NUL prefix instead of its lossy rendering: two such
+/// existing digests are unchanged. A path that is not UTF-8 hashes its native
+/// bytes behind a NUL prefix instead of its lossy rendering: two such
 /// paths that differ only in invalid bytes stay distinct, and the prefix keeps
 /// the input from matching any UTF-8 path (a real path never contains NUL).
 pub fn path_short_hash(path: &Path, len: usize) -> String {
     match path.to_str() {
         Some(text) => short_hash(text, len),
         None => {
-            let raw = path.as_os_str().as_encoded_bytes();
+            let raw = native_path_bytes_bounded(path, 1024 * 1024)
+                .unwrap_or_else(|_| path.as_os_str().as_encoded_bytes().to_vec());
             let mut input = Vec::with_capacity(raw.len() + 1);
             input.push(0);
-            input.extend_from_slice(raw);
+            input.extend_from_slice(&raw);
             short_hash_bytes(&input, len)
         }
     }
@@ -2267,12 +2271,22 @@ mod tests {
         let lossy = Path::new("/w/\u{FFFD}/main");
         assert_ne!(path_short_hash(a, 12), path_short_hash(b, 12));
         assert_ne!(path_short_hash(a, 12), path_short_hash(lossy, 12));
-        for template in ["", "{hash}", "{slug}", "{repo}-{slug}"] {
+        for template in [
+            "",
+            "{hash}",
+            "{slug}",
+            "{repo}-{slug}",
+            "{worktree}",
+            "{repo}-{worktree}",
+        ] {
             let ia = crate::envbuild::effective_provider_id(template, a, Some("repo"));
             let ib = crate::envbuild::effective_provider_id(template, b, Some("repo"));
             let il = crate::envbuild::effective_provider_id(template, lossy, Some("repo"));
             assert_ne!(ia, ib, "template {template:?}");
             assert_ne!(ia, il, "template {template:?}");
+            let legacy_a = crate::envbuild::legacy_effective_provider_id(template, a, Some("repo"));
+            let legacy_b = crate::envbuild::legacy_effective_provider_id(template, b, Some("repo"));
+            assert_ne!(legacy_a, legacy_b, "legacy template {template:?}");
         }
         // A UTF-8 path keeps its exact pre-fix digest, so live sandboxes keep
         // their ids.
