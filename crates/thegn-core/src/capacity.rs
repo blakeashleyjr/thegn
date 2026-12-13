@@ -214,9 +214,13 @@ impl HostCapacity {
     pub fn ceilings(&self) -> Option<(u64, u64)> {
         let spec = self.spec?;
         let pct = |p: u32| if p == 0 { 100 } else { p } as u64;
+        let scaled = |value: u64, percentage: u64| {
+            ((u128::from(value) * u128::from(percentage)) / 100)
+                .min(u128::from(u64::MAX)) as u64
+        };
         Some((
-            u64::from(spec.cpu_milli) * pct(self.overcommit_cpu_pct) / 100,
-            spec.mem_mb * pct(self.overcommit_mem_pct) / 100,
+            scaled(u64::from(spec.cpu_milli), pct(self.overcommit_cpu_pct)),
+            scaled(spec.mem_mb, pct(self.overcommit_mem_pct)),
         ))
     }
 }
@@ -392,6 +396,12 @@ mod tests {
         let both = cap(Some((2000, 2048)), 150, 150, (0, 0, 0));
         assert!(fits(&both, &req(3000, 3072)));
         assert!(!fits(&both, &req(3001, 3072)));
+    }
+
+    #[test]
+    fn saturated_memory_spec_has_a_saturated_ceiling() {
+        let cap = cap(Some((4000, i64::MAX as u64)), 100, 100, (0, 0, 0));
+        assert_eq!(cap.ceilings(), Some((4000, i64::MAX as u64)));
     }
 
     #[test]

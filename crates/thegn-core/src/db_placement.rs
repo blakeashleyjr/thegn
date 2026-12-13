@@ -250,6 +250,9 @@ impl PlacementStore for Db {
         ceilings: (u64, u64),
         now: i64,
     ) -> Result<ReserveOutcome> {
+        if i64::try_from(t.req.mem_floor_mb).is_err() {
+            return Ok(ReserveOutcome::NoCapacity);
+        }
         // A released husk under the same sandbox name never blocks a re-reserve.
         self.conn().execute(
             "DELETE FROM host_tenancy WHERE sandbox=?1 AND state='released'",
@@ -284,7 +287,7 @@ impl PlacementStore for Db {
                 t.req.cpu_floor_milli as i64,
                 sql_u64(t.req.mem_floor_mb),
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(sql_u64),
+                t.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
                 sql_u64(ceilings.0),
                 sql_u64(ceilings.1),
@@ -314,6 +317,11 @@ impl PlacementStore for Db {
     }
 
     fn tenancy_force(&self, t: &TenancyRow, now: i64) -> Result<()> {
+        if i64::try_from(t.req.mem_floor_mb).is_err() {
+            return Err(anyhow::anyhow!(
+                "memory floor exceeds SQLite's signed INTEGER range"
+            ));
+        }
         self.conn().execute(
             "INSERT OR REPLACE INTO host_tenancy
                (sandbox, host_id, worktree, zone, mode, cpu_floor_milli, mem_floor_mb,
@@ -328,7 +336,7 @@ impl PlacementStore for Db {
                 t.req.cpu_floor_milli as i64,
                 sql_u64(t.req.mem_floor_mb),
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(sql_u64),
+                t.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
             ],
         )?;
@@ -556,6 +564,7 @@ impl PlacementStore for Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capacity::HostCapacity;
 
     fn db() -> Db {
         Db::open_memory().unwrap()
@@ -653,15 +662,81 @@ mod tests {
         db.capacity_put(&cap_row(&host, 4000, u64::MAX)).unwrap();
         let got = db.capacity_get(&host).unwrap().unwrap();
         assert_eq!(got.spec.unwrap().mem_mb, i64::MAX as u64);
+        let spec = got.spec.unwrap();
+        let cap = HostCapacity {
+            ownership: got.ownership,
+            spec: Some(spec),
+            overcommit_cpu_pct: 100,
+            overcommit_mem_pct: 100,
+            reserved: ReservedTotals::default(),
+            measured: None,
+        };
+        let ceilings = cap.ceilings().unwrap();
+        assert_eq!(ceilings.1, i64::MAX as u64);
         // A saturated ceiling used to bind negative, refusing every reserve.
         assert_eq!(
             db.tenancy_reserve(
                 &ten("a", &host, "", TenancyMode::Packed, 1000, 2048),
-                (u64::MAX, u64::MAX),
+                ceilings,
                 1
             )
             .unwrap(),
             ReserveOutcome::Reserved
+        );
+    }
+
+    #[test]
+    fn oversized_memory_floors_are_rejected_without_breaking_accounting() {
+        let db = db();
+        let host = HostId::named("box");
+        let too_large = i64::MAX as u64 + 1;
+        assert_eq!(
+            db.tenancy_reserve(
+                &ten("too-large", &host, "", TenancyMode::Packed, 1, too_large),
+                (u64::MAX, i64::MAX as u64),
+                1
+            )
+            .unwrap(),
+            ReserveOutcome::NoCapacity
+        );
+        assert_eq!(
+            db.tenancy_reserve(
+                &ten("normal", &host, "", TenancyMode::Packed, 1, 1),
+                (u64::MAX, i64::MAX as u64),
+                2
+            )
+            .unwrap(),
+            ReserveOutcome::Reserved
+        );
+        assert_eq!(db.reserved_totals(&host).unwrap().mem_mb, 1);
+
+        assert!(db
+            .tenancy_force(
+                &ten("forced-too-large", &host, "", TenancyMode::Pinned, 1, u64::MAX),
+                3
+            )
+            .is_err());
+        assert_eq!(db.reserved_totals(&host).unwrap().mem_mb, 1);
+    }
+
+    #[test]
+    fn oversized_optional_memory_ceiling_round_trips() {
+        let db = db();
+        let host = HostId::named("box");
+        let mut reserved = ten("limited", &host, "", TenancyMode::Packed, 1, 1);
+        reserved.req.mem_ceiling_mb = Some(u64::MAX);
+        db.tenancy_reserve(&reserved, (10, 10), 1).unwrap();
+        assert_eq!(
+            db.tenancy_for("limited").unwrap().unwrap().req.mem_ceiling_mb,
+            Some(u64::MAX)
+        );
+
+        let mut forced = ten("pinned", &host, "", TenancyMode::Pinned, 1, 1);
+        forced.req.mem_ceiling_mb = Some(u64::MAX);
+        db.tenancy_force(&forced, 2).unwrap();
+        assert_eq!(
+            db.tenancy_for("pinned").unwrap().unwrap().req.mem_ceiling_mb,
+            Some(u64::MAX)
         );
     }
 

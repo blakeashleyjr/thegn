@@ -56,6 +56,14 @@ whose driver dies MUST be swept after a TTL.
 - **THEN** exactly one reservation succeeds and the other walks its ranked
   alternates (or provisions/queues per policy)
 
+#### Scenario: Saturated SQLite ceiling permits a representable request
+
+- **WHEN** a host spec or computed ceiling exceeds SQLite's signed integer
+  range and is persisted as a saturated ceiling of `i64::MAX`
+- **THEN** the reservation guard treats that ceiling as `i64::MAX` and admits
+  a normal request whose floor fits, while refusing memory floors that exceed
+  the representable range
+
 ### Requirement: Hosts with unknown specs never pack
 
 thegn SHALL treat a host without an authoritative resource spec as
