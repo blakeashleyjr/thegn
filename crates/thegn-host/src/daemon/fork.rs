@@ -717,7 +717,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
-        let (path, _owner) = runtime.block_on(async move {
+        let path = runtime.block_on(async move {
             tokio::spawn(async move {
                 let _ = tx.send(());
             });

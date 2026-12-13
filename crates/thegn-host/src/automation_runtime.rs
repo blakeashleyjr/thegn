@@ -976,7 +976,6 @@ fn on_session_exit(
     code: Option<i32>,
     fallback_worktree: Option<String>,
 ) {
-    use thegn_core::automation::AutomationEventKind;
     let (mut worktree, error_was_active, final_state) =
         sessions
             .remove(session)
@@ -992,7 +991,6 @@ fn on_session_exit(
         spawn_exit_pull_back(boot, wt, others);
     }
     let origin = take_session_origin(session);
-    let succeeded = code.unwrap_or(1) == 0;
     let order = session_exit_fact_order(code, &final_state, error_was_active);
     if let Some(kind) = order.first() {
         crate::automation_events::submit_fact(

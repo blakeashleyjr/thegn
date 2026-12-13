@@ -1828,7 +1828,6 @@ mod tests {
             &branch_of,
             &Config::default(),
             "main",
-            None,
             main.path(),
             &Db::open_memory().unwrap(),
             false,

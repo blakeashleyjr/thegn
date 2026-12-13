@@ -72,7 +72,6 @@ pub fn fresh(boot: &Config) -> Result<Option<Config>, String> {
 /// Blocking I/O: never call on the event loop or a runtime worker.
 pub fn admitted_now() -> Result<Option<Config>, String> {
     if crate::config_startup::store().is_some() {
-        use crate::config_startup::ReloadOutcome;
         let store = crate::config_startup::store().ok_or("configuration store is unavailable")?;
         let admitted = latest_after_reload(store, crate::config_startup::reload())?;
         let mut cfg = admitted.config().clone();
@@ -158,14 +157,21 @@ mod tests {
 
     #[test]
     fn current_config_uses_latest_publication_after_a_successful_reload() {
-        use thegn_core::config::{Config, MapEnv, PathExpansionContext};
+        use thegn_core::config::{Config, EnvSource, PathExpansionContext};
+
+        struct EmptyEnv;
+        impl EnvSource for EmptyEnv {
+            fn get(&self, _key: &str) -> Option<String> {
+                None
+            }
+        }
         use thegn_core::config_admission::{AdmissionInputs, SourceInput, admit};
         use thegn_core::config_admission_store::AdmissionStore;
         use thegn_core::host_definition_snapshot::HostDefinitionsSnapshot;
 
         fn candidate() -> thegn_core::config_admission::AdmittedConfig {
             let body = "branch_prefix = \"a/\"\n";
-            let env = MapEnv::default();
+            let env = EmptyEnv;
             let hosts = HostDefinitionsSnapshot::empty(thegn_core::db::SCHEMA_VERSION);
             let paths = PathExpansionContext::from_home("/home/test".into());
             admit(AdmissionInputs {

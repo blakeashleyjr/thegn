@@ -227,11 +227,22 @@ async fn supervise_tools_run(
     timeout_secs: u64,
     limit: std::time::Duration,
 ) -> Result<serde_json::Value> {
+    let waiter = client.clone();
     let killer = client.clone();
     let (opened, outcome) = launch_then_wait(
         || client.tools_run(&request),
-        |opened| client.wait(&opened.id, serde_json::json!({"kind": "exited"}), None),
-        |opened| killer.kill(&opened.id),
+        |opened| {
+            let id = opened.id.clone();
+            async move {
+                waiter
+                    .wait(&id, serde_json::json!({"kind": "exited"}), None)
+                    .await
+            }
+        },
+        |opened| {
+            let id = opened.id.clone();
+            async move { killer.kill(&id).await }
+        },
         limit,
     )
     .await

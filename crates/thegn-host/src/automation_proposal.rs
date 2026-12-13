@@ -204,7 +204,7 @@ pub(crate) async fn on_approved(
 /// budget, so without this row approving proposals would never count toward
 /// `max_spawns_per_day`. `None` when another answer already settled it.
 fn claim_and_record(db: &Db, row: &ProposalRow, now: i64) -> anyhow::Result<Option<i64>> {
-    use thegn_core::store::{AutomationStore, NewAutomationRun};
+    use thegn_core::store::AutomationStore;
     claim_and_record_with(db, row, now, |db, run| db.start_automation_run(run))
 }
 
@@ -342,6 +342,7 @@ fn describe_row(row: &ProposalRow) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::store::AutomationStore;
 
     const NOW: i64 = 1_000_000;
 

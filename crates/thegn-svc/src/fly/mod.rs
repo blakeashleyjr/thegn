@@ -60,14 +60,15 @@ static LEDGER_IO_THREADS: Mutex<Vec<(String, &'static str, std::thread::ThreadId
     Mutex::new(Vec::new());
 
 #[cfg(test)]
-static CUSTODY_RECORD_PAUSE: Mutex<
-    Option<(
-        String,
-        std::sync::Arc<std::sync::Barrier>,
-        std::sync::Arc<std::sync::Barrier>,
-        std::sync::Arc<std::sync::Barrier>,
-    )>,
-> = Mutex::new(None);
+type CustodyRecordPause = (
+    String,
+    std::sync::Arc<std::sync::Barrier>,
+    std::sync::Arc<std::sync::Barrier>,
+    std::sync::Arc<std::sync::Barrier>,
+);
+
+#[cfg(test)]
+static CUSTODY_RECORD_PAUSE: Mutex<Option<CustodyRecordPause>> = Mutex::new(None);
 
 #[cfg(test)]
 fn note_ledger_io(name: &str, op: &'static str) {

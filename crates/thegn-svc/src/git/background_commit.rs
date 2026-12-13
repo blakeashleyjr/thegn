@@ -898,7 +898,7 @@ mod unix_tests {
             let result = run_with_timeout(
                 &worker_loc,
                 &fixture_env,
-                &["-c", &alias, "hold"],
+                &["-c", alias, "hold"],
                 &message,
                 std::time::Duration::from_secs(2),
             );

@@ -643,7 +643,7 @@ fn valid_oid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        branch_ref_refusal, classify_branch_ref, gate_row, pipeline_merge_admission,
+        branch_ref_refusal, classify_branch_ref, gate_row, observed_branch_ref, pipeline_merge_admission,
         trusted_gate_for, trusted_land_gate, trusted_land_gate_id,
     };
     use crate::integrate::{GateErrorClass, GatePhase, GateVerdict};

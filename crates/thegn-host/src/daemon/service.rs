@@ -13512,7 +13512,7 @@ mod tests {
             .db
             .lock()
             .unwrap()
-            .conn()
+            .conn_for_test()
             .execute_batch(
                 "CREATE TRIGGER reject_session_fork BEFORE INSERT ON session_forks \
                  BEGIN SELECT RAISE(ABORT, 'injected lineage database cause'); END;",
