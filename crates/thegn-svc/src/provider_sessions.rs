@@ -497,7 +497,15 @@ mod tests {
             let provider =
                 SpritesProvider::new(&format!("http://{address}/v1"), "test-token", "test");
             let result = provider.kill_exec_session("test", "gone").await;
-            assert_eq!(result.is_ok(), expected_ok, "status {status}: {result:?}");
+            if expected_ok {
+                assert!(result.is_ok(), "status {status}: {result:?}");
+            } else {
+                let error = result.err().expect("oversized success body must fail");
+                assert!(
+                    error.to_string().contains("exceeds size limit"),
+                    "status {status} returned the wrong error: {error}"
+                );
+            }
             server.abort();
         }
     }

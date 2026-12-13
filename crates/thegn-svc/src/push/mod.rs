@@ -329,11 +329,13 @@ pub(crate) fn transport_error(error: &reqwest::Error) -> PushError {
     }
 }
 
-/// Adapt a legacy [`PushMessage`] to the rendered shape. An empty body falls
-/// back to the title, as `RenderedNotification::new` does: Slack rejects a
-/// section block with empty text (`invalid_blocks`).
-pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> RenderedNotification {
-    let message = if msg.body.is_empty() {
+/// Adapt a legacy [`PushMessage`] to the rendered shape. Slack and Discord
+/// use the title when the body is empty; other providers keep the original
+/// body as their versioned or provider-specific message field.
+pub(crate) fn legacy_rendered(msg: &PushMessage, flavor: MarkdownFlavor) -> RenderedNotification {
+    let message = if msg.body.is_empty()
+        && matches!(flavor, MarkdownFlavor::Slack | MarkdownFlavor::Discord)
+    {
         msg.title.clone()
     } else {
         msg.body.clone()

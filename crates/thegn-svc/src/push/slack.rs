@@ -117,7 +117,10 @@ impl PushProvider for SlackPublisher {
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
-        let notification = legacy_rendered(msg, MarkdownFlavor::Slack);
+        let notification = match legacy_notification(msg) {
+            Ok(notification) => notification,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         Box::pin(async move { self.publish_inner(&notification).await })
     }
 
@@ -139,6 +142,15 @@ impl PushProvider for SlackPublisher {
             .note("markdown: slack")
             .note("dry-run: POST shape ready")
     }
+}
+
+fn legacy_notification(msg: &PushMessage) -> Result<RenderedNotification, PushError> {
+    if msg.title.is_empty() && msg.body.is_empty() {
+        return Err(PushError::Other(
+            "Slack message requires non-empty text".into(),
+        ));
+    }
+    Ok(legacy_rendered(msg, MarkdownFlavor::Slack))
 }
 
 #[cfg(test)]
@@ -171,15 +183,29 @@ mod tests {
             priority: Priority::Notice,
             tags: Vec::new(),
         };
-        let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Slack));
+        let value = payload(&legacy_notification(&msg).unwrap());
         assert_eq!(value["blocks"][0]["text"]["text"], "thegn");
         assert_eq!(value["text"], "thegn");
         let msg = PushMessage {
             body: "real body".into(),
             ..msg
         };
-        let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Slack));
+        let value = payload(&legacy_notification(&msg).unwrap());
         assert_eq!(value["blocks"][0]["text"]["text"], "real body");
+    }
+
+    #[test]
+    fn legacy_publish_rejects_empty_title_and_body_locally() {
+        let msg = PushMessage {
+            title: String::new(),
+            body: String::new(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        assert!(matches!(
+            legacy_notification(&msg),
+            Err(PushError::Other(message)) if message == "Slack message requires non-empty text"
+        ));
     }
 
     #[test]
