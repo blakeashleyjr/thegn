@@ -85,6 +85,9 @@ pub(crate) struct HelperSpec {
     pub stale_max: Duration,
     #[cfg(target_os = "linux")]
     nvml_loader: fn() -> Option<Box<dyn crate::gpu_nvml::NvmlApi>>,
+    /// Watchdog for every `nvmlInit` (cold start and post-suspend re-open).
+    #[cfg(target_os = "linux")]
+    nvml_init_timeout: Duration,
 }
 
 impl Default for HelperSpec {
@@ -104,6 +107,8 @@ impl Default for HelperSpec {
             stale_max: Duration::from_secs(120),
             #[cfg(target_os = "linux")]
             nvml_loader: crate::gpu_nvml::load,
+            #[cfg(target_os = "linux")]
+            nvml_init_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -267,7 +272,8 @@ impl GpuMonitor {
                 #[cfg(not(target_os = "linux"))]
                 let backend = shared.lock().backend;
                 #[cfg(target_os = "linux")]
-                let (probe, nvml, attempted) = run_linux_probe(&spec, backend, nvml, attempted);
+                let (probe, nvml, attempted, retire) =
+                    run_linux_probe(&spec, backend, nvml, attempted);
                 #[cfg(not(target_os = "linux"))]
                 let probe = run_probe(&spec, backend);
                 let mut state = shared.lock();
@@ -277,6 +283,12 @@ impl GpuMonitor {
                     state.nvml_attempted = attempted;
                 }
                 apply(&mut state, &spec, probe);
+                // A hung NVML re-open is retired like a hung cold init: never
+                // re-enter nvmlInit (and leak another blocked thread) again.
+                #[cfg(target_os = "linux")]
+                if retire && state.backend == Backend::Nvml {
+                    state.backend = Backend::Unresolved;
+                }
             });
         if spawned.is_err() {
             let mut st = self.shared.lock();
@@ -305,13 +317,18 @@ impl GpuMonitor {
     }
 }
 
+/// Probe result, the NVML session to cache, whether NVML init was attempted,
+/// and whether a cached `Backend::Nvml` must be retired (its re-open hung).
+#[cfg(target_os = "linux")]
+type LinuxProbe = (Probe, Option<Box<dyn crate::gpu_nvml::NvmlApi>>, bool, bool);
+
 #[cfg(target_os = "linux")]
 fn run_linux_probe(
     spec: &HelperSpec,
     backend: Backend,
     api: Option<Box<dyn crate::gpu_nvml::NvmlApi>>,
     attempted: bool,
-) -> (Probe, Option<Box<dyn crate::gpu_nvml::NvmlApi>>, bool) {
+) -> LinuxProbe {
     static NVML_INIT_ATTEMPTED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     let first_attempt = backend == Backend::Unresolved
@@ -328,7 +345,7 @@ fn run_linux_probe(
         api,
         attempted,
         candidate,
-        Duration::from_secs(5),
+        spec.nvml_init_timeout,
     )
 }
 
@@ -340,60 +357,86 @@ fn run_linux_probe_with_candidate(
     attempted: bool,
     candidate: Option<Box<dyn crate::gpu_nvml::NvmlApi>>,
     init_timeout: Duration,
-) -> (Probe, Option<Box<dyn crate::gpu_nvml::NvmlApi>>, bool) {
+) -> LinuxProbe {
     use crate::gpu_nvml::{InitFailure, init_with_watchdog, read};
 
     if backend == Backend::Nvml {
         if let Some(live_api) = api.as_mut() {
             if let Some(reading) = read(live_api.as_mut()) {
-                return (Probe::Reading(Backend::Nvml, reading), api, attempted);
+                return (
+                    Probe::Reading(Backend::Nvml, reading),
+                    api,
+                    attempted,
+                    false,
+                );
             }
             if let Some(mut retired) = api.take() {
                 retired.shutdown();
             }
-            return (run_probe(spec, Backend::Unresolved), None, attempted);
+            return (run_probe(spec, Backend::Unresolved), None, attempted, false);
         }
         // A runtime-suspended device releases its session above. Re-open it
-        // lazily on the next active probe; the cold init already used watchdog.
-        if let Some(mut api) = (spec.nvml_loader)() {
-            if api.init().is_ok()
-                && let Some(reading) = read(api.as_mut())
-            {
-                return (Probe::Reading(Backend::Nvml, reading), Some(api), attempted);
+        // lazily on the next active probe, under the same watchdog as the
+        // cold init: a hung nvmlInit must not pin `in_flight` forever.
+        if let Some(api) = (spec.nvml_loader)() {
+            match init_with_watchdog(api, init_timeout) {
+                Ok(mut api) => {
+                    if let Some(reading) = read(api.as_mut()) {
+                        return (
+                            Probe::Reading(Backend::Nvml, reading),
+                            Some(api),
+                            attempted,
+                            false,
+                        );
+                    }
+                    api.shutdown();
+                }
+                Err(InitFailure::Timeout) => {
+                    return (run_probe(spec, Backend::Unresolved), None, attempted, true);
+                }
+                Err(InitFailure::Unavailable) => {}
             }
-            api.shutdown();
         }
-        return (run_probe(spec, Backend::Unresolved), None, attempted);
+        return (run_probe(spec, Backend::Unresolved), None, attempted, false);
     }
     if !attempted {
         if let Some(api) = candidate {
             match init_with_watchdog(api, init_timeout) {
                 Ok(mut api) => {
                     if let Some(reading) = read(api.as_mut()) {
-                        return (Probe::Reading(Backend::Nvml, reading), Some(api), true);
+                        return (
+                            Probe::Reading(Backend::Nvml, reading),
+                            Some(api),
+                            true,
+                            false,
+                        );
                     }
                     // NVML started but read nothing: drop the session and classify through discovery,
                     // so a missing nvidia-smi reads as Absent rather than a spawn failure.
                     api.shutdown();
-                    return (run_probe(spec, Backend::Unresolved), None, true);
+                    return (run_probe(spec, Backend::Unresolved), None, true, false);
                 }
                 Err(InitFailure::Timeout | InitFailure::Unavailable) => {
-                    return (run_probe(spec, Backend::Unresolved), None, true);
+                    return (run_probe(spec, Backend::Unresolved), None, true, false);
                 }
             }
         }
-        return (run_probe(spec, Backend::Unresolved), None, true);
+        return (run_probe(spec, Backend::Unresolved), None, true, false);
     }
-    (run_probe(spec, backend), api, attempted)
+    (run_probe(spec, backend), api, attempted, false)
 }
 
+/// True only when every NVIDIA GPU listed under `/proc` is runtime-suspended.
+/// One sleeping card on a multi-GPU box must not stop sampling the busy ones.
 fn nvidia_suspended(spec: &HelperSpec) -> bool {
     let fs = RealFs;
-    fs.list(&spec.nvidia_proc).into_iter().any(|slot| {
-        let status = spec.pci_devices.join(slot).join("power/runtime_status");
-        fs.read_to_string(&status)
-            .is_some_and(|value| value.trim() == "suspended")
-    })
+    let slots = fs.list(&spec.nvidia_proc);
+    !slots.is_empty()
+        && slots.into_iter().all(|slot| {
+            let status = spec.pci_devices.join(slot).join("power/runtime_status");
+            fs.read_to_string(&status)
+                .is_some_and(|value| value.trim() == "suspended")
+        })
 }
 
 fn nvidia_sample(spec: &HelperSpec) -> Probe {
@@ -761,6 +804,8 @@ mod tests {
             stale_max: Duration::from_secs(60),
             #[cfg(target_os = "linux")]
             nvml_loader: || None,
+            #[cfg(target_os = "linux")]
+            nvml_init_timeout: Duration::from_secs(5),
         }
     }
 
@@ -841,7 +886,7 @@ mod tests {
             marker.display()
         );
         let spec = spec_for(d.path(), &body);
-        let (probe, _, attempted) = run_linux_probe_with_candidate(
+        let (probe, _, attempted, _) = run_linux_probe_with_candidate(
             &spec,
             Backend::Nvml,
             Some(Box::new(FakeNvml {
@@ -871,7 +916,7 @@ mod tests {
             marker.display()
         );
         let spec = spec_for(d.path(), &body);
-        let (probe, _, attempted) = run_linux_probe_with_candidate(
+        let (probe, _, attempted, _) = run_linux_probe_with_candidate(
             &spec,
             Backend::Unresolved,
             None,
@@ -895,7 +940,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut spec = spec_for(d.path(), "exit 0\n");
         spec.nvidia = HelperCmd::named("/nonexistent/thegn-nvidia-smi");
-        let (probe, api, attempted) = run_linux_probe_with_candidate(
+        let (probe, api, attempted, _) = run_linux_probe_with_candidate(
             &spec,
             Backend::Unresolved,
             None,
@@ -910,6 +955,92 @@ mod tests {
         assert!(matches!(probe, Probe::Absent { permanent: true }));
         assert!(api.is_none());
         assert!(attempted);
+    }
+
+    #[test]
+    fn one_suspended_nvidia_slot_does_not_stop_sampling_the_others() {
+        let d = tempfile::tempdir().unwrap();
+        let proc = d.path().join("proc-gpus");
+        let pci = d.path().join("pci");
+        for (slot, status) in [
+            ("0000:01:00.0", "suspended\n"),
+            ("0000:02:00.0", "active\n"),
+        ] {
+            std::fs::create_dir_all(proc.join(slot)).unwrap();
+            std::fs::create_dir_all(pci.join(slot).join("power")).unwrap();
+            std::fs::write(pci.join(slot).join("power/runtime_status"), status).unwrap();
+        }
+        let mut spec = spec_for(d.path(), GOOD);
+        spec.nvidia_proc = proc;
+        spec.pci_devices = pci;
+        let monitor = GpuMonitor::with_spec(None, spec);
+        monitor.sample(true);
+        assert_eq!(
+            monitor.probes_started(),
+            1,
+            "the awake GPU is still sampled"
+        );
+        assert!(monitor.wait_idle(Duration::from_secs(10)));
+        assert_eq!(monitor.latest().util_pct, Some(42));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hanging_nvml() -> Option<Box<dyn crate::gpu_nvml::NvmlApi>> {
+        Some(Box::new(FakeNvml {
+            hang: true,
+            no_reading: false,
+            shutdown: None,
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvml_reopen_after_suspend_is_watchdogged_and_falls_back_to_nvidia_smi() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = spec_for(d.path(), GOOD);
+        spec.nvml_loader = hanging_nvml;
+        let started = Instant::now();
+        let (probe, api, attempted, retire) = run_linux_probe_with_candidate(
+            &spec,
+            Backend::Nvml,
+            None,
+            true,
+            None,
+            Duration::from_millis(50),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a hung nvmlInit re-open must not block the probe: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(probe, Probe::Reading(Backend::Nvidia, _)));
+        assert!(api.is_none());
+        assert!(attempted);
+        assert!(retire, "a hung re-open retires the NVML backend");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hung_nvml_reopen_retires_nvml_even_when_nvidia_smi_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let body = "case \"$1\" in --version) echo v;; *) exit 5;; esac\n";
+        let mut spec = spec_for(d.path(), body);
+        spec.nvml_loader = hanging_nvml;
+        spec.nvml_init_timeout = Duration::from_millis(50);
+        let monitor = GpuMonitor::with_spec(None, spec);
+        {
+            let mut state = monitor.shared.lock();
+            state.backend = Backend::Nvml;
+            state.nvml_attempted = true;
+        }
+        monitor.sample(true);
+        // Without the watchdog the probe sits in init() for 2 s.
+        assert!(monitor.wait_idle(Duration::from_secs(1)));
+        assert_eq!(
+            monitor.health(),
+            GpuHealth::Failing(ExecFailure::Status(Some(5)))
+        );
+        assert_eq!(monitor.shared.lock().backend, Backend::Unresolved);
     }
 
     #[cfg(target_os = "linux")]
