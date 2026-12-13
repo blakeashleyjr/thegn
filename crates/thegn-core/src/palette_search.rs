@@ -247,7 +247,8 @@ pub fn rank_action_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(index, hit)| {
-            match_hit(q.text(), hit).map(|score| (index, score, hit.frecency))
+            match_hit(q.text(), hit)
+                .map(|score| (index, score, comparable_frecency(hit.frecency)))
         })
         .collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
@@ -279,7 +280,9 @@ pub fn rank_main_palette_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
         right_strong_action
             .cmp(&left_strong_action)
             .then_with(|| right_score.cmp(left_score))
-            .then_with(|| right.frecency.total_cmp(&left.frecency))
+            .then_with(|| {
+                comparable_frecency(right.frecency).total_cmp(&comparable_frecency(left.frecency))
+            })
     });
     ranked.into_iter().map(|(index, _, _)| index).collect()
 }
@@ -301,11 +304,17 @@ fn sort_hits(hits: &mut [Hit]) {
     hits.sort_by(compare_hits);
 }
 
+fn comparable_frecency(value: f64) -> f64 {
+    if value.is_nan() { 0.0 } else { value }
+}
+
 fn compare_hits(left: &Hit, right: &Hit) -> Ordering {
     right
         .score
         .cmp(&left.score)
-        .then_with(|| right.frecency.total_cmp(&left.frecency))
+        .then_with(|| {
+            comparable_frecency(right.frecency).total_cmp(&comparable_frecency(left.frecency))
+        })
 }
 
 fn match_hit(query: &str, hit: &Hit) -> Option<ScoreClass> {
@@ -586,6 +595,30 @@ mod tests {
             }
         }
         sort_hits(&mut hits);
+    }
+
+    #[test]
+    fn directly_assigned_nan_frecency_compares_like_zero() {
+        let mut nan = Hit::new(Source::Actions, "nan", "Same");
+        let mut zero = Hit::new(Source::Actions, "zero", "Same");
+        nan.frecency = f64::NAN;
+        zero.frecency = 0.0;
+        assert_eq!(compare_hits(&nan, &zero), Ordering::Equal);
+        assert_eq!(compare_hits(&zero, &nan), Ordering::Equal);
+        let query = Query::new("Same");
+        assert_eq!(
+            rank_action_indices(&query, &[nan.clone(), zero.clone()]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            rank_action_indices(&query, &[zero.clone(), nan.clone()]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            rank_main_palette_indices(&query, &[nan.clone(), zero.clone()]),
+            vec![0, 1]
+        );
+        assert_eq!(rank_main_palette_indices(&query, &[zero, nan]), vec![0, 1]);
     }
 
     #[test]

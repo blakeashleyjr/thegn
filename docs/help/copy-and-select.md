@@ -112,7 +112,7 @@ generated-name PNG:
 - a **remote** pane (ssh / provider worktree) has the bytes streamed over the
   worktree's existing ssh control channel into a confined drop dir in your own
   account (`[clipboard] remote_dir`), and the **remote** absolute path is
-  pasted (a relative `remote_dir` is taken from the ssh login directory).
+  pasted (a relative `remote_dir` is taken from the remote worktree directory).
 
 The register paste `"` `+` does the same when the clipboard holds no text —
 text always wins. Old drops are swept on the next paste (`[clipboard]

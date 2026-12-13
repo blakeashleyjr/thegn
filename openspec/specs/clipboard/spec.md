@@ -112,14 +112,16 @@ drop directory. On each image paste, files in the target drop directory older
 than `[clipboard] keep_hours` SHALL be swept (delete confined to the drop
 directory), with no background timer or reaper thread — the 0%-idle contract
 is untouched. The remote drop script SHALL resolve the drop directory to an
-absolute path before printing the dropped file's path, so a relative
-`remote_dir` never yields a pasted path relative to the ssh login directory.
+absolute physical path before printing the dropped file's path, preserving the
+same path traversal used by `mkdir` and `chmod`. Relative `remote_dir` values
+are based at the remote command's working directory, which is the target
+worktree for ssh and provider worktrees.
 
 #### Scenario: A relative remote_dir pastes an absolute path
 
 - **WHEN** `[clipboard] remote_dir` is `paste` and an image is dropped remotely
-- **THEN** the pasted path is the absolute path of `paste` under the ssh
-  login directory
+- **THEN** the pasted path is the absolute path of `paste` under the remote
+  worktree directory
 
 #### Scenario: Stale drops are swept on the next paste
 

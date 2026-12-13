@@ -115,6 +115,19 @@ MUST never report recovery.
   disk unmounted)
 - **THEN** the tab hides and focus moves to a tab that still has content
 
+### Requirement: Temperature display preserves a rounded zero
+
+Temperature values displayed by the monitor SHALL preserve a meaningful zero:
+a value that rounds to zero at the available width SHALL render as zero rather
+than overflow marks, including exactly 0°F. A rounded negative zero SHALL not
+show a misleading minus sign.
+
+#### Scenario: A temperature rounds to zero
+
+- **WHEN** the monitor formats a temperature that rounds to zero at the
+  available display width
+- **THEN** it displays zero without overflow marks or a negative sign
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,
