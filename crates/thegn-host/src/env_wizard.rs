@@ -1,6 +1,6 @@
 //! The "Add environment" wizard (command palette → "New environment…").
 //!
-//! A single-plane modal — mirroring [`crate::terminal_wizard`] — that authors a
+//! A single-plane modal — mirroring `terminal_wizard` — that authors a
 //! `[env.<name>]` for **any** placement: `local`, `ssh`, or a managed cloud
 //! provider (`fly` / `digitalocean` / `hetzner` / `daytona` / `sprites`). The
 //! **kind** is an inline cycle; the fields below it change with the kind:
@@ -9,8 +9,8 @@
 //! - ssh   → host (`user@box:port`)
 //! - local → sandbox backend
 //!
-//! Submit yields a [`cmd::env::CreateArgs`](crate::cmd::env::CreateArgs); the loop
-//! hands it to a blocking worker running [`crate::cmd::env::create_env`], which stores any entered token via
+//! Submit yields a `CreateArgs`; the loop hands it to a blocking worker running
+//! `create_env`, which stores any entered token via
 //! the secret backend and writes the env with `config_write` — the same path as
 //! the `thegn env create` CLI. Pure over its inputs; renders + handles keys on
 //! the event loop (zero idle events).
@@ -166,14 +166,26 @@ pub fn spawn_create(
     refresh_tx: tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
-    drop(tokio::task::spawn_blocking(move || {
-        let status = create_status(*args, crate::cmd::env::create_env);
-        if let Err(error) = refresh_tx.send(crate::hydrate::RefreshKind::PrActionStatus(status)) {
-            tracing::debug!(target: "thegn::env", %error, "env create status consumer is gone");
-        }
+    spawn_create_with(args, refresh_tx, crate::cmd::env::create_env, move || {
         if let Err(error) = waker.wake() {
             tracing::debug!(target: "thegn::env", %error, "env create wake failed");
         }
+    });
+}
+
+/// Worker seam used to verify status delivery without touching config or a keyring.
+fn spawn_create_with(
+    args: Box<CreateArgs>,
+    refresh_tx: tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    create: impl FnOnce(CreateArgs) -> anyhow::Result<()> + Send + 'static,
+    wake: impl FnOnce() + Send + 'static,
+) {
+    drop(tokio::task::spawn_blocking(move || {
+        let status = create_status(*args, create);
+        if let Err(error) = refresh_tx.send(crate::hydrate::RefreshKind::PrActionStatus(status)) {
+            tracing::debug!(target: "thegn::env", %error, "env create status consumer is gone");
+        }
+        wake();
     }));
 }
 
@@ -773,6 +785,40 @@ mod tests {
             create_status(args, |_| Err(anyhow::anyhow!("keyring timed out"))),
             "env create failed: keyring timed out"
         );
+    }
+
+    #[test]
+    fn wizard_worker_failure_refresh_marks_the_idle_statusbar_dirty() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let (refresh_tx, mut refresh_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::hydrate::RefreshKind>();
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+            spawn_create_with(
+                Box::new(CreateArgs {
+                    name: "flaky".into(),
+                    ..Default::default()
+                }),
+                refresh_tx,
+                |_| Err(anyhow::anyhow!("controlled config write failure")),
+                move || {
+                    wake_tx.send(()).expect("wake receiver");
+                },
+            );
+            let refresh = refresh_rx.recv().await.expect("worker status refresh");
+            wake_rx.recv().expect("worker wake pulse");
+            let crate::hydrate::RefreshKind::PrActionStatus(status) = refresh else {
+                panic!("worker emitted an unexpected refresh kind");
+            };
+            let mut model = crate::chrome::FrameModel::default();
+            let mut statusbar_dirty = false;
+            crate::run::apply_pr_action_status(&mut model, &mut statusbar_dirty, status);
+            assert_eq!(model.status, "env create failed: controlled config write failure");
+            assert!(statusbar_dirty, "an idle event loop must repaint the statusbar");
+        });
     }
 
     #[test]

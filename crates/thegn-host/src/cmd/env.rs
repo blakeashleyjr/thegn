@@ -343,7 +343,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     }
 }
 
-/// Args for [`create_env`] (grouped so the dispatch arm stays flat). Also the
+/// Args for `create_env` (grouped so the dispatch arm stays flat). Also the
 /// payload the TUI "Add environment" wizard builds, so both paths share the write.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct CreateArgs {
@@ -373,13 +373,22 @@ pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
     create_env_with(a, crate::secret::store, crate::secret::forget)
 }
 
-/// [`create_env`] with the secret backend's `store`/`forget` passed in.
+/// `create_env` with the secret backend's `store`/`forget` passed in.
 fn create_env_with(
     a: CreateArgs,
     store: impl FnOnce(&str, &str) -> Result<String>,
     forget: impl FnOnce(&str),
 ) -> Result<()> {
-    use thegn_core::config_write::{EnvSpec, env_in_file, upsert_env};
+    create_env_with_ops(a, store, forget, thegn_core::config_write::upsert_env)
+}
+
+fn create_env_with_ops(
+    a: CreateArgs,
+    store: impl FnOnce(&str, &str) -> Result<String>,
+    forget: impl FnOnce(&str),
+    upsert: impl FnOnce(&Path, &thegn_core::config_write::EnvSpec) -> Result<()>,
+) -> Result<()> {
+    use thegn_core::config_write::{EnvSpec, env_in_file};
     let kind = a.provider.trim().to_lowercase();
     let placement = match kind.as_str() {
         "local" => "local",
@@ -405,17 +414,27 @@ fn create_env_with(
 
     let path = Config::path();
     // Resolve the token source into a SecretRef (only for provider kinds).
-    // `existed`: whether `[env.<name>]` was already in the config before a
-    // token is stored, read first so an unreadable or invalid config fails
-    // before anything reaches the secret backend (THE-3295).
-    let mut stored_new_token = false;
+    // Give each create attempt its own secret account. Config may refer to
+    // `keyring:<env-name>` from other fields, and concurrent creates may
+    // publish references after any preflight check. A unique account makes
+    // rollback safe: only this attempt's credential is ever forgotten.
+    let mut stored_token_account = None;
     let api_key_env = if placement == "provider" {
         match (&a.token, &a.token_env, &a.token_file) {
             (Some(t), _, _) => {
-                let existed = env_in_file(&path, &a.name)?;
-                let secret_ref =
-                    store(&a.name, t).map_err(|e| anyhow::anyhow!("store token: {e}"))?;
-                stored_new_token = !existed;
+                // Reject a known-invalid config before touching the secret
+                // backend. This preflight is not used to decide ownership.
+                if env_in_file(&path, &a.name)? {
+                    tracing::debug!(
+                        target: "thegn::env",
+                        env = %a.name,
+                        "updating an existing env token"
+                    );
+                }
+                let account = create_attempt_secret_account();
+                let secret_ref = store(&account, t)
+                    .map_err(|e| anyhow::anyhow!("store token: {e}"))?;
+                stored_token_account = Some(account);
                 Some(secret_ref)
             }
             (_, Some(v), _) => Some(format!(
@@ -450,18 +469,28 @@ fn create_env_with(
         ssh_host: a.ssh_host,
         sandbox_backend: a.sandbox,
     };
-    if let Err(error) = upsert_env(&path, &spec) {
-        // A token stored for a new env is referenced only by this entry:
-        // forget it so it is not orphaned. An existing entry already refers to
-        // the account, so its (now replaced) token stays in place.
-        if stored_new_token {
-            forget(&a.name);
+    if let Err(error) = upsert(&path, &spec) {
+        // A failed rewrite can leave config pointing elsewhere, so forget the
+        // credential written by this attempt regardless of the old config.
+        if let Some(account) = stored_token_account {
+            forget(&account);
         }
         return Err(error);
     }
     outln!("created env '{}' ({kind}) in {}", a.name, path.display());
     outln!("  bind it: thegn env set {} [--worktree <path>]", a.name);
     Ok(())
+}
+
+/// Unique logical secret account for one `env create --token` attempt.
+fn create_attempt_secret_account() -> String {
+    static NEXT_ATTEMPT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let sequence = NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("thegn-env-create-{}-{nonce}-{sequence}", std::process::id())
 }
 
 /// A trimmed `--token-env` / `--token-file` value; an empty one would record
@@ -2404,6 +2433,26 @@ fn set(
     workspace: bool,
     yes: bool,
 ) -> Result<()> {
+    set_with_sinks(
+        cfg,
+        name,
+        worktree,
+        workspace,
+        yes,
+        crate::provider_git::pull_before_destroy,
+        msg::warn,
+    )
+}
+
+fn set_with_sinks(
+    cfg: &Config,
+    name: &str,
+    worktree: Option<String>,
+    workspace: bool,
+    yes: bool,
+    mut pull: impl FnMut(&Config, &str) -> Result<crate::provider_git::BeforeDestroy>,
+    mut notice: impl FnMut(&str),
+) -> Result<()> {
     if !name.is_empty() {
         thegn_core::identity::validate_path_identity_name(name, "execution env name", false)
             .map_err(anyhow::Error::new)?;
@@ -2476,7 +2525,7 @@ fn set(
         if let Some(crate::provider_git::OfflineBinding::Bound { sandbox }) = old.as_ref()
             && switched
         {
-            match crate::provider_git::pull_before_destroy(cfg, &wt) {
+            match pull(cfg, &wt) {
                 Ok(crate::provider_git::BeforeDestroy::Pulled {
                     report: Some(report),
                     sandbox_dirty,
@@ -2484,7 +2533,7 @@ fn set(
                     outln!("pulled {}: {}", report.branch, report.summary());
                     if let Some(dirty) = sandbox_dirty.filter(|dirty| *dirty > 0) {
                         left_work = true;
-                        msg::warn(&format!(
+                        notice(&format!(
                             "sandbox {sandbox}: {dirty} uncommitted or untracked path(s) stay in the sandbox"
                         ));
                     } else if sandbox_dirty.is_none() {
@@ -2493,7 +2542,7 @@ fn set(
                 }
                 Err(error) => {
                     left_work = true;
-                    msg::warn(&format!(
+                    notice(&format!(
                         "could not pull sandbox {sandbox} before switching ({error:#}); it is kept with any commits not pulled — switch back and run `thegn env pull`, or `thegn env down`"
                     ));
                 }
@@ -2512,11 +2561,11 @@ fn set(
                 .map(|old_env| old_env.name.as_str())
                 .unwrap_or(name);
             if left_work {
-                msg::warn(&format!(
+                notice(&format!(
                     "the previous provider sandbox {sandbox} is still running and may hold work that was not pulled; switch back (`thegn env set {old_name} --worktree {wt}`) and run `thegn env down --worktree {wt}`, which pulls first"
                 ));
             } else {
-                msg::warn(&format!(
+                notice(&format!(
                     "the previous provider sandbox {sandbox} is still running; destroy it with `thegn env deprovision --env {old_name} {sandbox}`"
                 ));
             }
@@ -4469,6 +4518,7 @@ mod hunt_host_26_tests {
     use std::cell::{Cell, RefCell};
     use thegn_core::config::{EnvConfig, PlacementMode};
     use thegn_core::placement::{Placement, ProviderPlacement, SshPlacement, TransportKind};
+    use thegn_core::store::WorkspaceStore;
 
     fn env_with(name: &str, placement: Placement) -> thegn_core::env::Environment {
         thegn_core::env::Environment {
@@ -4536,6 +4586,74 @@ mod hunt_host_26_tests {
         assert!(!switches("", Some("cloud"), Some("cloud")));
         // Re-selecting the env it already has is not a switch either.
         assert!(!switches("cloud", Some("cloud"), None));
+    }
+
+    #[test]
+    fn production_clear_uses_workspace_selection_and_skips_sandbox_side_effects() {
+        let _state = crate::testenv::IsolatedState::new();
+        let root = tempfile::tempdir().expect("temporary repository");
+        let root_s = root.path().to_string_lossy().into_owned();
+        let output = thegn_core::util::git_cmd(root.path())
+            .args(["init", "-q", "-b", "main"])
+            .output()
+            .expect("initialize repository");
+        assert!(output.status.success(), "git init failed");
+
+        let db = Db::open().expect("isolated db");
+        db.put_worktree(
+            "repo/env",
+            &root_s,
+            &root_s,
+            "main",
+            Some(&GitLoc::provider_db_string(
+                &["sprite".into(), "exec".into()],
+                "/workspace",
+            )),
+            None,
+        )
+        .expect("register worktree");
+        db.put_workspace(&root_s, "repo", "repo")
+            .expect("register workspace");
+        db.set_worktree_env(&root_s, "sprites")
+            .expect("pin worktree env");
+        db.set_workspace_env(&root_s, "sprites")
+            .expect("select workspace env");
+
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "sprites".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "sprites".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let pulls = Cell::new(0);
+        let notices = Cell::new(0);
+        set_with_sinks(
+            &cfg,
+            "",
+            Some(root_s.clone()),
+            false,
+            true,
+            |_, _| {
+                pulls.set(pulls.get() + 1);
+                Ok(crate::provider_git::BeforeDestroy::NotBound)
+            },
+            |_| notices.set(notices.get() + 1),
+        )
+        .expect("clear succeeds");
+
+        assert_eq!(db.worktree_env(&root_s).expect("read pin"), None);
+        assert_eq!(pulls.get(), 0, "same resolved env must not pull");
+        assert_eq!(
+            notices.get(),
+            0,
+            "same resolved env must not advise teardown"
+        );
     }
 
     #[test]
@@ -4667,44 +4785,106 @@ mod hunt_host_26_tests {
         let _state = crate::testenv::IsolatedState::new();
         let path = Config::path();
         let forgotten = RefCell::new(Vec::new());
+        let stored_account = RefCell::new(None);
+        let credentials = RefCell::new(std::collections::HashSet::from(["fl".to_string()]));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[issues.shared]\napi_key = \"keyring:fl\"\n").unwrap();
         // The config is valid when checked, then breaks before the write (a
-        // concurrent edit): the stored token must not be left orphaned.
+        // concurrent edit): only this attempt's token is removed. The `fl`
+        // account remains available to its unrelated config reference.
         let result = create_env_with(
             token_args("fl"),
-            |name, _| {
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            |account, _| {
+                *stored_account.borrow_mut() = Some(account.to_string());
+                credentials.borrow_mut().insert(account.to_string());
                 std::fs::write(&path, "not = [valid toml").unwrap();
-                Ok(format!("keyring:{name}"))
+                Ok(format!("keyring:{account}"))
             },
-            |name| forgotten.borrow_mut().push(name.to_string()),
+            |name| {
+                credentials.borrow_mut().remove(name);
+                forgotten.borrow_mut().push(name.to_string());
+            },
         );
         assert!(result.is_err());
-        assert_eq!(*forgotten.borrow(), vec!["fl".to_string()]);
+        let stored_account = stored_account.borrow().clone().unwrap();
+        assert_ne!(stored_account, "fl");
+        assert_eq!(*forgotten.borrow(), vec![stored_account]);
+        assert!(credentials.borrow().contains("fl"));
     }
 
     #[test]
-    fn a_failed_rewrite_of_an_existing_env_keeps_its_token() {
+    fn a_failed_rewrite_with_an_external_token_ref_forgets_only_its_attempt_token() {
         let _state = crate::testenv::IsolatedState::new();
         let path = Config::path();
-        create_env_with(
-            token_args("fl"),
-            |name, _| Ok(format!("keyring:{name}")),
-            |_| panic!("a successful create forgets nothing"),
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[env.fl]\n\
+             placement = \"provider\"\n\
+             [env.fl.provider]\n\
+             api_key_env = \"env:FLY_TOKEN\"\n",
         )
-        .expect("create");
-        let forgotten = Cell::new(false);
-        let result = create_env_with(
+        .unwrap();
+        let forgotten = RefCell::new(Vec::new());
+        let stored_account = RefCell::new(None);
+        let result = create_env_with_ops(
             token_args("fl"),
-            |name, _| {
-                std::fs::write(&path, "not = [valid toml").unwrap();
-                Ok(format!("keyring:{name}"))
+            |account, _| {
+                *stored_account.borrow_mut() = Some(account.to_string());
+                Ok(format!("keyring:{account}"))
             },
-            |_| forgotten.set(true),
+            |account| forgotten.borrow_mut().push(account.to_string()),
+            |_, _| Err(anyhow::anyhow!("controlled config write failure")),
         );
         assert!(result.is_err());
+        let stored_account = stored_account.borrow().clone().unwrap();
+        assert_eq!(*forgotten.borrow(), vec![stored_account]);
+        assert_ne!(forgotten.borrow()[0], "fl");
+        let surviving_config = std::fs::read_to_string(path).unwrap();
         assert!(
-            !forgotten.get(),
-            "the existing entry still refers to the account"
+            surviving_config.contains("api_key_env = \"env:FLY_TOKEN\""),
+            "failed rewrite must leave the external token ref intact: {surviving_config}"
         );
+    }
+
+    #[test]
+    fn a_failed_create_does_not_forget_a_competing_successful_create_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = Config::path();
+        let forgotten = RefCell::new(Vec::new());
+        let winning_account = RefCell::new(None);
+        let attempted_account = RefCell::new(None);
+        let credentials = RefCell::new(std::collections::HashSet::new());
+        let result = create_env_with(
+            token_args("loser"),
+            |attempt_account, _| {
+                *attempted_account.borrow_mut() = Some(attempt_account.to_string());
+                credentials.borrow_mut().insert(attempt_account.to_string());
+                create_env_with(
+                    token_args("winner"),
+                    |account, _| {
+                        *winning_account.borrow_mut() = Some(account.to_string());
+                        credentials.borrow_mut().insert(account.to_string());
+                        Ok(format!("keyring:{account}"))
+                    },
+                    |_| panic!("a successful competing create forgets nothing"),
+                )?;
+                // The competing create has committed. Make the outer attempt's
+                // later upsert fail, as if another writer damaged config.
+                std::fs::write(&path, "not = [valid toml").unwrap();
+                Ok(format!("keyring:{attempt_account}"))
+            },
+            |account| {
+                credentials.borrow_mut().remove(account);
+                forgotten.borrow_mut().push(account.to_string());
+            },
+        );
+        assert!(result.is_err());
+        let winning_account = winning_account.borrow().clone().unwrap();
+        let attempted_account = attempted_account.borrow().clone().unwrap();
+        assert_ne!(winning_account, attempted_account);
+        assert_eq!(*forgotten.borrow(), vec![attempted_account]);
+        assert!(!forgotten.borrow().contains(&winning_account));
+        assert!(credentials.borrow().contains(&winning_account));
     }
 }

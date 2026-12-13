@@ -892,10 +892,12 @@ headlessly.
 
 #### Scenario: A failed config write does not orphan a stored token
 
-- **WHEN** `thegn env create <name> --token <value>` stores the token for a new
-  env but the config write then fails
-- **THEN** the stored secret is forgotten, and an unreadable or invalid config
-  fails before any token is stored
+- **WHEN** `thegn env create <name> --token <value>` stores a token but the
+  config write then fails, including while rewriting an env whose prior token
+  reference points to `env:` or another backend
+- **THEN** only the secret account owned by that create attempt is forgotten;
+  existing or concurrently committed credentials remain intact, and an
+  unreadable or invalid config fails before any token is stored
 
 #### Scenario: A repo file cannot define an env
 

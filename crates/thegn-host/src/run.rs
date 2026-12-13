@@ -68,6 +68,16 @@ const PANE_EVENT_CHANNEL_CAPACITY: usize = 256;
 static CLIPBOARD_PASTE_ADMITTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Apply an off-loop status message and mark the statusbar for the next frame.
+pub(crate) fn apply_pr_action_status(
+    model: &mut FrameModel,
+    statusbar_dirty: &mut bool,
+    status: String,
+) {
+    model.status = status;
+    *statusbar_dirty = true;
+}
+
 fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
     admitted
         .compare_exchange(
@@ -15909,7 +15919,9 @@ async fn event_loop<T: Terminal>(
                     want_pr_refresh |= !skip_net;
                     want_model_refresh = true;
                 }
-                RefreshKind::PrActionStatus(status) => model.status = status,
+                RefreshKind::PrActionStatus(status) => {
+                    apply_pr_action_status(&mut model, &mut statusbar_dirty, status)
+                }
                 RefreshKind::Issues => {
                     want_issue_refresh |= !skip_net;
                     want_model_refresh = true;
