@@ -131,6 +131,15 @@ change).
   that name as its `DaemonRow.endpoint`, and control-client verbs and
   daemon-backed pane attaches connect through it
 
+#### Scenario: Relative or non-UTF-8 control socket paths are refused
+
+- **WHEN** the resolved control socket path (from `[daemon] socket`,
+  `--socket`, or `XDG_RUNTIME_DIR`) is relative or not valid UTF-8 and is not
+  an explicit `\\.\pipe\…` name
+- **THEN** daemon startup fails with an error naming the value, instead of
+  hashing a cwd-dependent path to a shared pipe name or registering a lossy
+  endpoint string that discovery cannot reach
+
 #### Scenario: Pipe names isolate state dirs
 
 - **WHEN** two daemons start with different `XDG_STATE_HOME`s (e.g. a dev
@@ -177,6 +186,20 @@ SHALL be surfaced to diagnostics and MUST NOT silently create a weaker pipe.
 - **WHEN** the client SID differs from the daemon SID or cannot be queried
 - **THEN** the connection does not receive implicit admin and must present a
   valid scoped token
+
+#### Scenario: Client refuses a pipe served by another user
+
+- **WHEN** the control client opens the daemon pipe name and the serving
+  process's token user SID differs from the client's, or cannot be queried
+- **THEN** the client fails with PermissionDenied before writing any request
+  bytes, so no bearer token reaches a pipe squatted by another local user
+
+#### Scenario: A client failing during the identity read is dropped
+
+- **WHEN** an accepted pipe client errors or resets during the one-byte
+  identity read
+- **THEN** the listener logs and drops that connection without reporting a
+  listener accept error, so other pending accepts are not delayed
 
 #### Scenario: Pipe creation and restart retain the access policy
 

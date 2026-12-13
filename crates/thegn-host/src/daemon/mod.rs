@@ -1683,6 +1683,10 @@ async fn run(
             "no secure private runtime directory is available for the control socket; set XDG_RUNTIME_DIR or an explicit [daemon] socket"
         );
     }
+    // A relative or non-UTF-8 socket path cannot be served faithfully: the
+    // registry stores the endpoint as text, and on Windows a relative path
+    // hashes to one pipe name whatever the cwd. Refuse it, naming the value.
+    thegn_svc::ipc::validate_control_socket_path(&sock)?;
     if let Some(parent) = sock.parent() {
         thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin).map_err(
             |error| {
