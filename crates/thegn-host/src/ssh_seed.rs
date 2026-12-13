@@ -4,7 +4,7 @@
 //! an `[env.<name>] placement = "ssh"` env with `data = "in_env"` had nothing
 //! equivalent, so the pane `cd`-ed to the LOCAL worktree path on the remote
 //! host. [`seed_if_needed`] bundles the local branch, seeds it into
-//! `$HOME/thegn-worktrees/<repo>/<worktree>` on the host through the shared
+//! `$HOME/thegn-worktrees/<repo>/<worktree>-<hash>` on the host through the shared
 //! [`seed_from_bundle_with`], and
 //! only then records the worktree's location as that remote checkout.
 
@@ -266,9 +266,12 @@ fn basename(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The remote checkout for `worktree`:
-/// `{home}/thegn-worktrees/{repo basename}/{worktree basename}`, with both
-/// basenames sanitized to `[A-Za-z0-9._-]`. Refuses a `home` that is not an
-/// absolute, whitespace-free path.
+/// `{home}/thegn-worktrees/{repo basename}/{worktree basename}-{hash}`, with
+/// both basenames sanitized to `[A-Za-z0-9._-]`. `{hash}` is a stable digest of
+/// the full local worktree path, so two worktrees whose sanitized names
+/// coincide (`/a/app` and `/b/app` both with a `feat` worktree, or `a b` and
+/// `a-b`) never share, and later delete, one remote checkout. Refuses a `home`
+/// that is not an absolute, whitespace-free path.
 pub(crate) fn remote_workdir(
     home: &str,
     repo_root: &Path,
@@ -280,9 +283,10 @@ pub(crate) fn remote_workdir(
     );
     let home = home.trim_end_matches('/');
     Ok(format!(
-        "{home}/thegn-worktrees/{}/{}",
+        "{home}/thegn-worktrees/{}/{}-{}",
         basename(repo_root)?,
-        basename(worktree)?
+        basename(worktree)?,
+        thegn_core::util::short_hash(&worktree.to_string_lossy(), 8)
     ))
 }
 
@@ -448,6 +452,7 @@ mod tests {
 
     #[test]
     fn remote_workdir_sanitizes_and_rejects_a_bad_home() {
+        let hash = |wt: &str| thegn_core::util::short_hash(wt, 8);
         assert_eq!(
             remote_workdir(
                 "/home/u",
@@ -455,7 +460,7 @@ mod tests {
                 Path::new("/wt/tg-b144-x")
             )
             .unwrap(),
-            "/home/u/thegn-worktrees/thegn/tg-b144-x"
+            format!("/home/u/thegn-worktrees/thegn/tg-b144-x-{}", hash("/wt/tg-b144-x"))
         );
         assert_eq!(
             remote_workdir(
@@ -464,7 +469,7 @@ mod tests {
                 Path::new("/wt/a;b'c")
             )
             .unwrap(),
-            "/home/u/thegn-worktrees/my-repo--x-/a-b-c"
+            format!("/home/u/thegn-worktrees/my-repo--x-/a-b-c-{}", hash("/wt/a;b'c"))
         );
         assert!(remote_workdir("home/u", Path::new("/r"), Path::new("/w")).is_err());
         assert!(remote_workdir("", Path::new("/r"), Path::new("/w")).is_err());
@@ -481,6 +486,23 @@ mod tests {
         assert_eq!(sanitize_component("."), None);
         assert_eq!(sanitize_component(""), None);
         assert_eq!(sanitize_component("a b").as_deref(), Some("a-b"));
+    }
+
+    #[test]
+    fn remote_workdirs_differ_when_sanitized_names_coincide() {
+        // THE-3477: same repo basename and worktree basename in two repos, and
+        // two names that sanitize alike, each get their own remote checkout.
+        let a = remote_workdir("/home/u", Path::new("/a/app"), Path::new("/a/wt/feat")).unwrap();
+        let b = remote_workdir("/home/u", Path::new("/b/app"), Path::new("/b/wt/feat")).unwrap();
+        assert_ne!(a, b);
+        let c = remote_workdir("/home/u", Path::new("/r"), Path::new("/wt/a b")).unwrap();
+        let d = remote_workdir("/home/u", Path::new("/r"), Path::new("/wt/a-b")).unwrap();
+        assert_ne!(c, d);
+        // Stable: the same worktree always maps to the same checkout.
+        assert_eq!(
+            a,
+            remote_workdir("/home/u", Path::new("/a/app"), Path::new("/a/wt/feat")).unwrap()
+        );
     }
 
     #[test]
