@@ -2124,12 +2124,19 @@ mod native_health {
     /// Poison the registry mutex (a panic while holding it), for tests.
     #[cfg(test)]
     pub(super) fn poison_for_test() {
-        let _ = std::thread::spawn(|| {
+        let join = std::thread::spawn(|| {
             let _guard = reg().lock();
             panic!("poison native_health registry");
         })
         .join();
+        assert!(join.is_err(), "worker should panic while holding the registry");
         assert!(reg().is_poisoned());
+    }
+
+    /// Leave the shared registry clean for other tests in this process.
+    #[cfg(test)]
+    pub(super) fn clear_poison_for_test() {
+        reg().clear_poison();
     }
 
     pub(super) fn report(provider: &str, ok: bool, reported_at: Instant) {
@@ -2161,6 +2168,7 @@ mod native_health_tests {
         assert!(!native_exec_healthy(provider));
         native_exec_report(provider, true);
         assert!(native_exec_healthy(provider));
+        native_health::clear_poison_for_test();
     }
 }
 
@@ -5147,7 +5155,10 @@ mod shell_path_probe_tests {
         // nix splits NIX_SSHOPTS itself (whitespace-only on older releases), so
         // a quoted `-i '/a b/key'` reaches ssh as `'/a` + `b/key'`.
         let proxy = Path::new("/keys/nix-copy-proxy-x/proxy.sh");
-        let opts = "-o StrictHostKeyChecking=no";
+        let opts = thegn_core::hostkey::host_key_opts_str(
+            thegn_core::hostkey::HostKeyClass::LoopbackTunneled,
+            &thegn_core::hostkey::HostKeyContext::default(),
+        );
         for bad in [
             "/home/a b/.thegn/id_ed25519",
             "/keys/it's/id",
@@ -5157,7 +5168,19 @@ mod shell_path_probe_tests {
                 .expect_err("unsplittable key path must be refused");
             assert!(err.to_string().contains("ssh key"), "{err}");
         }
-        let err = nix_copy_p2p_sshopts(Path::new("/a b/proxy.sh"), opts, Path::new("/k/id"))
+        let err = nix_copy_p2p_sshopts(proxy, &opts, Path::new("/keys/state%p/id"))
+        .expect_err("OpenSSH token in key path must be refused");
+        assert!(err.to_string().contains("ssh key"), "{err}");
+
+        let err = nix_copy_p2p_sshopts(
+            Path::new("/keys/state%p/proxy.sh"),
+            &opts,
+            Path::new("/k/id"),
+        )
+        .expect_err("OpenSSH token in wrapper path must be refused");
+        assert!(err.to_string().contains("ProxyCommand"), "{err}");
+
+        let err = nix_copy_p2p_sshopts(Path::new("/a b/proxy.sh"), &opts, Path::new("/k/id"))
             .expect_err("unsplittable wrapper path must be refused");
         assert!(err.to_string().contains("ProxyCommand"), "{err}");
     }
@@ -5166,7 +5189,11 @@ mod shell_path_probe_tests {
     fn nix_sshopts_plain_paths_are_single_unquoted_tokens() {
         let key = Path::new("/home/u/.local/state/thegn/ssh/id_ed25519");
         let proxy = Path::new("/home/u/.local/state/thegn/ssh/nix-copy-proxy-ab/proxy.sh");
-        let opts = nix_copy_p2p_sshopts(proxy, "-o StrictHostKeyChecking=no", key).unwrap();
+        let hostkey_opts = thegn_core::hostkey::host_key_opts_str(
+            thegn_core::hostkey::HostKeyClass::LoopbackTunneled,
+            &thegn_core::hostkey::HostKeyContext::default(),
+        );
+        let opts = nix_copy_p2p_sshopts(proxy, &hostkey_opts, key).unwrap();
         let tokens: Vec<&str> = opts.split_whitespace().collect();
         assert!(!opts.contains('\''), "{opts}");
         assert!(tokens.contains(&format!("ProxyCommand={}", proxy.display()).as_str()));
@@ -5220,6 +5247,11 @@ fn nix_copy_p2p_sshopts(
         let s = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("{what} path is not UTF-8: {}", path.display()))?;
+        anyhow::ensure!(
+            !s.contains('%'),
+            "{what} path {s:?} contains an OpenSSH token marker (%), which expands \
+             inside NIX_SSHOPTS; move the managed ssh key directory to a plain path"
+        );
         anyhow::ensure!(
             thegn_core::util::sh_quote(s) == s,
             "{what} path {s:?} contains spaces or shell-special characters, which \
