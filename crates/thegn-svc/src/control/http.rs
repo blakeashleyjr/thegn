@@ -383,9 +383,9 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(rest) = v.strip_prefix("Bearer ")
+        && let Some(rest) = auth::strip_bearer_scheme(v)
     {
-        return Some(rest.trim().to_string());
+        return Some(rest.to_string());
     }
     headers
         .headers
@@ -1250,7 +1250,7 @@ pub(super) async fn record(
     Path(s): Path<String>,
     body: axum::Json<RecordSpec>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::RecordSession) {
+    if let Err(r) = authed_target(&state, &headers, Verb::RecordSession, &s) {
         return r;
     }
     match state.api.record_session(&s, body.0).await {
@@ -1472,7 +1472,8 @@ pub(super) async fn create_worktree(
     headers: HeaderMap,
     body: axum::Json<super::WorktreeCreateReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::WorktreeCreate) {
+    let repo = body.0.repo.as_deref().unwrap_or_default();
+    if let Err(r) = authed_target(&state, &headers, Verb::WorktreeCreate, repo) {
         return r;
     }
     match state.api.worktree_create(body.0).await {
@@ -1488,7 +1489,7 @@ pub(super) async fn assign_worktree_folder(
     headers: HeaderMap,
     body: axum::Json<super::FolderAssignReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::FolderAssign) {
+    if let Err(r) = authed_target(&state, &headers, Verb::FolderAssign, &body.0.worktree) {
         return r;
     }
     if let Err(e) = body.0.action() {
@@ -1562,7 +1563,7 @@ pub(super) async fn zone_assign(
     headers: HeaderMap,
     body: axum::Json<super::ZoneAssignReq>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::ZoneAssign) {
+    if let Err(response) = authed_target(&state, &headers, Verb::ZoneAssign, &body.0.repo) {
         return response;
     }
     if let Err(error) = body.0.action() {
@@ -1894,7 +1895,7 @@ pub(super) async fn dispatch_set_status(
     Path(id): Path<i64>,
     body: axum::Json<DispatchStatusBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesSetStatus) {
+    if let Err(r) = authed_target(&state, &headers, Verb::DispatchesSetStatus, &id.to_string()) {
         return r;
     }
     let status = thegn_core::issue::AgentDispatchStatus::parse(&body.0.status);
@@ -2194,7 +2195,8 @@ pub(super) async fn tools_run(
     headers: HeaderMap,
     body: axum::Json<super::ToolRunRequest>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ToolsRun) {
+    let worktree = body.0.worktree.as_deref().unwrap_or_default();
+    if let Err(r) = authed_target(&state, &headers, Verb::ToolsRun, worktree) {
         return r;
     }
     match state.api.tools_run(body.0).await {

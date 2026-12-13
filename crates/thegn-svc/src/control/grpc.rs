@@ -79,12 +79,16 @@ impl GrpcControl {
     /// Authenticate + enforce the verb's scope — the single gRPC chokepoint.
     /// Every mutating verb (write/git/admin) and every auth/scope rejection
     /// emits one audit record on `thegn::control::audit`, exactly like the HTTP
-    /// adapter. The target resource is not threaded per-RPC here (gRPC carries
-    /// it in the request body); the record still names the caller, capability
-    /// and outcome.
+    /// adapter. `target` names the acted-on resource (session id, dispatch id,
+    /// ...) for the record; handlers that have not threaded one pass `""`.
     // The Err IS the RPC's whole response; produced once per request.
     #[allow(clippy::result_large_err)]
-    fn checked_auth<T>(&self, req: &Request<T>, verb: Verb) -> Result<AuthCtx, Status> {
+    fn checked_auth<T>(
+        &self,
+        req: &Request<T>,
+        verb: Verb,
+        target: &str,
+    ) -> Result<AuthCtx, Status> {
         let peer = req
             .extensions()
             .get::<ConnectInfo<IpcConnectInfo>>()
@@ -96,11 +100,10 @@ impl GrpcControl {
                 .metadata()
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(str::trim)
+                .and_then(auth::strip_bearer_scheme)
                 .map(str::to_string)
             else {
-                grpc_audit("", "", verb, AuditOutcome::Unauthorized);
+                grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
                 return Err(Status::unauthenticated("missing bearer token"));
             };
             let store = self.store.lock().expect("control store lock");
@@ -108,13 +111,19 @@ impl GrpcControl {
                 Some(ctx) => ctx,
                 None => {
                     drop(store);
-                    grpc_audit("", "", verb, AuditOutcome::Unauthorized);
+                    grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
                     return Err(Status::unauthenticated("invalid or revoked token"));
                 }
             }
         };
         if let Err(e) = ctx.require(required_scope(verb)) {
-            grpc_audit(&ctx.pairing_id, &ctx.label, verb, AuditOutcome::NoScope);
+            grpc_audit(
+                &ctx.pairing_id,
+                &ctx.label,
+                verb,
+                target,
+                AuditOutcome::NoScope,
+            );
             return Err(Status::from(e));
         }
         // The Lead confinement: gRPC carries no request shape here, so the
@@ -132,6 +141,7 @@ impl GrpcControl {
                 &ctx.pairing_id,
                 &ctx.label,
                 verb,
+                target,
                 AuditOutcome::LeadConfined,
             );
             return Err(Status::permission_denied(refusal.to_string()));
@@ -141,16 +151,28 @@ impl GrpcControl {
 
     #[allow(clippy::result_large_err)]
     fn authed<T>(&self, req: &Request<T>, verb: Verb) -> Result<AuthCtx, Status> {
-        let ctx = self.checked_auth(req, verb)?;
+        self.authed_target(req, verb, "")
+    }
+
+    /// [`Self::authed`] naming the acted-on resource in the audit record, for
+    /// mutating verbs whose target is in the request body.
+    #[allow(clippy::result_large_err)]
+    fn authed_target<T>(
+        &self,
+        req: &Request<T>,
+        verb: Verb,
+        target: &str,
+    ) -> Result<AuthCtx, Status> {
+        let ctx = self.checked_auth(req, verb, target)?;
         if is_audited(verb) {
-            grpc_audit(&ctx.pairing_id, &ctx.label, verb, AuditOutcome::Ok);
+            grpc_audit(&ctx.pairing_id, &ctx.label, verb, target, AuditOutcome::Ok);
         }
         Ok(ctx)
     }
 
     #[allow(clippy::result_large_err)]
     fn authed_merge_add<T>(&self, req: &Request<T>, worktree: &str) -> Result<AuthCtx, Status> {
-        let ctx = self.checked_auth(req, Verb::MergeAdd)?;
+        let ctx = self.checked_auth(req, Verb::MergeAdd, worktree)?;
         if !thegn_core::control::route_to_host_token_allows_worktree(
             ctx.scopes, &ctx.label, worktree,
         ) {
@@ -158,6 +180,7 @@ impl GrpcControl {
                 &ctx.pairing_id,
                 &ctx.label,
                 Verb::MergeAdd,
+                worktree,
                 AuditOutcome::NoScope,
             );
             return Err(Status::permission_denied(
@@ -168,17 +191,18 @@ impl GrpcControl {
             &ctx.pairing_id,
             &ctx.label,
             Verb::MergeAdd,
+            worktree,
             AuditOutcome::Ok,
         );
         Ok(ctx)
     }
 }
 
-/// Emit one control audit record (gRPC adapter). `target` is not threaded
-/// per-RPC; the record still names caller + capability + outcome. Never a
-/// secret — only the public pairing id half.
-fn grpc_audit(pairing_id: &str, label: &str, verb: Verb, outcome: AuditOutcome) {
-    let rec = AuditRecord::for_verb(pairing_id, label, verb, "", outcome);
+/// Emit one control audit record (gRPC adapter) naming caller, capability,
+/// target resource (empty where a handler has not threaded one) and outcome.
+/// Never a secret — only the public pairing id half.
+fn grpc_audit(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: AuditOutcome) {
+    let rec = AuditRecord::for_verb(pairing_id, label, verb, target, outcome);
     tracing::info!(
         target: "thegn::control::audit",
         pairing_id = rec.pairing_id,
@@ -1117,7 +1141,8 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::DispatchesSetStatusRequest>,
     ) -> Result<Response<proto::DispatchesSetStatusReply>, Status> {
-        self.authed(&req, Verb::DispatchesSetStatus)?;
+        let id = req.get_ref().id.to_string();
+        self.authed_target(&req, Verb::DispatchesSetStatus, &id)?;
         let request = req.into_inner();
         if request.status.is_empty() {
             return Err(Status::invalid_argument("status is required"));
@@ -1225,7 +1250,14 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SessionsRecordRequest>,
     ) -> Result<Response<proto::SessionsRecordReply>, Status> {
-        self.authed(&req, Verb::RecordSession)?;
+        // An oversize id is refused below; don't copy it into the audit log.
+        let session = &req.get_ref().session;
+        let target = if session.len() <= MAX_CONTROL_FIELD_BYTES {
+            session.clone()
+        } else {
+            String::new()
+        };
+        self.authed_target(&req, Verb::RecordSession, &target)?;
         let request = req.into_inner();
         let session = bounded_string(request.session, "session")?;
         let spec = match bounded_string(request.op, "op")?.as_str() {

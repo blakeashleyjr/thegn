@@ -196,11 +196,14 @@ impl axum::serve::Listener for IrohControlListener {
     type Addr = IpcConnectInfo;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            if let Some(stream) = self.rx.recv().await {
-                return stream;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        match self.rx.recv().await {
+            Some(stream) => stream,
+            // The accept task ended (endpoint closed) and dropped every
+            // sender, so `recv` would return `None` immediately forever. Park
+            // instead of polling: Axum's `serve` has no "listener finished"
+            // signal, and a timer loop here woke the task 20x/s for the rest
+            // of the serve task's life.
+            None => std::future::pending().await,
         }
     }
 
@@ -217,5 +220,43 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Iroh
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, IrohControlListener>) -> Self {
         stream.remote_addr().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::serve::Listener;
+    use std::future::Future;
+
+    /// After the accept task is gone (endpoint closed), `accept` must park
+    /// rather than spin a timer: count how often the future is polled across
+    /// a second of (auto-advanced) time.
+    #[tokio::test(start_paused = true)]
+    async fn accept_parks_once_the_endpoint_is_closed() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut listener = IrohControlListener {
+            rx,
+            accept_task: tokio::spawn(async {}),
+        };
+        let mut accept = std::pin::pin!(listener.accept());
+        let mut polls = 0u32;
+        let parked = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            std::future::poll_fn(|cx| {
+                polls += 1;
+                accept.as_mut().poll(cx)
+            }),
+        )
+        .await;
+        assert!(parked.is_err(), "accept must never yield a stream");
+        // One poll to park, one more when the timeout fires (tokio's
+        // `Timeout` polls its inner future before checking the deadline). The
+        // old 50 ms sleep loop was woken ~20 more times.
+        assert!(
+            polls <= 2,
+            "accept woke {polls} times after the endpoint closed"
+        );
     }
 }

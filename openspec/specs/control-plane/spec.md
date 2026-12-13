@@ -507,6 +507,12 @@ a wildcard origin MUST be rejected at config validation.
 - **THEN** the response carries no CORS allowance and the browser blocks the
   call, while non-browser clients are unaffected
 
+#### Scenario: The bearer scheme is matched case-insensitively
+
+- **WHEN** a client sends `authorization: bearer <token>` (any letter case of
+  the scheme) over HTTP or gRPC
+- **THEN** the token is verified exactly as for `Authorization: Bearer <token>`
+
 #### Scenario: An allowed origin drives the API with its token
 
 - **WHEN** an operator lists a GUI's origin in `cors_origins` and the GUI
@@ -557,6 +563,14 @@ when no tracing subscriber is installed.
 - **WHEN** a client whose token lacks `write` calls `sessions.input`
 - **THEN** the call is rejected and one audit record is captured with outcome
   `no_scope`, containing no secret material
+
+#### Scenario: A body-addressed mutation names its resource on every transport
+
+- **WHEN** a client calls `sessions.record` or `dispatches.set_status` over
+  HTTP or gRPC, or `worktrees.create`, `folders.assign`, `zones.assign` or
+  `tools.run` over HTTP
+- **THEN** the audit record's resource is the session id, dispatch id,
+  worktree or repository the request acts on, not empty
 
 ### Requirement: Sessions record server-side as asciicast
 
