@@ -1086,7 +1086,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }
     }
-    batch!(cfg.jobs.validate("jobs", &cfg.env));
+    batch!(cfg.jobs.validate("jobs", cfg));
     for (slug, ws) in &cfg.workspace {
         batch!(
             ws.autopilot

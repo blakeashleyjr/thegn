@@ -415,7 +415,12 @@ impl SshSelectedRunner {
         sh_join(&self.ssh_prefix())
     }
 
-    fn exec(&self, script: &str, args: &[String], timeout: Duration) -> std::io::Result<ExecOut> {
+    fn exec(
+        &self,
+        script: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOut, exec::ExecError> {
         let argv = self.remote_argv(script, args);
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
@@ -483,10 +488,18 @@ impl SshSelectedRunner {
         out.ok().then(|| Polled::parse(&out.stdout))?
     }
 
-    fn stop(&self, job: &str) {
+    fn stop(&self, job: &str) -> bool {
         let args = [self.project.clone(), job.to_owned()];
-        if let Err(error) = self.exec(&scripts::kill(), &args, self.timing.kill_timeout) {
-            tracing::debug!(%error, job, "ssh job: remote kill did not run");
+        match self.exec(&scripts::kill(), &args, self.timing.kill_timeout) {
+            Ok(out) if out.ok() => true,
+            Ok(out) => {
+                tracing::debug!(job, reason = %out.failure(), "ssh job: stop was not confirmed");
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, job, "ssh job: remote kill did not run");
+                false
+            }
         }
     }
 
@@ -588,7 +601,7 @@ impl SshSelectedRunner {
         job: &str,
         deadline: Duration,
         cancel: &SelectedCancel,
-    ) -> SelectedJobResult {
+    ) -> (SelectedJobResult, bool) {
         let started = Instant::now();
         let mut failures = 0u32;
         let mut failing_since: Option<Instant> = None;
@@ -611,14 +624,20 @@ impl SshSelectedRunner {
         };
         loop {
             if cancel.is_cancelled() {
-                self.stop(job);
+                let stopped = self.stop(job);
                 let polled = self.poll(job).or(last);
-                return finish(SelectedCompletion::Cancelled, polled.as_ref(), "");
+                return (
+                    finish(SelectedCompletion::Cancelled, polled.as_ref(), ""),
+                    stopped,
+                );
             }
             if started.elapsed() >= deadline {
-                self.stop(job);
+                let stopped = self.stop(job);
                 let polled = self.poll(job).or(last);
-                return finish(SelectedCompletion::TimedOut, polled.as_ref(), "");
+                return (
+                    finish(SelectedCompletion::TimedOut, polled.as_ref(), ""),
+                    stopped,
+                );
             }
             match self.poll(job) {
                 None => {
@@ -626,10 +645,14 @@ impl SshSelectedRunner {
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     if failures >= MAX_EXEC_FAILURES && since.elapsed() >= self.timing.lost_contact
                     {
-                        return finish(
-                            SelectedCompletion::Indeterminate,
-                            last.as_ref(),
-                            "thegn: lost contact with the builder; the job may still be running",
+                        let stopped = self.stop(job);
+                        return (
+                            finish(
+                                SelectedCompletion::Indeterminate,
+                                last.as_ref(),
+                                "thegn: lost contact with the builder; the job may still be running",
+                            ),
+                            stopped,
                         );
                     }
                 }
@@ -639,27 +662,42 @@ impl SshSelectedRunner {
                     match polled.state {
                         RunState::Exited => {
                             let code = polled.exit.unwrap_or(1);
-                            return finish(SelectedCompletion::Exited(code), Some(&polled), "");
+                            return (
+                                finish(SelectedCompletion::Exited(code), Some(&polled), ""),
+                                true,
+                            );
                         }
                         RunState::Dead => {
-                            return finish(
-                                SelectedCompletion::Indeterminate,
-                                Some(&polled),
-                                "thegn: the builder process ended without an exit status",
+                            let stopped = self.stop(job);
+                            return (
+                                finish(
+                                    SelectedCompletion::Indeterminate,
+                                    Some(&polled),
+                                    "thegn: the builder process ended without an exit status",
+                                ),
+                                stopped,
                             );
                         }
                         RunState::Missing => {
-                            return finish(
-                                SelectedCompletion::Indeterminate,
-                                last.as_ref(),
-                                "thegn: the builder lost the job's run directory",
+                            let stopped = self.stop(job);
+                            return (
+                                finish(
+                                    SelectedCompletion::Indeterminate,
+                                    last.as_ref(),
+                                    "thegn: the builder lost the job's run directory",
+                                ),
+                                stopped,
                             );
                         }
                         RunState::Starting if started.elapsed() > START_GRACE => {
-                            return finish(
-                                SelectedCompletion::Indeterminate,
-                                Some(&polled),
-                                "thegn: the job never reported a process id",
+                            let stopped = self.stop(job);
+                            return (
+                                finish(
+                                    SelectedCompletion::Indeterminate,
+                                    Some(&polled),
+                                    "thegn: the job never reported a process id",
+                                ),
+                                stopped,
                             );
                         }
                         RunState::Starting | RunState::Running => {}
@@ -902,9 +940,25 @@ impl SelectedRunner for SshSelectedRunner {
             self.target_key.clone(),
         ];
         args.extend(recipe.argv().iter().map(|word| (*word).to_owned()));
-        let launched = self
-            .exec(&scripts::launch(), &args, self.timing.launch_timeout)
-            .map_err(|error| not_started(format!("cannot run ssh: {error}")))?;
+        let launched = match self.exec(&scripts::launch(), &args, self.timing.launch_timeout) {
+            Ok(out) => out,
+            Err(exec::ExecError::Spawn(error)) => {
+                return Err(not_started(format!("cannot run ssh: {error}")));
+            }
+            Err(exec::ExecError::Supervision(error)) => {
+                pending.armed = false;
+                let _stopped = self.stop(&job);
+                return Ok(self.receipt(
+                    recipe,
+                    source,
+                    SelectedCompletion::Indeterminate,
+                    format!(
+                        "thegn: launch supervision failed ({error}); the job may have started\n"
+                    ),
+                    false,
+                ));
+            }
+        };
         let text = launched.stdout_text();
         match launch_outcome(launched.ok(), launched.timed_out, &text) {
             LaunchOutcome::Started => {}
@@ -918,7 +972,7 @@ impl SelectedRunner for SshSelectedRunner {
                 // or no pid yet): never claim it did not. Stop whatever did
                 // start so it cannot hold the builder unwatched.
                 pending.armed = false;
-                self.stop(&job);
+                let _stopped = self.stop(&job);
                 let why = if launched.timed_out {
                     "timed out".to_owned()
                 } else {
@@ -934,8 +988,10 @@ impl SelectedRunner for SshSelectedRunner {
             }
         }
         pending.armed = false;
-        let result = self.follow(recipe, source, &job, deadline, cancel);
-        self.clean(&job);
+        let (result, stopped) = self.follow(recipe, source, &job, deadline, cancel);
+        if stopped {
+            self.clean(&job);
+        }
         Ok(result)
     }
 }

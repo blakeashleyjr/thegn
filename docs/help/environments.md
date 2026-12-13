@@ -777,15 +777,17 @@ lists the sandbox. A partial listing proves nothing.
 
 A project can bind one Sprite or an SSH builder as the runner for pinned `cargo build` and
 `cargo test` jobs. Set `[jobs] runner = "<env name>"` and run
-`thegn job run cargo-test` (both channels; see [[cli]]). Each attempt runs in a
-scrubbed environment with a private home, one dispatch per attempt. A deadline
-kills the remote process group, and secrets stay out of the uploaded snapshot.
-Ctrl-C cancels the attempt. If thegn dies mid-job, the daemon reattaches the
-attempt on its next start and never re-runs a command whose dispatch it cannot
-prove. One project may use one Sprite. An SSH runner stages the pinned commit
-on the builder and checks `[env.<name>.builder]` RAM, disk and load floors after
-queue admission. It refuses to launch when an enabled measurement is low or
-unavailable. For Vercel, see [[vercel-sandbox]].
+`thegn job run cargo-test` (both channels; see [[cli]]). Sprites runs each
+attempt in a scrubbed environment with a private home. SSH runs under the
+builder's SSH login environment and home, which are part of the SSH trust
+boundary. Secrets stay out of the uploaded snapshot. A deadline or Ctrl-C asks
+SSH to stop the remote process group; the queue slot stays held if termination
+cannot be confirmed. SSH jobs do not reattach after thegn restarts, and an
+interrupted or unreachable job is reported as indeterminate. One project may
+use one Sprite. An SSH runner stages the pinned commit on the builder and
+checks `[env.<name>.builder]` RAM, disk and load floors after queue admission.
+It refuses to launch when an enabled measurement is low or unavailable. For
+Vercel, see [[vercel-sandbox]].
 
 ## Interactive remote panes
 

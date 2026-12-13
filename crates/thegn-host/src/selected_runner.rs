@@ -19,9 +19,9 @@ use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, EnvProviderKind};
 use thegn_core::remote::SshTarget;
 use thegn_svc::provider::Provider;
 use thegn_svc::selected_job::{SelectedJobResult, SelectedRunner};
-use thegn_svc::ssh_job::{SshRunnerSpec, SshSelectedRunner};
 use thegn_svc::sprites::job as sprites_job;
 use thegn_svc::sprites::job::Reconciled;
+use thegn_svc::ssh_job::{SshRunnerSpec, SshSelectedRunner};
 use thegn_svc::vercel::job as vercel_job;
 
 /// Why a selected runner could not be built. Each variant names the env and the
@@ -324,32 +324,12 @@ fn build_ssh(
     project: &str,
     root: &Path,
 ) -> Result<Runner, RunnerError> {
-    let host_config = cfg.host.get(&env.host);
-    let ssh = if env.ssh.host.trim().is_empty() {
-        host_config.map(|host| &host.ssh).unwrap_or(&env.ssh)
-    } else {
-        &env.ssh
-    };
-    let host = ssh.host.trim();
-    if host.is_empty() {
-        return Err(RunnerError::InvalidBinding {
+    let target = effective_ssh_target(cfg, env_name, env, project).map_err(|detail| {
+        RunnerError::InvalidBinding {
             env: env_name.to_owned(),
-            detail: format!("placement is ssh but [env.{env_name}.ssh] has no host"),
-        });
-    }
-    let optional = |value: &str| {
-        let value = value.trim();
-        (!value.is_empty()).then(|| value.to_owned())
-    };
-    let target = SshTarget {
-        host: host.to_owned(),
-        port: ssh.port,
-        forward_agent: ssh.forward_agent,
-        ssh_config: optional(&ssh.ssh_config),
-        jump_host: optional(&ssh.jump_host),
-        identity: optional(&ssh.identity),
-        extra_args: ssh.extra_args.clone(),
-    };
+            detail,
+        }
+    })?;
     let runner = SshSelectedRunner::new(SshRunnerSpec {
         env: env_name.to_owned(),
         project: project.to_owned(),
@@ -363,6 +343,44 @@ fn build_ssh(
     })?
     .with_builder_config(env.builder.clone().unwrap_or_default());
     Ok(Runner::Ssh(Box::new(runner)))
+}
+
+pub(crate) fn effective_ssh_target(
+    cfg: &Config,
+    env_name: &str,
+    env: &EnvConfig,
+    project: &str,
+) -> Result<SshTarget, String> {
+    let binding = cfg
+        .resolve_host_binding(env_name, env)
+        .ok_or_else(|| "placement is ssh but no usable SSH target is configured".to_owned())?;
+    let thegn_core::host::Reach::Ssh(ssh) = binding.reach else {
+        return Err(format!(
+            "placement is ssh but host reference {:?} does not resolve to an SSH target",
+            env.host.trim()
+        ));
+    };
+    if ssh.host.trim().is_empty() {
+        return Err("resolved SSH target has no host".to_owned());
+    }
+    let target = SshTarget {
+        host: ssh.host,
+        port: ssh.port,
+        forward_agent: ssh.forward_agent,
+        ssh_config: ssh.ssh_config,
+        jump_host: ssh.jump_host,
+        identity: ssh.identity,
+        extra_args: ssh.extra_args,
+    };
+    SshSelectedRunner::new(SshRunnerSpec {
+        env: env_name.to_owned(),
+        project: project.to_owned(),
+        target: target.clone(),
+        max_heavy: 1,
+        root: PathBuf::new(),
+    })
+    .map_err(|detail| format!("invalid SSH runner binding: {detail}"))?;
+    Ok(target)
 }
 
 /// [`build`] from the env's provider table.

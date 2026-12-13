@@ -1,10 +1,8 @@
-//! Bounded subprocess execution for the SSH runner: every ssh or git call has
-//! a wall-clock limit and a cap on the output it can buffer.
+//! Bounded subprocess execution for the SSH runner: every transport or Git call
+//! has a wall-clock limit, capped output, and process-tree cleanup.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// What a bounded command did.
 #[derive(Debug)]
@@ -45,74 +43,124 @@ impl ExecOut {
     }
 }
 
-/// Read to the end, keeping at most `cap` bytes (the rest is drained so the
-/// writer never blocks on a full pipe).
-fn read_capped(mut reader: impl Read, cap: usize) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => return kept,
-            Ok(n) => {
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&chunk[..n.min(room)]);
-            }
+#[derive(Debug)]
+pub(super) enum ExecError {
+    Spawn(std::io::Error),
+    Supervision(std::io::Error),
+}
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(error) => write!(f, "cannot spawn subprocess: {error}"),
+            Self::Supervision(error) => write!(f, "subprocess supervision failed: {error}"),
         }
     }
 }
 
-/// How long to wait for the output readers after the child is gone. A
-/// ControlMaster that daemonized from this call can keep the pipes open.
-const READER_GRACE: Duration = Duration::from_secs(2);
+impl std::error::Error for ExecError {}
 
 /// Run `cmd` with stdin closed, killing it after `timeout`, and keep at most
 /// `cap` bytes of each output stream.
 pub(super) fn run_bounded(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
     cap: usize,
-) -> std::io::Result<ExecOut> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let (out_tx, out_rx) = mpsc::channel();
-    let (err_tx, err_rx) = mpsc::channel();
-    if let Some(stdout) = child.stdout.take() {
-        thegn_core::thread_name::spawn_named("thegn-ssh-out", move || {
-            if let Err(error) = out_tx.send(read_capped(stdout, cap)) {
-                tracing::debug!(%error, "SSH stdout reader finished after its receiver closed");
-            }
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        thegn_core::thread_name::spawn_named("thegn-ssh-err", move || {
-            if let Err(error) = err_tx.send(read_capped(stderr, cap)) {
-                tracing::debug!(%error, "SSH stderr reader finished after its receiver closed");
-            }
-        });
-    }
-    let started = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+) -> Result<ExecOut, ExecError> {
+    run_bounded_input(cmd, None, timeout, cap)
+}
+
+pub(super) fn run_bounded_input(
+    mut cmd: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    cap: usize,
+) -> Result<ExecOut, ExecError> {
+    use thegn_proc::{End, GroupState, Leader, Limits, Stream};
+
+    let limits = Limits {
+        quiesce_after_leader: Some(Duration::from_secs(2)),
+        term_grace: Duration::from_millis(100),
+        kill_settle: Duration::from_secs(1),
+        reader_grace: Duration::from_millis(250),
+        stdout: Stream::Head { cap },
+        stderr: Stream::Head { cap },
+        ..Limits::silent(timeout)
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let run = match input.as_deref() {
+        Some(bytes) => thegn_proc::run_with_input(&mut cmd, &limits, bytes, &cancel).0,
+        None => thegn_proc::run(&mut cmd, &limits, &cancel),
+    };
+    match &run.end {
+        End::Spawn(error) => {
+            return Err(ExecError::Spawn(std::io::Error::new(
+                error.kind(),
+                error.to_string(),
+            )));
         }
-        if started.elapsed() >= timeout {
-            timed_out = true;
-            if let Err(error) = child.kill()
-                && error.kind() != std::io::ErrorKind::InvalidInput
-            {
-                return Err(error);
-            }
-            break child.wait()?;
+        End::Supervise(error) => {
+            return Err(ExecError::Supervision(std::io::Error::other(
+                error.to_string(),
+            )));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        End::TimedOut | End::LeaderExited => {}
+        End::Cancelled | End::OutputLimit(_) => {
+            return Err(ExecError::Supervision(std::io::Error::other(format!(
+                "unexpected subprocess end: {:?}",
+                run.end
+            ))));
+        }
+    }
+    if run.group == GroupState::Survivors {
+        return Err(ExecError::Supervision(std::io::Error::other(
+            "subprocess descendants survived termination",
+        )));
+    }
+    let code = match run.leader {
+        Leader::Reaped(status) => status.code(),
+        Leader::ReapFailed(error) => {
+            return Err(ExecError::Supervision(std::io::Error::other(
+                error.to_string(),
+            )));
+        }
+        Leader::Detached | Leader::NotSpawned => {
+            return Err(ExecError::Supervision(std::io::Error::other(
+                "subprocess leader was not reaped",
+            )));
+        }
     };
     Ok(ExecOut {
-        code: status.code(),
-        stdout: out_rx.recv_timeout(READER_GRACE).unwrap_or_default(),
-        stderr: err_rx.recv_timeout(READER_GRACE).unwrap_or_default(),
-        timed_out,
+        code,
+        stdout: run.stdout.bytes,
+        stderr: run.stderr.bytes,
+        timed_out: matches!(run.end, End::TimedOut),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_transport_descendant_cannot_hold_output_pipes_open() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "(sleep 30) & exit 0"]);
+        let started = Instant::now();
+        let output = run_bounded(command, Duration::from_secs(5), 1024).unwrap();
+        assert!(output.ok());
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_missing_transport_program_is_classified_as_a_spawn_failure() {
+        let error = run_bounded(
+            Command::new("/path/that/does/not/exist/thegn-ssh"),
+            Duration::from_secs(1),
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ExecError::Spawn(_)));
+    }
 }

@@ -7,16 +7,29 @@
 //! created in a private bare "stage" repo with `git fast-import`, then pushed
 //! to the builder, so the builder never sees a dirty tree.
 
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use super::exec;
 use crate::sprites::job::SnapshotContent;
 
 /// Stage refs kept in the stage repo; older ones are pruned.
 const KEEP_STAGE_REFS: usize = 8;
+const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
+const STAGE_OUTPUT_CAP: usize = 1024 * 1024;
+
+fn secure_stage_dir(stage: &Path) -> Result<()> {
+    thegn_core::fsperm::ensure_private_dir(stage).with_context(|| {
+        format!(
+            "stage path {} is not an owned private directory",
+            stage.display()
+        )
+    })?;
+    Ok(())
+}
 
 /// Quote a path for a fast-import `M` line when it holds a byte that needs it.
 pub(super) fn fast_import_path(path: &str) -> String {
@@ -73,20 +86,19 @@ pub(super) fn stream(content: &SnapshotContent, refname: &str, now_secs: i64) ->
 }
 
 fn git(git_program: &str, stage: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new(git_program)
-        .arg("--git-dir")
+    let mut cmd = Command::new(git_program);
+    cmd.arg("--git-dir")
         .arg(stage)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::null())
-        .output()
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let output = exec::run_bounded(cmd, STAGE_TIMEOUT, STAGE_OUTPUT_CAP)
         .with_context(|| format!("cannot run {git_program}"))?;
-    if !output.status.success() {
+    if !output.ok() {
         bail!(
             "git {} failed: {}",
             args.first().copied().unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
+            output.failure()
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -101,21 +113,28 @@ pub(super) fn stage_commit(
     content: &SnapshotContent,
     now_secs: i64,
 ) -> Result<String> {
+    stage_commit_with_timeout(git_program, stage, key, content, now_secs, STAGE_TIMEOUT)
+}
+
+fn stage_commit_with_timeout(
+    git_program: &str,
+    stage: &Path,
+    key: &str,
+    content: &SnapshotContent,
+    now_secs: i64,
+    timeout: Duration,
+) -> Result<String> {
     if !stage.join("HEAD").is_file() {
-        std::fs::create_dir_all(stage)
-            .with_context(|| format!("cannot create {}", stage.display()))?;
-        let output = Command::new(git_program)
-            .args(["init", "--bare", "-q"])
-            .arg(stage)
-            .stdin(Stdio::null())
-            .output()
+        secure_stage_dir(stage)?;
+        let mut cmd = Command::new(git_program);
+        cmd.args(["init", "--bare", "-q"]).arg(stage);
+        let output = exec::run_bounded(cmd, timeout, STAGE_OUTPUT_CAP)
             .with_context(|| format!("cannot run {git_program}"))?;
-        if !output.status.success() {
-            bail!(
-                "git init failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+        if !output.ok() {
+            bail!("git init failed: {}", output.failure());
         }
+    } else {
+        secure_stage_dir(stage)?;
     }
     let refname = format!("refs/thegn/stage/{key}");
     let spec = format!("{refname}^{{commit}}");
@@ -125,37 +144,61 @@ pub(super) fn stage_commit(
         return Ok(existing);
     }
     let data = stream(content, &refname, now_secs);
-    let mut child = Command::new(git_program)
-        .arg("--git-dir")
+    let mut cmd = Command::new(git_program);
+    cmd.arg("--git-dir")
         .arg(stage)
         .args(["fast-import", "--quiet", "--done"])
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("cannot run {git_program} fast-import"))?;
-    let mut stdin = child.stdin.take().context("fast-import has no stdin")?;
-    let writer = thegn_core::thread_name::spawn_named("thegn-ssh-fi", move || {
-        let result = stdin.write_all(&data);
-        drop(stdin);
-        result
-    });
-    let output = child.wait_with_output().context("fast-import failed")?;
-    let written = writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("the fast-import writer panicked"))?;
-    if !output.status.success() {
-        bail!(
-            "git fast-import failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let output = exec::run_bounded_input(cmd, Some(data), STAGE_TIMEOUT, STAGE_OUTPUT_CAP)
+        .context("fast-import failed")?;
+    if !output.ok() {
+        bail!("git fast-import failed: {}", output.failure());
     }
-    written.context("cannot stream the snapshot to git fast-import")?;
     let commit = git(git_program, stage, &["rev-parse", "--verify", &spec])?;
     prune(git_program, stage);
     Ok(commit)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::sprites::job::SnapshotSource;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_stalled_local_git_stage_command_is_bounded() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
+        let content = crate::sprites::job::DirSnapshot::new(&source)
+            .capture()
+            .unwrap();
+        let fake_git = dir.path().join("git-stall");
+        std::fs::write(&fake_git, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let result = stage_commit_with_timeout(
+            fake_git.to_str().unwrap(),
+            &dir.path().join("stage.git"),
+            "snapshot",
+            &content,
+            0,
+            Duration::from_millis(50),
+        );
+        assert!(result.is_err(), "the staging command must time out");
+        assert_eq!(
+            std::fs::metadata(dir.path().join("stage.git"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0,
+            "the local staged snapshot must remain owner-only"
+        );
+    }
 }
 
 /// Best effort: keep only the newest stage refs so the stage repo stays small.

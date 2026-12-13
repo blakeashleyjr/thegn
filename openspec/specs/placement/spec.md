@@ -827,3 +827,25 @@ The job receipt SHALL report the recipe's observed exit status.
 
 - **WHEN** the recipe exits with a nonzero status on the builder
 - **THEN** the SSH job receipt includes that observed status
+
+### Requirement: SSH job state is private and an unconfirmed job retains capacity
+
+SSH selected jobs SHALL use the effective host binding, with a defined named
+host taking precedence over inline SSH settings. The local staged Git repository
+and remote job state SHALL be owner-only. A reused checkout SHALL remove nested
+untracked Git repositories while preserving timestamps for unchanged tracked
+files. Thegn SHALL release an admitted queue slot only after the recipe exits or
+the remote process group is confirmed stopped. SSH recipes inherit the builder's
+login environment and home, and SSH jobs do not reattach after thegn restarts.
+
+#### Scenario: A named SSH host conflicts with inline settings
+
+- **WHEN** an SSH placement names a usable `[host.<name>]` whose target differs
+  from the inline SSH target
+- **THEN** dispatch and `job route` use the named host's target and jump host
+
+#### Scenario: A launched process cannot be confirmed stopped
+
+- **WHEN** thegn loses contact with a launched SSH job or its stop command fails
+- **THEN** the runner retains the builder queue slot and reports an indeterminate
+  result

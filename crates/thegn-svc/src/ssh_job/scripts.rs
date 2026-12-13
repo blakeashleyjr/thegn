@@ -24,7 +24,8 @@ pub const REMOTE_DIR: &str = ".thegn/jobs";
 /// The first lines of every script: the base directory, and a `PATH` that finds
 /// git and cargo in the usual places a non-interactive ssh shell misses
 /// (Homebrew, rustup, Nix).
-const PRELUDE: &str = r#"base="$HOME/.thegn/jobs"
+const PRELUDE: &str = r#"umask 077
+base="$HOME/.thegn/jobs"
 PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin"
 export PATH
 "#;
@@ -39,6 +40,8 @@ pub fn prepare() -> String {
         r#"{PRELUDE}set -e
 repo="$base/repos/$1.git"
 mkdir -p "$base/repos" "$base/queue" "$base/runs/$1" "$base/target" "$base/work"
+chmod 700 "$HOME/.thegn" "$base" "$base/repos" "$base/queue" \
+    "$base/runs" "$base/runs/$1" "$base/target" "$base/work"
 [ -d "$repo" ] || git init --bare -q "$repo"
 echo thegn-ssh-ready
 "#
@@ -91,7 +94,7 @@ echo dequeued
 ///
 /// The detached process takes the work-tree lock (a dead holder's lock is
 /// broken), brings `work/<key>` to exactly the pushed commit (`read-tree
-/// --reset -u` rewrites only changed files, `clean -fdx` drops everything
+/// --reset -u` rewrites only changed files, `clean -ffdx` drops everything
 /// else) and runs the recipe there. Arguments: project, job id, commit,
 /// target-dir key, then the recipe argv. The output is appended to `log`; the
 /// exit status is written to `exit` (atomically) when it finishes, after which
@@ -104,6 +107,9 @@ shift 4
 repo="$base/repos/$project.git"
 run="$base/runs/$project/$job"
 mkdir -p "$run" "$base/work/$key" "$base/target/$key" || fail dirs
+chmod 700 "$HOME/.thegn" "$base" "$base/repos" "$base/queue" \
+    "$base/runs" "$base/runs/$project" "$run" "$base/work" \
+    "$base/work/$key" "$base/target" "$base/target/$key" || fail perms
 git --git-dir="$repo" cat-file -e "$commit^{{commit}}" 2>/dev/null || fail commit
 grp() {{
     if command -v setsid >/dev/null 2>&1; then setsid "$@"
@@ -118,6 +124,13 @@ command -v setsid >/dev/null 2>&1 || command -v perl >/dev/null 2>&1 || fail "no
 run=$1; entry=$2; repo=$3; job=$4; commit=$5; work=$6; target=$7; shift 7
 echo $$ >"$run/pid.tmp" && mv "$run/pid.tmp" "$run/pid" || exit 125
 : >"$run/running"
+if [ -e "$run/cancel" ]; then
+    : >"$run/stopped"
+    rm -f "$run/running"
+    rm -f "$entry"
+    git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$job" 2>/dev/null
+    exit 0
+fi
 ( while [ -e "$run/running" ]; do touch "$entry" 2>/dev/null; sleep 20; done ) </dev/null >/dev/null 2>&1 &
 hb=$!
 lock="$work.lock"
@@ -133,7 +146,7 @@ done
 echo $$ >"$lock/pid"
 G() {{ GIT_INDEX_FILE="$work.index" git --git-dir="$repo" --work-tree="$work" "$@"; }}
 if ! G read-tree --reset -u "$commit" >>"$run/log" 2>&1 \
-    || ! G clean -fdxq >>"$run/log" 2>&1; then
+    || ! G clean -ffdxq >>"$run/log" 2>&1; then
     echo "thegn-job: cannot check out the job commit" >>"$run/log"
     code=125
 elif ! cd "$work"; then
@@ -212,8 +225,25 @@ pub fn kill() -> String {
     format!(
         r#"{PRELUDE}run="$base/runs/$1/$2"
 repo="$base/repos/$1.git"
+mkdir -p "$run"
+: >"$run/cancel"
 read -r pid <"$run/pid" 2>/dev/null
-case $pid in '' | *[!0-9]*) exit 4 ;; esac
+case $pid in
+    '' | *[!0-9]*)
+        n=0
+        while [ "$n" -lt 20 ] && [ ! -e "$run/stopped" ] && [ ! -s "$run/pid" ]; do
+            sleep 0.1
+            n=$((n + 1))
+        done
+        if [ -e "$run/stopped" ]; then
+            rm -f "$base/queue/$2"
+            git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
+            exit 0
+        fi
+        read -r pid <"$run/pid" 2>/dev/null
+        case $pid in '' | *[!0-9]*) exit 4 ;; esac
+        ;;
+esac
 [ "$pid" -gt 1 ] || exit 4
 pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
 if [ "$pg" = "$pid" ]; then
@@ -228,9 +258,10 @@ if [ "$pg" = "$pid" ]; then
         sleep 1
     fi
 fi
+if [ "$pg" = "$pid" ] && kill -0 "-$pid" 2>/dev/null; then exit 3; fi
+if [ -e "$run/running" ] && [ ! -s "$run/exit" ]; then exit 3; fi
 rm -f "$base/queue/$2" "$run/running"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
-if [ "$pg" = "$pid" ] && kill -0 "-$pid" 2>/dev/null; then exit 3; fi
 for l in "$base"/work/*.lock; do
     [ -d "$l" ] || continue
     h=

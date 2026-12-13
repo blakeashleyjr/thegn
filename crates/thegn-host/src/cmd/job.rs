@@ -119,7 +119,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct RouteReport {
     project: String,
-    /// `sprites`, `vercel` or `local`.
+    /// `sprites`, `vercel`, `ssh`, `unavailable` or `local`.
     destination: String,
     /// The `[env.<name>]` runner; empty when local.
     env: String,
@@ -155,23 +155,30 @@ fn route_report(cfg: &Config, repo_root: &std::path::Path, project: &str) -> Rou
             automatic,
         };
     }
-    let provider = cfg
-        .env
-        .get(&choice.env)
-        .map(|env| env.provider.provider.trim().to_owned());
-    let (destination, status) = match provider.as_deref() {
-        None => (
-            "unavailable".to_owned(),
-            format!("invalid: no [env.{}] is configured", choice.env),
-        ),
-        Some(p) if matches!(p, "sprites" | "vercel") => (p.to_owned(), "ready".to_owned()),
-        Some(p) => (
-            p.to_owned(),
-            format!(
-                "invalid: [env.{}] must use provider sprites or vercel",
-                choice.env
+    let selected = cfg.env.get(&choice.env);
+    let (destination, status) = if let Some(env) =
+        selected.filter(|env| env.placement == thegn_core::config::PlacementMode::Ssh)
+    {
+        match selected_runner::effective_ssh_target(cfg, &choice.env, env, project) {
+            Ok(_) => ("ssh".to_owned(), "ready".to_owned()),
+            Err(why) => ("ssh".to_owned(), format!("invalid: {why}")),
+        }
+    } else {
+        let provider = selected.map(|env| env.provider.provider.trim().to_owned());
+        match provider.as_deref() {
+            None => (
+                "unavailable".to_owned(),
+                format!("invalid: no [env.{}] is configured", choice.env),
             ),
-        ),
+            Some(p) if matches!(p, "sprites" | "vercel") => (p.to_owned(), "ready".to_owned()),
+            Some(p) => (
+                p.to_owned(),
+                format!(
+                    "invalid: [env.{}] must use provider sprites or vercel",
+                    choice.env
+                ),
+            ),
+        }
     };
     RouteReport {
         project: project.to_owned(),

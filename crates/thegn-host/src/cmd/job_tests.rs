@@ -68,6 +68,26 @@ fn job_run_accepts_only_the_closed_recipe_set() {
 }
 
 #[test]
+fn job_route_reports_valid_and_invalid_ssh_bindings_without_building_a_runner() {
+    let mut cfg = thegn_core::config::Config::default();
+    cfg.jobs.runner = "builder".into();
+    let mut env = thegn_core::config::EnvConfig {
+        placement: thegn_core::config::PlacementMode::Ssh,
+        ..Default::default()
+    };
+    env.ssh.host = "build-host-1".into();
+    cfg.env.insert("builder".into(), env);
+    let valid = route_report(&cfg, std::path::Path::new("/"), "demo");
+    assert_eq!(valid.destination, "ssh");
+    assert_eq!(valid.status, "ready");
+
+    cfg.env.get_mut("builder").unwrap().ssh.host.clear();
+    let invalid = route_report(&cfg, std::path::Path::new("/"), "demo");
+    assert_eq!(invalid.destination, "ssh");
+    assert!(invalid.status.starts_with("invalid:"), "{invalid:?}");
+}
+
+#[test]
 fn job_is_a_stable_channel_verb() {
     // Selected runners are Sprites and Vercel only, both stable-channel.
     let cli = parse(&["job", "run", "cargo-build"]).unwrap();

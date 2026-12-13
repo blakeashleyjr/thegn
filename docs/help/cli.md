@@ -874,9 +874,11 @@ the current worktree (tracked and non-ignored files, honouring your global
 gitignore, minus key, certificate and credential files; a symlink or non-UTF-8
 path name refuses), pins the snapshot's digest, and the runner verifies the
 files it received against that digest before running anything. There is no
-free-form command and no fallback to another runner. The recipe runs with a
-scrubbed environment and `THEGN_SELECTED_JOB=1`; `thegn job run` refuses to
-start inside such a job.
+free-form command and no fallback to another runner. Sprites runs the recipe
+with a scrubbed environment and private home. SSH runs under the builder's SSH
+login environment and home, with `THEGN_SELECTED_JOB=1`; the SSH host's login
+configuration and files are inside this trust boundary. `thegn job run` refuses
+to start inside such a job.
 `thegn job route [--json]` prints where this project's recipes run and why
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
@@ -885,7 +887,10 @@ document with `project`, `destination`, `env`, `source`, `reason`, `status` and
 Provider tokens stay on this machine and never reach the recipe. `--deadline`
 (default 1800, at most 86400) is clamped to the runner's own limit.
 
-Ctrl-C cancels the job: Sprites stops the recipe's process tree, while Vercel
+Ctrl-C cancels the job: Sprites stops the recipe's process tree, while SSH
+attempts to stop its remote process group and keeps the builder queue slot when
+it cannot confirm termination. SSH jobs do not reattach after thegn restarts;
+an interrupted or unreachable job is reported as indeterminate. Vercel
 honours a cancel only before dispatch, so an interrupted Vercel run waits for
 the recipe to end or reach its deadline. The receipt shows the completion, the
 source digest, the duration and an estimated cost from the runner's ledger, and

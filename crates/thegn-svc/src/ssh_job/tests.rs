@@ -346,6 +346,55 @@ fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
 }
 
 #[test]
+fn builder_state_and_logs_stay_private_under_a_permissive_umask() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let ssh_text = std::fs::read_to_string(&rig.ssh).unwrap();
+    let home_cd = format!("cd '{}'", rig.home.display());
+    let private_umask = format!("umask 000\n{home_cd}");
+    write_exec(&rig.ssh, &ssh_text.replace(&home_cd, &private_umask));
+    let result = submit(
+        &rig.runner(),
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(0));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            rig.home.join(".thegn"),
+            rig.base(),
+            rig.base().join("runs/demo"),
+        ] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        let run = std::fs::read_dir(rig.base().join("runs/demo"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::metadata(run.join("log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+}
+
+#[test]
 fn the_checkout_holds_exactly_the_snapshot_files() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
@@ -384,6 +433,9 @@ fn the_work_tree_is_reset_to_each_commit_and_keeps_unchanged_timestamps() {
     let kept = mtime(&work.join("Cargo.toml"));
     // Leftovers on the builder and a changed worktree.
     std::fs::write(work.join("stray.txt"), "left behind\n").unwrap();
+    std::fs::create_dir_all(work.join("nested-repo/.git/objects")).unwrap();
+    std::fs::write(work.join("nested-repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(work.join("nested-repo/stray.txt"), "must be removed\n").unwrap();
     std::fs::write(work.join("src/main.rs"), "tampered\n").unwrap();
     std::fs::write(rig.work.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
     std::thread::sleep(Duration::from_millis(1100));
@@ -406,6 +458,10 @@ fn the_work_tree_is_reset_to_each_commit_and_keeps_unchanged_timestamps() {
         std::fs::read_to_string(work.join("src/main.rs")).unwrap(),
         "fn main() {}\n",
         "a file changed on the builder is restored"
+    );
+    assert!(
+        !work.join("nested-repo").exists(),
+        "a nested repository left by an earlier job is removed"
     );
     assert_eq!(
         mtime(&work.join("Cargo.toml")),
@@ -435,6 +491,70 @@ fn a_launch_reply_proves_a_start_only_when_it_says_so() {
     assert_eq!(
         launch_outcome(false, true, "STARTED 42\n"),
         LaunchOutcome::Unproven
+    );
+}
+
+#[test]
+fn a_dropped_launch_response_is_fenced_before_the_queue_slot_is_released() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 5\nexit 0\n");
+    let ssh_text = std::fs::read_to_string(&rig.ssh).unwrap();
+    let dropped = format!(
+        "cd '{}' || exit 1\nHOME='{}' sh -c \"$*\"\nstatus=$?\ncase \"$*\" in *'echo \"STARTED'*) exit 255 ;; esac\nexit \"$status\"",
+        rig.home.display(),
+        rig.home.display()
+    );
+    let ssh_text = ssh_text.replace(
+        &format!(
+            "cd '{}' || exit 1\nHOME='{}' exec sh -c \"$*\"",
+            rig.home.display(),
+            rig.home.display()
+        ),
+        &dropped,
+    );
+    write_exec(&rig.ssh, &ssh_text);
+    let result = submit(
+        &rig.runner(),
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    assert_eq!(
+        std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
+        0,
+        "a confirmed stop releases the slot after the dropped response"
+    );
+}
+
+#[test]
+fn a_failed_stop_keeps_the_queue_slot_while_the_recipe_runs() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 2\nexit 0\n");
+    let ssh_text = std::fs::read_to_string(&rig.ssh).unwrap();
+    let insert_at = "while [ $# -gt 0 ]; do";
+    let guarded = ssh_text.replace(
+        insert_at,
+        "case \"$*\" in *'kill -TERM'*) exit 255 ;; esac\nwhile [ $# -gt 0 ]; do",
+    );
+    write_exec(&rig.ssh, &guarded);
+    let result = submit(
+        &rig.runner(),
+        &rig,
+        Duration::from_millis(100),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::TimedOut);
+    assert_eq!(
+        std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
+        1,
+        "a failed stop must retain the builder slot"
     );
 }
 

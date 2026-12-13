@@ -215,6 +215,46 @@ fn an_ssh_placement_is_selected_by_the_factory_and_needs_no_provider_token() {
 }
 
 #[test]
+fn a_named_ssh_host_overrides_conflicting_inline_target_settings() {
+    let rt = runtime();
+    let mut cfg = Config::default();
+    let mut ssh_env = EnvConfig {
+        placement: thegn_core::config::PlacementMode::Ssh,
+        host: "named-builder".into(),
+        ..Default::default()
+    };
+    ssh_env.ssh.host = "stale-inline@wrong-host".into();
+    ssh_env.ssh.jump_host = "wrong-jump".into();
+    cfg.env.insert("builder".into(), ssh_env);
+    cfg.host.insert(
+        "named-builder".into(),
+        thegn_core::host_config::HostConfig {
+            ssh: thegn_core::config::EnvSshConfig {
+                host: "build-host-1".into(),
+                jump_host: "jump.example.test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let runner = build(&cfg, "builder", "demo", Path::new("."), rt.handle().clone())
+        .ok()
+        .unwrap();
+    let Runner::Ssh(runner) = runner else {
+        panic!("expected an SSH selected runner");
+    };
+    let argv = runner.remote_argv("exit 0", &[]);
+    assert!(argv.contains(&"build-host-1".to_owned()), "{argv:?}");
+    assert!(!argv.contains(&"wrong-host".to_owned()), "{argv:?}");
+    let jump = argv
+        .iter()
+        .position(|arg| arg == "-J")
+        .expect("jump option");
+    assert_eq!(argv[jump + 1], "jump.example.test");
+}
+
+#[test]
 fn no_error_message_carries_the_token_value() {
     let _state = crate::testenv::IsolatedState::with_env(&[(TOKEN_VAR, "super-secret-value")]);
     let rt = runtime();
