@@ -26,6 +26,13 @@ impl AutomationStore for Db {
         }
     }
 
+    fn automation_rule_ledger_readable(&self, rule_id: &str) -> Result<bool> {
+        Ok(matches!(
+            self.automation_state_ledger(rule_id)?,
+            None | Some(Ok(_))
+        ))
+    }
+
     fn put_automation_state(&self, state: &AutomationStateRow) -> Result<()> {
         let recent = serde_json::to_string(&state.recent_fires)?;
         let actions = serde_json::to_string(&state.action_fires)?;
@@ -381,13 +388,13 @@ impl Db {
                 params![rule_id],
                 |row| {
                     Ok((
-                        row.get::<_, String>(0),
-                        row.get::<_, Option<i64>>(1),
-                        row.get::<_, Option<i64>>(2),
-                        row.get::<_, String>(3),
-                        row.get::<_, String>(4),
-                        row.get::<_, String>(5),
-                        row.get::<_, i64>(6),
+                        row.get::<_, rusqlite::types::Value>(0)?,
+                        row.get::<_, rusqlite::types::Value>(1)?,
+                        row.get::<_, rusqlite::types::Value>(2)?,
+                        row.get::<_, rusqlite::types::Value>(3)?,
+                        row.get::<_, rusqlite::types::Value>(4)?,
+                        row.get::<_, rusqlite::types::Value>(5)?,
+                        row.get::<_, rusqlite::types::Value>(6)?,
                     ))
                 },
             )
@@ -396,25 +403,72 @@ impl Db {
             return Ok(None);
         };
         let decode = || -> Result<AutomationStateRow> {
-            let recent = recent.context("automation_state.recent_fires_json")?;
-            let actions = actions.context("automation_state.action_fires_json")?;
-            let keys = keys.context("automation_state.once_keys_json")?;
+            let rule_id = Self::ledger_text(rule_id, "automation_state.rule_id")?;
+            let enabled =
+                Self::ledger_optional_integer(enabled, "automation_state.enabled_override")?;
+            let last_fired_at =
+                Self::ledger_optional_integer(last_fired_at, "automation_state.last_fired_at")?;
+            let recent = Self::ledger_text(recent, "automation_state.recent_fires_json")?;
+            let actions = Self::ledger_text(actions, "automation_state.action_fires_json")?;
+            let keys = Self::ledger_text(keys, "automation_state.once_keys_json")?;
+            let updated_at = Self::ledger_integer(updated_at, "automation_state.updated_at")?;
             Ok(AutomationStateRow {
-                rule_id: rule_id.context("automation_state.rule_id")?,
-                enabled_override: enabled
-                    .context("automation_state.enabled_override")?
-                    .map(|value| value != 0),
-                last_fired_at: last_fired_at.context("automation_state.last_fired_at")?,
+                rule_id,
+                enabled_override: enabled.map(|value| value != 0),
+                last_fired_at,
                 recent_fires: serde_json::from_str(&recent)
                     .context("automation_state.recent_fires_json")?,
                 action_fires: serde_json::from_str::<BTreeMap<String, Vec<i64>>>(&actions)
                     .context("automation_state.action_fires_json")?,
                 once_keys: serde_json::from_str::<BTreeSet<EventKey>>(&keys)
                     .context("automation_state.once_keys_json")?,
-                updated_at: updated_at.context("automation_state.updated_at")?,
+                updated_at,
             })
         };
         Ok(Some(decode()))
+    }
+
+    /// Read the action-wide rate history independently so a malformed
+    /// once-key or debounce field cannot erase valid cap usage.
+    fn automation_action_fires(&self, rule_id: &str) -> Result<Option<BTreeMap<String, Vec<i64>>>> {
+        let raw = self
+            .conn()
+            .query_row(
+                "SELECT action_fires_json FROM automation_state WHERE rule_id=?1",
+                params![rule_id],
+                |row| row.get::<_, rusqlite::types::Value>(0),
+            )
+            .optional()?;
+        let Some(rusqlite::types::Value::Text(raw)) = raw else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&raw)
+            .context("automation_state.action_fires_json")
+            .ok())
+    }
+
+    /// Check one SQLite value without allowing a bad storage class to escape
+    /// the per-ledger decode boundary.
+    fn ledger_text(value: rusqlite::types::Value, field: &str) -> Result<String> {
+        match value {
+            rusqlite::types::Value::Text(value) => Ok(value),
+            _ => anyhow::bail!("{field} is not text"),
+        }
+    }
+
+    fn ledger_optional_integer(value: rusqlite::types::Value, field: &str) -> Result<Option<i64>> {
+        match value {
+            rusqlite::types::Value::Null => Ok(None),
+            rusqlite::types::Value::Integer(value) => Ok(Some(value)),
+            _ => anyhow::bail!("{field} is not an integer or NULL"),
+        }
+    }
+
+    fn ledger_integer(value: rusqlite::types::Value, field: &str) -> Result<i64> {
+        match value {
+            rusqlite::types::Value::Integer(value) => Ok(value),
+            _ => anyhow::bail!("{field} is not an integer"),
+        }
     }
 
     /// Load every rule's ledger. A corrupt row sets only its own rule aside
@@ -444,7 +498,16 @@ impl Db {
                     );
                     ledgers.readable.push(rule.clone());
                 }
-                Some(Err(error)) => ledgers.unreadable.push((rule.clone(), error)),
+                Some(Err(error)) => {
+                    if let Some(action_fires) = self.automation_action_fires(&rule.id)? {
+                        ledgers
+                            .state
+                            .entry(rule.id.clone())
+                            .or_default()
+                            .action_fires = action_fires;
+                    }
+                    ledgers.unreadable.push((rule.clone(), error));
+                }
             }
         }
         Ok(ledgers)
@@ -1001,6 +1064,66 @@ mod tests {
         assert_eq!(
             db.automation_runs(Some("bad"), 1).unwrap()[0].outcome,
             "failed"
+        );
+    }
+
+    #[test]
+    fn unreadable_once_keys_keep_valid_action_rate_history() {
+        let db = Db::open_memory().unwrap();
+        let mut bad = admission_rule("bad");
+        bad.max_action_per_hour = 1;
+        let mut limited = admission_rule("limited");
+        limited.max_action_per_hour = 1;
+        let mut available = admission_rule("available");
+        available.action.cap = "merge.add".into();
+        available.max_action_per_hour = 1;
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: bad.id.clone(),
+            action_fires: BTreeMap::from([("notify.push".into(), vec![9_999])]),
+            updated_at: 9_999,
+            ..Default::default()
+        })
+        .unwrap();
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: limited.id.clone(),
+            updated_at: 9_999,
+            ..Default::default()
+        })
+        .unwrap();
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: available.id.clone(),
+            updated_at: 9_999,
+            ..Default::default()
+        })
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE automation_state SET once_keys_json='not json' WHERE rule_id='bad'",
+                [],
+            )
+            .unwrap();
+
+        let admitted = db
+            .admit_automation_event(
+                &[bad, limited, available],
+                &admission_event("e1", "k1", None),
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(admitted.len(), 3);
+        assert_eq!(
+            db.automation_runs(Some("bad"), 1).unwrap()[0].outcome,
+            "failed"
+        );
+        assert_eq!(
+            db.automation_runs(Some("limited"), 1).unwrap()[0]
+                .skip_reason
+                .as_deref(),
+            Some("actionratelimited")
+        );
+        assert_eq!(
+            db.automation_runs(Some("available"), 1).unwrap()[0].outcome,
+            "started"
         );
     }
 

@@ -68,6 +68,9 @@ pub enum AutomationAdmission {
 /// Object-safe synchronous store. Callers keep SQLite work off the render loop.
 pub trait AutomationStore {
     fn automation_state(&self, rule_id: &str) -> Result<Option<AutomationStateRow>>;
+    /// Whether an existing ledger row for a rule can be decoded. A corrupt
+    /// row is false; database access failures remain errors.
+    fn automation_rule_ledger_readable(&self, rule_id: &str) -> Result<bool>;
     fn put_automation_state(&self, state: &AutomationStateRow) -> Result<()>;
 
     /// Cross-process admission boundary. Evaluation, every accepted state
