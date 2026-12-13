@@ -191,6 +191,11 @@ replacing known feedback with an authoritative empty result.
 - **WHEN** the user opens the composer in the PR view, types a body, and submits
 - **THEN** the comment is posted via the forge seam off the loop, and after it lands the view re-fetches so the new comment appears
 
+#### Scenario: Composer preserves pasted lines and keeps the active line visible
+
+- **WHEN** the user pastes line breaks into the composer and continues typing in a draft taller than the composer viewport
+- **THEN** the line breaks survive submission, and the active line and caret remain visible
+
 #### Scenario: Inline line comment
 
 - **WHEN** the user expands a file in the Files tab, selects an added/context line, opens the composer, and submits a body

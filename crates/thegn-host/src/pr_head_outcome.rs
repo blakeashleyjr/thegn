@@ -150,16 +150,8 @@ pub(crate) fn run_warning(
     match observe_outcome_with_reason(loc, admitted, remote_head, lease_current) {
         Ok(outcome) => outcome.and_then(|outcome| outcome_warning(number, outcome, cfg)),
         Err(error) => {
-            // Same budget effect as `observe_outcome`'s Unverified fallback:
-            // only claim a hold when the config actually holds the row.
-            let effect = pr_queue::head_budget_effect(AgentHeadOutcome::Unverified, cfg);
-            let suffix = if effect.hold {
-                "the row is held for a human"
-            } else {
-                "the attempt budget is kept"
-            };
             Some(format!(
-                "PR #{number}: thegn could not prove who moved the PR head ({error}); {suffix}"
+                "PR #{number}: thegn could not prove who moved the PR head ({error}); the completed attempt is recorded and the next refresh re-evaluates the row"
             ))
         }
     }
@@ -535,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn run_warning_head_read_failure_follows_the_pause_setting() {
+    fn run_warning_head_read_failure_matches_the_pending_refresh_status() {
         let admitted = "a".repeat(40);
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join(".git"), "gitdir: missing\n").unwrap();
@@ -546,18 +538,14 @@ mod tests {
                 ..Default::default()
             };
             let warning = run_warning(&loc, 7, &admitted, Some(&admitted), true, &cfg).unwrap();
+            let pending_refresh_detail =
+                "the completed attempt is recorded and the next refresh re-evaluates the row";
             assert!(
                 warning.starts_with("PR #7: thegn could not prove who moved the PR head ("),
                 "{warning}"
             );
-            assert_eq!(
-                warning.ends_with("; the row is held for a human"),
-                pause_on_foreign_push,
-                "{warning}"
-            );
-            assert_eq!(
-                warning.ends_with("; the attempt budget is kept"),
-                !pause_on_foreign_push,
+            assert!(
+                warning.ends_with(&format!("; {pending_refresh_detail}")),
                 "{warning}"
             );
         }

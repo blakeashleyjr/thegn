@@ -10,8 +10,10 @@
 //! comments / reviews. Writes never touch the loop: `handle_key` returns a
 //! [`PrViewAction`] the loop runs off-thread via `spawn_pr_action`.
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::input::{KeyCode, Modifiers};
 use termwiz::surface::Surface;
+use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::S;
 use crate::compositor::Rect;
@@ -419,8 +421,11 @@ impl PrView {
             return thegn_core::review::visible_threads(&review, self.include_resolved);
         }
         // No review snapshot (a read-only by-number view, or a partial fetch
-        // with no cache): the Conversation tab still lists the fetched
-        // threads, so `n`/`N` walks those, unresolved first.
+        // with no cache): only the Conversation tab lists these fetched
+        // threads. Files navigation needs anchored review rows.
+        if self.tab != PrTab::Conversation {
+            return Vec::new();
+        }
         let mut threads: Vec<_> = self
             .conversation
             .as_ref()
@@ -1524,22 +1529,35 @@ fn composer_window(text: &str, visible: usize, width: usize) -> Vec<(String, boo
         .collect()
 }
 
-/// Keep the END of `s` within `max` chars, with a leading ellipsis when cut.
+/// Keep the END of `s` within `max` terminal cells, with a leading ellipsis
+/// when cut. Grapheme clusters and display width match `seg::draw_line`.
 fn trunc_head(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
+    let width = |text: &str| {
+        Graphemes::new(text)
+            .map(|grapheme| UnicodeWidthStr::width(grapheme))
+            .sum::<usize>()
+    };
+    if width(s) <= max {
         return s.to_string();
     }
     let ellipsis = crate::caps::active_glyphs().ellipsis;
-    let ellipsis_len = ellipsis.chars().count();
-    if max <= ellipsis_len {
-        return ellipsis.chars().take(max).collect();
+    let ellipsis_width = width(ellipsis);
+    if max <= ellipsis_width {
+        return crate::seg::take_cols(ellipsis, max).to_string();
     }
-    let keep = max - ellipsis_len;
-    ellipsis
-        .chars()
-        .chain(s.chars().skip(count - keep))
-        .collect()
+    let suffix_budget = max - ellipsis_width;
+    let mut start = s.len();
+    let mut used = 0;
+    let graphemes: Vec<&str> = Graphemes::new(s).collect();
+    for grapheme in graphemes.into_iter().rev() {
+        let grapheme_width = width(grapheme);
+        if used + grapheme_width > suffix_budget {
+            break;
+        }
+        used += grapheme_width;
+        start -= grapheme.len();
+    }
+    format!("{ellipsis}{}", &s[start..])
 }
 
 fn submodule_diff(f: &DiffFile) -> thegn_core::submodule::SubmoduleDiff {
@@ -2432,6 +2450,35 @@ mod tests {
     }
 
     #[test]
+    fn composer_render_keeps_wide_suffix_and_caret_visible_after_vertical_overflow() {
+        let view = sample();
+        let mut composer = Composer {
+            target: ComposerTarget::PrComment,
+            field: TextArea::default(),
+        };
+        composer
+            .field
+            .insert_str(&format!("hidden\nsecond\nthird\n{}TAIL", "界".repeat(20)));
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 24,
+            rows: 4,
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+
+        crate::caret::begin_frame();
+        view.render_composer(&mut surface, rect, &composer);
+
+        let final_row = surface.screen_cells()[3]
+            .iter()
+            .map(|cell| cell.str())
+            .collect::<String>();
+        assert!(final_row.contains("TAIL"), "{final_row:?}");
+        assert_eq!(crate::caret::resolve_frame(None), Some((22, 3)));
+    }
+
+    #[test]
     fn thread_navigation_walks_conversation_threads_without_a_review_snapshot() {
         let mut v = PrView::for_number(
             "acme".into(),
@@ -2459,7 +2506,13 @@ mod tests {
                 ],
                 ..PrConversation::default()
             }),
-            diff: Some(PrDiff::default()),
+            diff: Some(PrDiff {
+                files: vec![DiffFile {
+                    path: "src/a.rs".into(),
+                    ..DiffFile::default()
+                }],
+                ..PrDiff::default()
+            }),
             review: None,
             review_status: None,
         });
@@ -2470,6 +2523,11 @@ mod tests {
         assert_eq!(v.sel, 2);
         v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
         assert_eq!(v.sel, 1);
+
+        v.switch_tab(PrTab::Files);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.open_file, None);
+        assert_eq!(v.status.as_deref(), Some("no review threads"));
     }
 
     #[test]
