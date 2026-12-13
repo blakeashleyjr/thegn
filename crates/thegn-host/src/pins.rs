@@ -282,25 +282,35 @@ impl PinSupervisor {
     /// Decide what to do when a pin pane exits. `clean` = exited with status 0.
     /// Marks `health` and returns whether the caller should respawn.
     pub fn on_exit(&mut self, pane: u32, clean: bool) -> RestartDecision {
-        let Some(inst) = self.instances.iter_mut().find(|i| i.pane == Some(pane)) else {
+        let Some(index) = self.instances.iter().position(|i| i.pane == Some(pane)) else {
             return RestartDecision::Leave;
         };
-        inst.pane = None;
-        let restart = matches!(
-            (&inst.restart, clean),
-            (PinRestart::Always, _) | (PinRestart::OnFailure, false)
-        );
-        if restart {
-            inst.health = PinHealth::Running; // about to respawn
-            RestartDecision::Respawn
-        } else {
-            inst.health = if clean {
-                PinHealth::Stopped
+        let decision = {
+            let inst = &mut self.instances[index];
+            inst.pane = None;
+            let restart = matches!(
+                (&inst.restart, clean),
+                (PinRestart::Always, _) | (PinRestart::OnFailure, false)
+            );
+            if restart {
+                inst.health = PinHealth::Running; // about to respawn
+                RestartDecision::Respawn
             } else {
-                PinHealth::Failed
-            };
-            RestartDecision::Leave
+                inst.health = if clean {
+                    PinHealth::Stopped
+                } else {
+                    PinHealth::Failed
+                };
+                RestartDecision::Leave
+            }
+        };
+        // Registration order is useful for live panes, but chips need the most
+        // recent down outcome when a non-singleton pin has several instances.
+        if index + 1 < self.instances.len() {
+            let exited = self.instances.remove(index);
+            self.instances.push(exited);
         }
+        decision
     }
 
     /// Rebind an instance to a respawned pane (after `on_exit` → `Respawn`).
@@ -394,30 +404,27 @@ impl PinSupervisor {
         if live.is_empty() || rect.cols == 0 || rect.rows == 0 {
             return Vec::new();
         }
-        // A non-finite or non-positive weight falls back to the default 1.0
-        // (`Pin::strip_weight`'s rule); a sum that overflows splits evenly.
+        // A non-finite or non-positive weight falls back to the default 1.0.
         let weight = |i: &PinInstance| {
             if i.weight.is_finite() && i.weight > 0.0 {
-                i.weight
+                f64::from(i.weight)
             } else {
                 1.0
             }
         };
-        let total: f32 = live.iter().map(|i| weight(i)).sum();
-        let uniform = !total.is_finite();
-        let total = if uniform { live.len() as f32 } else { total };
+        let total: f64 = live.iter().map(|i| weight(i)).sum();
         // Each pane ends at the rounded *cumulative* boundary, so the widths
         // always sum to exactly `rect.cols` and no pane starts past the rect,
         // however many pins share a narrow strip.
         let mut out = Vec::with_capacity(live.len());
         let mut offset = 0usize;
-        let mut acc = 0.0f32;
+        let mut acc = 0.0f64;
         for (i, inst) in live.iter().enumerate() {
-            acc += if uniform { 1.0 } else { weight(inst) };
+            acc += weight(inst);
             let end = if i + 1 == live.len() {
                 rect.cols
             } else {
-                (((acc / total) * rect.cols as f32).round() as usize).clamp(offset, rect.cols)
+                (((acc / total) * rect.cols as f64).round() as usize).clamp(offset, rect.cols)
             };
             let cols = end - offset;
             out.push((
@@ -822,6 +829,25 @@ mod tests {
     }
 
     #[test]
+    fn strip_layout_preserves_proportions_when_f32_weights_would_overflow() {
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let mut a = pin("a", PinLocation::Strip);
+        a.ratio = Some(3.0e38);
+        let mut b = pin("b", PinLocation::Strip);
+        b.ratio = Some(1.0e38);
+        sup.attach(&a, 1);
+        sup.attach(&b, 2);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 4,
+        };
+        let layout = sup.strip_layout(rect);
+        assert_eq!((layout[0].1.cols, layout[1].1.cols), (60, 20));
+    }
+
+    #[test]
     fn strip_layout_skips_unmaterialized_and_non_strip() {
         let mut sup = PinSupervisor::new(true, 0.2);
         sup.attach(&pin("float", PinLocation::Float), 1); // wrong placement
@@ -919,6 +945,23 @@ mod tests {
         let chips = sup.chips(&cfg, None);
         assert_eq!(chips[0].glyph, PinHealth::Failed.glyph());
         assert_eq!(chips[1].glyph, PinHealth::Stopped.glyph());
+    }
+
+    #[test]
+    fn chips_show_latest_down_outcome_by_exit_order_for_non_singletons() {
+        let mut multi = pin("a", PinLocation::Strip);
+        multi.singleton = false;
+        let cfg = Config {
+            pins: vec![multi.clone()],
+            ..Config::default()
+        };
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&multi, 1);
+        sup.attach(&multi, 2);
+        assert_eq!(sup.on_exit(2, true), RestartDecision::Leave);
+        assert_eq!(sup.chips(&cfg, None)[0].glyph, PinHealth::Running.glyph());
+        assert_eq!(sup.on_exit(1, false), RestartDecision::Leave);
+        assert_eq!(sup.chips(&cfg, None)[0].glyph, PinHealth::Failed.glyph());
     }
 
     #[test]
