@@ -514,7 +514,9 @@ pub trait PlumbingOps: GitBackend {
         sources: &[(String, String)],
     ) -> Result<CasOutcome> {
         let target = op::revision(target)?;
-        let new = op::revision(new)?;
+        // Resolve revision expressions once so a failed transaction can
+        // distinguish our requested value from an unrelated target move.
+        let new = self.rev_parse(loc, new)?;
         let old = op::revision(old)?;
         let mut transaction = String::from("start\n");
         for (name, oid) in sources {
@@ -1314,6 +1316,7 @@ mod tests {
         let source = repo.out(&["rev-parse", "refs/heads/source"]);
         repo.commit_file("target", "next\n", "target next");
         let target_new = repo.head();
+        git_in(&repo.dir, &["branch", "candidate", &target_new]);
         // main is already at `new`, so the `update new old` verify fails just
         // like the post-commit re-read of a timed-out transaction would see.
         assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_new);
@@ -1322,7 +1325,7 @@ mod tests {
             .update_ref_cas_with_sources(
                 &loc,
                 "refs/heads/main",
-                &target_new,
+                "refs/heads/candidate",
                 &target_old,
                 &[("refs/heads/source".into(), source)],
             )
@@ -1334,27 +1337,62 @@ mod tests {
         assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_new);
     }
 
-    #[cfg(unix)]
     #[test]
     fn merge_tree_refuses_a_non_utf8_conflicted_path() {
-        use std::os::unix::ffi::OsStrExt;
         let repo = TestRepo::new("plumb-conflict-non-utf8");
         ident(&repo.dir);
-        let name = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
-        let path = repo.dir.join(name);
-        std::fs::write(&path, "base\n").unwrap();
-        git_in(&repo.dir, &["add", "-A"]);
-        git_in(&repo.dir, &["commit", "-q", "-m", "c0"]);
         let loc = repo.loc();
 
-        git_in(&repo.dir, &["checkout", "-q", "-b", "feat"]);
-        std::fs::write(&path, "feat\n").unwrap();
-        git_in(&repo.dir, &["commit", "-q", "-am", "feat edit"]);
-        let feat = repo.head();
-        git_in(&repo.dir, &["checkout", "-q", "main"]);
-        std::fs::write(&path, "main\n").unwrap();
-        git_in(&repo.dir, &["commit", "-q", "-am", "main edit"]);
-        let main = repo.head();
+        fn git_with_input(repo: &TestRepo, args: &[&str], input: &[u8]) -> Vec<u8> {
+            use std::io::Write as _;
+
+            let mut child = thegn_core::util::git_cmd(&repo.dir)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        }
+
+        let blob = |contents: &[u8]| {
+            String::from_utf8(git_with_input(
+                &repo,
+                &["hash-object", "-w", "--stdin"],
+                contents,
+            ))
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let tree = |blob: &str| {
+            let mut input = format!("100644 blob {blob}\t").into_bytes();
+            input.extend_from_slice(b"bad\xffname.txt\0");
+            String::from_utf8(git_with_input(&repo, &["mktree", "-z"], &input))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let commit = |tree: &str, parent: Option<&str>, message: &str| {
+            let mut args = vec!["commit-tree", tree];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            args.extend(["-m", message]);
+            repo.out(&args)
+        };
+
+        let base = commit(&tree(&blob(b"base\n")), None, "base");
+        let feat = commit(&tree(&blob(b"feat\n")), Some(&base), "feat edit");
+        let main = commit(&tree(&blob(b"main\n")), Some(&base), "main edit");
 
         match CliGit.merge_tree(&loc, &main, &feat) {
             Err(e) => assert!(format!("{e:#}").contains("not valid UTF-8"), "{e:#}"),
@@ -1362,7 +1400,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn commits_refuses_a_non_utf8_author_name() {
         use std::io::Write as _;

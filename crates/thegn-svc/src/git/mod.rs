@@ -863,7 +863,7 @@ fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
 fn decode_strict(bytes: Vec<u8>, args: &[&str]) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| {
         anyhow::anyhow!(
-            "git {} output is not valid UTF-8 (non-UTF-8 path); refusing a lossy decode",
+            "git {} output is not valid UTF-8 (path or commit metadata); refusing a lossy decode",
             args.join(" ")
         )
     })
@@ -6282,7 +6282,7 @@ mod strict_text_tests {
             .to_string();
         assert_eq!(
             err,
-            "git ls-files -z output is not valid UTF-8 (non-UTF-8 path); refusing a lossy decode"
+            "git ls-files -z output is not valid UTF-8 (path or commit metadata); refusing a lossy decode"
         );
     }
 }
