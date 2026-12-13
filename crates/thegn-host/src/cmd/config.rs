@@ -573,14 +573,16 @@ fn clamp_notice(key: &str, clamped: &[thegn_core::channel::Feature]) -> Option<S
 }
 
 fn edit(cfg: &Config, path: &Path) -> Result<()> {
+    // The editor launch is a shell string, so a lossy conversion would open a
+    // different (U+FFFD-substituted) file than the one seeded. Refuse first.
+    let path_str = editor_path(path)?;
     if !path.exists() && seed_example(path)? {
         msg::info(&format!("seeded {} from the example", path.display()));
     }
     // The editor seam: `[editor] command` → `[[tools]] editor` → $VISUAL/$EDITOR
     // → vi.
-    let path_str = path.to_string_lossy();
     let req = thegn_core::editor::OpenRequest {
-        path: &path_str,
+        path: path_str,
         line: None,
         col: None,
     };
@@ -597,6 +599,15 @@ fn edit(cfg: &Config, path: &Path) -> Result<()> {
         anyhow::bail!("editor exited with status {status}");
     }
     Ok(())
+}
+
+fn editor_path(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "config path {} is not valid UTF-8; the editor cannot be pointed at it",
+            path.display()
+        )
+    })
 }
 
 fn seed_example(path: &Path) -> Result<bool> {
@@ -632,6 +643,24 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_refuses_a_non_utf8_config_path_before_seeding() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"config-\xff.toml"));
+        let error = edit(&Config::default(), &path).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+        assert!(!path.exists(), "nothing is seeded for a refused path");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(
+            editor_path(Path::new("/tmp/config.toml")).unwrap(),
+            "/tmp/config.toml"
+        );
+    }
 
     #[test]
     fn set_reports_the_reload_class_of_the_key() {
