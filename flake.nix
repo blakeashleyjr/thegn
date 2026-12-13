@@ -319,6 +319,14 @@
         # musl cannot link ALSA/whisper.cpp: build without the default voice feature.
         cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--no-default-features" "--target" muslTarget];
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+        # Nix's pkg-config setup can request system SQLite even though the
+        # workspace enables rusqlite's bundled feature. Force libsqlite3-sys
+        # to compile its bundled copy for both host and musl build scripts.
+        # cargoUseSystemLibs resets this in preConfigureHooks, so set it again
+        # in preBuild, which the Cargo hook runs immediately before Cargo.
+        preBuild = ''
+          export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
+        '';
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
         nativeBuildInputs = [muslCross.stdenv.cc];
