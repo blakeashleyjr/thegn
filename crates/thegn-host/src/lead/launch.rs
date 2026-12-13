@@ -508,15 +508,18 @@ fn launch_spec_with(
             let program = resolved;
             inner[0] = program.to_string_lossy().into_owned();
             let temp_dir = runtime_dir.join("tmp");
-            let aliases = seatbelt_aliases(&plan, &temp_dir);
+            let aliases = seatbelt_aliases(&plan, &temp_dir, host.home.as_deref(), &guarded);
             let profile = lead_sandbox::seatbelt_profile(
                 &plan,
                 &lead_sandbox::LeadSeatbeltNet {
                     proxy_port,
                     control_port: listener_port,
                     temp_dir: temp_dir.clone(),
+                    runtime_dir: runtime_dir.clone(),
                 },
                 &aliases,
+                host.home.as_deref(),
+                &guarded,
             )
             .map_err(|error| anyhow::anyhow!("rendering the Lead Seatbelt profile: {error}"))?;
             let mut sandboxed = vec![
@@ -688,7 +691,12 @@ fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn seatbelt_aliases(plan: &LeadMountPlan, temp_dir: &Path) -> lead_sandbox::LeadSeatbeltAliases {
+fn seatbelt_aliases(
+    plan: &LeadMountPlan,
+    temp_dir: &Path,
+    home: Option<&Path>,
+    guarded_roots: &[PathBuf],
+) -> lead_sandbox::LeadSeatbeltAliases {
     let mut paths = plan
         .masked
         .iter()
@@ -711,6 +719,13 @@ fn seatbelt_aliases(plan: &LeadMountPlan, temp_dir: &Path) -> lead_sandbox::Lead
         .map(PathBuf::from),
     );
     paths.insert(temp_dir.to_path_buf());
+    if let Some(runtime_dir) = temp_dir.parent() {
+        paths.insert(runtime_dir.to_path_buf());
+    }
+    if let Some(home) = home {
+        paths.insert(home.to_path_buf());
+    }
+    paths.extend(guarded_roots.iter().cloned());
     lead_sandbox::LeadSeatbeltAliases {
         paths: paths
             .into_iter()

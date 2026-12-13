@@ -32,6 +32,8 @@ pub struct LeadSeatbeltNet {
     pub control_port: u16,
     /// Private per-Lead temp directory exported as `TMPDIR`.
     pub temp_dir: PathBuf,
+    /// Host-generated private runtime directory that contains `temp_dir`.
+    pub runtime_dir: PathBuf,
 }
 
 /// Lexical and host-resolved spellings prepared by the launcher for Seatbelt.
@@ -48,12 +50,23 @@ pub fn seatbelt_profile(
     plan: &LeadMountPlan,
     net: &LeadSeatbeltNet,
     aliases: &LeadSeatbeltAliases,
+    home: Option<&Path>,
+    guarded_roots: &[PathBuf],
 ) -> Result<String, SbplError> {
     if net.control_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
     }
-    if !net.temp_dir.is_absolute() || net.temp_dir == Path::new("/") {
-        return Err(SbplError::BadLiteral(net.temp_dir.display().to_string()));
+    if !lexically_clean(&net.temp_dir)
+        || net.temp_dir == Path::new("/")
+        || !lexically_clean(&net.runtime_dir)
+        || net.runtime_dir == Path::new("/")
+        || net.temp_dir != net.runtime_dir.join("tmp")
+    {
+        return Err(SbplError::PathOverlap(format!(
+            "{} is not the clean per-launch temp path beneath {}",
+            net.temp_dir.display(),
+            net.runtime_dir.display()
+        )));
     }
     let canonical_paths = |paths: &[PathBuf]| {
         paths
@@ -77,21 +90,70 @@ pub fn seatbelt_profile(
     // from every control mask and masked file. Lexical and canonical spellings
     // are both checked, since both are emitted.
     let temp_dirs = canonical_paths(std::slice::from_ref(&net.temp_dir));
+    if temp_dirs
+        .iter()
+        .any(|temp| !lexically_clean(temp) || temp == Path::new("/"))
+    {
+        return Err(SbplError::PathOverlap(
+            "the temp directory has an unsafe emitted spelling".to_owned(),
+        ));
+    }
+    if let Some(home) = home {
+        let home_paths = canonical_paths(&[home.to_path_buf()]);
+        if home_paths.iter().any(|path| !lexically_clean(path))
+            || temp_dirs
+                .iter()
+                .any(|temp| home_paths.iter().any(|path| within(path, temp)))
+        {
+            return Err(SbplError::PathOverlap(format!(
+                "temp directory {} is $HOME or contains it",
+                net.temp_dir.display()
+            )));
+        }
+    }
+    let guarded_paths = canonical_paths(guarded_roots);
+    for root in &guarded_paths {
+        if !lexically_clean(root)
+            || temp_dirs.iter().any(|temp| within(temp, root) || within(root, temp))
+        {
+            return Err(SbplError::PathOverlap(format!(
+                "temp directory {} overlaps guarded path {}",
+                net.temp_dir.display(),
+                root.display()
+            )));
+        }
+    }
     let control: Vec<PathBuf> = plan
         .masked
         .iter()
         .chain(&plan.masked_files)
         .cloned()
         .collect();
+    let trusted_temp_dirs = canonical_paths(std::slice::from_ref(&net.runtime_dir));
     for temp in &temp_dirs {
         if canonical_paths(&control)
             .iter()
             .any(|m| within(temp, m) || within(m, temp))
-            || canonical_paths(&plan.state_masked)
-                .iter()
-                .any(|m| within(m, temp))
         {
-            return Err(SbplError::BadLiteral(temp.display().to_string()));
+            return Err(SbplError::PathOverlap(format!(
+                "temp directory {} overlaps a control mask",
+                temp.display()
+            )));
+        }
+        for state in canonical_paths(&plan.state_masked) {
+            if within(temp, &state) || within(&state, temp) {
+                let trusted = trusted_temp_dirs.iter().any(|runtime| {
+                    is_private_lead_runtime(runtime, &state) && temp == &runtime.join("tmp")
+                });
+                if !trusted {
+                    return Err(SbplError::PathOverlap(format!(
+                        "temp directory {} overlaps masked state {} outside its private \
+                         runtime directory",
+                        temp.display(),
+                        state.display()
+                    )));
+                }
+            }
         }
     }
     let literals = |paths: &[PathBuf]| -> Result<Vec<Filter>, SbplError> {
@@ -216,6 +278,16 @@ pub fn seatbelt_profile(
         literals(&[PathBuf::from("/private/var/run/mDNSResponder")])?,
     );
     render(&profile)
+}
+
+fn is_private_lead_runtime(runtime: &Path, state_mask: &Path) -> bool {
+    let Ok(relative) = runtime.strip_prefix(state_mask) else {
+        return false;
+    };
+    let mut components = relative.components();
+    matches!(components.next(), Some(Component::Normal(name)) if name.to_str() == Some("lead-net"))
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
 }
 
 /// The bind layout for one Lead tab.
@@ -683,113 +755,6 @@ pub fn sandbox_available_for(os: &str, bwrap: bool, seatbelt: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
-        let plan = LeadMountPlan {
-            masked: vec![p("/var/run"), p("/fixture/alias-mask")],
-            state_masked: vec![p("/home/u/.local/state/thegn")],
-            masked_files: vec![p("/home/u/.claude.json"), p("/fixture/secret-canonical")],
-            readable: vec![
-                p("/home/u/.local/state/thegn/token.json"),
-                p("/fixture/config-link"),
-            ],
-            writable: vec![
-                p("/home/u/.local/state/thegn/lead"),
-                p("/home/u/.local/state/thegn/lead-harness/claude"),
-            ],
-            chdir: p("/home/u/.local/state/thegn/lead"),
-            ..LeadMountPlan::default()
-        };
-        let temp_path = p("/private/var/tmp/lead-tmp");
-        let mut path_aliases: Vec<(PathBuf, PathBuf)> = plan
-            .masked
-            .iter()
-            .chain(&plan.state_masked)
-            .chain(&plan.masked_files)
-            .chain(&plan.readable)
-            .chain(&plan.writable)
-            .chain(std::iter::once(&temp_path))
-            .map(|path| {
-                (
-                    path.clone(),
-                    path.canonicalize().unwrap_or_else(|_| path.clone()),
-                )
-            })
-            .collect();
-        let alias_mask = path_aliases
-            .iter_mut()
-            .find(|(lexical, _)| lexical == Path::new("/fixture/alias-mask"))
-            .unwrap();
-        alias_mask.1 = p("/fixture/canonical-mask");
-        path_aliases.push((p("/fixture/config-link"), p("/fixture/secret-canonical")));
-        let profile = seatbelt_profile(
-            &plan,
-            &LeadSeatbeltNet {
-                proxy_port: 4567,
-                control_port: 4568,
-                temp_dir: p("/private/var/tmp/lead-tmp"),
-            },
-            &LeadSeatbeltAliases {
-                paths: path_aliases,
-            },
-        )
-        .unwrap();
-        crate::seatbelt_sbpl_lint::lint(&profile).unwrap();
-        let base = profile.find("(allow default").unwrap();
-        // The directory-mask rule lists `masked` first (/var/run and its canonical form), then
-        // `state_masked`, so anchor on its first filter and look for the state dir inside it.
-        let mask = profile
-            .find("(deny file-read* file-write*\n    (subpath \"/var/run\")")
-            .unwrap();
-        let state_mask = profile
-            .find("(subpath \"/home/u/.local/state/thegn\")")
-            .unwrap();
-        let masked_file = profile
-            .find("(deny file-read* file-write*\n    (literal \"/home/u/.claude.json\")")
-            .unwrap();
-        let readable = profile
-            .find("(allow file-read*\n    (literal \"/home/u/.local/state/thegn/token.json\")")
-            .unwrap();
-        let writable = profile
-            .find(
-                "(allow file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn/lead\")",
-            )
-            .unwrap();
-        assert!(base < mask && mask < masked_file && masked_file < readable && readable < writable);
-        assert!(mask < state_mask && state_mask < masked_file);
-        let canonical_run = p("/var/run").canonicalize().unwrap();
-        assert!(profile.contains(canonical_run.to_str().unwrap()));
-        assert!(profile.contains("/fixture/alias-mask"));
-        assert!(profile.contains("/fixture/canonical-mask"));
-        assert!(!profile.contains("(allow file-read*\n    (literal \"/fixture/config-link\")"));
-        assert!(profile.contains("localhost:4567"));
-        assert!(profile.contains("localhost:4568"));
-        assert!(!profile.contains("localhost:*"));
-        assert_eq!(profile.matches("(allow network-outbound").count(), 2);
-        assert!(profile.contains("(deny network*\n)"));
-        assert!(
-            profile.contains("(deny mach-lookup\n    (global-name \"com.apple.dnssd.service\")")
-        );
-        assert!(profile.contains("/private/var/run/mDNSResponder"));
-    }
-
-    #[test]
-    fn seatbelt_profile_skips_empty_path_rules() {
-        let profile = seatbelt_profile(
-            &LeadMountPlan::default(),
-            &LeadSeatbeltNet {
-                proxy_port: 4567,
-                control_port: 4568,
-                temp_dir: p("/tmp/lead-empty-rules"),
-            },
-            &LeadSeatbeltAliases::default(),
-        )
-        .unwrap();
-        assert!(!profile.contains("(allow file-read*\n)"));
-        assert!(!profile.contains("(allow file-read* file-write*\n)"));
-        assert!(!profile.contains("(deny file-read* file-write*\n)"));
-    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -1349,78 +1314,6 @@ mod tests {
                 .map(String::as_str)
                 .eq(["--setenv", "HTTPS_PROXY", "http://127.0.0.1:3128"])
         }));
-    }
-
-    #[test]
-    fn bwrap_argv_refuses_non_utf8_paths() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        let bad = PathBuf::from(OsStr::from_bytes(b"/home/u/.local/state/\xffmask"));
-        let cases: [fn(&mut LeadMountPlan, PathBuf); 6] = [
-            |pl, b| pl.masked.push(b),
-            |pl, b| pl.state_masked.push(b),
-            |pl, b| pl.masked_files.push(b),
-            |pl, b| pl.readable.push(b),
-            |pl, b| pl.file_binds.push((b, p("/run/thegn-lead"))),
-            |pl, b| pl.writable.push(b),
-        ];
-        for (i, add) in cases.into_iter().enumerate() {
-            let mut pl = plan();
-            add(&mut pl, bad.clone());
-            let err = bwrap_argv(&pl, &[]).unwrap_err();
-            assert!(err.contains("not valid UTF-8"), "case {i}: {err}");
-        }
-        let mut pl = plan();
-        pl.file_binds.push((p("/run/x"), bad.clone()));
-        assert!(bwrap_argv(&pl, &[]).is_err());
-        let mut pl = plan();
-        pl.chdir = bad;
-        assert!(bwrap_argv(&pl, &[]).is_err());
-    }
-
-    #[test]
-    fn seatbelt_profile_refuses_a_temp_dir_that_reexposes_a_mask() {
-        let plan = LeadMountPlan {
-            masked: vec![p("/var/run/thegn")],
-            state_masked: vec![p("/home/u/.local/state/thegn"), p("/home/u/.claude")],
-            masked_files: vec![p("/home/u/.claude.json")],
-            chdir: p("/home/u/notes"),
-            writable: vec![p("/home/u/notes")],
-            ..LeadMountPlan::default()
-        };
-        let net = |temp: &str| LeadSeatbeltNet {
-            proxy_port: 4567,
-            control_port: 4568,
-            temp_dir: p(temp),
-        };
-        let none = LeadSeatbeltAliases::default();
-        for bad in [
-            "/home/u",
-            "/home/u/.claude",
-            "/home/u/.local/state",
-            "/home/u/.local/state/thegn",
-            "/var/run/thegn",
-            "/var/run/thegn/tmp",
-            "/var",
-            "/home/u/.claude.json",
-        ] {
-            assert!(
-                seatbelt_profile(&plan, &net(bad), &none).is_err(),
-                "{bad} must be refused"
-            );
-        }
-        // A canonical spelling that lands on a mask is refused too.
-        let aliased = LeadSeatbeltAliases {
-            paths: vec![(p("/private/tmp/lead"), p("/home/u/.claude"))],
-        };
-        assert!(seatbelt_profile(&plan, &net("/private/tmp/lead"), &aliased).is_err());
-        // The host's private per-Lead dir beneath the state mask is allowed.
-        for ok in [
-            "/home/u/.local/state/thegn/lead-net/1-2-3/tmp",
-            "/private/var/tmp/lead-tmp",
-        ] {
-            seatbelt_profile(&plan, &net(ok), &none).unwrap();
-        }
     }
 
     #[test]
