@@ -115,14 +115,25 @@ reconcile that changes the advertised tool set, the proxy MUST emit
 - **THEN** the upstream starts, the tool table grows, and connected agents
   receive `notifications/tools/list_changed`
 
-#### Scenario: Profile env follows the current config, not the daemon's boot snapshot
+#### Scenario: A changed Lead profile refuses the old profile
 
-- **WHEN** `[lead] mcp_profile`, `[mcp_proxy.profiles]` or `[mcp_servers]`
-  changes on disk while the daemon keeps running
-- **THEN** the next `mcp_proxy.profile_env` request authorizes and resolves
-  against the newly admitted config (the old Lead profile is refused, the new
-  one is served), and a config that fails to reload refuses the request rather
-  than answering from the boot snapshot
+- **WHEN** `[lead] mcp_profile` changes on disk while the daemon keeps running
+- **THEN** the next `mcp_proxy.profile_env` request refuses the former profile
+  for the Lead and authorizes the newly configured profile against the newly
+  admitted config
+
+#### Scenario: Membership and server env changes apply to the same profile
+
+- **WHEN** `[mcp_proxy.profiles]` membership or a member's `[mcp_servers]`
+  env changes while `[lead] mcp_profile` stays the same
+- **THEN** the same profile remains authorized and `mcp_proxy.profile_env`
+  returns its updated membership and resolved env
+
+#### Scenario: Failed config admission refuses profile env
+
+- **WHEN** the config reload for `mcp_proxy.profile_env` fails
+- **THEN** the request is refused and does not answer from the daemon's boot
+  snapshot or a retained display-only generation
 
 ### Requirement: The proxy holds upstream credentials; agents never see them
 

@@ -73,23 +73,8 @@ pub fn fresh(boot: &Config) -> Result<Option<Config>, String> {
 pub fn admitted_now() -> Result<Option<Config>, String> {
     if crate::config_startup::store().is_some() {
         use crate::config_startup::ReloadOutcome;
-        let admitted = match crate::config_startup::reload() {
-            ReloadOutcome::Published(admitted) => admitted,
-            // Another reload published first: use whatever is current now.
-            ReloadOutcome::Superseded | ReloadOutcome::Unavailable => {
-                crate::config_startup::display().ok_or("configuration store is unavailable")?
-            }
-            ReloadOutcome::Failed(error) => return Err(error.to_string()),
-            ReloadOutcome::FailedCoalesced => {
-                return Err(crate::config_startup::banner().unwrap_or_else(|| {
-                    "configuration reload failed; the last admitted generation is display-only"
-                        .into()
-                }));
-            }
-        };
-        // A launch needs the current, healthy generation with its host
-        // layer; a host-less or superseded generation is display-only.
-        crate::config_startup::require_launchable(&admitted)?;
+        let store = crate::config_startup::store().ok_or("configuration store is unavailable")?;
+        let admitted = latest_after_reload(store, crate::config_startup::reload())?;
         let mut cfg = admitted.config().clone();
         // best-effort: the clamped-feature report is for `main`'s startup
         // status note; a daemon re-load deliberately discards it.
@@ -112,6 +97,33 @@ pub fn admitted_now() -> Result<Option<Config>, String> {
     // best-effort: see above.
     let _ = crate::channel_state::clamp_and_record(&mut cfg, crate::channel_state::current());
     Ok(Some(cfg))
+}
+
+fn latest_healthy_snapshot(
+    store: &thegn_core::config_admission_store::AdmissionStore,
+) -> Result<std::sync::Arc<thegn_core::config_admission::AdmittedConfig>, String> {
+    store.current().map_err(|error| error.to_string())
+}
+
+fn latest_after_reload(
+    store: &thegn_core::config_admission_store::AdmissionStore,
+    outcome: crate::config_startup::ReloadOutcome,
+) -> Result<std::sync::Arc<thegn_core::config_admission::AdmittedConfig>, String> {
+    use crate::config_startup::ReloadOutcome;
+    match outcome {
+        ReloadOutcome::Published(_) | ReloadOutcome::Superseded | ReloadOutcome::Unavailable => {}
+        ReloadOutcome::Failed(error) => return Err(error.to_string()),
+        ReloadOutcome::FailedCoalesced => {
+            return Err(crate::config_startup::banner().unwrap_or_else(|| {
+                "configuration reload failed; the last admitted generation is display-only".into()
+            }));
+        }
+    }
+    // Read once after reload: another successful publication may have
+    // superseded the reload outcome before this request resumes. `current`
+    // returns the latest healthy snapshot with its host layer, or refuses
+    // if a reload failure has degraded the store.
+    latest_healthy_snapshot(store)
 }
 
 #[cfg(test)]
@@ -142,5 +154,45 @@ mod tests {
         assert!(merged.env.contains_key("dev"));
         assert_eq!(merged.sandbox.default_env, "dev");
         assert!(!merged.sandbox.enabled);
+    }
+
+    #[test]
+    fn current_config_uses_latest_publication_after_a_successful_reload() {
+        use thegn_core::config::{Config, MapEnv, PathExpansionContext};
+        use thegn_core::config_admission::{AdmissionInputs, SourceInput, admit};
+        use thegn_core::config_admission_store::AdmissionStore;
+        use thegn_core::host_definition_snapshot::HostDefinitionsSnapshot;
+
+        fn candidate() -> thegn_core::config_admission::AdmittedConfig {
+            let body = "branch_prefix = \"a/\"\n";
+            let env = MapEnv::default();
+            let hosts = HostDefinitionsSnapshot::empty(thegn_core::db::SCHEMA_VERSION);
+            let paths = PathExpansionContext::from_home("/home/test".into());
+            admit(AdmissionInputs {
+                defaults: Config::default(),
+                base: SourceInput::bytes("base", false, body.as_bytes()),
+                profile: None,
+                env: &env,
+                overrides: &[],
+                hosts: &hosts,
+                paths: &paths,
+            })
+            .expect("valid candidate")
+        }
+
+        let store = AdmissionStore::new();
+        let first = store.publish(candidate(), 0).expect("first generation");
+        // The request's reload succeeds and publishes N; another request
+        // publishes N+1 before this request reads the config for its reply.
+        let second = store
+            .publish(candidate(), 1)
+            .expect("newer concurrent generation");
+        let current = super::latest_after_reload(
+            &store,
+            crate::config_startup::ReloadOutcome::Published(first),
+        )
+        .expect("healthy current snapshot");
+        assert_eq!(current.config().branch_prefix, second.config().branch_prefix);
+        assert_eq!(current.revision().generation, 2);
     }
 }

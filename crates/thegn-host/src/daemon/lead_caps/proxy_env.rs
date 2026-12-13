@@ -31,6 +31,7 @@ pub(crate) async fn profile_env(
     let request: ProfileEnvRequest = decode(req)?;
     let profile = request.profile;
     validate_profile_name(&profile)?;
+    preauthorize(&caller)?;
     let boot = std::sync::Arc::clone(&svc.config);
     let name = profile.clone();
     // Re-admitting config and resolving secrets are file/DB/keyring I/O.
@@ -56,6 +57,7 @@ fn serve(
     caller: &ProfileEnvCaller,
     profile: &str,
 ) -> Result<(&'static str, ProfileEnvReply), ControlError> {
+    preauthorize(caller)?;
     let fresh = current()
         .map_err(|error| ControlError::Unavailable(format!("configuration refused: {error}")))?;
     let cfg = match fresh {
@@ -66,6 +68,20 @@ fn serve(
     let reply = crate::mcp_proxy::resolve_profile_env(&cfg, profile)
         .map_err(|error| ControlError::NotFound(error.to_string()))?;
     Ok((kind, reply))
+}
+
+/// Refuse callers that cannot ever read a profile before reloading config.
+/// Profile-name binding still happens against the fresh generation below.
+fn preauthorize(caller: &ProfileEnvCaller) -> Result<(), ControlError> {
+    let is_lead = caller
+        .lead_label
+        .as_deref()
+        .is_some_and(thegn_core::lead_confine::is_lead_label);
+    if caller.admin || is_lead {
+        Ok(())
+    } else {
+        Err(ControlError::NoScope { need: Scope::Admin })
+    }
 }
 
 /// `boot` with the sections `profile_env` consults taken from `fresh`:
@@ -187,6 +203,23 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn ordinary_read_caller_is_refused_before_loading_config() {
+        let caller = caller(None, false);
+        let mut loaded = false;
+        let result = serve(
+            &Config::default(),
+            || {
+                loaded = true;
+                Ok(None)
+            },
+            &caller,
+            "lead",
+        );
+        assert!(matches!(result, Err(ControlError::NoScope { .. })));
+        assert!(!loaded, "unauthorized Read callers must not reload config");
+    }
+
     /// `[lead] mcp_profile = profile`, one literal-env proxied server, and
     /// `[mcp_proxy.profiles] profile = [server]`.
     fn cfg_serving(profile: &str, server: &str) -> Config {
@@ -229,6 +262,27 @@ mod tests {
         assert_eq!(kind, "lead");
         let names: Vec<&str> = reply.servers.keys().map(String::as_str).collect();
         assert_eq!(names, ["new"], "resolved against the reloaded servers");
+    }
+
+    #[test]
+    fn profile_env_returns_updated_env_for_the_same_profile() {
+        let boot = cfg_serving("lead", "server");
+        let mut reloaded = cfg_serving("lead", "server");
+        reloaded
+            .mcp_servers
+            .get_mut("server")
+            .unwrap()
+            .env
+            .insert("K".into(), "server-rotated-secret".into());
+        let (kind, reply) = serve(
+            &boot,
+            || Ok(Some(reloaded)),
+            &caller(Some("lead"), false),
+            "lead",
+        )
+        .expect("same profile remains authorized");
+        assert_eq!(kind, "lead");
+        assert_eq!(reply.servers["server"].env["K"], "server-rotated-secret");
     }
 
     #[test]
