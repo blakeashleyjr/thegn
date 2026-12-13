@@ -423,8 +423,7 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
 #[cfg(test)]
 mod tests {
     use super::{
-        is_seeded_workdir, remote_workdir, sanitize_component, seed_if_needed, seed_needed,
-        seed_ok,
+        is_seeded_workdir, remote_workdir, sanitize_component, seed_if_needed, seed_needed, seed_ok,
     };
     use crate::provider_git::{SeedTransport, seed_from_bundle_with};
     use std::cell::RefCell;
@@ -511,7 +510,8 @@ mod tests {
 
     #[test]
     fn only_a_seeded_layout_counts_as_a_seeded_workdir() {
-        let seeded = remote_workdir("/home/u", Path::new("/src/app"), Path::new("/wt/feat")).unwrap();
+        let seeded =
+            remote_workdir("/home/u", Path::new("/src/app"), Path::new("/wt/feat")).unwrap();
         assert!(is_seeded_workdir(&seeded));
         assert!(is_seeded_workdir("/home/u/thegn-worktrees/r/w"));
         for path in [

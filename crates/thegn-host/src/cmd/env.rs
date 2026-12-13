@@ -4109,8 +4109,14 @@ mod ssh_down_tests {
     }
 
     fn prepare(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        // The layout `ssh_seed::remote_workdir` produces: only such a
+        // checkout is removed by `env down`.
+        prepare_at(root, "thegn-worktrees/repo/lane")
+    }
+
+    fn prepare_at(root: &Path, remote: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let local = root.join("local");
-        let remote = root.join("remote");
+        let remote = root.join(remote);
         std::fs::create_dir_all(&local).unwrap();
         git(&local, &["init", "-q", "-b", "main"]);
         git(&local, &["config", "user.name", "SSH Down Test"]);
@@ -4201,6 +4207,38 @@ mod ssh_down_tests {
             data: thegn_core::config::DataMode::InEnv,
             unresolved_selection: false,
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_keeps_a_remote_checkout_thegn_did_not_seed() {
+        // THE-3477: a location row naming a hand-registered checkout is
+        // pulled back and cleared, but the directory is not removed.
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = prepare_at(root.path(), "srv/repo");
+        // An ignored file: not dirty, so the pull-back passes, but it exists
+        // nowhere else and an `rm -rf` would lose it.
+        std::fs::write(remote.join(".git/info/exclude"), "ignored.env\n").unwrap();
+        std::fs::write(remote.join("ignored.env"), "keep\n").unwrap();
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(remote.join("ignored.env").exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
     }
 
     #[test]
