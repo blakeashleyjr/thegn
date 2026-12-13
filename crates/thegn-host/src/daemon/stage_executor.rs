@@ -658,7 +658,7 @@ fn run_in_sandbox(
         cmd.env_remove(var);
     }
     let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
-    if let Some(reason) = scope_setup_failure(&argv, &run.end, &run.text) {
+    if let Some(reason) = scope_setup_failure(&argv, &run.end, run.truncated, &run.text) {
         return SandboxedRun::Refused(reason);
     }
     sandboxed_end(run.end, timeout_secs, run.text)
@@ -667,23 +667,29 @@ fn run_in_sandbox(
 fn scope_setup_failure(
     argv: &[String],
     end: &crate::platform::bounded_validation::ValidationEnd,
+    truncated: bool,
     text: &str,
 ) -> Option<String> {
     use crate::platform::bounded_validation::ValidationEnd;
-    if !matches!(end, ValidationEnd::Exited(Some(code)) if *code != 0) {
+    if truncated || !matches!(end, ValidationEnd::Exited(Some(code)) if *code != 0) {
         return None;
     }
     let wrapper = argv
         .iter()
         .position(|word| word == "systemd-run")
         .is_some_and(|index| argv[index..].iter().any(|word| word == "--scope"));
+    // systemd-run prints its bring-up diagnostic before the payload starts,
+    // so a failed scope leaves it at the head of the output (stdout is empty,
+    // stderr follows). The same line later in the output is the payload's
+    // own (e.g. a D-Bus client test failing in the sandbox): a code failure.
+    let head = text.trim_start();
     let diagnostic = [
         "Failed to connect to bus:",
         "Failed to start transient scope unit:",
         "Failed to start scope:",
     ]
     .iter()
-    .any(|needle| text.contains(needle));
+    .any(|needle| head.starts_with(needle));
     (wrapper && diagnostic).then(|| format!("systemd scope could not start validation: {text}"))
 }
 
@@ -1059,8 +1065,27 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
             return Step::Stop;
         }
     };
+    let launch_id = match crate::daemon::stage_launch::mint_launch_id() {
+        Some(id) => id,
+        None => {
+            tracing::warn!(target: "thegn::supervise", %issue, row, "stage advance: no entropy for launch id");
+            return Step::Stop;
+        }
+    };
+    let reserved = h
+        .svc
+        .launches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .reserve(&launch_id, (h.clock)());
+    if !reserved {
+        tracing::info!(target: "thegn::supervise", %issue, row, next, "stage advance waiting for launch registry capacity");
+        log_action(&issue, row, "advance", "launch_registry_full");
+        return Step::Stop;
+    }
     let dispatch_cfg = Arc::clone(&h.cfg);
-    let (d_next, d_issue, d_wt) = (next.to_owned(), issue.clone(), worktree.clone());
+    let (d_next, d_issue, d_wt, d_launch_id) =
+        (next.to_owned(), issue.clone(), worktree.clone(), launch_id.clone());
     let handle = h.rt.clone();
     // `open_stage_dispatch` holds a `Db` borrow across awaits (`!Send`): drive
     // it on a blocking thread so this future stays `Send`.
@@ -1068,6 +1093,7 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
         let mut request = crate::cmd::session::StageOpenRequest::fresh(&d_next, &d_issue, &d_wt);
         request.parent = Some(row);
         request.automation_origin = origin;
+        request.launch_id = Some(&d_launch_id);
         handle.block_on(crate::cmd::session::open_stage_dispatch(
             &dispatch_cfg,
             &client,
@@ -1075,6 +1101,11 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
         ))
     })
     .await;
+    h.svc
+        .launches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .release_reservation(&launch_id);
     let child = match opened {
         Ok(Ok(opened)) => opened.row_id,
         Ok(Err(error)) => {
@@ -1337,6 +1368,7 @@ mod tests {
         let reason = scope_setup_failure(
             &argv,
             &ValidationEnd::Exited(Some(1)),
+            false,
             "Failed to connect to bus: No medium found",
         )
         .expect("scope bring-up failure must be refused");
@@ -1345,9 +1377,45 @@ mod tests {
             scope_setup_failure(
                 &["command".into()],
                 &ValidationEnd::Exited(Some(1)),
+                false,
                 "Failed to connect to bus: No medium found",
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn a_payload_printing_a_bus_diagnostic_is_a_code_failure() {
+        // THE-3428: a worker's own test printing the systemd line anywhere in
+        // its output was retried as an environment error.
+        use crate::platform::bounded_validation::ValidationEnd;
+        let argv = ["systemd-run", "--scope", "--", "cargo", "test"].map(str::to_owned);
+        let text = "running 1 test\ntest dbus_client ... FAILED\n\
+                    Failed to connect to bus: No such file or directory\n";
+        assert!(scope_setup_failure(
+            &argv,
+            &ValidationEnd::Exited(Some(101)),
+            false,
+            text,
+        )
+        .is_none());
+        // Retained tails can begin with the bus line after earlier stderr is clipped.
+        assert!(scope_setup_failure(
+            &argv,
+            &ValidationEnd::Exited(Some(101)),
+            true,
+            "Failed to connect to bus: payload test output",
+        )
+        .is_none());
+        // Leading whitespace before systemd-run's own line is still bring-up.
+        assert!(
+            scope_setup_failure(
+                &argv,
+                &ValidationEnd::Exited(Some(1)),
+                false,
+                "\nFailed to start transient scope unit: Access denied\n",
+            )
+            .is_some()
         );
     }
 

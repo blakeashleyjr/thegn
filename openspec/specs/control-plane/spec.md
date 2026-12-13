@@ -845,16 +845,26 @@ request and authenticated caller identity for the lifetime of its in-memory laun
 registry. A repeated id with an identical request and caller MAY replay the original
 session; reuse with any changed request field or caller SHALL be refused. The
 registry SHALL retain only a digest of the request, not its prompt or environment
-contents. After the dispatch row has published a session id, a retry after daemon
-restart SHALL resolve through that row's current run generation, stage issuer,
-worktree, and session id, and SHALL refuse to spawn another session when the
-published identity cannot be verified. This recovery does not cover a daemon crash
-between process creation and dispatch-row publication.
+contents. When its bounded registry has no slot for a new launch, the daemon SHALL
+refuse admission without evicting an unexpired replay record. An automatic stage
+advance SHALL reserve registry capacity before creating its child dispatch row; when
+capacity is unavailable, the parent remains eligible for a later advance retry. After
+the dispatch row has published a session id, a retry after daemon restart SHALL
+resolve through that row's current run generation, stage issuer, worktree, and
+session id, and SHALL refuse to spawn another session when the published identity
+cannot be verified. This recovery does not cover a daemon crash between process
+creation and dispatch-row publication.
 
 #### Scenario: A retry repeats the same stage open
 
 - **WHEN** a stage open is retried with the same launch id, request, and caller
 - **THEN** the daemon replays the original session without opening a second one
+
+#### Scenario: A full launch registry leaves an automatic advance retryable
+
+- **WHEN** the launch registry has no slot for the next stage
+- **THEN** the executor leaves the parent without a reserved child row, and a later
+  retry after capacity becomes available may advance that same parent once
 
 #### Scenario: A launch id is reused for a changed stage open
 

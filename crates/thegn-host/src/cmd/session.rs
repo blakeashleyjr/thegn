@@ -1682,12 +1682,16 @@ fn stage_dispatch_env(
     agent_name: &str,
     stage_name: &str,
     row_id: i64,
+    launch_id: Option<&str>,
 ) -> Result<Vec<(String, String)>> {
     let config_digest =
         thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
             .map_err(anyhow::Error::msg)?;
-    let launch = crate::daemon::stage_launch::mint_launch_id()
-        .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?;
+    let launch = match launch_id {
+        Some(launch_id) => launch_id.to_string(),
+        None => crate::daemon::stage_launch::mint_launch_id()
+            .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?,
+    };
     Ok(vec![
         (
             thegn_core::issue::DISPATCH_ROW_ENV.into(),
@@ -1735,6 +1739,7 @@ async fn open_stage(cfg: &Config, client: &ControlClient, d: StageDispatch<'_>) 
         lease_gen: d.lease_gen,
         bind: d.bind,
         adopt: d.adopt,
+        launch_id: None,
     };
     let opened = match open_stage_dispatch(cfg, client, request).await {
         Ok(opened) => opened,
@@ -1788,6 +1793,8 @@ pub(crate) struct StageOpenRequest<'a> {
     pub lease_gen: Option<i64>,
     pub bind: bool,
     pub adopt: bool,
+    /// A registry slot reserved before the executor inserts its child row.
+    pub launch_id: Option<&'a str>,
 }
 
 impl<'a> StageOpenRequest<'a> {
@@ -1808,6 +1815,7 @@ impl<'a> StageOpenRequest<'a> {
             lease_gen: None,
             bind: false,
             adopt: false,
+            launch_id: None,
         }
     }
 }
@@ -2038,7 +2046,7 @@ pub(crate) async fn open_stage_dispatch(
         // behavior for an unknown override. This is deliberately after claim:
         // resolution failures belong to the named failed roster row.
         crate::daemon::agent_open::ensure_configured_agent(cfg, &agent_name)?;
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, row_id)?;
+        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, row_id, d.launch_id)?;
         let vars = stage_task_vars(
             &facts,
             &branch,
@@ -2533,7 +2541,7 @@ async fn resume_work(
     // 7. Open — the same headless, stage-layered launch a fresh dispatch
     //    builds, seeded with the finisher prompt instead of the bare task.
     let opened = async {
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, new_row)?;
+        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, new_row, None)?;
         let spec = OpenSpec {
             automation_origin: None,
             argv: Vec::new(),
@@ -3569,7 +3577,8 @@ mod open_stage_tests {
     #[test]
     fn stage_dispatch_env_carries_row_launch_id_and_digest() {
         let cfg = cfg_with_stage();
-        let env = super::stage_dispatch_env(&cfg, "claude", "code", 42).expect("dispatch env");
+        let env = super::stage_dispatch_env(&cfg, "claude", "code", 42, None)
+            .expect("dispatch env");
         assert_eq!(env.len(), 3);
         assert!(
             env.iter().any(|(key, value)| {
@@ -3584,6 +3593,11 @@ mod open_stage_tests {
             crate::daemon::stage_launch::launch_id_of(&spec),
             Some(Ok(_))
         ));
+        let reserved = super::stage_dispatch_env(&cfg, "claude", "code", 42, Some("reserved-id"))
+            .expect("reserved launch id");
+        assert!(reserved.iter().any(|(key, value)| {
+            key == crate::daemon::stage_launch::STAGE_LAUNCH_ENV && value == "reserved-id"
+        }));
         let digest = env
             .iter()
             .find(|(key, _)| key == thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV)
@@ -3596,7 +3610,7 @@ mod open_stage_tests {
 
     #[test]
     fn stage_dispatch_env_refuses_an_unknown_stage() {
-        let error = super::stage_dispatch_env(&cfg_with_stage(), "claude", "missing", 42)
+        let error = super::stage_dispatch_env(&cfg_with_stage(), "claude", "missing", 42, None)
             .expect_err("unknown stage refuses");
         assert!(
             error
