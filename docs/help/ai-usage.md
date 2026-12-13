@@ -150,7 +150,10 @@ The findings behind these choices are recorded in the
 [usage source review](https://github.com/blakeashleyjr/thegn/blob/main/docs/usage-source-review.md).
 
 `[usage] hidden` is a list of account labels or credential-home paths excluded
-from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
+from the overlay and statusbar badge. It defaults to `[]`. Path entries may
+start with `~` and are compared after dropping trailing slashes and `.`/`..`
+segments, so `~/.claude/` matches `~/.claude`; symlinks are not resolved, so
+write the real path when a parent directory is a link. Press `t` in the
 overlay to reveal or hide those accounts for the current session without
 changing the saved list.
 

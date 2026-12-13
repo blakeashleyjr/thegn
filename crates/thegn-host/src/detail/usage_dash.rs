@@ -358,14 +358,7 @@ fn usage_sections(
     let accounts: Vec<_> = p
         .accounts
         .iter()
-        .filter(|account| {
-            !cfg.hidden.iter().any(|hidden| {
-                hidden == &account.account_label
-                    || account.home.as_ref().is_some_and(|home| {
-                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
-                    })
-            })
-        })
+        .filter(|account| !thegn_core::usage::account_hidden(&cfg.hidden, account))
         .cloned()
         .collect();
     if accounts.is_empty() {
@@ -770,6 +763,31 @@ mod tests {
             &detail.sections[0],
             Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)"
         ));
+    }
+
+    #[test]
+    fn hidden_home_path_with_trailing_slash_or_dot_segments_hides_the_account() {
+        let account = AccountUsage::unavailable("claude", "work", "offline")
+            .with_home("/accounts/work/.claude");
+        for entry in ["/accounts/work/.claude/", "/accounts/x/../work/./.claude"] {
+            let mut hidden = cfg();
+            hidden.hidden = vec![entry.into()];
+            let (sections, _) = usage_sections(
+                &UsagePayload {
+                    accounts: vec![account.clone()],
+                    ..Default::default()
+                },
+                None,
+                &hidden,
+            );
+            assert!(
+                matches!(
+                    &sections[0],
+                    Section::Heading { label, .. } if label == "all accounts hidden — press t to show"
+                ),
+                "{entry} must hide the account"
+            );
+        }
     }
 
     #[test]

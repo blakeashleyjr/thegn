@@ -534,7 +534,7 @@ struct CliProvider {
 impl CliProvider {
     fn discover() -> Self {
         Self {
-            executable: thegn_core::util::which_path(CLI_NAME).map(PathBuf::from),
+            executable: thegn_core::util::which_pathbuf(CLI_NAME),
         }
     }
 

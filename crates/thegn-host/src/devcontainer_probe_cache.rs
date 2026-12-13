@@ -99,14 +99,27 @@ impl Inputs {
             }
         }
         let mut path = None;
-        if let Some((_, paths)) = env.iter().find(|(name, _)| {
-            name == "PATH"
-                || (thegn_core::sandbox_backend::host_os()
-                    == thegn_core::sandbox_backend::HostOs::Windows
-                    && name
-                        .to_str()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("PATH")))
-        }) {
+        let windows =
+            thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows;
+        let var = |wanted: &str| {
+            env.iter()
+                .find(|(name, _)| {
+                    name == wanted
+                        || (windows
+                            && name
+                                .to_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(wanted)))
+                })
+                .map(|(_, value)| value)
+        };
+        // The same candidate names `CliProvider::discover` tests, so the cache
+        // key and the launch executable agree (PATHEXT on Windows).
+        let names = thegn_core::util::executable_file_names(
+            CLI_NAME,
+            windows,
+            var("PATHEXT").map(OsString::as_os_str),
+        );
+        if let Some(paths) = var("PATH") {
             // Validate the complete search input before choosing any candidate;
             // a truncated PATH must never be used to authorize a different CLI.
             for (count, dir) in std::env::split_paths(paths).enumerate() {
@@ -115,16 +128,21 @@ impl Inputs {
                 {
                     return Err("version probe search path exceeds input bound");
                 }
-                let candidate = cwd.join(dir).join(CLI_NAME);
-                if candidate.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
-                    return Err("version probe executable exceeds path bound");
+                for name in &names {
+                    let candidate = cwd.join(&dir).join(name);
+                    if candidate.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
+                        return Err("version probe executable exceeds path bound");
+                    }
                 }
             }
             // Match the existing discovery order and file test. Preserve the
             // lexical executable path used by script/package entry.
-            path = std::env::split_paths(paths)
-                .map(|dir| cwd.join(dir).join(CLI_NAME))
-                .find(|path| path.is_file());
+            path = std::env::split_paths(paths).find_map(|dir| {
+                names
+                    .iter()
+                    .map(|name| cwd.join(&dir).join(name))
+                    .find(|path| path.is_file())
+            });
         }
         let executable = path
             .map(|path| {

@@ -260,14 +260,7 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let visible: Vec<_> = model
         .usage
         .iter()
-        .filter(|account| {
-            !cfg.hidden.iter().any(|hidden| {
-                hidden == &account.account_label
-                    || account.home.as_ref().is_some_and(|home| {
-                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
-                    })
-            })
-        })
+        .filter(|account| !thegn_core::usage::account_hidden(&cfg.hidden, account))
         .cloned()
         .collect();
     let Some((idx, w)) = thegn_core::usage::peak_across(&visible) else {
@@ -695,6 +688,14 @@ mod tests {
         let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
         model.usage[1].account_label = "Test".into();
         model.usage_cfg.hidden = vec!["Test".into()];
+        let (text, _) = usage_chip(&model).expect("visible account remains");
+        assert!(text.contains("13%"), "{text}");
+        assert!(!text.contains("99%"), "{text}");
+
+        // A credential-home entry hides the account despite a trailing slash.
+        let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
+        model.usage[1] = model.usage[1].clone().with_home("/accounts/test/.claude");
+        model.usage_cfg.hidden = vec!["/accounts/test/.claude/".into()];
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");
