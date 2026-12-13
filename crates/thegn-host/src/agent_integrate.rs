@@ -51,7 +51,8 @@ enum HookKind {
 }
 
 fn layout(agent: &str) -> Option<RemoteLayout> {
-    Some(match agent.trim() {
+    // Agent names come from user config, where "Claude" means `claude`.
+    Some(match agent.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => RemoteLayout {
             mcp: Some((".claude.json", WireFormat::Json, &["mcpServers"])),
             skills: ".claude/skills",
@@ -130,18 +131,34 @@ fn skill_to_write(existing: Option<&[u8]>, skill: &SkillDocument) -> Option<Stri
     Some(skills::render_managed(skill))
 }
 
+/// Probe for `$1`: exit 0 when it exists, 1 when verifiably absent, and 3 for
+/// a dangling symlink, which `test -e` alone reports as absent (THE-3301).
+const PROBE_SCRIPT: &str =
+    "if test -e \"$1\"; then exit 0; elif test -L \"$1\"; then exit 3; else exit 1; fi";
+
+/// Whether the probe says the file is there (`Ok(true)`) or verifiably absent
+/// (`Ok(false)`). A dangling symlink is unreadable, not absent: writing to it
+/// would create whatever file the link points at.
+fn probe_outcome(path: &str, code: i32) -> anyhow::Result<bool> {
+    match code {
+        0 => Ok(true),
+        1 => Ok(false),
+        3 => anyhow::bail!("{path} is a dangling symlink; leaving it alone"),
+        other => anyhow::bail!("cannot probe {path} (exit {other})"),
+    }
+}
+
 /// Read a sandbox file: `Ok(None)` only when it is verifiably absent, so a
 /// transient failure is an error and never mistaken for an empty file.
 fn read_if_exists(provider: &Provider, id: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    let argv = ["/bin/sh", "-c", "test -e \"$1\"", "sh", path].map(String::from);
+    let argv = ["/bin/sh", "-c", PROBE_SCRIPT, "sh", path].map(String::from);
     let (code, _) = block_on_provider(|| async { provider.run_exec(id, &argv, None, &[]).await })?;
-    match code {
-        0 => Ok(Some(block_on_provider(|| async {
-            provider.read(id, path).await
-        })?)),
-        1 => Ok(None),
-        other => anyhow::bail!("cannot probe {path} (exit {other})"),
+    if !probe_outcome(path, code)? {
+        return Ok(None);
     }
+    Ok(Some(block_on_provider(|| async {
+        provider.read(id, path).await
+    })?))
 }
 
 fn mkdir_parent(provider: &Provider, id: &str, path: &str) -> anyhow::Result<()> {
@@ -281,6 +298,49 @@ mod tests {
                 &["mcp_servers"][..]
             )
         );
+    }
+
+    #[test]
+    fn layout_matches_agent_names_case_insensitively() {
+        // THE-3301: "Claude" from user config used to get no integration.
+        for kind in ["Claude", "CLAUDE", " Claude-Code ", "Codex", "PI", "Hermes"] {
+            let lower = kind.trim().to_ascii_lowercase();
+            assert_eq!(layout(kind), layout(&lower), "{kind}");
+            assert!(layout(kind).is_some(), "{kind}");
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs the probe script on a temp dir, no event loop"
+    )]
+    fn run_probe(path: &std::path::Path) -> i32 {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", PROBE_SCRIPT, "sh"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .code()
+            .unwrap()
+    }
+
+    #[test]
+    fn probe_refuses_a_dangling_symlink_instead_of_calling_it_absent() {
+        // THE-3301: `test -e` alone reported a dangling link as absent, so the
+        // write went through the link and created its target.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("present");
+        std::fs::write(&file, "x").unwrap();
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+        let live = dir.path().join("live-link");
+        std::os::unix::fs::symlink(&file, &live).unwrap();
+
+        assert!(probe_outcome("p", run_probe(&file)).unwrap());
+        assert!(probe_outcome("p", run_probe(&live)).unwrap());
+        assert!(!probe_outcome("p", run_probe(&dir.path().join("missing"))).unwrap());
+        let err = probe_outcome("p", run_probe(&link)).unwrap_err();
+        assert!(err.to_string().contains("dangling symlink"), "{err}");
     }
 
     #[test]
