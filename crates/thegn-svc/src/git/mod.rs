@@ -2207,7 +2207,7 @@ fn stat_gitdir(loc: &GitLoc) -> Option<std::path::PathBuf> {
 /// still names its branch, matching the local CLI/gix reads.
 const GLYPH_BRANCH_ARGV: [&str; 4] = ["symbolic-ref", "--quiet", "--short", "HEAD"];
 
-/// Map a [`GLYPH_BRANCH_ARGV`] result to the branch glyph: exit 0 is the
+/// Map a `GLYPH_BRANCH_ARGV` result to the branch glyph: exit 0 is the
 /// branch name, exit 1 is a detached HEAD (reported as `"HEAD"`, like the
 /// other backends), anything else is a failed read. Pure.
 fn glyph_branch_from_symbolic_ref(exit: i32, stdout: &str, stderr: &str) -> Result<String> {
@@ -2914,6 +2914,66 @@ fn parse_commit_times(out: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
+fn cli_ahead_behind_with(
+    loc: &GitLoc,
+    mut run: impl FnMut(&GitLoc, &[&str]) -> Result<(i32, String)>,
+) -> Result<Option<(usize, usize)>> {
+    // Resolve the symbolic branch and its configured upstream separately so
+    // an expected missing upstream stays distinct from a failed count read.
+    // Routes through the persistent bridge when connected (no per-op spawn).
+    let (exit, branch) = run(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if exit == 1 {
+        return Ok(None);
+    }
+    anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+    let branch_ref = format!("refs/heads/{}", branch.trim());
+    let (exit, upstream) = run(
+        loc,
+        &[
+            "for-each-ref",
+            "--format=%(upstream)",
+            "--count=1",
+            &branch_ref,
+        ],
+    )?;
+    anyhow::ensure!(
+        exit == 0,
+        "git for-each-ref upstream lookup exited with status {exit}"
+    );
+    let upstream = upstream.trim();
+    if upstream.is_empty() {
+        // A configured merge ref the remote cannot map to a tracking ref is
+        // a failed read, not the genuine no-upstream state.
+        let (code, _) = run(
+            loc,
+            &[
+                "config",
+                "--get",
+                &format!("branch.{}.merge", branch.trim()),
+            ],
+        )?;
+        return no_upstream_from_merge_config(code);
+    }
+    let (exit, out) = run(
+        loc,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{upstream}...HEAD"),
+        ],
+    )?;
+    anyhow::ensure!(
+        exit == 0,
+        "git rev-list upstream count exited with status {exit}"
+    );
+    // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
+    // right side is HEAD (commits ahead).
+    parse_ahead_behind(&out)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
+}
+
 impl GitBackend for CliGit {
     fn status(&self, loc: &GitLoc) -> Result<Vec<FileStatus>> {
         parse_status_porcelain(&run(
@@ -2983,60 +3043,7 @@ impl GitBackend for CliGit {
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
-        // Resolve the symbolic branch and its configured upstream separately so
-        // an expected missing upstream stays distinct from a failed count read.
-        // Routes through the persistent bridge when connected (no per-op spawn).
-        let (exit, branch) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-        if exit == 1 {
-            return Ok(None);
-        }
-        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
-        let branch_ref = format!("refs/heads/{}", branch.trim());
-        let (exit, upstream) = run_status(
-            loc,
-            &[
-                "for-each-ref",
-                "--format=%(upstream)",
-                "--count=1",
-                &branch_ref,
-            ],
-        )?;
-        anyhow::ensure!(
-            exit == 0,
-            "git for-each-ref upstream lookup exited with status {exit}"
-        );
-        let upstream = upstream.trim();
-        if upstream.is_empty() {
-            // A configured merge ref the remote cannot map to a tracking ref is
-            // a failed read, not the genuine no-upstream state.
-            let (code, _) = run_status(
-                loc,
-                &[
-                    "config",
-                    "--get",
-                    &format!("branch.{}.merge", branch.trim()),
-                ],
-            )?;
-            return no_upstream_from_merge_config(code);
-        }
-        let (exit, out) = run_status(
-            loc,
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("{upstream}...HEAD"),
-            ],
-        )?;
-        anyhow::ensure!(
-            exit == 0,
-            "git rev-list upstream count exited with status {exit}"
-        );
-        // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
-        // right side is HEAD (commits ahead).
-        parse_ahead_behind(&out)
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
+        cli_ahead_behind_with(loc, run_status)
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
@@ -6032,6 +6039,39 @@ mod tests {
     }
 
     #[test]
+    fn ahead_behind_preserves_config_lookup_errors_and_missing_upstream() {
+        let loc = GitLoc::provider(vec!["controlled-runner".into()], "/remote/repo");
+        let mut calls = Vec::new();
+        let mut run = |_: &GitLoc, args: &[&str]| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args.first().copied() {
+                Some("symbolic-ref") => Ok((0, "main\n".into())),
+                Some("for-each-ref") => Ok((0, String::new())),
+                Some("config") => Ok((3, "fatal: bad config line 1".into())),
+                _ => unreachable!("unexpected ahead_behind command: {args:?}"),
+            }
+        };
+
+        assert!(cli_ahead_behind_with(&loc, &mut run).is_err());
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2][0], "config");
+
+        calls.clear();
+        let mut run = |_: &GitLoc, args: &[&str]| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args.first().copied() {
+                Some("symbolic-ref") => Ok((0, "main\n".into())),
+                Some("for-each-ref") => Ok((0, String::new())),
+                Some("config") => Ok((1, String::new())),
+                _ => unreachable!("unexpected ahead_behind command: {args:?}"),
+            }
+        };
+        assert_eq!(cli_ahead_behind_with(&loc, &mut run).unwrap(), None);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2][0], "config");
+    }
+
+    #[test]
     fn commit_diff_of_a_merge_matches_first_parent() {
         use super::GitBackend;
         let repo = tempfile::tempdir().unwrap();
@@ -6249,10 +6289,10 @@ mod read_fence_tests {
             format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match thegn_core::fsperm::make_executable_for_test(&signer) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("make signer fixture executable: {error}"),
         }
         super::testutil::git_in(
             dir.path(),
