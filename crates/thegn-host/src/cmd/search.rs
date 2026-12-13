@@ -4,13 +4,14 @@
 //! rows. Query mode prints matches (JSON with `--json`); `--replace <tpl>`
 //! prints a plan (dry run, scooter's `--no-tui` analogue); adding `--apply`
 //! performs the replacement through the SAME guarded write path
-//! ([`crate::search_apply::apply`]) the overlay uses. `--structural` routes
+//! (`crate::search_apply::apply`) the overlay uses. `--structural` routes
 //! through the ast-grep seam (rewrites still land via the guarded path).
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use thegn_core::outln;
 use thegn_core::search_replace::{
-    Edit, SearchMode, SearchSpec, SpanEdit, StructuralSpec, WalkFilter, render_after_line,
+    Edit, FileApplyResult, SearchMode, SearchSpec, SpanEdit, StructuralSpec, WalkFilter,
+    render_after_line,
 };
 
 use crate::search_apply::{self, FileEdits};
@@ -192,10 +193,31 @@ fn run_structural(
     // content (snapshot for drift), grouped by file.
     let mut by_file: std::collections::BTreeMap<String, Vec<SpanEdit>> =
         std::collections::BTreeMap::new();
+    let mut snapshots = std::collections::BTreeMap::<String, String>::new();
+    let mut snapshot_errors = std::collections::BTreeMap::<String, String>::new();
+    let canon_root = root.canonicalize();
     for m in &matches {
-        let abs = root.join(&m.path);
-        let content = std::fs::read_to_string(&abs)
-            .with_context(|| format!("re-reading {} for structural rewrite", m.path))?;
+        if !snapshots.contains_key(&m.path) && !snapshot_errors.contains_key(&m.path) {
+            let snapshot = canon_root
+                .as_ref()
+                .map_err(|e| format!("worktree root could not be resolved: {e}"))
+                .and_then(|canon| search_apply::validate_target(canon, root, &m.path))
+                .and_then(|path| {
+                    std::fs::read_to_string(path)
+                        .map_err(|e| format!("re-reading {} for structural rewrite: {e}", m.path))
+                });
+            match snapshot {
+                Ok(content) => {
+                    snapshots.insert(m.path.clone(), content);
+                }
+                Err(error) => {
+                    snapshot_errors.insert(m.path.clone(), error);
+                }
+            }
+        }
+        let Some(content) = snapshots.get(&m.path) else {
+            continue;
+        };
         if let Some(se) = SpanEdit::from_structural(&content, m) {
             by_file.entry(m.path.clone()).or_default().push(se);
         }
@@ -217,6 +239,9 @@ fn run_structural(
             "{} rewrite(s) planned (dry run — pass --apply to write)",
             matches.iter().filter(|m| m.replacement.is_some()).count()
         );
+        for (path, error) in &snapshot_errors {
+            outln!("  ! {path}: {error}");
+        }
         return Ok(());
     }
 
@@ -224,7 +249,15 @@ fn run_structural(
         .into_iter()
         .map(|(p, e)| (p, FileEdits::Span(e)))
         .collect();
-    let report = search_apply::apply(root, files);
+    let mut report = search_apply::apply(root, files);
+    for (path, error) in snapshot_errors {
+        report.push(FileApplyResult {
+            path,
+            applied: 0,
+            skipped_drift: 0,
+            error: Some(error),
+        });
+    }
     outln!("{}", report.summary_line());
     for f in &report.files {
         if let Some(err) = &f.error {

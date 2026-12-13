@@ -38,7 +38,7 @@ Toggle with `Alt` chords while the surface is open:
 | `Alt-h` | include **hidden** files                                                     |
 | `Alt-i` | ignore `.gitignore` (**no-ignore**)                                          |
 
-`.git/` is always excluded, symlinks out of the worktree are never followed, and
+`.git/` is always excluded, symlinked search paths are never followed, and
 results are bounded by `[search] max_results` (a `truncated` marker shows when
 the cap is hit).
 
@@ -47,12 +47,12 @@ the cap is hit).
 Each match snapshots the line it sat on. When you apply, every file is re-read
 and any match whose line **changed since the scan** is skipped and reported
 (never clobbered) — so a concurrent agent edit can't be lost. Writes are
-atomic (temp-then-rename, permissions preserved). A match reached through a
-symlink inside the worktree edits the file the link points at and leaves the
-link in place; a link that resolves out of the worktree or into `.git/` is
-refused before it is read. A read-only file is reported
-per-file and the rest of the batch still applies. Deselected matches are left
-byte-identical.
+atomic (temp-then-rename, permissions preserved). A symlinked path is refused
+before it is read, including a link introduced after the scan; its referent is
+left untouched. On Unix the temporary copy is owner-only until its original
+permissions are restored. On Windows it inherits the destination directory's
+ACL. A read-only file is reported per-file and the rest of the batch still
+applies. Deselected matches are left byte-identical.
 
 ## Structural rewrites
 

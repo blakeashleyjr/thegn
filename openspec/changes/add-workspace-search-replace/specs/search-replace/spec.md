@@ -54,14 +54,17 @@ Surface state persists for the session only — no database write.
 
 All replacement writes — from the surface, the CLI, and the structural tier —
 SHALL go through a single apply path that runs off the event loop and, per
-file: re-reads the file, verifies each selected match's recorded content
-snapshot still holds (a drifted match MUST be skipped and reported, never
-applied against changed content), applies edits bottom-up, and writes
-atomically (temp-then-rename in place, permissions preserved). The path MUST
-confine writes to the worktree root (no symlink escape) and MUST always
-exclude `.git/`. One file's failure (read-only, permission denied) MUST be
-reported per-file without aborting the batch, and the apply summary MUST be
-surfaced — never silently swallowed.
+file: validates the provider/scanner pathname before reading it, re-reads the
+file, verifies each selected match's recorded content snapshot still holds (a
+drifted match MUST be skipped and reported, never applied against changed
+content), applies edits bottom-up, and writes atomically (temp-then-rename in
+place, permissions preserved). The path MUST confine writes to the worktree
+root, refuse symlinks in the selected path before reading or writing, and MUST
+always exclude `.git/`. Unix temporary files MUST be owner-only until target
+permissions are restored; Windows temporary files inherit the destination
+directory ACL. A read-only file or a permission failure MUST be reported
+per-file without aborting the batch, and the apply summary MUST be surfaced —
+never silently swallowed.
 
 #### Scenario: A file changed since the scan is skipped
 
@@ -74,6 +77,12 @@ surfaced — never silently swallowed.
 - **WHEN** apply hits a file it cannot write
 - **THEN** that file is reported failed with the reason and the remaining
   files are still processed
+
+#### Scenario: A selected pathname becomes a symlink before apply
+
+- **WHEN** a regular file selected by the scan is replaced by a symlink before
+  its edit is applied
+- **THEN** that pathname is refused and the link target remains unchanged
 
 ### Requirement: Structural search is an optional provider seam
 
