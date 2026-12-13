@@ -210,6 +210,17 @@ fn sender_display_prefers_the_name_then_the_address() {
 }
 
 #[test]
+fn sender_display_shows_only_the_first_of_several_mailboxes() {
+    assert_eq!(sender_display("a <a@x>, b <b@y>"), "a");
+    assert_eq!(sender_display("<a@x>, b <b@y>"), "a@x");
+    assert_eq!(sender_display("a@x, b@y"), "a@x");
+    assert_eq!(sender_display("a@x (A, Team), b <b@y>"), "a@x");
+    // A comma inside a quoted name is part of the name.
+    assert_eq!(sender_display("\"Doe, Jane\" <j@x>, b <b@y>"), "Doe, Jane");
+    assert_eq!(sender_display("\"x\\\", y\" <j@x>, b <b@y>"), "x\", y");
+}
+
+#[test]
 fn quoting_refuses_crlf_and_nul_and_escapes() {
     assert_eq!(quote("a\"b\\c").unwrap(), "\"a\\\"b\\\\c\"");
     for bad in ["a\r\nA2 STORE 1 +FLAGS (\\Deleted)", "a\nb", "a\rb", "a\0b"] {
@@ -222,11 +233,57 @@ fn quoting_refuses_crlf_and_nul_and_escapes() {
 }
 
 #[test]
+fn eight_bit_values_are_never_sent_in_a_quoted_string() {
+    // IMAP4rev1 quoted strings are 7-bit.
+    assert_eq!(quote("pässword").err(), Some(ProtoError::Unquotable));
+
+    // An all-ASCII LOGIN is one quoted line.
+    let parts = cmd_login("A2", "me", "pw").unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].as_slice(), b"A2 LOGIN \"me\" \"pw\"\r\n");
+
+    // A non-ASCII password goes as a synchronizing literal.
+    let parts = cmd_login("A2", "me", "pässwörd").unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].as_slice(), b"A2 LOGIN \"me\" {10}\r\n");
+    assert_eq!(parts[1].as_slice(), "pässwörd\r\n".as_bytes());
+
+    // So does a non-ASCII user name, and both at once.
+    let parts = cmd_login("A2", "jöe", "pässwörd").unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].as_slice(), b"A2 LOGIN {4}\r\n");
+    assert_eq!(parts[1].as_slice(), "jöe {10}\r\n".as_bytes());
+    assert_eq!(parts[2].as_slice(), "pässwörd\r\n".as_bytes());
+    assert!(cmd_login("A2", "jöe", "p\0").is_err());
+}
+
+#[test]
+fn non_ascii_mailbox_names_are_modified_utf7() {
+    assert_eq!(mailbox_name("INBOX"), "INBOX");
+    // A name already written in modified UTF-7 is left alone.
+    assert_eq!(mailbox_name("Entw&APw-rfe"), "Entw&APw-rfe");
+    assert_eq!(mailbox_name("Entwürfe"), "Entw&APw-rfe");
+    // RFC 3501 5.1.3's example.
+    assert_eq!(
+        mailbox_name("~peter/mail/台北/日本語"),
+        "~peter/mail/&U,BTFw-/&ZeVnLIqe-"
+    );
+    assert_eq!(mailbox_name("A&B é"), "A&-B &AOk-");
+    // Outside the BMP: a surrogate pair in one run.
+    assert_eq!(mailbox_name("😀"), "&2D3eAA-");
+    assert_eq!(
+        cmd_examine("A3", "Entwürfe").unwrap().as_slice(),
+        b"A3 EXAMINE \"Entw&APw-rfe\"\r\n"
+    );
+    assert!(cmd_examine("A3", "é\r\nA4 DELETE x").is_err());
+}
+
+#[test]
 fn builders_emit_only_read_only_commands() {
     let since = chrono::NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
     let all = [
         cmd_capability("A1").to_vec(),
-        cmd_login("A2", "me", "pw").unwrap().to_vec(),
+        cmd_login("A2", "me", "pw").unwrap()[0].to_vec(),
         cmd_authenticate_plain("A2", "me", "pw").unwrap().to_vec(),
         cmd_examine("A3", "INBOX").unwrap().to_vec(),
         cmd_uid_search_unseen("A4").to_vec(),

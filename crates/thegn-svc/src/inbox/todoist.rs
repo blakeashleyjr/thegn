@@ -8,8 +8,9 @@
 //! written from the published docs and NOT verified live (unverified until
 //! live step I-2).
 //!
-//! Transport policy mirrors `issue/http.rs`: 20 s operation deadline, 5 s
-//! connect, 1 MiB body cap, no redirects, no ambient proxy. The token is
+//! Transport policy mirrors `issue/http.rs`: 20 s operation deadline (one
+//! deadline across every page of a fetch, not per request), 5 s connect,
+//! 1 MiB body cap, no redirects, no ambient proxy. The token is
 //! resolved per fetch and never appears in an error string.
 
 use super::{InboxBackend, InboxCaps, InboxError};
@@ -33,6 +34,8 @@ pub(super) struct TodoistBackend {
     token: String,
     filter: String,
     base: String,
+    /// The deadline for one whole fetch, every page included.
+    operation_timeout: Duration,
 }
 
 impl TodoistBackend {
@@ -44,7 +47,16 @@ impl TodoistBackend {
             token: account.token.clone(),
             filter: account.filter.clone(),
             base: base.to_string(),
+            operation_timeout: OPERATION_TIMEOUT,
         })
+    }
+
+    /// The whole fetch under one operation deadline, so a slow or endlessly
+    /// paginating server cannot hold it for `MAX_PAGES` request timeouts.
+    async fn fetch_bounded(&self, max_items: usize) -> Result<InboxPage, InboxError> {
+        tokio::time::timeout(self.operation_timeout, self.fetch_inner(max_items))
+            .await
+            .unwrap_or(Err(InboxError::Timeout))
     }
 
     async fn fetch_inner(&self, max_items: usize) -> Result<InboxPage, InboxError> {
@@ -62,7 +74,7 @@ impl TodoistBackend {
             .no_brotli()
             .no_deflate()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(OPERATION_TIMEOUT)
+            .timeout(self.operation_timeout)
             .build()
             .map_err(|_| InboxError::Network("http client configuration failed".into()))?;
         let mut items = Vec::new();
@@ -215,7 +227,7 @@ impl InboxBackend for TodoistBackend {
         _cursor: &'a str,
         max_items: usize,
     ) -> BoxFuture<'a, Result<InboxPage, InboxError>> {
-        Box::pin(self.fetch_inner(max_items))
+        Box::pin(self.fetch_bounded(max_items))
     }
 }
 

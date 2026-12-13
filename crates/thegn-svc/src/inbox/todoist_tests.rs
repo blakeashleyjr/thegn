@@ -143,3 +143,54 @@ async fn unresolved_token_is_auth_without_network() {
     let err = b.fetch("", 5).await.unwrap_err();
     assert!(matches!(err, InboxError::Auth(_)), "{err:?}");
 }
+
+/// One deadline covers every page: a server that answers each page well
+/// inside the request timeout but never stops paginating is cut off at the
+/// operation deadline, not after `MAX_PAGES` request timeouts.
+#[tokio::test]
+async fn the_operation_deadline_spans_every_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = served.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                if sock.read(&mut buf).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = format!(
+                    r#"{{"results":[{{"id":"t{n}","content":"x"}}],"next_cursor":"c{n}"}}"#
+                );
+                if sock
+                    .write_all(http("200 OK", "", &body).as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sock.shutdown().await.is_err() {
+                    // The client gave up first.
+                }
+            });
+        }
+    });
+    let mut backend = backend(&base);
+    backend.operation_timeout = Duration::from_millis(500);
+    let started = std::time::Instant::now();
+    let result = backend.fetch("", 1000).await;
+    let elapsed = started.elapsed();
+    assert_eq!(result.err(), Some(InboxError::Timeout));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the fetch ran {elapsed:?}; 20 pages x 150 ms would be 3 s"
+    );
+    assert!(served.load(std::sync::atomic::Ordering::SeqCst) < MAX_PAGES);
+}

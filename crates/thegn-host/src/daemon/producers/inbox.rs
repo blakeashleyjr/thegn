@@ -158,7 +158,9 @@ fn rotation_start(sorted: &[&str], after: Option<&str>) -> usize {
     })
 }
 
-fn fetch_timeout(account: &InboxAccount) -> Duration {
+/// The account's whole-fetch deadline (`timeout_secs`, clamped); shared with
+/// `thegn inbox test` so the CLI honours it too.
+pub(crate) fn fetch_timeout(account: &InboxAccount) -> Duration {
     Duration::from_secs(
         account
             .timeout_secs

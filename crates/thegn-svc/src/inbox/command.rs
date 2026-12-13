@@ -649,13 +649,19 @@ impl InboxBackend for CommandBackend {
     }
 }
 
-/// Whether the account's program can be started: an absolute path must
-/// exist, a relative path with a `/` is checked against `cwd`, and a bare name
-/// is looked up on `PATH`.
+/// Whether the account's program can be started: a configured `cwd` must be
+/// a directory, an absolute path must exist, a relative path with a `/` is
+/// checked against `cwd`, and a bare name is looked up on `PATH`.
 pub fn availability(acct: &InboxAccount) -> Availability {
     let bin = acct.command.first().map(String::as_str).unwrap_or_default();
     if bin.trim().is_empty() {
         return Availability::Unavailable("no command configured".into());
+    }
+    if !acct.cwd.trim().is_empty() {
+        let cwd = thegn_core::util::expand_tilde(&acct.cwd);
+        if !Path::new(&cwd).is_dir() {
+            return Availability::Unavailable(format!("cwd not found: {}", acct.cwd));
+        }
     }
     if bin.contains('/') {
         let expanded = thegn_core::util::expand_tilde(bin);

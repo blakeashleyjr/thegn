@@ -80,3 +80,25 @@ to render.
   has inbox items
 - **THEN** the panel shows a user-visible `work` refresh error
 - **AND** it continues to list the `personal` account's items
+
+### Requirement: Fetches honour the account's limits
+
+One fetch of an account, whether by the daemon or by `thegn inbox test`, SHALL
+end within the account's `timeout_secs`, however many requests or pages it
+takes. Every implemented kind SHALL return up to `max_items` items (1 to 500).
+A `command` account whose configured `cwd` is not a directory SHALL fail to
+start and its probe SHALL report it unavailable, rather than running in the
+daemon's directory. An IMAP account SHALL send non-ASCII credentials as
+literals and a non-ASCII mailbox name in modified UTF-7.
+
+#### Scenario: Endless pagination
+
+- **WHEN** a Todoist server keeps returning a next cursor and `thegn inbox
+  test` runs against it
+- **THEN** the command fails with a timeout no later than the account's
+  `timeout_secs`
+
+#### Scenario: Misspelled cwd
+
+- **WHEN** a `command` account sets `cwd` to a path that does not exist
+- **THEN** its fetch fails with `cwd not found` and its probe is unavailable

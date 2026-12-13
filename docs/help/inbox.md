@@ -38,7 +38,8 @@ workspace or profile overlay, and the Lead cannot set it.
 Each `[[inbox.accounts]]` entry has a `name` (lowercase letters, digits, `_`
 and `-`, up to 40 characters), a `kind`, and the common keys `enabled`,
 `poll_interval_secs` (`0` inherits), `max_items` (1 to 500, default 50) and
-`timeout_secs` (1 to 120, default 30).
+`timeout_secs` (1 to 120, default 30). `timeout_secs` bounds a whole fetch,
+every request or page included, in the daemon and in `thegn inbox test`.
 
 ### Gmail or any mail server over IMAP
 
@@ -56,6 +57,10 @@ password = "keyring:inbox-mail"
 mailbox = "INBOX"
 unseen_only = true
 ```
+
+A `mailbox` name with non-ASCII characters is sent in modified UTF-7 for you;
+an all-ASCII name (including one you already wrote in modified UTF-7) is sent
+as written.
 
 Store the secret first, without it appearing on a command line:
 
@@ -92,6 +97,10 @@ command = ["/home/me/bin/jira-inbox.sh"]   # runs your JQL, prints items
 cwd = "/home/me"
 env = { JIRA_TOKEN = "keyring:inbox-jira" }
 ```
+
+`cwd` must be an existing directory. A missing or misspelled `cwd` fails the
+fetch with `cwd not found` (and `thegn inbox test` and the probe report it)
+instead of running the command somewhere else.
 
 A command's output is a JSON array of objects with `id` and `title`, and
 optionally `url`, `from`, `labels`, `due`, `updated_at` and `priority`. An item

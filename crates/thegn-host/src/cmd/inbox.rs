@@ -353,6 +353,19 @@ fn now_ms() -> i64 {
     thegn_core::util::now().saturating_mul(1000)
 }
 
+/// One `thegn inbox test` fetch under the account's whole-operation deadline,
+/// as the daemon producer bounds it: a backend whose own timeouts are per
+/// request (a paginating API) cannot hold the command past `timeout_secs`.
+async fn test_fetch(
+    backend: &dyn thegn_svc::inbox::InboxBackend,
+    max_items: usize,
+    timeout: std::time::Duration,
+) -> Result<thegn_core::inbox::InboxPage, thegn_svc::inbox::InboxError> {
+    tokio::time::timeout(timeout, backend.fetch("", max_items))
+        .await
+        .unwrap_or(Err(thegn_svc::inbox::InboxError::Timeout))
+}
+
 /// Run one `thegn inbox` verb.
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
     match action {
@@ -377,7 +390,11 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    rt.block_on(backend.fetch("", acct.max_items))
+                    rt.block_on(test_fetch(
+                        backend.as_ref(),
+                        acct.max_items,
+                        crate::daemon::producers::inbox::fetch_timeout(acct),
+                    ))
                 }
                 Err(e) => Err(e),
             };
@@ -556,5 +573,38 @@ mod tests {
                 && l.contains("error: boom")),
             "{lines:?}"
         );
+    }
+
+    /// A backend that never answers.
+    struct Hung;
+    impl thegn_svc::inbox::InboxBackend for Hung {
+        fn kind(&self) -> &'static str {
+            "todoist"
+        }
+        fn caps(&self) -> thegn_svc::inbox::InboxCaps {
+            thegn_svc::inbox::InboxCaps::default()
+        }
+        fn fetch<'a>(
+            &'a self,
+            _cursor: &'a str,
+            _max_items: usize,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<thegn_core::inbox::InboxPage, thegn_svc::inbox::InboxError>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn inbox_test_fetch_is_bounded_by_the_account_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let result = rt.block_on(test_fetch(&Hung, 10, std::time::Duration::from_millis(200)));
+        assert_eq!(result, Err(thegn_svc::inbox::InboxError::Timeout));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

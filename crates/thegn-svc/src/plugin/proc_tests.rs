@@ -171,6 +171,50 @@ fn a_missing_program_is_a_spawn_error() {
 }
 
 #[test]
+fn a_missing_cwd_is_a_spawn_error_not_the_daemon_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-dir");
+    let err = spawn_ndjson(
+        &sh(r#"echo '{"method":"v","params":{}}'"#),
+        &BTreeMap::new(),
+        Some(&missing),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    match err {
+        PluginError::Spawn(why) => assert!(why.contains("cwd not found"), "got {why:?}"),
+        other => panic!("expected Spawn, got {other:?}"),
+    }
+    // A file is not a directory either.
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let err = spawn_ndjson(
+        &sh("true"),
+        &BTreeMap::new(),
+        Some(&file),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PluginError::Spawn(_)), "got {err:?}");
+    // An existing cwd is where the command runs.
+    let out = spawn_ndjson(
+        &sh(r#"printf '{"method":"v","params":{"pwd":"%s"}}\n' "$(pwd -P)""#),
+        &BTreeMap::new(),
+        Some(dir.path()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        out.messages[0].params["pwd"],
+        dir.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+}
+
+#[test]
 fn a_hung_plugin_is_killed_at_its_timeout() {
     let start = std::time::Instant::now();
     let err = spawn_ndjson(

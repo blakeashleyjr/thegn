@@ -49,7 +49,8 @@ pub enum ProtoError {
     BodyLimit(&'static str),
     /// The server sent something that is not IMAP.
     Malformed(&'static str),
-    /// A string handed to a command builder contains CR, LF or NUL.
+    /// A string handed to a command builder contains CR, LF or NUL (or, for
+    /// a quoted string, a non-ASCII byte).
     Unquotable,
 }
 
@@ -58,7 +59,9 @@ impl std::fmt::Display for ProtoError {
         match self {
             ProtoError::BodyLimit(what) => write!(f, "server response exceeds the {what} limit"),
             ProtoError::Malformed(what) => write!(f, "malformed server response: {what}"),
-            ProtoError::Unquotable => write!(f, "value contains CR, LF or NUL"),
+            ProtoError::Unquotable => {
+                write!(f, "value contains CR, LF, NUL or an unquotable byte")
+            }
         }
     }
 }
@@ -751,9 +754,10 @@ fn q_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The sender's display name (decoded, unquoted), or else the address.
+/// The sender's display name (decoded, unquoted), or else the address. With
+/// several mailboxes (`a <a@x>, b <b@y>`) only the first is shown.
 pub fn sender_display(raw_from: &str) -> String {
-    let v = raw_from.trim();
+    let v = first_mailbox(raw_from.trim()).trim();
     if let Some(lt) = v.rfind('<')
         && let Some(gt) = v[lt..].find('>')
     {
@@ -770,6 +774,32 @@ pub fn sender_display(raw_from: &str) -> String {
         None => v,
     };
     decode_words(addr)
+}
+
+/// The text before the first top-level comma: one that is not inside a
+/// quoted string, an `<address>` or a `(comment)`.
+fn first_mailbox(v: &str) -> &str {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut angle = 0usize;
+    let mut comment = 0usize;
+    for (i, c) in v.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || comment > 0 => escaped = true,
+            '"' if comment == 0 => quoted = !quoted,
+            '<' if !quoted && comment == 0 => angle += 1,
+            '>' if !quoted && comment == 0 => angle = angle.saturating_sub(1),
+            '(' if !quoted => comment += 1,
+            ')' if !quoted => comment = comment.saturating_sub(1),
+            ',' if !quoted && angle == 0 && comment == 0 => return &v[..i],
+            _ => {}
+        }
+    }
+    v
 }
 
 fn unquote(s: &str) -> String {
@@ -804,9 +834,13 @@ pub fn percent_encode(s: &str) -> String {
 }
 
 /// An IMAP quoted string. Refuses CR, LF and NUL (they cannot be quoted and
-/// would end the command line).
+/// would end the command line) and any non-ASCII byte: IMAP4rev1 quoted
+/// strings are 7-bit, so 8-bit values go as a literal ([`cmd_login`]) or as
+/// modified UTF-7 ([`mailbox_name`]).
 pub fn quote(s: &str) -> Result<String, ProtoError> {
-    if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+    if s.bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | 0) || !b.is_ascii())
+    {
         return Err(ProtoError::Unquotable);
     }
     let mut out = String::with_capacity(s.len() + 2);
@@ -819,6 +853,67 @@ pub fn quote(s: &str) -> Result<String, ProtoError> {
     }
     out.push('"');
     Ok(out)
+}
+
+/// A mailbox name as sent on the wire (RFC 3501 5.1.3). An all-ASCII name is
+/// sent unchanged, so a name the user already wrote in modified UTF-7 keeps
+/// working; a name with any non-ASCII character is encoded as modified UTF-7
+/// (`&` becomes `&-`, other runs become `&<base64 of UTF-16BE>-` with `,` for
+/// `/`).
+pub fn mailbox_name(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_owned();
+    }
+    let engine = GeneralPurpose::new(
+        &base64::alphabet::IMAP_MUTF7,
+        GeneralPurposeConfig::new().with_encode_padding(false),
+    );
+    let mut out = String::with_capacity(name.len() * 2);
+    let mut run: Vec<u16> = Vec::new();
+    let flush = |run: &mut Vec<u16>, out: &mut String| {
+        if run.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = run.iter().flat_map(|u| u.to_be_bytes()).collect();
+        out.push('&');
+        out.push_str(&engine.encode(bytes));
+        out.push('-');
+        run.clear();
+    };
+    for c in name.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut run, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            let mut units = [0u16; 2];
+            run.extend_from_slice(c.encode_utf16(&mut units));
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// One IMAP `astring` argument appended to `parts`: a quoted string when the
+/// value is 7-bit, otherwise a synchronizing literal (`{n}` CRLF, then after
+/// the server's continuation the raw bytes). NUL is refused either way, and
+/// CR/LF as well (no credential or name the client sends contains them).
+fn push_astring(parts: &mut Vec<Zeroizing<Vec<u8>>>, value: &str) -> Result<(), ProtoError> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(ProtoError::Unquotable);
+    }
+    let current = parts.last_mut().expect("parts starts with the tag");
+    if value.is_ascii() {
+        let quoted = Zeroizing::new(quote(value)?);
+        current.extend_from_slice(quoted.as_bytes());
+    } else {
+        current.extend_from_slice(format!("{{{}}}\r\n", value.len()).as_bytes());
+        parts.push(Zeroizing::new(value.as_bytes().to_vec()));
+    }
+    Ok(())
 }
 
 /// A command line (`<tag> <rest>\r\n`) in a buffer zeroed on drop.
@@ -835,12 +930,23 @@ pub fn cmd_capability(tag: &str) -> Zeroizing<Vec<u8>> {
     line(tag, "CAPABILITY")
 }
 
-/// `LOGIN "user" "pass"`.
-pub fn cmd_login(tag: &str, user: &str, pass: &str) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
-    let user = Zeroizing::new(quote(user)?);
-    let pass = Zeroizing::new(quote(pass)?);
-    let rest = Zeroizing::new(format!("LOGIN {} {}", user.as_str(), pass.as_str()));
-    Ok(line(tag, &rest))
+/// `LOGIN "user" "pass"`, as the parts to send in order. A 7-bit command is
+/// one part; a non-ASCII user or password is sent as a synchronizing literal,
+/// so every part but the first goes only after a `+` continuation from the
+/// server.
+pub fn cmd_login(tag: &str, user: &str, pass: &str) -> Result<Vec<Zeroizing<Vec<u8>>>, ProtoError> {
+    let mut first = Zeroizing::new(Vec::with_capacity(tag.len() + user.len() + pass.len() + 16));
+    first.extend_from_slice(tag.as_bytes());
+    first.extend_from_slice(b" LOGIN ");
+    let mut parts = vec![first];
+    push_astring(&mut parts, user)?;
+    parts.last_mut().expect("parts is never empty").push(b' ');
+    push_astring(&mut parts, pass)?;
+    parts
+        .last_mut()
+        .expect("parts is never empty")
+        .extend_from_slice(b"\r\n");
+    Ok(parts)
 }
 
 /// `AUTHENTICATE PLAIN <base64(\0user\0pass)>` (SASL-IR, RFC 4959).
@@ -865,9 +971,16 @@ pub fn cmd_authenticate_plain(
     Ok(line(tag, &rest))
 }
 
-/// `EXAMINE "<mailbox>"`: read-only open. There is no `SELECT` builder.
+/// `EXAMINE "<mailbox>"`: read-only open, the name in modified UTF-7 when it
+/// is not ASCII ([`mailbox_name`]). There is no `SELECT` builder.
 pub fn cmd_examine(tag: &str, mailbox: &str) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
-    Ok(line(tag, &format!("EXAMINE {}", quote(mailbox)?)))
+    if mailbox.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(ProtoError::Unquotable);
+    }
+    Ok(line(
+        tag,
+        &format!("EXAMINE {}", quote(&mailbox_name(mailbox))?),
+    ))
 }
 
 pub fn cmd_uid_search_unseen(tag: &str) -> Zeroizing<Vec<u8>> {

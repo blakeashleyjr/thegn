@@ -565,7 +565,16 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     super::env::apply_plugin_env(&mut cmd, env);
-    if let Some(d) = cwd.filter(|d| d.is_dir()) {
+    // A configured cwd that is missing or not a directory fails the run: falling
+    // back to the daemon's directory would let a script's relative paths read
+    // the wrong files (THE-3436).
+    if let Some(d) = cwd {
+        if !d.is_dir() {
+            return Err(PluginError::Spawn(format!(
+                "cwd not found: {}",
+                d.display()
+            )));
+        }
         cmd.current_dir(d);
     }
     // Inherited git state would make a plugin that shells out to git operate on
