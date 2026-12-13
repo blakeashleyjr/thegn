@@ -743,7 +743,7 @@ impl TelemetryHistory {
             *dst = normalize_value(*raw, hi_scale, axis_max);
         }
         for (dst, raw) in out.lo.iter_mut().zip(&out.raw_lo) {
-            *dst = normalize_value(*raw, Scale::Fixed(axis_max), axis_max);
+            *dst = normalize_value(*raw, hi_scale, axis_max);
         }
 
         // How much wall time the window really covers: the request, clipped to
@@ -1108,7 +1108,37 @@ mod tests {
             .map(|bucket| bucket.map_or(f32::NAN, |(_, hi)| hi))
             .collect();
         let (hi, axis_max) = series::normalize(&raw_hi, req.scale);
-        let (lo, _) = series::normalize(&raw_lo, Scale::Fixed(axis_max));
+        let lo = raw_lo
+            .iter()
+            .map(|value| {
+                let scale = match req.scale {
+                    Scale::Window => Scale::Fixed(axis_max),
+                    other => other,
+                };
+                match scale {
+                    Scale::Window | Scale::Fixed(_) => {
+                        if value.is_finite() {
+                            (*value / axis_max).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    Scale::Log { floor } => {
+                        if !value.is_finite() || *value <= 0.0 {
+                            0.0
+                        } else {
+                            let floor = if floor.is_finite() && floor > 0.0 {
+                                floor
+                            } else {
+                                1.0
+                            };
+                            ((*value / floor).ln_1p() / (axis_max / floor).ln_1p())
+                                .clamp(0.0, 1.0)
+                        }
+                    }
+                }
+            })
+            .collect();
         let first = history.at.get(idx).copied().unwrap_or(t1);
         SeriesOut {
             hi,
@@ -1225,6 +1255,28 @@ mod tests {
         let bucket = (((time as f64 / (5 * SEC) as f64) * 32.0) as usize).min(31);
         assert!(!buffer.gap[bucket], "an infinite reading remains present");
         assert_eq!(buffer.raw_hi[bucket], f32::INFINITY);
+    }
+
+    #[test]
+    fn log_area_edges_share_the_same_transform_for_single_value_buckets() {
+        let history = history(&[10, 100], SEC, 3 * SEC);
+        let request = SeriesReq {
+            metric: Metric::Cpu,
+            window: Window::EVERYTHING,
+            scale: Scale::Log { floor: 1.0 },
+            buckets: 2,
+            agg: Agg::MinMax,
+            now_ms: 4 * SEC,
+        };
+        let mut buffer = SeriesBuf::default();
+
+        history.series_into(&request, &mut buffer);
+
+        let expected_ten = 11.0_f32.ln() / 101.0_f32.ln();
+        assert!((buffer.hi[0] - expected_ten).abs() < f32::EPSILON);
+        assert!((buffer.lo[0] - expected_ten).abs() < f32::EPSILON);
+        assert_eq!(buffer.hi[1], 1.0);
+        assert_eq!(buffer.lo[1], 1.0);
     }
 
     #[test]
