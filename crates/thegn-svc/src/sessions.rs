@@ -23,6 +23,13 @@ use thegn_core::usage;
 /// and the bound keeps the scan cheap — the same discipline as the token rollup.
 const MAX_SESSIONS: usize = 500;
 
+/// Read budget for a worktree-filtered pass. The worktree is only known after a
+/// transcript's head is parsed, so a filtered pass keeps reading newest-first
+/// past `MAX_SESSIONS` candidates — otherwise a worktree whose sessions are
+/// older than the newest 500 elsewhere would find nothing — but stops here so
+/// the scan stays bounded.
+const MAX_FILTERED_READS: usize = 5000;
+
 /// Narrow a discovery pass.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionFilter<'a> {
@@ -43,6 +50,25 @@ pub fn discover(
     filter: &SessionFilter,
     known_worktrees: &HashSet<String>,
 ) -> Vec<SessionRecord> {
+    discover_bounded(
+        cfg,
+        filter,
+        known_worktrees,
+        MAX_SESSIONS,
+        MAX_FILTERED_READS,
+    )
+}
+
+/// `discover` with explicit bounds: at most `max_sessions` records, and — when
+/// a worktree filter is set — at most `max_filtered_reads` candidate transcripts
+/// examined. Unfiltered passes examine only the newest `max_sessions`.
+fn discover_bounded(
+    cfg: &Config,
+    filter: &SessionFilter,
+    known_worktrees: &HashSet<String>,
+    max_sessions: usize,
+    max_filtered_reads: usize,
+) -> Vec<SessionRecord> {
     // Reuse the usage layer's tested credential-home enumeration (default homes,
     // profile-root scan, configured accounts — `crate::usage`), then keep only
     // the homes whose harness advertises a session store. Dedup lives in
@@ -50,7 +76,7 @@ pub fn discover(
     let homes = usage::discover_homes(&crate::usage::candidate_homes(&cfg.usage, &[]));
 
     // Collect (mtime, path, harness, layout) across every store first, so the
-    // MAX_SESSIONS cap bounds the *reads* to the newest files.
+    // caps bound the *reads* to the newest files.
     let mut found: Vec<(SystemTime, PathBuf, &'static dyn Harness, SessionLayout)> = Vec::new();
     for home in &homes {
         let Some(h) = harness::harness(&home.provider) else {
@@ -71,12 +97,22 @@ pub fn discover(
             found.push((mtime, path, h, layout));
         }
     }
-    // Newest first so the cap keeps the most relevant sessions.
+    // Newest first so the cap keeps the most relevant sessions. The worktree
+    // filter can only be applied after a read, so a filtered pass walks further
+    // down the list (up to its own read budget) to find `max_sessions` matches.
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
-    found.truncate(MAX_SESSIONS);
+    let read_budget = if filter.worktree.is_some() {
+        max_filtered_reads.max(max_sessions)
+    } else {
+        max_sessions
+    };
+    found.truncate(read_budget);
 
     let mut out: Vec<SessionRecord> = Vec::new();
     for (mtime, path, h, layout) in found {
+        if out.len() >= max_sessions {
+            break;
+        }
         let Some(id) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -278,6 +314,58 @@ mod tests {
         assert_eq!(recs[0].id, "rollout-2026-08-25T10-00-00-abc");
         assert_eq!(recs[0].worktree.as_deref(), Some("/srv/app"));
         assert_eq!(recs[0].summary, "Add a flag");
+
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    /// Regression: a worktree whose sessions are older than the newest
+    /// `max_sessions` transcripts elsewhere must still be found by a
+    /// worktree-filtered pass (auto-resume relies on it), within the read budget.
+    #[test]
+    fn worktree_filter_reaches_past_newer_sessions_in_other_projects() {
+        let home = tmpdir("claude-filter-depth");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let write = |name: &str, cwd: &str, age_secs: u64| {
+            let path = proj.join(format!("{name}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(r#"{{"type":"user","cwd":"{cwd}","message":{{"content":"hi"}}}}"#),
+            )
+            .unwrap();
+            let t = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        // The target session is the oldest; four newer ones live elsewhere.
+        write("target", "/w/mine", 1000);
+        for i in 0..4 {
+            write(&format!("other{i}"), "/w/other", 10 + i);
+        }
+        let cfg = cfg_for("claude", &home);
+        let filter = SessionFilter {
+            worktree: Some("/w/mine"),
+            ..Default::default()
+        };
+
+        // Cap of 2 records: the newest 2 are both elsewhere, but the filtered
+        // pass keeps reading and finds the target.
+        let recs = discover_bounded(&cfg, &filter, &HashSet::new(), 2, 10);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].id, "target");
+
+        // The read budget still bounds the scan.
+        let recs = discover_bounded(&cfg, &filter, &HashSet::new(), 2, 3);
+        assert!(recs.is_empty(), "{recs:?}");
+
+        // Unfiltered passes keep the plain newest-N cap.
+        let recs = discover_bounded(&cfg, &SessionFilter::default(), &HashSet::new(), 2, 10);
+        assert_eq!(recs.len(), 2);
+        assert!(recs.iter().all(|r| r.id != "target"));
 
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
     }

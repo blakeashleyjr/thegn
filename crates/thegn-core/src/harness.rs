@@ -756,6 +756,15 @@ fn message_text(content: &serde_json::Value) -> Option<String> {
     (!out.trim().is_empty()).then_some(out)
 }
 
+/// Split a transcript head into lines over the raw bytes, skipping any line that
+/// is not valid UTF-8 — one stray byte (pasted binary in an early tool result, or
+/// a head cut mid-character) must cost only that line, not the whole summary.
+fn utf8_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+}
+
 /// One-line cap for a discovered session's summary.
 const SUMMARY_MAX: usize = 120;
 
@@ -763,10 +772,9 @@ const SUMMARY_MAX: usize = 120;
 /// and the first user turn's text. Lenient and best-effort — a transcript being
 /// written can have a truncated tail — and never returns transcript bodies.
 pub fn parse_claude_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
-    let text = std::str::from_utf8(bytes).ok()?;
     let mut out = SessionSummary::default();
     let mut found = false;
-    for line in text.lines() {
+    for line in utf8_lines(bytes) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -801,10 +809,9 @@ pub fn parse_claude_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
 /// (from a `session_meta` / `turn_context` payload) and the first user message.
 /// Lenient — Codex has drifted its record shapes — and credential-free.
 pub fn parse_codex_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
-    let text = std::str::from_utf8(bytes).ok()?;
     let mut out = SessionSummary::default();
     let mut found = false;
-    for line in text.lines() {
+    for line in utf8_lines(bytes) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1195,7 +1202,9 @@ mod tests {
     fn headless_templates_match_the_pre_seam_match_arms() {
         assert_eq!(
             harness("claude").unwrap().headless_template(),
-            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+            Some(
+                "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
+            )
         );
         assert_eq!(
             harness("codex").unwrap().headless_template(),
@@ -1333,6 +1342,28 @@ mod tests {
         // JSON with no cwd/user turn → Some, but empty fields.
         let s = parse_claude_session_summary(br#"{"type":"system"}"#).unwrap();
         assert!(s.cwd.is_none() && s.summary.is_empty());
+    }
+
+    #[test]
+    fn session_summary_parsers_skip_invalid_utf8_lines() {
+        // An early line with an invalid byte (pasted binary in a tool result)
+        // must not hide the cwd and first user turn on later lines.
+        let mut claude = br#"{"type":"tool_result","content":"bin"#.to_vec();
+        claude.extend_from_slice(b"\xff\xfe\"}\n");
+        claude.extend_from_slice(br#"{"type":"user","cwd":"/w","message":{"content":"Fix it"}}"#);
+        let s = parse_claude_session_summary(&claude).unwrap();
+        assert_eq!(s.cwd.as_deref(), Some("/w"));
+        assert_eq!(s.summary, "Fix it");
+
+        let mut codex = b"\xc3\n".to_vec();
+        codex.extend_from_slice(br#"{"type":"session_meta","payload":{"cwd":"/srv/app"}}"#);
+        codex.extend_from_slice(b"\n");
+        codex.extend_from_slice(
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Add a flag"}}"#,
+        );
+        let s = parse_codex_session_summary(&codex).unwrap();
+        assert_eq!(s.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(s.summary, "Add a flag");
     }
 
     #[test]
