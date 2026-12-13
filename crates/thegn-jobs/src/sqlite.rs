@@ -2,6 +2,7 @@
 //! callers must run them on a bounded worker, not an event loop.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
+    collections::HashSet,
     num::NonZeroU64,
     path::Path,
     sync::{Arc, Mutex},
@@ -128,7 +129,7 @@ impl Queue {
         digest: &str,
         deadline_ms: u64,
     ) -> Result<(), QueueError> {
-        if [run, key, digest].iter().any(|s| s.is_empty()) || deadline_ms <= (self.clock)() {
+        if [run, key, digest].iter().any(|s| s.is_empty()) {
             return Err(QueueError::Invalid);
         }
         let tx = self
@@ -146,6 +147,11 @@ impl Queue {
                 return Err(QueueError::Conflict);
             }
         } else {
+            // Only a new admission must still be in the future; an identical
+            // replay of an existing row stays idempotent after its deadline.
+            if deadline_ms <= (self.clock)() {
+                return Err(QueueError::Invalid);
+            }
             tx.execute("INSERT INTO job_run(run_id,submit_key,request_digest,state,deadline_ms) VALUES(?1,?2,?3,'queued',?4)", params![run,key,digest,sql_int(deadline_ms)?])?;
         }
         tx.commit()?;
@@ -310,10 +316,13 @@ impl Queue {
         receipt: &str,
         artifacts: &[(String, String)],
     ) -> Result<CommitOutcome, QueueError> {
-        if fingerprint.is_empty()
-            || receipt.is_empty()
-            || artifacts.iter().any(|(n, d)| n.is_empty() || d.is_empty())
-        {
+        if fingerprint.is_empty() || receipt.is_empty() {
+            return Err(QueueError::Invalid);
+        }
+        let mut artifact_names = HashSet::with_capacity(artifacts.len());
+        if artifacts.iter().any(|(name, digest)| {
+            name.is_empty() || digest.is_empty() || !artifact_names.insert(name.as_str())
+        }) {
             return Err(QueueError::Invalid);
         }
         let now = sql_int((self.clock)())?;
@@ -334,10 +343,14 @@ impl Queue {
             return Err(QueueError::Fenced);
         }
         for (name, digest) in artifacts {
-            tx.execute(
-                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES(?1,?2,?3,?4)",
+            let inserted = tx.execute(
+                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES(?1,?2,?3,?4) \
+                 ON CONFLICT(run_id,name) DO NOTHING",
                 params![attempt.run_id, epoch, name, digest],
             )?;
+            if inserted == 0 {
+                return Err(QueueError::Conflict);
+            }
         }
         tx.execute("UPDATE job_attempt SET state='committed',fingerprint=?3,receipt=?4 WHERE run_id=?1 AND epoch=?2", params![attempt.run_id,epoch,fingerprint,receipt])?;
         tx.execute(
@@ -386,5 +399,34 @@ impl Queue {
         Ok(stmt
             .query_map([run], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_maps_name_already_stored_for_run_to_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+        queue.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+        // The public API completes the run on publish, so seed a row that a
+        // previous publication for this run would have left behind.
+        queue
+            .conn
+            .execute(
+                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES('run',?1,'out.tar','sha256:old')",
+                [sql_int(attempt.epoch).unwrap()],
+            )
+            .unwrap();
+
+        let artifacts = [("out.tar".to_string(), "sha256:new".to_string())];
+        assert!(matches!(
+            queue.publish(&attempt, "fingerprint", "receipt", &artifacts),
+            Err(QueueError::Conflict)
+        ));
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
     }
 }
