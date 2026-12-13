@@ -962,6 +962,18 @@
       "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
     },
     {
+      "change": "add-session-input-idempotency",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3192",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Add bounded in-memory Idempotency-Key replay protection to HTTP sessions.input."
+    },
+    {
       "change": "add-skills-registry",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",

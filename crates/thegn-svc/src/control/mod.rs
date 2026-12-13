@@ -33,6 +33,7 @@ pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
+pub mod idempotency;
 #[cfg(feature = "iroh")]
 pub mod iroh;
 pub mod open_fields;
@@ -1451,6 +1452,24 @@ pub trait ControlApi: Send + Sync + 'static {
         session: &'a str,
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>>;
+
+    /// Validate a Lead's ownership of a session without writing input.
+    /// Cached HTTP replays use this to preserve listener confinement while
+    /// still returning the original response without dispatching again.
+    /// Implementations must audit both authorized and refused checks. The
+    /// default refuses so an API without Lead ownership tracking fails closed.
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        _caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            Err(ControlError::FailedPrecondition(format!(
+                "{}this daemon does not record who opened {session}",
+                thegn_core::lead_confine::REFUSAL_PREFIX
+            )))
+        })
+    }
 
     /// `sessions.input` for a Lead-confined caller ([`thegn_core::lead_confine`]).
     /// The transport has already checked the bytes are plain text and Enter

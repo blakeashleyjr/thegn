@@ -2069,6 +2069,13 @@
       "changes": [
         "add-session-list-live-state"
       ]
+    },
+    {
+      "issue": "THE-3192",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-session-input-idempotency"
+      ]
     }
   ]
 }

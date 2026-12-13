@@ -54,6 +54,11 @@ struct FakeApi {
     calls: Mutex<Vec<String>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
+    fail_send_input: std::sync::atomic::AtomicBool,
+    hold_send_input: std::sync::atomic::AtomicBool,
+    send_input_started: tokio::sync::Notify,
+    release_send_input: tokio::sync::Notify,
+    reject_confined_input: std::sync::atomic::AtomicBool,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
 }
 
@@ -467,7 +472,44 @@ impl ControlApi for FakeApi {
         _bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record("send_input");
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.send_input_started.notify_one();
+            if self
+                .hold_send_input
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.release_send_input.notified().await;
+            }
+            if self
+                .fail_send_input
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(super::ControlError::ResourceExhausted(
+                    "input queue is full".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        caller: super::LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("lead_input_precheck:{}:{session}", caller.label));
+        let reject = self
+            .reject_confined_input
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            if reject {
+                Err(super::ControlError::FailedPrecondition(
+                    "session is not Lead-owned".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn send_input_confined<'a>(
         &'a self,
@@ -480,7 +522,18 @@ impl ControlApi for FakeApi {
             caller.label,
             String::from_utf8_lossy(&bytes).escape_debug()
         ));
-        Box::pin(async { Ok(()) })
+        let reject = self
+            .reject_confined_input
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            if reject {
+                Err(super::ControlError::FailedPrecondition(
+                    "session is not Lead-owned".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn resize<'a>(
         &'a self,
@@ -749,6 +802,7 @@ fn rig(local_admin: bool) -> Rig {
         server_label: "test thegn".into(),
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
     };
@@ -2575,6 +2629,7 @@ async fn pairing_lifecycle_publishes_feed_frames() {
         server_label: "test thegn".into(),
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
     };
@@ -4433,6 +4488,326 @@ async fn a_normal_write_token_input_is_unaffected() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+async fn post_input_keyed(
+    r: &Rig,
+    bearer: &str,
+    key: Option<&str>,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_input_keyed_path(r, bearer, key, "/v1/sessions/s1/input", body).await
+}
+
+async fn post_input_keyed_path(
+    r: &Rig,
+    bearer: &str,
+    key: Option<&str>,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_input_keyed_state(
+        r.state.clone(),
+        bearer.to_owned(),
+        key.map(str::to_owned),
+        path.to_owned(),
+        body,
+    )
+    .await
+}
+
+async fn post_input_keyed_state(
+    state: ControlState,
+    bearer: String,
+    key: Option<String>,
+    path: String,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .header("x-thegn-caller", "user");
+    if let Some(key) = key.as_deref() {
+        request = request.header("idempotency-key", key);
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn input_with_same_key_is_delivered_once() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls","enter":true});
+    let first = post_input_keyed(&r, &bearer, Some(&key), body.clone()).await;
+    let replay = post_input_keyed(&r, &bearer, Some(&key), body).await;
+    assert_eq!(first, (StatusCode::OK, serde_json::json!({"sent":true})));
+    assert_eq!(replay, (StatusCode::OK, serde_json::json!({"sent":true})));
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn concurrent_input_retry_waits_for_and_replays_first_result() {
+    let r = rig(false);
+    r.api
+        .hold_send_input
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    let first = tokio::spawn(post_input_keyed_state(
+        r.state.clone(),
+        bearer.clone(),
+        Some(key.clone()),
+        "/v1/sessions/s1/input".into(),
+        body.clone(),
+    ));
+    r.api.send_input_started.notified().await;
+    let second = tokio::spawn(post_input_keyed_state(
+        r.state.clone(),
+        bearer,
+        Some(key),
+        "/v1/sessions/s1/input".into(),
+        body,
+    ));
+    r.api.release_send_input.notify_one();
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    assert_eq!(second.await.unwrap().0, StatusCode::OK);
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn completed_api_error_is_replayed_without_redispatch() {
+    let r = rig(false);
+    r.api
+        .fail_send_input
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    let first = post_input_keyed(&r, &bearer, Some(&key), body.clone()).await;
+    let replay = post_input_keyed(&r, &bearer, Some(&key), body).await;
+    assert_eq!(first, replay);
+    assert_eq!(first.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn cancelled_input_reservation_is_retryable() {
+    let r = rig(false);
+    r.api
+        .hold_send_input
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    let first = tokio::spawn(post_input_keyed_state(
+        r.state.clone(),
+        bearer.clone(),
+        Some(key.clone()),
+        "/v1/sessions/s1/input".into(),
+        body.clone(),
+    ));
+    r.api.send_input_started.notified().await;
+    first.abort();
+    assert!(first.await.is_err());
+    r.api
+        .hold_send_input
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        post_input_keyed(&r, &bearer, Some(&key), body).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["send_input", "send_input"]);
+}
+
+#[tokio::test]
+async fn input_with_same_key_and_different_body_is_409() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    assert_eq!(
+        post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"text":"a"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) =
+        post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"text":"b"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "conflict");
+    let (status, _) =
+        post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"b64":"YQ=="})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn input_without_key_is_unchanged() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    let body = serde_json::json!({"text":"ls","enter":true});
+    assert_eq!(
+        post_input_keyed(&r, &bearer, None, body.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_input_keyed(&r, &bearer, None, body).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["send_input", "send_input"]);
+}
+
+#[test]
+fn idempotency_cache_is_bounded() {
+    let cache = super::idempotency::InputIdempotency::default();
+    let hash = super::idempotency::body_hash(b"input");
+    for index in 0..=super::idempotency::INPUT_IDEMPOTENCY_CAP {
+        let key = format!("key-{index:012}");
+        let super::idempotency::Begin::Fresh(reservation) = cache.begin("p", "s", &key, hash)
+        else {
+            panic!("expected fresh reservation")
+        };
+        reservation.finish(super::idempotency::ReplayResponse {
+            status: 200,
+            body: serde_json::json!({"sent":true}),
+        });
+    }
+    assert_eq!(cache.len(), super::idempotency::INPUT_IDEMPOTENCY_CAP);
+    assert!(matches!(
+        cache.begin("p", "s", "key-000000000000", hash),
+        super::idempotency::Begin::Fresh(_)
+    ));
+    assert!(matches!(
+        cache.begin("p", "s", "key-000000001000", hash),
+        super::idempotency::Begin::Replay(_)
+    ));
+}
+
+#[tokio::test]
+async fn key_is_scoped_to_the_pairing() {
+    let r = rig(false);
+    let first = token(&r, "read,write");
+    let second = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    assert_eq!(
+        post_input_keyed(&r, &first, Some(&key), body.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_input_keyed(&r, &second, Some(&key), body).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["send_input", "send_input"]);
+}
+
+#[tokio::test]
+async fn invalid_idempotency_key_is_400() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    for key in [
+        "k".repeat(15),
+        "k".repeat(65),
+        format!("{}x/y", "k".repeat(16)),
+        format!("{} x", "k".repeat(16)),
+    ] {
+        let (status, _) =
+            post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"text":"a"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "key {key:?}");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn lead_input_replay_writes_once() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    assert_eq!(
+        post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions/w1/input", body.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions/w1/input", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        r.api.calls(),
+        [
+            format!("lead_input_precheck:{LEAD_LABEL}:w1"),
+            format!("send_input_confined:{LEAD_LABEL}:w1:ls"),
+            format!("lead_input_precheck:{LEAD_LABEL}:w1"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ordinary_listener_success_does_not_bypass_lead_session_authorization_on_replay() {
+    let mut r = rig(false);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    assert_eq!(
+        post_input_keyed(&r, &bearer, Some(&key), body.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    r.state.lead_listener = true;
+    r.api
+        .reject_confined_input
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        post_input_keyed_path(&r, &bearer, Some(&key), "/v1/sessions/s1/input", body)
+            .await
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(r.api.calls(), ["send_input", "lead_input_precheck:test:s1"]);
+}
+
+#[tokio::test]
+async fn cors_preflight_allows_idempotency_key() {
+    let mut r = rig(false);
+    r.state.cors_origins = vec!["https://client.example".into()];
+    let request = Request::builder()
+        .method("OPTIONS")
+        .uri("/v1/sessions/s1/input")
+        .header("origin", "https://client.example")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization,content-type,idempotency-key",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let allowed = response
+        .headers()
+        .get("access-control-allow-headers")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        allowed.to_ascii_lowercase().contains("idempotency-key"),
+        "{allowed}"
+    );
 }
 
 /// An API impl that does not record who opened a session types nothing for
