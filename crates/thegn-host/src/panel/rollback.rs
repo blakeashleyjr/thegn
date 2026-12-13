@@ -29,6 +29,10 @@ pub struct RollbackRow {
     /// Untracked files are *deleted* on discard (`clean -f`); tracked ones are
     /// restored from HEAD (`checkout HEAD --` — index and worktree both).
     pub untracked: bool,
+    /// Whether discarding this row removes the file from disk: untracked
+    /// files, and tracked rows with no HEAD version (status `A` — a staged-new
+    /// or intent-to-add file), which `discard_file` removes with `rm -f`.
+    pub deletes: bool,
 }
 
 /// What a key meant to the modal.
@@ -55,10 +59,14 @@ impl RollbackModal {
         let rows = changes
             .iter()
             .filter(|c| c.stage != Stage::Conflict)
-            .map(|c| RollbackRow {
-                path: c.path.clone(),
-                status: c.status.clone(),
-                untracked: c.stage == Stage::Untracked,
+            .map(|c| {
+                let untracked = c.stage == Stage::Untracked;
+                RollbackRow {
+                    path: c.path.clone(),
+                    status: c.status.clone(),
+                    untracked,
+                    deletes: untracked || c.status == "A",
+                }
             })
             .collect();
         RollbackModal {
@@ -100,22 +108,48 @@ impl RollbackModal {
     /// The `(path, untracked)` pairs to discard — the marked rows, or (when
     /// nothing is marked) the cursor row as a convenience.
     pub fn marked_paths(&self) -> Vec<(String, bool)> {
-        let idxs: Vec<usize> = if !self.marked.is_empty() {
-            self.marked.iter().copied().collect()
-        } else if self.rows.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.cursor.min(self.rows.len() - 1)]
-        };
-        idxs.into_iter()
+        self.selection()
+            .into_iter()
             .filter_map(|i| self.rows.get(i))
             .map(|r| (r.path.clone(), r.untracked))
             .collect()
     }
 
-    /// How many untracked files the current selection would delete.
-    pub fn untracked_in_selection(&self) -> usize {
-        self.marked_paths().iter().filter(|(_, u)| *u).count()
+    /// The row indices the current selection covers — the marked rows, or the
+    /// cursor row when nothing is marked (the same rule as `marked_paths`).
+    fn selection(&self) -> Vec<usize> {
+        if !self.marked.is_empty() {
+            self.marked
+                .iter()
+                .copied()
+                .filter(|i| *i < self.rows.len())
+                .collect()
+        } else if self.rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.cursor.min(self.rows.len() - 1)]
+        }
+    }
+
+    /// How many files the current selection would delete from disk
+    /// (untracked files plus staged-new ones, which have no HEAD version).
+    pub fn deletes_in_selection(&self) -> usize {
+        self.selection()
+            .into_iter()
+            .filter(|i| self.rows[*i].deletes)
+            .count()
+    }
+
+    /// The header badge: how many files Enter would discard (the cursor row
+    /// counts when nothing is marked) and how many of those it deletes.
+    pub fn badge(&self) -> String {
+        let n = self.selection().len();
+        let deletes = self.deletes_in_selection();
+        if deletes > 0 {
+            format!(" {n} selected · {deletes} delete ")
+        } else {
+            format!(" {n} selected ")
+        }
     }
 
     /// Build the cursor row's preview lines from the panel hunk cache. Untracked
@@ -199,14 +233,9 @@ impl RollbackModal {
         const COLS: usize = 76;
         let list_rows = self.rows.len().min(10);
         let preview_rows = preview.len().min(8);
-        // Surface the irreversible part: untracked files are *deleted*, not
-        // restorable from HEAD, so call out their count in the badge.
-        let deletes = self.untracked_in_selection();
-        let badge = if deletes > 0 {
-            format!(" {} marked · {deletes} delete ", self.marked.len())
-        } else {
-            format!(" {} marked ", self.marked.len())
-        };
+        // Surface the irreversible part: untracked and staged-new files are
+        // *deleted*, not restorable from HEAD, so call out their count.
+        let badge = self.badge();
         let spec = LayerSpec {
             title: "rollback changes".into(),
             badge: Some(badge),
@@ -225,10 +254,16 @@ impl RollbackModal {
             fg: Tok::Slot(S::Ghost3),
         };
         let mut y = inner.y;
+        // The layer clamps to small screens, so lay out against the interior
+        // actually granted: the footer owns the last row, everything else
+        // stops above it.
+        let fy = inner.y + inner.rows - 1;
+        let list_vis = list_rows.min(fy - inner.y);
 
-        // Rows: checkbox + status + path; cursor row tinted.
-        let offset = self.cursor.saturating_sub(list_rows.saturating_sub(1));
-        for (row, r) in self.rows.iter().enumerate().skip(offset).take(list_rows) {
+        // Rows: checkbox + status + path; cursor row tinted. Scroll against
+        // the visible row count so the cursor row is always on screen.
+        let offset = self.cursor.saturating_sub(list_vis.saturating_sub(1));
+        for (row, r) in self.rows.iter().enumerate().skip(offset).take(list_vis) {
             let checked = self.marked.contains(&row);
             let box_glyph = if checked { "☑ " } else { "☐ " };
             let status_tok = if r.untracked {
@@ -242,7 +277,7 @@ impl RollbackModal {
                 seg(status_tok, format!("{:<2} ", r.status)),
                 seg(Tok::Slot(S::Text), r.path.clone()),
             ];
-            if r.untracked {
+            if r.deletes {
                 segs.push(seg(Tok::Slot(S::Ghost2), "  (delete)"));
             }
             let bg = if row == self.cursor {
@@ -254,17 +289,19 @@ impl RollbackModal {
             y += 1;
         }
 
-        if preview_rows > 0 && y < inner.y + inner.rows {
+        if preview_rows > 0 && y + 1 < fy {
             seg::draw_line(surface, inner.x, y, inner.cols, &rule, panel);
             y += 1;
-            for pl in preview.iter().take(preview_rows.saturating_sub(1)) {
+            for pl in preview.iter().take(preview_rows) {
+                if y >= fy {
+                    break;
+                }
                 seg::draw_line(surface, inner.x, y, inner.cols, pl, panel);
                 y += 1;
             }
         }
 
         // Footer.
-        let fy = inner.y + inner.rows - 1;
         let footer = Line::segs(vec![
             seg(Tok::Slot(S::Ghost2), "space"),
             seg(Tok::Slot(S::Ghost), " mark  "),
@@ -350,7 +387,7 @@ mod tests {
         // a.rs/b.rs tracked (false), new.txt untracked (true).
         assert!(paths.contains(&("a.rs".to_string(), false)));
         assert!(paths.contains(&("new.txt".to_string(), true)));
-        assert_eq!(m.untracked_in_selection(), 1);
+        assert_eq!(m.deletes_in_selection(), 1);
     }
 
     #[test]
@@ -358,6 +395,103 @@ mod tests {
         let mut m = modal();
         m.move_down(); // cursor on b.rs
         assert_eq!(m.marked_paths(), vec![("b.rs".to_string(), false)]);
+    }
+
+    #[test]
+    fn staged_new_file_is_flagged_as_a_delete() {
+        // `discard_file` removes a file with no HEAD version (`rm -f`), so a
+        // staged-new row must be called out as a delete like an untracked one,
+        // while still taking the tracked (HEAD-probing) discard path.
+        let mut added = change("fresh.rs", Stage::Staged);
+        added.status = "A".into();
+        let m = RollbackModal::from_changes(&[added, change("a.rs", Stage::Unstaged)]);
+        assert!(m.rows[0].deletes && !m.rows[0].untracked);
+        assert!(!m.rows[1].deletes);
+        assert_eq!(m.marked_paths(), vec![("fresh.rs".to_string(), false)]);
+        assert_eq!(m.deletes_in_selection(), 1);
+        assert_eq!(m.badge(), " 1 selected · 1 delete ");
+    }
+
+    #[test]
+    fn badge_counts_the_cursor_row_when_nothing_is_marked() {
+        // Enter with nothing marked discards the cursor row, so the badge must
+        // not claim "0" files while announcing a delete.
+        let mut m = modal();
+        m.move_down();
+        m.move_down(); // cursor on new.txt (untracked)
+        assert_eq!(m.badge(), " 1 selected · 1 delete ");
+        m.select_all();
+        assert_eq!(m.badge(), " 3 selected · 1 delete ");
+    }
+
+    fn render_text(m: &RollbackModal, cols: usize, rows: usize) -> String {
+        let mut surface = Surface::new(cols, rows);
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows,
+        };
+        let preview = m.preview_for(&std::collections::HashMap::new());
+        m.render(&mut surface, screen, &preview);
+        surface.screen_chars_to_string()
+    }
+
+    #[test]
+    fn render_shows_a_single_line_preview() {
+        // The untracked note (and "no cached diff") is one line; the preview
+        // loop used to draw `len - 1` lines, so it never appeared.
+        let mut m = modal();
+        m.move_down();
+        m.move_down(); // cursor on new.txt (untracked)
+        assert!(render_text(&m, 100, 40).contains("whole file deleted"));
+        m.move_up(); // b.rs: tracked, cold hunk cache
+        assert!(render_text(&m, 100, 40).contains("no cached diff"));
+    }
+
+    #[test]
+    fn render_keeps_the_cursor_row_visible_on_a_short_screen() {
+        // The layer clamps to the screen; the list must scroll against the
+        // rows actually granted, or the row Enter discards is off-screen.
+        let changes: Vec<ChangeRow> = (0..20)
+            .map(|i| change(&format!("f{i}.rs"), Stage::Unstaged))
+            .collect();
+        let mut m = RollbackModal::from_changes(&changes);
+        for _ in 0..19 {
+            m.move_down();
+        }
+        let text = render_text(&m, 100, 10);
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
+        let cursor_row = at("f19.rs").expect("cursor row drawn");
+        let footer_row = at("discard").expect("footer drawn");
+        // Rows past the box used to be drawn below the footer (termwiz clamps
+        // them onto the last screen row), outside the modal's frame.
+        assert!(
+            cursor_row < footer_row,
+            "cursor row inside the box:\n{text}"
+        );
+    }
+
+    #[test]
+    fn help_describes_the_irreversible_discard() {
+        // The help pages described `rollback` as restoring "a prior
+        // snapshot"; it is a permanent discard that deletes untracked and
+        // newly added files.
+        let page = include_str!("../../../../docs/help/git-and-diffs.md");
+        let section = page
+            .split("## Rollback")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("rollback section");
+        assert!(!section.contains("prior snapshot"));
+        assert!(section.contains("permanent") && section.contains("**deleted**"));
+        let quick = include_str!("../../../../docs/help/quick-reference.md");
+        let row = quick
+            .lines()
+            .find(|l| l.contains("`rollback` (palette)"))
+            .expect("quick-reference row");
+        assert!(!row.contains("snapshot") && row.contains("deleted"));
     }
 
     #[test]

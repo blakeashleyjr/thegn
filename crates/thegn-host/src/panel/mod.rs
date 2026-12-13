@@ -1162,7 +1162,7 @@ pub fn build_file_tree(paths: &[String]) -> Vec<FileEntry> {
                 out.push(FileEntry {
                     name: parts[d - 1].to_string(),
                     path: dir,
-                    depth: (d - 1) as u8,
+                    depth: tree_depth(d - 1),
                     is_dir: true,
                 });
             }
@@ -1170,11 +1170,17 @@ pub fn build_file_tree(paths: &[String]) -> Vec<FileEntry> {
         out.push(FileEntry {
             name: parts[parts.len() - 1].to_string(),
             path: path.clone(),
-            depth: (parts.len() - 1) as u8,
+            depth: tree_depth(parts.len() - 1),
             is_dir: false,
         });
     }
     out
+}
+
+/// Clamp a nesting level to the tree's `u8` depth. A plain `as u8` wrapped a
+/// path nested 256+ levels back to depth 0, drawing it as a top-level row.
+fn tree_depth(level: usize) -> u8 {
+    u8::try_from(level).unwrap_or(u8::MAX)
 }
 
 /// Aggregated changed-file counts and diffstat for a directory.
@@ -2680,6 +2686,21 @@ mod tests {
                 ("src/cmd/pr.rs".into(), 2, false),
                 ("src/main.rs".into(), 1, false),
             ]
+        );
+    }
+
+    #[test]
+    fn file_tree_depth_saturates_instead_of_wrapping() {
+        // 300 components: the leaf sits at level 299, which `as u8` wrapped
+        // to 43 (and the 257th dir to 0, rendering as top-level).
+        let path = vec!["d"; 299].join("/") + "/leaf.rs";
+        let tree = build_file_tree(&[path]);
+        let leaf = tree.last().unwrap();
+        assert!(!leaf.is_dir);
+        assert_eq!(leaf.depth, u8::MAX);
+        assert!(
+            tree.windows(2).all(|w| w[1].depth >= w[0].depth),
+            "depth never wraps back toward 0"
         );
     }
 

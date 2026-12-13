@@ -274,9 +274,14 @@ TTL, which defaults to ten minutes.
 
 ## Rollback
 
-`rollback` restores a worktree to a prior snapshot when a run goes wrong
-— the undo for "the agent made a mess". It is palette-runnable and
-bindable like the sync actions.
+`rollback` opens a discard window over the worktree's uncommitted changes
+— the cleanup for "the agent made a mess". It is palette-runnable and
+bindable like the sync actions. `space` marks a file, `a` marks all, `c`
+clears the marks, and `enter` discards the marked files (or the file under
+the cursor when nothing is marked); `esc` cancels. Discarding is permanent:
+tracked files go back to their HEAD version (index and working tree), and
+untracked or newly added files are **deleted**. Rows marked `(delete)` and
+the delete count in the header show which. Conflicted files are left out.
 If snapshot creation fails, thegn restores the index; if that restoration also
 fails, the error says the changes are staged. If a patch cannot be reapplied
 after it is moved, the error says to undo with `z`; if `rebase --abort` fails
