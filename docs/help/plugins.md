@@ -378,7 +378,9 @@ state and reports an enabled plugin as `unknown` with
 If the plugin host, restart worker, or a scheduled run cannot start, the status
 line reports the failure. A restart that cannot be scheduled counts as a failed
 restart, so the plugin is disabled after the usual attempts. A scheduled run
-start failure is reported once until a run starts successfully.
+start failure is reported once until a run starts successfully. If any enabled
+plugin fails validation, no plugin starts and the status line names the first
+problem (`thegn plugin check` lists them all).
 A failed one-shot run (non-zero exit, timeout, start or protocol failure) is
 reported on the status line: every time for a palette action, once per distinct
 failure for a scheduled run until a run succeeds. The plugin's stderr is never
