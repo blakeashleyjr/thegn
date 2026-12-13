@@ -701,6 +701,29 @@ mod tests {
         assert!(!text.contains("99%"), "{text}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn usage_badge_hides_home_through_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("accounts");
+        std::fs::create_dir(&target).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let home = linked.join("work/.claude");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut model = usage_model(&[("visible", 13.0), ("hidden", 99.0)]);
+        model.usage[1] = model.usage[1].clone().with_home(home);
+        model.usage_cfg.hidden = vec![target
+            .join("work/.claude")
+            .to_string_lossy()
+            .into_owned()];
+        let (text, _) = usage_chip(&model).expect("visible account remains");
+        assert!(text.contains("13%"), "{text}");
+        assert!(!text.contains("99%"), "{text}");
+    }
+
     #[test]
     fn usage_badge_selects_the_tightest_window_across_accounts() {
         use thegn_core::usage::{AccountUsage, UsageWindow};

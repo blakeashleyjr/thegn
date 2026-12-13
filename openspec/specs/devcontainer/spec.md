@@ -6,6 +6,25 @@ TBD - created by archiving change cache-demanded-devcontainer-probes. Update Pur
 
 ## Requirements
 
+### Requirement: Devcontainer CLI discovery is bounded and stable
+
+CLI discovery and the demand-only diagnostic cache SHALL use the same PATH
+candidate ordering. Relative PATH entries SHALL be anchored to the discovery
+working directory, Windows candidates SHALL follow PATHEXT, and oversized
+candidate lists SHALL be rejected before filesystem probing.
+
+#### Scenario: Relative PATH discovery is independent of pane cwd
+
+- **WHEN** PATH contains `./bin` and the devcontainer CLI is discovered from a
+  working directory different from the pane's worktree
+- **THEN** discovery and the cache select the executable under the discovery
+  working directory, regardless of the pane cwd
+
+#### Scenario: Oversized Windows candidate lists are refused
+
+- **WHEN** PATHEXT contains more candidates than the fixed search bound
+- **THEN** discovery refuses the input without probing or truncating it
+
 ### Requirement: Diagnostic CLI probes follow eligible demand
 
 Model hydration SHALL avoid discovering or executing the devcontainer CLI when its existing selected-config status classifier determines that no selected config is eligible for that provider. Trust and source precedence SHALL remain authoritative.

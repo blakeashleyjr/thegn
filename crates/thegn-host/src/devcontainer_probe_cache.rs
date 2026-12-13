@@ -15,6 +15,7 @@ const MAX_ENV_BYTES: usize = 256 * 1024;
 const MAX_ENV_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_SEARCH_DIRS: usize = 256;
+const MAX_CANDIDATES: usize = 16;
 
 fn check_env_entry(
     name: &std::ffi::OsStr,
@@ -114,11 +115,22 @@ impl Inputs {
         };
         // The same candidate names `CliProvider::discover` tests, so the cache
         // key and the launch executable agree (PATHEXT on Windows).
+        let pathext = var("PATHEXT").map(OsString::as_os_str);
+        if windows
+            && pathext
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.split(';').count() > MAX_CANDIDATES)
+        {
+            return Err("version probe executable search exceeds candidate bound");
+        }
         let names = thegn_core::util::executable_file_names(
             CLI_NAME,
             windows,
-            var("PATHEXT").map(OsString::as_os_str),
+            pathext,
         );
+        if names.is_empty() || names.len() > MAX_CANDIDATES {
+            return Err("version probe executable search exceeds candidate bound");
+        }
         if let Some(paths) = var("PATH") {
             // Validate the complete search input before choosing any candidate;
             // a truncated PATH must never be used to authorize a different CLI.

@@ -159,25 +159,27 @@ pub struct AccountUsage {
 /// Whether `[usage] hidden` excludes `account`, matching an entry against the
 /// account label or its credential home.
 ///
-/// Paths are compared after tilde expansion and lexical normalization
-/// ([`normalize_hidden_path`]): `~/.claude/`, `~/./.claude` and
-/// `~/x/../.claude` all name `~/.claude`. Purely lexical so the per-frame
-/// statusbar badge and the usage dash never touch the filesystem; a symlinked
-/// parent therefore still has to be written as the resolved path.
+/// Paths are compared after tilde expansion, canonicalization when possible,
+/// and lexical normalization as a fallback. Existing symlinked parents resolve
+/// to their target; unresolved paths still get stable lexical matching.
 pub fn account_hidden(hidden: &[String], account: &AccountUsage) -> bool {
     account_hidden_in(hidden, account, &crate::util::home())
 }
 
 /// Pure form of [`account_hidden`] with `~` expanded against `home`.
 pub fn account_hidden_in(hidden: &[String], account: &AccountUsage, home: &Path) -> bool {
-    let account_home = account.home.as_deref().map(normalize_hidden_path);
+    let account_home = account.home.as_deref().map(resolve_hidden_path);
     hidden.iter().any(|entry| {
         entry == &account.account_label
             || account_home.as_ref().is_some_and(|account_home| {
                 *account_home
-                    == normalize_hidden_path(Path::new(&crate::util::expand_tilde_in(entry, home)))
+                    == resolve_hidden_path(Path::new(&crate::util::expand_tilde_in(entry, home)))
             })
     })
+}
+
+fn resolve_hidden_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_hidden_path(path))
 }
 
 /// Lexically normalize a path for `[usage] hidden` matching: drops repeated
@@ -1557,6 +1559,34 @@ mod tests {
         let trailing =
             AccountUsage::unavailable("claude", "w", "offline").with_home("/home/u/.claude/");
         assert!(account_hidden_in(&["~/.claude".into()], &trailing, home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_home_entries_resolve_symlinked_parent_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("accounts");
+        std::fs::create_dir(&target).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let account_home = linked.join("work/.claude");
+        std::fs::create_dir_all(&account_home).unwrap();
+        let resolved_home = target.join("work/.claude");
+        let account = AccountUsage::unavailable("claude", "work", "offline")
+            .with_home(account_home);
+
+        assert!(account_hidden_in(
+            &[resolved_home.to_string_lossy().into_owned()],
+            &account,
+            root.path(),
+        ));
+        assert!(account_hidden_in(
+            &[linked.join("work/./.claude/").to_string_lossy().into_owned()],
+            &account,
+            root.path(),
+        ));
     }
 
     #[test]

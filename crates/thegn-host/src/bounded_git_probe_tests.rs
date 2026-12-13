@@ -336,3 +336,42 @@ fn capability_lane_test_lock_is_reentrant_per_thread_and_exclusive_across_thread
         .expect("lane released after the last token dropped");
     other.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn capability_capture_waits_for_test_lane_before_spawning() {
+    let held = capability_lane_test_lock();
+    let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let command = std::process::Command::new("/bin/sh");
+        let command = {
+            let mut command = command;
+            command.args(["-c", "printf fixture"]);
+            command
+        };
+        attempt_tx.send(()).unwrap();
+        done_tx
+            .send(capture_capability(
+                command,
+                std::time::Duration::from_secs(2),
+                128,
+            ))
+            .unwrap();
+    });
+    attempt_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    drop(held);
+    let output = done_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.stdout, b"fixture");
+    worker.join().unwrap();
+}

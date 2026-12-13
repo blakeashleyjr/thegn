@@ -792,7 +792,14 @@ pub fn which_pathbuf(cmd: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     let pathext = std::env::var_os("PATHEXT");
     let names = executable_file_names(cmd, host_os() == HostOs::Windows, pathext.as_deref());
-    which_in(&paths, &names)
+    let cwd = std::env::current_dir().ok()?;
+    which_in(&paths, &names).map(|path| {
+        if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }
+    })
 }
 
 /// First `<dir>/<name>` that is a file, directory-major like the OS search.
@@ -968,6 +975,23 @@ where
             HOST_ENV_ALLOW_EXACT.contains(&k.as_str())
                 || HOST_ENV_ALLOW_PREFIX.iter().any(|p| k.starts_with(p))
                 || extra.iter().any(|e| e == k)
+        })
+        .collect()
+}
+
+/// OS-string counterpart to [`filter_host_env`] for child processes whose
+/// allowlisted values may contain non-UTF-8 bytes.
+pub fn filter_host_env_os<I>(vars: I, extra: &[String]) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                HOST_ENV_ALLOW_EXACT.contains(&key)
+                    || HOST_ENV_ALLOW_PREFIX.iter().any(|prefix| key.starts_with(prefix))
+                    || extra.iter().any(|allowed| allowed == key)
+            })
         })
         .collect()
 }

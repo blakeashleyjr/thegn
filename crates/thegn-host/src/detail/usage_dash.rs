@@ -790,6 +790,38 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hidden_home_through_symlinked_parent_hides_the_overlay_account() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("accounts");
+        std::fs::create_dir(&target).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let account = AccountUsage::unavailable("claude", "work", "offline")
+            .with_home(linked.join("work/.claude"));
+        std::fs::create_dir_all(account.home.as_ref().unwrap()).unwrap();
+        let mut hidden = cfg();
+        hidden.hidden = vec![target
+            .join("work/.claude")
+            .to_string_lossy()
+            .into_owned()];
+        let (sections, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![account],
+                ..Default::default()
+            },
+            None,
+            &hidden,
+        );
+        assert!(matches!(
+            &sections[0],
+            Section::Heading { label, .. } if label == "all accounts hidden — press t to show"
+        ));
+    }
+
     #[test]
     fn claude_consent_off_collapses_to_one_banner() {
         let account = AccountUsage::unavailable("claude", "work", "live fetch off")
