@@ -349,3 +349,146 @@ fn errors_render_readably() {
             .contains("protocol")
     );
 }
+
+/// THE-3341: a configured cwd that no longer exists is refused. Falling back
+/// to thegn's own cwd would let a relative program resolve somewhere else.
+#[test]
+fn a_missing_cwd_is_a_spawn_error_not_a_fallback_to_the_host_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let err = spawn_ndjson(
+        &sh(r#"echo '{"method":"ran","params":{}}'"#),
+        &BTreeMap::new(),
+        Some(&gone),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    match err {
+        PluginError::Spawn(why) => {
+            assert!(why.contains("does not exist"), "{why}");
+            assert!(why.contains("gone"), "{why}");
+        }
+        other => panic!("expected Spawn, got {other:?}"),
+    }
+    // A file is not a working directory either.
+    let file = root.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let err = spawn_ndjson(
+        &sh("true"),
+        &BTreeMap::new(),
+        Some(&file),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PluginError::Spawn(_)), "got {err:?}");
+    // An existing cwd is still honoured.
+    let out = spawn_ndjson(
+        &sh(r#"printf '{"method":"%s","params":{}}\n' "$(basename "$PWD")""#),
+        &BTreeMap::new(),
+        Some(root.path()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let name = root.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(out.messages[0].method, name);
+}
+
+/// THE-3341: an exit status that could not be read without the run's deadline
+/// expiring is not a timeout.
+#[test]
+fn an_unobservable_exit_is_not_reported_as_a_timeout() {
+    let err = unobserved_exit_error(Some("No child processes (os error 10)"));
+    match &err {
+        PluginError::Protocol(why) => {
+            assert!(why.contains("could not observe plugin exit"), "{why}");
+            assert!(why.contains("os error 10"), "{why}");
+        }
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+    assert!(!err.to_string().contains("timed out"), "{err}");
+    assert!(matches!(
+        unobserved_exit_error(None),
+        PluginError::Protocol(_)
+    ));
+}
+
+/// THE-3341: a pipe reader that misses its receive margin is a timeout only
+/// when the run's own deadline expired.
+#[test]
+fn a_late_pipe_reader_is_a_timeout_only_after_a_real_deadline() {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    let outcome = RunOutcome::default();
+    assert_eq!(
+        unfinished_reader_error(Timeout, false, true, 7, outcome, "pipe"),
+        PluginError::Timeout(7)
+    );
+    match unfinished_reader_error(Timeout, false, false, 7, outcome, "pipe") {
+        PluginError::Protocol(why) => assert!(why.contains("pipe reader"), "{why}"),
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+    assert_eq!(
+        unfinished_reader_error(Disconnected, false, false, 7, outcome, "stderr"),
+        PluginError::Protocol("plugin stderr reader failed".into())
+    );
+    for (error, timed_out) in [(Timeout, false), (Timeout, true), (Disconnected, false)] {
+        assert_eq!(
+            unfinished_reader_error(error, true, timed_out, 7, outcome, "pipe"),
+            PluginError::Cancelled
+        );
+    }
+}
+
+/// THE-3341: the documented stderr *tail* — a plugin that logs more than
+/// `MAX_STDERR` of progress and prints its fatal error last must surface it.
+#[test]
+fn a_nonzero_exit_keeps_the_last_stderr_bytes_not_the_first() {
+    let err = run(
+        r#"i=0; while [ $i -lt 2000 ]; do echo "progress line $i" >&2; i=$((i+1)); done; echo 'FATAL: the real reason' >&2; exit 4"#,
+    )
+    .unwrap_err();
+    match err {
+        PluginError::Exit { code, stderr } => {
+            assert_eq!(code, Some(4));
+            assert!(stderr.len() <= MAX_STDERR, "{}", stderr.len());
+            assert!(
+                stderr.trim_end().ends_with("FATAL: the real reason"),
+                "{stderr:?}"
+            );
+            assert!(!stderr.contains("progress line 0\n"), "head was kept");
+        }
+        other => panic!("expected Exit, got {other:?}"),
+    }
+}
+
+#[test]
+fn stderr_tail_is_bounded_and_starts_on_a_character_boundary() {
+    let mut tail = StderrTail::default();
+    tail.push(b"short");
+    assert_eq!(tail.into_string(), "short");
+
+    // Exactly MAX_STDERR in one chunk drops nothing.
+    let mut tail = StderrTail::default();
+    tail.push(&vec![b'a'; MAX_STDERR]);
+    assert!(!tail.dropped);
+    assert_eq!(tail.into_string().len(), MAX_STDERR);
+
+    // Many small chunks keep only the newest bytes.
+    let mut tail = StderrTail::default();
+    for i in 0..5000 {
+        tail.push(format!("{i:05}\n").as_bytes());
+    }
+    let text = tail.into_string();
+    assert_eq!(text.len(), MAX_STDERR);
+    assert!(text.ends_with("04999\n"), "{:?}", &text[text.len() - 12..]);
+
+    // A cut through a multi-byte character skips its continuation bytes.
+    let mut tail = StderrTail::default();
+    let mut bytes = "é".repeat(MAX_STDERR / 2).into_bytes();
+    bytes.push(b'!');
+    tail.push(&bytes);
+    let text = tail.into_string();
+    assert!(!text.starts_with('\u{fffd}'), "{:?}", &text[..8]);
+    assert!(text.starts_with('é'));
+    assert!(text.ends_with('!'));
+    assert!(text.len() < MAX_STDERR);
+}

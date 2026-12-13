@@ -36,6 +36,17 @@ grant that trust.
 
 Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON (`activate` on start, `render` per their cadence, `deactivate` on shutdown), with stdout parsed on a reader thread that forwards messages over a channel and pulses the terminal waker. One-shot plugins SHALL be executed on their `Interval` cadence by a scheduler thread through `spawn_ndjson`. No plugin work SHALL run on the event loop thread or before the first frame, and an idle session with plugins configured SHALL still make the loop block in `poll_input(None)`.
 
+#### Scenario: A one-shot plugin whose cwd is gone is not started
+
+- **WHEN** a one-shot plugin's configured or default `cwd` does not exist (for example, its plugin directory was renamed)
+- **THEN** `spawn_ndjson` fails with a spawn error naming the missing working directory, and never starts the program in thegn's own working directory
+
+#### Scenario: A one-shot failure reports what actually happened
+
+- **WHEN** a one-shot plugin exits non-zero after writing more than 8 KiB of stderr
+- **THEN** the error carries the last 8 KiB of stderr, so a fatal message printed last is shown
+- **AND** a run whose exit status cannot be observed before its deadline is reported as a protocol error, not as a timeout
+
 #### Scenario: Resident output wakes the loop
 
 - **WHEN** a resident plugin writes an `update` message while the loop is blocked

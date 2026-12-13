@@ -156,25 +156,28 @@ impl SecretScrub {
     }
 
     /// [`scrub`](Self::scrub) for a stderr tail `proc` may have cut mid-secret:
-    /// a trailing prefix of a secret is redacted too.
+    /// a leading suffix of a secret is redacted too.
     fn scrub_capped_stderr(&self, text: &str) -> String {
         let scrubbed = self.scrub(text);
         if text.len() < proc::MAX_STDERR - 4 {
             return scrubbed;
         }
 
-        let checked = scrubbed.strip_suffix('\u{fffd}').unwrap_or(&scrubbed);
+        // `proc` keeps the last `MAX_STDERR` bytes, so a capped tail can begin
+        // part-way through a secret: redact a leading suffix of one too.
+        let checked = scrubbed.strip_prefix('\u{fffd}').unwrap_or(&scrubbed);
         for value in &self.values {
             let value_bytes = value.as_bytes();
             let checked_bytes = checked.as_bytes();
-            let max_prefix = value_bytes.len().min(checked_bytes.len());
-            for prefix_len in (1..=max_prefix).rev() {
-                if prefix_len < value_bytes.len()
-                    && value.is_char_boundary(prefix_len)
-                    && checked_bytes.ends_with(&value_bytes[..prefix_len])
-                    && let Some(prefix) = checked.get(..checked.len() - prefix_len)
+            let max_suffix = value_bytes.len().min(checked_bytes.len());
+            for suffix_len in (1..=max_suffix).rev() {
+                let start = value_bytes.len() - suffix_len;
+                if suffix_len < value_bytes.len()
+                    && value.is_char_boundary(start)
+                    && checked_bytes.starts_with(&value_bytes[start..])
+                    && let Some(rest) = checked.get(suffix_len..)
                 {
-                    return format!("{prefix}<redacted>");
+                    return format!("<redacted>{rest}");
                 }
             }
         }

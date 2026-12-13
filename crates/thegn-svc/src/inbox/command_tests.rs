@@ -444,16 +444,19 @@ fn scrub_redacts_env_values_and_arguments_longest_first() {
 }
 
 #[test]
-fn capped_stderr_redacts_a_secret_prefix_at_the_limit() {
+fn capped_stderr_redacts_a_secret_suffix_at_the_cut() {
+    // `proc` keeps the stderr tail, so the cut can fall inside a secret at
+    // the start of the captured text.
     let secret = "sentinel-secret-value";
-    let prefix = &secret[..secret.len() / 2];
+    let suffix = &secret[secret.len() / 2..];
     let scrub = SecretScrub::for_account(
         &[],
         &BTreeMap::from([("K".to_string(), secret.to_string())]),
     );
-    let stderr = format!("{}{}", "x".repeat(proc::MAX_STDERR - prefix.len()), prefix);
+    let stderr = format!("{}{}", suffix, "x".repeat(proc::MAX_STDERR - suffix.len()));
     let scrubbed = scrub.scrub_capped_stderr(&stderr);
-    assert!(scrubbed.ends_with("<redacted>"), "{scrubbed:?}");
+    assert!(scrubbed.starts_with("<redacted>x"), "{scrubbed:?}");
+    assert!(!scrubbed.contains(suffix), "{scrubbed:?}");
 }
 
 #[test]

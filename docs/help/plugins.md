@@ -19,7 +19,8 @@ Two equivalent homes:
 - A `[[plugins]]` entry in your config (the full spec: id, name, version,
   `api = "0.6.0"`, `command = ["…"]`, contributions).
 - A directory: `<config dir>/plugins/<name>/plugin.toml` with the same
-  fields. Its `cwd` defaults to that directory.
+  fields. Its `cwd` defaults to that directory. If the `cwd` no longer
+  exists (say the directory was renamed), the plugin is not started.
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system

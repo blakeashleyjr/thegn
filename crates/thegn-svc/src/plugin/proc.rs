@@ -42,7 +42,7 @@ const READER_RECEIVE_MARGIN: Duration = Duration::from_millis(100);
 pub enum PluginError {
     /// The program could not be started (not on PATH, not executable).
     Spawn(String),
-    /// It exited non-zero. Carries the tail of stderr — the detail
+    /// It exited non-zero. Carries the last [`MAX_STDERR`] bytes of stderr — the detail
     /// `agent_run`'s discard-the-pipes approach throws away.
     Exit { code: Option<i32>, stderr: String },
     /// It ran past its timeout and its process group was killed.
@@ -565,7 +565,16 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     super::env::apply_plugin_env(&mut cmd, env);
-    if let Some(d) = cwd.filter(|d| d.is_dir()) {
+    if let Some(d) = cwd {
+        // Never fall back to thegn's own cwd: a relative program such as
+        // `./fetch.sh` would then resolve against whatever directory the host
+        // process happens to be in, which may be an untrusted checkout.
+        if !d.is_dir() {
+            return Err(PluginError::Spawn(format!(
+                "working directory {} does not exist",
+                d.display()
+            )));
+        }
         cmd.current_dir(d);
     }
     // Inherited git state would make a plugin that shells out to git operate on
@@ -685,22 +694,19 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     thegn_core::thread_name::spawn_named("thegn-plug-err", move || {
         let mut s = String::new();
         if let Some(e) = stderr {
-            // Drain to EOF, keeping only the first MAX_STDERR bytes. Stopping
+            // Drain to EOF, keeping only the last MAX_STDERR bytes. Stopping
             // early would SIGPIPE a plugin that logs heavily — same reason as
             // the stdout reader above.
-            let mut buf = Vec::new();
+            let mut tail = StderrTail::default();
             let mut chunk = [0u8; 8192];
             let mut e = e;
             while let Ok(n) = e.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if buf.len() < MAX_STDERR {
-                    let room = MAX_STDERR - buf.len();
-                    buf.extend_from_slice(&chunk[..n.min(room)]);
-                }
+                tail.push(&chunk[..n]);
             }
-            s = String::from_utf8_lossy(&buf).into_owned();
+            s = tail.into_string();
         }
         if stderr_tx.send(s).is_err() {
             tracing::debug!("plugin stderr reader detached: run already gave up");
@@ -712,6 +718,8 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     let mut timed_out = false;
     let mut cancelled = false;
     let mut kill_requested = false;
+    // Why the leader's exit status could not be read, when it could not.
+    let mut exit_unobserved: Option<String> = None;
     #[cfg(unix)]
     let status = {
         let reap_after_kill = |mut child: std::process::Child| {
@@ -758,7 +766,13 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
                     // still name them. `kill_tracked` re-checks each start time.
                     let escapees = super::platform::kill_tracked(&tracked);
                     kill_requested = stragglers || escapees > 0;
-                    break child.wait().ok();
+                    match child.wait() {
+                        Ok(status) => break Some(status),
+                        Err(error) => {
+                            exit_unobserved = Some(error.to_string());
+                            break None;
+                        }
+                    }
                 }
                 Ok(false) => {
                     // The leader is alive and unreaped, so its pid is pinned and the
@@ -772,7 +786,8 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
                         );
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    exit_unobserved = Some(error.to_string());
                     hand_off_unreaped_child(child);
                     break None;
                 }
@@ -807,7 +822,8 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
+                exit_unobserved = Some(error.to_string());
                 hand_off_unreaped_child(child);
                 break None;
             }
@@ -864,14 +880,14 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
                 poll_calls: 0,
             };
             tracing::debug!(target: "thegn::plugin", program, ?outcome, "plugin pipe reader exceeded drain deadline");
-            return match error {
-                mpsc::RecvTimeoutError::Timeout if cancelled => Err(PluginError::Cancelled),
-                mpsc::RecvTimeoutError::Timeout => Err(timeout_error(timeout.as_secs(), outcome)),
-                mpsc::RecvTimeoutError::Disconnected if cancelled => Err(PluginError::Cancelled),
-                mpsc::RecvTimeoutError::Disconnected => {
-                    Err(PluginError::Protocol("plugin pipe reader failed".into()))
-                }
-            };
+            return Err(unfinished_reader_error(
+                error,
+                cancelled,
+                timed_out,
+                timeout.as_secs(),
+                outcome,
+                "pipe",
+            ));
         }
     };
     #[cfg(not(unix))]
@@ -897,18 +913,14 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
                     poll_calls: 0,
                 };
                 tracing::debug!(target: "thegn::plugin", program, ?outcome, "Windows plugin stdout reader abandoned");
-                return match error {
-                    mpsc::RecvTimeoutError::Timeout if cancelled => Err(PluginError::Cancelled),
-                    mpsc::RecvTimeoutError::Timeout => {
-                        Err(timeout_error(timeout.as_secs(), outcome))
-                    }
-                    mpsc::RecvTimeoutError::Disconnected if cancelled => {
-                        Err(PluginError::Cancelled)
-                    }
-                    mpsc::RecvTimeoutError::Disconnected => {
-                        Err(PluginError::Protocol("plugin output reader failed".into()))
-                    }
-                };
+                return Err(unfinished_reader_error(
+                    error,
+                    cancelled,
+                    timed_out,
+                    timeout.as_secs(),
+                    outcome,
+                    "output",
+                ));
             }
         };
         let stderr = match recv_by_deadline(&stderr_rx, drain_deadline + READER_RECEIVE_MARGIN) {
@@ -923,18 +935,14 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
                     poll_calls: 0,
                 };
                 tracing::debug!(target: "thegn::plugin", program, ?outcome, "Windows plugin stderr reader abandoned");
-                return match error {
-                    mpsc::RecvTimeoutError::Timeout if cancelled => Err(PluginError::Cancelled),
-                    mpsc::RecvTimeoutError::Timeout => {
-                        Err(timeout_error(timeout.as_secs(), outcome))
-                    }
-                    mpsc::RecvTimeoutError::Disconnected if cancelled => {
-                        Err(PluginError::Cancelled)
-                    }
-                    mpsc::RecvTimeoutError::Disconnected => {
-                        Err(PluginError::Protocol("plugin stderr reader failed".into()))
-                    }
-                };
+                return Err(unfinished_reader_error(
+                    error,
+                    cancelled,
+                    timed_out,
+                    timeout.as_secs(),
+                    outcome,
+                    "stderr",
+                ));
             }
         };
         let (sink, truncated) = stdout_result;
@@ -954,18 +962,96 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     if cancelled {
         return Err(PluginError::Cancelled);
     }
-    match (timed_out, status) {
-        (true, _) | (false, None) => Err(timeout_error(timeout.as_secs(), outcome)),
-        (false, Some(s)) if !s.success() => Err(PluginError::Exit {
+    match status {
+        _ if timed_out => Err(timeout_error(timeout.as_secs(), outcome)),
+        None => Err(unobserved_exit_error(exit_unobserved.as_deref())),
+        Some(s) if !s.success() => Err(PluginError::Exit {
             code: s.code(),
             stderr,
         }),
-        (false, Some(_)) => Ok(StreamRun {
+        Some(_) => Ok(StreamRun {
             sink,
             stderr,
             truncated,
             outcome,
         }),
+    }
+}
+
+/// The run ended without a timeout or cancel, but its exit status could not be
+/// read (`waitid`/`wait` failed, e.g. `ECHILD` after an auto-reap). That is not
+/// a timeout, so it must not be reported as one.
+fn unobserved_exit_error(why: Option<&str>) -> PluginError {
+    PluginError::Protocol(format!(
+        "could not observe plugin exit: {}",
+        why.unwrap_or("exit status unavailable")
+    ))
+}
+
+/// A pipe reader that did not hand back its result by its receive deadline,
+/// or that disconnected. Only a run whose own deadline expired is a timeout.
+fn unfinished_reader_error(
+    error: mpsc::RecvTimeoutError,
+    cancelled: bool,
+    timed_out: bool,
+    secs: u64,
+    outcome: RunOutcome,
+    reader: &str,
+) -> PluginError {
+    match error {
+        _ if cancelled => PluginError::Cancelled,
+        mpsc::RecvTimeoutError::Timeout if timed_out => timeout_error(secs, outcome),
+        mpsc::RecvTimeoutError::Timeout => PluginError::Protocol(format!(
+            "plugin {reader} reader did not finish by its drain deadline"
+        )),
+        mpsc::RecvTimeoutError::Disconnected => {
+            PluginError::Protocol(format!("plugin {reader} reader failed"))
+        }
+    }
+}
+
+/// The last [`MAX_STDERR`] bytes of a plugin's stderr. A plugin usually prints
+/// its fatal error last, after any amount of progress logging, so the tail is
+/// the part worth keeping.
+#[derive(Debug, Default)]
+struct StderrTail {
+    bytes: std::collections::VecDeque<u8>,
+    dropped: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= MAX_STDERR {
+            self.dropped |= !self.bytes.is_empty() || bytes.len() > MAX_STDERR;
+            self.bytes.clear();
+            self.bytes.extend(&bytes[bytes.len() - MAX_STDERR..]);
+            return;
+        }
+        let excess = (self.bytes.len() + bytes.len()).saturating_sub(MAX_STDERR);
+        if excess > 0 {
+            self.dropped = true;
+            self.bytes.drain(..excess);
+        }
+        self.bytes.extend(bytes);
+    }
+
+    /// Lossily decoded. When older bytes were dropped, a leading partial UTF-8
+    /// sequence is skipped rather than rendered as a replacement character.
+    fn into_string(self) -> String {
+        let (front, back) = self.bytes.as_slices();
+        let mut bytes = Vec::with_capacity(front.len() + back.len());
+        bytes.extend_from_slice(front);
+        bytes.extend_from_slice(back);
+        let start = if self.dropped {
+            bytes
+                .iter()
+                .take(3)
+                .take_while(|byte| (**byte & 0xC0) == 0x80)
+                .count()
+        } else {
+            0
+        };
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
     }
 }
 
@@ -1066,7 +1152,7 @@ fn read_plugin_pipes<S: NdjsonSink>(
     }
 
     let mut framer = OutputFramer::new(sink);
-    let mut stderr_bytes = Vec::with_capacity(MAX_STDERR);
+    let mut stderr_tail = StderrTail::default();
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut stdout_eof = false;
@@ -1158,9 +1244,8 @@ fn read_plugin_pipes<S: NdjsonSink>(
                     let bytes = &chunk[..count as usize];
                     if index == 0 {
                         framer.push(bytes);
-                    } else if stderr_bytes.len() < MAX_STDERR {
-                        let take = bytes.len().min(MAX_STDERR - stderr_bytes.len());
-                        stderr_bytes.extend_from_slice(&bytes[..take]);
+                    } else {
+                        stderr_tail.push(bytes);
                     }
                 }
             }
@@ -1186,7 +1271,7 @@ fn read_plugin_pipes<S: NdjsonSink>(
     let deadline = started + Duration::from_millis(deadline_ms.load(Ordering::Acquire));
     let abandoned = !drained && Instant::now() >= deadline && (stdout_open || stderr_open);
     let (sink, truncated) = framer.finish(stdout_eof);
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let stderr = stderr_tail.into_string();
     if let Err(error) = sender.send(Ok((
         sink, stderr, truncated, drained, abandoned, poll_calls,
     ))) {

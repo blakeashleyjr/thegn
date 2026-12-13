@@ -549,3 +549,35 @@ fn macos_plugin_sandbox_backend_is_sandbox_exec() {
         detect_backend()
     );
 }
+
+/// THE-3341: a plugin whose directory has gone (renamed, deleted) keeps that
+/// missing cwd in its launch on the trusted_native and bwrap paths, and the
+/// one-shot runner refuses it rather than starting the plugin in thegn's own
+/// cwd, where `./fetch.sh` could be a different, untrusted script.
+#[test]
+fn a_launch_with_a_missing_plugin_dir_is_refused_not_run_in_the_host_cwd() {
+    let fx = fixture();
+    let gone = fx.home.join("renamed-plugin-dir");
+    for backend in [None, Some(Backend::Bwrap(PathBuf::from("/usr/bin/bwrap")))] {
+        let mut plugin = loaded(spec("p", &["./fetch.sh"], &[]));
+        plugin.dir = Some(gone.clone());
+        plugin.spec.trusted_native = backend.is_none();
+        let backend = backend.unwrap_or_else(missing);
+        let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+        assert_eq!(launch.cwd.as_deref(), Some(gone.as_path()));
+        let err = crate::plugin::spawn_ndjson(
+            &launch.argv,
+            &launch.env,
+            launch.cwd.as_deref(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        match err {
+            crate::plugin::PluginError::Spawn(why) => {
+                assert!(why.contains("working directory"), "{why}");
+                assert!(why.contains("does not exist"), "{why}");
+            }
+            other => panic!("expected a Spawn refusal, got {other:?}"),
+        }
+    }
+}
