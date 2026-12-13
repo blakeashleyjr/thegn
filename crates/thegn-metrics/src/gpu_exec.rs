@@ -83,13 +83,13 @@ fn classify(run: Run) -> Result<Vec<u8>, ExecFailure> {
         // The GPU runner never sets its cancellation flag.
         End::Cancelled => Err(ExecFailure::Timeout),
         End::Supervise(_) => Err(ExecFailure::ReapFailed),
-        End::LeaderExited if !stdout_eof => Err(ExecFailure::Timeout),
         End::LeaderExited => match run.leader {
-            Leader::Reaped(status) if status.success() => Ok(run.stdout.bytes),
-            Leader::Reaped(status) => Err(ExecFailure::Status(status.code())),
             Leader::ReapFailed(_) | Leader::Detached | Leader::NotSpawned => {
                 Err(ExecFailure::ReapFailed)
             }
+            Leader::Reaped(_) if !stdout_eof => Err(ExecFailure::Timeout),
+            Leader::Reaped(status) if status.success() => Ok(run.stdout.bytes),
+            Leader::Reaped(status) => Err(ExecFailure::Status(status.code())),
         },
     }
 }
@@ -174,6 +174,16 @@ mod tests {
             let run = synthetic_run(End::LeaderExited, leader, stdout(b"", true));
             assert_eq!(classify(run), Err(ExecFailure::ReapFailed));
         }
+    }
+
+    #[test]
+    fn classify_unreapable_leader_with_open_pipe_is_reap_failed() {
+        let run = synthetic_run(
+            End::LeaderExited,
+            Leader::ReapFailed(io::Error::other("wait failed")),
+            stdout(b"", false),
+        );
+        assert_eq!(classify(run), Err(ExecFailure::ReapFailed));
     }
 
     #[test]

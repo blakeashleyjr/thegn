@@ -323,7 +323,9 @@ fn sample_permission_error_becomes_absent_after_registry_rediscovery() {
     demand.insert(CollectorId::NetWifi);
     let mut frame = MonitorFrame::default();
     let tick = wifi_due_tick(&registry, 0);
-    let next_tick = wifi_due_tick(&registry, 1);
+    // The second sample should land on the collector's normal phase, even
+    // though the first sample below will mark it absent.
+    let next_tick = (tick + 1..30).find(|tick| tick % 5 == 2).unwrap();
     registry.tick(
         Mode::Open,
         demand,

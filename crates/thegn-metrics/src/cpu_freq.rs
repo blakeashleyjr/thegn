@@ -34,7 +34,7 @@ pub(crate) struct CpuFreqProbe {
     #[cfg(target_os = "linux")]
     root: std::path::PathBuf,
     #[cfg(target_os = "linux")]
-    files: Vec<std::fs::File>,
+    files: Vec<(u32, std::fs::File)>,
     #[cfg(target_os = "linux")]
     buffer: [u8; 64],
     /// `<root>/online`, held so a hotplugged CPU triggers rediscovery.
@@ -46,7 +46,7 @@ pub(crate) struct CpuFreqProbe {
 
 /// Open each CPU's preferred frequency file, in CPU index order.
 #[cfg(target_os = "linux")]
-fn open_frequency_files(root: &Path) -> Vec<std::fs::File> {
+fn open_frequency_files(root: &Path) -> Vec<(u32, std::fs::File)> {
     let mut cpus = std::fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -67,7 +67,7 @@ fn open_frequency_files(root: &Path) -> Vec<std::fs::File> {
         })
         .collect::<Vec<_>>();
     cpus.sort_by_key(|(index, _)| *index);
-    cpus.into_iter().map(|(_, file)| file).collect()
+    cpus
 }
 
 /// Read the whole online cpulist from a held descriptor.
@@ -89,6 +89,25 @@ fn read_online(file: &std::fs::File) -> Option<Vec<u8>> {
     }
 }
 
+/// Count CPUs in the kernel's comma-separated online cpulist.
+#[cfg(target_os = "linux")]
+fn online_cpu_ids(raw: &[u8]) -> Option<Vec<u32>> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.split(',').try_fold(Vec::new(), |mut cpus, item| {
+        let mut bounds = item.split('-');
+        let first = bounds.next()?.parse::<u32>().ok()?;
+        let last = bounds.next().map_or(Some(first), |last| last.parse::<u32>().ok())?;
+        if bounds.next().is_some() || last < first || last - first > 65_536 {
+            return None;
+        }
+        cpus.extend(first..=last);
+        Some(cpus)
+    })
+}
+
 impl CpuFreqProbe {
     /// Discover each CPU's preferred frequency file, in CPU index order. The
     /// set is rediscovered whenever `<root>/online` changes (CPU hotplug).
@@ -100,16 +119,18 @@ impl CpuFreqProbe {
         {
             // Without an online list (non-hotplug kernels, fixtures) the file
             // set stays as discovered.
+            let online = match std::fs::File::open(root.join("online")) {
+                Ok(file) => Some(file),
+                Err(_) => None,
+            };
+            let online_raw = online.as_ref().and_then(read_online).unwrap_or_default();
             let mut probe = Self {
                 root: root.to_path_buf(),
                 files: open_frequency_files(root),
                 buffer: [0; 64],
-                online: std::fs::File::open(root.join("online")).ok(),
-                online_raw: Vec::new(),
+                online,
+                online_raw,
             };
-            if let Some(raw) = probe.online.as_ref().and_then(read_online) {
-                probe.online_raw = raw;
-            }
             probe
         }
         #[cfg(not(target_os = "linux"))]
@@ -125,7 +146,11 @@ impl CpuFreqProbe {
         let Some(raw) = self.online.as_ref().and_then(read_online) else {
             return;
         };
-        if raw != self.online_raw {
+        let incomplete = online_cpu_ids(&raw).is_some_and(|cpus| {
+            cpus.iter()
+                .any(|cpu| !self.files.iter().any(|(index, _)| index == cpu))
+        });
+        if raw != self.online_raw || incomplete {
             self.online_raw = raw;
             self.files = open_frequency_files(&self.root);
         }
@@ -144,7 +169,7 @@ impl CpuFreqProbe {
 
             self.refresh_online();
             let mut readings = Vec::with_capacity(self.files.len());
-            for file in &self.files {
+            for (_, file) in &self.files {
                 self.buffer.fill(0);
                 let count = match file.read_at(&mut self.buffer, 0) {
                     Ok(count) => count,
@@ -278,6 +303,20 @@ mod tests {
 
             cpu(root.path(), 1, Some("3000000\n"), None);
             fs::write(root.path().join("online"), "0-1\n").unwrap();
+            assert_eq!(probe.read_mhz(&mut sys), Some(2000));
+        }
+
+        #[test]
+        fn incomplete_scan_retries_when_frequency_file_appears_for_same_online_set() {
+            let root = tempdir().unwrap();
+            fs::write(root.path().join("online"), "0-1\n").unwrap();
+            cpu(root.path(), 0, Some("1000000\n"), None);
+            fs::create_dir(root.path().join("cpu1")).unwrap();
+            let mut probe = CpuFreqProbe::discover(root.path());
+            let mut sys = sysinfo::System::new().expect("initialize frequency test system");
+            assert_eq!(probe.read_mhz(&mut sys), Some(1000));
+
+            cpu(root.path(), 1, Some("3000000\n"), None);
             assert_eq!(probe.read_mhz(&mut sys), Some(2000));
         }
 
