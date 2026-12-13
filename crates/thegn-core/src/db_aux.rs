@@ -633,8 +633,21 @@ fn enqueue_merge_row(
     identity: Option<&MergeEnqueueIdentity>,
 ) -> Result<()> {
     let now = util::now();
-    reap_expired_landed_claim(db.conn(), worktree)?;
-    let changed = db.conn().execute(
+    // The reap and the upsert are one enqueue: outside a caller's transaction,
+    // hold the write lock across both so a refused upsert also undoes the reap
+    // and no admission can slip in between them.
+    let base = db.conn();
+    let tx = if base.is_autocommit() {
+        Some(Transaction::new_unchecked(
+            base,
+            TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
+    let conn: &Connection = tx.as_deref().unwrap_or(base);
+    reap_expired_landed_claim(conn, worktree)?;
+    let changed = conn.execute(
         r#"INSERT INTO merge_queue
              (worktree,branch,target_branch,status,queued_at,updated_at,
               result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
@@ -667,6 +680,9 @@ fn enqueue_merge_row(
     )?;
     if changed != 1 {
         return Err(anyhow::Error::new(MergeClaimActive));
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
     Ok(())
 }
@@ -2670,7 +2686,7 @@ impl WorktreeAuxStore for Db {
             "SELECT issue_id FROM issue_links WHERE worktree_path=?1 ORDER BY linked_at DESC",
         )?;
         let rows = stmt.query_map(params![worktree_path], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Every issue/worktree association, newest links first.
@@ -2887,17 +2903,18 @@ impl WorktreeAuxStore for Db {
     // --- reflog-undo bookkeeping (which resets are OURS, per worktree) ------
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog
-    /// entries anyway).
+    /// entries anyway). `ts` is whole seconds, so the insertion `rowid` breaks
+    /// ties: `REPLACE` gives a refreshed mark a fresh, maximal rowid, and the
+    /// mark just recorded always survives its own prune.
     fn add_undo_mark(&self, worktree: &str, sha: &str) -> Result<()> {
         self.conn().execute(
-            r#"INSERT INTO undo_marks(worktree,sha,ts) VALUES(?1,?2,?3)
-               ON CONFLICT(worktree,sha) DO UPDATE SET ts=?3"#,
+            "INSERT OR REPLACE INTO undo_marks(worktree,sha,ts) VALUES(?1,?2,?3)",
             params![worktree, sha, util::now()],
         )?;
         self.conn().execute(
             r#"DELETE FROM undo_marks WHERE worktree=?1 AND sha NOT IN (
                  SELECT sha FROM undo_marks WHERE worktree=?1
-                 ORDER BY ts DESC LIMIT 100)"#,
+                 ORDER BY ts DESC, rowid DESC LIMIT 100)"#,
             params![worktree],
         )?;
         Ok(())
@@ -2907,7 +2924,7 @@ impl WorktreeAuxStore for Db {
     fn undo_marks(&self, worktree: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn()
-            .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC")?;
+            .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC, rowid DESC")?;
         let rows = stmt.query_map(params![worktree], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

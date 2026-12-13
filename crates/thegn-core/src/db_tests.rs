@@ -2575,6 +2575,35 @@ fn undo_marks_record_dedupe_and_cap() {
 }
 
 #[test]
+fn undo_mark_prune_keeps_the_new_mark_when_the_newest_second_is_crowded() {
+    let db = db();
+    let ts = util::now() + 3600;
+    for i in 0..120 {
+        db.conn()
+            .execute(
+                "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/crowd',?1,?2)",
+                params![format!("a{i:03}"), ts],
+            )
+            .unwrap();
+    }
+    // Pin the new mark into the same (crowded) second as the existing ones.
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER pin_undo_ts AFTER INSERT ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;"
+        ))
+        .unwrap();
+    db.add_undo_mark("/crowd", "zzz-new").unwrap();
+    let marks = db.undo_marks("/crowd").unwrap();
+    assert_eq!(marks.len(), 100);
+    assert!(
+        marks.contains(&"zzz-new".to_string()),
+        "the mark just recorded must survive its own prune"
+    );
+    assert_eq!(marks[0], "zzz-new", "newest mark reads first");
+}
+
+#[test]
 fn pr_and_diff_caches() {
     let db = db();
     assert!(db.get_pr_cache("/wt").unwrap().is_none());
@@ -3267,6 +3296,22 @@ fn issue_links_crud() {
     // Linking twice is idempotent (no duplicate).
     db.link_issue("/wt/a", "github:42").unwrap();
     assert_eq!(db.linked_issues("/wt/a").unwrap().len(), 1);
+}
+
+#[test]
+fn linked_issues_reports_an_undecodable_row_instead_of_dropping_it() {
+    let db = db();
+    db.link_issue("/wt/a", "linear:A-1").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at) VALUES('/wt/a',X'FF00',1)",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.linked_issues("/wt/a").is_err(),
+        "a non-text issue_id must surface as an error, not vanish"
+    );
 }
 
 #[test]

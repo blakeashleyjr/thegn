@@ -634,7 +634,10 @@ mod tests {
         assert_eq!(record.baked_key(), Some("old"));
         assert_eq!(record.in_flight_key(), None);
         assert_eq!(record.failed_key(), None);
-        assert_eq!(records.state(&target, Some("new")), BuilderImageState::Stale);
+        assert_eq!(
+            records.state(&target, Some("new")),
+            BuilderImageState::Stale
+        );
     }
 
     #[test]
@@ -694,7 +697,10 @@ mod tests {
         assert!(records.complete_bake(&newer));
         let record = records.record(&target).expect("bake creates a record");
         assert_eq!(record.baked_key(), Some("new"));
-        assert_eq!(records.state(&target, Some("old")), BuilderImageState::Stale);
+        assert_eq!(
+            records.state(&target, Some("old")),
+            BuilderImageState::Stale
+        );
     }
 
     #[test]

@@ -861,6 +861,33 @@ fn expired_claim_on_a_landed_row_does_not_survive_worktree_deletion() {
 }
 
 #[test]
+fn reenqueue_reap_rolls_back_with_a_failed_upsert() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir.path().join("claims.sqlite"));
+    land_and_expire(&db, true);
+    // The reap never sets `status`; only the upsert does. Failing the upsert
+    // must also undo the reap, since both are one enqueue.
+    db.conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_enqueue BEFORE UPDATE OF status ON merge_queue \
+             BEGIN SELECT RAISE(ABORT, 'injected enqueue failure'); END;",
+        )
+        .unwrap();
+
+    let enqueue = db.enqueue_merge(WT, "feature", "main");
+    assert!(
+        matches!(&enqueue, Err(error) if error.to_string().contains("injected enqueue failure"))
+    );
+    assert!(db.conn().is_autocommit(), "no transaction left open");
+    let view = db.observe_merge_claim(WT).unwrap().unwrap();
+    assert_ne!(
+        view.phase, "unclaimed",
+        "the reap must not commit without its upsert"
+    );
+    assert_eq!(db.list_merge_queue().unwrap()[0].status, "landed");
+}
+
+#[test]
 fn live_claim_on_a_landed_row_is_still_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = fixture(&dir.path().join("claims.sqlite"));
