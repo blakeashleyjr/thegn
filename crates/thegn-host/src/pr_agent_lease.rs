@@ -38,6 +38,13 @@ fn heartbeat_failure_is_terminal(error: &anyhow::Error, lease_until_ms: i64, now
         || now_ms >= lease_until_ms
 }
 
+/// Wake no later than the lease expiry, so a run of transient renew failures is
+/// noticed as lease loss when the lease lapses, not up to one interval later.
+fn heartbeat_wait(renew_every: Duration, lease_until_ms: i64, now_ms: i64) -> Duration {
+    let left = u64::try_from(lease_until_ms.saturating_sub(now_ms)).unwrap_or(0);
+    renew_every.min(Duration::from_millis(left))
+}
+
 pub(crate) fn lease_until_ms() -> i64 {
     thegn_core::util::now_ms() + LEASE_MS
 }
@@ -78,7 +85,12 @@ impl PrAgentGuard {
             let handle = thegn_core::thread_name::spawn_named("thegn-prlease", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
                 loop {
-                    match stop_rx.recv_timeout(renew_every) {
+                    let lease_until = thread_lease
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lease_until_ms;
+                    let wait = heartbeat_wait(renew_every, lease_until, thegn_core::util::now_ms());
+                    match stop_rx.recv_timeout(wait) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let mut current = thread_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -491,6 +503,68 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert!(!guard.cancel_flag().load(Ordering::Acquire));
         assert!(guard.finish(&db, None).unwrap());
+    }
+
+    #[test]
+    fn heartbeat_wait_never_sleeps_past_the_lease_expiry() {
+        let every = Duration::from_secs(60);
+        assert_eq!(heartbeat_wait(every, 1_000_000, 0), every);
+        assert_eq!(
+            heartbeat_wait(every, 1_250, 1_000),
+            Duration::from_millis(250)
+        );
+        assert_eq!(heartbeat_wait(every, 1_000, 2_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn transient_renew_failures_raise_the_cancel_flag_when_the_lease_lapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-agent.db");
+        let db = Db::open_at(&path).unwrap();
+        db.enqueue_bound_pr(
+            "/repo",
+            1,
+            Some("/repo/wt"),
+            "feature",
+            "main",
+            "github",
+            "https://github.com/me/repo/pull/1",
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let request = PrAgentAdmit {
+            key: &row.key,
+            expected_attempts: 0,
+            expected_checkout_gen: row.checkout_gen,
+            max_attempts: 3,
+            head: "head-a",
+            blocker: "ci",
+            detail: "dispatch",
+            lease_until_ms: thegn_core::util::now_ms() + 300,
+            owner_hint: Some("test"),
+            ci_candidate: None,
+        };
+        // A renew interval far longer than the lease: the heartbeat must still
+        // wake at the expiry rather than one full interval later.
+        let guard = PrAgentGuard::admit_with_renew_every(&db, &request, Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_renew BEFORE UPDATE OF agent_claim_lease_until_ms ON pr_queue
+                 BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !guard.lease_lost() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guard.lease_lost(),
+            "an expired lease is reported lost promptly"
+        );
+        assert!(!guard.finish(&db, None).unwrap());
     }
 
     #[test]
