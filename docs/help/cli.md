@@ -134,7 +134,10 @@ copies older than seven days. It reports backup sizes and keeps the newest
 backup of each kind. Add `--apply` to remove the listed rows and copies; `--json`
 prints the same plan or result as one document. The command takes the state
 database maintenance lock before applying changes and never removes the live
-database or its WAL/SHM files.
+database or its WAL/SHM files. A copy that cannot be rechecked or removed is
+reported with its error while the rest are still cleaned up, and the command
+then exits non-zero. After a crash leaves a write-ahead log without its `-shm`
+index, the preview reads the main database file alone.
 
 Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 `pair direct`) are stable along with `serve`, `attach`, `pair`, `session` and

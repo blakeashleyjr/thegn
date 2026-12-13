@@ -573,14 +573,16 @@ fn clamp_notice(key: &str, clamped: &[thegn_core::channel::Feature]) -> Option<S
 }
 
 fn edit(cfg: &Config, path: &Path) -> Result<()> {
+    // The editor launch is a shell string, so a lossy conversion would open a
+    // different (U+FFFD-substituted) file than the one seeded. Refuse first.
+    let path_str = editor_path(path)?;
     if !path.exists() && seed_example(path)? {
         msg::info(&format!("seeded {} from the example", path.display()));
     }
     // The editor seam: `[editor] command` → `[[tools]] editor` → $VISUAL/$EDITOR
     // → vi.
-    let path_str = path.to_string_lossy();
     let req = thegn_core::editor::OpenRequest {
-        path: &path_str,
+        path: path_str,
         line: None,
         col: None,
     };
@@ -597,6 +599,15 @@ fn edit(cfg: &Config, path: &Path) -> Result<()> {
         anyhow::bail!("editor exited with status {status}");
     }
     Ok(())
+}
+
+fn editor_path(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        crate::public_refusal(format!(
+            "config path {} is not valid UTF-8; the editor cannot be pointed at it",
+            path.display()
+        ))
+    })
 }
 
 fn seed_example(path: &Path) -> Result<bool> {
