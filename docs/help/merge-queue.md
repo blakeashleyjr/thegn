@@ -340,16 +340,17 @@ deletion.
 ## Across hosts
 
 The queue is **anchored to the target repo** — the host where `main`
-lives — because the fold happens inside that repo's object store. You can
-still queue branches whose worktrees live on **other machines**: each
-row's host is shown as an `@host` chip in the _merge_ section, and at
-drain time the branch's tip is bundle-fetched into the target store
-before it folds. A branch whose host is unreachable is **deferred** (with
-the reason), never silently dropped, and retried on the next drain.
+lives — because the fold happens inside that repo's object store. Queue rows
+can contain registered metadata for worktrees on **other machines**, and each
+row's host is shown as an `@host` chip in the _merge_ section. Before any
+transport, the drain checks whether canonical-history admission supports the
+source. The current drain holds SSH and provider sources as `gate_error` before
+bundle ingestion contacts them.
 
-A tip from another host is streamed into private local storage in a bundle
-capped at 4 GiB and bounded by the drain's subprocess deadline. A size,
-timeout, producer, storage, or validation failure defers the row with the reason.
+For a source admitted by canonical-history checks, a tip from another host is
+streamed into private local storage in a bundle capped at 4 GiB and bounded by
+the drain's subprocess deadline. A size, timeout, producer, storage, or
+validation failure defers the row with the reason.
 On the dev channel, Ctrl-C or SIGTERM during a drain also cancels an in-progress
 bundle transfer: its producer is stopped, no ref is published, and the row is
 reported as cancelled with `gate_error` for retry on the next drain. Fetching

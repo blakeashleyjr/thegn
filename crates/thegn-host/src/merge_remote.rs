@@ -254,8 +254,11 @@ fn ingest_tip_with_expected(
         let cleanup = tmp.finish();
         let context = match &error {
             IngestError::Cancelled => format!("bundle ingestion of {branch} cancelled"),
-            IngestError::Remote { .. } | IngestError::Timeout { .. } => {
-                format!("branch host unreachable while bundling {branch}")
+            IngestError::Remote { .. } => {
+                format!("bundle producer failed while bundling {branch}")
+            }
+            IngestError::Timeout { .. } => {
+                format!("bundle producer timed out while bundling {branch}")
             }
             // A local size, storage or validation failure says nothing about the branch host.
             IngestError::SizeLimit { .. }
@@ -359,6 +362,13 @@ fn prune_refs(target: &GitLoc, branch_loc: &GitLoc, branch: &str) -> Result<()> 
         }
     }
     let legacy = format!("refs/thegn/mq/{branch}");
+    if is_generation_layout_ref(&legacy) {
+        tracing::debug!(
+            ref_name = %legacy,
+            "kept legacy merge-queue ref that overlaps the generation layout"
+        );
+        return Ok(());
+    }
     match ref_oid(target, &legacy) {
         Ok(Some(_)) => {
             if let Err(error) = ref_update(target, &["update-ref", "-d", &legacy]) {
@@ -371,6 +381,18 @@ fn prune_refs(target: &GitLoc, branch_loc: &GitLoc, branch: &str) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn is_generation_layout_ref(ref_name: &str) -> bool {
+    let Some(rest) = ref_name.strip_prefix("refs/thegn/mq/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(key), Some(generation), None)
+            if is_lower_hex_16(key) && generation_leaf(generation).is_some()
+    )
 }
 
 fn ref_update(target: &GitLoc, args: &[&str]) -> std::result::Result<(), String> {
@@ -2062,6 +2084,42 @@ mod tests {
     }
 
     #[test]
+    fn ingest_legacy_prune_keeps_generation_layout_collision() {
+        let fixture = stores("source");
+        let collision_branch = format!(
+            "{}/00000003deadbeef",
+            row_key(&GitLoc::Local(PathBuf::from("/other-row")), "other")
+        );
+        git(
+            &fixture.source,
+            &["branch", "-m", "feat", &collision_branch],
+        );
+        let overlapping_generation_ref = format!("refs/thegn/mq/{collision_branch}");
+        let target_oid =
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        git(
+            &fixture.target,
+            &["update-ref", &overlapping_generation_ref, &target_oid],
+        );
+
+        let ingested = ingest_tip_with_expected(
+            &GitLoc::Local(fixture.target.clone()),
+            &collision_branch,
+            &GitLoc::Local(fixture.source.clone()),
+            None,
+            &test_limits(
+                MAX_BUNDLE_BYTES,
+                crate::integrate::DRIVER_SUBPROCESS_TIMEOUT,
+                BUNDLE_STDERR_TAIL,
+            ),
+        )
+        .unwrap();
+
+        assert!(list_refs(&fixture.target).contains(&overlapping_generation_ref));
+        drop(ingested);
+    }
+
+    #[test]
     fn ingest_claim_ref_embeds_the_generation() {
         let scope = IngestClaimScope::enter(7);
         let name = generation_ref(&GitLoc::Local(PathBuf::from("/src")), "feat").unwrap();
@@ -2195,6 +2253,22 @@ mod tests {
         let text = format!("{error:#}");
         assert!(!text.contains("unreachable"), "{text}");
         assert!(text.starts_with("bundling feat failed"), "{text}");
+    }
+
+    #[test]
+    fn ingest_timeout_does_not_blame_the_branch_host() {
+        let fixture = stores("source");
+        let limits = test_limits(MAX_BUNDLE_BYTES, Duration::ZERO, BUNDLE_STDERR_TAIL);
+        let Err(error) = ingest_with_limits(&fixture, None, limits) else {
+            panic!("ingest must fail when its producer deadline has expired");
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("bundle producer timed out while bundling feat"),
+            "{text}"
+        );
+        assert!(text.contains("bundle ingestion timed out after 0 seconds"), "{text}");
+        assert!(!text.contains("unreachable"), "{text}");
     }
 
     #[test]
