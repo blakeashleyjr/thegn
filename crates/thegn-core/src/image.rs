@@ -75,7 +75,13 @@ impl ImageRef {
         // The tag separator is a ':' AFTER the last '/', so registry ports
         // (`reg:5000/img`) survive.
         let (name, tag) = match rest.rfind(':') {
-            Some(i) if i > rest.rfind('/').unwrap_or(0) => (&rest[..i], rest[i + 1..].to_string()),
+            Some(i) if rest.rfind('/').is_none_or(|slash| i > slash) => {
+                let tag = &rest[i + 1..];
+                if tag.is_empty() {
+                    return Err(format!("image reference {s:?} has an empty tag"));
+                }
+                (&rest[..i], tag.to_string())
+            }
             _ => (rest, String::new()),
         };
         if name.is_empty() {
@@ -378,6 +384,12 @@ mod tests {
         assert!(ImageRef::parse("").is_err());
         assert!(ImageRef::parse(&format!("@{DL}")).is_err());
         assert!(ImageRef::parse("img@sha256:junk").is_err());
+
+        // An empty name before the tag, or an empty tag, is rejected.
+        let no_name = ImageRef::parse(":v1").unwrap_err();
+        assert!(no_name.contains("has no name"), "{no_name}");
+        assert!(ImageRef::parse("img:").is_err());
+        assert!(ImageRef::parse("reg.local:5000/base:").is_err());
     }
 
     #[test]
