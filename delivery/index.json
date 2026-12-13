@@ -3580,6 +3580,18 @@
       "summary": "The host-relation helper is implemented; authenticated host identity, connection integration, and named-host attach remain pending."
     },
     {
+      "change": "the-2822-client-caps-lifecycle",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2822",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Keep the UI-owned client performance sampler single-instance across close, scope loss, and replacement while hidden and paused demand parks it."
+    },
+    {
       "change": "the-2991-remote-launch-persistence",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

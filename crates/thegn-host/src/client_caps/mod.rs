@@ -13,41 +13,67 @@ use crate::{monitor_sampler::Demand, monitor_sampler::MonitorSampler};
 
 pub(crate) struct ClientCaps {
     perf: Option<PerfHandle>,
+    retiring_perf: Option<PerfHandle>,
+    #[cfg(test)]
+    sampler_inputs: Option<crate::monitor_sampler::SpawnInputs>,
 }
 
 impl ClientCaps {
     pub(crate) const fn new() -> Self {
-        Self { perf: None }
+        Self {
+            perf: None,
+            retiring_perf: None,
+            #[cfg(test)]
+            sampler_inputs: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sampler_inputs(inputs: crate::monitor_sampler::SpawnInputs) -> Self {
+        Self {
+            perf: None,
+            retiring_perf: None,
+            sampler_inputs: Some(inputs),
+        }
     }
 
     /// Update client-local performance sampling for the current policy and UI demand.
     pub(crate) fn sync_perf(
         &mut self,
-        waker: &termwiz::terminal::TerminalWaker,
+        waker: Option<&termwiz::terminal::TerminalWaker>,
         scopes: &ClientScopeConfig,
         relation: HostRelation,
         mode: Mode,
         demand: Demand,
     ) {
         let target = client_scope::resolve(Surface::PerfMonitor, scopes, relation);
-        if !selects_local_perf(target, relation) {
-            self.perf = None;
+        let retirement_complete = self
+            .retiring_perf
+            .as_mut()
+            .is_some_and(PerfHandle::retirement_complete);
+        if retirement_complete {
+            self.retiring_perf = None;
+        }
+
+        if !selects_local_perf(target, relation) || mode == Mode::Closed {
+            if let Some(mut perf) = self.perf.take() {
+                perf.retire();
+                self.retiring_perf = Some(perf);
+            }
             return;
         }
 
-        // Closed and covered surfaces keep an existing handle parked. A first
-        // handle is allocated only after the UI presents visible demand.
+        // Covered or paused surfaces keep an existing handle parked. A first
+        // handle is allocated only for visible, unpaused demand.
         if should_create_perf(target, relation, mode, self.perf.is_some()) {
-            self.perf = Some(PerfHandle {
-                sampler: MonitorSampler::new(waker.clone()),
-            });
+            #[cfg(test)]
+            let sampler = self.sampler_inputs.clone().map(MonitorSampler::with_inputs);
+            #[cfg(not(test))]
+            let sampler = None;
+            let sampler = sampler.or_else(|| waker.map(|waker| MonitorSampler::new(waker.clone())));
+            self.perf = sampler.map(|sampler| PerfHandle { sampler });
         }
         if let Some(perf) = &mut self.perf {
-            let mode = if mode == Mode::Closed {
-                Mode::Hidden
-            } else {
-                mode
-            };
             perf.sampler.sync(mode, demand);
         }
     }
@@ -56,6 +82,16 @@ impl ClientCaps {
     pub(crate) fn perf(&mut self) -> Option<&mut PerfHandle> {
         self.perf.as_mut()
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_retiring_perf(&self) -> bool {
+        self.retiring_perf.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_perf(&self) -> bool {
+        self.perf.is_some()
+    }
 }
 
 pub(crate) struct PerfHandle {
@@ -63,6 +99,18 @@ pub(crate) struct PerfHandle {
 }
 
 impl PerfHandle {
+    fn retire(&mut self) {
+        self.sampler.sync(Mode::Closed, Demand::all(15000));
+    }
+
+    fn retirement_complete(&mut self) -> bool {
+        self.sampler.retirement_complete()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> crate::monitor_sampler::Phase {
+        self.sampler.phase()
+    }
     pub(crate) fn take_latest(&mut self) -> Option<Box<MonitorFrame>> {
         self.sampler.take_latest()
     }
@@ -85,10 +133,7 @@ pub(crate) fn should_create_perf(
     mode: Mode,
     already_created: bool,
 ) -> bool {
-    !already_created
-        && selects_local_perf(target, relation)
-        && mode != Mode::Closed
-        && mode != Mode::Hidden
+    !already_created && selects_local_perf(target, relation) && mode == Mode::Open
 }
 
 #[cfg(test)]
@@ -116,6 +161,12 @@ mod tests {
             Target::Local,
             HostRelation::Same,
             Mode::Closed,
+            false
+        ));
+        assert!(!should_create_perf(
+            Target::Local,
+            HostRelation::Same,
+            Mode::Paused,
             false
         ));
         assert!(should_create_perf(

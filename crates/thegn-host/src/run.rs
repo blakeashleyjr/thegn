@@ -16942,7 +16942,7 @@ async fn event_loop<T: Terminal>(
             |overlay| overlay.demand(crate::monitor_sampler::base_ms_for(window)),
         );
         client_caps.sync_perf(
-            &waker,
+            Some(&waker),
             &current_config.client.scope,
             thegn_core::client_scope::HostRelation::Same,
             sampler_mode,

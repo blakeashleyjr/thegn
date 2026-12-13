@@ -71,10 +71,13 @@ its own thread, and the deep `MonitorSampler` on the `thegn-monitor` thread
 with Utility QoS. Each worker SHALL deliver its snapshots or frames over a
 channel and pulse the terminal waker. The UI-owned deep monitor sampler SHALL
 be created only after visible local demand and MUST park without a timed wait
-while the monitor is paused, covered, or closed. An open monitor surface MUST
+while the monitor is paused or covered. Closing the monitor SHALL stop and
+retire its worker off the event loop. An open monitor surface MUST
 NOT add a timer or wake source of its own, and no sampling work may run on the
 event loop or before the first frame. When placement stops selecting the local
-host, the UI owner SHALL release and stop the sampler.
+host, the UI owner SHALL request stop and retain the sampler as retiring until
+the worker has exited. Worker completion SHALL wake the UI so visible demand
+can restart promptly, and retirement waits SHALL remain off the event loop.
 
 #### Scenario: Idle stays idle with the monitor open
 
@@ -108,7 +111,7 @@ selects the client. A same-host server selection SHALL preserve the existing
 co-resident UI route, with only one sampler on that host. A remote-only
 selection on a distinct host SHALL create no local sampler.
 
-#### Scenario: Hidden client monitor has no worker
+#### Scenario: Hidden client monitor has no worker before visible demand
 
 - **WHEN** the client monitor is hidden and placement selects the client
 - **THEN** no client performance handle or worker is created
@@ -469,9 +472,11 @@ source; disk maps Warming and Denied readings to its state marks.
 ### Requirement: The deep monitor sampler exists only while the monitor is open
 
 The deep `MonitorSampler` MUST own no thread, file descriptor, or timer while
-the monitor is closed. It SHALL start on open, stop and join with its file
-descriptors closed on close, and park without a timed wait while hidden or
-paused. It MUST publish latest-wins through a pool of three frames and pulse
+the monitor is closed. It SHALL start on first visible demand, stop and close
+its collectors on close, and keep the retiring worker observable until it has
+exited. The event loop MUST NOT wait for retirement. The sampler SHALL park
+without a timed wait while hidden or paused. It MUST publish latest-wins through
+a pool of three frames and pulse
 the `TerminalWaker` at most once per published frame. `StatsSnapshot` MUST NOT
 be widened for deep monitor data.
 
@@ -479,8 +484,9 @@ be widened for deep monitor data.
 
 - **WHEN** the monitor opens
 - **THEN** the deep sampler starts without adding an event-loop timer
-- **AND** when the monitor closes, the sampler stops and joins with its file
-  descriptors closed
+- **AND** when the monitor closes, the sampler stops and closes its file
+  descriptors
+- **AND** worker retirement completes off the event loop before replacement
 
 #### Scenario: The monitor is hidden or paused
 
