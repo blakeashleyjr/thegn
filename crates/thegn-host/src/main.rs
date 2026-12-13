@@ -890,6 +890,10 @@ pub enum Command {
         /// Total lifetime deadline in seconds; 0 disables it.
         #[arg(long)]
         lifetime_secs: Option<u64>,
+        /// Per-run connection cap (`forward.reverse_max_connections`); 0
+        /// rejects every connection. Defaults to 256.
+        #[arg(long)]
+        max_connections: Option<usize>,
     },
     /// Hidden: ssh `ProxyCommand` for a provider env with `connect = "ssh"`. Opens
     /// the provider's TCP-over-WebSocket proxy to the in-sandbox `sshd`
@@ -2039,6 +2043,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             write_stall_secs,
             idle_secs,
             lifetime_secs,
+            max_connections,
         } => {
             // Reverse-tunnel sandbox endpoint: listen on loopback and mux every
             // accepted connection back to the host over stdin/stdout.
@@ -2046,9 +2051,12 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-                thegn_svc::revtunnel::run_sandbox_with_deadlines(
+                thegn_svc::revtunnel::run_sandbox_with_limits(
                     stream,
                     listener,
+                    max_connections.unwrap_or(
+                        thegn_core::config::ForwardConfig::default().reverse_max_connections,
+                    ),
                     thegn_svc::revtunnel::TunnelDeadlines::from_secs(
                         write_stall_secs,
                         idle_secs,

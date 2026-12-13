@@ -525,7 +525,6 @@ async fn pump_conn_with_deadlines(
 
     let local_activity = activity_ms.clone();
     let local_activity_notify = activity_notify.clone();
-    let local_stall_notify = stall_notify.clone();
     let local_close_sent = close_sent.clone();
     let local_sink = sink.clone();
     let local_to_peer = async move {
@@ -535,17 +534,18 @@ async fn pump_conn_with_deadlines(
                 Ok(0) | Err(_) => (encode(&Frame::Close(id)), true),
                 Ok(n) => (encode_data_chunked(id, &buf[..n]), false),
             };
-            match tokio::time::timeout(deadlines.write_stall, local_sink.send(frame)).await {
-                Err(_) => {
-                    local_stall_notify.notify_one();
-                    return;
-                }
-                Ok(Err(_)) => return,
-                Ok(Ok(())) if is_close => {
+            // No per-connection timeout on the enqueue: the shared sink is a
+            // FIFO for every connection, so waiting for a slot on a slow but
+            // progressing transport is not a stall. The sink task's own write
+            // timeout detects a stalled transport and drops the receiver, which
+            // fails this send.
+            match local_sink.send(frame).await {
+                Err(_) => return,
+                Ok(()) if is_close => {
                     local_close_sent.store(true, Ordering::Release);
                     return;
                 }
-                Ok(Ok(())) => {
+                Ok(()) => {
                     local_activity.fetch_max(
                         started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                         Ordering::Release,
@@ -604,19 +604,17 @@ async fn pump_conn_with_deadlines(
             }
         }
     };
+    // The direction futures are gone: refuse further peer data now so the
+    // shared read loop never blocks on this connection's full inbound channel
+    // while the Close frame waits for a sink slot.
+    inbound.close();
     if let Some(reason) = reason {
         report_global_rejection("connection", reason);
     }
-    if !close_sent.load(Ordering::Acquire) {
-        match tokio::time::timeout(deadlines.write_stall, sink.send(encode(&Frame::Close(id))))
-            .await
-        {
-            Err(_) => report_global_rejection("connection", RejectionReason::WriteStall),
-            Ok(Err(error)) => {
-                tracing::debug!(target: "thegn::revtunnel", %error, "connection close frame dropped")
-            }
-            Ok(Ok(())) => {}
-        }
+    if !close_sent.load(Ordering::Acquire)
+        && let Err(error) = sink.send(encode(&Frame::Close(id))).await
+    {
+        tracing::debug!(target: "thegn::revtunnel", %error, "connection close frame dropped");
     }
     if let Err(error) = wr.shutdown().await {
         tracing::debug!(target: "thegn::revtunnel", %error, "local tunnel stream shutdown failed");
@@ -960,7 +958,22 @@ pub async fn run_sandbox_with_deadlines<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    run_sandbox_with_limit(stream, listener, MAX_TUNNEL_CONNS, deadlines).await
+    run_sandbox_with_limits(stream, listener, MAX_TUNNEL_CONNS, deadlines).await
+}
+
+/// Run a sandbox endpoint with the host's configured per-run connection cap
+/// and per-connection deadlines. Zero rejects every connection; values above
+/// Tokio's permit limit are clamped.
+pub async fn run_sandbox_with_limits<S>(
+    stream: S,
+    listener: TcpListener,
+    max_connections: usize,
+    deadlines: TunnelDeadlines,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_sandbox_with_limit(stream, listener, max_connections, deadlines).await
 }
 
 async fn run_sandbox_with_limit<S>(
@@ -1000,7 +1013,7 @@ where
     let _ = sink.send(SYNC_MAGIC.to_vec()).await; // best-effort: remote may have vanished before the sync bytes
     let conns: Conns = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU32::new(1));
-    let permits = Arc::new(Semaphore::new(max_connections));
+    let permits = Arc::new(Semaphore::new(clamp_permits(max_connections)));
     let rejections = Arc::new(AtomicUsize::new(0));
     let tasks: ConnectionTasks = Arc::new(Mutex::new(JoinSet::new()));
 
@@ -1879,6 +1892,43 @@ mod tests {
             .unwrap();
     }
 
+    /// The sandbox cap comes from host config, so an out-of-range value must
+    /// be clamped like the host's instead of panicking in `Semaphore::new`.
+    #[tokio::test]
+    async fn sandbox_clamps_configured_connection_cap() {
+        let (sandbox, mut peer) = tokio::io::duplex(4096);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(run_sandbox_with_limits(
+            sandbox,
+            listener,
+            usize::MAX,
+            TunnelDeadlines::default(),
+        ));
+        let mut sync = vec![0u8; SYNC_MAGIC.len()];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut sync))
+            .await
+            .expect("sandbox did not send the sync marker")
+            .unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+        let client =
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+                .await
+                .expect("sandbox client connect timed out")
+                .unwrap();
+        assert_eq!(
+            next_frame(&mut peer, &mut FrameDecoder::new()).await,
+            Frame::Open(1)
+        );
+        drop(client);
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("sandbox did not stop after tunnel disconnect")
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn tunnel_global_cap_is_shared_across_roles_and_runs() {
         let global_permits = Arc::new(Semaphore::new(1));
@@ -2661,6 +2711,83 @@ mod tests {
             Frame::Open(193)
         );
         stop_sink(sink_task).await.unwrap();
+    }
+
+    /// A connection waiting longer than `write_stall` for a slot in the shared
+    /// sink FIFO (slow but progressing transport) must not be closed as a
+    /// write stall; only the sink task's own write timeout detects a stall.
+    #[tokio::test(start_paused = true)]
+    async fn slow_shared_sink_enqueue_is_not_a_connection_write_stall() {
+        let _guard = WRITE_STALL_TEST_LOCK.lock().await;
+        let (local, mut client) = tokio::io::duplex(128);
+        client.write_all(b"hello").await.unwrap();
+        let (sink, mut sink_rx) = channel(1);
+        sink.send(b"queued-by-another-connection".to_vec())
+            .await
+            .unwrap();
+        let (_in_tx, in_rx) = channel(CHANNEL_DEPTH);
+        let before = rejection_counts().write_stall;
+        let task = tokio::spawn(pump_conn_with_deadlines(
+            96,
+            Box::new(local),
+            in_rx,
+            sink,
+            ConnectionDeadlines {
+                write_stall: Duration::from_secs(2),
+                idle: None,
+                lifetime: None,
+            },
+        ));
+        // The sink stays full for well past the write-stall deadline.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            sink_rx.recv().await.unwrap(),
+            b"queued-by-another-connection".to_vec()
+        );
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&sink_rx.recv().await.expect("connection was closed"));
+        assert_eq!(
+            decoder.next_frame().unwrap(),
+            Some(Frame::Data(96, b"hello".to_vec()))
+        );
+        assert_eq!(rejection_counts().write_stall, before);
+        drop(client);
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&sink_rx.recv().await.unwrap());
+        assert_eq!(decoder.next_frame().unwrap(), Some(Frame::Close(96)));
+        task.abort();
+    }
+
+    /// After a deadline fires, peer data for the connection must be refused
+    /// at once rather than queue behind its Close frame, so the shared read
+    /// loop is never blocked by a dead connection's full inbound channel.
+    #[tokio::test(start_paused = true)]
+    async fn deadline_close_refuses_peer_data_while_close_frame_waits() {
+        let _guard = WRITE_STALL_TEST_LOCK.lock().await;
+        let (local, _client) = tokio::io::duplex(128);
+        // A full sink that is never drained: the Close frame cannot be queued.
+        let (sink, _sink_rx) = channel(1);
+        sink.send(b"queued-by-another-connection".to_vec())
+            .await
+            .unwrap();
+        let (in_tx, in_rx) = channel(CHANNEL_DEPTH);
+        let task = tokio::spawn(pump_conn_with_deadlines(
+            97,
+            Box::new(local),
+            in_rx,
+            sink,
+            ConnectionDeadlines {
+                write_stall: WRITE_STALL_TIMEOUT,
+                idle: Some(Duration::from_secs(1)),
+                lifetime: None,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), in_tx.closed())
+            .await
+            .expect("inbound stayed open after the idle deadline");
+        assert!(in_tx.send(vec![0x5A]).await.is_err());
+        assert!(!task.is_finished(), "close frame should still be pending");
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]

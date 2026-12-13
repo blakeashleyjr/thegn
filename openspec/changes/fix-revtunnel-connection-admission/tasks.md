@@ -1,0 +1,4 @@
+- [x] Drop the per-connection enqueue timeout on the shared sink.
+- [x] Close a connection's inbound channel as soon as its deadline loop exits.
+- [x] Pass the configured connection cap to `bridge-revtunnel` and clamp it in the sandbox.
+- [x] Document the behavior in `docs/help/share-and-forward.md`.
