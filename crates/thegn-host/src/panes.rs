@@ -944,6 +944,20 @@ enum NativeRestoreAction {
     ProviderFallback,
 }
 
+/// The persisted session a native provider-exec pane may reattach: only one
+/// recorded by the same provider in the same sandbox. A `daemon` session (the
+/// leaf ran through the pane daemon last time) or one from a replaced sandbox
+/// names nothing on this exec API, so the leaf opens fresh instead.
+fn native_reattach_session(
+    persisted: Option<&crate::session::ProviderSession>,
+    provider_name: &str,
+    sandbox_id: &str,
+) -> Option<String> {
+    persisted
+        .filter(|s| s.provider == provider_name && s.id == sandbox_id)
+        .map(|s| s.session.clone())
+}
+
 fn native_restore_action(attempt: crate::agent::PaneNativeExec) -> NativeRestoreAction {
     match attempt {
         crate::agent::PaneNativeExec::Ready(native) => NativeRestoreAction::UseNative(native),
@@ -1482,6 +1496,9 @@ impl Panes {
     /// removes the pane from the live table.
     pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
         self.spawn_times.remove(&id);
+        // A pane closed before its first output never reaches
+        // `record_first_output_proxy`, so its readiness stamp is retired here.
+        self.launch_started_at.remove(&id);
         self.editor_files.remove(&id);
         self.dispatch_panes.remove(&id);
         self.spawn_progress.remove(&id);
@@ -1821,7 +1838,11 @@ impl Panes {
                 NativeRestoreAction::ProviderFallback => None,
             };
             if let Some((n, program)) = native {
-                let session = tab.pane_sessions.get(old).map(|s| s.session.clone());
+                let session = native_reattach_session(
+                    tab.pane_sessions.get(old),
+                    &n.provider_name,
+                    &n.sandbox_id,
+                );
                 let reattach = session.is_some();
                 match self.spawn_for_leaf(*old, |panes| {
                     panes.spawn_native_shell(n, session, program, center)
@@ -1912,9 +1933,11 @@ impl Panes {
                     let (detach, kill) = materialize_rollback_plan(&map, &reattached);
                     for id in detach {
                         self.detach_pane(id);
+                        self.forget_pane_metadata(id);
                     }
                     for id in kill {
                         self.table.remove(&id);
+                        self.forget_pane_metadata(id);
                     }
                     return Err(e);
                 }
@@ -1962,10 +1985,18 @@ impl Panes {
         let old_focus = tab.focused_pane;
         tab.center
             .remap(&mut |old| map.get(&old).copied().unwrap_or(old));
-        tab.remap_focus_history(&mut |old| map.get(&old).copied());
-        let next = map
-            .get(&old_focus)
-            .copied()
+        // Leaves this batch did not spawn (already live, or skipped) keep
+        // their ids: focus and focus history on them must survive, or a
+        // partial materialize (a split, a retry) yanks focus to the first
+        // leaf and forgets where focus should return on close.
+        let tree: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
+        let keep = |old: u32| {
+            map.get(&old)
+                .copied()
+                .or_else(|| tree.contains(&old).then_some(old))
+        };
+        tab.remap_focus_history(&mut |old| keep(old));
+        let next = keep(old_focus)
             .or_else(|| tab.center.pane_ids().first().copied())
             .unwrap_or(0);
         tab.focus_pane(next);
@@ -2700,11 +2731,91 @@ mod tests {
             0,
             "the first leaf's pane is rolled back after a partial batch"
         );
+        // Its spawn bookkeeping goes with it: a stale spawn time would make
+        // the crash debounce age a pane that no longer exists.
+        assert!(
+            panes.pane_age(first).is_none(),
+            "a rolled-back pane keeps no spawn time"
+        );
+        assert!(panes.launch_started_at.is_empty());
         // Dropping it starts the detached terminate-and-reap; every in-flight
         // reaper settling proves the first leaf's child was reaped, not leaked.
         assert!(
             crate::pane_pty::drain_detached_reapers(std::time::Duration::from_secs(5)),
             "the rolled-back pane's child must be terminated and reaped"
+        );
+    }
+
+    #[test]
+    fn native_reattach_only_uses_a_session_from_the_same_provider_and_sandbox() {
+        let session = |provider: &str, id: &str| crate::session::ProviderSession {
+            provider: provider.into(),
+            id: id.into(),
+            session: "sess-1".into(),
+        };
+        assert_eq!(
+            native_reattach_session(Some(&session("sprites", "sb-1")), "sprites", "sb-1"),
+            Some("sess-1".to_string())
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("daemon", "/tmp/app")), "sprites", "sb-1"),
+            None,
+            "a pane-daemon session is not a provider exec session"
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("sprites", "sb-old")), "sprites", "sb-1"),
+            None,
+            "a session from a replaced sandbox cannot be reattached"
+        );
+        assert_eq!(native_reattach_session(None, "sprites", "sb-1"), None);
+    }
+
+    #[test]
+    fn closing_a_pane_before_first_output_forgets_its_launch_stamp() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+        panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
+        assert!(
+            panes.launch_started_at.is_empty(),
+            "an explicit close must not leak the readiness stamp"
+        );
+    }
+
+    #[test]
+    fn partial_materialize_keeps_focus_and_history_on_live_leaves() {
+        // Leaf `second` is already live and focused; only `first` is missing
+        // (a split, or a retry after a failed spawn). Materializing `first`
+        // must not move focus off `second` nor drop `second` from history.
+        let _state = crate::testenv::IsolatedState::new();
+        let mut session = one_tab_session();
+        let path = session.worktrees[0].path.clone();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let first = tab.center.pane_ids()[0];
+        let second = first + 1000;
+        assert!(tab.center.split(first, crate::center::Dir::Row, second));
+        tab.focus_history.clear();
+        tab.focus_pane(first);
+        tab.focus_pane(second);
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(second);
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(first, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+
+        panes
+            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .expect("materialize the missing leaf");
+
+        assert!(panes.table.contains_key(&first));
+        assert_eq!(tab.focused_pane, second, "focus stays on the live leaf");
+        assert_eq!(
+            tab.focus_history,
+            vec![first, second],
+            "history keeps the live leaf"
         );
     }
 
