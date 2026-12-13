@@ -225,16 +225,30 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
     } else if working > 0 {
         items.push((
             BarItemId::Badge(BarBadge::PrQueue),
-            vec![Seg::chip(Tok::Hue(Hue::Amber), format!(" ⧉ {working} PR "))],
+            vec![Seg::chip(
+                Tok::Hue(Hue::Amber),
+                format!(" {} {working} PR ", prq_glyph()),
+            )],
         ));
     } else if idle > 0 {
         items.push((
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Slot(crate::chrome::S::Dim),
-                format!(" ⧉ {idle} PR "),
+                format!(" {} {idle} PR ", prq_glyph()),
             )],
         ));
+    }
+}
+
+/// The PR-queue marker. `⧉` has no `GlyphSet` entry, so under
+/// `[theme] glyphs = "ascii"` it falls back to the open-PR glyph (`#`) rather
+/// than painting a non-ASCII cell on a terminal that cannot render it.
+fn prq_glyph() -> &'static str {
+    if crate::caps::unicode_level() == thegn_core::termcaps::UnicodeLevel::Ascii {
+        crate::caps::active_glyphs().hex
+    } else {
+        "\u{29c9}" // ⧉
     }
 }
 
@@ -296,8 +310,10 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let segs = vec![Seg::chip(
         tone,
         format!(
-            " {provider_label} {:.0}% · {}{age} ",
-            w.used_percent, w.label
+            " {provider_label} {:.0}% {} {}{age} ",
+            w.used_percent,
+            crate::caps::active_glyphs().middot,
+            w.label
         ),
     )];
     items.push((BarItemId::Badge(BarBadge::Usage), segs));
@@ -758,6 +774,62 @@ mod tests {
         let mut disabled = usage_model(&[("work", 50.0)]);
         disabled.usage_cfg.enabled = false;
         assert!(usage_chip(&disabled).is_none());
+    }
+
+    fn prq_row(status: &str) -> thegn_core::db::PrQueueRow {
+        thegn_core::db::PrQueueRow {
+            key: format!("/repo#{status}"),
+            repo_root: "/repo".into(),
+            number: 1,
+            worktree: Some("/w".into()),
+            branch: "feat".into(),
+            base_branch: "main".into(),
+            forge: "github".into(),
+            pr_url: None,
+            forge_host: None,
+            project: None,
+            checkout_gen: 0,
+            status: status.into(),
+            blocker: None,
+            detail: None,
+            agent_attempts: 0,
+            ci_rerun_head: None,
+            last_head_oid: None,
+            admission_refusal: None,
+            admission_refusal_head: None,
+            queued_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// `[theme] glyphs = "ascii"` promises 7-bit chrome. The PR-queue chip
+    /// hard-coded `⧉` and the usage gauge a literal `·`, so both painted
+    /// non-ASCII cells (tofu on the terminals the setting exists for).
+    #[test]
+    fn prq_and_usage_badges_are_ascii_under_the_ascii_glyph_set() {
+        use thegn_core::termcaps::UnicodeLevel;
+        crate::caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+            for status in ["agent_running", "watching", "needs_human"] {
+                let mut model = FrameModel::default();
+                model.panel.pr_queue = vec![prq_row(status)];
+                let mut items = Vec::new();
+                push_prq_badge(&model, &mut items);
+                let text = chip_text(&items);
+                assert!(text.contains("1 PR"), "{status}: {text:?}");
+                assert!(text.is_ascii(), "{status}: {text:?}");
+            }
+            let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
+            assert!(text.is_ascii(), "{text:?}");
+            assert!(text.contains("13%") && text.contains("5h"), "{text:?}");
+        });
+        // The unicode look is unchanged.
+        crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+            let mut model = FrameModel::default();
+            model.panel.pr_queue = vec![prq_row("watching")];
+            let mut items = Vec::new();
+            push_prq_badge(&model, &mut items);
+            assert_eq!(chip_text(&items), " \u{29c9} 1 PR ");
+        });
     }
 
     #[test]

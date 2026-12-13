@@ -31,7 +31,13 @@ pub(crate) struct StageHoldFacts<'a> {
 pub(crate) fn stage_git_common_dir(worktree: &Path) -> Option<PathBuf> {
     let common = thegn_core::util::git_common_dir(worktree);
     let common = std::fs::canonicalize(&common).unwrap_or(common);
-    (!common.starts_with(worktree)).then_some(common)
+    // Compare like with like: `common` is canonical, so a worktree reached
+    // through a symlink (`/tmp` on macOS, a symlinked `$HOME`) must be
+    // canonicalized too, or a main checkout's own `.git` looks external.
+    let canonical_worktree = std::fs::canonicalize(worktree).ok();
+    let inside =
+        common.starts_with(worktree) || canonical_worktree.is_some_and(|wt| common.starts_with(wt));
+    (!inside).then_some(common)
 }
 
 pub(crate) fn stage_worker_hold(
@@ -231,6 +237,23 @@ mod tests {
         let error = Error::new(StageWorkerHold("x".into()));
         assert!(error.downcast_ref::<StageWorkerHold>().is_some());
         assert_eq!(error.to_string(), "x");
+    }
+
+    /// A main checkout reached through a symlinked path owns its `.git`; it
+    /// must not be reported as an external common dir (which made the hold
+    /// demand a separate writable mount for it and refuse the stage).
+    #[cfg(unix)]
+    #[test]
+    fn stage_git_common_dir_ignores_a_main_checkout_behind_a_symlink() {
+        let state = crate::testenv::IsolatedState::new();
+        let repo = state.root().join("real-repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let link = state.root().join("linked-repo");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+
+        assert_eq!(stage_git_common_dir(&repo), None);
+        assert_eq!(stage_git_common_dir(&link), None);
     }
 
     #[test]
