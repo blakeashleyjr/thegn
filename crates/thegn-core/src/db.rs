@@ -1162,6 +1162,38 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
 }
 
 impl Db {
+    fn read_only_file_exists(path: &std::path::Path) -> Result<bool> {
+        let link = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context(format!("inspect state database at {}", path.display())));
+            }
+        };
+        let metadata = if link.file_type().is_symlink() {
+            std::fs::metadata(path).map_err(|error| {
+                anyhow::Error::new(error)
+                    .context(format!("resolve state database at {}", path.display()))
+            })?
+        } else {
+            link
+        };
+        if metadata.is_file() {
+            Ok(true)
+        } else {
+            anyhow::bail!(
+                "state database path is not a regular file: {}",
+                path.display()
+            )
+        }
+    }
+
+    /// Read the schema version through this database handle.
+    pub fn schema_version(&self) -> Result<i64> {
+        query_user_version(&self.conn)
+    }
+
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
@@ -1826,7 +1858,7 @@ impl Db {
     /// sidecars so a real migration preflight sees the latest target rows. It
     /// still performs no schema initialization, migration, or startup prune.
     pub fn open_read_only_wal_at(path: &std::path::Path) -> Result<Option<Db>> {
-        if !path.is_file() {
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
         let conn = Connection::open_with_flags(
@@ -1853,7 +1885,7 @@ impl Db {
     /// represented as `None` so callers can inspect an empty, not-yet-created
     /// target without manufacturing a database.
     pub fn open_read_only_at(path: &std::path::Path) -> Result<Option<Db>> {
-        if !path.is_file() {
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
         // A plain read-only open of a WAL-mode database is still allowed to
@@ -1889,7 +1921,7 @@ impl Db {
     pub fn open_read_only_current_at(path: &std::path::Path) -> Result<Option<Db>> {
         use anyhow::Context as _;
 
-        if !path.is_file() {
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
         let wal = wal_sidecar(path);

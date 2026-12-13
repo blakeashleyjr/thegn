@@ -6,6 +6,8 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CommandIntent<'a> {
     Static(StaticIntent<'a>),
+    /// A configured command whose state database access must never write.
+    StateReadOnly,
     SourceInspection,
     Recovery,
     Configured,
@@ -37,8 +39,16 @@ pub(crate) fn classify(command: Option<&Command>) -> CommandIntent<'_> {
 }
 
 fn classify_command(command: &Command) -> CommandIntent<'_> {
-    use CommandIntent::{Configured, Recovery, SourceInspection, Static};
+    use CommandIntent::{Configured, Recovery, SourceInspection, StateReadOnly, Static};
     match command {
+        Command::Info(_) => StateReadOnly,
+        Command::Env {
+            action: cmd::env::Action::Show { .. },
+        } => StateReadOnly,
+        Command::Wt {
+            action: cmd::wt::Action::List(_),
+        }
+        | Command::List { .. } => StateReadOnly,
         Command::Instance { action } => Static(StaticIntent::Instance(action)),
         Command::Completions { shell, static_ } => Static(StaticIntent::Completions {
             shell,
@@ -106,7 +116,6 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Repo { .. }
         | Command::Open { .. }
         | Command::Diff { .. }
-        | Command::List { .. }
         | Command::Map { .. }
         | Command::Integrate { .. }
         | Command::Land { .. }
@@ -125,7 +134,6 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Fleet { .. }
         | Command::Job { .. }
         | Command::Usage(..)
-        | Command::Info(..)
         | Command::Debug { .. }
         | Command::Mcp { .. }
         | Command::Agent { .. }
