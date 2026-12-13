@@ -43,6 +43,24 @@ Antigravity credential files SHALL be read only when
 network request. Credential values SHALL NOT be written to logs or included in
 debug bundles.
 
+Usage history SHALL retain the first and latest observations of a steady run
+and prune expired samples before inserting a poll. Exhaustion forecasts SHALL
+estimate burn rate from the latest prior observation and the latest observation
+in the current run, so a preceding plateau does not dilute the climb.
+
+#### Scenario: Retention preserves a fresh equal poll
+
+- **WHEN** equal usage samples straddle the history cutoff and a poll records
+  the same value
+- **THEN** the in-window sample remains and the poll adds a fresh history point
+
+#### Scenario: Plateau time does not dilute an exhaustion forecast
+
+- **WHEN** stored history has `(0h, 40%)`, `(10h, 40%)`, and `(11h, 60%)`
+- **AND** the reset deadline is later than the projected exhaustion
+- **THEN** the forecast uses the 10h plateau endpoint and projects exhaustion
+  two hours after the latest sample
+
 #### Scenario: Claude status-line data is absent or expired
 
 - **WHEN** the documented Claude snapshot has no usable rate-limit window

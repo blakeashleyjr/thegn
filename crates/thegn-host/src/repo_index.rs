@@ -203,7 +203,7 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
         .into_iter()
         .collect();
 
-    let root_prefix = format!("{root_s}/");
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let want_file = file_filter.map(|f| f.trim_start_matches("./").to_string());
 
     let mut entities: Vec<MapEntity> = Vec::new();
@@ -344,7 +344,7 @@ pub fn index_symbol_matches(
     db: &Db,
 ) -> Vec<(String, u64, String, &'static str)> {
     let root_s = root.to_string_lossy().into_owned();
-    let root_prefix = format!("{root_s}/");
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let needle = query.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
@@ -450,5 +450,31 @@ mod tests {
             !second.changed,
             "an unchanged zero-entity file must not wake the UI on every crawl"
         );
+    }
+
+    #[test]
+    fn readers_relativize_rows_for_a_trailing_slash_root() {
+        use thegn_core::semantic::EntityKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let root = PathBuf::from(format!("{}/", canonical.display()));
+        let file = canonical.join("src/lib.rs").to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&SemEntityRow {
+            id: "lib-fn".into(),
+            file,
+            name: "library_fn".into(),
+            kind: EntityKind::Function,
+            start_line: 7,
+            end_line: 7,
+            source_hash: "hash".into(),
+        })
+        .unwrap();
+
+        let filtered = load_repo_map(&root, 100, &db, Some("src/lib.rs"));
+        assert_eq!(filtered.map.rows(10)[0].file, "src/lib.rs");
+        let symbols = index_symbol_matches(&root, "library_fn", 10, &db);
+        assert_eq!(symbols[0].0, "src/lib.rs");
     }
 }

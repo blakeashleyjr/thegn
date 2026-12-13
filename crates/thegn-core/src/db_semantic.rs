@@ -91,11 +91,21 @@ impl SemanticStore for Db {
     }
 
     fn replace_file_without_entities(&self, file: &str, source_hash: &str) -> Result<()> {
-        self.replace_file_entities(file, &[])?;
+        let tx = self.conn().unchecked_transaction()?;
+        let vanished_ids = {
+            let mut stmt = tx.prepare("SELECT id FROM sem_entity WHERE file=?1")?;
+            let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in vanished_ids {
+            tx.execute("DELETE FROM sem_edge WHERE src_id=?1", params![id])?;
+            tx.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![id])?;
+        }
+        tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
         // The marker lives in `sem_entity` (no schema change): its kind is not
         // an `EntityKind`, so every entity reader skips it, while the file-keyed
         // delete/prune paths drop it together with the file.
-        self.conn().execute(
+        tx.execute(
             r#"INSERT OR REPLACE INTO sem_entity
                  (id, file, name, kind, span, source_hash)
                VALUES(?1,?2,'',?3,'0-0',?4)"#,
@@ -106,6 +116,7 @@ impl SemanticStore for Db {
                 source_hash
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -251,14 +262,10 @@ impl Db {
     ) -> Result<usize> {
         // A crawl root spelled with a trailing slash (or other non-canonical
         // separators) must still match its files and its registered owner.
-        let root = trim_root(root);
-        let pattern = format!("{}/%", like_escape(root));
+        let root_identity = path_identity(Path::new(trim_root(root)));
         let files = {
-            let mut stmt = self.conn().prepare(
-                r#"SELECT DISTINCT file FROM sem_entity
-                   WHERE file LIKE ?1 ESCAPE '\'"#,
-            )?;
-            let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+            let mut stmt = self.conn().prepare("SELECT DISTINCT file FROM sem_entity")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let roots = {
@@ -268,16 +275,25 @@ impl Db {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        let listed: HashSet<std::path::PathBuf> = listed
+            .iter()
+            .map(|path| path_identity(Path::new(path)))
+            .collect();
         let stale: Vec<String> = files
             .into_iter()
-            .filter(|file| !listed.contains(file) && file_is_gone(Path::new(file)))
+            .filter(|file| {
+                let identity = path_identity(Path::new(file));
+                identity.starts_with(&root_identity)
+                    && !listed.contains(&identity)
+                    && file_is_gone(Path::new(file))
+            })
             .filter(|file| {
                 roots
                     .iter()
-                    .map(|registered| trim_root(registered))
-                    .filter(|registered| Path::new(file).starts_with(Path::new(registered)))
-                    .max_by_key(|registered| registered.len())
-                    .is_none_or(|owner| Path::new(owner) == Path::new(root))
+                    .map(|registered| path_identity(Path::new(trim_root(registered))))
+                    .filter(|registered| path_identity(Path::new(file)).starts_with(registered))
+                    .max_by_key(|registered| registered.as_os_str().len())
+                    .is_none_or(|owner| owner == root_identity)
             })
             .collect();
         if stale.is_empty() {
@@ -385,6 +401,35 @@ impl Db {
 /// temporarily unreadable directory; an undeterminable path keeps its rows.
 fn file_is_gone(path: &Path) -> bool {
     matches!(path.try_exists(), Ok(false))
+}
+
+/// Resolve existing ancestors so absent files reached through a symlink share
+/// the canonical identity of their worktree root.
+fn path_identity(path: &Path) -> std::path::PathBuf {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match ancestor.try_exists() {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => return path.to_path_buf(),
+        }
+        let Some(name) = ancestor.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return path.to_path_buf();
+        };
+        ancestor = parent;
+    }
+    let Ok(mut identity) = ancestor.canonicalize() else {
+        return path.to_path_buf();
+    };
+    for component in suffix.into_iter().rev() {
+        identity.push(component);
+    }
+    identity
 }
 
 /// A worktree root without trailing separators, so `/wt/` and `/wt` select and
@@ -1067,5 +1112,81 @@ mod tests {
                 "crawl root {crawl:?} must own files of registered root {registered:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_unlisted_through_symlink_uses_canonical_nested_worktree_ownership() {
+        use crate::store::WorkspaceStore;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        let nested = real.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        symlink(&real, &alias).unwrap();
+        let real = real.canonicalize().unwrap();
+        let nested = nested.canonicalize().unwrap();
+        let gone = real.join("gone.rs").to_string_lossy().into_owned();
+        let nested_gone = nested.join("gone.rs").to_string_lossy().into_owned();
+        let real_s = real.to_string_lossy().into_owned();
+        let alias_s = alias.to_string_lossy().into_owned();
+        let nested_s = nested.to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("root", &real_s, &real_s, "main", None, None)
+            .unwrap();
+        db.put_worktree("nested", &real_s, &nested_s, "nested", None, None)
+            .unwrap();
+        db.upsert_entity(&row("gone", &gone, "gone", EntityKind::Function, "h1"))
+            .unwrap();
+        db.upsert_entity(&row(
+            "nested-gone",
+            &nested_gone,
+            "nested_gone",
+            EntityKind::Function,
+            "h1",
+        ))
+        .unwrap();
+
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&alias_s, &HashSet::new())
+                .unwrap(),
+            1
+        );
+        assert!(db.file_source_hash(&gone).unwrap().is_none());
+        assert!(db.file_source_hash(&nested_gone).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_empty_file_marker_insert_preserves_previous_entities() {
+        let db = Db::open_memory().unwrap();
+        db.replace_file_entities(
+            "/wt/src/lib.rs",
+            &[row(
+                "existing",
+                "/wt/src/lib.rs",
+                "existing",
+                EntityKind::Function,
+                "old-hash",
+            )],
+        )
+        .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_file_hash BEFORE INSERT ON sem_entity \
+                 WHEN NEW.kind='file_source_hash' BEGIN \
+                   SELECT RAISE(ABORT, 'forced marker failure'); END;",
+            )
+            .unwrap();
+
+        assert!(db
+            .replace_file_without_entities("/wt/src/lib.rs", "new-hash")
+            .is_err());
+        assert_eq!(
+            db.file_source_hash("/wt/src/lib.rs").unwrap().as_deref(),
+            Some("old-hash")
+        );
     }
 }

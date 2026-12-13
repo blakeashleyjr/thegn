@@ -190,7 +190,15 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
 - **WHEN** a missing-file sweep cannot stat an indexed file (a permission or
   I/O error rather than "not found")
 - **THEN** the file's rows are kept; only a positively absent file is pruned,
-  and a worktree root matches its files regardless of a trailing `/`
+  and the unreadable worktree remains protected
+
+#### Scenario: Equivalent worktree roots share semantic index ownership
+
+- **WHEN** a semantic crawl uses a symlinked or trailing-slash spelling of a
+  registered worktree root
+- **THEN** indexed rows under its canonical spelling are selected and stale
+  rows owned by that worktree are pruned
+- **AND** stale rows owned by a nested registered worktree are preserved
 
 ### Requirement: The repo map is rendered by pure ranked logic
 
