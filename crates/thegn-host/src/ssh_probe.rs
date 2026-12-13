@@ -2,6 +2,7 @@
 
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use thegn_core::placement::{Placement, SshPlacement};
@@ -14,9 +15,14 @@ const PROBE_MARKER: &str = "THEGN_SSH_PROBE";
 /// often or control API clients request the same status repeatedly.
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
+/// One placement's last observation. Each placement has its own lock, so a
+/// slow probe of one host never holds up status for another; a second request
+/// for the same placement waits for the probe in flight and reuses its answer.
+type ProbeSlot = Arc<Mutex<Option<(Instant, SshStatus)>>>;
+
 #[derive(Default)]
 struct ProbeCache {
-    entries: std::collections::HashMap<String, (Instant, SshStatus)>,
+    entries: std::collections::HashMap<String, ProbeSlot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -38,34 +44,43 @@ pub(crate) struct SshStatus {
 
 /// Gather host reachability and optional remote worktree facts in one bounded SSH call.
 pub(crate) fn probe(ssh: &SshPlacement, path: Option<&str>) -> SshStatus {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    probe_cached_with(&mut cache, ssh, path, Instant::now(), run_probe)
+    static CACHE: std::sync::OnceLock<Mutex<ProbeCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(ProbeCache::default()));
+    probe_cached_with(cache, ssh, path, Instant::now(), run_probe)
 }
 
 fn probe_cached_with(
-    cache: &mut ProbeCache,
+    cache: &Mutex<ProbeCache>,
     ssh: &SshPlacement,
     path: Option<&str>,
     now: Instant,
     runner: impl FnOnce(&[String], Duration) -> Option<(SshProbeResult, String)>,
 ) -> SshStatus {
-    cache.entries.retain(|_, (sampled_at, _)| {
-        now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
-    });
-    let key = placement_key(ssh);
-    if let Some((sampled_at, status)) = cache.entries.get(&key)
-        && now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
+    let fresh =
+        |sampled_at: &Instant| now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL;
+    // Hold the map lock only to find the slot, never across the probe.
+    let slot = {
+        let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.entries.retain(|_, slot| {
+            // A slot someone else holds (a probe in flight) is kept.
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .map(|entry| entry.as_ref().is_some_and(|(at, _)| fresh(at)))
+                    .unwrap_or(true)
+        });
+        Arc::clone(cache.entries.entry(placement_key(ssh)).or_default())
+    };
+    let mut entry = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((sampled_at, status)) = entry.as_ref()
+        && fresh(sampled_at)
     {
         let mut status = status.clone();
         status.worktree_path = path.map(str::to_owned);
         return status;
     }
     let status = probe_with(ssh, path, runner);
-    cache.entries.insert(key, (now, status.clone()));
+    *entry = Some((now, status.clone()));
     status
 }
 
@@ -150,7 +165,9 @@ pub(crate) fn run_probe(argv: &[String], timeout: Duration) -> Option<(SshProbeR
     let mut command = Command::new(program);
     command.args(args);
     let limits = Limits {
-        stdout: Stream::Head { cap: 4096 },
+        // The record is the script's LAST line; a login shell's profile may print
+        // more than the cap before it, so keep the newest bytes, not the first.
+        stdout: Stream::Tail { cap: 4096 },
         stderr: Stream::Null,
         quiesce_after_leader: Some(Duration::ZERO),
         ..Limits::silent(timeout)
@@ -309,12 +326,12 @@ mod tests {
 
     #[test]
     fn idle_five_second_status_refreshes_launch_at_most_twelve_probes_per_hour() {
-        let mut cache = ProbeCache::default();
+        let cache = Mutex::new(ProbeCache::default());
         let start = Instant::now();
         let mut launches = 0;
         for elapsed_secs in (0..3600).step_by(5) {
             let status = probe_cached_with(
-                &mut cache,
+                &cache,
                 &ssh(),
                 Some("/srv/worktree"),
                 start + Duration::from_secs(elapsed_secs as u64),
@@ -334,7 +351,7 @@ mod tests {
 
     #[test]
     fn cached_status_refreshes_at_five_minutes_and_uses_the_requested_path() {
-        let mut cache = ProbeCache::default();
+        let cache = Mutex::new(ProbeCache::default());
         let start = Instant::now();
         let mut launches = 0;
         for (elapsed, path) in [
@@ -343,7 +360,7 @@ mod tests {
             (300, "/srv/second"),
         ] {
             let status = probe_cached_with(
-                &mut cache,
+                &cache,
                 &ssh(),
                 Some(path),
                 start + Duration::from_secs(elapsed),
@@ -358,5 +375,92 @@ mod tests {
             assert_eq!(status.worktree_path.as_deref(), Some(path));
         }
         assert_eq!(launches, 2);
+    }
+    #[test]
+    fn a_slow_probe_of_one_host_does_not_block_status_for_another() {
+        let cache = Arc::new(Mutex::new(ProbeCache::default()));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let slow = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                probe_cached_with(&cache, &ssh(), None, Instant::now(), |_, _| {
+                    started_tx.send(()).unwrap();
+                    assert!(release_rx.recv_timeout(Duration::from_secs(30)).is_ok());
+                    Some((SshProbeResult::TimedOut, String::new()))
+                })
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let other =
+                    SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+                let status = probe_cached_with(&cache, &other, None, Instant::now(), |_, _| {
+                    Some((
+                        SshProbeResult::Reachable,
+                        format!("{PROBE_MARKER} DTACH=1 MOSH=1"),
+                    ))
+                });
+                done_tx.send(status.reachable).unwrap();
+            })
+        };
+        let other_answer = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        slow.join().unwrap();
+        other.join().unwrap();
+        assert_eq!(
+            other_answer,
+            Ok(true),
+            "status for build-host-1 waited on test-host's probe"
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_for_one_placement_share_a_single_probe() {
+        let cache = Arc::new(Mutex::new(ProbeCache::default()));
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let launches = Arc::clone(&launches);
+                std::thread::spawn(move || {
+                    probe_cached_with(&cache, &ssh(), None, Instant::now(), |_, _| {
+                        launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        Some((
+                            SshProbeResult::Reachable,
+                            format!("{PROBE_MARKER} DTACH=0 MOSH=0"),
+                        ))
+                    })
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert!(thread.join().unwrap().reachable);
+        }
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_banner_longer_than_the_capture_cap_keeps_the_probe_record() {
+        let Some(shell) = thegn_core::util::which_path("sh") else {
+            return;
+        };
+        let banner = "x".repeat(5000);
+        let (result, stdout) = run_probe(
+            &[
+                shell.to_string(),
+                "-c".into(),
+                format!("echo {banner}; {}", remote_script()),
+            ],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(result, SshProbeResult::Reachable);
+        assert!(parse_probe_record(&stdout).is_some(), "{stdout:?}");
     }
 }
