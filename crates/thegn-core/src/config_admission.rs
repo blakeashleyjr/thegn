@@ -490,7 +490,8 @@ pub fn admit(inputs: AdmissionInputs<'_>) -> Result<AdmittedConfig, ConfigAdmiss
 /// frozen env → `--set`) and normalize the candidate. A selected profile
 /// whose overlay file is genuinely absent (non-explicit `Absent`) is an empty
 /// layer; an existing overlay that cannot be read, decoded, parsed or
-/// validated is `ProfileInvalid`.
+/// validated is `ProfileInvalid`, while a transient read failure stays the
+/// retryable `TransientIo`.
 pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdmissionError> {
     let path_context_digest = validate_path_context(inputs.paths)?;
     validate_source_identity(&inputs.base)?;
@@ -689,15 +690,25 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
     let captured_env = CapturedEnv::new(inputs.env);
     let (overlay, _, env_errors) =
         crate::config_diagnostics::capture_quiet(|| crate::config::env_overlay(&captured_env));
+    // `admit_layers` refuses a capture that hit its budget before it looks at
+    // the parsed values; name the source without the variable's value.
+    if captured_env.budget_error() || check_env_budget(&captured_env.values()).is_err() {
+        return Some("environment: a THEGN_* value exceeds an admission size limit".into());
+    }
     if let Some(error) = env_errors.first() {
         let (key, kind) = error.split_once(':').unwrap_or((error.as_str(), "value"));
         return Some(safe_message(&format!(
             "environment: {key} has an invalid {kind} value"
         )));
     }
-    let mut scratch = Config::default();
+    // Check `--set` against the candidate `admit_layers` checks it against
+    // (defaults → base → profile → environment), so a map entry declared by a
+    // file layer (`[env.<name>]`, `[host.<name>]`, …) resolves. Every file
+    // layer passed validation above; if one still cannot be composed, fall
+    // back to the defaults.
+    let mut cli_candidate = composed_file_layers(inputs).unwrap_or_else(|| inputs.defaults.clone());
     let ((), _, duration_errors) = crate::config_diagnostics::capture_quiet(|| {
-        crate::config::apply_env_overlay_checked(&mut scratch, overlay)
+        crate::config::apply_env_overlay_checked(&mut cli_candidate, overlay)
     });
     if let Some(error) = duration_errors.first() {
         let (key, kind) = error.split_once(':').unwrap_or((error.as_str(), "value"));
@@ -705,15 +716,13 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
             "environment: {key} has an invalid {kind} value"
         )));
     }
-    let defaults = inputs.defaults.clone();
-    let mut cli_candidate = defaults.clone();
     for override_value in inputs.overrides {
         let Some((key, value)) = override_value.split_once('=') else {
             return Some("--set: an override is not key=value".into());
         };
         let key_name = crate::config_compat::canonical_key(key);
         if key_name.len() > config_budget::MAX_CONTEXT_BYTES
-            || validate_cli_override_shape(&defaults, key, value).is_err()
+            || validate_cli_override_shape(&cli_candidate, key, value).is_err()
         {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
@@ -735,6 +744,23 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         }
     }
     None
+}
+
+/// Defaults with the base and selected profile overlays applied, exactly as
+/// `admit_layers` composes them; `None` when a layer cannot be admitted.
+fn composed_file_layers(inputs: &LayerInputs<'_>) -> Option<Config> {
+    let mut cfg = inputs.defaults.clone();
+    for (source, kind) in [
+        (Some(inputs.base), LayerKind::Base),
+        (inputs.profile, LayerKind::Profile),
+    ] {
+        let Some(source) = source else { continue };
+        let bytes = source_bytes(&source, kind == LayerKind::Profile).ok()?;
+        if let Some(layer) = parse_layer(&source, bytes, kind).ok()? {
+            apply_layer_overlay(&mut cfg, &layer.normalized).ok()?;
+        }
+    }
+    Some(cfg)
 }
 
 fn safe_validation_diagnostic(message: &str) -> String {
@@ -1062,8 +1088,9 @@ fn map_profile_error(error: ConfigAdmissionError) -> ConfigAdmissionError {
         | ConfigAdmissionError::Oversized
         | ConfigAdmissionError::ParseInvalid
         | ConfigAdmissionError::SchemaInvalid
-        | ConfigAdmissionError::SemanticInvalid
-        | ConfigAdmissionError::TransientIo => ConfigAdmissionError::ProfileInvalid,
+        | ConfigAdmissionError::SemanticInvalid => ConfigAdmissionError::ProfileInvalid,
+        // `TransientIo` passes through: a read race on the overlay stays
+        // retryable, as it is for the base file.
         other => other,
     }
 }
