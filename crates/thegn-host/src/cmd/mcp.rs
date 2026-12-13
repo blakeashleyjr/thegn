@@ -261,11 +261,22 @@ fn resolve_serve_scopes(
     thegn_core::control::ScopeSet,
     thegn_core::control::ScopeClamp,
 ) {
+    resolve_serve_scopes_for_profile(cfg, flag, &thegn_core::profile::name())
+}
+
+fn resolve_serve_scopes_for_profile(
+    cfg: &Config,
+    flag: Option<&[String]>,
+    profile_name: &str,
+) -> (
+    thegn_core::control::ScopeSet,
+    thegn_core::control::ScopeClamp,
+) {
     use thegn_core::control::{Scope, ScopeSet};
     let global = cfg.mcp.serve.scope_set();
     let profile = cfg
         .profiles
-        .get(&thegn_core::profile::name())
+        .get(profile_name)
         .and_then(|p| p.mcp_serve.scope_set());
     let workspace = None;
     let flag = flag.map(|v| ScopeSet::parse(&v.join(",")));
@@ -276,6 +287,29 @@ fn resolve_serve_scopes(
         flag,
         ScopeSet::of(&[Scope::Read]),
     )
+}
+
+/// Whether MCP serve's effective grant contains only read-level scopes.
+/// Startup uses this for read-only DB admission and the worktree inventory
+/// cache; both resolve scopes through `resolve_serve_scopes` and its config
+/// ceilings/default read grant.
+pub(crate) fn serve_scope_is_read_only(
+    cfg: &Config,
+    flag: Option<&[String]>,
+    profile_name: &str,
+) -> bool {
+    use thegn_core::control::Scope;
+
+    let (scopes, _) = resolve_serve_scopes_for_profile(cfg, flag, profile_name);
+    ![
+        Scope::Write,
+        Scope::Git,
+        Scope::MergeAdd,
+        Scope::Exec,
+        Scope::Admin,
+    ]
+    .into_iter()
+    .any(|scope| scopes.contains(scope))
 }
 
 /// Serve the docs/help/config (+ scoped live-state) MCP endpoint over stdio
@@ -847,7 +881,7 @@ async fn fetch_state(
         thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
             .map_err(|error| error.to_string())?;
     }
-    let client = super::session::connect(cfg).await;
+    let client = super::session::connect_read_only(cfg).await;
     match cap {
         "fleet.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -1652,7 +1686,9 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 /// the control API's `WorktreeInfo`.
 fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
     use thegn_core::store::WorkspaceStore;
-    let db = thegn_core::db::Db::open().map_err(|e| e.to_string())?;
+    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())? else {
+        return Ok(Vec::new());
+    };
     let rows = db.worktrees().map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
