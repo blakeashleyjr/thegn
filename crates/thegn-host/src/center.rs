@@ -357,11 +357,32 @@ impl CenterTree {
 
     /// Whether `target` is the one and only pane in this subtree.
     fn holds_only(&self, target: PaneId) -> bool {
-        match self {
-            CenterTree::Leaf(p) => *p == target,
-            CenterTree::Stack { panes, .. } => *panes == [target],
-            CenterTree::Split { .. } => self.pane_ids() == [target],
+        fn visit(tree: &CenterTree, target: PaneId, found: &mut bool) -> bool {
+            match tree {
+                CenterTree::Leaf(p) => {
+                    if *p != target || *found {
+                        return false;
+                    }
+                    *found = true;
+                    true
+                }
+                CenterTree::Stack { panes, .. } => {
+                    for pane in panes {
+                        if *pane != target || *found {
+                            return false;
+                        }
+                        *found = true;
+                    }
+                    true
+                }
+                CenterTree::Split { children, .. } => children
+                    .iter()
+                    .all(|branch| visit(&branch.child, target, found)),
+            }
         }
+
+        let mut found = false;
+        visit(self, target, &mut found) && found
     }
 
     /// Rotate the innermost split containing `target`'s leaf slot. A row
@@ -1438,7 +1459,10 @@ mod tests {
                 },
                 Branch {
                     weight: 1.0,
-                    child: CenterTree::placeholder(),
+                    child: CenterTree::Split {
+                        dir: Dir::Row,
+                        children: vec![],
+                    },
                 },
             ],
         };
