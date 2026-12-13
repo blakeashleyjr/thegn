@@ -300,6 +300,7 @@ fn backend_status_rows_for_accounts(
                             })
                     })
                     .flat_map(|account| account.windows.iter().filter_map(|w| w.resets_at))
+                    .filter(|reset| *reset > thegn_core::util::now_ms() / 1000)
                     .min();
                 let cooldown = cooldowns
                     .get(&(entry.name.clone(), backend.name.clone()))
@@ -945,6 +946,7 @@ mod hook_tests {
             },
         ];
         cfg.agents.push(role);
+        let claude_reset = thegn_core::util::now_ms() / 1000 + 10_000;
         let accounts = [
             thegn_core::usage::AccountUsage::ok(
                 "claude",
@@ -953,7 +955,7 @@ mod hook_tests {
                 vec![thegn_core::usage::UsageWindow::new(
                     "weekly",
                     100.0,
-                    Some(10_000),
+                    Some(claude_reset),
                 )],
             )
             .with_home("/accounts/a"),
@@ -964,7 +966,7 @@ mod hook_tests {
                 vec![thegn_core::usage::UsageWindow::new(
                     "weekly",
                     70.0,
-                    Some(11_000),
+                    Some(claude_reset + 1_000),
                 )],
             ),
         ];
@@ -977,10 +979,75 @@ mod hook_tests {
         let names = rows.iter().map(|r| r.backend.as_str()).collect::<Vec<_>>();
         assert_eq!(names, vec!["claude-a", "codex"]);
         assert_eq!(rows[0].headroom, "exhausted");
-        assert_eq!(rows[0].resets_at, Some(10_000));
+        assert_eq!(rows[0].resets_at, Some(claude_reset));
         assert_eq!(rows[1].headroom, "available");
         let json = serde_json::to_value(&rows).expect("serialize status rows");
         assert!(!json.to_string().contains("/accounts/a"));
+    }
+
+    #[test]
+    fn backend_status_rows_ignore_expired_usage_window_resets() {
+        let mut cfg = Config::default();
+        let mut role = thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            name: "coder".into(),
+            command: "claude".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: Default::default(),
+            drawer_cwd: None,
+        };
+        role.backends = vec![thegn_core::config::AgentBackend {
+            name: "claude".into(),
+            harness: "claude".into(),
+            model: None,
+            env: Default::default(),
+            account: None,
+        }];
+        cfg.agents.push(role);
+        let now = thegn_core::util::now_ms() / 1000;
+        let future = now + 3_600;
+        let accounts = [thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude",
+            None,
+            vec![
+                thegn_core::usage::UsageWindow::new("session", 100.0, Some(now - 60)),
+                thegn_core::usage::UsageWindow::new("weekly", 100.0, Some(future)),
+            ],
+        )];
+
+        let rows = backend_status_rows_for_accounts(
+            &cfg,
+            None,
+            &accounts,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(rows[0].resets_at, Some(future));
+
+        let expired_only = [thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude",
+            None,
+            vec![thegn_core::usage::UsageWindow::new(
+                "session",
+                100.0,
+                Some(now - 60),
+            )],
+        )];
+        let rows = backend_status_rows_for_accounts(
+            &cfg,
+            None,
+            &expired_only,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(rows[0].resets_at, None);
     }
 
     #[test]
