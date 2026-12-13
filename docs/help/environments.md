@@ -173,11 +173,13 @@ On the dev channel, if the worktree location cannot be read, pane launches and
 provider connections are refused when a remote placement is configured
 (`[placement]`, `[sandbox.remote]`, or a non-local or host-pinned `[env.*]`);
 without one, panes use the local path.
-On any channel, if the environment selection itself cannot be read, every
-worktree pane launch stops in the halt modal with the read error instead of
-using the default environment. This applies to local worktrees too: the
-sandbox pin cannot be inferred safely, so a local shell is refused as well.
-Run `thegn doctor`, or clear the pin once the database opens. For host
+On any channel, if a worktree launch that resolves its execution environment
+cannot read the worktree environment or sandbox profile selection, it stops
+in the halt modal with the read error instead of using the default environment.
+This applies to local worktrees too: the sandbox pin cannot be inferred safely,
+so that launch is refused as well. Explicit command splits launch directly and
+do not resolve the worktree environment. Run `thegn doctor`, or clear the pin
+once the database opens. For host
 placement, if another provisioning run for the same container is active, this
 open skips provisioning; when `THEGN_LOG` is set, the warning is written to
 `thegn.log`. The next open checks again.

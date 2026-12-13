@@ -626,18 +626,8 @@ pub fn panel_key(
             true
         }
         KeyCode::Char('t') => {
-            // A vanished env is reported synchronously: the test thread has
-            // nothing to resolve, so "testing env…" would otherwise never clear.
-            let pc = match (test_decision(&env, cfg), cfg.env.get(&env.name)) {
-                (TestDecision::Provider, Some(envc)) => envc.provider.clone(),
-                (TestDecision::NotProvider(message) | TestDecision::Vanished(message), _) => {
-                    model.status = message;
-                    return true;
-                }
-                (TestDecision::Provider, None) => {
-                    model.status = format!("env '{}' is no longer configured", env.name);
-                    return true;
-                }
+            let Some(pc) = env_test_provider(&env, cfg, &mut model.status) else {
+                return true;
             };
             model.status = format!("testing env '{}'…", env.name);
             let name = env.name.clone();
@@ -680,6 +670,26 @@ pub fn panel_key(
             true
         }
         _ => false,
+    }
+}
+
+/// Resolve the provider for the panel's `t` handler. Non-provider and stale
+/// rows update status synchronously and must never leave a pending test label.
+fn env_test_provider(
+    env: &EnvSnapshot,
+    cfg: &Config,
+    status: &mut String,
+) -> Option<EnvProviderConfig> {
+    match (test_decision(env, cfg), cfg.env.get(&env.name)) {
+        (TestDecision::Provider, Some(envc)) => Some(envc.provider.clone()),
+        (TestDecision::NotProvider(message) | TestDecision::Vanished(message), _) => {
+            *status = message;
+            None
+        }
+        (TestDecision::Provider, None) => {
+            *status = format!("env '{}' is no longer configured", env.name);
+            None
+        }
     }
 }
 
@@ -1048,10 +1058,13 @@ mod tests {
         let snaps = env_snapshots(&cfg, None);
         let gone = snaps.iter().find(|env| env.name == "gone").unwrap();
         cfg.env.remove("gone");
-        assert_eq!(
-            test_decision(gone, &cfg),
-            TestDecision::Vanished("env 'gone' is no longer configured".into())
-        );
+        let mut status = "testing env 'gone'…".to_string();
+        let consumed = match env_test_provider(gone, &cfg, &mut status) {
+            Some(_) => false,
+            None => true,
+        };
+        assert!(consumed, "the `t` action is consumed for a vanished row");
+        assert_eq!(status, "env 'gone' is no longer configured");
     }
 
     #[test]

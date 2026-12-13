@@ -122,6 +122,23 @@ fn retain_in_bounds_damage(
     });
 }
 
+/// Filter damage and copy every retained span densely. Keeping filtering and
+/// copying in one production helper makes the row/cell offset contract testable.
+fn copy_damage_spans(
+    damaged_rows: &mut Vec<(usize, usize, usize)>,
+    rows: usize,
+    cols: usize,
+    cells: &mut Vec<SnapCell>,
+    mut cell_at: impl FnMut(usize, usize) -> SnapCell,
+) {
+    retain_in_bounds_damage(damaged_rows, rows, cols);
+    for &(row, left, right) in damaged_rows.iter() {
+        for col in left..=right {
+            cells.push(cell_at(row, col));
+        }
+    }
+}
+
 impl GridSnapshot {
     /// The cell at `(row, col)`, or `None` outside the snapshot's dimensions.
     #[inline]
@@ -699,7 +716,6 @@ impl PaneEmulator for AlacrittyEmulator {
             }
         }
         term.reset_damage();
-        retain_in_bounds_damage(&mut out.damaged_rows, rows, cols);
         let grid = term.grid();
         let cursor = grid.cursor.point;
         self.snap_cursor.store(
@@ -712,18 +728,19 @@ impl PaneEmulator for AlacrittyEmulator {
         );
         self.snap_cursor_shape
             .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
-        // `retain_in_bounds_damage` already dropped/clamped every span outside
-        // the grid, so each kept entry contributes exactly `right - left + 1`
-        // cells and `cells` stays dense against `damaged_rows`.
-        for &(row, left, right) in &out.damaged_rows {
-            for col in left..=right {
+        copy_damage_spans(
+            &mut out.damaged_rows,
+            rows,
+            cols,
+            &mut out.cells,
+            |row, col| {
                 use alacritty_terminal::term::cell::Flags;
                 let point = alacritty_terminal::index::Point::new(
                     alacritty_terminal::index::Line(row as i32 - display_offset),
                     alacritty_terminal::index::Column(col),
                 );
                 let cell = &grid[point];
-                out.cells.push(SnapCell {
+                SnapCell {
                     ch: cell.c,
                     fg: conv_color(cell.fg),
                     bg: conv_color(cell.bg),
@@ -731,9 +748,9 @@ impl PaneEmulator for AlacrittyEmulator {
                     italic: cell.flags.contains(Flags::ITALIC),
                     underline: cell.flags.contains(Flags::UNDERLINE),
                     inverse: cell.flags.contains(Flags::INVERSE),
-                });
-            }
-        }
+                }
+            },
+        );
         true
     }
 
@@ -1181,6 +1198,27 @@ mod tests {
         assert!(e.grid_damage_snapshot_into(&mut snap));
         let walk: usize = snap.damaged_rows.iter().map(|&(_, l, r)| r - l + 1).sum();
         assert_eq!(snap.cells.len(), walk);
+    }
+
+    #[test]
+    fn production_damage_copy_filters_invalid_spans_and_keeps_later_cells_aligned() {
+        let mut rows = vec![(9, 0, 1), (1, 8, 9), (2, 1, 2)];
+        let mut cells = Vec::new();
+        copy_damage_spans(&mut rows, 4, 6, &mut cells, |row, col| SnapCell {
+            ch: char::from_digit((row * 10 + col) as u32, 36).unwrap(),
+            fg: Default::default(),
+            bg: Default::default(),
+            bold: false,
+            italic: false,
+            underline: false,
+            inverse: false,
+        });
+
+        assert_eq!(rows, vec![(2, 1, 2)]);
+        assert_eq!(
+            cells.iter().map(|cell| cell.ch).collect::<Vec<_>>(),
+            vec!['l', 'm']
+        );
     }
 
     #[test]

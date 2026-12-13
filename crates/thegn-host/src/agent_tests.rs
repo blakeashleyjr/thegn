@@ -1766,6 +1766,72 @@ fn env_halt_reason_never_spawns_git_for_a_worktree_without_a_repo_root_row() {
     });
 }
 
+#[test]
+fn cold_linked_worktree_halt_uses_the_canonical_repo_overlay_root() {
+    with_temp_state("halt-cold-linked-root", || {
+        let scratch = std::env::temp_dir().join(format!(
+            "tg-halt-linked-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let main = scratch.join("main");
+        let linked = scratch.join("linked");
+        std::fs::create_dir_all(&main).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&main)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example-host")] {
+            assert!(
+                thegn_core::util::git_cmd(&main)
+                    .args(["config", key, value])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            thegn_core::util::git_cmd(&main)
+                .args(["commit", "--allow-empty", "-m", "initial"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&main)
+                .args(["worktree", "add", "-b", "feature", linked.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(main.join(".thegn.toml"), "env = \"remote\"\n[sandbox\n").unwrap();
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nfailover = \"halt\"\n[env.remote]\nplacement = \"provider\"\n[env.remote.provider]\nprovider = \"sprites\"\n",
+        )
+        .unwrap();
+        let linked_path = linked.to_string_lossy().into_owned();
+        assert_eq!(thegn_core::repo::main_worktree_memoised(&linked), None);
+
+        let halt = crate::agent::env_halt_reason_off_loop(&cfg, &linked_path)
+            .expect("malformed root overlay selecting a remote env must halt");
+        assert_eq!(halt.env_name, "remote");
+        assert!(halt.reason.contains("failed to parse"));
+        assert_eq!(
+            thegn_core::repo::main_worktree_memoised(&linked)
+                .flatten()
+                .as_deref(),
+            Some(main.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&scratch); // best-effort: test cleanup: scratch removal must never fail the test
+    });
+}
+
 fn cfg_with(agents: &[(&str, &str)], tools: &[(&str, &str)]) -> Config {
     let mut cfg = Config::default();
     let mk = |(n, c): &(&str, &str)| thegn_core::config::NamedCommand {
