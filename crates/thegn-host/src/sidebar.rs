@@ -1534,20 +1534,33 @@ pub fn build_rows(
             }
             // Also count DB-registered (unloaded) worktrees filed to this folder
             // (indexed lookup), so the count stays accurate when the workspace
-            // is dormant.
+            // is dormant. A gone row renders at the repository tail, never
+            // under the folder, so it is not one of the folder's children.
             for w in db_by_folder
                 .get(&folder.folder_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default()
             {
-                if !view.flat
-                    && pipeline_paths.contains(&crate::sidebar_pipeline::path_identity(&w.path))
+                if w.folder_gone
+                    || (!view.flat
+                        && pipeline_paths
+                            .contains(&crate::sidebar_pipeline::path_identity(&w.path)))
                 {
                     continue;
                 }
+                // Match on identity (the tab-derived label every `Group`
+                // carries, or the checkout path), never `w.branch`: that is
+                // the LIVE git branch, which drifts from the tab label after
+                // a `git checkout` and would count one worktree twice.
+                let tab_label = split_tab(&w.tab_name).map(|(_, b)| b);
                 let already_counted = filed_in_folders
                     .get(&folder.folder_id)
-                    .map(|v| v.iter().any(|g| g.label == w.branch))
+                    .map(|v| {
+                        v.iter().any(|g| {
+                            tab_label.as_deref() == Some(g.label.as_str())
+                                || (!w.path.is_empty() && g.path == w.path)
+                        })
+                    })
                     .unwrap_or(false);
                 if !already_counted {
                     child_count += 1;
@@ -1845,7 +1858,12 @@ fn push_other_group(
     view: &ViewState,
     mk_row: &dyn Fn(&Group, u8, String) -> SidebarRow,
 ) {
-    let others: Vec<&Group> = groups.iter().filter(|g| g.external).collect();
+    // A gone row renders at the repository tail whatever its classification;
+    // listing it here too would emit it twice under one pin key.
+    let others: Vec<&Group> = groups
+        .iter()
+        .filter(|g| g.external && !g.folder_gone)
+        .collect();
     if others.is_empty() {
         return;
     }
@@ -2540,8 +2558,15 @@ fn apply_pins(rows: &mut Vec<SidebarRow>, pins: &[String]) {
     if pins.is_empty() {
         return;
     }
-    let original = std::mem::take(rows);
-    *rows = reorder_level(original, pins);
+    // The LEAD section is pinned above every workspace (docs/help/lead.md):
+    // it leads the list and never takes part in the reorder, or a pinned
+    // workspace block would float above it.
+    let lead_len = rows
+        .iter()
+        .take_while(|r| r.workspace_slug == "lead" || r.workspace_slug == "lead/row")
+        .count();
+    let rest = rows.split_off(lead_len);
+    rows.extend(reorder_level(rest, pins));
 }
 
 /// Reorder a contiguous run of rows whose first element is at the run's minimum
@@ -2662,6 +2687,10 @@ fn apply_filter(rows: &mut [SidebarRow], filter: &str) {
                 if keep[i] {
                     if let Some(w) = last_workspace {
                         keep[w] = true; // surface the parent repo header
+                    } else if let Some(s) = last_section {
+                        // Flat layout: no repo header, the WORKTREES banner
+                        // is the parent (as TERMINALS is for a terminal).
+                        keep[s] = true;
                     }
                     // A filed worktree (depth 2) also surfaces its folder
                     // header so it isn't shown parentless; a loose worktree
@@ -7274,5 +7303,130 @@ mod tests {
             .collect();
         assert!(labels.contains("tg/b161-b161-lane03"));
         assert!(labels.len() >= 50, "every worktree is its own row");
+    }
+
+    // --- HUNT-host-175 regressions -------------------------------------------
+
+    #[test]
+    fn folder_count_does_not_double_count_a_worktree_whose_branch_moved() {
+        // `DbWorktree::branch` is the LIVE git branch; after a `git checkout`
+        // inside the filed worktree it no longer equals the tab label.
+        let (s, ws, mut dbw, folders) = folder_fixture();
+        dbw[0].branch = "feat-renamed".into();
+        let rows = build_rows(
+            &s,
+            &ws,
+            &ViewState::default(),
+            &no_activity(),
+            &dbw,
+            &folders,
+            &[],
+        );
+        let folder = rows.iter().find(|r| r.kind == RowKind::Folder).unwrap();
+        let filed = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Worktree && r.depth == 2)
+            .count();
+        assert_eq!(filed, 1);
+        assert_eq!(folder.child_count, 1, "one filed worktree, not two");
+    }
+
+    #[test]
+    fn folder_count_excludes_a_gone_worktree_rendered_at_the_tail() {
+        let (_, ws, mut dbw, folders) = folder_fixture();
+        dbw[0].folder_gone = true;
+        // Dormant workspace: every row comes from the registry.
+        let rows = build_rows(
+            &session(vec![], 0),
+            &ws,
+            &ViewState::default(),
+            &no_activity(),
+            &dbw,
+            &folders,
+            &[],
+        );
+        let folder = rows.iter().find(|r| r.kind == RowKind::Folder).unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.kind == RowKind::Worktree && r.depth == 2),
+            "the gone row is not filed under the folder"
+        );
+        assert_eq!(folder.child_count, 0);
+    }
+
+    #[test]
+    fn gone_external_worktree_renders_once_at_the_tail_in_group_mode() {
+        let ws = app_workspace();
+        let dbw = vec![DbWorktree {
+            external: true,
+            folder_gone: true,
+            ..db_row("app", "ext-gone")
+        }];
+        let rows = build_rows(
+            &session(vec![], 0),
+            &ws,
+            &view_with(ExternalWorktrees::Group),
+            &no_activity(),
+            &dbw,
+            &[],
+            &[],
+        );
+        let hits: Vec<&SidebarRow> = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Worktree && r.pin_key == "app/ext-gone")
+            .collect();
+        assert_eq!(hits.len(), 1, "one row per worktree identity");
+        assert_eq!(hits[0].depth, 1, "gone rows live at the repository tail");
+        assert!(!rows.iter().any(|r| r.kind == RowKind::OtherGroup));
+    }
+
+    #[test]
+    fn pinned_workspace_never_floats_above_the_lead_section() {
+        let s = session(vec![tab("app/home", "/repos/app")], 0);
+        let ws = vec![
+            (
+                "app".to_string(),
+                "app".to_string(),
+                "repo".to_string(),
+                "/repos/app".to_string(),
+            ),
+            (
+                "web".to_string(),
+                "web".to_string(),
+                "repo".to_string(),
+                "/repos/web".to_string(),
+            ),
+        ];
+        for (lead_enabled, lead_setup_row) in [(true, false), (false, true)] {
+            let view = ViewState {
+                lead_enabled,
+                lead_setup_row,
+                pins: vec!["web".into()],
+                ..Default::default()
+            };
+            let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &[]);
+            assert_eq!(rows[0].label, "LEAD");
+            assert_eq!(rows[1].workspace_slug, "lead/row");
+            assert_eq!(rows[2].kind, RowKind::Workspace);
+            assert_eq!(rows[2].label, "web", "the pin still floats web first");
+        }
+    }
+
+    #[test]
+    fn flat_filter_keeps_the_worktrees_banner_over_its_matches() {
+        let s = session(
+            vec![tab("app/home", "/repos/app"), tab("app/feat", "/wt/feat")],
+            0,
+        );
+        let view = ViewState {
+            flat: true,
+            filter: "feat".into(),
+            ..Default::default()
+        };
+        let rows = build_rows(&s, &app_workspace(), &view, &no_activity(), &[], &[], &[]);
+        let banner = rows.iter().find(|r| r.label == "WORKTREES").unwrap();
+        assert!(rows.iter().any(|r| r.label == "feat" && r.visible));
+        assert!(banner.visible, "a visible match keeps its section banner");
     }
 }
