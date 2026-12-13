@@ -165,6 +165,13 @@ type, and `config set` MUST retain its atomic rollback behavior.
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
 
+#### Scenario: Map keys containing separators keep their location
+
+- **WHEN** strict validation reports a key under a map table whose name contains
+  `.`, `[`, `]`, `:`, a quote or a backslash (for example `[env."a.b"]`)
+- **THEN** the diagnostic renders that name as a quoted TOML key
+  (`env."a.b".hots`) and still carries its `(line N, column M)` location
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
@@ -321,6 +328,13 @@ retain a deprecated compatibility option during the window.
 
 - **WHEN** both `projects_dir` and `workspaces_dir` are set
 - **THEN** `projects_dir` takes effect and validation reports both spellings
+
+#### Scenario: Per-project diagnostics name the canonical table
+
+- **WHEN** validation reports a semantic error inside a per-project table, such
+  as `[project.<slug>.autopilot]` or a `[project.<slug>.merge_queue]` template
+- **THEN** the diagnostic names `project.<slug>.…`, whether the user wrote the
+  canonical or the legacy `[workspace.<slug>]` spelling
 
 ### Requirement: Provider and machine config terms remain distinct
 
