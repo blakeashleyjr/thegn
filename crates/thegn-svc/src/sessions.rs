@@ -11,6 +11,7 @@
 //! unreadable home simply contributes nothing.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,9 @@ const MAX_SESSIONS: usize = 500;
 /// older than the newest 500 elsewhere would find nothing — but stops here so
 /// the scan stays bounded.
 const MAX_FILTERED_READS: usize = 5000;
+
+/// Only the transcript head is needed for its cwd and one-line summary.
+const MAX_TRANSCRIPT_HEAD_BYTES: usize = 256 * 1024;
 
 /// Narrow a discovery pass.
 #[derive(Debug, Clone, Copy, Default)]
@@ -122,8 +126,7 @@ fn discover_bounded(
         };
         // A summary parse is best-effort — a session with an unreadable or
         // still-being-written head is listed with an empty summary, not dropped.
-        let summary = std::fs::read(&path)
-            .ok()
+        let summary = read_transcript_head(&path)
             .and_then(|bytes| h.parse_session_summary(&bytes))
             .unwrap_or_default();
         let worktree = summary.cwd.filter(|c| !c.is_empty());
@@ -152,6 +155,17 @@ fn discover_bounded(
     out
 }
 
+/// Read at most the summary parser's transcript head, rejecting symlinks and
+/// special files before any transcript bytes are read.
+fn read_transcript_head(path: &Path) -> Option<Vec<u8>> {
+    let file = thegn_core::fsperm::open_regular_file_nofollow(path).ok()?;
+    let mut bytes = Vec::with_capacity(MAX_TRANSCRIPT_HEAD_BYTES);
+    file.take(MAX_TRANSCRIPT_HEAD_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
 /// Recursively collect a layout's transcript files (with mtimes) under `store`.
 /// Absent store is the normal case (a harness never launched here), not an error.
 fn collect_session_files(
@@ -169,6 +183,9 @@ fn collect_session_files(
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -375,6 +392,64 @@ mod tests {
         let home = tmpdir("empty-home");
         let cfg = cfg_for("claude", &home);
         assert!(discover(&cfg, &SessionFilter::default(), &HashSet::new()).is_empty());
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn oversized_transcript_reads_only_the_summary_head() {
+        let home = tmpdir("oversized-transcript");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("large.jsonl");
+        let mut transcript =
+            br#"{"type":"user","cwd":"/w/mine","message":{"content":"keep this summary"}}"#
+                .to_vec();
+        transcript.push(b'\n');
+        transcript.extend_from_slice(&vec![b'x'; MAX_TRANSCRIPT_HEAD_BYTES]);
+        std::fs::write(&path, transcript).unwrap();
+
+        let head = read_transcript_head(&path).expect("regular transcript is readable");
+        assert_eq!(head.len(), MAX_TRANSCRIPT_HEAD_BYTES);
+        let cfg = cfg_for("claude", &home);
+        let recs = discover(
+            &cfg,
+            &SessionFilter {
+                worktree: Some("/w/mine"),
+                ..Default::default()
+            },
+            &HashSet::new(),
+        );
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].summary, "keep this summary");
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matching_symlink_transcript_is_ignored() {
+        let home = tmpdir("symlink-transcript");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let outside = home.join("outside.jsonl");
+        std::fs::write(
+            &outside,
+            r#"{"type":"user","cwd":"/w/mine","message":{"content":"should not follow"}}"#,
+        )
+        .unwrap();
+        let link = proj.join("matching-link.jsonl");
+        thegn_core::fsperm::create_symlink(&outside, &link, false).unwrap();
+        assert!(read_transcript_head(&link).is_none());
+
+        let cfg = cfg_for("claude", &home);
+        let recs = discover(
+            &cfg,
+            &SessionFilter {
+                worktree: Some("/w/mine"),
+                ..Default::default()
+            },
+            &HashSet::new(),
+        );
+        assert!(recs.is_empty(), "symlink transcript was followed: {recs:?}");
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
     }
 }

@@ -1202,9 +1202,7 @@ mod tests {
     fn headless_templates_match_the_pre_seam_match_arms() {
         assert_eq!(
             harness("claude").unwrap().headless_template(),
-            Some(
-                "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
-            )
+            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
         );
         assert_eq!(
             harness("codex").unwrap().headless_template(),

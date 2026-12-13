@@ -57,7 +57,8 @@ listed, marked as unlinked.
 #### Scenario: A worktree's older sessions survive newer sessions elsewhere
 
 - **WHEN** a caller invokes `agent.sessions` for a worktree whose sessions are
-  older than the newest record cap's worth of sessions in other projects
+  older than the newest record cap's worth of sessions in other projects, but
+  still within the separate filtered read budget
 - **THEN** the worktree-filtered scan keeps reading newest-first past the cap,
   within a separate bounded read budget, and still lists that worktree's
   sessions
