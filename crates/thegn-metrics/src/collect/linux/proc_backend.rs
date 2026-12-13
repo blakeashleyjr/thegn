@@ -339,7 +339,7 @@ fn project_native_table<F: ProcFs>(
                 cpu_pct: entry
                     .cpu_delta
                     .and_then(|delta| delta.percent)
-                    .unwrap_or(0.0) as f32,
+                    .map(|percent| percent as f32),
                 rss_bytes: native
                     .page_size
                     .map(|size| entry.stat.rss_pages.max(0) as u64 * size)

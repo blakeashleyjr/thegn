@@ -275,6 +275,60 @@ fn native_projection_omits_zero_parent_pid() {
 }
 
 #[test]
+fn transient_stat_error_projects_cpu_as_absent_but_measured_zero_stays_numeric() {
+    let mut fs = FakeProcFs::new();
+    fs.insert(1, process(1, 0, 10, 250));
+    fs.insert(2, process(2, 0, 10, 250));
+    let mut native = NativeBackend::with(fs, 8, None, Some(100), Some(4096));
+    let mut primed = false;
+
+    let (first, successful) = sample_with(
+        &mut native,
+        request(&[], 20),
+        Instant::now(),
+        10,
+        &mut primed,
+    );
+    assert!(successful);
+    assert_eq!(first.procs.len(), 2);
+
+    native
+        .table
+        .fs_mut()
+        .fail_next_read(1, std::io::ErrorKind::WouldBlock);
+    let (second, successful) = sample_with(
+        &mut native,
+        request(&[], 20),
+        Instant::now() + Duration::from_secs(2),
+        12,
+        &mut primed,
+    );
+
+    assert!(successful);
+    assert!(second.primed);
+    assert_eq!(
+        second
+            .procs
+            .iter()
+            .find(|row| row.pid == 1)
+            .unwrap()
+            .cpu_pct,
+        None,
+        "the failed stat read must remain absent in the projected row"
+    );
+    assert_eq!(
+        second
+            .procs
+            .iter()
+            .find(|row| row.pid == 2)
+            .unwrap()
+            .cpu_pct,
+        Some(0.0),
+        "a successful unchanged stat is a measured zero"
+    );
+}
+
+#[test]
 fn native_summary_uses_every_live_entry_and_diffs_pid_start_identities() {
     let mut fs = FakeProcFs::new();
     let rows = [

@@ -249,7 +249,7 @@ fn row(
         start_time: 1_767_268_800,
         start_ticks: None,
         name: name.to_string(),
-        cpu_pct: cpu,
+        cpu_pct: Some(cpu),
         rss_bytes: rss,
         run_secs,
         owner,

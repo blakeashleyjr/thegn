@@ -15,6 +15,9 @@ SHALL publish no stats tick and perform no base stats collection. A newly active
 consumer SHALL resume sampling at its applicable configured or fast cadence.
 When only targeted process readings are demanded, the sampler SHALL skip its
 slow disk, thermal, GPU, and network-link refresh tier.
+When base stats demand resumes after being disabled, the first published
+sample SHALL refresh that slow tier regardless of the sampler's current tick
+phase (THE-3318).
 
 Targeted self, pane-daemon, and registered-child readings SHALL be refreshed
 while the status modal, CPU/Memory attribution popup, or visible unpaused
@@ -27,6 +30,10 @@ Closing or pausing the relevant surface SHALL remove its demand.
 When the CPU/Memory attribution popup is open and full process enumeration is
 disabled, the host SHALL rebuild its self/daemon fallback rows when a targeted
 stats sample arrives, without enabling the full process sampler.
+
+Per-process CPU SHALL remain unavailable when its current stat read fails, even
+after the process snapshot is primed. A measured zero SHALL remain numeric and
+render a zero bar; an unavailable reading SHALL render as `—` (THE-3318).
 
 #### Scenario: No base metrics consumers
 
@@ -49,6 +56,23 @@ stats sample arrives, without enabling the full process sampler.
   disabled, and a targeted stats sample arrives
 - **THEN** the popup refreshes its self/daemon fallback rows from that sample
   without starting a full process scan
+
+#### Scenario: Slow metrics refresh after base demand resumes
+
+- **WHEN** the stats sampler has stopped sampling while no stats consumer is
+  active, then base stats demand resumes
+- **THEN** the first published sample refreshes temperatures, disks, GPU data,
+  and network links regardless of the tick phase
+
+#### Scenario: Per-process CPU remains absent after a stat read failure
+
+- **WHEN** a process stat read fails after the process snapshot is primed
+- **THEN** its CPU cell and bar render `—`
+
+#### Scenario: Per-process measured zero remains numeric
+
+- **WHEN** a process is successfully sampled with no CPU delta
+- **THEN** its CPU cell renders zero and its bar has zero width
 
 ### Requirement: Git spawn telemetry attributes source sites
 

@@ -1,7 +1,7 @@
 //! The sampler: one reused `sysinfo` instance set, refreshed selectively and in
 //! tiers on the host's ticker thread. Cheap metrics (CPU/mem/net) refresh every
 //! tick; slow-moving ones (frequency, temperatures, disk enumeration + IO)
-//! refresh every [`SLOW_EVERY`]-th tick and are cached in between. Processes are
+//! refresh every `SLOW_EVERY`-th tick and are cached in between. Processes are
 //! never enumerated — that is sysinfo's expensive path and we don't need it.
 
 use std::time::Instant;
@@ -332,23 +332,41 @@ impl StatsSampler {
     }
 
     /// Drop process entries that left the refresh set. sysinfo 0.40 only
-    /// evicts dead processes that are part of the refresh list, so the map is
-    /// rebuilt whenever a previously refreshed PID is no longer requested. The
-    /// PID set only changes through the setters, which already re-prime CPU
-    /// deltas; re-priming here keeps that invariant explicit.
+    /// evicts dead processes that are part of the refresh list, so non-Apple
+    /// platforms rebuild the map when the target set shrinks. Apple platforms
+    /// keep the collector alive because sysinfo 0.40.5 does not release its
+    /// Mach host send right on drop, and perform a full dead-process sweep
+    /// instead. The PID set only changes through setters, which already
+    /// re-prime CPU deltas; re-priming on rebuild keeps that invariant explicit.
     fn evict_unrequested_pids(&mut self) {
         let shrank = self
             .last_refreshed_pids
             .iter()
             .any(|pid| self.pid_scratch.binary_search(pid).is_err());
         if shrank {
-            match System::new_with_specifics(RefreshKind::nothing()) {
-                Ok(fresh) => {
-                    self.proc_sys = fresh;
-                    self.proc_primed = false;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "could not rebuild sysinfo process sampler");
+            #[cfg(target_vendor = "apple")]
+            {
+                // sysinfo 0.40.5 acquires a Mach host send right when a System
+                // is created but does not release it on drop. Keep this
+                // collector alive and ask sysinfo to prune exited entries.
+                // The all-process pass is rare (only when the target set
+                // shrinks) and avoids creating one leaked port per shrink.
+                self.proc_sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                match System::new_with_specifics(RefreshKind::nothing()) {
+                    Ok(fresh) => {
+                        self.proc_sys = fresh;
+                        self.proc_primed = false;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "could not rebuild sysinfo process sampler");
+                    }
                 }
             }
         }
@@ -1186,11 +1204,9 @@ mod tests {
     }
 
     #[test]
-    fn replaced_daemon_pid_is_evicted_from_the_process_map() {
-        if !cfg!(target_os = "linux") {
-            return;
-        }
-        let old = ChildGuard(
+    #[cfg(unix)]
+    fn repeated_daemon_pid_replacements_evict_reaped_old_pids() {
+        let mut old = ChildGuard(
             std::process::Command::new("sh")
                 .args(["-c", "exec sleep 30"])
                 .spawn()
@@ -1202,10 +1218,25 @@ mod tests {
         sampler.sample();
         assert!(sampler.proc_sys.process(old_pid).is_some());
 
-        sampler.set_daemon_pid(None);
-        sampler.sample();
+        for _ in 0..3 {
+            let replacement = ChildGuard(
+                std::process::Command::new("sh")
+                    .args(["-c", "exec sleep 30"])
+                    .spawn()
+                    .expect("spawn replacement daemon stand-in"),
+            );
+            let replacement_pid = Pid::from_u32(replacement.0.id());
+            old.0.kill().expect("stop old daemon stand-in");
+            old.0.wait().expect("reap old daemon stand-in");
 
-        assert!(sampler.proc_sys.process(old_pid).is_none());
+            sampler.set_daemon_pid(Some(replacement_pid.as_u32()));
+            sampler.sample();
+
+            assert!(sampler.proc_sys.process(old_pid).is_none());
+            assert!(sampler.proc_sys.process(replacement_pid).is_some());
+            old = replacement;
+        }
+
         drop(old);
     }
 
