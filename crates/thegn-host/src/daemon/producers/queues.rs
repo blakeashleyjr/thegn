@@ -61,7 +61,7 @@ pub(crate) fn tick_pr_queue(ctx: &TickCtx) -> TickOutcome {
                 .map(|r| (r.repo_root.as_str(), r.status.as_str())),
             cursor.as_deref(),
         );
-        *cursor = repos.last().map(|root| root.to_string_lossy().into_owned());
+        remember_repo_cursor(&mut cursor, &repos);
         repos
     };
     if repos.is_empty() {
@@ -125,6 +125,12 @@ fn queued_repos<'a>(
         .collect()
 }
 
+fn remember_repo_cursor(cursor: &mut Option<String>, repos: &[PathBuf]) {
+    if let Some(last) = repos.last() {
+        *cursor = Some(last.to_string_lossy().into_owned());
+    }
+}
+
 /// The automation pause flag, fail-closed: a DB that cannot be opened or read
 /// counts as paused.
 fn automation_paused() -> bool {
@@ -145,6 +151,29 @@ fn automation_paused() -> bool {
 mod tests {
     use super::*;
     use thegn_core::config::Config;
+
+    fn legacy_queued_repos<'a>(
+        rows: impl IntoIterator<Item = (&'a str, &'a str)>,
+        cursor: usize,
+    ) -> (Vec<PathBuf>, usize) {
+        let set: BTreeSet<&str> = rows
+            .into_iter()
+            .filter(|(root, status)| {
+                !root.trim().is_empty() && !matches!(*status, "merged" | "closed" | "needs_human")
+            })
+            .map(|(root, _)| root)
+            .collect();
+        let all: Vec<&str> = set.into_iter().collect();
+        if all.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let start = cursor % all.len();
+        let take = MAX_REPOS_PER_TICK.min(all.len());
+        let repos = (0..take)
+            .map(|i| PathBuf::from(all[(start + i) % all.len()]))
+            .collect();
+        (repos, (start + take) % all.len())
+    }
 
     #[test]
     fn pr_queue_tick_respects_automation_pause_fail_closed() {
@@ -198,6 +227,9 @@ mod tests {
         assert_eq!(second.last(), Some(&PathBuf::from("/r/31")));
         // Ten repos before the cursor finish: 30 remain.
         let shrunk = &many[10..];
+        let (legacy_third, _) =
+            legacy_queued_repos(shrunk.iter().map(|r| (r.as_str(), "watching")), 32);
+        assert_eq!(legacy_third[0], PathBuf::from("/r/12"));
         let third = queued_repos(
             shrunk.iter().map(|r| (r.as_str(), "watching")),
             Some("/r/31"),
@@ -206,12 +238,36 @@ mod tests {
             .chain(10..18)
             .map(|i| PathBuf::from(format!("/r/{i:02}")))
             .collect();
+        assert_ne!(
+            legacy_third, expected,
+            "the original index selector regresses"
+        );
         assert_eq!(third, expected);
         // A cursor that left the list resumes at its successor; one past
         // every key wraps to the start.
         let gap = ["/r/a", "/r/c"].map(|r| (r, "watching"));
         assert_eq!(queued_repos(gap, Some("/r/b"))[0], PathBuf::from("/r/c"));
         assert_eq!(queued_repos(gap, Some("/r/z"))[0], PathBuf::from("/r/a"));
+    }
+
+    #[test]
+    fn queue_cursor_survives_an_empty_tick() {
+        let many: Vec<String> = (0..40).map(|i| format!("/r/{i:02}")).collect();
+        let mut cursor = None;
+        let first = queued_repos(
+            many.iter().map(|r| (r.as_str(), "watching")),
+            cursor.as_deref(),
+        );
+        remember_repo_cursor(&mut cursor, &first);
+        let before_empty_tick = cursor.clone();
+        let empty = queued_repos([("/r/00", "merged")], cursor.as_deref());
+        remember_repo_cursor(&mut cursor, &empty);
+        assert_eq!(cursor, before_empty_tick);
+        let next = queued_repos(
+            many.iter().map(|r| (r.as_str(), "watching")),
+            cursor.as_deref(),
+        );
+        assert_eq!(next[0], PathBuf::from("/r/16"));
     }
 
     #[test]

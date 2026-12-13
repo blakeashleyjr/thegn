@@ -89,6 +89,12 @@ pub(crate) fn select_pr_worktrees(
         .collect()
 }
 
+fn remember_pr_cursor(cursor: &mut Option<String>, picks: &[String]) {
+    if let Some(last) = picks.last() {
+        *cursor = Some(last.clone());
+    }
+}
+
 /// The cached PR state in one `pr_cache` JSON row (a serialized `PrPanel`).
 fn cached_pr_state(json: &str) -> Option<String> {
     let panel: thegn_core::forge::model::PrPanel = serde_json::from_str(json).ok()?;
@@ -147,7 +153,7 @@ pub(crate) fn tick_pr(ctx: &TickCtx) -> TickOutcome {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let picks = select_pr_worktrees(&candidates, cursor.as_deref(), cap);
-        *cursor = picks.last().cloned();
+        remember_pr_cursor(&mut cursor, &picks);
         picks
     };
     if picks.is_empty() {
@@ -215,6 +221,30 @@ mod tests {
             .collect()
     }
 
+    fn legacy_select_pr_worktrees(
+        candidates: &[PrCandidate],
+        cursor: usize,
+        cap: usize,
+    ) -> (Vec<String>, usize) {
+        let mut eligible: Vec<&str> = candidates
+            .iter()
+            .filter(|c| crate::hydrate::daemon_polls_pr(c.cached_state.as_deref(), c.local))
+            .map(|c| c.worktree.as_str())
+            .collect();
+        eligible.sort_unstable();
+        eligible.dedup();
+        let len = eligible.len();
+        if len == 0 || cap == 0 {
+            return (Vec::new(), 0);
+        }
+        let start = cursor % len;
+        let take = cap.min(len);
+        let picks = (0..take)
+            .map(|i| eligible[(start + i) % len].to_owned())
+            .collect();
+        (picks, (start + take) % len)
+    }
+
     #[test]
     fn selection_is_bounded_and_rotates_through_every_worktree() {
         let cands = open_worktrees(0..20);
@@ -245,14 +275,31 @@ mod tests {
         assert_eq!(second.last().map(String::as_str), Some("/wt/015"));
         // Five worktrees before the cursor merge: 15 remain.
         let shrunk = open_worktrees(5..20);
+        let (legacy_third, _) = legacy_select_pr_worktrees(&shrunk, 16, PR_POLL_CAP);
+        assert_eq!(legacy_third[0], "/wt/006");
         let third = select_pr_worktrees(&shrunk, second.last().map(String::as_str), PR_POLL_CAP);
-        assert_eq!(
-            third,
-            [
-                "/wt/016", "/wt/017", "/wt/018", "/wt/019", "/wt/005", "/wt/006", "/wt/007",
-                "/wt/008"
-            ]
+        let expected = [
+            "/wt/016", "/wt/017", "/wt/018", "/wt/019", "/wt/005", "/wt/006", "/wt/007", "/wt/008",
+        ];
+        assert_ne!(
+            legacy_third, expected,
+            "the original index selector regresses"
         );
+        assert_eq!(third, expected);
+    }
+
+    #[test]
+    fn selection_cursor_survives_an_empty_tick() {
+        let cands = open_worktrees(0..20);
+        let mut cursor = None;
+        let first = select_pr_worktrees(&cands, cursor.as_deref(), PR_POLL_CAP);
+        remember_pr_cursor(&mut cursor, &first);
+        let before_empty_tick = cursor.clone();
+        let empty = select_pr_worktrees(&[], cursor.as_deref(), PR_POLL_CAP);
+        remember_pr_cursor(&mut cursor, &empty);
+        assert_eq!(cursor, before_empty_tick);
+        let next = select_pr_worktrees(&cands, cursor.as_deref(), PR_POLL_CAP);
+        assert_eq!(next[0], "/wt/008");
     }
 
     #[test]
