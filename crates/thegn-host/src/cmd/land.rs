@@ -1617,7 +1617,7 @@ mod worktree_key_tests {
             .zip(&alias_components)
             .take_while(|(left, right)| left == right)
             .count();
-        let mut selector = PathBuf::new();
+        let mut selector = std::path::PathBuf::new();
         for _ in common..cwd_components.len() {
             selector.push("..");
         }
