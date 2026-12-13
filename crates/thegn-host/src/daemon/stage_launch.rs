@@ -1,6 +1,6 @@
 //! Stage launch identity and response reconciliation for THE-272.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -95,6 +95,7 @@ pub(crate) fn request_fingerprint(
 #[derive(Default)]
 pub(crate) struct LaunchRegistry {
     entries: HashMap<String, LaunchEntry>,
+    reservations: HashSet<String>,
 }
 
 struct LaunchEntry {
@@ -128,6 +129,31 @@ pub(crate) enum LaunchAdmit {
 }
 
 impl LaunchRegistry {
+    /// Reserve one registry slot before an automatic stage inserts its child
+    /// dispatch row. The reservation is consumed by `begin` for that id.
+    pub(crate) fn reserve(&mut self, id: &str, now_ms: i64) -> bool {
+        self.expire(now_ms);
+        if self.entries.contains_key(id) || self.reservations.contains(id) {
+            return false;
+        }
+        if self.entries.len() + self.reservations.len() >= MAX_TOMBSTONES {
+            return false;
+        }
+        self.reservations.insert(id.to_string());
+        true
+    }
+
+    pub(crate) fn release_reservation(&mut self, id: &str) {
+        self.reservations.remove(id);
+    }
+
+    fn expire(&mut self, now_ms: i64) {
+        self.entries.retain(|_, entry| {
+            matches!(&entry.state, LaunchState::Opening)
+                || now_ms.saturating_sub(entry.at_ms) <= TOMBSTONE_TTL_MS
+        });
+    }
+
     pub(crate) fn begin(
         &mut self,
         id: &str,
@@ -136,10 +162,7 @@ impl LaunchRegistry {
         request_fingerprint: [u8; 32],
         now_ms: i64,
     ) -> LaunchAdmit {
-        self.entries.retain(|_, entry| {
-            matches!(&entry.state, LaunchState::Opening)
-                || now_ms.saturating_sub(entry.at_ms) <= TOMBSTONE_TTL_MS
-        });
+        self.expire(now_ms);
         if let Some(entry) = self.entries.get(id) {
             if entry.row != row
                 || entry.worktree.as_deref() != worktree
@@ -157,7 +180,8 @@ impl LaunchRegistry {
         // launch whose client may still retry it and be admitted as Fresh,
         // opening a second worker. Refuse the new launch instead; it frees
         // once the oldest entry ages out.
-        if self.entries.len() >= MAX_TOMBSTONES {
+        let reserved = self.reservations.remove(id);
+        if !reserved && self.entries.len() + self.reservations.len() >= MAX_TOMBSTONES {
             return LaunchAdmit::Refused("too many recent stage launches; retry shortly".into());
         }
         self.entries.insert(

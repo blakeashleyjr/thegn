@@ -231,6 +231,38 @@ fn stage_launch_registry_never_evicts_a_finished_entry_inside_its_ttl() {
 }
 
 #[test]
+fn automatic_advance_can_retry_after_registry_capacity_refusal() {
+    let mut registry = LaunchRegistry::default();
+    for index in 0..super::MAX_TOMBSTONES {
+        let id = format!("{index}");
+        assert!(matches!(
+            registry.begin(&id, None, None, fingerprint(0), index as i64),
+            LaunchAdmit::Fresh
+        ));
+        registry.commit(&id, &info(&format!("session-{index}")));
+    }
+
+    // The executor reserves capacity before it writes a child dispatch row.
+    let child_launch = "automatic-child-launch";
+    assert!(!registry.reserve(child_launch, 100));
+    assert!(!registry.entries.contains_key(child_launch));
+
+    // Once the full registry's oldest replay record expires, the same parent
+    // can retry its advance using the reserved launch identity exactly once.
+    let retry_at = super::TOMBSTONE_TTL_MS + 1;
+    assert!(registry.reserve(child_launch, retry_at));
+    assert!(matches!(
+        registry.begin(child_launch, None, None, fingerprint(1), retry_at),
+        LaunchAdmit::Fresh
+    ));
+    registry.commit(child_launch, &info("child-session"));
+    assert!(matches!(
+        registry.begin(child_launch, None, None, fingerprint(1), retry_at + 1),
+        LaunchAdmit::Replay(ref replay) if replay.id == "child-session"
+    ));
+}
+
+#[test]
 fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
     let mut registry = LaunchRegistry::default();
     for index in 0..super::MAX_TOMBSTONES {
