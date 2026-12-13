@@ -485,6 +485,9 @@ pub fn bridge_command(placement: &Placement, bridge: Option<&ResidentBridge>) ->
             // ssh <ctrlmaster opts> <host> -- thegn bridge (remote has thegn).
             let mut argv = t.ssh_base(true);
             argv.push(t.host.clone());
+            // `--` ends ssh option parsing, as `SshPlacement::control_wrap` does
+            // for every other control-plane call.
+            argv.push("--".to_string());
             argv.push("thegn bridge".to_string());
             Some(argv_command(&argv))
         }
@@ -766,8 +769,11 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.iter().any(|a| a == "user@box"));
-        assert!(args.iter().any(|a| a == "thegn bridge"));
+        assert_eq!(
+            &args[args.len() - 3..],
+            ["user@box", "--", "thegn bridge"],
+            "the remote command follows `--` after the host"
+        );
 
         // provider: control_prefix + remote thegn + bridge
         let prov = Placement::Provider(ProviderPlacement {

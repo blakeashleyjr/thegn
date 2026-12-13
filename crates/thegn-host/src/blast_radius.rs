@@ -245,6 +245,10 @@ fn build_graph_with_file_persist_hook(
             },
         );
 
+        // Outgoing edges from this re-parsed caller file to callees that are not
+        // re-queried below would otherwise outlive a dropped call.
+        changed_any |= prune_stale_caller_edges(db, &root_s, &abs_s, &src, &file_entities);
+
         if changed.is_empty() {
             continue;
         }
@@ -372,8 +376,73 @@ fn build_graph_with_file_persist_hook(
     Some(changed_any)
 }
 
+/// Drop the outgoing edges of a just re-parsed caller file whose caller entity
+/// no longer mentions the callee's name. `replace_edges_for_dsts` only rewrites
+/// the incoming edges of callees in changed files, so without this a caller
+/// that drops its call to an unchanged (or hash-skipped) callee keeps the old
+/// edge. Edges whose caller still names the callee are kept: deleting them
+/// would lose true callers of a callee this pass does not re-query. Returns
+/// whether any edge was removed.
+fn prune_stale_caller_edges(
+    db: &Db,
+    root: &str,
+    abs_file: &str,
+    src: &str,
+    entities: &[Entity],
+) -> bool {
+    let Ok(edges) = db.edges_from_file(abs_file) else {
+        return false;
+    };
+    if edges.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let by_id: HashMap<String, &Entity> = entities
+        .iter()
+        .map(|e| (entity_id(root, abs_file, &e.name, e.kind), e))
+        .collect();
+    let stale: Vec<(String, String)> = edges
+        .into_iter()
+        .filter(|(edge, callee_name)| {
+            by_id
+                .get(&edge.src_id)
+                .is_some_and(|caller| !entity_mentions(&lines, caller, callee_name))
+        })
+        .map(|(edge, _)| (edge.src_id, edge.dst_id))
+        .collect();
+    if stale.is_empty() {
+        return false;
+    }
+    let _ = db.delete_edges(&stale); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+    true
+}
+
+/// Whether `entity`'s 1-based inclusive line span in `lines` contains `name`
+/// as a whole identifier token.
+fn entity_mentions(lines: &[&str], entity: &Entity, name: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    if name.is_empty() {
+        return true;
+    }
+    let start = entity.start_line.saturating_sub(1) as usize;
+    let end = (entity.end_line as usize).min(lines.len());
+    lines
+        .get(start..end)
+        .unwrap_or_default()
+        .iter()
+        .any(|line| {
+            line.match_indices(name).any(|(at, _)| {
+                let before = line[..at].chars().next_back();
+                let after = line[at + name.len()..].chars().next();
+                !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+            })
+        })
+}
+
 /// Read the semantic graph's diff. A failing diff is an empty completed pass
-/// only when HEAD is unborn; other failures must remain retryable.
+/// when HEAD is unborn, or when the diff exceeds the probe's output bound (a
+/// lockfile or generated-file change): retrying would re-fork the same oversized
+/// diff on every refresh. Other failures must remain retryable.
 fn head_diff_text(loc: &GitLoc) -> Option<String> {
     // Same sanitized flags the semantic footer uses so the patch parses cleanly.
     // off-loop: this runs inside `spawn_graph_build`'s blocking task.
@@ -391,8 +460,13 @@ fn head_diff_text(loc: &GitLoc) -> Option<String> {
         None,
         "blast-radius diff",
     );
-    if let Ok(stdout) = out {
-        return Some(String::from_utf8_lossy(&stdout).trim().to_string());
+    match out {
+        Ok(stdout) => return Some(String::from_utf8_lossy(&stdout).trim().to_string()),
+        Err(error) if error.kind() == crate::bounded_git_probe::ProbeErrorKind::OutputLimit => {
+            tracing::debug!(target: "thegn::blast_radius", %error, "blast-radius diff exceeds the probe bound; skipping the graph pass");
+            return Some(String::new());
+        }
+        Err(_) => {}
     }
 
     let head = crate::bounded_git_probe::capture_capability(
@@ -789,6 +863,138 @@ mod tests {
         std::fs::write(committed.path().join(".git/index"), b"not an index").unwrap();
         let loc = GitLoc::Local(committed.path().to_path_buf());
         assert_eq!(head_diff_text(&loc), None);
+    }
+
+    fn fixture_git(root: &Path, args: &[&str]) {
+        let mut cmd = thegn_core::util::git_cmd(root);
+        cmd.args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        crate::bounded_git_probe::capture(cmd, None, "blast-radius test fixture")
+            .unwrap_or_else(|error| panic!("git {args:?} failed: {error}"));
+    }
+
+    fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let repo = tempfile::Builder::new()
+            .prefix("thegn-blast-")
+            .tempdir()
+            .unwrap();
+        fixture_git(repo.path(), &["init", "-q"]);
+        fixture_git(repo.path(), &["config", "user.name", "Test"]);
+        fixture_git(
+            repo.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        for (rel, body) in files {
+            let path = repo.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            fixture_git(repo.path(), &["add", rel]);
+        }
+        fixture_git(
+            repo.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
+        );
+        repo
+    }
+
+    /// Regression (THE-3373): a `git diff HEAD` over the 2 MiB probe bound used
+    /// to return `None` (HEAD exists), so BUILT was never marked and every
+    /// refresh re-forked the same oversized diff.
+    #[test]
+    fn head_diff_over_the_probe_bound_is_an_empty_completed_pass() {
+        let repo = committed_repo(&[("big.txt", "seed\n")]);
+        let line = "x".repeat(99);
+        let big: String = (0..30_000).map(|i| format!("{i} {line}\n")).collect();
+        assert!(big.len() > 2 * 1024 * 1024);
+        std::fs::write(repo.path().join("big.txt"), big).unwrap();
+        let loc = GitLoc::Local(repo.path().to_path_buf());
+        assert_eq!(head_diff_text(&loc).as_deref(), Some(""));
+    }
+
+    /// Regression (THE-3373): when only a caller file changes and drops its call
+    /// to an unchanged callee, the old caller → callee edge must not survive,
+    /// while a caller in the same file that still calls it keeps its edge.
+    #[test]
+    fn a_caller_file_that_drops_a_call_loses_its_stale_edge() {
+        let a_old = "pub fn keeps() { g(); }\npub fn drops() { g(); }\n";
+        let b_src = "pub fn g() {}\n";
+        let repo = committed_repo(&[("src/a.rs", a_old), ("src/b.rs", b_src)]);
+        std::fs::write(
+            repo.path().join("src/a.rs"),
+            "pub fn keeps() { g(); }\npub fn drops() { gg(); }\n",
+        )
+        .unwrap();
+
+        let root_s = repo.path().to_string_lossy().into_owned();
+        let a = repo.path().join("src/a.rs").to_string_lossy().into_owned();
+        let b = repo.path().join("src/b.rs").to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        let a_entities = semantic::parse_entities(a_old, Lang::from_path(&a).unwrap());
+        db.replace_file_entities(&a, &entity_rows(&root_s, &a, &a_entities, "stale"))
+            .unwrap();
+        let b_entities = semantic::parse_entities(b_src, Lang::from_path(&b).unwrap());
+        db.replace_file_entities(
+            &b,
+            &entity_rows(&root_s, &b, &b_entities, &source_hash(b_src)),
+        )
+        .unwrap();
+        let g = entity_id(&root_s, &b, "g", thegn_core::semantic::EntityKind::Function);
+        let keeps = entity_id(
+            &root_s,
+            &a,
+            "keeps",
+            thegn_core::semantic::EntityKind::Function,
+        );
+        let drops = entity_id(
+            &root_s,
+            &a,
+            "drops",
+            thegn_core::semantic::EntityKind::Function,
+        );
+        let edge = |src: &str| SemEdgeRow {
+            src_id: src.to_string(),
+            dst_id: g.clone(),
+            kind: "ref".to_string(),
+        };
+        db.replace_edges_for_dsts(std::slice::from_ref(&g), &[edge(&keeps), edge(&drops)])
+            .unwrap();
+        assert_eq!(db.callers_of(&g).unwrap().len(), 2);
+
+        let config = thegn_core::config::Config {
+            lsp: thegn_core::config::LspConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let supervisor = crate::lsp::LspSupervisor::from_config(&config);
+        let lsp = supervisor.handle();
+        assert_eq!(
+            build_graph(repo.path(), &lsp, &db, &CancelToken::new()),
+            Some(true)
+        );
+        let callers: Vec<String> = db
+            .callers_of(&g)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(callers, vec!["keeps".to_string()]);
+    }
+
+    #[test]
+    fn entity_mentions_matches_whole_identifiers_only() {
+        let lines = ["fn f() {", "    gg(); g_x(); xg();", "    g();", "}"];
+        let ent = |start, end| Entity {
+            kind: thegn_core::semantic::EntityKind::Function,
+            name: "f".into(),
+            start_line: start,
+            end_line: end,
+        };
+        assert!(!entity_mentions(&lines, &ent(1, 2), "g"));
+        assert!(entity_mentions(&lines, &ent(1, 4), "g"));
+        assert!(!entity_mentions(&lines, &ent(4, 9), "g"));
     }
 
     #[test]
