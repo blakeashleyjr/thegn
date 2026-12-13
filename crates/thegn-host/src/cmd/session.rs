@@ -2053,9 +2053,9 @@ pub(crate) async fn open_stage_dispatch(
 }
 
 /// Close the reserved row of a stage dispatch whose open failed, tear down any
-/// session the daemon bound to it, and build the caller's error. A failed
-/// teardown leaves a worker running under a `failed` row, so it is logged with
-/// the row and session ids and named in the public refusal (THE-3309).
+/// session the daemon bound to it, and build the caller's error. If teardown
+/// cannot be confirmed, the public refusal reports that its state may be
+/// unknown (THE-3309).
 async fn reconcile_failed_stage_open(
     db: &Db,
     client: &ControlClient,
@@ -2075,11 +2075,10 @@ async fn reconcile_failed_stage_open(
     };
     match client.kill(&session).await {
         Ok(()) => stage_open_public_refusal(row_id),
-        Err(kill) => {
+        Err(_) => {
             tracing::warn!(
                 row_id,
                 session = %session,
-                error = %format!("{kill:#}"),
                 "stage dispatch open failed and teardown of its bound session failed; \
                  the worker may still be running under a failed row"
             );

@@ -1884,9 +1884,8 @@ impl ControlClient {
         include_history: bool,
     ) -> Result<AttachStream> {
         let path = format!(
-            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
+            "{}?client_id={client_id}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
             session_path(session, "/attach")?,
-            percent_encode(client_id),
         );
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
@@ -3805,15 +3804,35 @@ mod tests {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
-                loop {
+                let header_end = loop {
                     let mut chunk = [0; 1024];
                     let n = stream.read(&mut chunk).await.unwrap();
                     assert!(n > 0, "client closed before sending request");
                     request.extend_from_slice(&chunk[..n]);
                     assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
+                    if let Some(end) = request
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        break end + 4;
                     }
+                };
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                    })
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let needed = header_end.saturating_add(content_length);
+                assert!(needed <= 64 * 1024, "request body exceeded bound");
+                while request.len() < needed {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request body");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request body exceeded bound");
                 }
                 stream
                     .write_all(

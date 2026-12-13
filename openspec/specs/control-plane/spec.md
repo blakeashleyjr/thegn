@@ -12,6 +12,25 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: HTTP session IDs stay within one URL path segment
+
+The typed HTTP control client SHALL percent-encode a session ID as one path
+segment for session-scoped requests. It SHALL refuse an empty ID and the exact
+dot-segment IDs `.` and `..` locally, because HTTP stacks may normalize those
+segments even when percent-encoded.
+
+#### Scenario: A session ID contains path or query delimiters
+
+- **WHEN** a session-scoped HTTP request uses an ID containing `/`, `?`, `#`,
+  or `%`
+- **THEN** the client sends that ID as one encoded path segment and preserves
+  the verb's intended endpoint
+
+#### Scenario: A session ID is empty or an exact dot segment
+
+- **WHEN** a session-scoped HTTP request uses an empty ID, `.` or `..`
+- **THEN** the client refuses locally without sending a request
+
 ### Requirement: Client-side surface placement is explicit and pure
 
 The client configuration SHALL declare an optional `host_label` string,

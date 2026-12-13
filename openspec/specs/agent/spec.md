@@ -592,8 +592,9 @@ tear the newly opened process down rather than resurrecting the row.
 #### Scenario: A failed session open leaves a failed row
 
 - **WHEN** the session open fails after the roster row was inserted
-- **THEN** the row is left `failed` (not `queued`), the error names the row id,
-  and nothing is left running that the roster does not record
+- **THEN** the row is left `failed` (not `queued`) and the error names the row
+  id; if a session was bound to the row and teardown cannot be confirmed, the
+  refusal identifies that session and says it may still be running
 
 #### Scenario: A concurrent verdict is not resurrected after open
 
