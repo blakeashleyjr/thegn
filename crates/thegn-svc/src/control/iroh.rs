@@ -48,14 +48,30 @@ impl RelayPolicy {
     fn describe_relays(&self) -> String {
         match self {
             RelayPolicy::Disabled => "relays disabled".into(),
-            RelayPolicy::Custom(urls) => urls
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            RelayPolicy::N0 => "n0 default relays".into(),
+            RelayPolicy::Custom(urls) => describe_relay_urls(urls.iter()),
+            RelayPolicy::N0 => {
+                use iroh::endpoint::RelayMode;
+
+                describe_relay_urls(RelayMode::Default.relay_map().urls::<Vec<_>>().iter())
+            }
         }
     }
+}
+
+fn describe_relay_urls<'a>(urls: impl IntoIterator<Item = &'a iroh::RelayUrl>) -> String {
+    urls.into_iter()
+        .map(|relay| {
+            let port = relay.port().map(|port| format!(":{port}")).unwrap_or_default();
+            format!(
+                "{}://{}{}{}",
+                relay.scheme(),
+                relay.host_str().unwrap_or("unknown"),
+                port,
+                relay.path()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Build an endpoint which cannot use relays or address lookup. Equivalent to

@@ -14,5 +14,9 @@ Address lookup stays cleared in every mode: the daemon never publishes its
 address to a DNS or pkarr service, and clients learn the relay URL from the
 invitation only.
 
-Library-only: the daemon still binds in direct mode. Wiring a relay policy
-into `thegn serve`, invitations, and the client dial path is follow-up work.
+## Impact
+
+This delivers the listener API slice of roadmap **J 125** under programme
+**M-REL-2**. The daemon still binds in direct mode. Client relay dialing belongs
+to the `add-native-client` follow-up; daemon configuration and relay-bearing
+invitations remain follow-up work under J 125.

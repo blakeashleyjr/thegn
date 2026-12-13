@@ -1651,6 +1651,27 @@
       ]
     },
     {
+      "issue": "THE-3128",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "provide-android-sdk-dev-shell"
+      ]
+    },
+    {
+      "issue": "THE-3131",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-relay-capable-iroh-control"
+      ]
+    },
+    {
+      "issue": "THE-3144",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-session-list-live-state"
+      ]
+    },
+    {
       "issue": "THE-3199",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2054,20 +2075,6 @@
       "project": "Client API & Remote Access",
       "changes": [
         "add-runtime-session-split"
-      ]
-    },
-    {
-      "issue": "THE-3128",
-      "project": "Cross-Platform Support & Verification",
-      "changes": [
-        "provide-android-sdk-dev-shell"
-      ]
-    },
-    {
-      "issue": "THE-3144",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-session-list-live-state"
       ]
     }
   ]

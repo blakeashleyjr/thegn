@@ -809,6 +809,18 @@
       "summary": "Nine experimental programme release-channel features; stubs landed in W0, each filled by its owning item."
     },
     {
+      "change": "add-relay-capable-iroh-control",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3131",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Relay-capable Iroh control listener API with direct mode preserved and address lookup cleared; client dialing and daemon invitation wiring remain follow-up work."
+    },
+    {
       "change": "add-remote-provision-hooks",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",

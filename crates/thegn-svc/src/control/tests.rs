@@ -2608,7 +2608,13 @@ async fn relay_policy_custom_unreachable_relay_times_out_naming_url() {
     );
 
     let started = std::time::Instant::now();
-    let err = control_address(&endpoint, &policy).await.unwrap_err();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        control_address(&endpoint, &policy),
+    )
+    .await
+    .expect("control address must honor its production deadline")
+    .unwrap_err();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(15),
         "online wait must be bounded"
@@ -2620,6 +2626,73 @@ async fn relay_policy_custom_unreachable_relay_times_out_naming_url() {
         "error must name the relay URL: {message}"
     );
     endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_custom_reports_home_relay_url() {
+    use super::iroh::{RelayPolicy, bind_control, control_address};
+
+    let (_relay_map, relay_url, _relay_server) = iroh::test_utils::run_relay_server()
+        .await
+        .unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+    let endpoint = bind_control([8; 32], &policy).await.unwrap();
+    let address = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        control_address(&endpoint, &policy),
+    )
+    .await
+    .expect("local relay should become online within the test deadline")
+    .unwrap();
+
+    assert_eq!(address.id, endpoint.id());
+    assert_eq!(address.relay_urls().collect::<Vec<_>>(), vec![&relay_url]);
+    assert!(endpoint.address_lookup().unwrap().is_empty());
+    endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_error_redacts_custom_url_credentials_and_query() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+
+    let relay_url: iroh::RelayUrl =
+        "https://user:password@example-host/relay?token=secret-token".parse().unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url]);
+    let id = SecretKey::from_bytes(&[9; 32]).public();
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let address = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]);
+
+    let message = assemble_control_address(address, &policy)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("example-host"),
+        "destination should remain identifiable: {message}"
+    );
+    assert!(!message.contains("user"), "username leaked in error: {message}");
+    assert!(!message.contains("password"), "password leaked in error: {message}");
+    assert!(!message.contains("secret-token"), "query token leaked in error: {message}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_n0_address_error_lists_default_relay_destinations() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr, endpoint::RelayMode};
+
+    let id = SecretKey::from_bytes(&[10; 32]).public();
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let address = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]);
+    let message = assemble_control_address(address, &RelayPolicy::N0)
+        .unwrap_err()
+        .to_string();
+
+    for relay_url in RelayMode::Default.relay_map().urls::<Vec<_>>() {
+        assert!(message.contains(relay_url.host_str().unwrap()), "{message}");
+    }
 }
 
 #[cfg(feature = "iroh")]
@@ -2646,7 +2719,7 @@ async fn control_address_relay_mode_allows_no_direct_ip() {
 
     let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
     let mixed = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip), TransportAddr::Relay(url)]);
-    let direct = assemble_control_address(mixed.clone(), &RelayPolicy::Disabled).unwrap();
+    let direct = assemble_control_address(mixed, &RelayPolicy::Disabled).unwrap();
     assert_eq!(direct.relay_urls().count(), 0, "Disabled strips relay URLs");
     assert_eq!(direct.ip_addrs().collect::<Vec<_>>(), vec![&ip]);
 
