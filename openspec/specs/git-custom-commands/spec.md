@@ -24,7 +24,19 @@ Custom Git commands SHALL compile into typed argument data or validated shell te
 
 Popup, discarded-output and terminal modes SHALL consume the same admitted command type. Local, SSH and managed-provider projections SHALL preserve argument boundaries. Diagnostics SHALL omit expanded values. Raw expansion SHALL require both a conspicuous unsafe policy and an explicit dangerous filter.
 
+Custom Git command validation SHALL require `timeout_secs` to be in the range
+`1..=86400` for popup and discarded-output commands. Terminal commands SHALL
+ignore `timeout_secs`, because terminal execution is not timed.
+
 #### Scenario: Raw expansion without policy
 
 - **WHEN** a dangerous raw filter is used under safe policy
 - **THEN** compilation refuses before any process is started
+
+#### Scenario: Timeout range applies only to captured output
+
+- **WHEN** a popup or discarded-output command has `timeout_secs` outside
+  `1..=86400`
+- **THEN** validation rejects the command
+- **WHEN** a terminal command has any `timeout_secs` value
+- **THEN** validation ignores that value and validates the command normally
