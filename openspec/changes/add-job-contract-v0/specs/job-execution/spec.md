@@ -170,7 +170,17 @@ The local command authority SHALL admit one logical invocation per submit key, r
 
 ### Requirement: Bounded guest framing
 
-The guest and host SHALL negotiate the newest common current or previous protocol version and a common spec version, report capability mismatches by field, and use a four-byte big-endian protobuf frame length bounded by both endpoints and their bootstrap limit. The assignment SHALL carry a durable attempt identity and epoch, authenticated independently of the transport connection. Sequenced output, heartbeat, cancellation, file/cache transfer, step execution, input/resize and result commit/acknowledgement messages SHALL carry the attempt identity needed to reject stale work. Repeating an accepted result commit SHALL return its original receipt.
+The guest and host SHALL negotiate the newest common current or previous protocol version and a common spec version, report capability mismatches by field, and use a four-byte big-endian protobuf frame length bounded by both endpoints and their bootstrap limit. The assignment SHALL carry a durable attempt identity and epoch, authenticated independently of the transport connection. Assignment verification SHALL reject an assignment whose `lease_deadline_ms` is not after the verifier's clock. A writer SHALL build each frame's header and payload in one contiguous buffer and pass that buffer to one `write_all` call. An I/O error MAY leave a partial frame in the underlying writer. Sequenced output, heartbeat, cancellation, file/cache transfer, step execution, input/resize and result commit/acknowledgement messages SHALL carry the attempt identity needed to reject stale work. Repeating an accepted result commit SHALL return its original receipt.
+
+#### Scenario: Expired assignment is replayed
+
+- **WHEN** a correctly authenticated assignment is verified at or after its lease deadline
+- **THEN** verification fails and the assignment is not accepted
+
+#### Scenario: Writer accepts the first offered frame buffer
+
+- **WHEN** a writer accepts its first offered buffer in full and would fail on subsequent writes
+- **THEN** that first buffer contains the complete frame header and payload
 
 #### Scenario: Excessive advertised frame
 
