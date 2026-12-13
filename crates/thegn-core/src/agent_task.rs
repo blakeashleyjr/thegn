@@ -1611,7 +1611,10 @@ mod tests {
         let pi = effective_agent(&cfg, "pi", None).unwrap();
         assert_eq!(pi.command, "pi");
         assert_eq!(pi.harness, "pi");
-        assert_eq!(pi.headless_template().unwrap(), "pi --mode json -p {prompt}");
+        assert_eq!(
+            pi.headless_template().unwrap(),
+            "pi --mode json -p {prompt}"
+        );
         assert!(!pi.route_via_proxy);
         // Not launchable (no headless form, no home) ⇒ not a bare id.
         assert!(effective_agent(&cfg, "antigravity", None).is_err());
@@ -2222,7 +2225,10 @@ mod tests {
             headless_command("claude", "claude"),
             "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
         );
-        assert_eq!(headless_command("codex", "codex"), "codex exec --json {prompt}");
+        assert_eq!(
+            headless_command("codex", "codex"),
+            "codex exec --json {prompt}"
+        );
         assert_eq!(
             headless_command("aider", "aider --model sonnet"),
             "aider --yes --message {prompt}"
@@ -2299,7 +2305,9 @@ mod tests {
         let cfg = cfg_with_agents(&[("claude", "claude", None)]);
         assert_eq!(
             resolve_agent(&cfg, "claude", "").as_deref(),
-            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+            Some(
+                "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
+            )
         );
     }
 

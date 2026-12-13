@@ -1,6 +1,6 @@
 //! SQLite implementation of the automation state/audit seam (schema v64).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
@@ -52,7 +52,7 @@ impl AutomationStore for Db {
                             .context("automation_state.recent_fires_json")?,
                         action_fires: serde_json::from_str::<BTreeMap<String, Vec<i64>>>(&actions)
                             .context("automation_state.action_fires_json")?,
-                        once_keys: serde_json::from_str::<BTreeSet<EventKey>>(&keys)
+                        once_keys: serde_json::from_str::<Vec<EventKey>>(&keys)
                             .context("automation_state.once_keys_json")?,
                         updated_at,
                     })
@@ -884,7 +884,7 @@ mod tests {
             last_fired_at: Some(99),
             recent_fires: vec![1, 99],
             action_fires: BTreeMap::from([("notify.push".into(), vec![99])]),
-            once_keys: BTreeSet::from([EventKey("k1".into())]),
+            once_keys: vec![EventKey("k1".into())],
             updated_at: 100,
         };
         db.put_automation_state(&state).unwrap();

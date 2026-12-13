@@ -8,12 +8,12 @@
 //! structural fact (status, labels, assignees, project ids), while a rule
 //! exists. Already-matching unchanged issues do not fire when a rule is added.
 //! `once_per_key` (forced by the spine) makes each rule fire once per issue;
-//! the once-key ledger is bounded at 2048 per rule and the lexicographically
-//! smallest key is evicted.
+//! the once-key ledger is bounded at 2048 per rule and the oldest key is
+//! evicted.
 
 use crate::automation::{AutomationEvent, AutomationEventKind, IssueFacts, MAX_ISSUE_TITLE_CHARS};
 use crate::issue::Issue;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 /// Upper bound on events one refresh may submit; the rest wait for the next.
 pub const MAX_ISSUE_EVENTS_PER_REFRESH: usize = 50;
@@ -43,14 +43,20 @@ pub fn matched_candidates<'a>(old: &[Issue], new: &'a [Issue], had_cache: bool) 
     if !had_cache {
         return vec![];
     }
+    all_candidates(old, new)
+        .take(MAX_ISSUE_EVENTS_PER_REFRESH)
+        .collect()
+}
+
+/// Every candidate in `new` order, uncapped. One `prior` map (last duplicate
+/// id wins) backs both [`matched_candidates`] and [`overflow_count`].
+fn all_candidates<'a>(old: &[Issue], new: &'a [Issue]) -> impl Iterator<Item = &'a Issue> {
     let prior: HashMap<&str, &Issue> = old.iter().map(|i| (i.id.as_str(), i)).collect();
     new.iter()
-        .filter(|issue| match prior.get(issue.id.as_str()) {
+        .filter(move |issue| match prior.get(issue.id.as_str()) {
             None => true,
             Some(before) => structure(before) != structure(issue),
         })
-        .take(MAX_ISSUE_EVENTS_PER_REFRESH)
-        .collect()
 }
 
 /// Count of candidates beyond the per-refresh cap (for logging).
@@ -58,18 +64,9 @@ pub fn overflow_count(old: &[Issue], new: &[Issue], had_cache: bool) -> usize {
     if !had_cache {
         return 0;
     }
-    let prior: HashSet<&str> = old.iter().map(|i| i.id.as_str()).collect();
-    let total = new
-        .iter()
-        .filter(|i| {
-            !prior.contains(i.id.as_str())
-                || old
-                    .iter()
-                    .find(|o| o.id == i.id)
-                    .is_some_and(|o| structure(o) != structure(i))
-        })
-        .count();
-    total.saturating_sub(MAX_ISSUE_EVENTS_PER_REFRESH)
+    all_candidates(old, new)
+        .count()
+        .saturating_sub(MAX_ISSUE_EVENTS_PER_REFRESH)
 }
 
 fn bound_bytes(s: &str) -> String {
@@ -231,6 +228,20 @@ mod tests {
             MAX_ISSUE_EVENTS_PER_REFRESH
         );
         assert_eq!(overflow_count(&[], &new, true), 30);
+    }
+
+    #[test]
+    fn overflow_count_agrees_with_candidates_on_duplicate_old_ids() {
+        // Duplicate ids in `old`: the last occurrence wins for both functions.
+        let old = vec![iss("linear:A-1", &["x"]), iss("linear:A-1", &["y"])];
+        let mut new: Vec<Issue> = (0..MAX_ISSUE_EVENTS_PER_REFRESH)
+            .map(|n| iss(&format!("linear:B-{n}"), &[]))
+            .collect();
+        new.push(iss("linear:A-1", &["y"]));
+        let candidates = matched_candidates(&old, &new, true);
+        assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
+        assert!(candidates.iter().all(|i| i.id != "linear:A-1"));
+        assert_eq!(overflow_count(&old, &new, true), 0);
     }
 
     #[test]
