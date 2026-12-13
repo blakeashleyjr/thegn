@@ -183,8 +183,11 @@ fn load_or_create_in(
             return load_pair(&secret, &public);
         }
         let key = load_secret(&secret)?;
+        // `nix key convert-secret-to-public` ends its output with a newline;
+        // the key line itself never contains whitespace.
         let public_line = converter(&key)?;
-        validate_pair(&key, &public_line)?;
+        let public_line = public_line.trim();
+        validate_pair(&key, public_line)?;
         thegn_core::fsperm::write_owner_only_new(&public, public_line.as_bytes())
             .with_context(|| format!("restore Nix signing public key {}", public.display()))?;
         return load_pair(&secret, &public);
@@ -377,7 +380,9 @@ fn convert_secret_to_public(secret: &str) -> anyhow::Result<String> {
             stderr_tail(&output.stderr)
         ));
     }
-    String::from_utf8(output.stdout).context("Nix public key output is not UTF-8")
+    String::from_utf8(output.stdout)
+        .map(|public| public.trim().to_string())
+        .context("Nix public key output is not UTF-8")
 }
 
 fn stderr_tail(stderr: &[u8]) -> String {
@@ -800,6 +805,28 @@ mod tests {
                 assert_eq!(secret, SECRET);
                 Ok(PUBLIC.into())
             },
+        )
+        .unwrap();
+        assert_eq!(actual.public, PUBLIC);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public-key")).unwrap(),
+            PUBLIC
+        );
+    }
+
+    #[test]
+    fn missing_public_key_is_rederived_from_newline_terminated_nix_output() {
+        // `nix key convert-secret-to-public` prints the key followed by a
+        // newline; restoring the public half must accept that real output.
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = state.root().join("keys");
+        private_dir(&dir);
+        thegn_core::fsperm::write_owner_only_new(&dir.join("secret-key"), SECRET.as_bytes())
+            .unwrap();
+        let actual = load_or_create_in(
+            &dir,
+            || panic!("a valid existing secret must not be regenerated"),
+            |_| Ok(format!("{PUBLIC}\n")),
         )
         .unwrap();
         assert_eq!(actual.public, PUBLIC);
