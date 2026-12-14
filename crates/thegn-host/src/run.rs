@@ -5937,7 +5937,7 @@ fn dispatch_menu_choice(
         // (re-arm the lazy materialize); they never route through this dispatcher.
         MenuChoice::SandboxRetry
         | MenuChoice::SandboxRunOnHost
-        | MenuChoice::SandboxStartRuntime(_) => {}
+        | MenuChoice::SandboxStartRuntime { .. } => {}
         MenuChoice::ModelCredentialsForward(_)
         | MenuChoice::ModelCredentialsNotNow(_)
         | MenuChoice::ModelCredentialsNever(_) => {}

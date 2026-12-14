@@ -1516,6 +1516,9 @@ be configurable for users who want one answer every time.
 - **WHEN** the user chooses to start the dormant runtime
 - **THEN** the start command runs off the event loop with progress shown
 - **AND** the backend is re-probed rather than answered from the cached "absent" result
+- **AND** the command shown in the prompt is the command that runs
+- **AND** if no automatic start command is available, the user is told to start it themselves
+  and retry
 
 #### Scenario: Continuing on the host
 

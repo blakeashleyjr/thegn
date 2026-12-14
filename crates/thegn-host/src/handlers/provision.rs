@@ -383,21 +383,16 @@ pub(crate) fn handle_sandbox_retry_choice(
         // The start itself is slow (a VM boot), so it runs off the loop; the
         // probe cache is dropped first so the retry re-probes instead of
         // replaying the "absent" answer that got us here.
-        menu::MenuChoice::SandboxStartRuntime(name) => {
+        menu::MenuChoice::SandboxStartRuntime { name, start_argv } => {
             let name = name.clone();
+            let start_argv = start_argv.clone();
             if let Some(wt) = active_wt {
                 crate::sandbox_fallback_memo::clear_worktree(&wt.to_string_lossy());
             }
             *status = format!("Starting {name}…");
             thegn_core::thread_name::spawn_named("thegn-sbx-start", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility); // Utility: user-requested runtime start.
-                let argv = thegn_core::sandbox_dormant::start_argv(
-                    thegn_core::sandbox::Backend::parse(&name)
-                        .unwrap_or(thegn_core::sandbox::Backend::None),
-                    thegn_core::sandbox_backend::host_os(),
-                    &|bin: &str| thegn_core::util::have(bin),
-                );
-                if let Some(argv) = argv {
+                if let Some(argv) = start_argv {
                     let ok = crate::sandbox_start::run(&argv);
                     thegn_core::sandbox_backend::clear_probe_cache();
                     if ok {
@@ -409,6 +404,8 @@ pub(crate) fn handle_sandbox_retry_choice(
                             "could not start {name}; start it yourself and retry"
                         ));
                     }
+                } else {
+                    thegn_core::msg::warn(&cannot_start_runtime_message(&name));
                 }
             });
             if let Some(key) = active_key {
@@ -531,7 +528,7 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
             "{} — thegn will not silently run this pane on the host with no kernel              boundary. Start it, or choose [h] to run on the host anyway (the pane              will say so). Set `on_dormant = \"host\"` under [sandbox] to skip this              prompt, or `\"start\"` to start it automatically.",
             halt.reason
         );
-        return menu::sandbox_dormant_menu(title, body, &rt.name, rt.start_display().as_deref());
+        return menu::sandbox_dormant_menu(title, body, &rt.name, rt.start_argv.as_deref());
     }
     // THE-2644: no backend is ready on this host (a clean Mac). The reason
     // already names the backends and their install fix; offer the one-key host
@@ -821,6 +818,16 @@ fn attach_prewarm_sessions(
     }
 }
 
+fn show_spec_modal_if_unoccupied(active_menu: &mut Option<MenuOverlay>, overlay: MenuOverlay) {
+    if active_menu.is_none() {
+        *active_menu = Some(overlay);
+    }
+}
+
+fn cannot_start_runtime_message(name: &str) -> String {
+    format!("cannot start {name} automatically; start it yourself and retry")
+}
+
 /// Drain resolved launch specs: finish the deferred materialize (lazy focus
 /// path and pre-warm alike). Results for a group/tab that vanished mid-flight
 /// are dropped, and `materialize_with_specs` itself skips leaves that came
@@ -1022,7 +1029,10 @@ pub(crate) fn drain_specs(
                         // key; once dismissed the row's red error dot carries
                         // the state and re-visiting no longer re-blocks.
                         if is_active && !ctx.halt_dismissed.contains(&tab_key) {
-                            *ctx.active_menu = Some(sandbox_halt_overlay(&halt));
+                            show_spec_modal_if_unoccupied(
+                                ctx.active_menu,
+                                sandbox_halt_overlay(&halt),
+                            );
                         }
                         halt.reason.clone()
                     }
@@ -1030,11 +1040,14 @@ pub(crate) fn drain_specs(
                         ctx.model.status =
                             format!("{}: approve credential forwarding", prompt.env_name);
                         if is_active && origin != SpecOrigin::Prewarm {
-                            *ctx.active_menu = Some(crate::model_credential_prompt::menu_for(
-                                prompt.as_ref(),
-                                &name,
-                                ti,
-                            ));
+                            show_spec_modal_if_unoccupied(
+                                ctx.active_menu,
+                                crate::model_credential_prompt::menu_for(
+                                    prompt.as_ref(),
+                                    &name,
+                                    ti,
+                                ),
+                            );
                         }
                         format!("model credentials for {} need approval", prompt.sandbox)
                     }
@@ -1344,6 +1357,42 @@ mod tests {
     use crate::pane::PaneEvent;
     use crate::session::{GroupKind, ProviderSession, Session, WorktreeGroup};
     use tokio::sync::mpsc as tokio_mpsc;
+
+    #[test]
+    fn spec_modal_does_not_replace_an_open_menu() {
+        let quit = crate::handlers::quit_confirm::menu(
+            crate::handlers::quit_confirm::QuitKind::Detach,
+            1,
+            0,
+        );
+        let mut active_menu = Some(quit);
+        show_spec_modal_if_unoccupied(
+            &mut active_menu,
+            menu::sandbox_ask_menu("halt", "placement unavailable"),
+        );
+        let kept_kind = active_menu
+            .as_ref()
+            .and_then(crate::handlers::quit_confirm::is_quit_prompt);
+        assert_eq!(kept_kind, Some(crate::handlers::quit_confirm::QuitKind::Detach));
+
+        let mut empty = None;
+        show_spec_modal_if_unoccupied(
+            &mut empty,
+            menu::sandbox_ask_menu("halt", "placement unavailable"),
+        );
+        assert_eq!(
+            empty.as_ref().map(|overlay| overlay.title.as_str()),
+            Some("halt")
+        );
+    }
+
+    #[test]
+    fn missing_dormant_start_command_has_an_actionable_message() {
+        assert_eq!(
+            cannot_start_runtime_message("podman-rootful"),
+            "cannot start podman-rootful automatically; start it yourself and retry"
+        );
+    }
 
     #[test]
     fn eager_background_scope_never_creates_a_vercel_sandbox() {
