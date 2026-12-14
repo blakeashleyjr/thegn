@@ -4471,8 +4471,8 @@ fn provision_provider_env_inner_run(
             // Keyed by the canonical kind: the service layer reads custody as
             // e.g. `"sprites"`, so a `provider = "Sprites"` config must not
             // write a row only the host can find.
-            thegn_core::managed_ssh::record_authorized_with_proxy_worktree(
-                crate::provider_factory::canonical_provider_name(pc),
+            crate::provider_factory::record_managed_ssh_custody(
+                pc,
                 account,
                 &id,
                 key,

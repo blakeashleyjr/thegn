@@ -76,6 +76,20 @@ fn custody_provider_names(pc: &thegn_core::config::EnvProviderConfig) -> Vec<&st
     names
 }
 
+fn custody_account_alias_eq(left: &str, right: &str) -> bool {
+    fn readable_prefix(account: &str) -> &str {
+        match account.rsplit_once('-') {
+            Some((prefix, hash))
+                if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                prefix
+            }
+            _ => account,
+        }
+    }
+    readable_prefix(left).eq_ignore_ascii_case(readable_prefix(right))
+}
+
 /// Exact value-free custody namespace written by the service layer. This is
 /// derived from the managed private-key basename so host lookups and provider
 /// teardown always agree even when the configured account ref contains path
@@ -124,6 +138,22 @@ pub(crate) fn managed_custody_record(
             }
         }
     }
+    // Earlier hosts used the configured provider spelling both in the
+    // provider column and in the per-account key basename. A casing-only
+    // config edit changes both strings, so include equivalent legacy tuples
+    // from the ledger while retaining the usual ambiguity refusal.
+    let accounts = managed_custody_accounts(pc);
+    for record in thegn_core::managed_ssh::list()?.into_iter().filter(|record| {
+        record.instance == name
+            && record.provider.eq_ignore_ascii_case(canonical_provider_name(pc))
+            && accounts
+                .iter()
+                .any(|account| custody_account_alias_eq(&record.account, account))
+    }) {
+        if !matches.iter().any(|found| found == &record) {
+            matches.push(record);
+        }
+    }
     anyhow::ensure!(
         matches.len() <= 1,
         "managed SSH custody for {}/{name} is ambiguous across configured scope namespaces",
@@ -165,7 +195,7 @@ pub(crate) fn provider_for(pc: &thegn_core::config::EnvProviderConfig) -> Option
     provider_for_named(pc, &pc.id)
 }
 
-/// Like [`provider_for`] but bakes an explicit sandbox **name** into the provider
+/// Like `provider_for` but bakes an explicit sandbox **name** into the provider
 /// instead of the raw configured `pc.id`. This matters for `create()`/
 /// `ensure_exists()`, which name the new sandbox from the provider's own baked
 /// name (not a call argument): the raw `pc.id` may be a per-worktree template
@@ -209,7 +239,7 @@ pub(crate) fn provider_for_named_owned(
 /// Build an account-level provider for fleet INVENTORY reads only: no
 /// per-sandbox name, no managed ssh key (empty key path / pubkey placeholders)
 /// and no iroh injection. Never use the result to exec or create: those paths
-/// need [`provider_for_named`]. Unlike it, the error names the real cause and
+/// need `provider_for_named`. Unlike it, the error names the real cause and
 /// nothing is warned.
 pub(crate) fn provider_for_inventory(
     pc: &thegn_core::config::EnvProviderConfig,
@@ -405,7 +435,7 @@ pub(crate) fn sprites_policy(
     }
 }
 
-/// The exact token ref string [`provider_for_named_with_key`] resolves for
+/// The exact token ref string `provider_for_named_with_key` resolves for
 /// `pc`: the trimmed `api_key_env`, else the kind's default. Daytona has no
 /// default there, so an empty `api_key_env` yields `Some("")`. `None` for kinds
 /// that need no token (custom, or an unknown kind).
@@ -436,7 +466,7 @@ pub(crate) fn token_ref(pc: &thegn_core::config::EnvProviderConfig) -> Option<St
 /// The inventory/factory error for a kind that needs a token but has no ref.
 const NO_TOKEN_REF: &str = "no API token reference configured (set api_key_env)";
 
-/// Like [`provider_for_named`], but the error says why no provider was built
+/// Like `provider_for_named`, but the error says why no provider was built
 /// (an unresolved token, a managed SSH key that could not be produced, a
 /// refused Vercel spec, or a kind with no API) instead of collapsing to
 /// `None`. Nothing is warned; the caller reports the error.
@@ -464,7 +494,7 @@ pub(crate) fn try_provider_for_named(
     }
 }
 
-/// The CLI error for env `name` after [`try_provider_for_named`] failed with
+/// The CLI error for env `name` after `try_provider_for_named` failed with
 /// `factory_error`. When the token ref does not resolve, the message names the
 /// ref and the paths/variables tried (THE-2016); when the token did resolve,
 /// it is the factory's own reason (THE-3503), never a blame on the token.
@@ -478,13 +508,60 @@ pub(crate) fn provider_unavailable_reason(
         Some(r) if r.is_empty() => format!(
             "env '{name}': no API token reference configured (set api_key_env in [env.{name}.provider])"
         ),
-        Some(r) if crate::secret::resolve_for(&r, "explain").is_none() => format!(
+        Some(r)
+            if factory_error.ends_with(&format!("API token {r} could not be resolved")) =>
+        format!(
             "env '{name}': API token {r} could not be resolved: {}",
             crate::secret::explain_unresolved(&r)
         ),
         Some(_) => format!("env '{name}': {factory_error}"),
         None => format!("env '{name}' has no API provider or its token could not be resolved"),
     }
+}
+
+/// Publish new custody for a sandbox and retire casing-only legacy aliases.
+/// A pending rotation remains authoritative and blocks reprovisioning.
+pub(crate) fn record_managed_ssh_custody(
+    pc: &thegn_core::config::EnvProviderConfig,
+    account: &str,
+    instance: &str,
+    key_path: &std::path::Path,
+    public_key: &str,
+    proxy_worktree: Option<&str>,
+) -> anyhow::Result<()> {
+    let provider = canonical_provider_name(pc);
+    let accounts = managed_custody_accounts(pc);
+    let aliases = thegn_core::managed_ssh::list()?
+        .into_iter()
+        .filter(|record| {
+            record.instance == instance
+                && record.provider.eq_ignore_ascii_case(provider)
+                && accounts
+                    .iter()
+                    .any(|candidate| custody_account_alias_eq(&record.account, candidate))
+                && (record.provider != provider || record.account != account)
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        aliases.iter().all(|record| record.rotation_recovery.is_none()),
+        "managed SSH custody for {provider}/{instance} has an unfinished key rotation; finish recovery before reprovisioning"
+    );
+    thegn_core::managed_ssh::record_authorized_with_proxy_worktree(
+        provider,
+        account,
+        instance,
+        key_path,
+        public_key,
+        proxy_worktree,
+    )?;
+    for record in aliases {
+        thegn_core::managed_ssh::record_revoked(
+            &record.provider,
+            &record.account,
+            &record.instance,
+        )?;
+    }
+    Ok(())
 }
 
 /// Build the [`Machine0Provider`](thegn_svc::machine0::Machine0Provider) for a
@@ -549,7 +626,7 @@ pub(crate) fn vercel_provider_for(
         .ok()
 }
 
-/// [`vercel_provider_for`] with the reason it could not build one.
+/// `vercel_provider_for` with the reason it could not build one.
 fn try_vercel_provider_for(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
@@ -625,7 +702,7 @@ fn machine0_provider_for_with_key(
         .ok()
 }
 
-/// [`machine0_provider_for_with_key`] with the reason it could not build one.
+/// `machine0_provider_for_with_key` with the reason it could not build one.
 fn try_machine0_provider_for_with_key(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
@@ -682,7 +759,7 @@ fn fly_provider_for_with_key(
         .ok()
 }
 
-/// [`fly_provider_for_with_key`] with the reason it could not build one.
+/// `fly_provider_for_with_key` with the reason it could not build one.
 fn try_fly_provider_for_with_key(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
@@ -740,7 +817,7 @@ fn vps_provider_for_with_key(
         .ok()
 }
 
-/// [`vps_provider_for_with_key`] with the reason it could not build one.
+/// `vps_provider_for_with_key` with the reason it could not build one.
 fn try_vps_provider_for_with_key(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
@@ -1322,7 +1399,8 @@ mod tests {
             api_key_env: "file:~/.secrets/tg-b145-none".into(),
             ..Default::default()
         };
-        let reason = provider_unavailable_reason(&pc, "sprites", "unused");
+        let factory_error = try_provider_for_named(&pc, "sprites").err().unwrap();
+        let reason = provider_unavailable_reason(&pc, "sprites", &factory_error);
         let expanded = state.root().join(".secrets/tg-b145-none");
         assert!(
             reason.starts_with(
@@ -1337,8 +1415,9 @@ mod tests {
             api_key_env: "TG_B145_NO_SUCH_FLY_TOKEN".into(),
             ..Default::default()
         };
+        let factory_error = try_provider_for_named(&env, "f").err().unwrap();
         assert_eq!(
-            provider_unavailable_reason(&env, "f", "unused"),
+            provider_unavailable_reason(&env, "f", &factory_error),
             "env 'f': API token TG_B145_NO_SUCH_FLY_TOKEN could not be resolved: environment variable TG_B145_NO_SUCH_FLY_TOKEN is not set in this process"
         );
         let daytona = thegn_core::config::EnvProviderConfig {
@@ -1346,7 +1425,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            provider_unavailable_reason(&daytona, "d", "unused")
+            provider_unavailable_reason(&daytona, "d", "no API token reference configured (set api_key_env)")
                 .contains("no API token reference configured"),
         );
         let custom = thegn_core::config::EnvProviderConfig {
@@ -1476,6 +1555,143 @@ mod tests {
         .unwrap();
         let found = managed_custody_record(&pc, "sprite-old").unwrap().unwrap();
         assert_eq!(found.provider, "Sprites");
+    }
+
+    #[test]
+    fn custody_lookup_and_key_selection_survive_provider_casing_edit() {
+        let _state = crate::testenv::IsolatedState::new();
+        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "fly".into(),
+            api_key_env: "FLY_WORK".into(),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_key = dir.path().join("legacy.key");
+        std::fs::write(&legacy_key, "private").unwrap();
+        std::fs::write(format!("{}.pub", legacy_key.display()), PUB).unwrap();
+        let legacy_account = thegn_core::managed_ssh::account_label(std::path::Path::new(
+            &thegn_core::config::ManagedKeyScope::PerAccount
+                .managed_key_basename("Fly", &managed_key_account(&pc)),
+        ));
+        thegn_core::managed_ssh::record_authorized(
+            "Fly",
+            &legacy_account,
+            "fly-box",
+            &legacy_key,
+            PUB,
+        )
+        .unwrap();
+
+        let found = managed_custody_record(&pc, "fly-box").unwrap().unwrap();
+        assert_eq!(found.provider, "Fly");
+        assert_eq!(managed_keypair(&pc, "fly-box").unwrap().0, legacy_key);
+    }
+
+    #[test]
+    fn production_custody_writer_reconciles_legacy_tuple_for_recreated_id() {
+        let _state = crate::testenv::IsolatedState::new();
+        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "sprites".into(),
+            api_key_env: "SPRITES_WORK".into(),
+            ..Default::default()
+        };
+        let legacy_account = thegn_core::managed_ssh::account_label(std::path::Path::new(
+            &thegn_core::config::ManagedKeyScope::PerAccount
+                .managed_key_basename("Sprites", &managed_key_account(&pc)),
+        ));
+        thegn_core::managed_ssh::record_authorized(
+            "Sprites",
+            &legacy_account,
+            "same-sandbox",
+            std::path::Path::new("/old/key"),
+            PUB,
+        )
+        .unwrap();
+
+        let key_path = std::path::Path::new("/new/key");
+        record_managed_ssh_custody(
+            &pc,
+            &managed_custody_account(&pc),
+            "same-sandbox",
+            key_path,
+            PUB,
+            Some("/worktree"),
+        )
+        .unwrap();
+        let rows = thegn_core::managed_ssh::list().unwrap();
+        assert_eq!(rows.len(), 1, "legacy alias was retired after publication");
+        assert_eq!(rows[0].provider, "sprites");
+        assert_eq!(rows[0].key_path.as_path(), key_path);
+        assert!(thegn_core::managed_ssh::read(
+            "sprites",
+            &managed_custody_account(&pc),
+            "same-sandbox"
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn custody_writer_keeps_pending_legacy_rotation_recovery() {
+        let _state = crate::testenv::IsolatedState::new();
+        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "sprites".into(),
+            api_key_env: "SPRITES_WORK".into(),
+            ..Default::default()
+        };
+        let legacy_account = thegn_core::managed_ssh::account_label(std::path::Path::new(
+            &thegn_core::config::ManagedKeyScope::PerAccount
+                .managed_key_basename("Sprites", &managed_key_account(&pc)),
+        ));
+        thegn_core::managed_ssh::record_authorized(
+            "Sprites",
+            &legacy_account,
+            "recovering-sandbox",
+            std::path::Path::new("/old/key"),
+            PUB,
+        )
+        .unwrap();
+        let record = thegn_core::managed_ssh::read(
+            "Sprites",
+            &legacy_account,
+            "recovering-sandbox",
+        )
+        .unwrap()
+        .unwrap();
+        thegn_core::managed_ssh::record_rotation_recovery(
+            &record,
+            Some(thegn_core::managed_ssh::RotationRecovery {
+                key_path: std::path::PathBuf::from("/replacement/key"),
+                key_fingerprint: "SHA256:replacement".into(),
+                backup_key_path: None,
+                authorized: true,
+                verified: false,
+                retiring_started: false,
+                retiring_completed: false,
+            }),
+        )
+        .unwrap();
+
+        let error = record_managed_ssh_custody(
+            &pc,
+            &managed_custody_account(&pc),
+            "recovering-sandbox",
+            std::path::Path::new("/new/key"),
+            PUB,
+            Some("/worktree"),
+        )
+        .err()
+        .expect("rotation recovery blocks alias retirement");
+        assert!(error.to_string().contains("unfinished key rotation"));
+        assert!(
+            thegn_core::managed_ssh::list().unwrap()[0]
+                .rotation_recovery
+                .is_some(),
+            "pending recovery remains recorded"
+        );
     }
 
     #[test]

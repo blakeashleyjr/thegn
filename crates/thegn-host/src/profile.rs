@@ -6,7 +6,7 @@
 //! is the only path that can profile the live daily multiplexer.
 //!
 //! Entirely behind `#[cfg(feature = "profiling")]` — when the feature is off the
-//! `pprof` dependency isn't compiled and [`install`] is an empty stub, so a
+//! `pprof` dependency isn't compiled and `install` is an empty stub, so a
 //! normal build pays nothing. See `just profile` for the wrapper.
 
 /// Profiler control state machine + atomic report publication. Compiled on any
@@ -118,7 +118,7 @@ mod machine {
         }
     }
 
-    /// How [`deliver`] handled one toggle request.
+    /// How `deliver` handled one toggle request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Delivery {
         /// Queued on the live worker.
@@ -504,7 +504,7 @@ mod imp {
             return;
         }
         let mut slot = worker().lock().unwrap_or_else(PoisonError::into_inner);
-        match deliver(&mut *slot, spawn_worker) {
+        match deliver(&mut slot, spawn_worker) {
             Delivery::Sent => {}
             // spawn_worker already warned.
             Delivery::Unavailable => {}
