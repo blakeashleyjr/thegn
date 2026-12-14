@@ -265,14 +265,15 @@ struct RawStatus {
 /// Deserialize the `Peer` map keeping at most [`MAX_PEERS`] entries — the
 /// lexicographically smallest keys, the same selection a full map followed by
 /// `.take(MAX_PEERS)` would make — while holding no more than `MAX_PEERS + 1`
-/// peers at any point. Entries that can't make the cut are skipped unparsed.
+/// peer records at any point. Each value is validated as a `RawPeer`; values
+/// outside the retained key range are dropped after parsing.
 fn bounded_peers<'de, D>(
     de: D,
 ) -> Result<Option<std::collections::BTreeMap<String, RawPeer>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use serde::de::{MapAccess, Visitor};
     use std::collections::BTreeMap;
 
     struct Bounded;
@@ -302,15 +303,16 @@ where
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut out: BTreeMap<String, RawPeer> = BTreeMap::new();
             while let Some(key) = map.next_key::<String>()? {
-                let full = out.len() >= MAX_PEERS;
-                if full && out.last_key_value().is_some_and(|(last, _)| key >= *last) {
-                    map.next_value::<IgnoredAny>()?;
-                    continue;
-                }
+                let retain = out.len() < MAX_PEERS
+                    || out
+                        .last_key_value()
+                        .is_some_and(|(last, _)| key <= *last);
                 let peer = map.next_value::<RawPeer>()?;
-                out.insert(key, peer);
-                if out.len() > MAX_PEERS {
-                    out.pop_last();
+                if retain {
+                    out.insert(key, peer);
+                    if out.len() > MAX_PEERS {
+                        out.pop_last();
+                    }
                 }
             }
             Ok(Some(out))
@@ -1126,5 +1128,57 @@ mod tests {
         assert!(raw.peer.is_none());
         let raw: RawStatus = serde_json::from_str("{}").unwrap();
         assert!(raw.peer.is_none());
+    }
+
+    #[test]
+    fn capped_peer_map_still_rejects_malformed_peers_in_any_order() {
+        for malformed_first in [false, true] {
+            let mut peers = String::new();
+            if malformed_first {
+                peers.push_str(r#""z-malformed":{"Online":"yes"}"#);
+            }
+            for i in 0..MAX_PEERS {
+                if !peers.is_empty() {
+                    peers.push(',');
+                }
+                write!(peers, r#""k{i:06}":{{"HostName":"h{i}"}}"#)
+                    .expect("writing to String cannot fail");
+            }
+            if !malformed_first {
+                peers.push_str(r#", "z-malformed":{"Online":"yes"}"#);
+            }
+            let json = format!(r#"{{"BackendState":"Running","Peer":{{{peers}}}}}"#);
+            assert!(
+                matches!(parse_status_json(&json), Err(TailnetParseError::Json(_))),
+                "malformed_first={malformed_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn capped_peer_map_keeps_last_duplicate_at_cutoff() {
+        let mut peers = String::new();
+        for i in 0..MAX_PEERS {
+            if !peers.is_empty() {
+                peers.push(',');
+            }
+            write!(peers, r#""k{i:06}":{{"HostName":"h{i}"}}"#)
+                .expect("writing to String cannot fail");
+        }
+        let cutoff = MAX_PEERS - 1;
+        write!(
+            peers,
+            r#", "k{cutoff:06}":{{"HostName":"replacement"}}, "z-outside":{{"HostName":"ignored"}}"#
+        )
+        .expect("writing to String cannot fail");
+        let json = format!(r#"{{"BackendState":"Running","Peer":{{{peers}}}}}"#);
+        let raw: RawStatus = serde_json::from_str(&json).unwrap();
+        let map = raw.peer.expect("peer map present");
+        assert_eq!(map.len(), MAX_PEERS);
+        assert_eq!(
+            map.get(&format!("k{cutoff:06}"))
+                .and_then(|peer| peer.host_name.as_deref()),
+            Some("replacement")
+        );
     }
 }

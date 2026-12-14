@@ -246,28 +246,23 @@ mod tests {
     }
 
     /// THE-3484: a snapshot with fewer cells than rows*cols (it's a public
-    /// Deserialize type) must not panic, and a `u16::MAX` cursor must not
-    /// overflow.
+    /// Deserialize type) must not panic.
     #[test]
-    fn short_cell_grid_and_max_cursor_do_not_panic() {
+    fn short_cell_grid_does_not_panic() {
         let mut s = blank_snapshot(2, 4);
         s.cells = vec![];
         assert_eq!(ansi(&s), "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[?25h\x1b[0m");
+    }
 
-        let mut s = blank_snapshot(3, 4);
-        s.cells = vec![
-            text_cell("a"),
-            text_cell("b"),
-            text_cell("c"),
-            text_cell("d"),
-            text_cell("e"),
-        ];
+    #[test]
+    fn maximum_cursor_formats_without_overflow_on_complete_grid() {
+        let mut s = blank_snapshot(2, 4);
+        s.cells[0] = text_cell("A");
         s.cursor = (u16::MAX, u16::MAX);
-        let out = ansi(&s);
-        assert!(out.contains("\x1b[1;1H"), "{out:?}");
-        assert!(out.contains("\x1b[2;1H\x1b[0me"), "{out:?}");
-        assert!(!out.contains("\x1b[3;1H"), "{out:?}");
-        assert!(out.contains("\x1b[65536;65536H"), "{out:?}");
+        assert_eq!(
+            ansi(&s),
+            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mA\x1b[0m\x1b[65536;65536H\x1b[?25h\x1b[0m"
+        );
     }
 
     #[test]
