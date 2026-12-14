@@ -1601,6 +1601,12 @@ only `mise install` after revalidating the target identity and approval.
 - **WHEN** an operator approves the Thegn request and installs the toolchain
 - **THEN** Thegn invokes `mise install` without invoking `mise trust`
 
+#### Scenario: Remote trust refresh reports transport failures
+
+- **WHEN** `repo trust` cannot refresh a remote worktree's mise declaration
+- **THEN** the command reports the refresh failure instead of listing an empty
+  request set
+
 ### Requirement: Local and remote detection agree
 
 Local detection and the remote detection probe SHALL recognize the same
@@ -1652,6 +1658,22 @@ produce diagnostics.
 
 - **WHEN** an unapproved mise config is selected in auto mode
 - **THEN** doctor reports shims/safe fallback and the pending trust reason
+
+#### Scenario: Remote doctor does not inspect the host placeholder
+
+- **WHEN** a remote worktree has cached mise state on its target
+- **THEN** doctor reports the cached target facts without running host `mise`
+
+#### Scenario: Remote detection failure remains a transport failure
+
+- **WHEN** a remote mise probe fails
+- **THEN** doctor reports degraded state and launch preserves the probe failure
+  instead of reporting that the target has no declared toolchain
+
+#### Scenario: Concurrent cache refreshes use independent temporary files
+
+- **WHEN** host and CLI processes write mise cache records at the same time
+- **THEN** each write publishes a complete owner-only record atomically
 
 ### Requirement: machine0 is an MCP-native managed-sandbox provider
 

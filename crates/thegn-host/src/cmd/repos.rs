@@ -314,7 +314,9 @@ pub fn trust(
         &target_loc,
         &approved_canonical,
         true,
-    ) {
+    )
+    .map_err(anyhow::Error::msg)?
+    {
         pending.push(request);
     }
 
