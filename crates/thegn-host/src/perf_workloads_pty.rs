@@ -1296,7 +1296,7 @@ mod tests {
     #[test]
     fn host_tab_handler_refreshes_model_and_marks_worktree_switch() {
         let (_tmp, _env, _db, mut session) = private_model_fixture();
-        let mut model = crate::chrome::FrameModel::default();
+        let mut model = crate::hydrate::build_initial_model(&session, None);
         let mut sidebar = crate::run::SidebarState::default();
         let mut switch_at = None;
 
