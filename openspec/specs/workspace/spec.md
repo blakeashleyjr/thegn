@@ -130,12 +130,14 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
 - **WHEN** the user deletes the only remaining workspace
 - **THEN** the session falls back to an empty home rather than leaving no context
 
-#### Scenario: Delete a workspace with an already-missing registered worktree
+#### Scenario: Delete a workspace with an already-missing local worktree
 
 - **WHEN** the user deletes a workspace whose registered worktree directory
   has already been removed outside thegn
-- **THEN** the missing directory is skipped, its registration is forgotten,
-  and it does not keep the workspace registered
+- **THEN** the missing local directory is skipped, its Git and SQLite
+  registrations are forgotten, and stale layout snapshots cannot restore it
+- **AND** a provider or unrecognised location is refused instead of being
+  treated as a missing local checkout
 
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
