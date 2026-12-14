@@ -93,6 +93,13 @@ configured active user theme even when it falls beyond the ordinary file cap.
 - **THEN** scanning still loads the selected theme and reports that the
   catalog was bounded
 
+#### Scenario: A rename reports an old-file removal error accurately
+
+- **WHEN** a local theme is renamed and its unchanged old file cannot be
+  removed
+- **THEN** the rename reports the filesystem error instead of saying the file
+  changed
+
 ### Requirement: Theme reloads live via the config watch
 
 A theme change SHALL apply through the existing configuration fs-watch without a restart.
@@ -125,6 +132,13 @@ a configuration reload from disk MUST NOT clobber the live preview.
 - **WHEN** the user confirms a highlighted theme
 - **THEN** `[theme] preset` is updated in the configuration file with comments
   preserved, and the running instance keeps the applied palette
+
+#### Scenario: Save-as and import fields block builder mouse actions
+
+- **WHEN** a save-as or import field is open and the user clicks a catalog row
+  or the Apply action
+- **THEN** the click does not change the selection or apply a theme while the
+  field remains open
 
 ### Requirement: Per-token palette editing with contrast feedback
 
