@@ -152,6 +152,15 @@ impl Queue {
             if deadline_ms <= (self.clock)() {
                 return Err(QueueError::Invalid);
             }
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_run WHERE run_id=?1)",
+                [run],
+                |r| r.get(0),
+            )?;
+            if exists {
+                // Same run id under a different submit key is a conflict, not a SQL fault.
+                return Err(QueueError::Conflict);
+            }
             tx.execute("INSERT INTO job_run(run_id,submit_key,request_digest,state,deadline_ms) VALUES(?1,?2,?3,'queued',?4)", params![run,key,digest,sql_int(deadline_ms)?])?;
         }
         tx.commit()?;
@@ -169,10 +178,12 @@ impl Queue {
         if [run, pool, worker].iter().any(|s| s.is_empty()) || ttl_ms == 0 {
             return Err(QueueError::Invalid);
         }
-        let now = (self.clock)();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read the clock only once the write lock is held; waiting for the lock
+        // must not leave a stale timestamp in the expiry decision.
+        let now = (self.clock)();
         let row: Option<(i64, i64, String, i64)> = tx
             .query_row(
                 "SELECT epoch,deadline_ms,state,available_ms FROM job_run WHERE run_id=?1",
@@ -325,11 +336,13 @@ impl Queue {
         }) {
             return Err(QueueError::Invalid);
         }
-        let now = sql_int((self.clock)())?;
         let epoch = sql_int(attempt.epoch)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read the clock after the write lock is acquired so a lease that
+        // expired while we waited cannot still be treated as live.
+        let now = sql_int((self.clock)())?;
         let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_fp, old_receipt)) = accepted {
             if old_fp != fingerprint || old_receipt != receipt {
@@ -427,6 +440,107 @@ mod tests {
             queue.publish(&attempt, "fingerprint", "receipt", &artifacts),
             Err(QueueError::Conflict)
         ));
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Queue, QueueError};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    fn pause_on_sqlite_contention(queue: &mut Queue) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (contention_tx, contention_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        queue
+            .conn
+            .busy_handler(Some(move |attempt| {
+                if attempt == 0 {
+                    contention_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }
+                true
+            }))
+            .unwrap();
+        (contention_rx, resume_tx)
+    }
+
+    #[test]
+    fn claim_reads_clock_after_sqlite_write_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let clock = now.clone();
+        let mut setup =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        setup.admit("run", "submit", "digest", 30).unwrap();
+        drop(setup);
+
+        let clock = now.clone();
+        let mut queue =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        let (contention_rx, resume_tx) = pause_on_sqlite_contention(&mut queue);
+        let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
+        let lock = lock_connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let claim = std::thread::spawn(move || {
+            let result = queue.claim("run", "pool", "worker", 100);
+            (result, queue)
+        });
+
+        contention_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        now.store(30, Ordering::SeqCst);
+        lock.commit().unwrap();
+        resume_tx.send(()).unwrap();
+        let (result, queue) = claim.join().unwrap();
+
+        assert!(matches!(
+            result,
+            Err(QueueError::Lease(thegn_lease::Error::InvalidClaim))
+        ));
+        assert!(queue.history("run").unwrap().is_empty());
+    }
+
+    #[test]
+    fn publish_reads_clock_after_sqlite_write_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let clock = now.clone();
+        let mut setup =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        setup.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = setup.claim("run", "pool", "worker", 20).unwrap();
+        drop(setup);
+
+        let clock = now.clone();
+        let mut queue =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        let (contention_rx, resume_tx) = pause_on_sqlite_contention(&mut queue);
+        let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
+        let lock = lock_connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let publish = std::thread::spawn(move || {
+            let result = queue.publish(&attempt, "fp", "receipt", &[]);
+            (result, queue)
+        });
+
+        contention_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        now.store(31, Ordering::SeqCst);
+        lock.commit().unwrap();
+        resume_tx.send(()).unwrap();
+        let (result, queue) = publish.join().unwrap();
+
+        assert!(matches!(result, Err(QueueError::Fenced)));
         assert_eq!(queue.history("run").unwrap()[0].state, "leased");
     }
 }

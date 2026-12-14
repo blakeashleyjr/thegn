@@ -369,3 +369,14 @@ fn admit_replay_after_deadline_is_idempotent() {
         Err(QueueError::Invalid)
     ));
 }
+
+#[test]
+fn admit_reusing_run_id_under_new_key_is_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open_with_clock(dir.path().join("q.db"), || 10).unwrap();
+    queue.admit("run", "key-1", "digest", 1_000).unwrap();
+    assert!(matches!(
+        queue.admit("run", "key-2", "digest", 1_000),
+        Err(QueueError::Conflict)
+    ));
+}
