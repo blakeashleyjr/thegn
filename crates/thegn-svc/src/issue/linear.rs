@@ -10,9 +10,10 @@ use thegn_core::issue::{
 };
 
 use super::http::{
-    TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation, ensure_dynamic_input,
+    MAX_DYNAMIC_INPUT_BYTES, TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation,
+    ensure_dynamic_input,
 };
-use super::{IssueBackend, IssueError};
+use super::{IssueBackend, IssueError, IssuePage};
 use futures_util::future::BoxFuture;
 
 const LINEAR_API: &str = "https://api.linear.app";
@@ -569,7 +570,6 @@ const SEARCH_REASONS: PageReasons = PageReasons {
 
 /// `limit == 0` means "no cap" to our callers (`cmd/issue.rs` only truncates
 /// when `limit > 0`), so it maps to the page maximum, not to 1.
-#[cfg(test)]
 fn page_size(limit: usize) -> usize {
     if limit == 0 {
         MAX_ISSUE_PAGE_SIZE
@@ -641,7 +641,12 @@ fn build_list_page_query(
 
     if let Some(team_id) = team_id {
         let team_id = escape_graphql_str(team_id);
-        conditions.push(format!(r#"team: {{ id: {{ eq: "{team_id}" }} }}"#));
+        let field = if is_uuid(team_id.as_str()) {
+            "id"
+        } else {
+            "key"
+        };
+        conditions.push(format!(r#"team: {{ {field}: {{ eq: "{team_id}" }} }}"#));
     }
 
     // Join the arguments rather than splicing a possibly-empty filter block:
@@ -664,6 +669,16 @@ fn build_list_page_query(
                 pageInfo {{ hasNextPage endCursor }}
             }} }}"#
     )
+}
+
+fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && [8, 13, 18, 23].iter().all(|index| bytes[*index] == b'-')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -1020,6 +1035,98 @@ impl IssueBackend for LinearBackend {
                 |after, first| build_list_page_query(filter, self.team_id.as_deref(), after, first),
             )
             .await
+        })
+    }
+
+    fn list_issues_page<'a>(
+        &'a self,
+        filter: &'a IssueFilter,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<IssuePage, IssueError>> {
+        Box::pin(async move {
+            if filter.repo.is_some() {
+                return Err(IssueError::unsupported("Linear repository issue filter"));
+            }
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            if let Some(team_id) = self.team_id.as_deref() {
+                ensure_dynamic_input(team_id)?;
+            }
+            if let Some(cursor) = continuation {
+                ensure_dynamic_input(cursor)?;
+            }
+            let first = page_size(filter.limit);
+            let query = build_list_page_query(filter, self.team_id.as_deref(), continuation, first);
+            let data: IssueNodes = Self::gql(&mut op, &query, serde_json::json!({})).await?;
+            let page_info = data.issues.page_info;
+            let linear_issues = data.issues.nodes;
+            let mut issues = Vec::with_capacity(linear_issues.len());
+            for mut issue in linear_issues {
+                let Some(first_relations) = issue.inverse_relations.take() else {
+                    if !issues.is_empty() {
+                        return Err(IssueError::PartialList {
+                            issues,
+                            reason: "Linear issue omitted inverseRelations",
+                        });
+                    }
+                    return Err(IssueError::Parse(
+                        "Linear issue omitted inverseRelations".into(),
+                    ));
+                };
+                issue.inverse_relations =
+                    match collect_relation_pages(&mut op, &issue.identifier, first_relations).await
+                    {
+                        Ok(relations) => Some(relations),
+                        Err(error) if !issues.is_empty() => {
+                            let reason = match &error {
+                                IssueError::BodyLimit(_) => LIST_REASONS.byte_cap,
+                                IssueError::Parse(_) => "Linear blocker pagination incomplete",
+                                _ => return Err(error),
+                            };
+                            return Err(IssueError::PartialList { issues, reason });
+                        }
+                        Err(error) => return Err(error),
+                    };
+                match linear_issue_to_domain(issue) {
+                    Ok(issue) => issues.push(issue),
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(info) = page_info else {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.no_page_info,
+                });
+            };
+            if !info.has_next_page {
+                return Ok(IssuePage {
+                    issues,
+                    next_cursor: None,
+                });
+            }
+            let Some(cursor) = info.end_cursor else {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.no_cursor,
+                });
+            };
+            if cursor.len() > MAX_DYNAMIC_INPUT_BYTES {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: "Linear continuation exceeds tracker input limit",
+                });
+            }
+            if continuation == Some(cursor.as_str()) {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.repeated_cursor,
+                });
+            }
+            Ok(IssuePage {
+                issues,
+                next_cursor: Some(cursor),
+            })
         })
     }
 
@@ -1430,7 +1537,17 @@ mod tests {
             },
             Some("THE"),
         );
-        assert!(query.contains(r#"team: { id: { eq: "THE" } }"#), "{query}");
+        assert!(query.contains(r#"team: { key: { eq: "THE" } }"#), "{query}");
+        let uuid_query = build_list_page_query(
+            &IssueFilter::default(),
+            Some("00000000-0000-0000-0000-000000000001"),
+            Some("resume"),
+            100,
+        );
+        assert!(
+            uuid_query.contains(r#"team: { id: { eq: "00000000-0000-0000-0000-000000000001" } }"#)
+        );
+        assert!(uuid_query.contains(r#"after: "resume""#));
         assert!(
             query.contains(r#"project: { name: { eq: "Runtime Security & Host Architecture" } }"#),
             "{query}"
@@ -1814,6 +1931,22 @@ mod tests {
         responses: Vec<serde_json::Value>,
         budget: Arc<TrackerHttpBudget>,
     ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
+        run_list_with_filter(
+            IssueFilter {
+                limit,
+                ..Default::default()
+            },
+            responses,
+            budget,
+        )
+        .await
+    }
+
+    async fn run_list_with_filter(
+        filter: IssueFilter,
+        responses: Vec<serde_json::Value>,
+        budget: Arc<TrackerHttpBudget>,
+    ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1854,16 +1987,355 @@ mod tests {
             budget,
             &format!("http://{address}"),
         );
-        let result = backend
-            .list_issues(&IssueFilter {
-                limit,
-                ..Default::default()
-            })
-            .await;
+        let result = backend.list_issues(&filter).await;
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         let queries = queries.lock().unwrap().clone();
         (result, queries)
+    }
+
+    async fn run_list_page(
+        filter: IssueFilter,
+        continuation: Option<&str>,
+        responses: Vec<serde_json::Value>,
+        budget: Arc<TrackerHttpBudget>,
+    ) -> (Result<IssuePage, IssueError>, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let responses = Arc::new(responses);
+        let route_responses = Arc::clone(&responses);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let route_responses = Arc::clone(&route_responses);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let index = {
+                        let mut queries = route_queries.lock().unwrap();
+                        let index = queries.len();
+                        queries.push(request["query"].as_str().unwrap().to_string());
+                        index
+                    };
+                    let payload = route_responses
+                        .get(index)
+                        .or_else(|| route_responses.last())
+                        .expect("at least one Linear fixture response");
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            None,
+            budget,
+            &format!("http://{address}"),
+        );
+        let result = backend.list_issues_page(&filter, continuation).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let queries = queries.lock().unwrap().clone();
+        (result, queries)
+    }
+
+    #[tokio::test]
+    async fn paged_listing_reaches_beyond_200_and_reapplies_filters() {
+        use std::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    route_queries
+                        .lock()
+                        .unwrap()
+                        .push(request["query"].as_str().unwrap().to_string());
+                    let call = route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let start = call * 100 + 1;
+                    let nodes = (start..start + 100).map(list_item).collect::<Vec<_>>();
+                    let payload = json!({"data":{"issues":{
+                        "nodes":nodes,
+                        "pageInfo":{"hasNextPage":call < 2,"endCursor":format!("cursor-{call}")}
+                    }}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("THE".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter {
+            statuses: vec![IssueStatus::Todo],
+            project_id: Some("runtime".into()),
+            query: Some("sandbox".into()),
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut issues = Vec::new();
+        loop {
+            let page = backend
+                .list_issues_page(&filter, cursor.as_deref())
+                .await
+                .unwrap();
+            issues.extend(page.issues);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(issues.len(), 300);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        {
+            let queries = queries.lock().unwrap();
+            for query in queries.iter() {
+                assert!(query.contains(r#"state: { type: { in: ["unstarted"] } }"#));
+                assert!(query.contains(r#"project: { name: { eq: "runtime" } }"#));
+                assert!(query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#));
+                assert!(query.contains(r#"team: { key: { eq: "THE" } }"#));
+            }
+            assert!(queries[1].contains(r#"after: "cursor-0""#));
+            assert!(queries[2].contains(r#"after: "cursor-1""#));
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn paged_listing_reports_repeated_cursor_and_unsupported_repo_filter() {
+        use std::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    route_queries
+                        .lock()
+                        .unwrap()
+                        .push(request["query"].as_str().unwrap().to_string());
+                    let payload = json!({"data":{"issues":{
+                        "nodes":[list_item(1)],
+                        "pageInfo":{"hasNextPage":true,"endCursor":"repeat"}
+                    }}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            None,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter::default();
+        let first = backend.list_issues_page(&filter, None).await.unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some("repeat"));
+        let repeated = backend
+            .list_issues_page(&filter, first.next_cursor.as_deref())
+            .await;
+        assert!(matches!(
+            repeated,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == super::LIST_REASONS.repeated_cursor
+        ));
+        let unsupported = IssueFilter {
+            repo: Some("example/repo".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            backend.list_issues_page(&unsupported, None).await,
+            Err(IssueError::Unsupported("Linear repository issue filter"))
+        ));
+        assert_eq!(queries.lock().unwrap().len(), 2);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn legacy_listing_keeps_linear_rows_when_repo_filter_is_present() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, queries) = run_list_with_filter(
+            IssueFilter {
+                repo: Some("example/repo".into()),
+                ..Default::default()
+            },
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_returns_clamped_page_with_usable_cursor() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":"next-page"}}}});
+        let (result, queries) = run_list_page(
+            IssueFilter {
+                limit: 1000,
+                ..Default::default()
+            },
+            None,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let page = result.unwrap();
+        assert_eq!(page.issues.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("next-page"));
+        assert!(queries[0].contains("first: 100"));
+    }
+
+    #[tokio::test]
+    async fn paged_listing_rejects_missing_and_oversized_provider_cursors_as_partial() {
+        let missing = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":null}}}});
+        let (missing_result, _) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![missing],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            missing_result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == LIST_REASONS.no_cursor
+        ));
+
+        let oversized_cursor = "x".repeat(MAX_DYNAMIC_INPUT_BYTES + 1);
+        let oversized = json!({"data":{"issues":{"nodes":[list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":oversized_cursor}}}});
+        let (oversized_result, _) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![oversized],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            oversized_result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == "Linear continuation exceeds tracker input limit"
+        ));
+    }
+
+    #[tokio::test]
+    async fn paged_listing_response_cap_retains_only_completed_rows() {
+        let mut second = list_item(2);
+        second["inverseRelations"]["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":"blocker-next"});
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let byte_cap = response.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![response, json!({"data":{"issue":{"inverseRelations":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}})],
+            budget,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && issues[0].number == "ABC-1" && reason == LIST_REASONS.byte_cap
+        ));
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_blocker_page_cap_retains_completed_rows() {
+        let mut second = list_item(2);
+        second["inverseRelations"]["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":"blocker-0"});
+        let first_response = json!({"data":{"issues":{"nodes":[list_item(1),second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let mut responses = vec![first_response];
+        for page in 1..MAX_LIST_PAGES {
+            responses.push(json!({"data":{"issue":{"inverseRelations":{
+                "nodes":[],
+                "pageInfo":{"hasNextPage":true,"endCursor":format!("blocker-{page}")}
+            }}}}));
+        }
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            responses,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear blocker pagination incomplete"
+        ));
+        assert_eq!(queries.len(), MAX_LIST_PAGES);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_cap_before_first_usable_row_remains_typed_body_limit() {
+        let mut first = list_item(1);
+        first["inverseRelations"]["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":"blocker-next"});
+        let response = json!({"data":{"issues":{"nodes":[first],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let byte_cap = response.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![response, json!({"data":{"issue":{"inverseRelations":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}})],
+            budget,
+        )
+        .await;
+        assert!(matches!(result, Err(IssueError::BodyLimit(_))));
+        assert_eq!(queries.len(), 2);
     }
 
     #[tokio::test]
