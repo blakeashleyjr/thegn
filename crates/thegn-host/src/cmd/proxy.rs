@@ -54,7 +54,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 
 fn status(cfg: &Config, json: bool) -> Result<()> {
     let mp = &cfg.model_proxy;
-    let up = mp.enabled && daemon::probe_up(mp);
+    let up = mp.enabled && daemon::probe_up(mp)?;
     let tgproxy_path = daemon::find_tgproxy();
     let tgproxy = tgproxy_path.as_ref().map(|path| path.display().to_string());
     let tgproxy_status = daemon::tgproxy_status_line(tgproxy_path.as_deref());
