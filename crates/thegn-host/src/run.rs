@@ -11980,11 +11980,10 @@ async fn event_loop<T: Terminal>(
                     dir,
                 } => {
                     if let Some(provider_info) = thegn_core::account::provider(&provider) {
-                        let login_line = format!(
-                            "{}={} {}\n",
+                        let login_line = run_pending_db::account_login_line(
                             provider_info.home_env,
                             dir,
-                            provider_info.login_argv.join(" ")
+                            provider_info.login_argv,
                         );
                         let queued = panes.table.get_mut(&pane).is_some_and(|target| {
                             target.write_input(login_line.as_bytes()).is_ok()
@@ -24351,6 +24350,7 @@ async fn event_loop<T: Terminal>(
                                     run_pending_db::queue_account_add(
                                         focused,
                                         provider.to_string(),
+                                        current_config.clone(),
                                         &pending_db_tx,
                                         &waker,
                                     );

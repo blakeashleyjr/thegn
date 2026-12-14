@@ -28,10 +28,16 @@ active-account bindings SHALL not make such a name launchable.
 ### Requirement: Distinct account names never share a managed credential home
 
 Each managed coding-agent account SHALL map its exact `(provider, name)` to a
-distinct, bounded-length credential-home component. Names that are not already
-a short canonical slug SHALL carry a digest of the exact name, so separator,
-case, punctuation-only and overlong aliases cannot address the same home. Names
-that differ in bytes but are canonically equivalent under Unicode NFC SHALL be
+distinct, bounded-length credential-home component. Existing canonical slug
+components through 255 bytes SHALL keep their pre-change paths so an upgrade
+does not strand their credentials. Names that are not already a canonical slug
+that fits the component bound SHALL carry a digest of the exact name, so
+separator, case, punctuation-only and overlong aliases cannot address the same
+home. Account names SHALL be at most 1,900 UTF-8 bytes and SHALL reject blank,
+reserved dot components, and control-character names before creating a home.
+Repeated declarations of one exact name SHALL collapse only when their path
+and managed status agree; conflicting mappings SHALL be omitted and refused.
+Names that differ in bytes but are canonically equivalent under Unicode NFC SHALL be
 refused for selection, listing and upload rather than resolved to either home.
 
 #### Scenario: Slug aliases get separate homes
@@ -39,6 +45,19 @@ refused for selection, listing and upload rather than resolved to either home.
 - **WHEN** accounts named `work/a`, `work-a` and `work_a` are configured
 - **THEN** each resolves to its own managed home and none can open another's
   credential files
+
+#### Scenario: Upgrade preserves canonical credential homes
+
+- **WHEN** an existing home has a canonical component longer than 64 bytes and
+  no longer than 255 bytes
+- **THEN** config-only and DB-backed accounts continue resolving to that same
+  home and retain its credentials
+
+#### Scenario: Conflicting exact-name declarations are refused
+
+- **WHEN** config or DB records declare the same exact account name with
+  different homes or managed status
+- **THEN** the account is omitted from selection and neither home is used
 
 #### Scenario: Unicode-equivalent names are refused
 

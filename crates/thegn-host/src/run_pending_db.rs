@@ -188,6 +188,14 @@ pub(crate) fn account_gone_pane_status(provider: &str, name: &str) -> String {
     format!("Account {provider}:{name} registered; focused pane closed, run the login yourself")
 }
 
+pub(crate) fn account_login_line(home_env: &str, dir: &str, login_argv: &[&str]) -> String {
+    format!(
+        "{home_env}={} {}\n",
+        thegn_core::util::sh_quote(dir),
+        login_argv.join(" ")
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountAddDrainStatus {
     LoginQueued,
@@ -561,13 +569,14 @@ pub(crate) fn queue_template(
 pub(crate) fn queue_account_add(
     pane: u32,
     provider: String,
+    cfg: thegn_core::config::Config,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
     let tx = tx.clone();
     let wake = waker.clone();
     crate::db_task::persist_critical(move |db| {
-        let result = add_account(db, &provider);
+        let result = add_account(db, &provider, &cfg);
         let message = match result {
             Ok((name, dir)) => PendingDbResult::AccountAdded {
                 pane,
@@ -589,15 +598,25 @@ pub(crate) fn queue_account_add(
 
 const MAX_NEW_ACCOUNT_PROBES: usize = 64;
 
-fn add_account(db: &thegn_core::db::Db, provider: &str) -> anyhow::Result<(String, String)> {
+fn add_account(
+    db: &thegn_core::db::Db,
+    provider: &str,
+    cfg: &thegn_core::config::Config,
+) -> anyhow::Result<(String, String)> {
     if thegn_core::account::provider(provider).is_none() {
         anyhow::bail!("unknown account provider \"{provider}\"");
     }
-    let taken: std::collections::HashSet<String> = db
+    let mut taken: std::collections::HashSet<String> = db
         .list_accounts(provider)?
         .into_iter()
         .map(|(name, _, _)| name)
         .collect();
+    taken.extend(
+        cfg.accounts
+            .iter()
+            .filter(|account| account.provider == provider)
+            .map(|account| account.name.clone()),
+    );
     let attempts = taken.len() + MAX_NEW_ACCOUNT_PROBES;
     for n in 1..=attempts {
         let name = format!("acct{n}");
@@ -856,6 +875,14 @@ mod tests {
     }
 
     #[test]
+    fn account_login_line_quotes_state_paths_with_spaces() {
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state dir/codex/accounts/work", &["codex", "login"]),
+            "CODEX_HOME='/state dir/codex/accounts/work' codex login\n"
+        );
+    }
+
+    #[test]
     fn account_binding_job_helper_sets_workspace_scope() {
         let dir = tempfile::tempdir().unwrap();
         let db = thegn_core::db::Db::open_at(&dir.path().join("thegn.db")).unwrap();
@@ -890,7 +917,8 @@ mod tests {
     fn account_add_helper_rejects_unknown_provider_with_db_open_at() {
         let dir = tempfile::tempdir().unwrap();
         let db = thegn_core::db::Db::open_at(&dir.path().join("thegn.db")).unwrap();
-        let error = add_account(&db, "not-a-provider").unwrap_err();
+        let error = add_account(&db, "not-a-provider", &thegn_core::config::Config::default())
+            .unwrap_err();
         assert!(error.to_string().contains("unknown account provider"));
     }
 
@@ -903,7 +931,8 @@ mod tests {
         db.put_account("claude", "acct2", &existing_dir_string, true, 1)
             .unwrap();
 
-        let (name, _) = add_account(&db, "claude").unwrap();
+        let (name, _) =
+            add_account(&db, "claude", &thegn_core::config::Config::default()).unwrap();
 
         assert_eq!(name, "acct1");
         let accounts = db.list_accounts("claude").unwrap();
@@ -917,7 +946,8 @@ mod tests {
         let db = thegn_core::db::Db::open_at(&state.root().join("accounts.db")).unwrap();
         let forgotten = thegn_core::account::ensure_managed_home("claude", "acct1").unwrap();
 
-        let (name, dir) = add_account(&db, "claude").unwrap();
+        let (name, dir) =
+            add_account(&db, "claude", &thegn_core::config::Config::default()).unwrap();
 
         assert_eq!(name, "acct2");
         let expected_dir = thegn_core::account::managed_dir("claude", "acct2");
@@ -933,6 +963,23 @@ mod tests {
             )]
         );
         assert!(forgotten.join(".thegn-account-owner").is_file());
+    }
+
+    #[test]
+    fn account_add_reserves_config_names_before_creating_homes() {
+        let state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open_at(&state.root().join("accounts.db")).unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "acct1".into(),
+            provider: "claude".into(),
+            dir: Some("/existing/acct1".into()),
+        });
+
+        let (name, _) = add_account(&db, "claude", &cfg).unwrap();
+
+        assert_eq!(name, "acct2");
+        assert!(!thegn_core::account::managed_dir("claude", "acct1").exists());
     }
 
     #[test]
