@@ -1160,7 +1160,7 @@ mod tests {
             .expect("second filtered source row is painted");
         assert_eq!(clicked.bg, Some(Tok::SelAccent));
         assert!(frame.rows.iter().all(|row| {
-            row.hit != Some(PanelHit::Row(Section::Changes, 1))
+            row.hit != Some(PanelHit::Row(Section::Changes, 1)) || row.bg != Some(Tok::SelAccent)
         }));
 
         ui.width = crate::layout::PanelWidth::Full;

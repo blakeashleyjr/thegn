@@ -1658,7 +1658,9 @@ mod tests {
         slot: &std::sync::Mutex<Option<std::process::Child>>,
         addr: SocketAddr,
     ) -> Result<bool> {
-        let test_name = format!("{}::readiness_child_binds_and_never_answers", module_path!());
+        // libtest names omit the crate prefix that `module_path!` carries.
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+        let test_name = format!("{module}::readiness_child_binds_and_never_answers");
         let child = std::process::Command::new(std::env::current_exe()?)
             .arg("--exact")
             .arg(test_name)

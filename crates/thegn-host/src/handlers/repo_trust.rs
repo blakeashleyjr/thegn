@@ -811,7 +811,10 @@ mod tests {
         db.conn_for_test()
             .execute_batch("DROP TABLE repo_trust")
             .unwrap();
-        let cfg = thegn_core::config::Config::default();
+        // A narrowing allow list is sanctioned without trust when the base is
+        // the universe, so give the base a ceiling the overlay host falls outside.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.network_allow = vec!["allowed.example".into()];
         let root_path = root.path().to_path_buf();
         let loc = thegn_core::remote::GitLoc::from_db(&root_path.to_string_lossy(), None);
         let capture = Capture(Arc::new(Mutex::new(Vec::new())));
