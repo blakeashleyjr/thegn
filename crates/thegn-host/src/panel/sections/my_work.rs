@@ -150,12 +150,13 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         let repo_part = if row.repo.is_empty() {
             String::new()
         } else {
-            format!("{repo} ")
+            format!("{} ", display_clip(&repo, cols / 2))
         };
-        let prefix_len = 2
-            + link_mark.len()
-            + repo_part.chars().count()
-            + number.chars().count()
+        let prefix_len = UnicodeWidthStr::width(sigil.as_str())
+            + 1
+            + UnicodeWidthStr::width(link_mark)
+            + UnicodeWidthStr::width(repo_part.as_str())
+            + UnicodeWidthStr::width(number.as_str())
             + UnicodeWidthStr::width(account_tag.as_str())
             + 1;
         let title = display_clip(&row.title, cols.saturating_sub(prefix_len));
@@ -338,6 +339,45 @@ mod spec {
             text.contains('\u{fffd}'),
             "hostile cells are visibly replaced: {text:?}"
         );
+    }
+
+    #[test]
+    fn content_clips_long_repo_and_keeps_title_within_panel_width() {
+        let mut work = row(WorkGroup::Assigned, "#1", 1);
+        work.repo = format!("owner/{}", "r".repeat(120));
+        work.title = "A title that should remain visible".into();
+        let model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![work],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Mine,
+            width: crate::layout::PanelWidth::Half,
+            ..Default::default()
+        };
+        let cols = 40;
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols,
+            rows: 24,
+        });
+        let rendered = rows
+            .iter()
+            .filter(|row| row.hit == Some(PanelHit::Row(Section::Mine, 0)))
+            .flat_map(|row| match &row.line {
+                Line::Segs(segs) => segs.iter().map(|seg| seg.text.as_str()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert!(rendered.contains('…'), "{rendered:?}");
+        assert!(rendered.contains("A title"), "{rendered:?}");
+        assert!(UnicodeWidthStr::width(rendered.as_str()) <= cols, "{rendered:?}");
     }
 
     #[test]

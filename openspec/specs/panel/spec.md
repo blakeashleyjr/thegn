@@ -120,8 +120,10 @@ The panel SHALL provide a cross-repo `Mine` section listing actionable work (ass
 
 #### Scenario: Row has no worktree yet
 
-- **WHEN** the selected row's issue has no linked worktree
-- **THEN** the panel offers to create a worktree from the issue
+- **WHEN** the selected row has no linked worktree and has a URL
+- **THEN** Enter opens the in-app PR view for a same-repo PR, otherwise opens
+  the row in the browser
+- **AND** `b` branches from an issue row when a local checkout is available
 
 ### Requirement: Panel data hydrates off the event loop
 
