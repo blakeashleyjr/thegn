@@ -40,11 +40,10 @@ impl AuditOutcome {
 }
 
 /// Whether a verb's invocations are audited: every call whose required scope is
-/// `write`, `git` or `admin`, plus the read-scoped `preview.fetch` network
-/// operation. Other read verbs are not audited; auth rejections are audited
-/// separately at the adapter.
+/// anything other than `read`. Other read verbs are not audited; auth
+/// rejections are audited separately at the adapter.
 pub fn is_audited(verb: Verb) -> bool {
-    required_scope(verb) != Scope::Read || verb == Verb::PreviewFetch
+    required_scope(verb) != Scope::Read
 }
 
 /// One audit record. Borrows its strings — built at the handler and emitted

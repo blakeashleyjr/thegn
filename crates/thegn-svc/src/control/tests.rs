@@ -1286,7 +1286,6 @@ async fn read_scope_covers_exactly_the_read_surface() {
         ("GET", "/v1/git/status?worktree=%2Fw"),
         ("GET", "/v1/merge/list?worktree=%2Fw"),
         ("GET", "/v1/pr/status"),
-        ("POST", "/v1/preview/fetch"),
     ] {
         assert_eq!(
             call(&r, method, path, Some(&read)).await,
@@ -1376,9 +1375,9 @@ async fn preview_fetch_authenticates_before_decoding_its_bounded_body() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(r.api.calls().is_empty());
 
-    let read = token(&r, "read");
+    let exec = token(&r, "exec");
     let response = router(r.state.clone())
-        .oneshot(request(&read))
+        .oneshot(request(&exec))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);

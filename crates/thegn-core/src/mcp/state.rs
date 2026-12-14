@@ -236,7 +236,7 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         cap: "preview.fetch",
         description: "Fetch a preview URL through the daemon's bounded, credential-free HTTP \
                       client. Loopback targets only unless the operator explicitly enables \
-                      external preview URLs. Read-scoped; requires a running daemon.",
+                      external preview URLs. Exec-scoped; requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "url",
@@ -3491,7 +3491,6 @@ mod tests {
             "sessions.list",
             "worktrees.list",
             "worktrees.sandbox_profile",
-            "preview.fetch",
             "git.status",
             "merge.list",
             "leases.list",
@@ -3551,7 +3550,7 @@ mod tests {
         ];
         // Merge enqueue has its own single-verb scope (which `git` implies).
         let merge_add = ["merge.add", "merge.drain"];
-        let exec = ["tools.run"];
+        let exec = ["tools.run", "preview.fetch"];
         for cap in read {
             let c = lookup(cap).expect("state cap in catalog");
             assert_eq!(scope_of(c), Scope::Read, "{cap}");
