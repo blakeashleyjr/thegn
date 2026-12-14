@@ -4368,7 +4368,6 @@ fn build_panel_with_loc(
     if want_branches {
         panel.branches_load = branches_load;
         let badges = panel.open_prs.clone();
-        let head_branch = panel.branch.clone();
         // Sibling holders feed only the OPEN branch list (merge/delete gating),
         // so the `git worktree list` runs only then, never on the ticker's warm
         // pass that merely wants the closed summary's count and PR badges.
