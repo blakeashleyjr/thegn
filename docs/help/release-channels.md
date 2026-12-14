@@ -143,3 +143,51 @@ commit, tag or push; review the diff and commit it yourself.
   bumped, a missing marker) leaves your branch and files untouched.
 
 Running it twice refuses: the changelog already has the new version's heading.
+
+## The release train
+
+`thegn release cut --bump alpha [--from main] [--merge REF]... [--notes FILE]`
+builds the integration branch (`tg/release-<version>` unless `--branch`) from
+`--from`, merges each `--merge` line in order, applies the same rewrites as
+`release prepare`, splices `--notes` into the new changelog section when it has
+no entries, and commits `chore(release): <version>`. It never tags or pushes.
+A merge conflict aborts the merge and removes the half-cut branch.
+
+`thegn release train --bump alpha [--from main] [--merge REF]... [--notes FILE]
+[--gate HOST] [--publish] [--tap] [--dry-run]` runs the whole release as
+stages: cut, bump, changelog, gate, land, push, tag, build-admission, notes,
+publish, verify, tap. Progress is saved after every stage, so if the command
+stops (or is killed) `thegn release train --resume [TAG]` continues at the
+first unfinished stage. Each stage checks git before acting, so finished work
+is never redone.
+
+- **Gate.** The train never gates locally. Run the gate on the build host
+  against the tree hash the train prints, then record it with
+  `--resume TAG --gate-passed <TREE>`. A tree that does not match the branch is
+  refused.
+- **Land** fast-forwards `main` to the release branch by compare-and-swap,
+  only if the gate passed on the branch's current tree and neither `main` nor
+  the branch moved since. Anything else is refused (re-cut or re-gate).
+- **Push** runs with every `THEGN_*` variable removed from the environment, so
+  pre-push hooks see your stable setup and not a dev instance's overrides. It
+  sets an SSH keepalive for long remote hooks, and `--push-hooks-path DIR`
+  points `core.hooksPath` at your relay hooks.
+- **Tag** creates and pushes an annotated `v<version>` tag. If the tag already
+  exists at a different commit, the train stops. It never moves, deletes or
+  force-pushes a tag.
+- Only alpha tags are allowed unless `--tag-pattern REGEX` allows others.
+- Network errors (timeouts, EOF, TLS, "unable to access", connection resets)
+  are retried with capped backoff. Any other failure stops at once.
+- **Notes** writes the merged changelog sections since the last tagged release,
+  grouped by category, next to the state file.
+- Build-admission, publish and verify run only with `--publish`; tap runs only
+  with `--tap`. Without those flags these stages are skipped. They are not
+  automated yet: with the flag set, the train stops at that stage and you
+  finish it by hand (see `RELEASING.md`).
+
+`thegn release status [TAG] [--json]` prints the last finished stage and the
+next action for a train (the newest one if you leave out the tag). `--json`
+prints a stable object with the keys `tag`, `version`, `branch`, `target`,
+`stage`, `next`, `next_action`, `completed`, `tree`, `main_at_cut`,
+`branch_sha`, `gate`, `publish`, `tap` and `schema`. The state lives in
+`$XDG_STATE_HOME/thegn/release-train/<tag>.json`.

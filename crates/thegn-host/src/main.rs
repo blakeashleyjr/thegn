@@ -505,7 +505,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::forward::Action,
     },
-    /// Release tooling (`release prepare`).
+    /// Release tooling (`release prepare`, `cut`, `train`, `status`).
     Release {
         #[command(subcommand)]
         action: cmd::release::Action,

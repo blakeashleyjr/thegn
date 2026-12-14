@@ -809,6 +809,18 @@
       "summary": "Nine experimental programme release-channel features; stubs landed in W0, each filled by its owning item."
     },
     {
+      "change": "add-release-train",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2968",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Resumable release train (cut, bump, changelog, gate, land, push, tag, notes) with recorded stages, tree-bound land check, force-free pushes and status; gate over the job runner, publish/verify automation and the tap write remain pending."
+    },
+    {
       "change": "add-remote-provision-hooks",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",
@@ -950,18 +962,6 @@
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
     },
     {
-      "change": "add-session-list-live-state",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3144",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
-    },
-    {
       "change": "add-session-input-idempotency",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -972,6 +972,18 @@
         }
       ],
       "summary": "Add bounded in-memory Idempotency-Key replay protection to HTTP sessions.input."
+    },
+    {
+      "change": "add-session-list-live-state",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3144",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
     },
     {
       "change": "add-skills-registry",
