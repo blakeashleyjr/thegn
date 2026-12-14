@@ -398,6 +398,29 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn headless_queue_settings_warn_for_workspace_enablement_with_inherited_command() {
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[autopilot]\nenabled = false\nagent_command = \"claude -p {prompt}\"\n\
+             [workspace.app.autopilot]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let health = collect(&path, Some(dir.path()));
+
+        assert_eq!(health.problems(), 0);
+        assert!(health.findings().any(|finding| {
+            finding.warning
+                && finding.message.contains("[workspace.app.autopilot]")
+                && finding.message.contains("agent_command")
+                && finding.message.contains("not supported on this platform")
+        }));
+    }
+
     // Positive control: supported Unix platforms keep this setting silent.
     #[test]
     fn headless_queue_settings_silent_when_supported() {

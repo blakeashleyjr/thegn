@@ -2583,8 +2583,22 @@ fn harness_report(cfg: &Config) {
         }
     }
     match crate::agent_run::headless_unsupported() {
-        Some(reason) => outln!("  headless agent handoff: UNSUPPORTED — {reason}"),
-        None => outln!("  headless agent handoff: supported"),
+        Some(reason) => {
+            outln!("  headless agent handoff: UNSUPPORTED — {reason}");
+            for capability in crate::agent_run::headless_capability().task_kinds {
+                outln!(
+                    "    {}: unsupported — {}",
+                    capability.kind.as_str(),
+                    capability.reason.as_deref().unwrap_or("unknown reason")
+                );
+            }
+        }
+        None => {
+            outln!("  headless agent handoff: supported");
+            for capability in crate::agent_run::headless_capability().task_kinds {
+                outln!("    {}: supported", capability.kind.as_str());
+            }
+        }
     }
 }
 
@@ -2781,8 +2795,10 @@ fn agents_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Array(agents)
 }
 
-fn headless_handoff_json(reason: Option<&str>) -> serde_json::Value {
-    serde_json::json!({ "supported": reason.is_none(), "reason": reason })
+fn headless_handoff_json(
+    capability: &thegn_core::agent_task::HeadlessCapability,
+) -> serde_json::Value {
+    serde_json::json!(capability)
 }
 
 fn harness_json() -> serde_json::Value {
@@ -3642,9 +3658,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "source_control": source_control_json(cfg),
         "harnesses": harness_json(),
         "agents": agents_json(cfg),
-        "headless_agent_handoff": headless_handoff_json(
-            crate::agent_run::headless_unsupported().as_deref()
-        ),
+        "headless_agent_handoff": headless_handoff_json(&crate::agent_run::headless_capability()),
         "skills": super::skills_doctor::inspect(cfg, &super::resolve_worktree(None)),
         "lead_readiness": super::doctor_lead::json(&super::doctor_lead::inspect(cfg)),
         "mcp_serve": mcp_serve_scopes_json(cfg),
@@ -10840,13 +10854,77 @@ args = ["--verbose"]
 
     #[test]
     fn headless_handoff_json_reports_support_and_reason() {
+        let supported = thegn_core::agent_task::HeadlessCapability::new(None);
         assert_eq!(
-            headless_handoff_json(None),
-            serde_json::json!({ "supported": true, "reason": null })
+            headless_handoff_json(&supported),
+            serde_json::json!({
+                "supported": true,
+                "reason": null,
+                "task_kinds": [
+                    {
+                        "kind": "merge_conflict",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "gate_failure",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "pr_ci_failure",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "pr_conflict",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "pr_review",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "issue",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    }
+                ]
+            })
         );
-        let unsupported = headless_handoff_json(Some("x (THE-235)"));
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let unsupported = headless_handoff_json(&crate::agent_run::headless_capability());
         assert!(!unsupported["supported"].as_bool().unwrap());
-        assert_eq!(unsupported["reason"], "x (THE-235)");
+        assert_eq!(
+            unsupported["reason"],
+            concat!(
+                "headless agent handoff is not supported on this platform (THE-235); ",
+                "held, no attempt spent"
+            )
+        );
+        let kinds = unsupported["task_kinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), thegn_core::agent_task::HEADLESS_TASK_KINDS.len());
+        for (row, expected_id) in kinds.iter().zip([
+            "merge_conflict",
+            "gate_failure",
+            "pr_ci_failure",
+            "pr_conflict",
+            "pr_review",
+            "issue",
+        ]) {
+            assert_eq!(row["kind"], expected_id);
+            assert_eq!(row["supported"], false);
+            assert_eq!(row["reason_code"], "unsupported_headless_platform");
+            assert_eq!(row["reason"], unsupported["reason"]);
+        }
     }
 
     #[test]

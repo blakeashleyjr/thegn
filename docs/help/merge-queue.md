@@ -47,6 +47,10 @@ branch, when that history should be landed.
 
 ## Landing
 
+On native Windows, the shared headless agent runner is unsupported. A merge
+conflict or gate failure handoff is rejected before an agent attempt is spent,
+and `thegn config validate` warns when queue agent settings are configured.
+
 - **Integrate** (palette, or the section's key) drains the queue once:
   each queued branch is folded into `main` and the configured gate must pass
   before the ref advances. Without an enabled gate command, clean branches

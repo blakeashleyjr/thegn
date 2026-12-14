@@ -365,6 +365,11 @@ mod tests {
                 "config reference lost the [{table}] section"
             );
         }
+        assert_eq!(
+            body.matches("Native Windows rejects headless agent handoffs before any queue attempt")
+                .count(),
+            3
+        );
     }
 
     #[test]

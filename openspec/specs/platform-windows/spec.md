@@ -54,23 +54,25 @@ saying so.
 - **WHEN** the same pin launches on a unix host
 - **THEN** the argv is `[$SHELL, -lc, exec <command>]` exactly as before
 
-### Requirement: Unix-substrate features stub with explicit errors on Windows
+### Requirement: Unix-substrate features reject with explicit errors on Windows
 
-Features whose substrate is inherently unix — the merge-queue headless agent
+Features whose substrate is inherently unix — the shared headless agent runner
 (POSIX `sh_quote` templating), the SIGUSR2 profiler, and `thegn debug`
 exec-replace — SHALL return an explicit error (or logged warning, for
-best-effort paths) on Windows rather than silently no-op or panic. The pane
+best-effort paths) on Windows rather than silently no-op or panic. Headless
+handoffs SHALL be rejected before queue activation or attempt accounting and
+report the stable `unsupported_headless_platform` capability code. The pane
 daemon, control client, and the profile singleton lock are NOT in this set:
 the daemon IPC runs over named pipes and the singleton lock uses std's
 cross-platform `File::try_lock`.
 
-#### Scenario: Merge-queue headless agent on Windows
+#### Scenario: Any headless handoff on Windows
 
-- **WHEN** a merge-queue drain would dispatch the headless conflict agent
-  (`agent_command`) on native Windows
-- **THEN** the dispatch returns an explicit error naming the missing POSIX
-  shell substrate rather than silently no-opping, and the branch is left for
-  a human
+- **WHEN** a merge, PR, CI, review, or issue queue would dispatch a headless
+  agent on native Windows
+- **THEN** the handoff is rejected with the stable
+  `unsupported_headless_platform` capability code before active-state or attempt
+  mutations, and the work remains held for a human
 
 #### Scenario: Singleton detection on Windows
 
