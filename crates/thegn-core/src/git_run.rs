@@ -274,6 +274,27 @@ pub fn git_run_fenced(
     run_command(&mut cmd, policy, cancel)
 }
 
+/// [`git_run_fenced`] for arguments that are not necessarily UTF-8, such as
+/// worktree paths: the exact bytes reach Git instead of a lossy copy.
+#[track_caller]
+pub fn git_run_fenced_os<S: AsRef<std::ffi::OsStr>>(
+    dir: &Path,
+    args: &[S],
+    policy: &GitPolicy,
+    cancel: &AtomicBool,
+) -> GitOutcome {
+    crate::util::note_core_git_spawn();
+    let lossy: Vec<String> = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect();
+    let lossy: Vec<&str> = lossy.iter().map(String::as_str).collect();
+    crate::git_spawn_stats::record_at(&lossy, std::panic::Location::caller());
+    let mut cmd = fenced_git_cmd(dir);
+    cmd.args(args);
+    run_command(&mut cmd, policy, cancel)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
