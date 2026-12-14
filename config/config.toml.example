@@ -1982,6 +1982,52 @@ command = "git diff"
 # on_blocked = "escalate"
 # requires = []
 
+# ── Declarative workflows ───────────────────────────────────────────────────
+# The shipped in-memory `pipeline` chart is implement → review → gate → land.
+# Legacy [[pipeline.stages]] above are desugared into the reserved name. Define
+# other charts under [workflows.<name>]; `workflows.pipeline` is reserved.
+# [workflow]
+# default = "project"
+# paused = false
+# [[workflow.select]]
+# labels_any = ["security"]
+# workflow = "project"
+# [workflows.project]
+# start = "implement"
+# max_total_step_runs = 20
+# [[workflows.project.steps]]
+# name = "implement"
+# kind = "implement"             # implement | review | docs | agent | gate | approval | lead_decision | land
+# when = { label = "security" }
+# agent = "coder"
+# tasks = ["nextest"]
+# inputs = ["artifact"]
+# after = []
+# verdict_of = "review"
+# use = "implement"
+# max_visits = 2
+# max_step_runs = 4
+# on_exhausted = "land"
+# choices = []
+# harness = "codex"
+# model = "model-proxy/fast"
+# next = [
+#   { if = { all = [{ label = "security" }, { path = "src/**" }], any = [{ tests = "green" }, { verdict = "pass" }], not = { visits = ">= 2" }, cost = "<= 1.0" }, goto = "review" },
+#   { goto = "gate" },
+# ]
+# [[workflows.project.steps]]
+# name = "review"
+# kind = "review"
+# next = "gate"
+# [[workflows.project.steps]]
+# name = "gate"
+# kind = "gate"
+# tasks = ["clippy"]
+# next = "land"
+# [[workflows.project.steps]]
+# name = "land"
+# kind = "land"
+
 # Headless transport-error retry (THE-86): the daemon parks nonzero exits for
 # human review unless a future trusted typed exit signal is available. Final
 # terminal screen is ignored as exit evidence and never authorizes a relaunch.
