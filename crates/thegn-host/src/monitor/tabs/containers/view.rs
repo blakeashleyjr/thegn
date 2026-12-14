@@ -602,6 +602,7 @@ impl ContainersView<'_> {
                 ContainerHealth::Healthy => "healthy",
                 ContainerHealth::Unhealthy => "unhealthy",
                 ContainerHealth::Starting => "starting",
+                ContainerHealth::Paused => "paused",
                 ContainerHealth::None => "up",
                 ContainerHealth::Stopped => "stopped",
             };

@@ -332,9 +332,10 @@ impl OwnedContainer {
 /// thegn delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedImage {
-    /// The id or reference used for `image rm` (private: the witness is the
+    /// The managed reference used for `image rm` (private: the witness is the
     /// only thing a remove builder accepts).
     remove_ref: String,
+    image_id: Option<String>,
     /// The `repo:tag` reference, for the dry-run listing.
     pub reference: String,
     /// On-disk size in bytes, when the engine reported it.
@@ -623,6 +624,8 @@ pub enum Health {
     Healthy,
     Unhealthy,
     Starting,
+    /// Paused by the container runtime.
+    Paused,
     /// Running, no healthcheck.
     None,
     /// Not running.
@@ -635,6 +638,7 @@ impl Health {
             Health::Healthy => "healthy",
             Health::Unhealthy => "unhealthy",
             Health::Starting => "starting",
+            Health::Paused => "paused",
             Health::None => "up",
             Health::Stopped => "stopped",
         }
@@ -643,14 +647,18 @@ impl Health {
 
 /// Whether a `ps` status string denotes a running container. docker/podman say
 /// `Up 3 minutes`; a stopped one says `Exited (0) …` / `Created`. Apple says
-/// `running` / `stopped`.
+/// `running` / `stopped`. Docker's `Up … (Paused)` status is not running.
 pub fn container_running(status: &str) -> bool {
     let s = status.trim();
-    s.starts_with("Up") || s.eq_ignore_ascii_case("running")
+    !s.to_ascii_lowercase().contains("(paused)")
+        && (s.starts_with("Up") || s.eq_ignore_ascii_case("running"))
 }
 
 /// Roll a `ps` status string up to a [`Health`].
 pub fn container_health(status: &str) -> Health {
+    if status.to_ascii_lowercase().contains("(paused)") {
+        return Health::Paused;
+    }
     if !container_running(status) {
         return Health::Stopped;
     }
@@ -720,6 +728,18 @@ pub struct DiskUsage {
     pub volumes: (u64, u64),
 }
 
+impl DiskUsage {
+    /// Add another backend's totals without allowing saturated engine values to wrap.
+    pub fn saturating_add(&mut self, other: Self) {
+        self.images.0 = self.images.0.saturating_add(other.images.0);
+        self.images.1 = self.images.1.saturating_add(other.images.1);
+        self.containers.0 = self.containers.0.saturating_add(other.containers.0);
+        self.containers.1 = self.containers.1.saturating_add(other.containers.1);
+        self.volumes.0 = self.volumes.0.saturating_add(other.volumes.0);
+        self.volumes.1 = self.volumes.1.saturating_add(other.volumes.1);
+    }
+}
+
 /// Parse a `system df --format json` payload. podman emits a JSON array of
 /// `{Type, Total, Size, ...}`; docker emits either one object or NDJSON of the
 /// same per-type shape. Both are handled; unrecognised keys degrade to zero
@@ -777,9 +797,18 @@ pub struct ContainerFootprint {
 }
 
 impl ContainerFootprint {
+    /// Merge one backend's engine disk totals into this footprint.
+    pub fn add_disk_usage(&mut self, usage: DiskUsage) {
+        self.disk.saturating_add(usage);
+    }
+
     /// The engine-wide byte total across images, containers and volumes.
     pub fn total_bytes(&self) -> u64 {
-        self.disk.images.1 + self.disk.containers.1 + self.disk.volumes.1
+        self.disk
+            .images
+            .1
+            .saturating_add(self.disk.containers.1)
+            .saturating_add(self.disk.volumes.1)
     }
 }
 
@@ -804,6 +833,8 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
 /// Parse `images` output into the thegn-owned images only. Foreign images are
 /// dropped here, so their references never reach a remove builder.
 pub fn parse_owned_images(output: &str) -> Vec<OwnedImage> {
+    let mut seen_references = std::collections::HashSet::new();
+    let mut seen_image_ids = std::collections::HashSet::new();
     rows_of(output)
         .into_iter()
         .filter_map(|r| {
@@ -813,24 +844,56 @@ pub fn parse_owned_images(output: &str) -> Vec<OwnedImage> {
             if !is_owned_image(&reference) {
                 return None;
             }
-            let remove_ref = r
+            // Remove by the managed tag, not by image ID: classic Docker
+            // refuses an ID while multiple tags still reference it. Distinct
+            // tags count as one image for footprint purposes, but all tags
+            // must reach prune so foreign tags sharing the ID stay untouched.
+            if !seen_references.insert(reference.clone()) {
+                return None;
+            }
+            let image_id = r
                 .get("Id")
                 .or_else(|| r.get("ID"))
                 .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| reference.clone());
+                .map(str::to_string);
             let size_bytes = match r.get("Size") {
                 Some(serde_json::Value::Number(n)) => n.as_u64(),
                 Some(serde_json::Value::String(s)) => parse_size_bytes(s),
                 _ => None,
             };
+            // Docker reports the same image size once per tag. Keep it on
+            // only the first row for that image while retaining each tag.
+            let size_bytes = if image_id
+                .as_ref()
+                .map_or(true, |id| seen_image_ids.insert(id.clone()))
+            {
+                size_bytes
+            } else {
+                None
+            };
+            let remove_ref = reference.clone();
             Some(OwnedImage {
                 remove_ref,
+                image_id,
                 reference,
                 size_bytes,
             })
         })
         .collect()
+}
+
+/// Count image objects rather than tags in an owned image listing.
+pub(crate) fn owned_image_count(images: &[OwnedImage]) -> u64 {
+    let mut ids = std::collections::HashSet::new();
+    let mut anonymous = 0u64;
+    for image in images {
+        if let Some(id) = &image.image_id {
+            ids.insert(id);
+        } else {
+            anonymous = anonymous.saturating_add(1);
+        }
+    }
+    (ids.len() as u64).saturating_add(anonymous)
 }
 
 fn image_reference(r: &serde_json::Value) -> Option<String> {

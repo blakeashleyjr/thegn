@@ -9269,3 +9269,70 @@ fn prune_plan_lists_everything_without_running_rm() {
     assert_eq!(rep.bytes, 350);
     assert!(rep.failed.is_empty());
 }
+
+#[test]
+fn local_prune_skips_paused_and_removes_stopped_container_and_each_owned_tag() {
+    use std::cell::RefCell;
+
+    let list = |_backend: Backend, argv: &[String]| -> Option<String> {
+        match argv.first().map(String::as_str) {
+            Some("ps") => Some(
+                concat!(
+                    "{\"Names\":\"thegn-stopped\",\"Status\":\"Exited (0)\"}\n",
+                    "{\"Names\":\"thegn-paused\",\"Status\":\"Up 2 hours (Paused)\"}"
+                )
+                .into(),
+            ),
+            Some("images") => Some(
+                concat!(
+                    "{\"ID\":\"shared\",\"Repository\":\"localhost/thegn/base\",\"Tag\":\"a\",\"Size\":\"120MB\"}\n",
+                    "{\"ID\":\"shared\",\"Repository\":\"localhost/thegn/base\",\"Tag\":\"b\",\"Size\":\"120MB\"}\n",
+                    "{\"ID\":\"shared\",\"Repository\":\"foreign/base\",\"Tag\":\"stable\",\"Size\":\"120MB\"}"
+                )
+                .into(),
+            ),
+            _ => None,
+        }
+    };
+    let removals = RefCell::new(Vec::<Vec<String>>::new());
+    let report = prune_with(
+        PruneKinds {
+            containers: true,
+            images: true,
+            volumes: false,
+        },
+        true,
+        &[Backend::Docker],
+        list,
+        |_backend, argv| {
+            removals.borrow_mut().push(argv);
+            true
+        },
+    );
+    assert_eq!(report.containers, vec!["thegn-stopped"]);
+    assert_eq!(
+        report.images,
+        vec!["localhost/thegn/base:a", "localhost/thegn/base:b"]
+    );
+    assert_eq!(report.bytes, 120_000_000);
+    assert_eq!(
+        removals.into_inner(),
+        vec![
+            vec![
+                String::from("rm"),
+                String::from("-f"),
+                String::from("thegn-stopped"),
+            ],
+            vec![
+                String::from("image"),
+                String::from("rm"),
+                String::from("localhost/thegn/base:a"),
+            ],
+            vec![
+                String::from("image"),
+                String::from("rm"),
+                String::from("localhost/thegn/base:b"),
+            ],
+        ]
+    );
+}

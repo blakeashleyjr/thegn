@@ -655,7 +655,9 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   When the startup sweep removes containers, the status
   line reports `sandbox: removed <n> orphan container(s): <names>`.
 - `thegn sandbox prune` reclaims **thegn-owned (`thegn-` name family) stopped
-  containers**, and `thegn.managed` images and volumes. On a terminal it
+  containers** (paused containers are left alone), and `thegn.managed` images
+  and volumes. Docker images with multiple managed tags have each managed tag
+  removed while their image count and size are counted once. On a terminal it
   lists what it would remove and asks to confirm; `--yes` skips the prompt for
   scripts and `--dry-run` never removes anything. Narrow it with `--containers`,
   `--images` or `--volumes`. Volumes that carry a **persistent role** (the

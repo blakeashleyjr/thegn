@@ -64,7 +64,7 @@ fn every_owned_volume_listing_carries_the_label_filter() {
 #[test]
 fn parse_owned_images_drops_foreign_references() {
     // A mixed `images` listing: one thegn base image, several foreign. Only the
-    // owned one survives — its remove_ref (an id) is the only thing rm accepts.
+    // owned one survives — its managed tag is the only thing rm accepts.
     let docker = concat!(
         r#"{"ID":"aaa","Repository":"localhost/thegn/base","Tag":"abc123","Size":"120MB"}"#,
         "\n",
@@ -75,11 +75,29 @@ fn parse_owned_images_drops_foreign_references() {
     let owned = parse_owned_images(docker);
     assert_eq!(owned.len(), 1, "only the thegn base image is owned");
     assert_eq!(owned[0].reference, "localhost/thegn/base:abc123");
-    assert_eq!(owned[0].remove_ref(), "aaa");
+    assert_eq!(owned[0].remove_ref(), "localhost/thegn/base:abc123");
     assert_eq!(owned[0].size_bytes, Some(120_000_000));
-    // The rm argv targets the owned id.
+    // The rm argv targets only the owned reference, preserving foreign tags.
     let rm = mgmt_image_rm_argv(Backend::Docker, &owned[0]).unwrap();
-    assert_eq!(rm, vec!["image", "rm", "aaa"]);
+    assert_eq!(rm, vec!["image", "rm", "localhost/thegn/base:abc123"]);
+}
+
+#[test]
+fn parse_owned_images_preserves_owned_docker_tags_by_reference() {
+    let docker = concat!(
+        r#"{"ID":"aaa","Repository":"localhost/thegn/base","Tag":"a","Size":"120MB"}"#,
+        "\n",
+        r#"{"ID":"aaa","Repository":"localhost/thegn/base","Tag":"b","Size":"120MB"}"#,
+    );
+    let owned = parse_owned_images(docker);
+    assert_eq!(owned.len(), 2);
+    assert_eq!(owned[0].reference, "localhost/thegn/base:a");
+    assert_eq!(owned[0].remove_ref(), "localhost/thegn/base:a");
+    assert_eq!(owned[0].size_bytes, Some(120_000_000));
+    assert_eq!(owned[1].reference, "localhost/thegn/base:b");
+    assert_eq!(owned[1].remove_ref(), "localhost/thegn/base:b");
+    assert_eq!(owned[1].size_bytes, None, "one image size is counted once");
+    assert_eq!(owned_image_count(&owned), 1);
 }
 
 #[test]
@@ -260,6 +278,8 @@ fn logs_and_exec_argv() {
 fn health_from_status() {
     assert!(container_running("Up 3 minutes"));
     assert!(container_running("running"));
+    assert!(!container_running("Up 2 hours (Paused)"));
+    assert!(!container_running("Up 2 hours (pAuSeD)"));
     assert!(!container_running("Exited (0) 2 hours ago"));
     assert!(!container_running("Created"));
 
@@ -274,8 +294,64 @@ fn health_from_status() {
     );
     assert_eq!(container_health("Up 5 minutes"), Health::None);
     assert_eq!(container_health("Exited (137) 1 hour ago"), Health::Stopped);
+    assert_eq!(container_health("Up 2 hours (Paused)"), Health::Paused);
+    assert_eq!(container_health("Up 2 hours (pAuSeD)"), Health::Paused);
+    assert_eq!(Health::Paused.label(), "paused");
     assert_eq!(Health::Healthy.label(), "healthy");
     assert_eq!(Health::Stopped.label(), "stopped");
+}
+
+#[test]
+fn disk_usage_addition_and_footprint_total_saturate() {
+    let mut usage = DiskUsage {
+        images: (u64::MAX, u64::MAX),
+        containers: (u64::MAX, u64::MAX),
+        volumes: (u64::MAX, u64::MAX),
+    };
+    usage.saturating_add(DiskUsage {
+        images: (1, 1),
+        containers: (1, 1),
+        volumes: (1, 1),
+    });
+    assert_eq!(
+        usage,
+        DiskUsage {
+            images: (u64::MAX, u64::MAX),
+            containers: (u64::MAX, u64::MAX),
+            volumes: (u64::MAX, u64::MAX),
+        }
+    );
+    assert_eq!(
+        ContainerFootprint {
+            disk: DiskUsage {
+                images: (0, u64::MAX),
+                containers: (0, 1),
+                volumes: (0, 1),
+            },
+            ..ContainerFootprint::default()
+        }
+        .total_bytes(),
+        u64::MAX
+    );
+}
+
+#[test]
+fn footprint_merges_backend_df_results_with_saturation() {
+    let mut footprint = ContainerFootprint::default();
+    footprint.add_disk_usage(DiskUsage {
+        images: (u64::MAX, u64::MAX),
+        containers: (1, u64::MAX),
+        volumes: (0, 7),
+    });
+    footprint.add_disk_usage(DiskUsage {
+        images: (2, 9),
+        containers: (3, 1),
+        volumes: (4, 8),
+    });
+    assert_eq!(footprint.disk.images, (u64::MAX, u64::MAX));
+    assert_eq!(footprint.disk.containers, (4, u64::MAX));
+    assert_eq!(footprint.disk.volumes, (4, 15));
+    assert_eq!(footprint.total_bytes(), u64::MAX);
 }
 
 // --- size parsing / formatting ----------------------------------------------
