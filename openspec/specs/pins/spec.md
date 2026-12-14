@@ -39,8 +39,12 @@ A pin keybind SHALL launch the pin if not running or focus it if running, and on
 
 #### Scenario: Pin restart cannot spawn
 
-- **WHEN** the supervisor restarts an exited pin and the spawn fails (for example its `cwd` was deleted)
-- **THEN** the failure is logged, the status line names the pin and the cause, and the pin reads as failed rather than running
+- **WHEN** the supervisor restarts an exited pin and its executable is missing
+- **THEN** the failure is logged, the status line names the pin and the actionable cause, and the pin reads as failed rather than running
+
+On Unix, a missing pin `cwd` is filtered out by the PTY command builder and
+the process starts from the home directory; it does not itself cause spawn
+failure. A missing executable is rejected before the child starts.
 
 ### Requirement: Pins have scope and location
 

@@ -9864,7 +9864,7 @@ async fn event_loop<T: Terminal>(
                 }
                 continue;
             }
-            // A failure is logged with the pin's name inside spawn_pin.
+            // best-effort: spawn_pin logs the failure with the pin's name.
             let _ = crate::pins::spawn_pin(
                 pin,
                 &mut panes,
@@ -15099,7 +15099,7 @@ async fn event_loop<T: Terminal>(
                                     }
                                     continue;
                                 }
-                                // Failure is logged inside spawn_pin.
+                                // best-effort: spawn_pin logs the failure with the pin's name.
                                 let _ = crate::pins::spawn_pin(
                                     &pin,
                                     &mut panes,

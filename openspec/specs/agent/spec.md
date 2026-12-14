@@ -459,6 +459,10 @@ record remains present.
 The board SHALL be read-only over dispatch state: rendering or activating it
 MUST NOT advance a stage or enforce a concurrency policy.
 
+When finished rows are hidden, a visible same-stage child whose parent row was
+filtered out SHALL have no tree connector; it SHALL be drawn as a standalone
+row.
+
 #### Scenario: Wide and narrow layouts preserve stage meaning
 
 - **WHEN** the same roster is rendered at wide and narrow terminal widths
