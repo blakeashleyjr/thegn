@@ -290,9 +290,10 @@ and new/exited values unknown until their baselines are available.
 - `r` reverses the sort direction.
 - `/` opens an incremental, space-separated AND filter (type to narrow,
   `Backspace` to edit, `Enter` to apply, `Esc` to clear). A bare word matches
-  process name, PID, or owner. Field terms include `user:blake`, `wt:feat`,
-  `cpu>10`, `mem>1G`, `age<5m`, `pid:42`, `pane:3`, and `owner:thegn`; `!term` negates
-  a term. `cpu`, `mem`, `age`, `pid`, `pane`, `owner`, and `wt` are the fields
+  process name, PID, or owner, with text matched case-insensitively. Field terms
+  include `user:blake`, `wt:feat`, `cpu>10`, `mem>1G`, `age<5m`, `pid:42`,
+  `pane:3`, and `owner:thegn`; `!term` negates a term. `cpu`, `mem`, `age`,
+  `pid`, `pane`, `owner`, and `wt` are the fields
   currently applied. `wt:feat` matches the worktree's name or directory name
   (contains, case-insensitive) and `wt=name` its exact name; only processes in
   a pane have a worktree. `user`, `ctr`, `s`, `io`, and `thr` are recognized but
