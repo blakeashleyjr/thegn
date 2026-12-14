@@ -107,9 +107,7 @@ pub(crate) fn pre_dispatch(
             }
         }
         if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
-            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
-                *mouse_left_down = left;
-            }
+            *mouse_left_down = left;
         }
         *mouse_selecting = false;
         *mouse_sel = None;
@@ -342,10 +340,10 @@ pub(crate) fn release_forwarded_capture(
     };
     if let Some(pane) = panes.table.get_mut(&id) {
         let (mode, sgr) = pane.emulator().mouse_mode();
-        if let Some(bytes) = encode_mouse(PaneMouse::Release(0), mode, sgr, 0, 0) {
-            if let Err(error) = pane.write_input(&bytes) {
-                tracing::debug!(%error, "could not release captured pane mouse gesture");
-            }
+        if let Some(bytes) = encode_mouse(PaneMouse::Release(0), mode, sgr, 0, 0)
+            && let Err(error) = pane.write_input(&bytes)
+        {
+            tracing::debug!(%error, "could not release captured pane mouse gesture");
         }
     }
 }

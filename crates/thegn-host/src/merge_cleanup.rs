@@ -416,7 +416,7 @@ fn parse_mount_sources(
             return Err("mount source had incomplete hex encoding");
         }
         let mut decoded = Vec::with_capacity(encoded_source.len() / 2);
-        for pair in encoded_source.chunks_exact(2) {
+        for pair in encoded_source.as_chunks::<2>().0 {
             let high = hex_value(pair[0]).ok_or("mount source had invalid hex encoding")?;
             let low = hex_value(pair[1]).ok_or("mount source had invalid hex encoding")?;
             decoded.push((high << 4) | low);

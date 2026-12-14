@@ -343,6 +343,9 @@ pub(crate) fn sandbox_halt_in(e: &anyhow::Error) -> Option<&crate::agent::Sandbo
         .find_map(|src| src.downcast_ref::<crate::agent::SandboxHalt>())
 }
 
+/// Starts a sandbox runtime from its argv; returns whether it launched.
+type RuntimeStarter = std::sync::Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
+
 /// The sandbox-halt/ask modal's `[r] retry` and `[h] run on host` choices:
 /// re-arm the active tab's lazy materialize (retry re-attempts the real env;
 /// run-on-host pins it to the host for the session). Returns `true` when it
@@ -361,7 +364,7 @@ pub(crate) fn handle_sandbox_retry_choice(
     status: &mut String,
     start_tx: &tokio::sync::mpsc::UnboundedSender<SandboxStartOutcome>,
     wake_loop: std::sync::Arc<dyn Fn() + Send + Sync>,
-    start_runtime: std::sync::Arc<dyn Fn(&[String]) -> bool + Send + Sync>,
+    start_runtime: RuntimeStarter,
 ) -> bool {
     let active_key = session
         .worktrees

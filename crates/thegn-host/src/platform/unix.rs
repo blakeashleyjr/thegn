@@ -1180,10 +1180,7 @@ impl GroupHandle {
     /// observation only; the handle never signals by a potentially reused ID.
     pub fn is_empty(&self) -> bool {
         let probe = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None);
-        if matches!(probe, Err(nix::errno::Errno::ESRCH)) {
-            return true;
-        }
-        false
+        matches!(probe, Err(nix::errno::Errno::ESRCH))
     }
 
     /// Gate cleanup may treat a conclusively observed zombie-only Linux group
@@ -1236,9 +1233,7 @@ fn linux_group_has_live_members(pgid: i32) -> Option<bool> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
             };
-            let Some((process_group, state)) = linux_process_group_state(&stat) else {
-                return None;
-            };
+            let (process_group, state) = linux_process_group_state(&stat)?;
             if linux_state_is_live_member(pgid, process_group, state) {
                 return Some(true);
             }

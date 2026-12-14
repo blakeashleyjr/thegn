@@ -96,6 +96,7 @@ pub(super) struct FinishOutcome {
 }
 
 impl RowClaim {
+    #[cfg(test)]
     pub(super) fn admit(
         db: &Db,
         item: &QueueItem,
@@ -103,34 +104,13 @@ impl RowClaim {
         status: &str,
         target_branch: &str,
     ) -> anyhow::Result<Admission> {
-        Self::admit_with(db, item, repo_path, status, target_branch, false)
-    }
-
-    pub(super) fn admit_unregistered(
-        db: &Db,
-        item: &QueueItem,
-        repo_path: &str,
-        status: &str,
-        target_branch: &str,
-    ) -> anyhow::Result<Admission> {
-        Self::admit_with(db, item, repo_path, status, target_branch, true)
-    }
-
-    fn admit_with(
-        db: &Db,
-        item: &QueueItem,
-        repo_path: &str,
-        status: &str,
-        target_branch: &str,
-        unregistered: bool,
-    ) -> anyhow::Result<Admission> {
         Self::admit_with_runtime(
             db,
             item,
             repo_path,
             status,
             target_branch,
-            unregistered,
+            false,
             &PRODUCTION_HEARTBEAT_RUNTIME,
         )
     }

@@ -24,7 +24,7 @@ impl MediaCredentialKey {
     fn from_config(cfg: &MediaConfig, socket: &str, reference: &SecretRef) -> Self {
         Self {
             enabled: cfg.enabled,
-            backend: cfg.backend.clone(),
+            backend: cfg.backend,
             socket: socket.to_string(),
             reference: reference.clone(),
         }

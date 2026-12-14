@@ -1358,7 +1358,7 @@ fn status_for_location(
     loc: &GitLoc,
 ) -> ToolchainStatus {
     if loc.is_remote() {
-        let Some(cached) = read_remote_cache(&worktree.to_string_lossy(), &loc) else {
+        let Some(cached) = read_remote_cache(&worktree.to_string_lossy(), loc) else {
             return ToolchainStatus {
                 provider: ORIGIN.into(),
                 tier: "Reserved".into(),

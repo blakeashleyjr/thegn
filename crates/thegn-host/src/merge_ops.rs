@@ -207,10 +207,9 @@ pub fn target_loc(db: &Db, repo_root: &Path) -> Result<GitLoc> {
         .as_deref()
         .map(str::trim)
         .is_some_and(|stored| !stored.is_empty() && stored != "local")
+        && !loc.is_remote()
     {
-        if !loc.is_remote() {
-            return Err(anyhow::Error::new(InvalidTargetLocation));
-        }
+        return Err(anyhow::Error::new(InvalidTargetLocation));
     }
     Ok(loc)
 }

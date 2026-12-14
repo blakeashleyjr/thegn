@@ -794,17 +794,17 @@ fn notify_queue_hold(
     let wt = worktree.to_string();
     tokio::task::spawn_blocking(move || match Db::open() {
         Ok(db) if dec.record => {
-            if let Some(signature) = signature.as_deref() {
-                if signature != message {
-                    match hold_already_unread(&db, kind, &wt, signature) {
-                        Ok(true) => return,
-                        Ok(false) => {}
-                        Err(error) => tracing::debug!(
-                            target: "thegn::merge",
-                            %error,
-                            "could not check unread merge queue hold; recording notice"
-                        ),
-                    }
+            if let Some(signature) = signature.as_deref()
+                && signature != message
+            {
+                match hold_already_unread(&db, kind, &wt, signature) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => tracing::debug!(
+                        target: "thegn::merge",
+                        %error,
+                        "could not check unread merge queue hold; recording notice"
+                    ),
                 }
             }
             let inserted = if signature.as_deref() == Some(message.as_str()) {

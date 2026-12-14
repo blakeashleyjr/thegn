@@ -3228,6 +3228,7 @@ mod tests {
                 | LifecycleCompletion::WorkspaceDelete { success, .. } => success,
                 _ => false,
             });
+            #[expect(clippy::disallowed_methods)]
             let listed = thegn_core::util::git_cmd(&repo)
                 .args(["worktree", "list", "--porcelain"])
                 .output()

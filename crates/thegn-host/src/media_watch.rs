@@ -770,6 +770,7 @@ async fn poll_media(
 /// cheap bars path and a position-only change repaints nothing.
 ///
 /// Returns `(full, bars, deferred)` repaint intent for the loop.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drain_snapshots(
     rx: &mut SnapshotReceiver,
@@ -1379,7 +1380,6 @@ mod tests {
 
         assert_eq!(repaint, (false, false, true));
         let mut deadline = Some(last_full.unwrap() + std::time::Duration::from_millis(900));
-        let mut last_full = last_full;
         assert!(!super::trailing_full_due(
             &mut last_full,
             &mut deadline,

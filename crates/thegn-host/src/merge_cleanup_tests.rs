@@ -225,10 +225,10 @@ fn oci_probe_splits_a_batch_when_inspect_output_exceeds_capture_limit() {
     let calls = dir.path().join("inspect-counts");
     let source = dir
         .path()
-        .join(format!("{}", "s".repeat(100)))
-        .join(format!("{}", "s".repeat(100)))
-        .join(format!("{}", "s".repeat(100)))
-        .join(format!("{}", "s".repeat(100)));
+        .join("s".repeat(100))
+        .join("s".repeat(100))
+        .join("s".repeat(100))
+        .join("s".repeat(100));
     std::fs::create_dir_all(&source).unwrap();
     let encoded_source = hex_encode(source.to_string_lossy().as_bytes());
     let script = format!(

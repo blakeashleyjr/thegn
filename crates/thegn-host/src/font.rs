@@ -937,10 +937,10 @@ fn write_simple_key(
         let is_key = !t.starts_with('#')
             && t.starts_with(key)
             && t[key.len()..].starts_with(|c: char| c.is_whitespace() || c == '=');
-        if is_key && key == "font-family" && Some(index) == effective_font_family {
-            out.push(new_line.to_string());
-            replaced = true;
-        } else if is_key && key != "font-family" && !replaced {
+        if is_key
+            && ((key == "font-family" && Some(index) == effective_font_family)
+                || (key != "font-family" && !replaced))
+        {
             out.push(new_line.to_string());
             replaced = true;
         } else if !is_key || key == "font-family" {

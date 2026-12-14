@@ -1433,7 +1433,7 @@ mod tests {
         );
         let mut marker = Some((7, preview.clone()));
         let mut list = vec![preview.clone()];
-        let hydrated = vec![preview.clone()];
+        let hydrated = [preview.clone()];
         let hydrated_contains_entry = hydrated.iter().any(|row| row == &preview);
 
         assert!(clear_hydrated_preview(

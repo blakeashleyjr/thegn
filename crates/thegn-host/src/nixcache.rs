@@ -63,7 +63,7 @@ impl CacheTrust {
         self.install_key_name_with(|| async {
             let key_result =
                 tokio::task::spawn_blocking(crate::nix_signing::ensure_install_key).await;
-            let result = match key_result {
+            match key_result {
                 Ok(Ok(key)) => crate::nix_signing::install_key_name(&key).ok_or_else(|| {
                     tracing::warn!(target: "thegn::nixcache", "installation signing key has no valid key name; host cache is closed");
                 }),
@@ -75,8 +75,7 @@ impl CacheTrust {
                     tracing::warn!(target: "thegn::nixcache", %error, "installation signing key worker failed; host cache is closed");
                     Err(())
                 }
-            };
-            result
+            }
         })
         .await
     }

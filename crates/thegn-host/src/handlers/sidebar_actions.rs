@@ -242,10 +242,10 @@ pub(crate) fn delete_folder(
                 warn_folder_delete_open_error(&e);
             }
         }
-        if refresh_tx.send(RefreshKind::Model).is_ok() {
-            if let Some(waker) = &waker {
-                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-            }
+        if refresh_tx.send(RefreshKind::Model).is_ok()
+            && let Some(waker) = &waker
+        {
+            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
         });
     });
@@ -254,6 +254,59 @@ pub(crate) fn delete_folder(
     } else {
         format!("Deleted folder \"{name}\" (worktrees kept)")
     }
+}
+
+/// Close the terminal named `name`: end its live session group (if loaded) and
+/// delete its DB row so it doesn't resurrect on restart.
+pub(crate) fn close_terminal(
+    cx: &mut DeleteCtx<'_>,
+    name: &str,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+) {
+    // Live group: the same close path worktrees use (panes torn down, layout
+    // persisted, focus restored).
+    let had_live = cx.session.worktrees.iter().any(|g| g.name == name);
+    if let Some(gi) = cx.session.worktrees.iter().position(|g| g.name == name) {
+        crate::handlers::worktree_delete::perform_close(cx, vec![gi]);
+    }
+    // DB row: optimistic removal + deferred delete.
+    let id = cx
+        .model
+        .sidebar_db_terminals
+        .iter()
+        .position(|t| t.name == name)
+        .map(|i| cx.model.sidebar_db_terminals.remove(i).id);
+    let had_row = id.is_some();
+    cx.sb.optimistic_db_edit_at = Some(std::time::Instant::now());
+    cx.sb.rebuild(cx.model, cx.session);
+    if let Some(id) = id {
+        let refresh_tx = refresh_tx.clone();
+        let waker = cx.waker.clone();
+        tokio::task::spawn_blocking(move || {
+            // best-effort beyond the warn: a silent failure means the
+            // terminal RESURRECTS on restart after the toast said it closed.
+            match thegn_core::db::Db::open() {
+                Ok(db) => {
+                    if let Err(e) = db.del_terminal(id) {
+                        tracing::warn!(target: "thegn::sidebar", error = %e, "terminal close not persisted");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "thegn::sidebar", error = %e, "terminal close not persisted: DB unavailable");
+                }
+            }
+            if refresh_tx.send(RefreshKind::Model).is_ok() {
+                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+            }
+        });
+    }
+    // Honest status: only claim a close when something actually closed —
+    // reporting success for an already-gone name hides real bugs.
+    cx.model.status = if had_live || had_row {
+        format!("Closed terminal \"{name}\"")
+    } else {
+        format!("No terminal named \"{name}\"")
+    };
 }
 
 #[cfg(test)]
@@ -373,57 +426,4 @@ mod tests {
         assert!(log.contains("folder delete not persisted: DB unavailable"));
         assert!(log.contains("state-is-a-file"));
     }
-}
-
-/// Close the terminal named `name`: end its live session group (if loaded) and
-/// delete its DB row so it doesn't resurrect on restart.
-pub(crate) fn close_terminal(
-    cx: &mut DeleteCtx<'_>,
-    name: &str,
-    refresh_tx: &UnboundedSender<RefreshKind>,
-) {
-    // Live group: the same close path worktrees use (panes torn down, layout
-    // persisted, focus restored).
-    let had_live = cx.session.worktrees.iter().any(|g| g.name == name);
-    if let Some(gi) = cx.session.worktrees.iter().position(|g| g.name == name) {
-        crate::handlers::worktree_delete::perform_close(cx, vec![gi]);
-    }
-    // DB row: optimistic removal + deferred delete.
-    let id = cx
-        .model
-        .sidebar_db_terminals
-        .iter()
-        .position(|t| t.name == name)
-        .map(|i| cx.model.sidebar_db_terminals.remove(i).id);
-    let had_row = id.is_some();
-    cx.sb.optimistic_db_edit_at = Some(std::time::Instant::now());
-    cx.sb.rebuild(cx.model, cx.session);
-    if let Some(id) = id {
-        let refresh_tx = refresh_tx.clone();
-        let waker = cx.waker.clone();
-        tokio::task::spawn_blocking(move || {
-            // best-effort beyond the warn: a silent failure means the
-            // terminal RESURRECTS on restart after the toast said it closed.
-            match thegn_core::db::Db::open() {
-                Ok(db) => {
-                    if let Err(e) = db.del_terminal(id) {
-                        tracing::warn!(target: "thegn::sidebar", error = %e, "terminal close not persisted");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "thegn::sidebar", error = %e, "terminal close not persisted: DB unavailable");
-                }
-            }
-            if refresh_tx.send(RefreshKind::Model).is_ok() {
-                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-            }
-        });
-    }
-    // Honest status: only claim a close when something actually closed —
-    // reporting success for an already-gone name hides real bugs.
-    cx.model.status = if had_live || had_row {
-        format!("Closed terminal \"{name}\"")
-    } else {
-        format!("No terminal named \"{name}\"")
-    };
 }

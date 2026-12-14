@@ -369,7 +369,7 @@ impl SidebarState {
                     .collect();
                 for key in stored
                     .iter()
-                    .filter(|key| !ordered.iter().any(|pin| *pin == *key))
+                    .filter(|key| !ordered.contains(key))
                 {
                     db.del_ui_state(SIDEBAR_SCOPE, &format!("pin:{key}"))?;
                 }

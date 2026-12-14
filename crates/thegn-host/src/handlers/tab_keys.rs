@@ -147,21 +147,6 @@ impl TabScopedState<'_> {
         .on_tab_closed(group, closed);
     }
 
-    /// Drop every group-name key after its whole group is removed.
-    pub(crate) fn on_named_group_closed(&mut self, group: &str) {
-        NamedTabScopedState {
-            loading_state: &mut *self.loading_state,
-            loading_remote: &mut *self.loading_remote,
-            loading_retired: &mut *self.loading_retired,
-            materialize_inflight: &mut *self.materialize_inflight,
-            materialize_failed: &mut *self.materialize_failed,
-            prewarm_inflight: &mut *self.prewarm_inflight,
-            prewarm_failed: &mut *self.prewarm_failed,
-            halt_dismissed: &mut *self.halt_dismissed,
-            creating_tabs: &mut *self.creating_tabs,
-        }
-        .on_group_closed(group);
-    }
 }
 
 /// Group-name-keyed loop state for PTY exits in a parked workspace.

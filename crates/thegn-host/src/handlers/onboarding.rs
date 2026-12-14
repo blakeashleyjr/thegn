@@ -686,9 +686,8 @@ fn spawn_wizard_writes(
         let n = writes.len();
         let mut errs = Vec::new();
         for op in writes {
-            match apply_wizard_write(&path, op) {
-                Err(error) => errs.push(error.to_string()),
-                Ok(()) => {}
+            if let Err(error) = apply_wizard_write(&path, op) {
+                errs.push(error.to_string());
             }
         }
         let (message, priority) = if errs.is_empty() {
