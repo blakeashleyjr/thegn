@@ -94,21 +94,21 @@ impl DiscordPublisher {
     async fn publish_inner(&self, notification: &RenderedNotification) -> Result<(), PushError> {
         let mut last = PushError::Other("no attempt made".into());
         for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                self.retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match self.post_once(notification).await {
                 Ok(()) => return Ok(()),
                 Err(error @ PushError::Transient(_)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
-                        self.retries
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                     }
                 }
                 Err(error @ PushError::RateLimited(delay)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
-                        self.retries
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(delay).await;
                     }
                 }

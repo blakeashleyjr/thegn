@@ -1378,8 +1378,11 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 format!("Terminal \"{}\" exited", exit.name)
             };
         } else if exit.tab_closed {
-            rekey_named_tab_state(
-                ctx.panes,
+            // Parked terminal names can collide with a live group name in a
+            // different workspace. These trackers are keyed only by group
+            // name/tab, so shifting spawn progress here could retire the live
+            // group's card. The parked terminal has no live spawn trackers.
+            rekey_named_loading_state(
                 ctx.loading_state,
                 ctx.loading_remote,
                 ctx.loading_retired,
@@ -1989,10 +1992,20 @@ fn rekey_named_tab_state(
     group: &str,
     ti: usize,
 ) {
+    rekey_named_loading_state(loading_state, loading_remote, loading_retired, group, ti);
+    panes.on_tab_closed(group, ti);
+}
+
+fn rekey_named_loading_state(
+    loading_state: &mut crate::loading::track::LoadingTracker,
+    loading_remote: &mut HashMap<(String, usize), bool>,
+    loading_retired: &mut HashSet<(String, usize)>,
+    group: &str,
+    ti: usize,
+) {
     loading_state.on_tab_closed(group, ti);
     crate::handlers::tab_keys::shift_named_map(loading_remote, group, ti);
     crate::handlers::tab_keys::shift_named_set(loading_retired, group, ti);
-    panes.on_tab_closed(group, ti);
 }
 
 /// Detach an exited terminal's dead tab from the live `session` + (optionally)
@@ -3216,11 +3229,15 @@ mod tests {
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
         let mut panes = Panes::new(tx);
         let now = std::time::Instant::now();
-        for (group, tab) in [("term", 0), ("term", 1), ("term", 2), ("other", 2)] {
-            panes.spawn_pending.insert(
-                (group.into(), tab, 7),
-                crate::spawn_progress::SpawnProgress::kicked(now),
-            );
+        for (group, tab, reason) in [
+            ("term", 0, "tab zero"),
+            ("term", 1, "exiting tab"),
+            ("term", 2, "surviving tab"),
+            ("other", 2, "other group"),
+        ] {
+            let mut progress = crate::spawn_progress::SpawnProgress::kicked(now);
+            progress.fail(reason, now);
+            panes.spawn_pending.insert((group.into(), tab, 7), progress);
         }
         let mut loading_state = crate::loading::track::LoadingTracker::default();
         let mut loading_remote = HashMap::new();
@@ -3244,6 +3261,17 @@ mod tests {
                 ("term".to_string(), 0, 7),
                 ("term".to_string(), 1, 7),
             ]
+        );
+        let survivor = panes
+            .spawn_pending
+            .get(&("term".to_string(), 1, 7))
+            .expect("renumbered tab tracker");
+        assert!(format!("{survivor:?}").contains("surviving tab"));
+        assert!(
+            !panes
+                .spawn_pending
+                .values()
+                .any(|progress| format!("{progress:?}").contains("exiting tab"))
         );
     }
 }

@@ -475,7 +475,27 @@ mod tests {
     }
 
     #[test]
-    fn sink_whose_provider_fails_to_build_dead_letters_instead_of_vanishing() {
+    fn unbuildable_sink_emits_one_dead_letter_through_install_and_notify_path() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use thegn_core::config::NotificationsConfig;
+        use thegn_core::notification::Priority;
+        use thegn_core::notification_route::{RouteDecision, SoundEmit};
+
+        #[derive(Clone, Default)]
+        struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogCapture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
         let cfg = PushConfig {
             sinks: vec![PushSinkConfig {
                 name: "oncall".into(),
@@ -485,15 +505,50 @@ mod tests {
             }],
             ..PushConfig::default()
         };
-        let (providers, rows) = providers_for(&cfg);
-        assert!(providers.is_empty(), "unresolved secret yields no provider");
-        assert_eq!(rows, vec![("oncall".to_string(), "slack".to_string())]);
-        let snapshot = DeliverySnapshot::default();
-        snapshot.configure(rows.clone());
-        let router = spawn_workers(providers, &rows, &snapshot)
-            .expect("a configured sink installs a route even without a provider");
-        assert_eq!(router.try_send(job("oncall")), RouteOutcome::DeadLetter);
-        assert_eq!(router.try_send(job("unrouted")), RouteOutcome::Unknown);
+        let notifications = NotificationsConfig {
+            push: cfg,
+            ..NotificationsConfig::default()
+        };
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let state = crate::notify::NotifyState::new(notifications.clone(), String::new(), waker);
+
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            crate::run::install_push_workers(&state, notifications);
+        });
+        state.emit_push(
+            &RouteDecision {
+                record: true,
+                effective_priority: Priority::Alert,
+                desktop: false,
+                toast: false,
+                push_sinks: vec!["oncall".into()],
+                sound: Some(SoundEmit::Bell),
+            },
+            "test_failed",
+            "source",
+            "title",
+            "body",
+            "",
+        );
+
+        let sink = row(&state.delivery_snapshot(), "oncall");
+        assert_eq!(sink.dead_letters, 1);
+        assert_eq!(sink.queued, 0);
+        assert_eq!(sink.name, "oncall");
+        let output = String::from_utf8(capture.0.lock().unwrap().clone()).expect("log output");
+        assert!(output.contains("sink=oncall"), "{output}");
+        assert!(
+            !output.contains("THEGN_TEST_THE3516_UNSET_PUSH_URL"),
+            "{output}"
+        );
     }
 
     #[test]

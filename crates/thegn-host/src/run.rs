@@ -264,7 +264,7 @@ fn keybind_conflict_summary(actions: &[thegn_core::keymap::Resolved]) -> Option<
 /// Rebuild the bounded push worker set from the effective notification config.
 /// Provider construction happens before the route sender is swapped, so a
 /// reload never leaves a half-built map visible to an emitting producer.
-fn install_push_workers(
+pub(crate) fn install_push_workers(
     notify_state: &crate::notify::NotifyState,
     notifications: thegn_core::config::NotificationsConfig,
 ) {

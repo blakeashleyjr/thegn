@@ -355,6 +355,12 @@ unbounded backlog.
 - **THEN** the retries counter grows only by the provider's re-attempts, and a
   worker that cannot start counts each queued message as a dead letter
 
+#### Scenario: Worker runtime cannot start
+
+- **WHEN** a sink worker cannot build its runtime after accepting queued jobs
+- **THEN** it logs the runtime failure and counts every drained job as a dead
+  letter
+
 ### Requirement: Provider probes do not send messages
 
 Sink probes SHALL report provider capability, configuration/secret-resolution

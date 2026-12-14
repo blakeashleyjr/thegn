@@ -83,21 +83,21 @@ impl WebhookPublisher {
     async fn publish_inner(&self, notification: &RenderedNotification) -> Result<(), PushError> {
         let mut last = PushError::Other("no attempt made".into());
         for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                self.retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match self.post_once(notification).await {
                 Ok(()) => return Ok(()),
                 Err(error @ PushError::Transient(_)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
-                        self.retries
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                     }
                 }
                 Err(error @ PushError::RateLimited(delay)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
-                        self.retries
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(delay).await;
                     }
                 }
@@ -198,14 +198,24 @@ mod tests {
 
     #[tokio::test]
     async fn retries_made_counts_only_real_reattempts() {
-        // A closed loopback port refuses instantly: a transient failure the
-        // provider re-attempts twice before giving up (3 attempts total).
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .expect("loopback port");
-        let publisher =
-            WebhookPublisher::from_url(&format!("http://127.0.0.1:{port}/hook")).expect("url");
+        use std::io::{Read, Write};
+
+        // Keep the port bound for the whole test and serve each scripted 500.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = std::thread::spawn(move || {
+            for _ in 0..MAX_ATTEMPTS {
+                let (mut stream, _) = listener.accept().expect("retry request");
+                let mut request = [0_u8; 4096];
+                stream.read(&mut request).expect("request bytes");
+                stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .expect("scripted response");
+            }
+        });
+        let publisher = WebhookPublisher::from_url(&format!("http://{address}/hook")).expect("url");
         assert_eq!(publisher.retries_made(), 0);
         let error = publisher
             .publish_rendered(&rendered())
@@ -213,5 +223,6 @@ mod tests {
             .expect_err("closed port cannot accept");
         assert!(matches!(error, PushError::Transient(_)), "{error}");
         assert_eq!(publisher.retries_made(), u64::from(MAX_ATTEMPTS - 1));
+        assert!(server.join().is_ok(), "server observed each retry attempt");
     }
 }

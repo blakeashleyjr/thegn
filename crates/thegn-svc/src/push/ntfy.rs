@@ -99,14 +99,16 @@ impl PushProvider for NtfyPublisher {
         Box::pin(async move {
             let mut last = PushError::Other("no attempt made".into());
             for attempt in 0..MAX_ATTEMPTS {
+                if attempt > 0 {
+                    self.retries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 match self.post_once(msg).await {
                     Ok(()) => return Ok(()),
                     // Only transient failures are worth retrying; auth/4xx are final.
                     Err(e @ PushError::Transient(_)) => {
                         last = e;
                         if attempt + 1 < MAX_ATTEMPTS {
-                            self.retries
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                         }
                     }
