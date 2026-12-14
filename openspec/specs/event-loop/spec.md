@@ -113,6 +113,12 @@ Blocking I/O — git, DB, or subprocess calls — SHALL NOT run on the event loo
   condition
 - **AND** a late report cannot replace a newer provider recovery report
 
+#### Scenario: Onboarding writes do not block input handling
+
+- **WHEN** a wizard key produces config, keychain, or agent-settings writes
+- **THEN** the write batch runs on a blocking worker and reports success or
+  failure through the refresh channel and TerminalWaker
+
 ### Requirement: The poll-timeout decision is pure and gated
 
 The loop's `poll_input` timeout SHALL be computed by a pure function `idle_poll::poll_timeout(defer, dirty, pending_input, budget_exhausted)` with unit tests pinning `None` for an idle loop and the short batching timeout only while work is in hand, and `just lint` SHALL assert the loop has exactly one `poll_input` call site that consumes it (besides the sanctioned zero-timeout drains).

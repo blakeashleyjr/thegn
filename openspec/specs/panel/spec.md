@@ -338,3 +338,25 @@ width and persisting nothing; Esc never half-applies.
 - **WHEN** the user presses `Esc` after dragging the separator to a new width
 - **THEN** the panel returns to the width it had at the press and nothing is
   persisted
+
+### Requirement: Filtered Changes hits follow the emitting renderer
+
+With a live Files filter, the accordion SHALL emit source indices for file hits,
+and the Git frame SHALL emit filtered display indices. Click dispatch SHALL
+resolve the source row and display cursor from the active renderer before
+changing layout. The semantic footer SHALL use the total Changes row count as
+its hit index, and entity hits SHALL continue sequentially after the footer.
+Submodule checks and file actions SHALL use source identity; cursor tint and
+scrolling SHALL use display identity.
+
+#### Scenario: Click a filtered Git frame row after an earlier source row
+
+- **WHEN** the Git frame shows filtered source rows `[1, 2]` and the user clicks
+  display row `1`
+- **THEN** activation targets source row `2` and stores cursor display row `1`
+
+#### Scenario: Click the semantic footer in a filtered merge
+
+- **WHEN** a filtered Changes view includes local and incoming rows and the user
+  clicks the semantic footer
+- **THEN** the footer hit remains distinct from every file and entity hit

@@ -23,29 +23,20 @@ pub(crate) struct EntityOpenCtx<'a> {
 }
 
 /// Drill into the entity at hit index `i` of the expanded semantic breakdown:
-/// resolve its `(path, line)` via [`thegn_core::semantic::EntitySummary::entity_targets`]
+/// resolve its `(path, line)` via `EntitySummary::entity_targets`
 /// (which mirrors the renderer's row order one-for-one) and open the file in the
 /// editor at that line, exactly like a failing-test jump. `visible_files` is
-/// [`crate::panel::visible_change_files`] for the current view — file rows own
+/// `visible_change_files` for the current view — file rows own
 /// `0..visible_files`, the footer owns `visible_files`, entity rows start one
-/// past it. Indices at or below the footer are ignored. Returns whether it
-/// opened an editor.
+/// past it. Indices at or below the footer are ignored. Returns whether the
+/// hit resolved to an entity target and an editor launch was requested; it does
+/// not report pane placement or detached-process success.
 pub(crate) fn open_entity_at(i: usize, visible_files: usize, ctx: EntityOpenCtx<'_>) -> bool {
-    let base = visible_files + 1;
-    if i < base {
-        return false;
-    }
-    let Some((path, line)) = ctx
-        .model
-        .panel
-        .entities
-        .as_ref()
-        .and_then(|e| e.entity_targets().into_iter().nth(i - base))
-    else {
+    let Some((path, line)) = entity_target_at(&ctx.model.panel, i, visible_files) else {
         return false;
     };
     let cwd = crate::run::active_cwd(ctx.session);
-    if crate::panel_util::open_editor(
+    let pane_placement = crate::panel_util::open_editor(
         ctx.session,
         ctx.panes,
         ctx.cfg,
@@ -54,12 +45,25 @@ pub(crate) fn open_entity_at(i: usize, visible_files: usize, ctx: EntityOpenCtx<
         cwd.as_deref(),
         ctx.center,
         None,
-    ) {
+    );
+    if pane_placement {
         ctx.focus.zone = Zone::Center;
     }
     crate::run::refresh_tab_model(ctx.model, ctx.session, ctx.sb);
     *ctx.need_relayout = true;
     true
+}
+
+fn entity_target_at(
+    panel: &crate::panel::PanelData,
+    hit: usize,
+    visible_files: usize,
+) -> Option<(String, u32)> {
+    let base = visible_files + 1;
+    if hit < base {
+        return None;
+    }
+    panel.entities.as_ref()?.entity_targets().into_iter().nth(hit - base)
 }
 
 /// Everything the Changes-section Enter/activation path touches, bundled so the
@@ -95,7 +99,7 @@ fn files_filter_live(panel_ui: &crate::panel::PanelUi) -> bool {
 
 /// Map a panel cursor to a SOURCE index into `model.panel.changes`. Under a
 /// live filter the cursor is a display position; otherwise it is the index.
-fn source_index(
+pub(crate) fn source_index(
     panel_ui: &crate::panel::PanelUi,
     model: &FrameModel,
     cursor: usize,
@@ -110,6 +114,42 @@ fn source_index(
         .copied()
     } else {
         Some(cursor)
+    }
+}
+
+/// Resolve a Changes hit into `(source, display)` indices according to the
+/// renderer that emitted it. The accordion uses source indices; the Git frame
+/// uses filtered display positions.
+pub(crate) fn resolve_change_hit(
+    panel_ui: &crate::panel::PanelUi,
+    model: &FrameModel,
+    hit: usize,
+    git_frame: bool,
+) -> Option<(usize, usize)> {
+    if git_frame {
+        Some((source_index(panel_ui, model, hit)?, hit))
+    } else {
+        Some((hit, display_index(panel_ui, model, hit)?))
+    }
+}
+
+/// Map a clicked SOURCE index into the cursor's display space. Filtered Changes
+/// rows preserve source hit indices while the keyboard cursor counts matches.
+pub(crate) fn display_index(
+    panel_ui: &crate::panel::PanelUi,
+    model: &FrameModel,
+    source: usize,
+) -> Option<usize> {
+    if files_filter_live(panel_ui) {
+        crate::panel::gitui::display_map(
+            &panel_ui.git,
+            crate::panel::gitui::GitView::Files,
+            &model.panel,
+        )
+        .iter()
+        .position(|&index| index == source)
+    } else {
+        Some(source)
     }
 }
 
@@ -432,7 +472,7 @@ pub(crate) fn start_selected_preview(
     }
 }
 
-/// Monotonic counters for one [`PreviewOwners`] table (THE-390 item 8).
+/// Monotonic counters for one `PreviewOwners` table (THE-390 item 8).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreviewStats {
     pub started: u64,
@@ -668,9 +708,9 @@ fn submodule_loc(
 mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
-        conflict_path_at, files_filter_live, follow_change_cursor_target,
-        preview_completion_is_current, preview_job_key, preview_key, selected_preview_target,
-        source_index,
+        apply_entity_editor_result, conflict_path_at, display_index, files_filter_live,
+        follow_change_cursor_target, preview_completion_is_current, preview_job_key, preview_key,
+        selected_preview_target, source_index,
     };
 
     #[test]
@@ -1027,9 +1067,55 @@ mod tests {
         ui.cursor = pos;
         assert_eq!(follow_change_cursor_target(&ui, &model), Some(Some(2)));
         assert_eq!(source_index(&ui, &model, pos), Some(2));
+        assert_eq!(display_index(&ui, &model, 2), Some(pos));
         // Already selected on the source index: no re-toggle.
         ui.chg_sel = Some(2);
         assert_eq!(follow_change_cursor_target(&ui, &model), None);
+    }
+
+    #[test]
+    fn filtered_change_hit_resolves_from_each_renderers_index_space() {
+        let (ui, mut model) = filter_fixture(
+            "main",
+            &["src/lib.rs", "src/main.rs", "docs/main.md"],
+        );
+        model.panel.changes[2].submodule = Some(crate::panel::SubmoduleChange {
+            diff: thegn_core::submodule::SubmoduleDiff {
+                path: "docs/main.md".into(),
+                old_sha: "old".into(),
+                new_sha: "new".into(),
+                kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+            },
+            state: None,
+            summary: None,
+        });
+        assert_eq!(resolve_change_hit(&ui, &model, 1, true), Some((2, 1)));
+        assert_eq!(resolve_change_hit(&ui, &model, 2, false), Some((2, 1)));
+        assert_eq!(resolve_change_hit(&ui, &model, 0, false), None);
+        let (source, _) = resolve_change_hit(&ui, &model, 1, true).unwrap();
+        assert!(model.panel.changes[source].submodule.is_some());
+    }
+
+    #[test]
+    fn entity_open_contract_reports_target_resolution() {
+        use thegn_core::semantic::{EntityChange, EntityKind, EntitySummary, Touch};
+
+        let panel = crate::panel::PanelData {
+            entities: Some(EntitySummary::new(vec![(
+                "src/a.rs".into(),
+                vec![EntityChange {
+                    kind: EntityKind::Function,
+                    name: "run".into(),
+                    added: 1,
+                    deleted: 0,
+                    touch: Touch::Added,
+                    start_line: 7,
+                }],
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(entity_target_at(&panel, 2, 1), Some(("src/a.rs".into(), 7)));
+        assert_eq!(entity_target_at(&panel, 1, 1), None);
     }
 
     #[test]
