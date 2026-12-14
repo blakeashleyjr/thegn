@@ -112,7 +112,10 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertLess(identity_index, key_index)
                 self.assertEqual("read", job.get("permissions", {}).get("actions"))
-                self.assertEqual("write", job.get("permissions", {}).get("contents"))
+                # GITHUB_TOKEN stays read-only: ledger writes use the dedicated
+                # RELEASE_LEDGER_TOKEN, gated by the verified ledger ruleset.
+                self.assertEqual("read", job.get("permissions", {}).get("contents"))
+                self.assertIn("Verify the active publication ledger ruleset", names[:key_index])
                 self.assertIn(".github/scripts/verify-release-publication-identity.sh", step_script)
                 for required in (
                     "actions/runs/$run_id",
@@ -1216,7 +1219,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         "import os, pathlib, subprocess, sys\n"
                         "real = os.environ['REAL_GIT']\n"
                         "args = sys.argv[1:]\n"
-                        "if 'push' in args and f\"refs/heads/{os.environ['TARGET_BRANCH']}\" in args:\n"
+                        "if 'push' in args and any(arg.endswith(f\":refs/heads/{os.environ['TARGET_BRANCH']}\") for arg in args):\n"
                         "    clone = pathlib.Path(os.environ['CONCURRENT_CLONE'])\n"
                         "    subprocess.run([real, '-c', 'commit.gpgsign=false', 'clone', os.environ['BARE_REPO'], str(clone)], check=True)\n"
                         "    subprocess.run([real, '-c', 'commit.gpgsign=false', '-C', str(clone), 'config', 'user.name', 'Maintainer'], check=True)\n"

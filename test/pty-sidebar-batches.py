@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import os
 import pty
+import re
 import select
 import signal
 import sqlite3
@@ -122,7 +123,7 @@ RUN_DEADLINE = None
 
 class PtyApp:
     def __init__(self, binary, cwd):
-        self.master, self.pid = pty.fork()
+        self.pid, self.master = pty.fork()
         if self.pid == 0:
             os.chdir(cwd)
             os.environ.update(TERM="xterm-256color", THEGN_LOG="error")
@@ -179,7 +180,7 @@ class PtyApp:
 
     def click_label(self, label):
         for row, line in enumerate(self.screen.lines()):
-            if label in line:
+            if has(line, label):
                 # Sidebar batch rows start inside the left pane; hit testing is
                 # row based once the pointer is within that pane.
                 self.send(f"\x1b[<0;8;{row + 1}M\x1b[<0;8;{row + 1}m".encode())
@@ -188,7 +189,7 @@ class PtyApp:
 
     def assert_cursor(self, label):
         for line in self.screen.lines():
-            if label in line:
+            if has(line, label):
                 if not line or line[0] not in ("▐", "|"):
                     raise AssertionError(f"cursor bar is not on {label!r}: {line!r}")
                 return
@@ -213,6 +214,12 @@ class PtyApp:
         os.close(self.master)
 
 
+def has(line, label):
+    """Whether a painted line shows `label` as a word of its own: the version
+    string `v0.1.0-alpha.N` in the masthead must not count as an `alpha` row."""
+    return re.search(rf"(?<![\w.-]){re.escape(label)}(?![\w-])", line) is not None
+
+
 def visible(app, text):
     if text not in app.screen.text():
         raise AssertionError(f"expected {text!r} in frame:\n{app.screen.text()}")
@@ -225,13 +232,13 @@ def hidden(app, text):
 
 def rows_contain(screen, *labels):
     lines = screen.lines()
-    return all(any(label in line for line in lines) for label in labels)
+    return all(any(has(line, label) for line in lines) for label in labels)
 
 
 def wait_rows(app, labels, cursor, description):
     app.wait_frame(
         lambda screen: rows_contain(screen, *labels)
-        and any(cursor in line and line[:1] in ("▐", "|") for line in screen.lines()),
+        and any(has(line, cursor) and line[:1] in ("▐", "|") for line in screen.lines()),
         description,
     )
 
@@ -257,49 +264,58 @@ def run():
     try:
         app.wait_for("b159")
         app.wait_frame(
+            # Unfocused, the sidebar cursor tracks the active worktree (the
+            # main checkout, "home"); the click below moves it to b159.
             lambda screen: rows_contain(screen, "b159", "show 1 more")
-            and not rows_contain(screen, "alpha", "beta")
-            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            and not rows_contain(screen, "alpha") and not rows_contain(screen, "beta")
+            and not rows_contain(screen, "b158")
+            and any(has(line, "home") and line[:1] in ("▐", "|") for line in screen.lines()),
             "initial folded batch and seven-entry limit",
         )
         app.click_label("b159")
-        wait_rows(app, ("alpha", "beta", "show 1 more", "b158"), "b159", "expanded first batch")
+        wait_rows(app, ("alpha", "beta", "show 1 more"), "b159", "expanded first batch")
         lines = app.screen.lines()
-        alpha_row = next(i for i, line in enumerate(lines) if "alpha" in line)
-        beta_row = next(i for i, line in enumerate(lines) if "beta" in line)
-        show_row = next(i for i, line in enumerate(lines) if "show 1 more" in line)
-        b158_row = next(i for i, line in enumerate(lines) if "b158" in line)
-        if not alpha_row < beta_row < show_row < b158_row:
+        batch_row = next(i for i, line in enumerate(lines) if has(line, "b159"))
+        member_rows = sorted(
+            next(i for i, line in enumerate(lines) if has(line, label)) for label in ("alpha", "beta")
+        )
+        first_member, last_member = member_rows
+        show_row = next(i for i, line in enumerate(lines) if has(line, "show 1 more"))
+        # Members sit between their batch row and the show-more row; the second
+        # batch (b158) is the eighth entry, so it stays folded behind show-more.
+        if not batch_row < first_member < last_member < show_row:
+            raise AssertionError(f"expanded members are not grouped under b159: {lines!r}")
+        if any(has(line, "b158") for line in lines):
             raise AssertionError(f"second batch is not grouped behind show-more: {lines!r}")
         guide_col = next(
-            (i for i, char in enumerate(lines[alpha_row]) if char in ("│", "|")), None
+            (i for i, char in enumerate(lines[first_member]) if char in ("│", "|")), None
         )
         if guide_col is None or any(
             lines[row][guide_col:guide_col + 1] not in ("│", "|")
-            for row in range(alpha_row, beta_row + 1)
+            for row in range(first_member, last_member + 1)
         ):
             raise AssertionError(f"ancestor guide is not continuous across expanded members: {lines!r}")
         if not any(
-            lines[beta_row].find(char, guide_col + 1) >= 0
+            lines[last_member].find(char, guide_col + 1) >= 0
             for char in ("└", "\\", "+")
         ):
-            raise AssertionError(f"expanded batch closing corner is absent: {lines[beta_row]!r}")
+            raise AssertionError(f"expanded batch closing corner is absent: {lines[last_member]!r}")
 
         # The SGR click focuses and selects the batch; exercise Enter and both
         # cursor arrows against that painted row.
         app.send(b"\r")
         app.wait_frame(
-            lambda screen: not rows_contain(screen, "alpha", "beta")
+            lambda screen: not rows_contain(screen, "alpha") and not rows_contain(screen, "beta")
             and rows_contain(screen, "b159")
-            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            and any(has(line, "b159") and line[:1] in ("▐", "|") for line in screen.lines()),
             "Enter-folded frame",
         )
         app.send(b"\x1b[C")
         wait_rows(app, ("alpha", "beta"), "b159", "Right-expanded frame")
         app.send(b"\x1b[D")
         app.wait_frame(
-            lambda screen: not rows_contain(screen, "alpha", "beta")
-            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            lambda screen: not rows_contain(screen, "alpha") and not rows_contain(screen, "beta")
+            and any(has(line, "b159") and line[:1] in ("▐", "|") for line in screen.lines()),
             "Left-folded frame",
         )
         app.send(b"\x1b[C")
@@ -318,8 +334,8 @@ def run():
         wait_rows(app, ("alpha", "beta"), "home", "open state and restored selection")
         app.click_label("b159")
         app.wait_frame(
-            lambda screen: not rows_contain(screen, "alpha", "beta")
-            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            lambda screen: not rows_contain(screen, "alpha") and not rows_contain(screen, "beta")
+            and any(has(line, "b159") and line[:1] in ("▐", "|") for line in screen.lines()),
             "second-restart click-folded frame",
         )
     finally:
@@ -333,9 +349,9 @@ def run():
     try:
         app.wait_for("b159")
         app.wait_frame(
-            lambda screen: not rows_contain(screen, "alpha", "beta")
+            lambda screen: not rows_contain(screen, "alpha") and not rows_contain(screen, "beta")
             and rows_contain(screen, "show 1 more")
-            and any("home" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            and any(has(line, "home") and line[:1] in ("▐", "|") for line in screen.lines()),
             "folded state and restored selection",
         )
     finally:

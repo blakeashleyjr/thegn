@@ -242,6 +242,13 @@ pub(crate) fn on_left_press(
         return PressOut::Consumed;
     };
     sb.cursor = hit.visible_index;
+    // A press focuses the sidebar (the caller moves the focus zone, and the
+    // loop mirrors it into `sb.focused` before the next paint). Mark it here,
+    // after the hit test, so a toggle below that rebuilds the rows re-anchors
+    // the cursor on the clicked row; an unfocused rebuild would snap it back
+    // to the active worktree. `model.sidebar_focused` (the painted geometry)
+    // is untouched until the next `sync`.
+    sb.focused = true;
 
     // The "show more" / "show fewer" row is a button: any click flips it
     // (it carries no caret, mark, drag or activation of its own).
@@ -2607,6 +2614,77 @@ mod tests {
         );
         assert!(matches!(out, PressOut::Consumed));
         assert!(sb.view.batch_open.contains("batch:app/b158"));
+    }
+
+    /// Clicking a batch row while the center pane has focus opens the batch
+    /// AND leaves the cursor on it; the toggle's rebuild must not snap the
+    /// cursor back to the active worktree as an unfocused rebuild does.
+    #[test]
+    fn a_click_on_an_unfocused_sidebar_keeps_the_cursor_on_the_batch() {
+        use crate::session::{GroupKind, Session, WorktreeGroup};
+        let _state = crate::testenv::IsolatedState::new();
+        let mut worktrees = vec![WorktreeGroup::new(
+            "app/main".to_string(),
+            GroupKind::Home,
+            "/tmp/app-main".to_string(),
+        )];
+        for n in ["a", "b"] {
+            worktrees.push(WorktreeGroup::new(
+                format!("app/b158-{n}"),
+                GroupKind::Branch,
+                format!("/tmp/app-b158-{n}"),
+            ));
+        }
+        let session = Session {
+            id: "s1".into(),
+            worktrees,
+            active: 0,
+        };
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        model.sidebar_workspaces = vec![("app".into(), "app".into(), "repo".into(), String::new())];
+        let mut sb = SidebarState::default();
+        sb.view.display.batch_group_min = 2;
+        sb.rebuild(&mut model, &session);
+        let batch_idx = |model: &crate::chrome::FrameModel| {
+            model
+                .sidebar_rows
+                .iter()
+                .filter(|r| r.visible)
+                .position(|r| r.kind == RowKind::BatchGroup)
+                .expect("a visible batch row")
+        };
+        let active = crate::run::visible_index_of_active(&model);
+        assert_ne!(sb.cursor, batch_idx(&model));
+        assert_eq!(sb.cursor, active, "unfocused cursor tracks the active row");
+
+        let rect = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 30,
+            rows: 20,
+        };
+        let pin = model
+            .sidebar_rows
+            .iter()
+            .find(|r| r.kind == RowKind::BatchGroup)
+            .map(|r| r.pin_key.clone())
+            .unwrap();
+        let y = y_of(&model, rect, &pin);
+        let out = on_left_press(
+            &mut MouseUi::default(),
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            8,
+            y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(out, PressOut::Consumed));
+        assert!(sb.view.batch_open.contains(&pin));
+        assert_eq!(sb.cursor, batch_idx(&model), "cursor stays on the batch");
+        assert_eq!(model.sidebar_selected, sb.cursor);
     }
 
     #[test]

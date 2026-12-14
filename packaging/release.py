@@ -2505,7 +2505,18 @@ def _publication_ledger_cas(
                 )
                 return ledger
             except ReleaseError as error:
-                if "stale info" not in str(error) and "failed to update ref" not in str(error):
+                # Lost CAS races are retried from a fresh read: a stale lease,
+                # a concurrent update, or a concurrent first creation of the ref
+                # (the server reports "reference already exists" when the ref
+                # appeared between advertisement and update).
+                if not any(
+                    reason in str(error)
+                    for reason in (
+                        "stale info",
+                        "failed to update ref",
+                        "reference already exists",
+                    )
+                ):
                     raise
     raise ReleaseError("publication ledger compare-and-swap did not converge after 20 attempts")
 

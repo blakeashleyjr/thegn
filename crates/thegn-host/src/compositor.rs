@@ -268,7 +268,7 @@ pub fn compose_damaged_pane(
                 x: Position::Absolute(rect.x + left),
                 y: Position::Absolute(rect.y + row),
             });
-            let end = right.min(rect.cols.saturating_sub(1));
+            let end = right.min(rect.cols.saturating_sub(1)).min(left + width - 1);
             let mut col = left;
             while col <= end {
                 let Some(c) = snap.cells.get(offset + col - left).copied() else {
@@ -771,6 +771,47 @@ mod tests {
         assert_eq!(painted, vec![1]);
         let text = surface.screen_chars_to_string();
         assert_eq!(text.lines().nth(1), Some("xyz "), "got: {text:?}");
+    }
+
+    /// A damage span whose right edge is the grid width (one past the last
+    /// column) crashed the host with an index out of bounds while packing
+    /// (`emulator.rs`, len 121 index 121). The span is clamped to the grid:
+    /// the emulator packs, and the compositor paints, only up to the last
+    /// column, and the next row's cells are not read into this one.
+    #[test]
+    fn a_damage_span_past_the_last_column_is_clamped_to_the_grid() {
+        let emu = FixedDamage {
+            rows: 2,
+            cols: 3,
+            damaged_rows: vec![(0, 1, 3), (1, 0, 2)],
+            cells: "bcxyz",
+        };
+        let mut surface = Surface::new(5, 2);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 5,
+            rows: 2,
+        };
+        let painted = compose_damaged_pane(&mut surface, &emu, rect);
+        assert_eq!(painted, vec![0, 1]);
+        let text = surface.screen_chars_to_string();
+        assert_eq!(text.lines().next(), Some(" bc  "), "got: {text:?}");
+        assert_eq!(text.lines().nth(1), Some("xyz  "), "got: {text:?}");
+    }
+
+    /// `damaged_row_width`, which the emulator's packing loop also uses, clamps a
+    /// span to the grid and drops one that starts past it.
+    #[test]
+    fn damaged_row_width_clamps_to_the_grid() {
+        let snap = crate::emulator::GridSnapshot {
+            rows: 1,
+            cols: 3,
+            ..Default::default()
+        };
+        assert_eq!(snap.damaged_row_width((0, 0, 3)), 3);
+        assert_eq!(snap.damaged_row_width((0, 2, 9)), 1);
+        assert_eq!(snap.damaged_row_width((0, 3, 9)), 0);
     }
 
     #[test]
