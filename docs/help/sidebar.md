@@ -123,7 +123,9 @@ easy to identify. Remote worktrees are not judged by a local path check.
   the `WORKSPACES` header, which you can also **click** to open this menu.
   The header drops the word rather than clipping it in a narrow column.
 - `Space` — mark rows for bulk actions (marks clear when you click or type
-  into a pane); `Shift-↑↓` — reorder manually
+  into a pane). Bulk close/delete acts on live worktrees; skipped project and
+  dormant worktree marks explain how to open or choose targets. `Shift-↑↓` —
+  reorder manually
 
 ## Reorder
 
