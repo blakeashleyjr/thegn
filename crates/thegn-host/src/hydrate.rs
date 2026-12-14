@@ -773,7 +773,17 @@ pub(crate) fn prune_stale_worktree_groups(
     let mut git_cache = std::collections::HashMap::new();
     // One read, two views: the remote exemption set and the `path → repo_root`
     // map the git probe needs (`WorktreeGroup` carries no repo root of its own).
-    let rows = db.worktrees().unwrap_or_default();
+    let rows = match db.worktrees() {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::hydrate",
+                %error,
+                "worktree registry read failed; skipping stale-session pruning"
+            );
+            return 0;
+        }
+    };
     let remote: std::collections::HashSet<String> = rows
         .iter()
         .filter(|w| {

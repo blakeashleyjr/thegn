@@ -578,7 +578,7 @@ impl WorkspaceStore for Db {
                     .unwrap_or_else(|| "repo".into()),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Swap the persisted sort positions of two workspaces (by repo_path). The
@@ -895,14 +895,14 @@ impl WorkspaceStore for Db {
         // COALESCE the NOT-NULL-in-Rust columns: `set_worktree_env` can insert a
         // minimal row (only `worktree` + `env_name`) before the worktree is first
         // opened, leaving branch/agent/created_at/repo_path/tab_name NULL. Without
-        // the COALESCE, `r.get::<_, String/i64>` errors on those NULLs and the row
-        // is silently dropped by `filter_map(|r| r.ok())` — losing the env pin and
-        // any row `put_worktree` hasn't fully healed yet.
+        // the COALESCE, `r.get::<_, String/i64>` errors on those NULLs. Preserve
+        // any remaining decode or SQLite step error rather than presenting a
+        // partial registry as complete.
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {WORKTREE_RECORD_COLUMNS} FROM worktrees ORDER BY position, created_at, worktree"
         ))?;
         let rows = stmt.query_map([], decode_worktree_record)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn worktree_record(&self, worktree: &str) -> Result<Option<WorktreeRow>> {
@@ -2140,8 +2140,8 @@ mod tests {
         assert!(store.worktree_record("private/remote").is_err());
         assert!(store.worktree_record("private/missing").unwrap().is_none());
         assert!(
-            store.worktrees().unwrap().is_empty(),
-            "legacy list remains lossy"
+            store.worktrees().is_err(),
+            "list propagates row decode errors"
         );
     }
 
@@ -2151,6 +2151,25 @@ mod tests {
         let store: &dyn WorkspaceStore = &db;
         db.conn().execute_batch("DROP TABLE worktrees").unwrap();
         assert!(store.worktree_record("private/missing").is_err());
+    }
+
+    #[test]
+    fn workspace_list_propagates_row_decode_errors() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspaces SET repo_path=CAST(X'80' AS BLOB) WHERE repo_path='/repo'",
+                [],
+            )
+            .unwrap();
+
+        assert!(
+            db.workspaces().is_err(),
+            "a malformed workspace row must not produce a partial live-root set"
+        );
     }
 
     #[test]

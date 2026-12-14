@@ -9,7 +9,7 @@
 //! module is the disk scan's twin: same planner, same lane, same guards.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use termwiz::terminal::TerminalWaker;
@@ -21,6 +21,54 @@ use thegn_core::store::CacheStore;
 use super::LOG;
 
 static INFLIGHT: AtomicBool = AtomicBool::new(false);
+static WATCH_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn select_trigger(
+    watch: bool,
+    active: Option<&str>,
+    gate: &super::DueGate,
+    pending: &Mutex<Vec<String>>,
+) -> (RoundTrigger, Option<String>) {
+    let mut pending = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if watch && let Some(active) = active {
+        if !pending.iter().any(|path| path == active) {
+            pending.push(active.to_owned());
+        }
+    }
+    if !pending.is_empty() {
+        (RoundTrigger::Watch, Some(pending.remove(0)))
+    } else if gate.take_kick() {
+        (RoundTrigger::Kick, None)
+    } else {
+        (RoundTrigger::Pump, None)
+    }
+}
+
+fn restore_refused_trigger(
+    trigger: RoundTrigger,
+    admission: crate::sched::Admission,
+    gate: &super::DueGate,
+    pending: &Mutex<Vec<String>>,
+    watch_path: Option<&str>,
+) {
+    if admission == crate::sched::Admission::Admitted {
+        return;
+    }
+    if trigger == RoundTrigger::Kick {
+        gate.kick();
+    } else if trigger == RoundTrigger::Watch
+        && let Some(path) = watch_path
+    {
+        let mut pending = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.iter().any(|queued| queued == path) {
+            pending.push(path.to_owned());
+        }
+    }
+}
 
 /// Background per-worktree LOC count. Initial kicks examine every path once;
 /// later counts are driven by the active filesystem watcher or a new path.
@@ -47,31 +95,41 @@ pub(crate) fn spawn_scan_with_generation(
 ) {
     let now = thegn_core::util::now();
     let fp = loc_fingerprint(&cfg);
+    let gate_revision = super::LOC_GATE.revision();
     // A pump coalesced with a watch event is a Watch round; the gate stays
     // open, so the next pump still sweeps. Kick versus Pump is told apart by
     // the gate's kick latch, never by a new `RefreshKind` variant.
-    let trigger = if watch {
-        RoundTrigger::Watch
-    } else if super::LOC_GATE.take_kick() {
-        RoundTrigger::Kick
-    } else {
-        RoundTrigger::Pump
-    };
+    let active = super::active_key(active.as_deref());
+    let (trigger, watch_path) = select_trigger(
+        watch,
+        active.as_deref(),
+        &super::LOC_GATE,
+        &WATCH_PENDING,
+    );
     if !super::LOC_GATE.admit(now, fp, trigger) {
         return;
     }
     if trigger == RoundTrigger::Watch
-        && let Some(active) = super::active_key(active.as_deref())
+        && let Some(active) = watch_path.as_deref()
     {
         let memo = ACTIVE_COUNTED
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if watch_recently_counted(memo.as_ref(), &active, now, watch_window_secs(&cfg)) {
+        if watch_recently_counted(&memo, active, now, watch_window_secs(&cfg)) {
+            restore_refused_trigger(
+                trigger,
+                crate::sched::Admission::Saturated,
+                &super::LOC_GATE,
+                &WATCH_PENDING,
+                Some(active),
+            );
             return;
         }
     }
 
-    crate::sched::report_replaceable(super::LOC_LANE.submit(Box::new(move || {
+    let retry_watch_path = watch_path.clone();
+    let admission = super::LOC_LANE.submit(Box::new(move || {
         let Some(_round) = super::begin(&INFLIGHT, "loc") else {
             return;
         };
@@ -90,9 +148,12 @@ pub(crate) fn spawn_scan_with_generation(
         }
 
         let stamps = db.all_loc_cache_stamps().unwrap_or_default();
-        let active = super::active_key(active.as_deref());
+        let active = watch_path.clone().or_else(|| active.clone());
         let now = thegn_core::util::now();
-        let mut targets = super::targets(&db, &stamps, active.as_deref());
+        let Ok(mut targets) = super::targets(&db, &stamps, active.as_deref()) else {
+            tracing::warn!(target: LOG, scan = "loc", "worktree registry read failed; skipping round");
+            return;
+        };
         // A background row examined and found unchanged was not re-counted,
         // so its DB stamp is old; the process memo says when it was last
         // looked at. On a lifecycle kick the active row is reconsidered, while
@@ -110,8 +171,8 @@ pub(crate) fn spawn_scan_with_generation(
             }
         }
         drop(memo);
-        if watch {
-            expire_watched(&mut targets, now, cfg.watch_invalidate_secs);
+        if trigger == RoundTrigger::Watch {
+            expire_watched(&mut targets, watch_path.as_deref(), now, cfg.watch_invalidate_secs);
         }
         let params = loc_params(&cfg);
         let shape = scan_sched::lane_shape(targets.len(), &params);
@@ -144,7 +205,7 @@ pub(crate) fn spawn_scan_with_generation(
             let path = std::path::Path::new(path_s);
             let is_active = active.as_deref() == Some(path_s.as_str());
             let db_stamp = stamps.get(path_s.as_str()).copied();
-            if !needs_walk(db_stamp, watch && is_active, || {
+            if !needs_walk(db_stamp, watch_path.as_deref() == Some(path_s.as_str()), || {
                 thegn_core::disk::git_state_unchanged_since(path, db_stamp.unwrap_or(0))
             }) {
                 remember_examined(path_s, now);
@@ -169,10 +230,11 @@ pub(crate) fn spawn_scan_with_generation(
                 counted += 1;
             }
             if is_active {
-                *ACTIVE_COUNTED
+                ACTIVE_COUNTED
+                    .get_or_init(|| Mutex::new(HashMap::new()))
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((path_s.clone(), now));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(path_s.clone(), now);
             } else {
                 // Also covers an incomplete or empty walk: it is retried on
                 // the next window's examination, not on every pump.
@@ -212,7 +274,7 @@ pub(crate) fn spawn_scan_with_generation(
             // An empty registry still re-checks once a window, so a worktree
             // registered by another process is noticed without a kick.
             let fallback = now.saturating_add(i64::try_from(shape.ttl_secs).unwrap_or(i64::MAX));
-            super::LOC_GATE.arm(next.or(Some(fallback)), fp);
+            super::LOC_GATE.arm(next.or(Some(fallback)), fp, gate_revision);
         }
 
         if counted > 0
@@ -220,11 +282,19 @@ pub(crate) fn spawn_scan_with_generation(
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
-    })));
+    }));
+    restore_refused_trigger(
+        trigger,
+        admission,
+        &super::LOC_GATE,
+        &WATCH_PENDING,
+        retry_watch_path.as_deref(),
+    );
+    crate::sched::report_replaceable(admission);
 }
 
-/// Last time the ACTIVE worktree was counted, for the watch pre-gate.
-static ACTIVE_COUNTED: Mutex<Option<(String, i64)>> = Mutex::new(None);
+/// Last count time per watched worktree, for the debounce pre-gate.
+static ACTIVE_COUNTED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
 /// When each background row was last examined (probed or walked) by this
 /// process. Process-local by design: the first sweep after start re-examines
@@ -261,14 +331,13 @@ fn needs_walk(db_stamp: Option<i64>, changed: bool, unchanged: impl FnOnce() -> 
 /// The watch pre-gate: skip a watch submission when the same active path was
 /// counted inside `window_secs`. No DB open.
 fn watch_recently_counted(
-    memo: Option<&(String, i64)>,
+    memo: &HashMap<String, i64>,
     active: &str,
     now: i64,
     window_secs: u64,
 ) -> bool {
-    memo.is_some_and(|(path, at)| {
-        path == active && thegn_core::time_policy::is_fresh(now, Some(*at), window_secs)
-    })
+    memo.get(active)
+        .is_some_and(|at| thegn_core::time_policy::is_fresh(now, Some(*at), window_secs))
 }
 
 /// The debounce a watch round honours: `watch_invalidate_secs`, or the TTL when
@@ -356,11 +425,16 @@ fn apply_scan_result(
 ///
 /// `window_secs == 0` disables content-driven recounts (TTL alone governs).
 /// Pure, so the debounce is testable without a filesystem or a DB.
-fn expire_watched(targets: &mut [thegn_core::scan_sched::ScanTarget], now: i64, window_secs: u64) {
-    if window_secs == 0 {
+fn expire_watched(
+    targets: &mut [thegn_core::scan_sched::ScanTarget],
+    watch_path: Option<&str>,
+    now: i64,
+    window_secs: u64,
+) {
+    if window_secs == 0 || watch_path.is_none() {
         return;
     }
-    for t in targets.iter_mut().filter(|t| t.active) {
+    for t in targets.iter_mut().filter(|t| Some(t.path.as_str()) == watch_path) {
         if t.measured_at
             .is_some_and(|at| !thegn_core::time_policy::is_fresh(now, Some(at), window_secs))
         {
@@ -374,7 +448,9 @@ fn sweep_orphans(db: &Db) -> usize {
     let Ok(cached) = db.all_loc_cache_stamps() else {
         return 0;
     };
-    let live = super::live_paths(db);
+    let Ok(live) = super::live_paths(db) else {
+        return 0;
+    };
     let gone = scan_sched::orphans(
         cached.keys().map(String::as_str),
         live.iter().map(String::as_str),
@@ -384,6 +460,11 @@ fn sweep_orphans(db: &Db) -> usize {
     }
     let live: std::collections::HashSet<&str> = live.iter().map(String::as_str).collect();
     examined().retain(|path, _| live.contains(path.as_str()));
+    ACTIVE_COUNTED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|path, _| live.contains(path.as_str()));
     gone.len()
 }
 
@@ -394,6 +475,109 @@ mod tests {
     use thegn_core::store::CacheStore;
 
     const NOW: i64 = 1_000_000;
+
+    #[test]
+    fn a_refused_watch_round_keeps_its_change_trigger() {
+        let gate = super::super::DueGate::new();
+        let pending = Mutex::new(Vec::new());
+        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
+        restore_refused_trigger(
+            trigger,
+            crate::sched::Admission::Saturated,
+            &gate,
+            &pending,
+            path.as_deref(),
+        );
+        assert_eq!(
+            select_trigger(false, Some("/wt/b"), &gate, &pending),
+            (RoundTrigger::Watch, Some("/wt/a".to_string()))
+        );
+        assert_eq!(
+            select_trigger(false, Some("/wt/b"), &gate, &pending),
+            (RoundTrigger::Pump, None)
+        );
+    }
+
+    #[test]
+    fn saturated_watch_recounts_its_original_path_after_a_plain_pump() {
+        let gate = super::super::DueGate::new();
+        let pending = Mutex::new(Vec::new());
+        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
+        restore_refused_trigger(
+            trigger,
+            crate::sched::Admission::Saturated,
+            &gate,
+            &pending,
+            path.as_deref(),
+        );
+        let (trigger, path) = select_trigger(false, Some("/wt/b"), &gate, &pending);
+        assert_eq!(trigger, RoundTrigger::Watch);
+        assert_eq!(path.as_deref(), Some("/wt/a"));
+
+        let mut targets = vec![
+            ScanTarget::measured("/wt/a", NOW).active(),
+            ScanTarget::measured("/wt/b", NOW),
+        ];
+        expire_watched(&mut targets, path.as_deref(), NOW, 60);
+        let params = scan_sched::LaneParams {
+            ttl_secs: 900,
+            pump_secs: 225,
+            walk_budget: 2,
+        };
+        let shape = scan_sched::lane_shape(targets.len(), &params);
+        let plan = scan_sched::plan_round(&targets, NOW, &shape, trigger);
+        assert_eq!(plan.due, ["/wt/a"]);
+        assert!(needs_walk(Some(NOW), path.as_deref() == Some("/wt/a"), || true));
+    }
+
+    #[test]
+    fn early_watch_retry_keeps_original_worktree_through_debounce_and_switch() {
+        let gate = super::super::DueGate::new();
+        let pending = Mutex::new(Vec::new());
+        let mut memo: HashMap<String, i64> =
+            [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
+        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
+        restore_refused_trigger(
+            trigger,
+            crate::sched::Admission::Saturated,
+            &gate,
+            &pending,
+            path.as_deref(),
+        );
+        let (trigger, path) = select_trigger(false, Some("/wt/b"), &gate, &pending);
+        assert_eq!(trigger, RoundTrigger::Watch);
+        let watch_path = path.as_deref().unwrap();
+        memo.insert("/wt/b".to_string(), NOW);
+        assert!(watch_recently_counted(&memo, watch_path, NOW, 60));
+        restore_refused_trigger(
+            trigger,
+            crate::sched::Admission::Saturated,
+            &gate,
+            &pending,
+            Some(watch_path),
+        );
+        let (retry, retry_path) = select_trigger(false, Some("/wt/b"), &gate, &pending);
+        assert_eq!(retry, RoundTrigger::Watch);
+        assert_eq!(retry_path.as_deref(), Some("/wt/a"));
+    }
+
+    #[test]
+    fn a_refused_kick_round_restores_the_kick_latch() {
+        let gate = super::super::DueGate::new();
+        let pending = Mutex::new(Vec::new());
+        gate.kick();
+        let (trigger, path) = select_trigger(false, None, &gate, &pending);
+        assert_eq!(trigger, RoundTrigger::Kick);
+        restore_refused_trigger(
+            trigger,
+            crate::sched::Admission::Saturated,
+            &gate,
+            &pending,
+            path.as_deref(),
+        );
+
+        assert_eq!(select_trigger(false, None, &gate, &pending).0, RoundTrigger::Kick);
+    }
 
     fn targets() -> Vec<ScanTarget> {
         vec![
@@ -407,7 +591,7 @@ mod tests {
     #[test]
     fn a_watched_edit_expires_only_the_active_target() {
         let mut t = targets();
-        expire_watched(&mut t, NOW, 60);
+        expire_watched(&mut t, Some("/wt/active"), NOW, 60);
         assert!(t[0].measured_at.is_none(), "active target is recounted");
         assert!(t[1].measured_at.is_some(), "others keep their TTL");
 
@@ -420,7 +604,7 @@ mod tests {
     #[test]
     fn a_recent_count_is_not_re_expired_within_the_window() {
         let mut t = vec![ScanTarget::measured("/wt/active", NOW - 5).active()];
-        expire_watched(&mut t, NOW, 60);
+        expire_watched(&mut t, Some("/wt/active"), NOW, 60);
         assert!(t[0].measured_at.is_some(), "inside the debounce window");
         assert!(scan_sched::plan(&t, NOW, 900, 0).is_empty());
     }
@@ -428,7 +612,7 @@ mod tests {
     #[test]
     fn a_zero_window_disables_content_driven_recounts() {
         let mut t = targets();
-        expire_watched(&mut t, NOW, 0);
+        expire_watched(&mut t, Some("/wt/active"), NOW, 0);
         assert!(t.iter().all(|t| t.measured_at.is_some()));
     }
 
@@ -436,7 +620,7 @@ mod tests {
     #[test]
     fn expiry_is_a_noop_for_an_uncounted_target() {
         let mut t = vec![ScanTarget::cold("/wt/new").active()];
-        expire_watched(&mut t, NOW, 60);
+        expire_watched(&mut t, Some("/wt/new"), NOW, 60);
         assert!(t[0].measured_at.is_none());
     }
 
@@ -453,15 +637,15 @@ mod tests {
 
     #[test]
     fn the_watch_memo_skips_within_the_window() {
-        let memo = ("/wt/a".to_string(), NOW - 30);
-        assert!(watch_recently_counted(Some(&memo), "/wt/a", NOW, 60));
-        assert!(!watch_recently_counted(Some(&memo), "/wt/a", NOW + 31, 60));
+        let memo = [("/wt/a".to_string(), NOW - 30)].into_iter().collect();
+        assert!(watch_recently_counted(&memo, "/wt/a", NOW, 60));
+        assert!(!watch_recently_counted(&memo, "/wt/a", NOW + 31, 60));
         assert!(
-            !watch_recently_counted(Some(&memo), "/wt/b", NOW, 60),
+            !watch_recently_counted(&memo, "/wt/b", NOW, 60),
             "a different active path is never skipped"
         );
-        assert!(!watch_recently_counted(None, "/wt/a", NOW, 60));
-        assert!(!watch_recently_counted(Some(&memo), "/wt/a", NOW, 0));
+        assert!(!watch_recently_counted(&HashMap::new(), "/wt/a", NOW, 60));
+        assert!(!watch_recently_counted(&memo, "/wt/a", NOW, 0));
     }
 
     #[test]
@@ -628,5 +812,30 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn loc_orphan_sweep_preserves_cache_when_registry_iteration_fails() {
+        use thegn_core::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/live", "/repo", "/wt/live", "live", None, None)
+            .unwrap();
+        let report = thegn_core::loc::LocReport::total_only(12);
+        db.put_loc_cache(
+            "/wt/live",
+            report.total_code,
+            &serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/live'",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(sweep_orphans(&db), 0);
+        assert!(db.get_loc_cache_entry("/wt/live").unwrap().is_some());
     }
 }

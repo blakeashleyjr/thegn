@@ -25,7 +25,7 @@ pub(crate) mod loc;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
 use thegn_core::db::Db;
@@ -47,7 +47,10 @@ struct LaneHandle {
 /// ownership explicit; the worker parks in `recv` while its lane is idle.
 pub(crate) struct Lane {
     name: &'static str,
-    slot: OnceLock<Option<LaneHandle>>,
+    slot: OnceLock<Mutex<Option<LaneHandle>>>,
+    warned_start_failure: AtomicBool,
+    start_failures: AtomicU64,
+    retry_after: AtomicI64,
 }
 
 impl Lane {
@@ -55,29 +58,64 @@ impl Lane {
         Self {
             name,
             slot: OnceLock::new(),
+            warned_start_failure: AtomicBool::new(false),
+            start_failures: AtomicU64::new(0),
+            retry_after: AtomicI64::new(0),
         }
     }
 
     pub(crate) fn submit(&'static self, job: Job) -> crate::sched::Admission {
-        let Some(handle) = self.slot.get_or_init(|| {
+        self.submit_with(job, thegn_core::util::now(), |name| {
             let (tx, rx) = mpsc::sync_channel::<Job>(1);
-            let name = self.name;
-            let thread = match thegn_core::thread_name::try_spawn_named(name, move || {
+            let thread = thegn_core::thread_name::try_spawn_named(name, move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
                 while let Ok(job) = rx.recv() {
                     if catch_unwind(AssertUnwindSafe(job)).is_err() {
                         tracing::warn!(target: LOG, lane = name, "measurement job panicked");
                     }
                 }
-            }) {
-                Ok(thread) => thread,
-                Err(error) => {
-                    tracing::debug!(target: LOG, lane = name, %error, "could not start measurement lane");
-                    return None;
-                }
-            };
-            Some(LaneHandle { tx, _thread: thread })
-        }) else {
+            })?;
+            Ok(LaneHandle {
+                tx,
+                _thread: thread,
+            })
+        })
+    }
+
+    fn submit_with(
+        &self,
+        job: Job,
+        now: i64,
+        start: impl FnOnce(&'static str) -> std::io::Result<LaneHandle>,
+    ) -> crate::sched::Admission {
+        let slot = self
+            .slot
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = slot;
+        let name = self.name;
+        if slot.is_none() && now < self.retry_after.load(Ordering::Acquire) {
+            return crate::sched::Admission::Unavailable;
+        }
+        if let Err(error) = ensure_started_with(&mut slot, name, start) {
+            let failures = self.start_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            self.retry_after.store(
+                now.saturating_add(lane_start_backoff_secs(failures)),
+                Ordering::Release,
+            );
+            if self
+                .warned_start_failure
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                tracing::warn!(target: LOG, lane = name, %error, "could not start measurement lane; a later submission will retry");
+            }
+            return crate::sched::Admission::Unavailable;
+        }
+        self.start_failures.store(0, Ordering::Release);
+        self.retry_after.store(0, Ordering::Release);
+        let Some(handle) = slot.as_ref() else {
             return crate::sched::Admission::Unavailable;
         };
 
@@ -87,6 +125,21 @@ impl Lane {
             Err(mpsc::TrySendError::Disconnected(_)) => crate::sched::Admission::Unavailable,
         }
     }
+}
+
+fn lane_start_backoff_secs(failures: u64) -> i64 {
+    1_i64 << failures.saturating_sub(1).min(6)
+}
+
+fn ensure_started_with(
+    slot: &mut Option<LaneHandle>,
+    name: &'static str,
+    start: impl FnOnce(&'static str) -> std::io::Result<LaneHandle>,
+) -> std::io::Result<()> {
+    if slot.is_none() {
+        *slot = Some(start(name)?);
+    }
+    Ok(())
 }
 
 /// RAII round guard. Process-global rather than a loop-side `bool` (contrast
@@ -119,22 +172,29 @@ pub(crate) fn begin(flag: &'static AtomicBool, what: &'static str) -> Option<Rou
 ///
 /// Armed after each round with [`thegn_core::scan_sched::next_due_at`]: the
 /// moment the earliest row reaches its TTL. Between sweeps a lane therefore has
-/// no work in hand; the ticker slot still fires, but costs two atomic loads.
+/// no work in hand; admission returns before any DB or lane work.
 /// A config reload changes the fingerprint and re-opens the gate; a kick
-/// ([`kick`]) re-opens it too.
+/// (`kick`) re-opens it too.
 pub(crate) struct DueGate {
+    // Serializes admission, kick publication, and arming. The atomics retain
+    // cheap visibility for revision snapshots while this lock makes the
+    // revision check and deadline write indivisible from pump admission.
+    state: Mutex<()>,
     next_due: AtomicI64,
     shape_fp: AtomicU64,
     kicked: AtomicBool,
+    revision: AtomicU64,
 }
 
 impl DueGate {
     pub(crate) const fn new() -> Self {
         Self {
+            state: Mutex::new(()),
             // Open: the first pump of the process always runs.
             next_due: AtomicI64::new(0),
             shape_fp: AtomicU64::new(0),
             kicked: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
         }
     }
 
@@ -147,6 +207,10 @@ impl DueGate {
         fp: u64,
         trigger: thegn_core::scan_sched::RoundTrigger,
     ) -> bool {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use thegn_core::scan_sched::RoundTrigger;
         match trigger {
             RoundTrigger::Watch | RoundTrigger::Kick => true,
@@ -159,7 +223,25 @@ impl DueGate {
 
     /// Record when the next pump has work. `None` (nothing tracked) closes the
     /// gate until a kick or a config change.
-    pub(crate) fn arm(&self, next_due: Option<i64>, fp: u64) {
+    pub(crate) fn revision(&self) -> u64 {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Arm only if no kick arrived since the round started. The state lock
+    /// keeps the revision check and deadline publication indivisible from kick.
+    pub(crate) fn arm(&self, next_due: Option<i64>, fp: u64, revision: u64) {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.revision.load(Ordering::Acquire) != revision || self.kicked.load(Ordering::Acquire)
+        {
+            return;
+        }
         self.next_due
             .store(next_due.unwrap_or(i64::MAX), Ordering::Release);
         self.shape_fp.store(fp, Ordering::Release);
@@ -167,12 +249,21 @@ impl DueGate {
 
     /// Re-open the gate and mark the next round as a kick.
     pub(crate) fn kick(&self) {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.revision.fetch_add(1, Ordering::AcqRel);
         self.next_due.store(0, Ordering::Release);
         self.kicked.store(true, Ordering::Release);
     }
 
-    /// Consume a pending kick: `true` once per [`DueGate::kick`].
+    /// Consume a pending kick: `true` once per `DueGate::kick`.
     pub(crate) fn take_kick(&self) -> bool {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.kicked.swap(false, Ordering::AcqRel)
     }
 }
@@ -223,29 +314,26 @@ pub(crate) fn kick(tx: &tokio::sync::mpsc::UnboundedSender<crate::hydrate::Refre
 /// bottom-bar `disk` chip on a home tab permanently blank.
 ///
 /// Remote/provider worktrees are excluded: see the module docs, rule 2.
-fn candidate_paths(db: &Db) -> Vec<String> {
+fn candidate_paths(db: &Db) -> anyhow::Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    if let Ok(rows) = db.worktrees() {
-        for row in rows {
-            // Resolve from the row's own `location` column rather than
-            // `GitLoc::for_worktree`, which would re-open the DB per row.
-            let loc = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
-            if loc.is_remote() {
-                continue;
-            }
-            out.push(row.worktree);
+    for row in db.worktrees()? {
+        // Resolve from the row's own `location` column rather than
+        // `GitLoc::for_worktree`, which would re-open the DB per row.
+        let loc = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
+        if loc.is_remote() {
+            continue;
         }
+        out.push(row.worktree);
     }
-    if let Ok(rows) = db.workspaces() {
-        for w in rows {
-            if !w.repo_path.is_empty() {
-                out.push(w.repo_path);
-            }
-        }
-    }
+    out.extend(
+        db.workspaces()?
+            .into_iter()
+            .map(|w| w.repo_path)
+            .filter(|path| !path.is_empty()),
+    );
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// Log once per process per lane when [`thegn_core::scan_sched::lane_shape`]
@@ -271,40 +359,36 @@ pub(crate) fn log_stretched_once(lane: &'static str, rows: usize, ttl: u64) {
     );
 }
 
-/// [`candidate_paths`] joined with a cache's fetch stamps and the on-screen
+/// `candidate_paths` joined with a cache's fetch stamps and the on-screen
 /// worktree, ready for [`thegn_core::scan_sched::plan`].
 fn targets(
     db: &Db,
     stamps: &std::collections::HashMap<String, i64>,
     active: Option<&str>,
-) -> Vec<ScanTarget> {
-    candidate_paths(db)
+) -> anyhow::Result<Vec<ScanTarget>> {
+    Ok(candidate_paths(db)?
         .into_iter()
         .map(|path| ScanTarget {
             measured_at: stamps.get(&path).copied(),
             active: active == Some(path.as_str()),
             path,
         })
-        .collect()
+        .collect())
 }
 
 /// The live set for the orphan sweeps. Deliberately the FULL registry, remote
 /// worktrees included: a remote worktree isn't measured, but it is still live,
 /// and reaping a size some earlier version cached for it is the orphan sweep's
 /// job only once the worktree itself is gone.
-fn live_paths(db: &Db) -> Vec<String> {
-    let mut out: Vec<String> = db
-        .worktrees()
-        .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
-        .unwrap_or_default();
-    if let Ok(rows) = db.workspaces() {
-        out.extend(
-            rows.into_iter()
-                .map(|w| w.repo_path)
-                .filter(|p| !p.is_empty()),
-        );
-    }
-    out
+fn live_paths(db: &Db) -> anyhow::Result<Vec<String>> {
+    let mut out: Vec<String> = db.worktrees()?.into_iter().map(|r| r.worktree).collect();
+    out.extend(
+        db.workspaces()?
+            .into_iter()
+            .map(|w| w.repo_path)
+            .filter(|p| !p.is_empty()),
+    );
+    Ok(out)
 }
 
 /// The active worktree path as a plain `String`, for the `active` flag.
@@ -344,7 +428,7 @@ mod tests {
         db.put_worktree("repo/feat", "/repo", "/wt/feat", "feat", None, None)
             .unwrap();
 
-        let paths = candidate_paths(&db);
+        let paths = candidate_paths(&db).unwrap();
         assert!(paths.contains(&"/repo".to_string()), "{paths:?}");
         assert!(paths.contains(&"/wt/feat".to_string()), "{paths:?}");
     }
@@ -367,13 +451,13 @@ mod tests {
         )
         .unwrap();
 
-        let paths = candidate_paths(&db);
+        let paths = candidate_paths(&db).unwrap();
         assert!(paths.contains(&"/wt/local".to_string()), "{paths:?}");
         assert!(!paths.contains(&"/wt/far".to_string()), "{paths:?}");
 
         // …but it is still LIVE, so the orphan sweep must not reap whatever an
         // earlier version cached for it.
-        assert!(live_paths(&db).contains(&"/wt/far".to_string()));
+        assert!(live_paths(&db).unwrap().contains(&"/wt/far".to_string()));
     }
 
     #[test]
@@ -382,7 +466,7 @@ mod tests {
         db.put_workspace("/repo", "repo", "repo").unwrap();
         db.put_worktree("repo/home", "/repo", "/repo", "main", None, None)
             .unwrap();
-        let paths = candidate_paths(&db);
+        let paths = candidate_paths(&db).unwrap();
         assert_eq!(
             paths.iter().filter(|p| *p == "/repo").count(),
             1,
@@ -400,7 +484,7 @@ mod tests {
         db.put_worktree_disk("/wt/a", 10, 2).unwrap();
         let stamps = db.all_worktree_disk_stamps().unwrap();
 
-        let targets = targets(&db, &stamps, Some("/wt/b"));
+        let targets = targets(&db, &stamps, Some("/wt/b")).unwrap();
         let a = targets.iter().find(|t| t.path == "/wt/a").unwrap();
         let b = targets.iter().find(|t| t.path == "/wt/b").unwrap();
         assert!(a.measured_at.is_some() && !a.active);
@@ -422,7 +506,7 @@ mod tests {
             gate.admit(100, fp, RoundTrigger::Pump),
             "a fresh gate is open"
         );
-        gate.arm(Some(1_000), fp);
+        gate.arm(Some(1_000), fp, gate.revision());
         assert!(!gate.admit(999, fp, RoundTrigger::Pump));
         assert!(gate.admit(1_000, fp, RoundTrigger::Pump));
         assert!(gate.admit(5_000, fp, RoundTrigger::Pump));
@@ -434,13 +518,60 @@ mod tests {
         assert_ne!(fp, reloaded);
         assert!(gate.admit(0, reloaded, RoundTrigger::Pump));
         // Nothing tracked: closed until a kick.
-        gate.arm(None, fp);
+        gate.arm(None, fp, gate.revision());
         assert!(!gate.admit(i64::MAX - 1, fp, RoundTrigger::Pump));
         assert!(!gate.take_kick());
         gate.kick();
         assert!(gate.admit(0, fp, RoundTrigger::Pump), "kick re-opens");
         assert!(gate.take_kick());
         assert!(!gate.take_kick(), "a kick is consumed once");
+    }
+
+    #[test]
+    fn a_kick_during_a_round_keeps_the_due_gate_open() {
+        use thegn_core::scan_sched::RoundTrigger;
+
+        let gate = DueGate::new();
+        let fp = shape_fingerprint(&[1]);
+        let round_revision = gate.revision();
+        gate.kick();
+        gate.arm(Some(1_000), fp, round_revision);
+
+        assert!(gate.admit(0, fp, RoundTrigger::Pump));
+        assert!(gate.take_kick());
+    }
+
+    #[test]
+    fn consumed_kick_cannot_be_overwritten_by_a_stale_round_deadline() {
+        use thegn_core::scan_sched::RoundTrigger;
+
+        let gate = DueGate::new();
+        let fp = shape_fingerprint(&[900, 2, 1]);
+        gate.arm(Some(10_000), fp, gate.revision());
+        let round_revision = gate.revision();
+
+        gate.kick();
+        assert!(gate.take_kick(), "the admitted kick pump consumes its latch");
+        gate.arm(Some(10_000), fp, round_revision);
+
+        assert!(
+            gate.admit(1, fp, RoundTrigger::Pump),
+            "the stale round must not publish its future deadline after the kick is consumed"
+        );
+    }
+
+    #[test]
+    fn arming_does_not_close_a_gate_with_an_unconsumed_kick() {
+        use thegn_core::scan_sched::RoundTrigger;
+
+        let gate = DueGate::new();
+        let fp = shape_fingerprint(&[1]);
+        gate.kick();
+        let round_revision = gate.revision();
+        gate.arm(Some(1_000), fp, round_revision);
+
+        assert!(gate.admit(0, fp, RoundTrigger::Pump));
+        assert!(gate.take_kick());
     }
 
     #[test]
@@ -490,6 +621,92 @@ mod lane_tests {
         let (first, second) = (seen[0].clone(), seen[1].clone());
         assert_eq!(first, second);
         assert_eq!(first.1.as_deref(), Some("thegn-msr-one"));
+    }
+
+    #[test]
+    fn lane_start_failure_is_retried_on_the_next_submission() {
+        let mut slot = None;
+        assert!(
+            ensure_started_with(&mut slot, "thegn-msr-retry", |_| {
+                Err(std::io::Error::other("simulated thread limit"))
+            })
+            .is_err()
+        );
+        assert!(slot.is_none(), "failed startup is not cached");
+
+        ensure_started_with(&mut slot, "thegn-msr-retry", |_| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            let thread = std::thread::Builder::new()
+                .name("thegn-msr-retry".into())
+                .spawn(move || drop(rx))?;
+            Ok(LaneHandle {
+                tx,
+                _thread: thread,
+            })
+        })
+        .unwrap();
+        assert!(slot.is_some(), "the next startup attempt is retained");
+    }
+
+    #[test]
+    fn lane_submit_retries_startup_after_backoff_and_runs_the_job() {
+        let lane = Lane::new("thegn-msr-injected-retry");
+        let attempts = AtomicU64::new(0);
+        let first = lane.submit_with(
+            Box::new(|| {}),
+            10,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("simulated thread limit"))
+            },
+        );
+        assert_eq!(first, crate::sched::Admission::Unavailable);
+
+        let early = lane.submit_with(
+            Box::new(|| {}),
+            10,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("must be suppressed during backoff"))
+            },
+        );
+        assert_eq!(early, crate::sched::Admission::Unavailable);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let admitted = lane.submit_with(
+            Box::new(move || done_tx.send(()).unwrap()),
+            11,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::sync_channel::<Job>(1);
+                let thread = std::thread::Builder::new()
+                    .name("thegn-msr-injected-retry".into())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            job();
+                        }
+                    })?;
+                Ok(LaneHandle {
+                    tx,
+                    _thread: thread,
+                })
+            },
+        );
+        assert_eq!(admitted, crate::sched::Admission::Admitted);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("eligible submission runs its job");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn lane_start_backoff_grows_and_caps() {
+        assert_eq!(lane_start_backoff_secs(1), 1);
+        assert_eq!(lane_start_backoff_secs(2), 2);
+        assert_eq!(lane_start_backoff_secs(6), 32);
+        assert_eq!(lane_start_backoff_secs(7), 64);
+        assert_eq!(lane_start_backoff_secs(100), 64);
     }
 
     #[test]
