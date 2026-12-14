@@ -586,6 +586,10 @@ candidate resolution. A path systemd cannot encode safely (including `%`
 specifiers, whitespace, quotes, backslashes, or `:`) SHALL refuse the candidate
 before those data effects.
 
+Before provider sync, projection acquisition, or VPN attachment, the exact
+candidate SHALL also pass the shared sandbox entry-policy gates, including OCI
+control-socket exposure and static Compose policy checks.
+
 When `on_error = "fail"`, a VPN plan that the resolved backend or mode cannot
 attach SHALL be refused before provider sync or remote worktree transfer.
 
