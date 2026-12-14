@@ -181,7 +181,7 @@ impl ForwardSupervisor {
     }
 
     /// Tear down every forward on `worktree` (e.g. when its sandbox stops).
-    /// Returns the host ports that were forwarded.
+    /// Returns the container ports that were forwarded.
     pub fn stop_all_on(&mut self, worktree: &str) -> Vec<u16> {
         let mut ports = Vec::new();
         self.instances.retain(|i| {
@@ -357,6 +357,13 @@ pub fn spawn_detector(
                 probe_failures = 0;
                 tracked = wt.clone();
             }
+            for refusal in manual_refusals(wt.as_deref(), &manual_requests) {
+                if tx.send(refusal).is_ok() {
+                    if let Err(error) = waker.wake() {
+                        tracing::trace!(target: "thegn::forward", %error, "refusal wake failed");
+                    }
+                }
+            }
             let mut sleep = idle_backoff;
             if let Some(wt) = wt {
                 // Profile-aware: containers are created as
@@ -511,6 +518,19 @@ fn manual_events(
         .collect()
 }
 
+fn manual_refusals(tracked: Option<&str>, requests: &[(String, u16)]) -> Vec<ForwardEvent> {
+    requests
+        .iter()
+        .filter(|(worktree, _)| tracked != Some(worktree.as_str()))
+        .map(|(worktree, container_port)| ForwardEvent::Refused {
+            worktree: worktree.clone(),
+            reason: format!(
+                "manual forward request for :{container_port} has no matching active sandbox"
+            ),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +571,31 @@ mod tests {
                 runtime: runtime.clone(),
                 manual: true,
             }]
+        );
+    }
+
+    #[test]
+    fn manual_requests_without_a_matching_target_are_refused() {
+        let requests = vec![("/requested".into(), 8080), ("/other".into(), 3000)];
+        assert_eq!(
+            manual_refusals(None, &requests),
+            vec![
+                ForwardEvent::Refused {
+                    worktree: "/requested".into(),
+                    reason: "manual forward request for :8080 has no matching active sandbox"
+                        .into(),
+                },
+                ForwardEvent::Refused {
+                    worktree: "/other".into(),
+                    reason: "manual forward request for :3000 has no matching active sandbox"
+                        .into(),
+                },
+            ]
+        );
+        assert_eq!(
+            manual_refusals(Some("/tracked"), &requests).len(),
+            2,
+            "requests for another worktree are each refused"
         );
     }
 

@@ -262,6 +262,13 @@ application SHALL target the terminal that is running.
 - **THEN** thegn declines and prints the exact setting to change, rather than
   editing a config the running terminal does not read
 
+#### Scenario: Ghostty font fallback families are preserved
+
+- **WHEN** the font picker changes the active font in a Ghostty config with
+  repeated `font-family` assignments
+- **THEN** it replaces the first active assignment and preserves later ones as
+  fallbacks
+
 ### Requirement: The pane-daemon socket fits Darwin's sun_path
 
 The daemon socket path SHALL respect macOS's 104-byte `sun_path` limit, four

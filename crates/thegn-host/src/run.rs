@@ -17446,7 +17446,9 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 crate::forward::ForwardEvent::Refused { worktree, reason } => {
-                    if last_forward_target.as_deref() == Some(worktree.as_str()) {
+                    if last_forward_target.as_deref() == Some(worktree.as_str())
+                        || reason.starts_with("manual forward request ")
+                    {
                         model.status = format!("Port forwarding paused: {reason}");
                         dirty = true;
                     }

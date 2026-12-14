@@ -908,7 +908,7 @@ fn write_simple_key(
         if is_key && !replaced {
             out.push(new_line.to_string());
             replaced = true;
-        } else if !is_key {
+        } else if !is_key || key == "font-family" {
             out.push(line.to_string());
         }
     }
@@ -1434,6 +1434,31 @@ mod tests {
         .unwrap();
         let out = std::fs::read_to_string(&k).unwrap();
         assert_eq!(out.trim(), "font_family Iosevka Nerd Font");
+    }
+
+    #[test]
+    fn ghostty_font_switch_preserves_fallback_families() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("ghostty/config");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "font-family = Old Primary\nfont-family = Existing Fallback\ntheme = dark\n",
+        )
+        .unwrap();
+
+        write_simple_key(
+            &config,
+            "font-family",
+            "font-family = New Primary",
+            "New Primary",
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "font-family = New Primary\nfont-family = Existing Fallback\ntheme = dark\n"
+        );
     }
 
     #[test]
