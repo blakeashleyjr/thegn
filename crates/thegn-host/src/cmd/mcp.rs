@@ -1714,9 +1714,7 @@ fn known_agent_worktrees_with(
     let Some(db) = open().map_err(|error| error.to_string())? else {
         return Ok(std::collections::HashSet::new());
     };
-    db.worktrees()
-        .map(|rows| rows.into_iter().map(|row| row.worktree).collect())
-        .map_err(|error| error.to_string())
+    db.worktree_paths().map_err(|error| error.to_string())
 }
 
 fn list(cfg: &Config) -> Result<()> {

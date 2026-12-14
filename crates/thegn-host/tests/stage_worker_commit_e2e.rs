@@ -966,6 +966,13 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
     .expect("seed worktree");
     db.set_worktree_env(worktree_text, "saved")
         .expect("seed saved environment selection");
+    let session_store = state.root().join(".claude/projects/fixture");
+    fs::create_dir_all(&session_store).expect("create Claude session store");
+    fs::write(
+        session_store.join("session-the-3644.jsonl"),
+        format!("{{\"cwd\":{worktree_text:?}}}\n"),
+    )
+    .expect("write session fixture");
     let semantic_file = worktree.join("lib.rs").to_string_lossy().into_owned();
     let callee_id = entity_id(
         worktree_text,
@@ -1117,6 +1124,10 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
                 "worktree": cold_repo.to_string_lossy()
             }}
         }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "agent_sessions", "arguments": {}}
+        }),
     ];
     let mcp_input = mcp_requests
         .iter()
@@ -1145,6 +1156,15 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .collect::<Vec<_>>();
     assert_read_only_mcp_exchange(&responses, worktree_text, "db-cache");
     assert_read_only_semantic_exchange(&responses);
+    let sessions = mcp_tool_payload(&responses, 9)["sessions"]
+        .as_array()
+        .expect("agent.sessions returns a session array");
+    let session = sessions
+        .iter()
+        .find(|session| session["id"] == "session-the-3644")
+        .expect("agent.sessions returns the fixture session");
+    assert_eq!(session["worktree"], worktree_text);
+    assert_eq!(session["unlinked"], false);
     assert_eq!(
         tree_snapshot(&state_dir),
         before,

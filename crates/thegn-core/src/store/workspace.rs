@@ -212,6 +212,10 @@ pub trait WorkspaceStore {
     /// All recorded worktrees (metadata only; git supplies live status).
     fn worktrees(&self) -> Result<Vec<WorktreeRow>>;
 
+    /// Every recorded worktree path. Unlike `worktrees`, this strict read
+    /// returns an error if SQLite fails while stepping through any row.
+    fn worktree_paths(&self) -> Result<Vec<String>>;
+
     /// Exact registry observation for destructive admission. A missing row is
     /// None; malformed fields and query failures are errors, never absence.
     fn worktree_record(&self, worktree: &str) -> Result<Option<WorktreeRow>>;
