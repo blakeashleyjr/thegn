@@ -391,17 +391,21 @@ impl LspInner {
             let mut argv = spec.argv();
             argv[0] = resolved.to_string();
             let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_reporting(argv);
-            if wrap == thegn_core::sandbox_cpucap::BackgroundWrap::ScopeUnusable {
+            self.containment_gate(wrap)?;
+            if matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::ScopeUnusable
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            ) {
                 static WARNED: AtomicBool = AtomicBool::new(false);
                 if !WARNED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         target: "thegn::lsp",
                         server = %key,
-                        "CPU-cap scope unavailable; language servers run outside the thegn slice"
+                        "language servers run outside the thegn slice"
                     );
                 }
             }
-            self.containment_gate(wrap)?;
             thegn_svc::lsp::reattest_server_executable(&resolved_path, &identity)?;
             let client = LspClient::start_argv_with_identity(
                 &argv,
@@ -988,6 +992,7 @@ fn containment_refusal(
     use thegn_core::sandbox_cpucap::BackgroundWrap;
     let reason = match wrap {
         BackgroundWrap::Wrapped | BackgroundWrap::AlreadyCapped => return None,
+        BackgroundWrap::NotInSlice => "the server did not join the thegn slice",
         BackgroundWrap::ScopeUnusable => "the systemd scope for the thegn slice is unavailable",
         BackgroundWrap::NoPolicy => "no resource policy is published",
     };
@@ -4219,10 +4224,12 @@ mod tests {
 
         let cases = [
             (false, BackgroundWrap::Wrapped, false),
+            (false, BackgroundWrap::NotInSlice, false),
             (false, BackgroundWrap::AlreadyCapped, false),
             (false, BackgroundWrap::NoPolicy, false),
             (false, BackgroundWrap::ScopeUnusable, false),
             (true, BackgroundWrap::Wrapped, false),
+            (true, BackgroundWrap::NotInSlice, true),
             (true, BackgroundWrap::AlreadyCapped, false),
             (true, BackgroundWrap::NoPolicy, true),
             (true, BackgroundWrap::ScopeUnusable, true),

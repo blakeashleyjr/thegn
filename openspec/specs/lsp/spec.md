@@ -213,14 +213,18 @@ MUST NOT spawn a server.
 - **THEN** the LSP section shows all three with their keys, extensions, and
   resolved-or-missing state, and no server process is started
 
-### Requirement: Local servers join the shared resource ceilings
+### Requirement: Local servers use the shared resource ceilings when available
 
 thegn SHALL wrap locally spawned language-server argv with the shared
-background resource wrap so servers run inside `thegn.slice` under
-`[sandbox.limits]`. The wrap MUST be fail-safe: an unpublished slice
-policy or unusable `systemd-run` runs the server exactly as before.
-Bridged (`from_io`) servers are bounded by their sandbox and MUST NOT be
-wrapped by the host.
+background resource wrapper so servers join `thegn.slice` under
+`[sandbox.limits]` when the wrapper can target that slice. In best-effort mode,
+the server SHALL still start when the local scope cannot join the shared slice;
+thegn SHALL log that aggregate containment was not applied. With
+`[lsp].require_containment = true`, thegn SHALL refuse to start a local server
+that cannot join the slice. An unpublished slice policy permits the normal
+launch in best-effort mode because no aggregate policy is active. Bridged
+(`from_io`) servers are bounded by their sandbox and MUST NOT be wrapped by the
+host.
 
 #### Scenario: A hungry server is bounded by the slice
 
@@ -228,10 +232,18 @@ wrapped by the host.
 - **THEN** its process runs inside `thegn.slice` and counts against
   `cpu_total`/`memory_total` alongside panes and background jobs
 
-#### Scenario: The wrap never breaks the server
+#### Scenario: Best-effort launch continues without containment
 
-- **WHEN** the slice policy is unpublished or `systemd-run` is unusable
-- **THEN** the server is spawned unwrapped, exactly as today
+- **WHEN** the slice policy is unpublished, or is active but the local scope is
+  unusable or cannot be placed in `thegn.slice`, and containment is best-effort
+- **THEN** the server starts normally; if an active policy could not be applied,
+  thegn logs a warning
+
+#### Scenario: Required containment refuses an outside-slice launch
+
+- **WHEN** a local server cannot join `thegn.slice` and
+  `[lsp].require_containment = true`
+- **THEN** the server is not started and the request reports why
 
 ### Requirement: Local server launches isolate credentials and attest executables
 
