@@ -638,14 +638,15 @@ where
             }
         }) {
             StaleAction::Keep => provisioning += 1,
-            StaleAction::Destroy(_spare_lease) => {
+            StaleAction::Destroy(spare_lease) => {
                 thegn_core::msg::warn(&format!(
                     "warm pool: clearing stale provisioning spare {} (orphaned by a prior \
                      session or hung) so the pool refills",
                     s.sandbox_name
                 ));
+                drop(spare_lease);
                 if let Err(error) =
-                    crate::provision_gate::destroy_spare(cfg, env_name, &s.sandbox_name)
+                    crate::provision_gate::destroy_spare(cfg, env_name, s)
                 {
                     // best-effort: stale-spare cleanup: a failed destroy is retried on the next reconcile
                     thegn_core::msg::warn(&format!(
@@ -728,7 +729,11 @@ where
                 .iter()
                 .find(|s| &s.sandbox_name == name)
                 .is_some_and(|s| recycle_spare(cfg, env_name, s, &current_lock));
-        if !recycled && let Err(error) = crate::provision_gate::destroy_spare(cfg, env_name, name) {
+        if !recycled
+            && let Some(spare) = spares.iter().find(|spare| spare.sandbox_name == *name)
+            && let Err(error) =
+                crate::provision_gate::destroy_spare(cfg, env_name, spare)
+        {
             thegn_core::msg::warn(&format!(
                 "warm pool: spare {name} destroy failed; kept for retry on the next reconcile: {error:#}"
             ));
@@ -811,11 +816,29 @@ fn recycle_spare(cfg: &Config, env_name: &str, spare: &PoolSpare, current_lock: 
     if !cfg.lifecycle.pool.recycle {
         return false;
     }
+    let Ok(_spare_lease) = crate::pool_lease::spare_lease(&spare.sandbox_name) else {
+        return false;
+    };
     if !recyclable(
         spare.checkpoint_id.as_deref(),
         spare.lock_hash.as_deref().unwrap_or(""),
         current_lock,
     ) {
+        return false;
+    }
+    let current = thegn_core::db::Db::open()
+        .and_then(|db| db.pool_spare_by_name(&spare.sandbox_name))
+        .ok()
+        .flatten();
+    if !current.as_ref().is_some_and(|row| {
+        row.repo_path == spare.repo_path
+            && row.env_name == spare.env_name
+            && row.state == spare.state
+            && row.checkpoint_id == spare.checkpoint_id
+            && row.lock_hash == spare.lock_hash
+            && row.created_at == spare.created_at
+            && row.updated_at == spare.updated_at
+    }) {
         return false;
     }
     let name = spare.sandbox_name.as_str();
@@ -925,10 +948,13 @@ fn recycle_spare(cfg: &Config, env_name: &str, spare: &PoolSpare, current_lock: 
                 // best-effort: marker write: a failed touch just re-runs init on the next claim
                 provider.write(name, &marker, b"ok\n").await
             });
-            if let Ok(db) = thegn_core::db::Db::open() {
-                // best-effort: the DB is a cache; a miss just means the spare is
-                // re-observed (and maybe destroyed) on a later reconcile tick.
-                let _ = db.set_pool_spare_ready(name, Some(cp), current_lock); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            let published = thegn_core::db::Db::open()
+                .and_then(|db| db.recycle_pool_spare(spare, cp, current_lock));
+            if let Err(error) = published {
+                thegn_core::msg::warn(&format!(
+                    "warm pool: restored spare {name}, but could not publish its recycled generation: {error:#}"
+                ));
+                return false;
             }
             tracing::debug!(
                 target: "thegn::lifecycle",
@@ -1015,7 +1041,12 @@ fn delete_disposition(
 
 /// Forget a pool spare after its provider sandbox was successfully destroyed.
 pub fn forget_destroyed_spare(name: &str) {
-    let result = thegn_core::db::Db::open().and_then(|db| db.delete_pool_spare(name));
+    let result = thegn_core::db::Db::open().and_then(|db| {
+        match db.pool_spare_by_name(name)? {
+            Some(spare) => db.finalize_destroyed_pool_spare(&spare),
+            None => Ok(()),
+        }
+    });
     if let Err(error) = result {
         tracing::warn!(
             target: "thegn::lifecycle",
@@ -1761,7 +1792,13 @@ mod live_recycle {
     impl Drop for SpareGuard {
         fn drop(&mut self) {
             if !self.done {
-                let _ = crate::provision_gate::destroy_spare(&self.cfg, "tglive", &self.name); // best-effort: rollback in Drop: failure cannot unwind; the reconcile scan reaps the leak
+                if let Ok(Some(row)) = thegn_core::db::Db::open()
+                    .and_then(|db| db.pool_spare_by_name(&self.name))
+                    && let Err(error) =
+                        crate::provision_gate::destroy_spare(&self.cfg, "tglive", &row)
+                {
+                    tracing::warn!(%error, spare = %self.name, "test cleanup failed");
+                }
             }
         }
     }
@@ -1871,7 +1908,7 @@ mod live_recycle {
             );
         }
 
-        crate::provision_gate::destroy_spare(&cfg, "tglive", &name).expect("destroy");
+        crate::provision_gate::destroy_spare(&cfg, "tglive", &spare_row(&name)).expect("destroy");
         guard.done = true;
         assert_eq!(sprite_names(&tok), before, "zero leaked sprites");
     }
@@ -1929,7 +1966,7 @@ mod live_recycle {
             .expect("re-claim after recycle");
         assert_eq!(again.0, name, "restore→claim→restore round trip");
 
-        crate::provision_gate::destroy_spare(&cfg, "tglive", &name).expect("destroy");
+        crate::provision_gate::destroy_spare(&cfg, "tglive", &spare_row(&name)).expect("destroy");
         guard.done = true;
         assert_eq!(sprite_names(&tok), before, "zero leaked sprites");
     }
@@ -1966,7 +2003,7 @@ mod live_recycle {
             "bad checkpoint must fall back, not fake success"
         );
 
-        crate::provision_gate::destroy_spare(&cfg, "tglive", &name).expect("destroy");
+        crate::provision_gate::destroy_spare(&cfg, "tglive", &spare_row(&name)).expect("destroy");
         guard.done = true;
         assert_eq!(sprite_names(&tok), before, "zero leaked sprites");
     }

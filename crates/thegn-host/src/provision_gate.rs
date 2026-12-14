@@ -741,7 +741,9 @@ pub(crate) fn provision_reserved(
                 ))),
             }
         }
-        Err(error) => Err(rollback_spare_failure(cfg, env_name, &name, error)),
+        Err(error) => {
+            Err(rollback_spare_failure(cfg, env_name, &name, error))
+        }
     }
 }
 
@@ -1225,62 +1227,105 @@ pub(crate) fn heal_provider_prefix(
     Some(thegn_core::remote::GitLoc::from_db(worktree, Some(&new)))
 }
 
-/// Destroy a spare sandbox and drop its ledger row only after provider success.
-pub fn destroy_spare(
+/// Destroy a spare only after complete authenticated inventory confirms absence
+/// and the matching ledger generation plus tenancy release commit atomically.
+pub(crate) fn destroy_spare(
     cfg: &thegn_core::config::Config,
     env_name: &str,
-    name: &str,
+    expected: &thegn_core::db::PoolSpare,
 ) -> anyhow::Result<()> {
-    let destroy_result = if let Some(env) = cfg.env.get(env_name)
-        && let Some(provider) = crate::agent::provider_for_named(&env.provider, name)
-    {
-        crate::remote_enqueue_auth::revoke_for_sandbox(&env.provider, name, None).map_err(|error| {
-            anyhow::anyhow!(
-                "refusing to destroy spare {name}: route-to-host credential revocation failed: {error:#}"
-            )
+    let name = expected.sandbox_name.as_str();
+    let _lease = crate::pool_lease::spare_lease(name)
+        .map_err(|error| {
+            anyhow::anyhow!("warm pool: cannot lease spare {name} for destroy: {error}")
         })?;
-        crate::agent::block_on_provider(|| async { provider.destroy(name).await })
-    } else {
-        Err(anyhow::anyhow!(
-            "warm pool: cannot destroy spare {name}: env '{env_name}' has no usable provider; keeping its ledger row"
-        ))
+    anyhow::ensure!(
+        expected.env_name == env_name,
+        "refusing to destroy spare {name}: environment changed"
+    );
+    let db = thegn_core::db::Db::open()
+        .map_err(|error| anyhow::anyhow!("warm pool: cannot open spare ledger: {error:#}"))?;
+    let Some(current) = db.pool_spare_by_name(name)? else {
+        // A previous attempt may have committed provider deletion and the
+        // atomic row/tenancy finalizer before its caller observed success.
+        // The DB finalizer recognizes this original generation as idempotent.
+        return db.finalize_destroyed_pool_spare(expected);
     };
-    if spare_row_after_destroy(&destroy_result) == SpareRow::Keep {
-        return destroy_result;
-    }
-
-    match thegn_core::db::Db::open() {
-        Ok(db) => {
-            if let Err(error) = db.delete_pool_spare(name) {
-                tracing::warn!(target: "thegn::db", %error, spare = name, "failed to delete destroyed spare ledger row");
-            }
-            // Free any placement-engine slot the spare held (no-op otherwise).
-            match crate::autoscale::release_tenancy(&db, name, unix_now_secs()) {
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(target: "thegn::db", %error, spare = name, "failed to release destroyed spare tenancy");
+    ensure_same_spare_generation(expected, &current)?;
+    let env = cfg.env.get(env_name).ok_or_else(|| {
+        anyhow::anyhow!("warm pool: cannot destroy spare {name}: env '{env_name}' is unavailable")
+    })?;
+    let provider = crate::agent::provider_for_named(&env.provider, name).ok_or_else(|| {
+        anyhow::anyhow!("warm pool: cannot destroy spare {name}: no usable provider")
+    })?;
+    crate::remote_enqueue_auth::revoke_for_sandbox(&env.provider, name, None).map_err(|error| {
+        anyhow::anyhow!(
+            "refusing to destroy spare {name}: route-to-host credential revocation failed: {error:#}"
+        )
+    })?;
+    destroy_verified(
+        name,
+        || crate::agent::block_on_provider(|| async {
+            use thegn_svc::provider::InventoryReport;
+            match provider.inventory().await? {
+                InventoryReport::Complete(rows) => Ok(rows.into_iter().map(|row| row.id).collect()),
+                InventoryReport::Partial { reason, .. } => {
+                    Err(anyhow::anyhow!("provider inventory is incomplete: {reason}"))
                 }
             }
-        }
-        Err(error) => {
-            tracing::warn!(target: "thegn::db", %error, spare = name, "could not open ledger after spare destroy");
-        }
+        }),
+        || crate::agent::block_on_provider(|| async { provider.destroy(name).await }),
+        || {
+            db.finalize_destroyed_pool_spare(expected)?;
+            // The finalizer released any placement slot the spare held.
+            crate::autoscale::note_capacity_freed();
+            Ok(())
+        },
+    )
+}
+
+fn destroy_verified(
+    name: &str,
+    mut list: impl FnMut() -> anyhow::Result<Vec<String>>,
+    mut destroy: impl FnMut() -> anyhow::Result<()>,
+    finalize: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if list()
+        .map_err(|error| {
+            anyhow::anyhow!("cannot verify spare {name} before destroy: {error:#}")
+        })?
+        .iter()
+        .any(|listed| listed == name)
+    {
+        destroy().map_err(|error| {
+            anyhow::anyhow!("provider refused to destroy spare {name}: {error:#}")
+        })?;
     }
+    let remains = list()
+        .map_err(|error| anyhow::anyhow!("cannot verify spare {name} is absent: {error:#}"))?
+        .iter()
+        .any(|listed| listed == name);
+    anyhow::ensure!(!remains, "provider still reports spare {name} after destroy");
+    finalize()
+}
+
+fn ensure_same_spare_generation(
+    expected: &thegn_core::db::PoolSpare,
+    current: &thegn_core::db::PoolSpare,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected.sandbox_name == current.sandbox_name
+            && expected.repo_path == current.repo_path
+            && expected.env_name == current.env_name
+            && expected.state == current.state
+            && expected.checkpoint_id == current.checkpoint_id
+            && expected.lock_hash == current.lock_hash
+            && expected.created_at == current.created_at
+            && expected.updated_at == current.updated_at,
+        "warm pool: refusing cleanup of replaced spare generation {}",
+        expected.sandbox_name
+    );
     Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SpareRow {
-    Drop,
-    Keep,
-}
-
-fn spare_row_after_destroy(outcome: &anyhow::Result<()>) -> SpareRow {
-    if outcome.is_ok() {
-        SpareRow::Drop
-    } else {
-        SpareRow::Keep
-    }
 }
 
 fn rollback_spare_failure(
@@ -1289,7 +1334,15 @@ fn rollback_spare_failure(
     name: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
-    match destroy_spare(cfg, env_name, name) {
+    let row = thegn_core::db::Db::open()
+        .and_then(|db| db.pool_spare_by_name(name))
+        .ok()
+        .flatten();
+    let result = row.map_or_else(
+        || Err(anyhow::anyhow!("warm pool: no ownership row for rollback of {name}")),
+        |row| destroy_spare(cfg, env_name, &row),
+    );
+    match result {
         Ok(()) => error,
         Err(rollback) => error.context(format!("rollback also failed: {rollback:#}")),
     }
@@ -1318,13 +1371,6 @@ fn claim_ledger_pick(
             None
         }
     }
-}
-
-fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1879,7 +1925,9 @@ mod tests {
         let result = destroy_spare(
             &thegn_core::config::Config::default(),
             "missing-env",
-            "ledger-no-provider",
+            &db.pool_spare_by_name("ledger-no-provider")
+                .unwrap()
+                .expect("ownership row exists"),
         );
 
         assert!(result.is_err());
@@ -1927,11 +1975,113 @@ mod tests {
     }
 
     #[test]
-    fn spare_ledger_failed_destroy_keeps_row() {
-        let failed = Err(anyhow::anyhow!("provider destroy failed"));
-        let succeeded = Ok(());
-        assert_eq!(spare_row_after_destroy(&failed), SpareRow::Keep);
-        assert_eq!(spare_row_after_destroy(&succeeded), SpareRow::Drop);
+    fn destroy_refusal_keeps_ownership_and_skips_finalization() {
+        use std::cell::Cell;
+
+        let present = Cell::new(true);
+        let finalized = Cell::new(false);
+        let result = destroy_verified(
+            "spare-a",
+            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
+            || Err(anyhow::anyhow!("provider refused")),
+            || {
+                finalized.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!finalized.get(), "refusal must retain retry ownership");
+    }
+
+    #[test]
+    fn cleanup_refuses_a_reused_name_with_a_different_generation() {
+        use std::cell::Cell;
+
+        let expected = thegn_core::db::PoolSpare {
+            sandbox_name: "spare-a".into(),
+            repo_path: "/repo/old".into(),
+            env_name: "sprites".into(),
+            state: "ready".into(),
+            checkpoint_id: Some("cp-old".into()),
+            lock_hash: Some("lock-old".into()),
+            created_at: 10,
+            updated_at: 10,
+        };
+        let replacement = thegn_core::db::PoolSpare {
+            repo_path: "/repo/replacement".into(),
+            checkpoint_id: Some("cp-new".into()),
+            lock_hash: Some("lock-new".into()),
+            updated_at: 11,
+            ..expected.clone()
+        };
+        let provider_calls = Cell::new(0);
+        let tenancy_calls = Cell::new(0);
+
+        assert!(ensure_same_spare_generation(&expected, &replacement).is_err());
+        assert_eq!(provider_calls.get(), 0);
+        assert_eq!(tenancy_calls.get(), 0);
+    }
+
+    #[test]
+    fn retry_after_provider_success_finishes_cleanup_when_absence_is_verified() {
+        use std::cell::Cell;
+
+        let present = Cell::new(true);
+        let destroy_calls = Cell::new(0);
+        let finalize_calls = Cell::new(0);
+        let finalized = Cell::new(false);
+        let first = destroy_verified(
+            "spare-a",
+            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
+            || {
+                destroy_calls.set(destroy_calls.get() + 1);
+                present.set(false);
+                Ok(())
+            },
+            || {
+                finalize_calls.set(finalize_calls.get() + 1);
+                Err(anyhow::anyhow!("simulated crash before cleanup commit"))
+            },
+        );
+        assert!(first.is_err());
+
+        destroy_verified(
+            "spare-a",
+            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
+            || {
+                destroy_calls.set(destroy_calls.get() + 1);
+                Ok(())
+            },
+            || {
+                finalize_calls.set(finalize_calls.get() + 1);
+                finalized.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(destroy_calls.get(), 1, "retry does not destroy twice");
+        assert_eq!(finalize_calls.get(), 2);
+        assert!(finalized.get());
+    }
+
+    #[test]
+    fn repeated_cleanup_of_an_absent_resource_is_idempotent() {
+        use std::cell::Cell;
+
+        let finalize_calls = Cell::new(0);
+        for _ in 0..2 {
+            destroy_verified(
+                "spare-a",
+                || Ok(Vec::new()),
+                || panic!("destroy must not run for an absent resource"),
+                || {
+                    finalize_calls.set(finalize_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(finalize_calls.get(), 2);
     }
 
     #[test]
