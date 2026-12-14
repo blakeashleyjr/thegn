@@ -419,6 +419,18 @@ it is drawn.
 - **WHEN** no pane is between its spawn and its first output
 - **THEN** no sampler thread exists and no descendant sampling occurs
 
+### Requirement: Natural PTY exits are reported without termination grace
+
+When a PTY child has already exited, the host SHALL report its exit without
+waiting for the configured termination grace, while still terminating any
+surviving members of the owned process group.
+
+#### Scenario: PTY child exits naturally
+
+- **WHEN** a PTY child exits and its output stream reaches EOF
+- **THEN** the host reports the child's exit without the termination grace delay
+- **AND** any surviving process group members are still killed
+
 ### Requirement: Tabs reorder and panes move between tabs
 
 thegn SHALL provide `move-tab-left` / `move-tab-right` (default

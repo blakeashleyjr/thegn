@@ -160,13 +160,26 @@ pub(crate) fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>, log: WriterL
 }
 
 /// Strip bracketed-paste markers embedded in pasted content. Without this, a
-/// clipboard payload containing `ESC[201~` closes the paste bracket early and
-/// its tail is interpreted as keystrokes (bracketed-paste command injection); a
+/// clipboard payload containing a 7-bit or 8-bit end marker closes the paste
+/// bracket early and its tail is interpreted as keystrokes (bracketed-paste command injection); a
 /// stray start marker is dropped too so the payload can't re-open a nested
 /// bracket.
 pub(crate) fn neutralize_paste_markers(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("\x1b[201~") || text.contains("\x1b[200~") {
-        std::borrow::Cow::Owned(text.replace("\x1b[201~", "").replace("\x1b[200~", ""))
+    if ["\x1b[201~", "\x1b[200~", "\u{9b}201~", "\u{9b}200~"]
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        let mut safe = text.to_owned();
+        loop {
+            let before = safe.len();
+            for marker in ["\x1b[201~", "\x1b[200~", "\u{9b}201~", "\u{9b}200~"] {
+                safe = safe.replace(marker, "");
+            }
+            if safe.len() == before {
+                break;
+            }
+        }
+        std::borrow::Cow::Owned(safe)
     } else {
         std::borrow::Cow::Borrowed(text)
     }
@@ -412,6 +425,12 @@ mod tests {
         // A stray start marker is dropped too.
         let with_start = "a\x1b[200~b";
         assert_eq!(neutralize_paste_markers(with_start), "ab");
+
+        // 8-bit CSI is also recognized by terminals that honor C1 controls.
+        let with_c1 = "before\u{9b}201~middle\u{9b}200~after";
+        assert_eq!(neutralize_paste_markers(with_c1), "beforemiddleafter");
+        let marker_revealed_by_removal = "\x1b[20\x1b[200~1~";
+        assert_eq!(neutralize_paste_markers(marker_revealed_by_removal), "");
 
         // Clean text is passed through by reference (no allocation, no change).
         let clean = "plain text\nline two";

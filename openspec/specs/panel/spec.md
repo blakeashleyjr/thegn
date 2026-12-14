@@ -277,7 +277,7 @@ confirmation and dispatch the same selected or all-unresolved feedback through
 the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
-and embedded bracketed-paste terminators neutralized.
+and embedded 7-bit or 8-bit bracketed-paste terminators neutralized.
 
 #### Scenario: Selected thread is pasted to a live agent
 

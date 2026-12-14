@@ -19,6 +19,9 @@ on the left in bold and its live keybind on the right in a right-aligned raised
 keycap. The block MUST use the active theme's accent, muted, and surface colors.
 At narrow widths it MUST truncate the action with an ellipsis before
 sacrificing the keybind.
+Hint text MUST be clipped by terminal display columns, including when a live
+chord or action label contains wide Unicode characters, and the ellipsis MUST
+fit within the row's available columns.
 
 #### Scenario: A focused pane teaches its keys
 
@@ -30,6 +33,11 @@ sacrificing the keybind.
 
 - **WHEN** a focused pane's action is wider than the available hint row
 - **THEN** the action is shortened with an ellipsis while its keybind remains visible
+
+#### Scenario: Wide Unicode hint
+
+- **WHEN** a focused zone's chord or action label contains wide Unicode characters
+- **THEN** the rendered hint stays within the panel columns and the ellipsis fits in the clipped text
 
 #### Scenario: Content wins
 
