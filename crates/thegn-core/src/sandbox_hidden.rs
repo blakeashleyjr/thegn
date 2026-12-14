@@ -317,7 +317,7 @@ pub(crate) fn host_hidden_masks(
         .iter()
         .filter_map(|path| {
             let kind = crate::sandbox_runtime_escape::kind_from_metadata(
-                std::fs::symlink_metadata(&path).ok().as_ref(),
+                std::fs::symlink_metadata(path).ok().as_ref(),
             )?;
             Some((path.clone(), kind))
         })
@@ -437,10 +437,6 @@ mod tests {
         )
     }
 
-    fn s(path: PathBuf) -> PathBuf {
-        path
-    }
-
     #[test]
     fn credential_locations_are_hidden() {
         let f = fixture();
@@ -454,13 +450,13 @@ mod tests {
             ".keychain",
             ".gnupg",
         ] {
-            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+            assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }
         // Absent entries add nothing; the agent's own login stays readable.
-        assert!(!h.contains(&s(f.home.join(".kube"))));
+        assert!(!h.contains(&f.home.join(".kube")));
         assert!(
             !h.iter()
-                .any(|p| p.contains("/.claude/") || p.ends_with("/.claude")),
+                .any(|p| p.starts_with(f.home.join(".claude"))),
             "{h:?}"
         );
         assert!(!STANDARD_CREDENTIAL_PATHS.contains(&".claude"));
@@ -469,7 +465,7 @@ mod tests {
             ".thegn/profiles/other",
             ".claude-profiles/other",
         ] {
-            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+            assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }
     }
 
@@ -498,7 +494,7 @@ mod tests {
             ".claude-profiles/work",
         ] {
             assert!(
-                !h.contains(&s(f.home.join(rel))),
+                !h.contains(&f.home.join(rel)),
                 "active {rel} hidden: {h:?}"
             );
         }
@@ -508,7 +504,7 @@ mod tests {
             ".claude-profiles/other",
         ] {
             assert!(
-                h.contains(&s(f.home.join(rel))),
+                h.contains(&f.home.join(rel)),
                 "sibling {rel} not hidden: {h:?}"
             );
         }
@@ -566,7 +562,7 @@ mod tests {
             None,
         );
         for rel in expected {
-            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+            assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }
         let home = f.home.as_path();
         let masks = host_hidden_masks(&h, &[(home, home)], &[]);
@@ -606,7 +602,7 @@ mod tests {
             .count();
         assert!(group_paths <= MAX_SCAN, "scanned {group_paths} groups");
         #[cfg(unix)]
-        assert!(!h.contains(&s(f.home.join("outside.com.1password"))));
+        assert!(!h.contains(&f.home.join("outside.com.1password")));
     }
 
     #[test]
@@ -626,24 +622,24 @@ mod tests {
             None,
         );
         for rel in MACOS_CREDENTIAL_PATHS {
-            assert!(!h.contains(&s(f.home.join(rel))), "{rel} hidden on Linux");
+            assert!(!h.contains(&f.home.join(rel)), "{rel} hidden on Linux");
         }
-        assert!(!h.contains(&s(group)));
-        assert!(h.contains(&s(f.home.join(".aws"))));
+        assert!(!h.contains(&group));
+        assert!(h.contains(&f.home.join(".aws")));
     }
 
     #[test]
     fn ssh_private_entries_are_hidden_and_public_ones_stay() {
         let f = fixture();
         let h = hidden(&f);
-        assert!(h.contains(&s(f.home.join(".ssh/id_ed25519"))), "{h:?}");
+        assert!(h.contains(&f.home.join(".ssh/id_ed25519")), "{h:?}");
         for public in ["id_ed25519.pub", "known_hosts", "config"] {
             assert!(
-                !h.contains(&s(f.home.join(".ssh").join(public))),
+                !h.contains(&f.home.join(".ssh").join(public)),
                 "{public}"
             );
         }
-        assert!(!h.contains(&s(f.home.join(".ssh"))));
+        assert!(!h.contains(&f.home.join(".ssh")));
         assert!(ssh_entry_is_public("known_hosts.old"));
         assert!(ssh_entry_is_public("work.pub"));
         assert!(!ssh_entry_is_public("id_rsa"));
@@ -654,15 +650,15 @@ mod tests {
     fn sibling_repositories_are_hidden_but_the_worktree_and_checkout_stay() {
         let f = fixture();
         let h = hidden(&f);
-        assert!(h.contains(&s(f.home.join("code/other"))), "{h:?}");
-        assert!(h.contains(&s(f.home.join("code/bare.git"))), "{h:?}");
-        assert!(h.contains(&s(f.home.join("wt/app/other-lane"))), "{h:?}");
+        assert!(h.contains(&f.home.join("code/other")), "{h:?}");
+        assert!(h.contains(&f.home.join("code/bare.git")), "{h:?}");
+        assert!(h.contains(&f.home.join("wt/app/other-lane")), "{h:?}");
         for kept in ["code/app", "wt/app/lane", "code/notes", ".config/nvim"] {
-            assert!(!h.contains(&s(f.home.join(kept))), "{kept} hidden: {h:?}");
+            assert!(!h.contains(&f.home.join(kept)), "{kept} hidden: {h:?}");
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn sibling_repository_with_non_utf8_name_stays_lossless_through_mask_planning() {
         use std::os::unix::ffi::OsStrExt;
@@ -681,7 +677,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn hidden_credentials_under_non_utf8_home_keep_their_native_paths() {
         use std::os::unix::ffi::OsStrExt;
@@ -715,10 +711,10 @@ mod tests {
             None,
             None,
         );
-        assert!(h.contains(&s(f.home.join("neighbour"))), "{h:?}");
-        assert!(!h.contains(&s(f.home.join("proj"))));
-        assert!(!h.contains(&s(f.home.join(".config/nvim"))));
-        assert!(!h.contains(&s(f.home.clone())));
+        assert!(h.contains(&f.home.join("neighbour")), "{h:?}");
+        assert!(!h.contains(&f.home.join("proj")));
+        assert!(!h.contains(&f.home.join(".config/nvim")));
+        assert!(!h.contains(&f.home));
     }
 
     #[cfg(unix)]
@@ -732,8 +728,8 @@ mod tests {
         // A credential link to home itself must not hide home.
         std::os::unix::fs::symlink(&f.home, f.home.join(".azure")).unwrap();
         let h = hidden(&f);
-        assert!(h.contains(&s(elsewhere)), "{h:?}");
-        assert!(!h.contains(&s(f.home.clone())), "{h:?}");
+        assert!(h.contains(&elsewhere), "{h:?}");
+        assert!(!h.contains(&f.home), "{h:?}");
     }
 
     #[test]

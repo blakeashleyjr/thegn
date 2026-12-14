@@ -1223,6 +1223,17 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             if let Some(note) = thegn_core::sandbox::hostname_rules_note(&spec) {
                 warnings.push(note);
             }
+            if let Err(refusal) = thegn_core::sandbox::validate_hidden_paths(&spec) {
+                return Err(SandboxHalt {
+                    env_name: env_name.clone(),
+                    placement: placement_label.clone(),
+                    reason: thegn_core::sandbox::refusal_context(&anyhow::Error::new(refusal)),
+                    ask,
+                    dormant: None,
+                    sealed_home: false,
+                }
+                .into());
+            }
             // The full candidate has passed the current floor, home and compose
             // gates above. Reuse only its prior ensure/exec failure; those gates
             // remain live for every resolution, including ones using this memo.

@@ -1192,17 +1192,7 @@ fn launchable_guarded<'a>(
     control_dirs: &[std::path::PathBuf],
     protected_dirs: &[std::path::PathBuf],
 ) -> Result<std::borrow::Cow<'a, SandboxSpec>, EnterError> {
-    if let Some(path) = spec.hidden_paths.iter().find(|path| path.to_str().is_none()) {
-        return Err(refusal(
-            spec,
-            RefusalClass::HiddenPathUnrepresentable,
-            None,
-            format!(
-                "hidden host path `{}` cannot be expressed losslessly by sandbox backend arguments",
-                path.display()
-            ),
-        ));
-    }
+    validate_hidden_paths(spec)?;
     admit_volumes(spec)?;
     if let Some(message) = compose_policy_refusal(spec) {
         return Err(refusal(spec, RefusalClass::ComposePolicy, None, message));
@@ -1331,6 +1321,23 @@ fn launchable_guarded<'a>(
         })?;
     }
     Ok(view)
+}
+
+/// Refuse a sandbox whose hidden host paths cannot be represented losslessly
+/// in backend arguments. Host preparation calls this before reusing a cached
+/// runtime failure, because this is a policy decision rather than a probe miss.
+pub fn validate_hidden_paths(spec: &SandboxSpec) -> Result<(), EnterError> {
+    if let Some(path) = spec.hidden_paths.iter().find(|path| path.to_str().is_none()) {
+        let display = path.to_string_lossy().into_owned();
+        return Err(refusal(
+            spec,
+            RefusalClass::HiddenPathUnrepresentable,
+            Some(display),
+            "a hidden host path cannot be expressed losslessly by sandbox backend arguments"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
