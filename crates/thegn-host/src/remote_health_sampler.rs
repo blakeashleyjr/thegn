@@ -1,7 +1,7 @@
 //! The background remote-sandbox health sampler (OpenSpec
 //! `remote-sandbox-visibility`, slice 3).
 //!
-//! [`tick`] is the throttled entry the hydration pass calls beside the reapers.
+//! `tick` is the throttled entry the hydration pass calls beside the reapers.
 //! One pass reads the fleet listing (the same read `thegn fleet` uses), then
 //! runs the in-sandbox probe ([`thegn_core::remote_health::PROBE_SCRIPT`])
 //! through the provider exec API for each worktree-owned sandbox the provider
@@ -9,13 +9,13 @@
 //! exec would wake and bill it.
 //!
 //! Each reading is compared with the stored previous one
-//! ([`record_sample`]): restart and OOM events are classified, refined with the
+//! (`record_sample`): restart and OOM events are classified, refined with the
 //! provider facts, journaled in `remote_events`, and raised once as
 //! `resource_alert` notifications, as is a lifetime under one hour. A probe
 //! that fails or times out stores nothing (never a fabricated sample) and backs
-//! that sandbox off for [`BACKOFF`].
+//! that sandbox off for `BACKOFF`.
 //!
-//! [`explain_lost_stream`] is the exec-stream-end hook: when a stream ends
+//! `explain_lost_stream` is the exec-stream-end hook: when a stream ends
 //! without an exit status, one immediate probe replaces the bare message with
 //! the specific restart warning when the boot id changed.
 

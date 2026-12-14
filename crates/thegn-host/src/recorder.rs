@@ -1,6 +1,6 @@
 //! The host-loop asciicast recorder (`Action::ToggleRecorder`).
 //!
-//! The event loop never touches the file: [`Recorder::start`] only resolves
+//! The event loop never touches the file: `Recorder::start` only resolves
 //! the recordings directory from the environment and spawns a named writer
 //! thread, which creates the directory and the `.cast` file, writes the
 //! header and then every frame through a buffered writer. Frames cross a
@@ -14,6 +14,8 @@ use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -21,7 +23,7 @@ use anyhow::{Context, Result};
 /// Frames the loop may queue ahead of the writer before the recording stops.
 const QUEUE_FRAMES: usize = 64;
 
-const WRITER_THREAD_NAME: &str = "thegn-cast-recorder";
+const WRITER_THREAD_NAME: &str = "thegn-cast";
 
 /// The writer's final word on one recording.
 #[derive(Debug)]
@@ -33,7 +35,7 @@ pub enum Outcome {
 }
 
 /// Why a frame was not queued; either way the recording is over and the
-/// caller should drop the [`Recorder`].
+/// caller should drop the `Recorder`.
 #[derive(Debug, PartialEq)]
 pub enum FrameError {
     /// The writer fell behind by a full queue (slow or networked disk).
@@ -52,6 +54,50 @@ pub struct Recorder {
     start: Instant,
 }
 
+/// Owns the single outstanding writer so a blocked filesystem cannot produce
+/// an unbounded succession of recorder threads and queues.
+#[derive(Default)]
+pub(crate) struct RecorderWorkers {
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RecorderWorkers {
+    pub(crate) fn reap(&self) {
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(worker) = worker.take() {
+                if let Err(error) = worker.join() {
+                    tracing::debug!(target: "thegn::lifecycle", ?error, "recording writer panicked");
+                }
+            }
+        }
+    }
+
+    /// Wait for the final writer only after the event loop has returned.
+    pub(crate) fn wait_until(&self, deadline: std::time::Instant) {
+        loop {
+            self.reap();
+            let pending = self
+                .worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            if !pending || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            tracing::warn!(target: "thegn::shutdown", "recording writer did not finish before the shutdown deadline");
+        }
+    }
+}
+
 /// The recordings directory under the XDG state home. An empty or relative
 /// `XDG_STATE_HOME` is ignored, as the XDG spec requires, so a cast never
 /// lands under the current directory.
@@ -66,27 +112,38 @@ pub(crate) fn recordings_dir_for(env: &dyn Fn(&str) -> Option<OsString>) -> Path
 impl Recorder {
     /// Start recording a `cols`x`rows` screen. Only spawns the writer; the
     /// directory and file are created on it.
-    pub fn start(
+    pub(crate) fn start(
+        workers: &RecorderWorkers,
         cols: usize,
         rows: usize,
         report: impl FnOnce(Outcome) + Send + 'static,
     ) -> Result<Self> {
         let dir = recordings_dir_for(&|key| std::env::var_os(key));
-        Self::start_in(dir, cols, rows, report)
+        Self::start_in(workers, dir, cols, rows, report)
     }
 
     fn start_in(
+        workers: &RecorderWorkers,
         dir: PathBuf,
         cols: usize,
         rows: usize,
         report: impl FnOnce(Outcome) + Send + 'static,
     ) -> Result<Self> {
+        workers.reap();
+        let mut worker = workers
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        anyhow::ensure!(worker.is_none(), "previous recording is still finalizing");
         let (tx, rx) = sync_channel(QUEUE_FRAMES);
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        std::thread::Builder::new()
-            .name(WRITER_THREAD_NAME.into())
-            .spawn(move || report(run_writer(&dir, cols, rows, &shell, rx)))
-            .context("start recording writer")?;
+        *worker = Some(
+            thegn_core::thread_name::try_spawn_named(WRITER_THREAD_NAME, move || {
+                crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+                report(run_writer(&dir, cols, rows, &shell, rx));
+            })
+            .context("start recording writer")?,
+        );
         Ok(Self {
             tx,
             start: Instant::now(),
@@ -199,8 +256,10 @@ mod tests {
         let mut paths = Vec::new();
         for payload in ["first frame", "second frame"] {
             let (report, rx) = reporter();
+            let workers = RecorderWorkers::default();
             let mut recorder =
-                Recorder::start_in(dir.path().to_path_buf(), 80, 24, report).expect("start");
+                Recorder::start_in(&workers, dir.path().to_path_buf(), 80, 24, report)
+                    .expect("start");
             recorder.write_frame(payload).expect("queue frame");
             recorder.finish();
             match outcome(&rx) {
@@ -230,7 +289,9 @@ mod tests {
         let file = tempfile::NamedTempFile::new().expect("blocking file");
         let dir = file.path().join("recordings");
         let (report, rx) = reporter();
-        let mut recorder = Recorder::start_in(dir, 80, 24, report).expect("start never does I/O");
+        let workers = RecorderWorkers::default();
+        let mut recorder =
+            Recorder::start_in(&workers, dir, 80, 24, report).expect("start never does I/O");
         match outcome(&rx) {
             Outcome::Failed(error) => {
                 assert!(error.contains("create recordings directory"), "{error}");
@@ -253,11 +314,64 @@ mod tests {
         assert_eq!(recorder.write_frame("frame"), Err(FrameError::FellBehind));
     }
 
-    struct FailingWriter;
+    #[test]
+    fn a_full_queue_surfaces_the_warning_without_another_event() {
+        let (tx, _rx) = sync_channel(QUEUE_FRAMES);
+        let mut recorder = Recorder {
+            tx,
+            start: Instant::now(),
+        };
+        for _ in 0..QUEUE_FRAMES {
+            recorder.write_frame("frame").expect("queue has room");
+        }
+        assert_eq!(
+            recorder.write_frame("overflow"),
+            Err(FrameError::FellBehind)
+        );
+
+        let mut toasts = crate::toast::Toasts::default();
+        let damage = crate::run::push_recorder_overflow_warning(&mut toasts, Instant::now());
+        assert!(damage, "the loop must retain damage for the warning frame");
+        let mut surface = termwiz::surface::Surface::new(80, 24);
+        toasts.render(
+            &mut surface,
+            crate::compositor::Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        let text = (0..surface.get_lines().num_lines())
+            .map(|row| {
+                surface
+                    .get_lines()
+                    .get_row(row)
+                    .map(|cells| {
+                        cells
+                            .iter()
+                            .map(|cell| cell.str().to_string())
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Recording stopped: the disk could not keep up"));
+    }
+
+    struct FailingWriter {
+        writes: usize,
+    }
 
     impl Write for FailingWriter {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("injected disk failure"))
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == 1 {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::other("injected frame write failure"))
+            }
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -281,9 +395,66 @@ mod tests {
     #[test]
     fn frame_write_failure_is_reported_by_the_writer() {
         let (tx, rx) = sync_channel(1);
+        tx.send(Frame {
+            elapsed: 0.1,
+            data: "frame".to_string(),
+        })
+        .expect("queue frame for injected failure");
         drop(tx);
-        let error = write_cast(FailingWriter, 80, 24, "/bin/sh", rx).unwrap_err();
-        assert!(format!("{error:#}").contains("injected disk failure"));
+        let error = write_cast(FailingWriter { writes: 0 }, 80, 24, "/bin/sh", rx).unwrap_err();
+        assert!(format!("{error:#}").contains("write cast frame"));
+        assert!(format!("{error:#}").contains("injected frame write failure"));
+    }
+
+    #[test]
+    fn restart_is_rejected_while_the_previous_writer_is_blocked() {
+        let dir = tempfile::tempdir().expect("temporary recordings directory");
+        let workers = RecorderWorkers::default();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let blocked = std::thread::spawn(move || {
+            started_tx.send(()).expect("test keeps started receiver");
+            release_rx.recv().expect("test releases blocked writer");
+        });
+        *workers.worker.lock().unwrap() = Some(blocked);
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker is blocked before restart");
+
+        let (report, _rx) = reporter();
+        let result = Recorder::start_in(&workers, dir.path().to_path_buf(), 80, 24, report);
+        assert!(result.is_err(), "a blocked writer must prevent a restart");
+
+        release_tx.send(()).expect("release blocked writer");
+        workers.wait_until(Instant::now() + Duration::from_secs(1));
+        let (report, rx) = reporter();
+        let recorder = Recorder::start_in(&workers, dir.path().to_path_buf(), 80, 24, report)
+            .expect("restart after the prior writer exits");
+        recorder.finish();
+        workers.wait_until(Instant::now() + Duration::from_secs(1));
+        assert!(matches!(outcome(&rx), Outcome::Saved(_)));
+    }
+
+    #[test]
+    fn shutdown_waits_for_queued_frames_to_be_flushed() {
+        let dir = tempfile::tempdir().expect("temporary recordings directory");
+        let workers = RecorderWorkers::default();
+        let (report, rx) = reporter();
+        let mut recorder =
+            Recorder::start_in(&workers, dir.path().to_path_buf(), 80, 24, report).expect("start");
+        recorder
+            .write_frame("queued before quit")
+            .expect("queue frame");
+        recorder.finish();
+
+        workers.wait_until(Instant::now() + Duration::from_secs(1));
+        match outcome(&rx) {
+            Outcome::Saved(path) => {
+                let contents = std::fs::read_to_string(path).expect("read finalized cast");
+                assert!(contents.contains("queued before quit"));
+            }
+            Outcome::Failed(error) => panic!("recording failed during shutdown: {error}"),
+        }
     }
 
     #[test]
@@ -300,7 +471,7 @@ mod tests {
             let env = |key: &str| match key {
                 "XDG_STATE_HOME" => Some(OsString::from(state)),
                 "HOME" => Some(OsString::from("/home/u")),
-                "LOCALAPPDATA" => Some(OsString::from("/home/u/AppData/Local")),
+                "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\u\AppData\Local")),
                 _ => None,
             };
             let dir = recordings_dir_for(&env);
@@ -308,6 +479,11 @@ mod tests {
             if cfg!(unix) {
                 assert_eq!(dir, PathBuf::from("/home/u/.local/state/thegn/recordings"));
             }
+            #[cfg(windows)]
+            assert_eq!(
+                dir,
+                PathBuf::from(r"C:\Users\u\AppData\Local\thegn\recordings")
+            );
         }
         let env = |key: &str| (key == "XDG_STATE_HOME").then(|| OsString::from("/srv/state"));
         if cfg!(unix) {
@@ -316,5 +492,18 @@ mod tests {
                 PathBuf::from("/srv/state/thegn/recordings")
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_state_home_falls_back_to_local_app_data() {
+        let env = |key: &str| match key {
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\u")),
+            _ => None,
+        };
+        assert_eq!(
+            recordings_dir_for(&env),
+            PathBuf::from(r"C:\Users\u\AppData\Local\thegn\recordings")
+        );
     }
 }

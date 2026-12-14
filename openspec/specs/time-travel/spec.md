@@ -217,3 +217,8 @@ where an empty or relative `XDG_STATE_HOME` is ignored in favour of
 - **WHEN** `XDG_STATE_HOME` is empty or relative
 - **THEN** the recording is written under `~/.local/state/thegn/recordings`,
   never under the current directory
+
+#### Scenario: Windows uses the local application state directory
+
+- **WHEN** the recording runs on Windows and `LOCALAPPDATA` is unset
+- **THEN** the recording is written under `%USERPROFILE%\AppData\Local\thegn\recordings`

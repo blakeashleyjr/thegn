@@ -611,6 +611,13 @@ heartbeat freshness window.
 - **THEN** the credential is reused without exposing it in argv or revoking the
   token already exported by a live pane
 
+#### Scenario: SSH credential reads skip non-UTF-8 login output
+
+- **WHEN** SSH login output contains non-UTF-8 bytes before the credential
+  protocol marker and a valid credential payload after it
+- **THEN** the credential is parsed and reused, while malformed or non-UTF-8
+  credential payloads are rejected
+
 ### Requirement: Host enqueue resolves registered remote metadata
 
 The host merge-add handler SHALL resolve target repository membership, current

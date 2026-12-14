@@ -48,7 +48,7 @@ use crate::palette::build_palette;
 use crate::pane::PaneEvent;
 use crate::panel::gitui::{self, GitFlow, GitMsg, GitView, StagePane};
 use crate::panes::{Panes, prewarm_requests, relayout, relayout_strip};
-use crate::recorder::Recorder;
+use crate::recorder::{Recorder, RecorderWorkers};
 use crate::wizard;
 use thegn_core::store::{
     CacheStore, NotificationStore, PoolStore, WorkspaceStore, WorktreeAuxStore,
@@ -435,6 +435,7 @@ fn spawn_paste_image(
 /// appends every frame pushed to the terminal; the loop only queues frames.
 fn toggle_recorder(
     recorder: &mut Option<Recorder>,
+    workers: &RecorderWorkers,
     rows: usize,
     cols: usize,
     toasts: &mut crate::toast::Toasts,
@@ -470,7 +471,7 @@ fn toggle_recorder(
                 tracing::debug!(target: "thegn::lifecycle", %error, "recording result toast wake failed");
             }
         };
-        match Recorder::start(cols, rows, report) {
+        match Recorder::start(workers, cols, rows, report) {
             Ok(r) => {
                 toasts.success(
                     "Recording started...".to_string(),
@@ -487,6 +488,18 @@ fn toggle_recorder(
             }
         }
     }
+}
+
+pub(crate) fn push_recorder_overflow_warning(
+    toasts: &mut crate::toast::Toasts,
+    now: std::time::Instant,
+) -> bool {
+    toasts.info_ttl(
+        "Recording stopped: the disk could not keep up".to_string(),
+        now,
+        std::time::Duration::from_secs(5),
+    );
+    true
 }
 
 /// Fetch the git section's heat/velocity/log payload off the loop (skipped
@@ -1448,6 +1461,7 @@ pub async fn main(
     // shut down before the rest of application cleanup so no helper can outlive
     // the UI process.
     let mut clipboard = crate::clipboard::Clipboard::start(waker.clone());
+    let recorder_workers = std::sync::Arc::new(RecorderWorkers::default());
 
     let resident_supervisor =
         thegn_svc::plugin::ResidentSupervisor::new(tokio::runtime::Handle::current());
@@ -1493,6 +1507,7 @@ pub async fn main(
         pane_pids,
         daemon_pid_atomic,
         waker,
+        recorder_workers.clone(),
         theme_store,
         theme_users,
         start,
@@ -1509,6 +1524,7 @@ pub async fn main(
     // Outside the UI loop, including every early/error return. All sessions
     // close together under one application deadline; reloads share this owner.
     let cleanup_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    recorder_workers.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(3));
     desktop_dispatcher.request_stop();
     resident_supervisor.request_shutdown(cleanup_deadline);
     if let Some(worker) = &process_worker {
@@ -7434,6 +7450,7 @@ async fn event_loop<T: Terminal>(
     pane_pids: crate::hydrate::PanePids,
     daemon_pid_atomic: std::sync::Arc<std::sync::atomic::AtomicU32>,
     waker: TerminalWaker,
+    recorder_workers: std::sync::Arc<RecorderWorkers>,
     mut theme_store: crate::theme_store::ThemeStore,
     mut theme_users: Vec<thegn_core::theme_user::UserTheme>,
     start: std::time::Instant,
@@ -10020,6 +10037,7 @@ async fn event_loop<T: Terminal>(
     let mut ingress_rotation: usize = 0;
     let mut pending_wake_source: Option<crate::perf::WakeSource> = None;
     loop {
+        recorder_workers.reap();
         if help_registry.page("index").is_none()
             && help_task.as_ref().is_some_and(|task| task.is_finished())
             && let Some(task) = help_task.take()
@@ -18679,6 +18697,7 @@ async fn event_loop<T: Terminal>(
                 }
             };
             let flush_t0 = std::time::Instant::now();
+            let mut recorder_warning_damage = false;
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes =
                     crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
@@ -18705,11 +18724,8 @@ async fn event_loop<T: Terminal>(
                     // Dropping the recorder lets the writer finalize and report.
                     recorder.take();
                     if error == crate::recorder::FrameError::FellBehind {
-                        toasts.info_ttl(
-                            "Recording stopped: the disk could not keep up".to_string(),
-                            std::time::Instant::now(),
-                            std::time::Duration::from_secs(5),
-                        );
+                        recorder_warning_damage =
+                            push_recorder_overflow_warning(&mut toasts, std::time::Instant::now());
                     }
                 }
                 if !writer.submit_frame(
@@ -18792,7 +18808,7 @@ async fn event_loop<T: Terminal>(
                     writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes)
                 });
             }
-            dirty = false;
+            dirty = recorder_warning_damage;
             last_flush_at = std::time::Instant::now();
             // Record the frame's compose+flush latency (p50/p99 in the rollup)
             // and classify it: cheap incremental fast path vs full recompose.
@@ -31899,6 +31915,7 @@ async fn event_loop<T: Terminal>(
                             Action::ToggleRecorder => {
                                 toggle_recorder(
                                     &mut recorder,
+                                    &recorder_workers,
                                     rows,
                                     cols,
                                     &mut toasts,
