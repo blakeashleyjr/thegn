@@ -516,6 +516,7 @@ pub(crate) fn queue_preset_layout(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_template(
     tab: String,
     worktree: String,
