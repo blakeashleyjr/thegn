@@ -661,7 +661,8 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   seeded nix-store / cargo warm caches — potential user state) are always kept
   and named in the listing. After removing, the report names only what the
   engine actually removed: a resource it refused (an image a container still
-  uses, a mounted volume) is left in place and not counted as reclaimed.
+  uses, a mounted volume) is left in place and not counted as reclaimed by a
+  local prune.
 - `thegn sandbox prune --host <name>` runs the same owned-only prune on a
   provisioned host over its control channel — the way to reclaim the on-host
   images and volumes that `thegn host rm`/`rm-cache` leave behind.

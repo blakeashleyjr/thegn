@@ -3265,7 +3265,15 @@ fn running_containers_impl(with_stats: bool) -> Vec<ContainerInfo> {
         crate::sandbox_backend::available_for_listing,
         |backend, args| run_local_output(&backend_prefix(backend), args),
         oci_stats,
+        docker_resolves_to_podman,
     )
+}
+
+fn docker_resolves_to_podman() -> bool {
+    let mut argv = backend_prefix(Backend::Docker);
+    argv.push("--version".into());
+    output_with_timeout(&argv, PROBE_TIMEOUT)
+        .is_some_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
 }
 
 fn running_containers_with(
@@ -3273,6 +3281,7 @@ fn running_containers_with(
     mut available: impl FnMut(Backend) -> RuntimeProbe,
     mut run: impl FnMut(Backend, &[&str]) -> Option<String>,
     mut stats: impl FnMut(Backend) -> std::collections::HashMap<String, ContainerStat>,
+    mut docker_resolves_to_podman: impl FnMut() -> bool,
 ) -> Vec<ContainerInfo> {
     let mut out = Vec::new();
     if available(Backend::Podman) == RuntimeProbe::Present
@@ -3297,17 +3306,17 @@ fn running_containers_with(
         out.extend(rows);
     }
     // Docker is listed even when podman returned rows: a host can run both
-    // engines. When `docker` is the podman-docker shim it re-lists podman's
-    // containers, so a docker row whose name podman already listed is dropped
-    // rather than shown twice. (Names are unique per engine; the same name on
-    // two real engines is shown once, as podman's.)
+    // engines. Only suppress same-name rows when the docker command resolves to
+    // the podman-docker shim; real engines can own same-named containers.
     if available(Backend::Docker) == RuntimeProbe::Present
         && let Some(stdout) = run(Backend::Docker, &["ps", "--format", "{{json .}}"])
     {
-        let seen: std::collections::HashSet<String> =
-            out.iter().map(|c: &ContainerInfo| c.name.clone()).collect();
         let mut rows = parse_docker_ps(&stdout);
-        rows.retain(|c| !seen.contains(&c.name));
+        if !out.is_empty() && docker_resolves_to_podman() {
+            let seen: std::collections::HashSet<String> =
+                out.iter().map(|c: &ContainerInfo| c.name.clone()).collect();
+            rows.retain(|c| !seen.contains(&c.name));
+        }
         if with_stats {
             apply_stats(&mut rows, &stats(Backend::Docker));
         }

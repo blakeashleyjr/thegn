@@ -1995,7 +1995,8 @@ whitespace trimming).
 
 #### Scenario: Multi-line secret is omitted, not split
 
-- **WHEN** a host-sourced secret value contains a newline (a PEM block)
+- **WHEN** a host-sourced secret value contains a newline (a PEM block) and
+  the launch uses a private on-disk env-file
 - **THEN** its key is omitted with a keys-only warning and no line of the
   value becomes an env-file record
 

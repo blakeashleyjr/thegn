@@ -48,6 +48,7 @@ fn ambient_container_listing_runs_ps_only_for_present_backends() {
             Some(r#"{"Names":"foreign","Image":"alpine","Status":"Up 2 seconds"}"#.into())
         },
         |_| std::collections::HashMap::new(),
+        || false,
     );
     assert_eq!(calls, vec![Backend::Docker]);
     assert_eq!(containers.len(), 1);
@@ -55,10 +56,8 @@ fn ambient_container_listing_runs_ps_only_for_present_backends() {
 }
 
 #[test]
-fn ambient_container_listing_keeps_docker_rows_beside_podman_rows() {
-    // Both engines running: the docker containers must not vanish once podman
-    // lists one. A docker row podman already listed (the podman-docker shim
-    // re-listing podman's containers) is shown once, as podman's.
+fn ambient_container_listing_keeps_same_named_rows_from_real_engines() {
+    // Same names are independent when docker resolves to a real Docker engine.
     let mut calls = Vec::new();
     let containers = running_containers_with(
         false,
@@ -83,13 +82,49 @@ fn ambient_container_listing_keeps_docker_rows_beside_podman_rows() {
             })
         },
         |_| std::collections::HashMap::new(),
+        || false,
     );
     assert_eq!(calls, vec![Backend::Podman, Backend::Docker]);
     let rows: Vec<(&str, &str)> = containers
         .iter()
         .map(|c| (c.name.as_str(), c.backend.as_str()))
         .collect();
-    assert_eq!(rows, vec![("thegn-pod", "podman"), ("web", "docker")]);
+    assert_eq!(
+        rows,
+        vec![
+            ("thegn-pod", "podman"),
+            ("thegn-pod", "docker"),
+            ("web", "docker")
+        ]
+    );
+}
+
+#[test]
+fn ambient_container_listing_deduplicates_podman_docker_shim_rows() {
+    let containers = running_containers_with(
+        false,
+        |backend| match backend {
+            Backend::Podman | Backend::Docker => RuntimeProbe::Present,
+            Backend::PodmanRootful => RuntimeProbe::Absent,
+            _ => unreachable!(),
+        },
+        |backend, _| {
+            Some(match backend {
+                Backend::Podman => {
+                    r#"[{"Names":["thegn-pod"],"Image":"img","Status":"Up"}]"#.into()
+                }
+                Backend::Docker => {
+                    r#"{"Names":"thegn-pod","Image":"img","Status":"Up"}"#.into()
+                }
+                _ => unreachable!(),
+            })
+        },
+        |_| std::collections::HashMap::new(),
+        || true,
+    );
+    assert_eq!(containers.len(), 1);
+    assert_eq!(containers[0].name, "thegn-pod");
+    assert_eq!(containers[0].backend, "podman");
 }
 
 fn prune_fixture_run(_prefix: &[String], argv: &[String]) -> Option<String> {
@@ -186,6 +221,7 @@ fn ambient_container_listing_with_no_present_backend_is_empty_without_ps() {
             None
         },
         |_| std::collections::HashMap::new(),
+        || false,
     );
     assert!(containers.is_empty());
     assert!(calls.is_empty());
@@ -1422,6 +1458,7 @@ fn oci_volume_destination_with_dash_v_metacharacters_is_refused() {
     // options (`:z` relabel, `:ro,exec`) past the mount gate.
     for dest in ["/data:z", "/data:ro,exec", "/da ta"] {
         let mut s = spec(Backend::Docker);
+        s.mounts.clear();
         s.volumes = vec![("thegn-cache".into(), dest.into())];
         match launchable_with(&s, &[]) {
             Err(EnterError::Refused(refusal)) => {
@@ -1432,6 +1469,7 @@ fn oci_volume_destination_with_dash_v_metacharacters_is_refused() {
         }
     }
     let mut s = spec(Backend::Docker);
+    s.mounts.clear();
     s.volumes = vec![("thegn-cache".into(), "/data".into())];
     assert!(launchable_with(&s, &[]).is_ok());
 }
@@ -6936,6 +6974,7 @@ fn container_listing_with_stats_joins_podman5_stats_by_name() {
             Some(r#"[{"Names":["gamehost-db-1"],"Image":"postgres","Status":"Up"}]"#.into())
         },
         |_| parse_stats_rows(PODMAN5_STATS).into_iter().collect(),
+        || false,
     );
     assert_eq!(containers.len(), 1);
     assert_eq!(containers[0].name, "gamehost-db-1");
