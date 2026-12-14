@@ -44,7 +44,41 @@ pub enum ForwardEvent {
         container_port: u16,
     },
     /// The detector will not forward this worktree's ports; `reason` names why.
-    Refused { worktree: String, reason: String },
+    Refused {
+        worktree: String,
+        reason: String,
+        kind: RefusalKind,
+    },
+}
+
+/// Why the detector declined to forward a worktree's ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// A user requested a port, so report the refusal even after a worktree switch.
+    Manual,
+    /// An automatic probe failed; report it only while that worktree is active.
+    Automatic,
+}
+
+pub(crate) fn refusal_status(
+    active_target: Option<&str>,
+    worktree: &str,
+    reason: &str,
+    kind: RefusalKind,
+) -> Option<String> {
+    (active_target == Some(worktree) || kind == RefusalKind::Manual)
+        .then(|| format!("Port forwarding paused: {reason}"))
+}
+
+pub(crate) fn manual_target_changed_status(
+    active_target: Option<&str>,
+    worktree: &str,
+    container_port: u16,
+) -> Option<String> {
+    let reason = format!(
+        "manual forward request for :{container_port} arrived after its worktree stopped being active"
+    );
+    refusal_status(active_target, worktree, &reason, RefusalKind::Manual)
 }
 
 /// A render-facing snapshot of one active forward (mirrored into `FrameModel`).
@@ -348,8 +382,8 @@ pub fn spawn_detector(
         let mut reported: Option<String> = None;
         let mut probe_failures: u32 = 0;
         loop {
-            let wt = target.lock().unwrap().clone();
             let manual_requests: Vec<_> = manual_forwards.lock().unwrap().drain(..).collect();
+            let wt = target.lock().unwrap().clone();
             if wt != tracked {
                 last.clear();
                 runtime = None;
@@ -357,14 +391,14 @@ pub fn spawn_detector(
                 probe_failures = 0;
                 tracked = wt.clone();
             }
-            for refusal in manual_refusals(wt.as_deref(), &manual_requests) {
-                if tx.send(refusal).is_ok() {
+            let mut sleep = idle_backoff;
+            if wt.is_none() {
+                send_manual_request_events(None, None, &manual_requests, None, &tx, || {
                     if let Err(error) = waker.wake() {
                         tracing::trace!(target: "thegn::forward", %error, "refusal wake failed");
                     }
-                }
+                });
             }
-            let mut sleep = idle_backoff;
             if let Some(wt) = wt {
                 // Profile-aware: containers are created as
                 // `thegn-{profile}-{slug}`, so the plain name never
@@ -394,20 +428,18 @@ pub fn spawn_detector(
                 } else {
                     None
                 };
-                if let Some(rt) = manual_runtime {
+                if let Some(rt) = &manual_runtime {
                     runtime = Some(rt.clone());
-                    for event in manual_events(&wt, &rt, manual_requests) {
-                        if tx.send(event).is_ok() {
-                            pulsed = true;
-                        }
-                    }
-                } else if manual_requests_for_wt
-                    && tx
-                        .send(ForwardEvent::Refused {
-                            worktree: wt.clone(),
-                            reason: format!("manual forward: no container runtime for {container}"),
-                        })
-                        .is_ok()
+                }
+                if !manual_requests.is_empty()
+                    && send_manual_request_events(
+                        Some(&wt),
+                        manual_runtime.as_deref(),
+                        &manual_requests,
+                        Some(&container),
+                        &tx,
+                        || {},
+                    )
                 {
                     pulsed = true;
                 }
@@ -429,6 +461,7 @@ pub fn spawn_detector(
                                         .send(ForwardEvent::Refused {
                                             worktree: wt.clone(),
                                             reason,
+                                            kind: RefusalKind::Automatic,
                                         })
                                         .is_ok()
                                 {
@@ -501,34 +534,68 @@ fn should_report(last: &mut Option<String>, reason: &str) -> bool {
     true
 }
 
-fn manual_events(
-    tracked: &str,
-    runtime: &[String],
-    requests: Vec<(String, u16)>,
+fn manual_request_events(
+    tracked: Option<&str>,
+    runtime: Option<&[String]>,
+    requests: &[(String, u16)],
+    container: Option<&str>,
 ) -> Vec<ForwardEvent> {
     requests
-        .into_iter()
-        .filter(|(worktree, _)| worktree == tracked)
-        .map(|(worktree, container_port)| ForwardEvent::Detected {
-            worktree,
-            container_port,
-            runtime: runtime.to_vec(),
-            manual: true,
+        .iter()
+        .map(|(worktree, container_port)| {
+            if tracked == Some(worktree.as_str())
+                && let Some(runtime) = runtime
+            {
+                return ForwardEvent::Detected {
+                    worktree: worktree.clone(),
+                    container_port: *container_port,
+                    runtime: runtime.to_vec(),
+                    manual: true,
+                };
+            }
+            if tracked == Some(worktree.as_str()) {
+                return ForwardEvent::Refused {
+                    worktree: worktree.clone(),
+                    reason: match container {
+                        Some(container) => {
+                            format!("manual forward: no container runtime for {container}")
+                        }
+                        None => format!(
+                            "manual forward request for :{container_port} has no container runtime"
+                        ),
+                    },
+                    kind: RefusalKind::Manual,
+                };
+            }
+            ForwardEvent::Refused {
+                worktree: worktree.clone(),
+                reason: format!(
+                    "manual forward request for :{container_port} has no matching active sandbox"
+                ),
+                kind: RefusalKind::Manual,
+            }
         })
         .collect()
 }
 
-fn manual_refusals(tracked: Option<&str>, requests: &[(String, u16)]) -> Vec<ForwardEvent> {
-    requests
-        .iter()
-        .filter(|(worktree, _)| tracked != Some(worktree.as_str()))
-        .map(|(worktree, container_port)| ForwardEvent::Refused {
-            worktree: worktree.clone(),
-            reason: format!(
-                "manual forward request for :{container_port} has no matching active sandbox"
-            ),
-        })
-        .collect()
+fn send_manual_request_events(
+    tracked: Option<&str>,
+    runtime: Option<&[String]>,
+    requests: &[(String, u16)],
+    container: Option<&str>,
+    tx: &UnboundedSender<ForwardEvent>,
+    mut wake: impl FnMut(),
+) -> bool {
+    let mut sent = false;
+    for event in manual_request_events(tracked, runtime, requests, container) {
+        if tx.send(event).is_ok() {
+            sent = true;
+        }
+    }
+    if sent {
+        wake();
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -556,46 +623,98 @@ mod tests {
     }
 
     #[test]
-    fn manual_events_only_target_the_tracked_worktree() {
+    fn manual_requests_batch_forwards_the_match_and_refuses_every_mismatch() {
         let runtime: Vec<String> = vec!["test-runtime".into(), "exec".into()];
-        let events = manual_events(
-            "/tracked",
-            &runtime,
-            vec![("/tracked".into(), 8080), ("/other".into(), 3000)],
+        let requests = vec![
+            ("/tracked".into(), 8080),
+            ("/other".into(), 3000),
+            ("/third".into(), 9000),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut wakes = 0;
+        assert!(send_manual_request_events(
+            None,
+            None,
+            &requests,
+            None,
+            &tx,
+            || wakes += 1,
+        ));
+        let no_target_events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            no_target_events.len(),
+            3,
+            "every drained request is delivered"
         );
+        assert!(no_target_events.iter().all(|event| matches!(
+            event,
+            ForwardEvent::Refused {
+                kind: RefusalKind::Manual,
+                ..
+            }
+        )));
+
+        assert!(send_manual_request_events(
+            Some("/tracked"),
+            Some(&runtime),
+            &requests,
+            Some("container"),
+            &tx,
+            || wakes += 1,
+        ));
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(wakes, 2, "each delivered batch wakes the event loop");
         assert_eq!(
             events,
-            vec![ForwardEvent::Detected {
-                worktree: "/tracked".into(),
-                container_port: 8080,
-                runtime: runtime.clone(),
-                manual: true,
-            }]
-        );
-    }
-
-    #[test]
-    fn manual_requests_without_a_matching_target_are_refused() {
-        let requests = vec![("/requested".into(), 8080), ("/other".into(), 3000)];
-        assert_eq!(
-            manual_refusals(None, &requests),
             vec![
-                ForwardEvent::Refused {
-                    worktree: "/requested".into(),
-                    reason: "manual forward request for :8080 has no matching active sandbox"
-                        .into(),
+                ForwardEvent::Detected {
+                    worktree: "/tracked".into(),
+                    container_port: 8080,
+                    runtime: runtime.clone(),
+                    manual: true,
                 },
                 ForwardEvent::Refused {
                     worktree: "/other".into(),
                     reason: "manual forward request for :3000 has no matching active sandbox"
                         .into(),
+                    kind: RefusalKind::Manual,
+                },
+                ForwardEvent::Refused {
+                    worktree: "/third".into(),
+                    reason: "manual forward request for :9000 has no matching active sandbox"
+                        .into(),
+                    kind: RefusalKind::Manual,
                 },
             ]
         );
+        let old_target_refusal = &events[1];
+        let ForwardEvent::Refused {
+            worktree,
+            reason,
+            kind,
+        } = old_target_refusal
+        else {
+            panic!("unmatched request should be refused");
+        };
         assert_eq!(
-            manual_refusals(Some("/tracked"), &requests).len(),
-            2,
-            "requests for another worktree are each refused"
+            refusal_status(Some("/new-target"), worktree, reason, *kind),
+            Some(format!("Port forwarding paused: {reason}")),
+            "manual refusal remains visible after switching away from its worktree"
+        );
+        assert_eq!(
+            manual_target_changed_status(Some("/new-target"), "/tracked", 8080),
+            Some("Port forwarding paused: manual forward request for :8080 arrived after its worktree stopped being active".into()),
+            "a queued detection is reported if its target changes before handling"
+        );
+        assert_eq!(
+            refusal_status(
+                Some("/new-target"),
+                "/other",
+                "probe failed",
+                RefusalKind::Automatic
+            ),
+            None,
+            "automatic refusal for an inactive worktree remains hidden"
         );
     }
 
@@ -614,8 +733,25 @@ mod tests {
     fn unresolved_manual_runtime_reports_a_refusal() {
         let source = include_str!("forward.rs");
         assert!(source.contains("let manual_requests_for_wt = manual_requests"));
-        assert!(source.contains("} else if manual_requests_for_wt {"));
+        assert!(source.contains("manual_runtime.as_deref()"));
         assert!(source.contains("manual forward: no container runtime for {container}"));
+    }
+
+    #[test]
+    fn detector_drains_manual_requests_before_sampling_the_target() {
+        let source = include_str!("forward.rs");
+        let detector = source
+            .split_once("pub fn spawn_detector(")
+            .map(|(_, body)| body)
+            .expect("detector source");
+        assert!(detector.contains("send_manual_request_events("));
+        let drain = detector.find("manual_forwards.lock().unwrap().drain(..)");
+        let sample = detector.find("target.lock().unwrap().clone()");
+        assert!(
+            drain
+                .zip(sample)
+                .is_some_and(|(drain, sample)| drain < sample)
+        );
     }
 
     #[test]

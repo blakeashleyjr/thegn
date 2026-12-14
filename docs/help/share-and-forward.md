@@ -125,6 +125,9 @@ active forwards: `↵` copies the preview URL, `o` opens it, `n` starts
 watching a port, `a` adds a container port (the host port is auto-picked within
 `[forward]`'s range and the bind host follows `[forward]`), and `x` removes a
 forward.
+If you queue `a` and switch worktrees before the detector handles it, the
+request is declined with a status message and no proxy starts for the old
+target.
 
 Forwards go through the one container runtime (podman, docker, or rootful
 podman) that holds the worktree's container. If more than one runtime has a

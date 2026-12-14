@@ -17379,7 +17379,9 @@ async fn event_loop<T: Terminal>(
                     // Ignore a late event for a worktree we've already switched
                     // away from (its forwards were just torn down) — else we'd
                     // leak a proxy the teardown won't reclaim.
-                    if last_forward_target.as_deref() == Some(worktree.as_str())
+                    let target_is_active =
+                        last_forward_target.as_deref() == Some(worktree.as_str());
+                    if target_is_active
                         && (manual || current_config.forward.should_auto_forward(container_port))
                         && !forward_supervisor.has(&worktree, container_port)
                     {
@@ -17443,13 +17445,30 @@ async fn event_loop<T: Terminal>(
                                 dirty = true;
                             }
                         }
+                    } else if manual
+                        && !target_is_active
+                        && let Some(status) = crate::forward::manual_target_changed_status(
+                            last_forward_target.as_deref(),
+                            &worktree,
+                            container_port,
+                        )
+                    {
+                        model.status = status;
+                        dirty = true;
                     }
                 }
-                crate::forward::ForwardEvent::Refused { worktree, reason } => {
-                    if last_forward_target.as_deref() == Some(worktree.as_str())
-                        || reason.starts_with("manual forward request ")
-                    {
-                        model.status = format!("Port forwarding paused: {reason}");
+                crate::forward::ForwardEvent::Refused {
+                    worktree,
+                    reason,
+                    kind,
+                } => {
+                    if let Some(status) = crate::forward::refusal_status(
+                        last_forward_target.as_deref(),
+                        &worktree,
+                        &reason,
+                        kind,
+                    ) {
+                        model.status = status;
                         dirty = true;
                     }
                 }
@@ -32932,6 +32951,20 @@ mod forward_review_tests {
             .expect("forward detector startup");
         assert!(startup.contains("crate::db_task::persist(|db|"));
         assert!(!startup.contains("if keymap.config().forward.auto"));
+    }
+
+    #[test]
+    fn late_manual_detection_reports_status_without_starting_old_target_proxy() {
+        let source = include_str!("run.rs");
+        let event_loop = source
+            .split_once("ForwardEvent::Detected {")
+            .and_then(|(_, rest)| {
+                rest.split_once("ForwardEvent::Refused {")
+                    .map(|(arm, _)| arm)
+            })
+            .expect("detected event arm");
+        assert!(event_loop.contains("if target_is_active"));
+        assert!(event_loop.contains("manual_target_changed_status("));
     }
 }
 
