@@ -526,13 +526,13 @@ pub fn short_duration(secs: u64) -> String {
     }
 }
 
-/// Samples kept per sandbox for the Observe sparklines.
+/// Samples kept per sandbox for health sparklines.
 pub const HISTORY_LEN: usize = 60;
 
 /// The newest health facts for one sandbox, as the surfaces read them: the
 /// latest sample, a bounded history for sparklines, the current warning line
 /// and the provider's lifetime left. Slice B's sampler fills it (through
-/// [`HealthCache::record`]); the sidebar, fleet popup and Observe tab only read.
+/// [`HealthCache::record`]); the sidebar and fleet popup only read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HealthReading {
     /// The latest sample; `None` when no probe has succeeded yet.

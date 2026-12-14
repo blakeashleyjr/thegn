@@ -261,9 +261,9 @@ fails the run.
   `[sandbox] enabled = false`, `backend = "none"`, or `isolation_floor = "off"`.
 - **Cross-checks are partial — mind the gap.** `just check-cross` type-checks
   every crate that builds without a darwin cross C toolchain
-  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`, `gtui-core`, `gtui-render`,
-  `gtui-app`) against `aarch64-apple-darwin`. It stops at `thegn-core`,
-  `thegn-svc`, `thegn-host` and `gtui-query`, whose build scripts (`ring`,
+  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`) against
+  `aarch64-apple-darwin`. It stops at `thegn-core`, `thegn-svc` and
+  `thegn-host`, whose build scripts (`ring`,
   bundled sqlite) compile C for the target — those **cannot** be
   checked from Linux, so a darwin break in the host crate is invisible to the
   routine gate. Cover it with the on-device checklist below, or the full macOS
@@ -414,7 +414,7 @@ How it is wired:
   Linux, is a bug to fix, not a skip.
 
 What it covers: pure logic, the `cfg(windows)` code paths in the leaf crates
-(`thegn-proc`, `thegn-metrics`, `thegn-media`, `tg-kit`, `gtui-*`), process
+(`thegn-proc`, `thegn-metrics`, `thegn-media`, `tg-kit`), process
 spawning through Win32 `CreateProcess`, and Windows path handling. What it does
 NOT cover, so a green run here proves nothing about these: ConPTY behaviour
 (Wine's is incomplete), Job Object kill-on-close and nested jobs, named-pipe

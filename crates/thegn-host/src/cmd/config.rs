@@ -1190,16 +1190,16 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             parsed["model_proxy"]["providers"][0]["api_keys"][0],
             thegn_core::redact::PLACEHOLDER
         );
-        // Struct field order is preserved (test/smoke.sh greps `[observe]`
-        // followed by its first key).
-        let observe: Vec<&str> = toml_out
+        // Struct field order is preserved: a table header is followed by its
+        // first declared key.
+        let apps: Vec<&str> = toml_out
             .lines()
-            .skip_while(|l| *l != "[observe]")
+            .skip_while(|l| *l != "[apps]")
             .take(2)
             .collect();
         assert!(
-            observe.get(1).is_some_and(|l| l.starts_with("enabled = ")),
-            "{observe:?}"
+            apps.get(1).is_some_and(|l| l.starts_with("default_tab = ")),
+            "{apps:?}"
         );
         // The TOML rendering is itself valid TOML.
         toml_out.parse::<toml::Table>().expect("valid toml");

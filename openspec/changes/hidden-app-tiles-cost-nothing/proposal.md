@@ -9,7 +9,6 @@ must not add host-loop work or idle wakeups.
 
 - Pump plugin app tiles only while their tab is visible.
 - Exclude hidden plugin app request timeouts from the host poll deadline.
-- Gate Observe change hooks by the owning app tab's visibility.
 
 ## Impact
 

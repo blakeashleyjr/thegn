@@ -3776,7 +3776,7 @@ pub struct AppsConfig {
     /// Tab focused on startup: a built-in id or `plugin:<plugin>:<contribution>`.
     #[schemars(with = "AppTabId")]
     pub default_tab: String,
-    /// Order for `work` and enabled apps. Enabled but unlisted apps are appended; duplicates are ignored.
+    /// Order for `work` and plugin app tabs. Unlisted tabs are appended; duplicates are ignored.
     #[schemars(with = "Vec<AppTabId>")]
     pub tab_order: Vec<String>,
 }
@@ -3791,68 +3791,40 @@ impl Default for AppsConfig {
 }
 
 impl AppsConfig {
-    /// Authoritative set of built-in app tab ids that exist. This answers only
-    /// whether a name is known, and is shared by config validation and the
-    /// generated schema. It does not answer either of the other two questions:
-    /// the app builder's `enabled` predicate (through `registry::enabled` in
-    /// the host) decides whether a known app is registered, while
-    /// `<app>.enabled` decides which apps are on (off by default), and
-    /// `effective_tab_order()` orders `work` plus those enabled apps according
-    /// to `[apps]`, appending enabled but unlisted apps in catalog order.
-    /// Keeping existence, enablement, and ordering separate means adding a
-    /// known-but-disabled app does not change existing users' UI.
-    pub const BUILTIN_TABS: [&'static str; 2] = ["work", "observe"];
+    /// Built-in app tab ids. Only `work` remains; every other tab is a plugin
+    /// contribution (`plugin:<plugin>:<contribution>`) resolved by the host
+    /// after plugin discovery.
+    pub const BUILTIN_TABS: [&'static str; 1] = ["work"];
 
-    pub fn validate(&self, observe_enabled: bool) -> Vec<String> {
+    /// Retired built-in tab ids. Configs written for an older build may still
+    /// name them in `[apps]`; they are accepted and ignored so such a config
+    /// keeps loading.
+    pub const RETIRED_TABS: [&'static str; 1] = ["observe"];
+
+    pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let known = Self::BUILTIN_TABS.join(", ");
+        let accepted = |id: &str| {
+            Self::BUILTIN_TABS.contains(&id)
+                || Self::RETIRED_TABS.contains(&id)
+                || Self::is_plugin_tab_id(id)
+        };
         let default = self.default_tab.trim();
-        if !Self::BUILTIN_TABS.contains(&default) && !Self::is_plugin_tab_id(default) {
+        if !accepted(default) {
             errors.push(format!(
                 "unknown app tab {:?}; known tabs are {known} or plugin:<plugin>:<contribution>",
-                default
-            ));
-        } else if default == "observe" && !observe_enabled {
-            errors.push(format!(
-                "apps.default_tab {:?} is disabled; enable its app in the matching config section",
                 default
             ));
         }
         for (index, id) in self.tab_order.iter().enumerate() {
             let id = id.trim();
-            if !Self::BUILTIN_TABS.contains(&id) && !Self::is_plugin_tab_id(id) {
+            if !accepted(id) {
                 errors.push(format!(
                     "apps.tab_order[{index}]: unknown app tab {id:?}; known tabs are {known} or plugin:<plugin>:<contribution>"
                 ));
             }
         }
         errors
-    }
-
-    /// Orders only built-in tabs. Plugin ids are resolved by the host after
-    /// plugin discovery completes.
-    pub fn effective_tab_order(&self, observe_enabled: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        for id in &self.tab_order {
-            let id = id.trim();
-            if Self::BUILTIN_TABS.contains(&id)
-                && (id == "work" || (id == "observe" && observe_enabled))
-                && !out.iter().any(|existing| existing == id)
-            {
-                out.push(id.to_string());
-            }
-        }
-        // Membership comes from `work` plus enabled apps, never from the order
-        // list. This also preserves apps added to the registry when a user's
-        // older config has no explicit `[apps]` entry for them.
-        for id in Self::BUILTIN_TABS {
-            if (id == "work" || (id == "observe" && observe_enabled))
-                && !out.iter().any(|existing| existing == id)
-            {
-                out.push(id.to_owned());
-            }
-        }
-        out
     }
 
     /// Whether `id` is a syntactically valid namespaced plugin contribution id.
@@ -3869,18 +3841,6 @@ impl AppsConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         })
-    }
-
-    /// Resolves the default among built-in tabs only. Plugin ids are resolved
-    /// by the host after plugin discovery completes.
-    pub fn normalized_default_tab(&self, observe_enabled: bool) -> String {
-        let default = self.default_tab.trim();
-        let order = self.effective_tab_order(observe_enabled);
-        if order.iter().any(|id| id == default) {
-            default.to_string()
-        } else {
-            order.into_iter().next().unwrap_or_else(|| "work".into())
-        }
     }
 }
 
@@ -3902,7 +3862,7 @@ impl schemars::JsonSchema for AppTabId {
         schemars::json_schema!({
             "type": "string",
             "anyOf": [
-                { "enum": ["work", "observe"] },
+                { "enum": ["work"] },
                 { "pattern": "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$" }
             ]
         })
@@ -5489,7 +5449,6 @@ pub use crate::config_model_proxy::{
     BudgetBreach, BudgetConfig, BudgetLimit, ModelProviderKind, ModelProxyConfig, ProviderEntry,
     RouteBackend, RouteEntry, RoutingStrategy,
 };
-pub use crate::config_observe::{LokiSourceConfig, ObserveConfig, PrometheusSourceConfig};
 pub use crate::config_placement::{
     OnDormant, OnExhaustion, PackStrategy, PlacementConfig, PlacementModePref, ResourcesDecl,
 };
@@ -5708,7 +5667,6 @@ pub struct Config {
     pub stats: StatsConfig,
     pub metrics: MetricsConfig,
     pub apps: AppsConfig,
-    pub observe: ObserveConfig,
     pub bars: BarsConfig,
     /// `[calendar]` — the month popup, its world clocks, and its event sources.
     pub calendar: CalendarConfig,
@@ -5979,7 +5937,6 @@ impl Default for Config {
             stats: StatsConfig::default(),
             metrics: MetricsConfig::default(),
             apps: AppsConfig::default(),
-            observe: ObserveConfig::default(),
             bars: BarsConfig::default(),
             calendar: CalendarConfig::default(),
             weather: WeatherConfig::default(),
@@ -6889,8 +6846,9 @@ impl Config {
             ));
         }
 
-        // The AI layer ([llm_proxy], the LLM proxy + agent control plane) was
-        // removed before the public alpha. A leftover section is harmless
+        // Retired top-level sections: the AI layer ([llm_proxy], the LLM proxy
+        // + agent control plane, removed before the public alpha) and the
+        // Observe app tab ([observe]). A leftover section is harmless
         // (tolerant deser drops unknown keys) but worth one line of signal.
         //
         // ONCE per process, not once per load. `Config::load` runs on every
@@ -6903,10 +6861,12 @@ impl Config {
         // this one key.
         static LEGACY_KEYS_WARNED: std::sync::Once = std::sync::Once::new();
         LEGACY_KEYS_WARNED.call_once(|| {
-            if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body)
-                && raw.get("llm_proxy").is_some()
-            {
-                config_warn("[llm_proxy] is no longer supported and is ignored");
+            if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
+                for key in crate::config_validate::LEGACY_KEYS {
+                    if raw.get(key).is_some() {
+                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                    }
+                }
             }
         });
 

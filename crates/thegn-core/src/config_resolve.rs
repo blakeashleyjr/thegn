@@ -1232,11 +1232,6 @@ impl Config {
                     self.voice.enabled = false;
                     was
                 }
-                Feature::Observe => {
-                    let was = self.observe.enabled;
-                    self.observe.enabled = false;
-                    was
-                }
                 Feature::Lead => {
                     // The in-app setup flow writes `[lead] preview = true`: an
                     // explicit opt-in that keeps the Lead on stable (preview).
@@ -4003,21 +3998,14 @@ mod tests {
         let source = include_str!("../tests/fixtures/release-channel-compat.toml");
         let mut stable: Config = toml::from_str(source).expect("legacy channel config parses");
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert_eq!(clamped, [Feature::Observe]);
+        assert!(clamped.is_empty(), "{clamped:?}");
         assert!(Feature::Placement.allowed_in(Channel::Stable));
         assert!(stable.voice.enabled, "Voice is stable and keeps its opt-in");
-        assert!(
-            Feature::PROGRAMME
-                .iter()
-                .all(|feature| !clamped.contains(feature))
-        );
-        assert!(!stable.observe.enabled, "Observe is clamped off on stable");
         assert_eq!(stable.apps.default_tab, "plugin:legacy");
         assert!(stable.placement.enabled, "Placement is stable");
 
         let mut dev: Config = toml::from_str(source).expect("legacy channel config parses");
         assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
-        assert!(dev.observe.enabled);
         assert!(dev.placement.enabled);
         assert!(dev.voice.enabled);
         assert_eq!(dev.apps.default_tab, "plugin:legacy");

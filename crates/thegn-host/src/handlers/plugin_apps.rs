@@ -407,14 +407,4 @@ mod tests {
         ));
         drop(_channel_guard);
     }
-
-    #[test]
-    fn sync_does_not_steal_observe_input_routing() {
-        let mut observe =
-            crate::apps::AppHost::new(vec![crate::apps::AppSlot::new("observe", "Observe")]);
-        observe.set_active(crate::apps::ActiveApp::Tile(0));
-        assert!(!observe.active_is_plugin());
-        let work = crate::apps::AppHost::new(Vec::new());
-        assert!(!work.active_is_plugin());
-    }
 }

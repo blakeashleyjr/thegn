@@ -53,27 +53,25 @@ and to non-interactive CLI verbs so a user sees one consistent view.
 
 In the `stable` channel thegn SHALL neutralise every experimental subsystem at
 config load so an experimental key left in a user's config is inert rather than
-half-active. The gated set includes the Observe dashboards (`[observe]`) and
-the Lead meta agent (`[lead]`). The retired `[llm_proxy]` key is ignored by the
-config loader and is not a channel clamp. Lead remains experimental, with the
+half-active. The gated set includes the Lead meta agent (`[lead]`). The
+retired `[llm_proxy]` and `[observe]` keys are ignored by the config loader and
+are not channel clamps. Lead remains experimental, with the
 explicit `[lead] preview = true` opt-in preserved on stable. Remote offload
 graduated to stable (THE-2633): remote worktrees (`[sandbox.remote]`, SSH and
 Kubernetes `[env.*]` placements), every execution-provider env, the managed
 host pool (`[host.*]`), and the placement engine (`[placement]`) MUST NOT be
-clamped in the stable channel. Observe is
-palette entry points, tab-switch shortcut, and help entry points. Voice mode
+clamped in the stable channel. Voice mode
 (`[voice]`) is stable and opt-in: it MUST NOT be clamped, and defaults to
 disabled. Issue trackers (`[issues]`: Linear/Jira/Kaneo/GitHub) and GitHub
 PR/issue viewing MUST remain available in both channels, and the `[[agents]]`
 launcher list (which includes the plain-shell entry) MUST NOT be cleared. In
-the `dev` channel the clamp MUST be a no-op and Observe stays available.
+the `dev` channel the clamp MUST be a no-op.
 
 #### Scenario: Stable clamps experimental toggles
 
-- **WHEN** a stable binary loads a config with `[observe] enabled = true` and
-  `[lead] preview = false`
-- **THEN** Observe and Lead are disabled, and a one-line status note reports
-  which features were disabled; an obsolete `[llm_proxy]` table is ignored by
+- **WHEN** a stable binary loads a config with `[lead] preview = false`
+- **THEN** Lead is disabled, and a one-line status note reports which features
+  were disabled; obsolete `[llm_proxy]` and `[observe]` tables are ignored by
   the config loader
 
 #### Scenario: Explicit Lead preview remains available on stable
@@ -93,18 +91,6 @@ the `dev` channel the clamp MUST be a no-op and Observe stays available.
 
 - **WHEN** a dev binary (or `THEGN_CHANNEL=dev`) loads that same config
 - **THEN** every toggle is honoured unchanged
-
-#### Scenario: Observe has no stable-channel entry points
-
-- **GIVEN** the app tab strip contains only the built-in Work tab
-- **WHEN** a stable binary loads `[observe] enabled = true`
-- **THEN** Observe is clamped off, its app tab and palette navigation are
-  absent, and the second-tab shortcut is not claimed
-
-#### Scenario: Observe remains available on dev
-
-- **WHEN** a dev binary loads `[observe] enabled = true`
-- **THEN** the Observe app tab remains available
 
 #### Scenario: Linear trackers remain available in stable
 

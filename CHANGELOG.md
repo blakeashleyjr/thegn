@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- The Observe tab is removed.
+
 ## [0.1.0-alpha.165] — 2026-12-14
 
 Lands 49 more reviewed lanes: tracker-driven worktrees, Slack Socket Mode intake, Claude cloud dispatch and a
@@ -43,6 +47,7 @@ batch of security and reliability fixes.
   and the publication ledger).
 - The release workflow records external publications in a ledger and supports break-glass release retirement.
 
+||||||| 09075e465b
 ## [0.1.0-alpha.164] — 2026-12-14
 
 A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core

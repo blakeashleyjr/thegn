@@ -173,9 +173,8 @@
     {
       "issue": "THE-129",
       "project": "Workspace Product & Observability",
-      "changes": [
-        "add-observability-dashboards"
-      ]
+      "changes": [],
+      "no_spec_rationale": "The Observe tab was removed; this change was withdrawn with it."
     },
     {
       "issue": "THE-132",
@@ -991,9 +990,8 @@
     {
       "issue": "THE-2481",
       "project": "Workspace Product & Observability",
-      "changes": [
-        "the-2481"
-      ]
+      "changes": [],
+      "no_spec_rationale": "The Observe tab was removed; this change was withdrawn with it."
     },
     {
       "issue": "THE-2486",
@@ -1118,9 +1116,8 @@
     {
       "issue": "THE-2566",
       "project": "Workspace Product & Observability",
-      "changes": [
-        "repair-native-host-sampler-startup"
-      ]
+      "changes": [],
+      "no_spec_rationale": "The Observe tab was removed; this change was withdrawn with it."
     },
     {
       "issue": "THE-2571",

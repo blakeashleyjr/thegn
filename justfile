@@ -123,8 +123,8 @@ quick pkg="":
 # needing macOS/Windows runners.
 #
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
-# (there isn't one here): the leaf crates plus the gtui/tg-kit family. It stops
-# at `thegn-core`/`-svc`/`-host`/`gtui-query`, whose build scripts (`ring`,
+# (there isn't one here): the leaf crates plus tg-kit. It stops
+# at `thegn-core`/`-svc`/`-host`, whose build scripts (`ring`,
 # bundled sqlite) compile C for the target. Those are covered by the
 # opt-in `macos` CI job and the on-device checklist in CONTRIBUTING.
 #
@@ -143,9 +143,9 @@ check-cross:
     # The C-dep-free leaves: no build script compiles C for the target, so these
     # typecheck against any target with rust-std, no cross cc required. They also
     # carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/AppleScript
-    # media). thegn-core/-svc/-host + gtui-query are NOT here — ring and bundled
+    # media). thegn-core/-svc/-host are NOT here — ring and bundled
     # sqlite make them need a real cross cc.
-    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-jobs thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit gtui-core gtui-render gtui-app"
+    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-jobs thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
@@ -165,7 +165,7 @@ check-cross:
       # in the per-OS media/metrics code stays visible from a Mac. Say plainly
       # what is NOT covered rather than reporting a silent pass.
       echo "check-cross: x86_64-pc-windows-gnu — no mingw-w64 cross cc; checking leaves only." >&2
-      echo "  NOT covered: thegn-core, thegn-svc, thegn-host, gtui-query (need a cross cc)." >&2
+      echo "  NOT covered: thegn-core, thegn-svc, thegn-host (need a cross cc)." >&2
       for crate in $leaves; do
         cargo check -p "$crate" --target x86_64-pc-windows-gnu
       done

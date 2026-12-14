@@ -46,7 +46,7 @@
 # knob; ordinary `[merge_queue]`/`[pr_queue]` policy is config-only, so these
 # follow their neighbours. Gate command deadlines have explicit environment
 # overrides because operators may bound a single launch independently.
-# model_proxy.* — the proxy is FILE-ONLY config, like [usage] and [observe]:
+# model_proxy.* — the proxy is FILE-ONLY config, like [usage]:
 # a listen socket, a routing strategy and streaming budgets are deployment
 # facts of a checked-in config, not per-launch knobs, and the section is the
 # credential-adjacent one (providers carry SecretRefs) — an env override of
@@ -361,9 +361,6 @@ notifications.desktop_min_urgency
 notifications.github_mentions
 notifications.process_exit
 notifications.surface_self_log_errors
-observe.dashboard_path
-observe.enabled
-observe.refresh_interval_secs
 palette.content_max_results
 palette.content_search_hidden
 palette.file_max_results

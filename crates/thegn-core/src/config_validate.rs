@@ -154,7 +154,6 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "model_proxy",
     "network",
     "notifications",
-    "observe",
     "pins",
     "pipeline",
     "placement",
@@ -1014,7 +1013,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // `[apps]` ids are a public cross-surface registry. Keep the diagnostic
     // actionable here, where the typed config (including enable switches) is
     // available.
-    batch!(cfg.apps.validate(cfg.observe.enabled));
+    batch!(cfg.apps.validate());
     // Skill names and directory-list syntax are a config-boundary
     // concern. Directory existence/discovery stays at the host edge.
     batch!(cfg.skills.validate());
@@ -1983,7 +1982,7 @@ fn check_enum(obj: &SchemaObject, marker: &serde_json::Value, raw: &str) -> Resu
 /// Top-level keys that were once real and are now explicitly tolerated by the
 /// lenient loader with their own warning (`Config::load` names them); strict
 /// validation stays quiet about them so the two messages don't double up.
-const LEGACY_KEYS: &[&str] = &["llm_proxy"];
+pub(crate) const LEGACY_KEYS: &[&str] = &["llm_proxy", "observe"];
 
 /// The closest known key by edit distance, when it is close enough to be a
 /// plausible typo (≤ 2 edits, or a case/underscore/hyphen variant).
@@ -2695,10 +2694,7 @@ pre_create = [
             &apps["properties"]["tab_order"]["items"],
         ] {
             assert_eq!(id_schema["type"], "string");
-            assert_eq!(
-                id_schema["anyOf"][0]["enum"],
-                serde_json::json!(["work", "observe"])
-            );
+            assert_eq!(id_schema["anyOf"][0]["enum"], serde_json::json!(["work"]));
             assert_eq!(
                 id_schema["anyOf"][1]["pattern"],
                 "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$"
@@ -2717,43 +2713,24 @@ pre_create = [
         assert!(
             errors.iter().any(|error| {
                 error.contains("observe-2")
-                    && error
-                        .contains("known tabs are work, observe or plugin:<plugin>:<contribution>")
+                    && error.contains("known tabs are work or plugin:<plugin>:<contribution>")
             }),
             "{errors:#?}"
         );
     }
 
     #[test]
-    fn app_default_must_be_enabled_and_duplicate_order_is_deduplicated() {
-        let errors = validate_str("[apps]\ndefault_tab = \"observe\"\n");
+    fn retired_observe_section_and_tab_id_still_load() {
+        // Configs written while the Observe tab existed carry `[observe]` and
+        // may name `observe` in `[apps]`; both are accepted and ignored.
+        let body = "[observe]\nenabled = false\nrefresh_interval_secs = 15\n\n[observe.prometheus]\nbase_url = \"\"\n\n[apps]\ndefault_tab = \"observe\"\ntab_order = [\"work\", \"observe\"]\n";
+        assert!(validate_str(body).is_empty(), "{:#?}", validate_str(body));
+        let cfg = toml::from_str::<Config>(body).expect("lenient load accepts [observe]");
+        assert!(cfg.apps.validate().is_empty());
+        let json = serde_json::to_value(&cfg).unwrap();
         assert!(
-            errors
-                .iter()
-                .any(|error| { error.contains("apps.default_tab") && error.contains("disabled") }),
-            "{errors:#?}"
-        );
-
-        let cfg = toml::from_str::<Config>(
-            "[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\ntab_order = [\"observe\", \"work\", \"observe\"]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.apps.effective_tab_order(cfg.observe.enabled),
-            ["observe", "work"]
-        );
-        assert!(validate_str(
-            "[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\ntab_order = [\"observe\", \"work\", \"observe\"]\n"
-        )
-        .is_empty());
-
-        // Mentioning a known but disabled app in the order is harmless; the
-        // app's own enable flag controls membership.
-        let disabled = toml::from_str::<Config>("[apps]\ntab_order = [\"observe\"]\n").unwrap();
-        assert!(validate_str("[apps]\ntab_order = [\"observe\"]\n").is_empty());
-        assert_eq!(
-            disabled.apps.effective_tab_order(disabled.observe.enabled),
-            ["work"]
+            json.get("observe").is_none(),
+            "[observe] is dropped, not kept"
         );
     }
 

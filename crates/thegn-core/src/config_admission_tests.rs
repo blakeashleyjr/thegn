@@ -628,9 +628,8 @@ fn cli_schema_is_checked_before_lenient_override_deserialization() {
         // `typed_semantic_errors` runs ahead of the schema walk in
         // `config_validate`, so now that `AppsConfig::validate` knows the tab
         // registry it rejects an unknown id before the schema enum is reached.
-        // That is the better of the two errors: it can say the id is unknown (or
-        // that `observe` is disabled) where a schema mismatch only says the value
-        // is not in an enum.
+        // That is the better of the two errors: it can say the id is unknown
+        // where a schema mismatch only says the value is not in an enum.
         //
         // The ordering this test is NAMED for is still pinned by the
         // `picker="not-a-picker"` case above, which no semantic check claims.
@@ -672,7 +671,7 @@ fn cli_schema_is_checked_before_lenient_override_deserialization() {
         Some(&"ctrl-x".to_string())
     );
 
-    let overrides = vec!["apps.tab_order=[\"work\",\"observe\"]".to_string()];
+    let overrides = vec!["apps.tab_order=[\"work\",\"plugin:a:b\"]".to_string()];
     let admitted = admit(AdmissionInputs {
         defaults: Config::default(),
         base: SourceInput::bytes("base", false, b"branch_prefix = \"safe/\"\n"),
@@ -685,7 +684,7 @@ fn cli_schema_is_checked_before_lenient_override_deserialization() {
     .expect("valid array override");
     assert_eq!(
         admitted.config().apps.tab_order,
-        vec!["work".to_string(), "observe".to_string()]
+        vec!["work".to_string(), "plugin:a:b".to_string()]
     );
 }
 
@@ -1325,18 +1324,14 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
 fn rejection_detail_checks_semantics_after_all_cli_overrides() {
     let env = TestEnv::default();
     let overrides = [
-        "observe.enabled=false".to_string(),
-        "apps.default_tab=work".to_string(),
+        "client.scope.media=both".to_string(),
+        "client.scope.media=server".to_string(),
         "picker=sideways".to_string(),
     ];
     let paths = path_context();
     let inputs = || LayerInputs {
         defaults: Config::default(),
-        base: SourceInput::bytes(
-            "base",
-            false,
-            b"[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\n",
-        ),
+        base: SourceInput::bytes("base", false, b""),
         profile: None,
         env: &env,
         overrides: &overrides,
@@ -1349,7 +1344,7 @@ fn rejection_detail_checks_semantics_after_all_cli_overrides() {
     ));
     let detail = rejection_detail(&inputs()).expect("invalid picker override detail");
     assert!(detail.contains("picker"), "{detail}");
-    assert!(!detail.contains("observe.enabled"), "{detail}");
+    assert!(!detail.contains("client.scope.media"), "{detail}");
 }
 
 /// THE-3340: a `--set` into a map entry declared by config.toml (or the

@@ -30,21 +30,20 @@ const fn feature_bit(feature: Feature) -> u32 {
     match feature {
         Feature::Remote => 1 << 0,
         Feature::Providers => 1 << 1,
-        Feature::Observe => 1 << 2,
-        Feature::Placement => 1 << 3,
-        Feature::Voice => 1 << 4,
-        Feature::PluginApps => 1 << 5,
-        Feature::Lead => 1 << 6,
-        Feature::SandboxBackends => 1 << 7,
-        Feature::LinuxConfine => 1 << 8,
-        Feature::EgressProxy => 1 << 9,
-        Feature::Seatbelt => 1 << 10,
-        Feature::WinIsolation => 1 << 11,
-        Feature::PluginBackends => 1 << 12,
-        Feature::AgentPresets => 1 << 13,
-        Feature::PrivateCopy => 1 << 14,
-        Feature::Escalation => 1 << 15,
-        Feature::CloudWorkers => 1 << 16,
+        Feature::Placement => 1 << 2,
+        Feature::Voice => 1 << 3,
+        Feature::PluginApps => 1 << 4,
+        Feature::Lead => 1 << 5,
+        Feature::SandboxBackends => 1 << 6,
+        Feature::LinuxConfine => 1 << 7,
+        Feature::EgressProxy => 1 << 8,
+        Feature::Seatbelt => 1 << 9,
+        Feature::WinIsolation => 1 << 10,
+        Feature::PluginBackends => 1 << 11,
+        Feature::AgentPresets => 1 << 12,
+        Feature::PrivateCopy => 1 << 13,
+        Feature::Escalation => 1 << 14,
+        Feature::CloudWorkers => 1 << 15,
     }
 }
 
@@ -226,11 +225,11 @@ mod tests {
 
         // These persisted-in-process flag positions predate the programme and
         // must remain stable when new features are appended.
-        for (index, feature) in Feature::ALL[..7].iter().enumerate() {
+        for (index, feature) in Feature::ALL[..6].iter().enumerate() {
             assert_eq!(feature_bit(*feature), 1u32 << index, "{feature}");
         }
         for (index, feature) in Feature::PROGRAMME.iter().enumerate() {
-            assert_eq!(feature_bit(*feature), 1u32 << (index + 7), "{feature}");
+            assert_eq!(feature_bit(*feature), 1u32 << (index + 6), "{feature}");
         }
     }
 

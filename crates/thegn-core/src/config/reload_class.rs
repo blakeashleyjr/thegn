@@ -205,7 +205,6 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // The Metrics hook re-arms the supervisor from the reloaded section.
     ("metrics.*", Live, H::Metrics),
     ("apps.*", Live, H::AppHost),
-    ("observe.*", Restart, H::None),
     ("bars.*", Live, H::Bars),
     // The clock tick period follows the formats (`clock_period_secs`: 1s when
     // a format shows seconds); the Schedule hook also refreshes the bar

@@ -215,26 +215,8 @@ fn provider_exec_mode_parses_and_defaults_to_auto() {
 fn app_tab_config_defaults_to_work_first_and_default() {
     let cfg = Config::default();
     assert_eq!(cfg.apps.default_tab, "work");
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["work"]
-    );
-    assert!(AppsConfig::BUILTIN_TABS.contains(&"observe"));
-}
-
-#[test]
-fn app_tab_config_orders_enabled_apps_without_making_them_membership_opt_in() {
-    let mut cfg = Config::default();
-    cfg.observe.enabled = true;
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["work", "observe"]
-    );
-    cfg.apps.tab_order = vec!["observe".into()];
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["observe", "work"]
-    );
+    assert_eq!(cfg.apps.tab_order, vec!["work"]);
+    assert_eq!(AppsConfig::BUILTIN_TABS, ["work"]);
 }
 
 #[test]
@@ -262,21 +244,17 @@ fn log_config_from_env_applies_the_rotation_knobs() {
 #[test]
 fn app_tab_config_honors_file_env_and_cli_order() {
     let mut env = MapEnv::default();
-    env.0
-        .insert("THEGN_APPS_TAB_ORDER".into(), "observe,work,observe".into());
-    env.0.insert("THEGN_APPS_DEFAULT_TAB".into(), "work".into());
-    let flags = vec!["apps.default_tab=observe".to_string()];
-    let mut cfg = Config::load_layered(&env, &flags, None);
-
-    // The tab preference can arrive from env/CLI overlays while the app's
-    // enable switch remains in its own config section.
-    cfg.observe.enabled = true;
-    assert!(cfg.apps.validate(cfg.observe.enabled).is_empty());
-    assert_eq!(cfg.apps.default_tab, "observe");
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["observe", "work"]
+    env.0.insert(
+        "THEGN_APPS_TAB_ORDER".into(),
+        "plugin:todoist:workspace,work".into(),
     );
+    env.0.insert("THEGN_APPS_DEFAULT_TAB".into(), "work".into());
+    let flags = vec!["apps.default_tab=plugin:todoist:workspace".to_string()];
+    let cfg = Config::load_layered(&env, &flags, None);
+
+    assert!(cfg.apps.validate().is_empty());
+    assert_eq!(cfg.apps.default_tab, "plugin:todoist:workspace");
+    assert_eq!(cfg.apps.tab_order, vec!["plugin:todoist:workspace", "work"]);
 }
 
 #[test]
@@ -2071,8 +2049,8 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_THEME_COLOR", "16"),
         ("THEGN_THEME_GLYPHS", "ascii"),
         ("THEGN_THEME_AGENT_GLYPHS", "letter"),
-        ("THEGN_APPS_DEFAULT_TAB", "observe"),
-        ("THEGN_APPS_TAB_ORDER", "observe,work"),
+        ("THEGN_APPS_DEFAULT_TAB", "plugin:todoist:workspace"),
+        ("THEGN_APPS_TAB_ORDER", "plugin:todoist:workspace,work"),
         ("THEGN_DISK_SHOW_SIZES", "no"),
         ("THEGN_DISK_WARN_THRESHOLD_GB", "77"),
         ("THEGN_ACTIVITY_RUNAWAY_CORE_FRACTION", "0.6"),
@@ -2172,10 +2150,10 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.theme.color, ColorMode::Ansi16);
     assert_eq!(c.theme.glyphs, GlyphMode::Ascii);
     assert_eq!(c.theme.agent_glyphs, AgentGlyphs::Letter);
-    assert_eq!(c.apps.default_tab, "observe");
+    assert_eq!(c.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         c.apps.tab_order,
-        vec!["observe".to_string(), "work".to_string()]
+        vec!["plugin:todoist:workspace".to_string(), "work".to_string()]
     );
     assert!(!c.disk.show_sizes);
     assert_eq!(c.disk.warn_threshold_gb, 77);
@@ -3767,7 +3745,6 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     cfg.sandbox.remote.host = "box.example".into();
     cfg.host.insert("gpu".into(), Default::default());
     cfg.voice.enabled = true;
-    cfg.observe.enabled = true;
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
@@ -3784,36 +3761,30 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     // Voice graduated to stable, so its opt-in survives the clamp.
     assert!(cfg.voice.enabled);
     assert!(!clamped.contains(&Feature::Voice));
-    assert!(!cfg.observe.enabled);
-    assert!(clamped.contains(&Feature::Observe));
     assert!(cfg.lead.is_none());
-    assert!(clamped.contains(&Feature::Lead));
-    // The still-experimental Observe and Lead report as clamped.
-    assert_eq!(clamped, [Feature::Observe, Feature::Lead]);
+    // The still-experimental Lead reports as clamped.
+    assert_eq!(clamped, [Feature::Lead]);
     assert!(!clamped.contains(&Feature::PluginApps));
 
     let mut graduated = Config::default();
-    graduated.observe.enabled = true;
     graduated.apps.default_tab = "plugin:todoist:workspace".into();
     graduated
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert_eq!(
-        graduated.clamp_to_channel(Channel::Stable),
-        [Feature::Observe]
-    );
-    assert!(!graduated.observe.enabled);
+    assert!(graduated.clamp_to_channel(Channel::Stable).is_empty());
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
     );
 
-    let mut dev = Config::default();
-    dev.observe.enabled = true;
+    let mut dev = Config {
+        lead: Some(crate::config_lead::LeadConfig::default()),
+        ..Config::default()
+    };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
-    assert!(dev.observe.enabled);
+    assert!(dev.lead.is_some());
 }
 
 #[test]
@@ -4359,8 +4330,10 @@ fn repo_overlay_may_narrow_an_unpinned_global_scope() {
 #[test]
 fn clamp_to_channel_is_a_noop_in_dev() {
     use crate::channel::Channel;
-    let mut cfg = Config::default();
-    cfg.observe.enabled = true;
+    let mut cfg = Config {
+        lead: Some(crate::config_lead::LeadConfig::default()),
+        ..Config::default()
+    };
     cfg.voice.enabled = true;
     cfg.sandbox.remote.host = "box.example".into();
     let before = cfg.clone();
@@ -4368,7 +4341,7 @@ fn clamp_to_channel_is_a_noop_in_dev() {
     let clamped = cfg.clamp_to_channel(Channel::Dev);
 
     assert!(clamped.is_empty(), "dev honours every feature");
-    assert_eq!(cfg.observe.enabled, before.observe.enabled);
+    assert_eq!(cfg.lead.is_some(), before.lead.is_some());
     assert_eq!(cfg.voice.enabled, before.voice.enabled);
     assert_eq!(cfg.sandbox.remote.host, before.sandbox.remote.host);
 }

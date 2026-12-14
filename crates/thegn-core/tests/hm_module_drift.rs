@@ -50,7 +50,6 @@ const OMITTED: &[(&str, &str)] = &[
     ("metrics", "metrics export is not exposed"),
     ("update", "release-check preference is not exposed"),
     ("apps", "app ordering is not exposed"),
-    ("observe", "Observe configuration is not exposed"),
     ("bars", "status bar configuration is not exposed"),
     ("calendar", "calendar sources are not exposed"),
     (

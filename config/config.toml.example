@@ -883,36 +883,12 @@ host = ""                  # self-hosted base URL; "" = gitlab.com
 token = "env:GITLAB_TOKEN"
 
 # Top-level app tab strip. "work" (your worktree IDE) is always present;
-# Plugin app tabs are available in stable. Omitted built-in tabs are appended.
+# plugin app tabs are added after plugin discovery. Unlisted tabs are appended.
 # Duplicate ids are ignored.
-# Unknown ids and a disabled default are rejected by `thegn config validate`.
+# Unknown ids are rejected by `thegn config validate`.
 [apps]
-default_tab = "work" # initial tab (THEGN_APPS_DEFAULT_TAB): "work", enabled "observe" on dev, or "plugin:<plugin>:<contribution>"
-tab_order = ["work", "observe"]
-
-# Dev-channel only: the embedded "Observe" observability app tab, a Grafana-style
-# in-terminal dashboard.
-# Off by default (additive). When enabled it shows a built-in
-# host-metrics dashboard (CPU/mem/load, sampled locally — no external services);
-# point it at Prometheus/Loki and/or a custom dashboard TOML for more.
-# Switch to the tab with Alt+2 (or Alt+Shift+] to cycle); inside: [r]efresh,
-# [ / ] to narrow/widen the window, [esc] back to work.
-[observe]
-enabled = false               # show the Observe tab in the app strip
-refresh_interval_secs = 15    # panel auto-refresh cadence
-dashboard_path = ""           # "" = built-in host dashboard; else a dashboard TOML path (~ ok)
-# Dashboard loading limits: 1 MiB total, 64 panels, 16 query targets per
-# panel, 4096 bytes per target expression, 256 bytes per label/description/ref
-# id, and 10,000 rows. Refresh cadence is clamped to 1 second–1 hour.
-# If a custom dashboard fails to load, the Observe tab is marked failed; there
-# is no fallback to the built-in dashboard. Changing [observe] and reloading
-# config rebuilds the tab.
-[observe.prometheus]
-# base_url = "http://localhost:9090"   # empty ⇒ Prometheus panels report "not configured"
-# token = "env:PROMETHEUS_TOKEN"       # bearer token; env:VAR / file:PATH / literal
-[observe.loki]
-# base_url = "http://localhost:3100"
-# token = "env:LOKI_TOKEN"
+default_tab = "work" # initial tab (THEGN_APPS_DEFAULT_TAB): "work" or "plugin:<plugin>:<contribution>"
+tab_order = ["work"]
 
 # The per-session daemon that pushes live diff/PR updates to the panel.
 [watch]

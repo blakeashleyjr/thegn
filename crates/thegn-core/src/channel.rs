@@ -97,8 +97,6 @@ pub enum Feature {
     /// `EnvProviderKind::stable_channel` names (Sprites and Vercel) on stable;
     /// that is their own guard, not this gate.
     Providers,
-    /// The Observe dashboards + fleet-view app tab (`[observe]`).
-    Observe,
     /// The multi-host placement / host-as-resource engine (`[placement]`,
     /// `thegn placement`). Stable since remote offload graduated (THE-2633).
     Placement,
@@ -139,10 +137,9 @@ pub enum Feature {
 impl Feature {
     /// Every gated feature, for exhaustive iteration (e.g. the `doctor` table
     /// and the config clamp). Order is stable and display-friendly.
-    pub const ALL: [Feature; 17] = [
+    pub const ALL: [Feature; 16] = [
         Feature::Remote,
         Feature::Providers,
-        Feature::Observe,
         Feature::Placement,
         Feature::Voice,
         Feature::PluginApps,
@@ -180,7 +177,6 @@ impl Feature {
         match self {
             Feature::Remote => "remote",
             Feature::Providers => "providers",
-            Feature::Observe => "observe",
             Feature::Placement => "placement",
             Feature::Voice => "voice",
             Feature::PluginApps => "plugin_apps",
@@ -206,9 +202,8 @@ impl Feature {
             // (SSH, k8s, direct iroh), every provider env plus `[host.*]`, and
             // placement ship on stable. Nothing for them is clamped or refused.
             Feature::Remote | Feature::Providers | Feature::Placement => Stability::Stable,
-            // Observe stays dev-only until its dashboards are redesigned.
             // The confirmed experimental set for the pre-alpha.
-            Feature::Observe | Feature::Lead => Stability::Experimental,
+            Feature::Lead => Stability::Experimental,
             // The sandbox + remote programme (WS00-P1-01): experimental until each
             // owner item graduates its feature.
             Feature::SandboxBackends
@@ -281,18 +276,11 @@ mod tests {
     }
 
     #[test]
-    fn observe_is_dev_only_until_redesigned() {
-        assert_eq!(Feature::Observe.stability(), Stability::Experimental);
-        assert!(!Feature::Observe.allowed_in(Channel::Stable));
-        assert!(Feature::Observe.allowed_in(Channel::Dev));
-    }
-
-    #[test]
     fn all_is_exhaustive_and_ids_unique() {
         // ALL must cover every variant so the clamp/doctor never miss one.
         // (Compile-time exhaustiveness is enforced by `stability`'s match; this
         // guards ALL against drift.)
-        assert_eq!(Feature::ALL.len(), 17);
+        assert_eq!(Feature::ALL.len(), 16);
         assert_eq!(Feature::Lead.id(), "lead");
         assert_eq!(Feature::Lead.stability(), Stability::Experimental);
         let mut ids: Vec<&str> = Feature::ALL.iter().map(|f| f.id()).collect();
@@ -352,23 +340,22 @@ mod tests {
             assert!(f.allowed_in(Channel::Dev), "{f} must be allowed in dev");
             assert!(Feature::ALL.contains(&f), "{f} must be in ALL");
         }
-        // The seven pre-programme feature ids and their display order are part
+        // The six pre-programme feature ids and their display order are part
         // of doctor JSON compatibility. The programme appends to that surface.
-        let existing_ids: Vec<&str> = Feature::ALL[..7].iter().map(|f| f.id()).collect();
+        let existing_ids: Vec<&str> = Feature::ALL[..6].iter().map(|f| f.id()).collect();
         assert_eq!(
             existing_ids,
             [
                 "remote",
                 "providers",
-                "observe",
                 "placement",
                 "voice",
                 "plugin_apps",
                 "lead",
             ]
         );
-        assert_eq!(&Feature::ALL[7..16], &Feature::PROGRAMME[..]);
-        assert_eq!(Feature::ALL[16], Feature::CloudWorkers);
+        assert_eq!(&Feature::ALL[6..15], &Feature::PROGRAMME[..]);
+        assert_eq!(Feature::ALL[15], Feature::CloudWorkers);
         assert_eq!(Feature::CloudWorkers.stability(), Stability::Experimental);
         assert!(!Feature::CloudWorkers.allowed_in(Channel::Stable));
     }
