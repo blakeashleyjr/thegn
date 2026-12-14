@@ -1,28 +1,32 @@
-# Design — cloud workers core contract
+# Design — cloud workers core and service contract
 
 ## Core and provider boundary
 
 `thegn_core::worker` owns pure request, capability, result, and lifecycle
 values. Provider adapters own network, process, persistence, and billing I/O.
-The object-safe `WorkerProvider` interface returns boxed `Send` futures so a
+`thegn_svc::worker::WorkerProvider` defines the async service boundary over
+those Workers 1 core types. It exposes capability and billing-class queries,
+preflight, spawn, status, cursor-based events, send, interrupt, approve, cancel,
+collect, inventory, and archive. Operations return boxed `Send` futures so a
 caller can await provider I/O without adding a runtime dependency to core.
-Adapters MUST never block the host event loop.
+Adapters MUST never block the host event loop. Unsupported operations return a
+typed service error naming the refused verb, and retry hints remain typed.
 
-The trait exposes `capabilities`, `spawn(&WorkerSpec) -> WorkerId`,
-`status(&WorkerId) -> WorkerSnapshot`, `cancel(&WorkerId) -> ()`,
-`results(&WorkerId) -> Vec<ResultArtifact>`, and
-`send_message(&WorkerId, &str) -> ()`. Each operation is checked against its
-own `WorkerCaps` bit before dispatch. `SPAWN`, `STATUS`, `CANCEL`, `RESULTS`,
-`SEND_MESSAGE`, `BUNDLE_INPUT`, and `BRANCH_OUTPUT` are independent
-capabilities; one does not imply another. In particular, Claude Cloud advertises
-message sending, bundle input, and branch output independently.
+Each operation is checked against its `WorkerCaps` bit before dispatch.
+`SPAWN`, `STATUS`, `CANCEL`, `RESULTS`, `SEND_MESSAGE`, `BUNDLE_INPUT`, and
+`BRANCH_OUTPUT` are independent capabilities; one does not imply another. In
+particular, Claude Cloud advertises message sending, bundle input, and branch
+output independently. The scripted fake's service registration follows the
+resolved release channel: dev admits it, stable refuses it unless a test
+explicitly injects the registration.
 
 `WorkerSpec` is the validated spawn request. `model`, `effort`, and `budget_usd`
 are per-spawn overrides; managed-agent defaults resolve per-spawn, then per-env,
 then global. `bundle_ref` requests bundle input and `output_branch` requests a
-branch result. `WorkerEvent` carries normalized state changes, output, and
-artifacts. A `ResultArtifact` is a value-only name/media-type/URI reference.
-The provider adapter owns staging and URI authorization.
+branch result. `WorkerEvent` carries normalized state changes, output, approval
+requests with their request IDs, and artifacts. A `ResultArtifact` is a
+value-only name/media-type/URI reference. The provider adapter owns staging and
+URI authorization.
 
 ## Lifecycle and errors
 
