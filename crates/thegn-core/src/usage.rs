@@ -770,7 +770,12 @@ impl UsageHome {
         // strings. A label that filters to nothing falls back to the path.
         let label = safe_text(&self.raw_fallback_label(generic_leaf));
         if label.is_empty() {
-            safe_text(&self.dir.display().to_string())
+            let path = safe_text(&self.dir.display().to_string());
+            if path.is_empty() {
+                "unknown account".to_string()
+            } else {
+                path
+            }
         } else {
             label
         }
@@ -801,6 +806,12 @@ impl UsageHome {
             leaf
         }
     }
+}
+
+/// Sanitize a configured usage label with the same bounds used for gathered
+/// account labels.
+pub fn sanitize_usage_label(label: &str) -> String {
+    safe_text(label)
 }
 
 /// Does `provider` have an **explicitly configured** credential home — a
@@ -1910,6 +1921,17 @@ mod tests {
             ..home
         };
         assert_eq!(junk.fallback_label(".claude"), "workZAP");
+    }
+
+    #[test]
+    fn fallback_label_uses_a_nonempty_placeholder_when_path_is_only_control_chars() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("\u{1b}"),
+            origin: HomeOrigin::Configured,
+            label: None,
+        };
+        assert_eq!(home.fallback_label(".claude"), "unknown account");
     }
 
     #[test]
