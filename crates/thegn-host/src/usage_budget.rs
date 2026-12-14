@@ -21,7 +21,9 @@ pub(crate) struct BudgetNotification {
 fn safe_scope_text(scope: &str) -> String {
     let mut safe = String::with_capacity(scope.len());
     for c in scope.chars() {
-        if is_terminal_sensitive(c) {
+        if c == '\\' {
+            safe.push_str("\\\\");
+        } else if is_terminal_sensitive(c) {
             safe.extend(c.escape_default());
         } else {
             safe.push(c);
@@ -166,5 +168,30 @@ mod tests {
         assert!(!alert.source_ref.chars().any(is_terminal_sensitive));
         assert!(!alert.message.chars().any(is_terminal_sensitive));
         assert!(alert.worktree.is_empty());
+    }
+
+    #[test]
+    fn escaped_scope_identities_distinguish_format_characters_from_escape_text() {
+        let actual = notification(&fact(
+            "worktree:/repo/\u{202e}evil",
+            BudgetDimension::Tokens,
+        ));
+        let literal = notification(&fact(
+            r"worktree:/repo/\u{202e}evil",
+            BudgetDimension::Tokens,
+        ));
+
+        assert_ne!(actual.source_ref, literal.source_ref);
+        assert_ne!(actual.message, literal.message);
+        assert!(actual.worktree.is_empty());
+        assert_eq!(literal.worktree, r"/repo/\u{202e}evil");
+        assert_eq!(
+            actual.source_ref,
+            "model-proxy-budget:worktree:/repo/\\u{202e}evil:1234:tokens"
+        );
+        assert_eq!(
+            literal.source_ref,
+            "model-proxy-budget:worktree:/repo/\\\\u{202e}evil:1234:tokens"
+        );
     }
 }
