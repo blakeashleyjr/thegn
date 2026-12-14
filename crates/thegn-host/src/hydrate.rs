@@ -1013,6 +1013,7 @@ pub(crate) fn load_or_seed_session_with_db(
             GroupKind::Home,
             home_path,
         ));
+        crate::drawer_state::capture_group_identities(&db, cfg, &mut session.worktrees);
         session.active = 0;
         seeded = true;
         let _ = session.persist(&db, &session_name, now_secs()); // best-effort: cache write: the DB is a cache; the session rows are resurrection state

@@ -1185,6 +1185,7 @@ pub struct CreatedWorktree {
     pub tab: String,
     pub branch: String,
     pub path: String,
+    pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     pub agent: String,
     pub spec: crate::agent::LaunchSpec,
     /// The host env the worktree was created on (`""` = the ambient local
@@ -1908,12 +1909,16 @@ pub fn run_worker(
         branch = %branch,
         "ready"
     );
+    let git_identity = open_db().ok().and_then(|db| {
+        crate::drawer_state::capture_registered_identity(&db, cfg, &tab, root, &path)
+    });
     send(CreateEvent::Done {
         generation,
         payload: Box::new(CreatedWorktree {
             tab,
             branch,
             path: path_s,
+            git_identity,
             agent: choices.agent,
             spec,
             env: choices.env,

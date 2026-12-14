@@ -308,6 +308,7 @@ pub(crate) fn adopt(
     generation: u64,
     tab: &str,
     path: &str,
+    git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
 ) -> bool {
     if !creating_tabs.contains(&(tab.to_string(), 0)) {
         session.add_new_worktree_group(WorktreeGroup::new(
@@ -315,6 +316,9 @@ pub(crate) fn adopt(
             GroupKind::Branch,
             path.to_string(),
         ));
+    }
+    if let Some(group) = session.worktrees.iter_mut().find(|group| group.name == tab) {
+        group.git_identity = git_identity;
     }
     gen_tab.remove(&generation);
     settle(sb, loading_state, creating_tabs, tab);

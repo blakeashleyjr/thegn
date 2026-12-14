@@ -1654,6 +1654,13 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let payload = crate::wizard::CreatedWorktree {
                 tab: tab.clone(),
                 branch: branch.clone(),
+                git_identity: crate::drawer_state::capture_registered_identity(
+                    &db,
+                    &cfg2,
+                    &tab,
+                    &root,
+                    std::path::Path::new(&wt_str),
+                ),
                 path: wt_str,
                 agent: agent_name.clone(),
                 spec,
