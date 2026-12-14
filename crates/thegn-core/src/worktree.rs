@@ -68,6 +68,30 @@ fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
     util::try_lock_git_mutations_within(root, worktree_mutation_lock_wait())
 }
 
+fn worktree_population_command(
+    path: &Path,
+    admin_dir: &Path,
+    target: &str,
+) -> std::process::Command {
+    let mut command = crate::git_run::fenced_git_cmd(path);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .arg("--git-dir")
+        .arg(admin_dir)
+        .arg("--work-tree")
+        .arg(path)
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "read-tree",
+            "--reset",
+            "-u",
+        ])
+        .arg(target);
+    command
+}
+
 /// Exact Git metadata for one registered worktree. The paths retain their
 /// native bytes and the branch is kept separate from its display label. Git
 /// remains authoritative; this is an inspection result, not a claim.
@@ -1114,12 +1138,149 @@ pub fn add_checked_with_state(
         // a remote credential helper would otherwise prompt for input.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .args(["worktree", "add", "--quiet", "-b", branch])
+        // Register the worktree and create its branch under the repository
+        // lock, but defer materializing its files until after releasing it.
+        // Checkout time scales with the repository size and does not mutate
+        // shared refs, so it must not serialize otherwise independent creates.
+        .args(["worktree", "add", "--quiet", "--no-checkout", "-b", branch])
         .arg(path)
         .arg(base)
         .output();
     match out {
-        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if o.status.success() => {
+            let identity = match inspect_registered(root, path) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    return Err(AddError {
+                        message: format!(
+                            "worktree registered but its identity could not be captured: {error}"
+                        ),
+                        branch_created: !branch_preexisted,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    });
+                }
+            };
+            let admin_dir = identity.admin_dir().as_path().to_path_buf();
+            let generation = identity.generation();
+            let target = match util::git_cmd(path)
+                .args(["rev-parse", "--verify", "HEAD^{commit}"])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+                }
+                _ => String::new(),
+            };
+            if target.is_empty() {
+                return Err(AddError {
+                    message: format!("could not resolve registered worktree target for {branch}"),
+                    branch_created: !branch_preexisted,
+                    destination_preexisted: false,
+                    lock_unavailable: false,
+                    rename_journal_pending: false,
+                    branch_probe_failed: false,
+                });
+            }
+            drop(_lock);
+            match inspect_registered(root, path) {
+                Ok(current) if current.generation() == generation => {}
+                Ok(_) => {
+                    return Err(AddError {
+                        message: format!(
+                            "worktree registration at {} changed before checkout materialization",
+                            path.display()
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    });
+                }
+                Err(error) => {
+                    return Err(AddError {
+                        message: format!(
+                            "could not verify worktree registration before checkout materialization: {error}"
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    });
+                }
+            }
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut command = worktree_population_command(path, &admin_dir, &target);
+            let outcome = crate::git_run::run_command(
+                &mut command,
+                &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+                &cancel,
+            );
+            match outcome {
+                outcome if outcome.is_success() => match inspect_registered(root, path) {
+                    Ok(current) if current.generation() == generation => Ok(()),
+                    Ok(_) => Err(AddError {
+                        message: format!(
+                            "worktree registration at {} changed during checkout materialization",
+                            path.display()
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    }),
+                    Err(error) => Err(AddError {
+                        message: format!(
+                            "could not verify worktree registration after checkout materialization: {error}"
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    }),
+                },
+                outcome => {
+                    let cleanup = acquire_mutation_lock(root).and_then(|_cleanup_lock| {
+                        let current = inspect_registered(root, path).map_err(|error| {
+                            std::io::Error::other(format!("registration changed: {error}"))
+                        })?;
+                        if current.generation() != generation {
+                            return Err(std::io::Error::other(
+                                "worktree registration was replaced",
+                            ));
+                        }
+                        let path_text = path.to_string_lossy();
+                        git_destructive(root, &["worktree", "remove", "--force", &path_text])
+                            .map_err(|error| std::io::Error::other(error.to_string()))?;
+                        if !branch_preexisted {
+                            git_destructive(root, &["branch", "-D", branch])
+                                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                        }
+                        Ok(())
+                    });
+                    Err(AddError {
+                        message: format!(
+                            "git worktree checkout failed (branch={branch} base={base}): {outcome}{}",
+                            cleanup
+                                .err()
+                                .map(|error| format!("; rollback failed: {error}"))
+                                .unwrap_or_default()
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    })
+                }
+            }
+        }
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             Err(AddError {
@@ -1975,6 +2136,34 @@ mod hook_fence_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn population_command_is_noninteractive_nonrecursive_and_fenced() {
+        let path = Path::new("/tmp/example-worktree");
+        let admin = Path::new("/tmp/example-common/worktrees/example");
+        let command = worktree_population_command(path, admin, "deadbeef");
+        let args = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "core.hooksPath=/dev/null")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "core.fsmonitor=false")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "submodule.recurse=false")
+        );
+        assert!(args.iter().any(|argument| argument == "read-tree"));
+        assert!(args.iter().any(|argument| argument == "deadbeef"));
+        assert!(command.get_envs().any(|(key, value)| key.to_string_lossy()
+            == "GIT_TERMINAL_PROMPT"
+            && value.is_some_and(|value| value.to_string_lossy() == "0")));
+    }
+
     fn temp_repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tg-wt-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test setup: fresh scratch dir
@@ -2435,6 +2624,209 @@ mod tests {
         assert!(error.message.contains("timed out"), "{}", error.message);
         assert!(!path.exists());
         assert!(!branch_exists(&repo, "timeout-add"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_releases_the_repository_lock_before_checkout_materialization() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+
+        let marker = scratch.path().join("smudge-started");
+        let release = scratch.path().join("smudge-release");
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.slow.smudge"])
+                .arg(format!(
+                    "touch {}; while [ ! -e {} ]; do sleep 0.01; done; cat",
+                    shell_quote(&marker.to_string_lossy()),
+                    shell_quote(&release.to_string_lossy())
+                ))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.slow.clean", "cat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join(".gitattributes"), "slow.txt filter=slow\n").unwrap();
+        std::fs::write(repo.join("slow.txt"), "checkout payload\n").unwrap();
+        assert!(
+            util::git_cmd(&repo)
+                .args(["add", ".gitattributes", "slow.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["commit", "-q", "-m", "add filtered file"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let cfg = scratch_cfg(&repo);
+        let path = repo.join(".wt-materialize-outside-lock");
+        let worker_repo = repo.clone();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            add_checked_with_state(
+                &worker_repo,
+                "materialize-outside-lock",
+                "main",
+                &worker_path,
+                &cfg,
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "the delayed checkout filter did not start");
+        let lock = util::try_lock_git_mutations_within(&repo, Duration::from_millis(500))
+            .expect("another repository mutation must proceed during checkout materialization");
+        drop(lock);
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "advance base during checkout"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let advanced = util::git_cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(advanced.status.success());
+        let advanced = String::from_utf8_lossy(&advanced.stdout).trim().to_owned();
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "update-ref",
+                    "refs/heads/materialize-outside-lock",
+                    &advanced
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(release, "continue\n").unwrap();
+        worker
+            .join()
+            .unwrap()
+            .expect("worktree creation must finish after its checkout filter");
+        assert_eq!(
+            std::fs::read_to_string(path.join("slow.txt")).unwrap(),
+            "checkout payload\n"
+        );
+        let branch_tip = util::git_cmd(&repo)
+            .args(["rev-parse", "refs/heads/materialize-outside-lock"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branch_tip.stdout).trim(), advanced);
+    }
+
+    #[test]
+    fn concurrent_creates_all_finish_after_queueing_for_the_repository_lock() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = scratch_cfg(&repo);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let workers = ["queued-one", "queued-two", "queued-three"]
+            .into_iter()
+            .map(|branch| {
+                let worker_repo = repo.clone();
+                let worker_path = repo.join(format!(".wt-{branch}"));
+                let worker_cfg = cfg.clone();
+                let worker_gate = std::sync::Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    worker_gate.wait();
+                    let result =
+                        add_checked(&worker_repo, branch, "main", &worker_path, &worker_cfg);
+                    (branch, worker_path, result)
+                })
+            })
+            .collect::<Vec<_>>();
+        gate.wait();
+        for worker in workers {
+            let (branch, path, result) = worker.join().unwrap();
+            result.unwrap_or_else(|error| panic!("queued create {branch} failed: {error}"));
+            assert!(path.join(".git").exists());
+            assert!(branch_exists(&repo, branch));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_checkout_rolls_back_registration_and_owned_branch_for_retry() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.smudge", "exit 1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.clean", "cat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join(".gitattributes"), "fail.txt filter=fail\n").unwrap();
+        std::fs::write(repo.join("fail.txt"), "materialization fails\n").unwrap();
+        assert!(
+            util::git_cmd(&repo)
+                .args(["add", ".gitattributes", "fail.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["commit", "-q", "-m", "add failing filter"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let path = repo.join(".wt-retry-after-checkout-failure");
+        let cfg = scratch_cfg(&repo);
+        let error =
+            add_checked(&repo, "retry-after-checkout-failure", "main", &path, &cfg).unwrap_err();
+        assert!(error.contains("checkout failed"), "{error}");
+        assert!(!path.exists());
+        assert!(!branch_exists(&repo, "retry-after-checkout-failure"));
+
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.smudge", "cat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        add_checked(&repo, "retry-after-checkout-failure", "main", &path, &cfg).unwrap();
+        assert!(path.join("fail.txt").exists());
     }
 
     #[test]

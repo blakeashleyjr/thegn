@@ -242,6 +242,8 @@ thegn SHALL surgically strip a stray `core.worktree` from a main checkout's shar
 ### Requirement: Serialize concurrent git mutations with a cross-process lock
 
 Mutating git operations SHALL take an advisory `flock` on `<git-common>/thegn-git.lock` so concurrent thegn/agent processes on the same repo serialize their writes, while reads remain lock-free. A required mutation SHALL fail closed when lock acquisition or repository identity validation fails. A logical multi-step operation SHALL hold one bounded mutation transaction across its observations, planning, commands, recovery, and cleanup; nested helpers on the same thread and repository SHALL reuse that transaction.
+Worktree creation SHALL hold the repository mutation lock only while checking shared repository state and registering the new worktree and branch. It SHALL defer checkout materialization until after releasing the lock so concurrent creates can proceed while Git populates independent worktree directories.
+Within one thegn process, concurrent repository mutations SHALL enter the lock in FIFO order. A queued caller's lock wait budget SHALL scale with its queue position so a burst can drain without every caller racing the same fixed deadline. The cross-process advisory lock remains authoritative for serialization with other thegn processes.
 The push, fetch-all, remote branch delete and tag push operations SHALL run
 outside the lock. A non-current local fast-forward SHALL take the lock only
 for the local ref update. Pull SHALL remain a single locked operation.
@@ -258,6 +260,18 @@ ordinary Git processes do not honor the thegn advisory lock.
 - **WHEN** two processes attempt git mutations on the same repo at once
 - **THEN** they acquire the lock in turn rather than clobbering the shared
   index/refs
+
+#### Scenario: Worktree checkout does not block another repository mutation
+
+- **WHEN** Git is still materializing files for a newly registered worktree
+- **THEN** another worktree create can acquire the repository mutation lock
+  and register its own branch and worktree
+
+#### Scenario: Concurrent worktree creates queue fairly
+
+- **WHEN** multiple creates for one repository contend in the same thegn process
+- **THEN** they enter the mutation lock in arrival order and each receives a
+  wait budget scaled to its queue position
 
 #### Scenario: Selected integration fold holds one transaction
 
