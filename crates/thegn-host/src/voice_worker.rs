@@ -46,16 +46,38 @@ pub(crate) fn read_line(reader: &mut impl BufRead) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
+#[cfg(voice_native)]
+fn startup_request(
+    input: &mut impl BufRead,
+    mut emit_failure: impl FnMut(Event) -> Result<()>,
+) -> Result<Option<Request>> {
+    let request = match read_line(input).and_then(|line| {
+        let line = line.context("missing voice worker request")?;
+        serde_json::from_str::<Request>(&line).map_err(Into::into)
+    }) {
+        Ok(request) => request,
+        Err(_error) => {
+            // Serde diagnostics can include the offending request value, which
+            // carries the HTTP credential. Keep startup failures bounded and redacted.
+            emit_failure(Event::Failed("malformed voice worker request".into()))?;
+            return Ok(None);
+        }
+    };
+    if !request.cfg.enabled {
+        emit_failure(Event::Failed("voice is disabled".into()))?;
+        return Ok(None);
+    }
+    Ok(Some(request))
+}
+
 pub(crate) fn run() -> Result<()> {
     #[cfg(voice_native)]
     {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let mut input = std::io::BufReader::new(std::io::stdin());
-        let request: Request =
-            serde_json::from_str(&read_line(&mut input)?.context("missing voice worker request")?)?;
-        if !request.cfg.enabled {
-            bail!("voice is disabled");
-        }
+        let Some(request) = startup_request(&mut input, emit)? else {
+            return Ok(());
+        };
         let result = session(request, input);
         if let Err(e) = result {
             emit(Event::Failed(format!("{e:#}")))?;
@@ -292,6 +314,39 @@ fn preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(voice_native)]
+    #[test]
+    fn voice_worker_startup_failures_emit_failed_events() {
+        let mut disabled = serde_json::to_vec(&Request {
+            cfg: VoiceConfig::default(),
+            token: None,
+        })
+        .unwrap();
+        disabled.push(b'\n');
+        let malformed_with_secret =
+            b"{\"cfg\":{\"enabled\":\"wrong\"},\"token\":\"secret-canary\"}\n";
+        for (input, expected) in [
+            (&b""[..], Some("missing voice worker request")),
+            (malformed_with_secret.as_slice(), Some("malformed voice worker request")),
+            (disabled.as_slice(), Some("voice is disabled")),
+        ] {
+            let mut events = Vec::new();
+            let mut input = input;
+            let result = startup_request(&mut input, |event| {
+                events.push(event);
+                Ok(())
+            });
+            assert!(matches!(result, Ok(None)));
+            assert!(matches!(
+                events.as_slice(),
+                [Event::Failed(reason)]
+                    if !reason.is_empty()
+                        && expected.is_none_or(|text| reason.contains(text))
+                        && !reason.contains("secret-canary")
+            ));
+        }
+    }
+
     #[cfg(voice_native)]
     #[test]
     fn preflight_fails_on_missing_model_before_capture_or_load() {
