@@ -62,7 +62,7 @@ When two checkouts share a directory name, give each its own block with
 path and never applies to another checkout; that checkout's trusted settings
 are refused with the bound path named. Two blocks may not bind the same path.
 Use the same path spelling that thegn shows for the repo. A `repo_path` that
-reaches the checkout through a symlink is resolved when the config is loaded,
+reaches the checkout through a symlink is resolved during host config capture,
 so reload the config if the link's target changes. A basename-only
 legacy block is preserved but refused for root-scoped policy until it has an
 explicit path binding; keybind and editor presentation settings may still use

@@ -1182,10 +1182,13 @@ fn live_main_checkout(path: &str) -> Option<String> {
     let path = Path::new(path);
     let git_dir = path.join(".git");
     if git_dir.is_dir() {
-        return crate::util::file_identity(&git_dir);
+        let root_identity = crate::util::file_identity(path)?;
+        let git_identity = crate::util::file_identity(&git_dir)?;
+        return Some(format!("{root_identity}|{git_identity}"));
     }
     if path.extension().is_some_and(|ext| ext == "git") && path.join("HEAD").is_file() {
-        return crate::util::file_identity(path);
+        let root_identity = crate::util::file_identity(path)?;
+        return Some(format!("{root_identity}|{root_identity}"));
     }
     None
 }
@@ -2679,11 +2682,16 @@ pub struct WorkspaceConfig {
     /// refused for every other checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
-    /// The canonical (symlink-resolved) form of `repo_path`, resolved once
-    /// at config admission, off the UI event loop, so root lookups stay
-    /// free of filesystem I/O. `None` when unbound, invalid, or not
-    /// resolvable when the config was admitted. Never read from or written
-    /// to the config file.
+    /// The configured spelling expanded against this generation's captured
+    /// HOME and normalized without filesystem access.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub repo_path_normalized: Option<std::path::PathBuf>,
+    /// The canonical (symlink-resolved) form of the normalized `repo_path`,
+    /// captured by the host after pure config admission and off the UI event
+    /// loop, so root lookups stay free of binding-path filesystem I/O. `None`
+    /// when unbound, invalid, or not resolvable when the config was captured.
+    /// Never read from or written to the config file.
     #[serde(skip)]
     #[schemars(skip)]
     pub repo_identity: Option<std::path::PathBuf>,
@@ -7312,10 +7320,9 @@ impl Config {
                 clock.format.clear();
             }
         }
-        // Resolve every bound overlay's canonical identity here, at
-        // admission (off the event loop), so `workspace_overlay` never
-        // stats a possibly stalled mount on the UI thread (THE-3504).
-        crate::workspace_overlay::resolve_repo_identities(&mut self.workspace, paths);
+        // Bind each configured spelling to this generation's captured HOME.
+        // Filesystem identities are captured by the host after pure admission.
+        crate::workspace_overlay::normalize_repo_paths(&mut self.workspace, paths);
     }
 
     pub fn agent_command(&self, name: &str) -> Option<&str> {

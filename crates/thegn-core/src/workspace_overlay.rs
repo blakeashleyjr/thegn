@@ -12,8 +12,8 @@
 //! [`crate::config::Config::workspace_overlay_for_key`]); nothing reads
 //! `Config::workspace` directly. Root-based authority selection requires an
 //! explicit `repo_path` binding; a legacy basename key alone is never enough
-//! to select policy. Canonical path-plus-origin identity and admitted-config
-//! generation binding remain follow-up work for THE-515.
+//! to select policy. Canonical path-plus-origin identity remains follow-up
+//! work for THE-515; path identities are captured per config generation.
 //!
 //! What this module refuses now, independent of repository identity:
 //!
@@ -272,9 +272,11 @@ fn resolve_by_key<'a>(table: &'a OverlayTable, key: Option<&str>) -> WorkspaceOv
 ///
 /// This function itself performs no filesystem access, so a caller with a
 /// pure `same_checkout` (such as [`lexical_same_path`]) may run it on the UI
-/// event loop. A block matches `root` when `same_checkout(repo_path, root)`
-/// holds, or when the canonical identity resolved at config admission
-/// ([`resolve_repo_identities`]) is lexically `root`.
+/// event loop. A block matches `root` when its normalized configured
+/// spelling is lexical `root`, or when the canonical identity captured for
+/// this config generation is lexical `root` or `same_checkout(identity, root)`.
+/// The caller comparison always receives the captured identity, never a
+/// mutable configured alias.
 pub fn resolve_for_root<'a>(
     table: &'a OverlayTable,
     root: &Path,
@@ -285,13 +287,18 @@ pub fn resolve_for_root<'a>(
     }
     let mut bound = Vec::new();
     for (key, overlay) in table {
-        if let Some(raw) = overlay.repo_path.as_deref()
-            && let Some(path) = normalize_repo_path(raw)
-            && (same_checkout(&path, root)
-                || overlay
-                    .repo_identity
-                    .as_deref()
-                    .is_some_and(|identity| lexical_same_path(identity, root)))
+        let path = overlay.repo_path_normalized.clone().or_else(|| {
+            overlay
+                .repo_path
+                .as_deref()
+                .filter(|raw| !raw.trim().starts_with('~'))
+                .and_then(normalize_repo_path)
+        });
+        if let Some(path) = path.as_deref()
+            && (lexical_same_path(path, root)
+                || overlay.repo_identity.as_deref().is_some_and(|identity| {
+                    lexical_same_path(identity, root) || same_checkout(identity, root)
+                }))
         {
             bound.push((key.as_str(), overlay));
         }
@@ -342,21 +349,24 @@ pub fn resolve_for_root<'a>(
     }
 }
 
-/// Resolve each bound block's canonical `repo_path` identity. This touches
-/// the filesystem (a stalled network mount blocks here), so it runs once at
-/// config admission, never on the UI event loop; root lookups then compare
-/// against the cached identity. A path that cannot be resolved keeps no
-/// identity and matches only by the caller's comparison. `~` expands against
-/// the admission's captured HOME, never the ambient one.
-pub fn resolve_repo_identities(
-    table: &mut OverlayTable,
-    paths: &crate::config::PathExpansionContext,
-) {
+/// Expand each binding against captured HOME and normalize it without I/O.
+pub fn normalize_repo_paths(table: &mut OverlayTable, paths: &crate::config::PathExpansionContext) {
     for overlay in table.values_mut() {
-        overlay.repo_identity = overlay
+        overlay.repo_path_normalized = overlay
             .repo_path
             .as_deref()
-            .and_then(|raw| normalize_path(Path::new(&paths.expand_tilde(raw.trim()))))
+            .and_then(|raw| normalize_path(Path::new(&paths.expand_tilde(raw.trim()))));
+    }
+}
+
+/// Capture canonical identities for already-normalized bindings. This is
+/// filesystem work and must be called by the host capture worker, outside the
+/// pure core admission boundary and the UI event loop.
+pub fn capture_repo_identities(table: &mut OverlayTable) {
+    for overlay in table.values_mut() {
+        overlay.repo_identity = overlay
+            .repo_path_normalized
+            .as_deref()
             .and_then(|path| path.canonicalize().ok());
     }
 }
@@ -415,7 +425,8 @@ pub fn registered_path<'r>(slug: &str, rows: &'r [(String, String)]) -> Option<&
 /// IDENTITY iff it is a live main checkout (the caller's probe), so stale rows
 /// (removed clones, dir workspaces, linked worktrees) never count, and neither
 /// does a second spelling of one checkout — a symlink, a bind mount, `/tmp` vs
-/// `/private/tmp`, or a case-insensitive mount all share one identity.
+/// `/private/tmp`, or a case-insensitive mount all share one identity. The
+/// identity includes both the checkout root and its `.git` directory.
 /// Sorted, deduplicated by identity.
 pub fn live_duplicates(
     key: &str,
@@ -758,15 +769,19 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout").join("foo");
+        let dir_path = dir.path().canonicalize().unwrap();
+        let checkout = dir_path.join("checkout").join("foo");
         std::fs::create_dir_all(&checkout).unwrap();
-        let alias = dir.path().join("alias");
+        let alias = dir_path.join("alias");
         symlink(&checkout, &alias).unwrap();
 
         let mut t = table(&["foo"]);
         t.get_mut("foo").unwrap().repo_path = Some(alias.to_string_lossy().into_owned());
-        // Admission resolves the symlink once; the lookup itself is lexical.
-        resolve_repo_identities(&mut t, &crate::config::PathExpansionContext::captured());
+        normalize_repo_paths(
+            &mut t,
+            &crate::config::PathExpansionContext::from_home(dir_path.clone()),
+        );
+        capture_repo_identities(&mut t);
         match resolve_for_root(&t, &checkout, lexical_same_path) {
             WorkspaceOverlay::Selected { key, .. } => assert_eq!(key, "foo"),
             other => panic!("expected symlink-bound overlay selection, got {other:?}"),
@@ -783,7 +798,8 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout").join("foo");
+        let dir_path = dir.path().canonicalize().unwrap();
+        let checkout = dir_path.join("checkout").join("foo");
         std::fs::create_dir_all(&checkout).unwrap();
         // Same basename, so a miss reports the binding rather than no key.
         std::fs::create_dir_all(dir.path().join("link")).unwrap();
@@ -810,13 +826,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn config_admission_caches_the_canonical_repo_identity() {
+    fn pure_normalization_uses_the_captured_home_without_capturing_identity() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout").join("foo");
+        let dir_path = dir.path().canonicalize().unwrap();
+        let checkout = dir_path.join("checkout").join("foo");
         std::fs::create_dir_all(&checkout).unwrap();
-        let alias = dir.path().join("alias");
+        let alias = dir_path.join("alias");
         symlink(&checkout, &alias).unwrap();
 
         let source = format!(
@@ -825,18 +842,69 @@ mod tests {
         );
         let mut cfg = toml::from_str::<crate::config::Config>(&source).unwrap();
         cfg.post_process_pure(&crate::config::PathExpansionContext::from_home(
-            dir.path().to_path_buf(),
+            dir_path.clone(),
         ));
+        assert!(cfg.workspace["foo"].repo_identity.is_none());
         assert_eq!(
-            cfg.workspace["foo"].repo_identity.as_deref(),
-            Some(checkout.canonicalize().unwrap().as_path())
+            cfg.workspace["foo"].repo_path_normalized.as_deref(),
+            Some(alias.as_path())
         );
-        assert!(cfg.workspace["gone"].repo_identity.is_none());
-        // The cache is runtime-only: it never round-trips through the file.
+        assert!(cfg.workspace["gone"].repo_path_normalized.is_some());
+        // The normalized path and identity are runtime-only.
         let serialized = serde_json::to_value(&cfg.workspace["foo"]).unwrap();
         assert!(serialized.get("repo_identity").is_none());
+        assert!(serialized.get("repo_path_normalized").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_binding_does_not_follow_a_retargeted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout_a = base.join("a/foo");
+        let checkout_b = base.join("b/foo");
+        std::fs::create_dir_all(&checkout_a).unwrap();
+        std::fs::create_dir_all(&checkout_b).unwrap();
+        let alias = base.join("binding");
+        symlink(&checkout_a, &alias).unwrap();
+
+        let mut t = table(&["foo"]);
+        t.get_mut("foo").unwrap().repo_path = Some(alias.to_string_lossy().into_owned());
+        let paths = crate::config::PathExpansionContext::from_home(base.clone());
+        normalize_repo_paths(&mut t, &paths);
+        capture_repo_identities(&mut t);
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&checkout_b, &alias).unwrap();
+
+        let old_spelling_match = |bound: &Path, root: &Path| {
+            lexical_same_path(bound, &alias) && lexical_same_path(root, &checkout_b)
+        };
         assert!(matches!(
-            cfg.workspace_overlay(&checkout.canonicalize().unwrap()),
+            resolve_for_root(&t, &checkout_b, old_spelling_match),
+            WorkspaceOverlay::Refused(OverlayRefusal::BoundToOtherCheckout { .. })
+        ));
+    }
+
+    #[test]
+    fn tilde_binding_is_normalized_against_captured_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured_home = dir.path().join("captured-home");
+        let root = captured_home.join("foo");
+        let mut t = table(&["foo"]);
+        t.get_mut("foo").unwrap().repo_path = Some("~/foo".into());
+        normalize_repo_paths(
+            &mut t,
+            &crate::config::PathExpansionContext::from_home(captured_home.clone()),
+        );
+
+        assert_eq!(
+            t["foo"].repo_path_normalized.as_deref(),
+            Some(root.as_path())
+        );
+        assert!(matches!(
+            resolve_for_root(&t, &root, lexical_same_path),
             WorkspaceOverlay::Selected { key: "foo", .. }
         ));
     }
@@ -854,8 +922,13 @@ mod tests {
 
         let mut t = table(&["foo"]);
         t.get_mut("foo").unwrap().repo_path = Some(bound.to_string_lossy().into_owned());
-        resolve_repo_identities(&mut t, &crate::config::PathExpansionContext::captured());
-        let (bound_c, root_c) = (bound.clone(), root.clone());
+        normalize_repo_paths(
+            &mut t,
+            &crate::config::PathExpansionContext::from_home(dir.path().to_path_buf()),
+        );
+        capture_repo_identities(&mut t);
+        let bound_c = t["foo"].repo_identity.clone().unwrap();
+        let root_c = root.clone();
         let same_identity = move |a: &Path, b: &Path| {
             lexical_same_path(a, b)
                 || (lexical_same_path(a, &bound_c) && lexical_same_path(b, &root_c))
@@ -878,9 +951,10 @@ mod tests {
         for slugless in ["", "___"] {
             let mut t = table(&[slugless]);
             let block = t.get_mut(slugless).unwrap();
-            block.repo_path = Some("/a/foo".into());
+            let root = std::env::temp_dir().join("thegn-slugless/foo");
+            block.repo_path = Some(root.to_string_lossy().into_owned());
             block.accounts.insert("codex".into(), "work".into());
-            let result = resolve_for_root(&t, Path::new("/a/foo"), lexical_same_path);
+            let result = resolve_for_root(&t, &root, lexical_same_path);
             let refusal = result
                 .refusal()
                 .unwrap_or_else(|| panic!("{slugless:?} must be refused, got {result:?}"));
@@ -994,6 +1068,70 @@ mod tests {
         assert!(matches!(
             cfg.workspace_overlay_for_tab_slug(&db, "foo-2"),
             WorkspaceOverlay::Selected { key: "foo-b", .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_slug_accepts_checkout_root_alias_with_a_different_basename() {
+        use crate::store::WorkspaceStore;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout = base.join("canonical/foo");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let alias = base.join("opened-as/bar");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        symlink(&checkout, &alias).unwrap();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        let alias_path = alias.to_string_lossy().into_owned();
+        db.slug_for_repo(&alias_path, "bar").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.workspace.entry("foo".into()).or_default().repo_path =
+            Some(checkout.to_string_lossy().into_owned());
+        normalize_repo_paths(
+            &mut cfg.workspace,
+            &crate::config::PathExpansionContext::from_home(base),
+        );
+        capture_repo_identities(&mut cfg.workspace);
+
+        assert!(matches!(
+            cfg.workspace_overlay_for_tab_slug(&db, "bar"),
+            WorkspaceOverlay::Selected { key: "foo", .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_slug_does_not_merge_distinct_roots_sharing_a_git_directory() {
+        use crate::store::WorkspaceStore;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout_a = base.join("a/foo");
+        let checkout_b = base.join("b/foo");
+        std::fs::create_dir_all(checkout_a.join(".git")).unwrap();
+        std::fs::create_dir_all(&checkout_b).unwrap();
+        symlink(checkout_a.join(".git"), checkout_b.join(".git")).unwrap();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        let checkout_b_path = checkout_b.to_string_lossy().into_owned();
+        db.slug_for_repo(&checkout_b_path, "foo").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.workspace.entry("foo".into()).or_default().repo_path =
+            Some(checkout_a.to_string_lossy().into_owned());
+        normalize_repo_paths(
+            &mut cfg.workspace,
+            &crate::config::PathExpansionContext::from_home(base),
+        );
+        capture_repo_identities(&mut cfg.workspace);
+
+        assert!(matches!(
+            cfg.workspace_overlay_for_tab_slug(&db, "foo"),
+            WorkspaceOverlay::Refused(OverlayRefusal::BoundToOtherCheckout { .. })
         ));
     }
 

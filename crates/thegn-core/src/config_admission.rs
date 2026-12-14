@@ -768,6 +768,13 @@ impl AdmittedLayers {
         &self.config
     }
 
+    /// Capture the normalized workspace path identities on the host's
+    /// startup or reload worker, after pure admission and before publication.
+    /// This may touch slow filesystems and must not run on the UI event loop.
+    pub fn capture_workspace_repo_identities(&mut self) {
+        crate::workspace_overlay::capture_repo_identities(&mut self.config.workspace);
+    }
+
     /// Compose one strict host snapshot and finish admission.
     pub fn with_hosts(
         self,
