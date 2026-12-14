@@ -559,7 +559,8 @@ mod tests {
             .remove_patch_from_commit(&r.loc(), &root, &patch, &opts())
             .unwrap();
         assert_eq!(out, RebaseOutcome::Done);
-        assert!(r.subjects().is_empty());
+        // `git log` errors on an unborn branch, so check no commit is reachable.
+        assert_eq!(r.out(&["rev-list", "--all"]), "");
         assert_eq!(r.out(&["status", "--porcelain"]), "");
     }
 
