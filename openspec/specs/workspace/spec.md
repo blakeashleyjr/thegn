@@ -59,6 +59,12 @@ malformed supplied values.
 
 The native host SHALL let the user create a workspace by entering a local path or a git URL, cloning a URL into the workspaces directory and validating a path as an existing git repository before registering the workspace and switching to it, and MUST reject invalid input (empty, non-existent path, or failed clone) with a clear error rather than registering a broken workspace.
 
+Manual path and URL classification SHALL run off the host event loop because
+it probes the filesystem. A relative or empty configured projects directory
+for URL clones SHALL resolve under the user's home directory.
+After a URL clone succeeds, submodule initialization failure SHALL remain
+non-fatal and SHALL be surfaced after the workspace creation request is queued.
+
 #### Scenario: Create from an existing repo path
 
 - **WHEN** the user enters a path to an existing git repository
@@ -68,6 +74,21 @@ The native host SHALL let the user create a workspace by entering a local path o
 
 - **WHEN** the user enters a git URL
 - **THEN** the repository is cloned into the workspaces directory, registered, and switched to
+
+#### Scenario: Manual input probes do not block the event loop
+
+- **WHEN** the user submits a manual path or URL while its filesystem is slow
+- **THEN** the host remains responsive while classifying it on a blocking worker
+
+#### Scenario: Relative projects directory uses the home directory
+
+- **WHEN** the configured projects directory is relative or empty
+- **THEN** a URL clone destination is resolved under the user's home directory
+
+#### Scenario: Submodule initialization failure remains visible
+
+- **WHEN** a URL clone succeeds but submodule initialization fails
+- **THEN** workspace creation continues and the failure is shown in status
 
 #### Scenario: Reuse a URL destination only when it is a verified matching workspace
 
