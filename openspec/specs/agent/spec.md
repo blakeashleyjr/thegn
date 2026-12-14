@@ -25,6 +25,28 @@ active-account bindings SHALL not make such a name launchable.
 - **THEN** the account is omitted from selection and no managed credential home
   is created or used
 
+### Requirement: Distinct account names never share a managed credential home
+
+Each managed coding-agent account SHALL map its exact `(provider, name)` to a
+distinct, bounded-length credential-home component. Names that are not already
+a short canonical slug SHALL carry a digest of the exact name, so separator,
+case, punctuation-only and overlong aliases cannot address the same home. Names
+that differ in bytes but are canonically equivalent under Unicode NFC SHALL be
+refused for selection, listing and upload rather than resolved to either home.
+
+#### Scenario: Slug aliases get separate homes
+
+- **WHEN** accounts named `work/a`, `work-a` and `work_a` are configured
+- **THEN** each resolves to its own managed home and none can open another's
+  credential files
+
+#### Scenario: Unicode-equivalent names are refused
+
+- **WHEN** one account is named with a precomposed character and another with
+  its decomposed equivalent
+- **THEN** neither is listed or selectable and no managed home is created for
+  either
+
 ### Requirement: Refused account selections do not fall back to default credentials
 
 When an active coding-agent account is selected but its credential home cannot

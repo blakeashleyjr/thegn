@@ -487,12 +487,18 @@ pub fn managed_root() -> PathBuf {
     util::xdg_state_home().join("thegn").join("accounts")
 }
 
+/// Longest exact name kept verbatim as a home component. Longer canonical
+/// slugs take the digest form so the component stays well under `NAME_MAX`.
+const HOME_COMPONENT_VERBATIM_MAX: usize = 64;
+
 /// Canonical, lossless component used for every managed account-home path.
-/// Existing canonical slugs keep their paths; other names carry a digest of
-/// the exact configured name so slug aliases cannot share credential bytes.
+/// Existing canonical slugs keep their paths; other names (and overlong ones)
+/// carry a digest of the exact configured name so slug aliases cannot share
+/// credential bytes. The two forms cannot collide: a slug never contains `_`,
+/// and every digest form contains exactly one.
 pub fn home_component(name: &str) -> String {
     let slug = util::slugify(name);
-    if !slug.is_empty() && slug == name {
+    if !slug.is_empty() && slug == name && slug.len() <= HOME_COMPONENT_VERBATIM_MAX {
         return slug;
     }
     use sha2::{Digest, Sha256};
@@ -545,6 +551,12 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
     if shared.contains(name) {
         crate::msg::warn(&format!(
             "account '{name}' shares a credential directory with another account; refusing to use it"
+        ));
+        return None;
+    }
+    if normalization_ambiguous(&entries).contains(name) {
+        crate::msg::warn(&format!(
+            "account '{name}' is indistinguishable after Unicode normalization from another account; refusing to use it"
         ));
         return None;
     }
@@ -661,6 +673,24 @@ fn shared_dirs(entries: &[(String, PathBuf)]) -> HashSet<String> {
         .collect()
 }
 
+/// Exact names that differ in bytes but are canonically equivalent (NFC) to
+/// another configured or stored name. They render identically in every
+/// picker and config file, so neither alias may select credentials: thegn
+/// refuses both rather than guess which one the user meant.
+fn normalization_ambiguous(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut forms: std::collections::HashMap<String, HashSet<&str>> =
+        std::collections::HashMap::new();
+    for (name, _, _) in entries {
+        forms.entry(name.nfc().collect()).or_default().insert(name);
+    }
+    forms
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .flat_map(|names| names.into_iter().map(str::to_owned))
+        .collect()
+}
+
 /// The agent's effective on-host config dir when thegn does **not** manage
 /// an account for it: the inherited `home_env` env var (tilde-expanded) if set,
 /// else `~/<default_dir>`. Returns `Some` only when the dir already exists — we
@@ -708,9 +738,22 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
             names.join(", ")
         ));
     }
+    let ambiguous = normalization_ambiguous(&entries);
+    if !ambiguous.is_empty() {
+        let mut names: Vec<_> = ambiguous.iter().map(|n| format!("{n:?}")).collect();
+        names.sort();
+        crate::msg::warn(&format!(
+            "refusing coding-agent accounts whose names are identical after Unicode normalization: {}",
+            names.join(", ")
+        ));
+    }
     entries
         .into_iter()
-        .filter(|(name, _, _)| !shared.contains(name) && validate_account_name(name).is_ok())
+        .filter(|(name, _, _)| {
+            !shared.contains(name)
+                && !ambiguous.contains(name)
+                && validate_account_name(name).is_ok()
+        })
         .map(|(name, dir, managed)| AccountInfo {
             authed: marked_authed(provider_id, &dir),
             managed,
@@ -1103,6 +1146,140 @@ mod tests {
         assert!(!empty.is_empty());
         assert_ne!(punctuation, empty);
         assert_eq!(home_component("acct1"), "acct1");
+    }
+
+    #[test]
+    fn digest_components_cannot_be_spelled_as_a_verbatim_name() {
+        // A name chosen to equal another name's digest component is itself
+        // non-canonical (slugify drops `_`), so it gets its own digest.
+        let target = home_component("Work");
+        assert!(target.contains('_'));
+        assert_ne!(home_component(&target), target);
+        assert!(!home_component("work").contains('_'));
+    }
+
+    #[test]
+    fn overlong_account_names_get_bounded_distinct_components() {
+        let long_a = "a".repeat(300);
+        let long_b = format!("{}b", "a".repeat(299));
+        let a = home_component(&long_a);
+        let b = home_component(&long_b);
+        assert_ne!(a, b);
+        assert!(a.len() <= 64, "{a}");
+        assert!(b.len() <= 64, "{b}");
+        // The boundary name is still verbatim; one byte more is digested.
+        let edge = "a".repeat(HOME_COMPONENT_VERBATIM_MAX);
+        assert_eq!(home_component(&edge), edge);
+        assert_ne!(home_component(&format!("{edge}a")), format!("{edge}a"));
+
+        let _state = crate::testenv::IsolatedState::new();
+        let home = create_managed_home("codex", &long_a).unwrap();
+        assert_eq!(home, managed_dir("codex", &long_a));
+        assert!(matches!(
+            create_managed_home("codex", &long_b),
+            Ok(other) if other != home
+        ));
+    }
+
+    #[test]
+    fn unicode_normalization_aliases_are_refused() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        // "café" precomposed (NFC) in config and decomposed (NFD) in the DB.
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        cfg.accounts.push(Account {
+            name: nfc.into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+        db.put_account(
+            "codex",
+            nfd,
+            &managed_dir("codex", nfd).to_string_lossy(),
+            true,
+            1,
+        )
+        .unwrap();
+        cfg.accounts.push(Account {
+            name: "plain".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        // Distinct physical components, but neither alias may be selected.
+        assert_ne!(managed_dir("codex", nfc), managed_dir("codex", nfd));
+        assert_eq!(account_dir(&cfg, &db, "codex", nfc), None);
+        assert_eq!(account_dir(&cfg, &db, "codex", nfd), None);
+        assert!(!managed_dir("codex", nfc).exists());
+        assert!(!managed_dir("codex", nfd).exists());
+        let names: Vec<_> = list(&cfg, &db, "codex")
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, vec!["plain".to_string()]);
+        // A single non-ASCII name with no alias is still usable.
+        assert!(normalization_ambiguous(&[(nfc.into(), PathBuf::new(), true)]).is_empty());
+    }
+
+    #[test]
+    fn same_name_under_two_providers_has_separate_owned_homes() {
+        let _state = crate::testenv::IsolatedState::new();
+        let codex = ensure_managed_home("codex", "work").unwrap();
+        let claude = ensure_managed_home("claude", "work").unwrap();
+        assert_ne!(codex, claude);
+        assert_eq!(
+            std::fs::read(codex.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("codex", "work")
+        );
+        assert_eq!(
+            std::fs::read(claude.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("claude", "work")
+        );
+        // Swapping one provider's home into the other's slot is refused.
+        std::fs::remove_dir_all(&claude).unwrap();
+        std::fs::rename(&codex, &claude).unwrap();
+        assert!(matches!(
+            ensure_managed_home("claude", "work"),
+            Err(AccountHomeError::ForeignManifest { provider, name })
+                if provider == "codex" && name == "work"
+        ));
+    }
+
+    #[test]
+    fn renamed_or_removed_account_never_reopens_the_old_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let cfg = Config::default();
+        let old = create_managed_home("claude", "Work").unwrap();
+        std::fs::write(old.join(".credentials.json"), b"old-secret").unwrap();
+        db.put_account("claude", "Work", &old.to_string_lossy(), true, 1)
+            .unwrap();
+        assert_eq!(account_dir(&cfg, &db, "claude", "Work"), Some(old.clone()));
+
+        // Rename: the new exact name gets a fresh, separately owned home.
+        db.del_account("claude", "Work").unwrap();
+        let renamed = create_managed_home("claude", "work").unwrap();
+        assert_ne!(renamed, old);
+        assert!(!renamed.join(".credentials.json").exists());
+        db.put_account("claude", "work", &renamed.to_string_lossy(), true, 2)
+            .unwrap();
+        assert_eq!(account_dir(&cfg, &db, "claude", "Work"), None);
+        assert_eq!(
+            account_dir(&cfg, &db, "claude", "work"),
+            Some(renamed.clone())
+        );
+
+        // Removal then re-add under the old name refuses the leftover bytes.
+        assert!(matches!(
+            create_managed_home("claude", "Work"),
+            Err(AccountHomeError::HomeExists { path }) if path == old
+        ));
+        assert_eq!(
+            std::fs::read(old.join(".credentials.json")).unwrap(),
+            b"old-secret"
+        );
     }
 
     #[test]
