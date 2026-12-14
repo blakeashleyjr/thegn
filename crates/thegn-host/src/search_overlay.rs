@@ -108,6 +108,7 @@ pub struct SearchReplaceOverlay {
     current: Arc<AtomicU64>,
     searching: bool,
     truncated: bool,
+    skipped_errors: usize,
     regex_error: Option<String>,
     dirty: bool,
     status: Option<String>,
@@ -153,6 +154,7 @@ impl SearchReplaceOverlay {
             current: Arc::new(AtomicU64::new(0)),
             searching: false,
             truncated: false,
+            skipped_errors: 0,
             regex_error: None,
             dirty: false,
             status: None,
@@ -182,6 +184,7 @@ impl SearchReplaceOverlay {
         self.scroll = 0;
         self.total_matches = 0;
         self.truncated = false;
+        self.skipped_errors = 0;
         self.status = None;
         self.validate();
         self.searching = !self.query.is_empty() && self.regex_error.is_none();
@@ -461,6 +464,7 @@ impl SearchReplaceOverlay {
                 self.truncated = true;
             }
             if batch.done {
+                self.skipped_errors = batch.skipped_errors;
                 self.searching = false;
                 dirty = true;
             }
@@ -650,18 +654,22 @@ impl SearchReplaceOverlay {
 
         // Footer.
         let fy = inner.y + inner.rows - 1;
-        let mut foot = format!(
+        let totals = format!(
             "{} match(es) in {} file(s) · {} selected",
             self.total_matches,
             self.files.len(),
             self.selected_count()
         );
+        let mut summary = totals;
         if self.truncated {
-            foot.push_str(" · truncated");
+            summary.push_str(" · truncated");
         }
-        if let Some(st) = &self.status {
-            foot = st.clone();
-        }
+        let foot = match (&self.status, self.skipped_errors) {
+            (Some(st), n) if n > 0 => format!("{n} errors skipped · {st}"),
+            (Some(st), _) => st.clone(),
+            (None, n) if n > 0 => format!("{n} errors skipped · {summary}"),
+            (None, _) => summary,
+        };
         let footer = Line::split(
             vec![
                 seg(Tok::Slot(S::Ghost2), "↵"),
@@ -749,6 +757,7 @@ mod tests {
             matches,
             done: true,
             truncated: false,
+            skipped_errors: 0,
         });
         o.drain();
     }
@@ -832,6 +841,7 @@ mod tests {
             matches: vec![m("a.rs", 1, "x", 0, 1)],
             done: true,
             truncated: false,
+            skipped_errors: 0,
         });
         o.drain();
         assert_eq!(o.total_matches, 0);
@@ -930,8 +940,44 @@ mod tests {
             matches: vec![m("a", 1, "x", 0, 1)],
             done: true,
             truncated: true,
+            skipped_errors: 0,
         });
         o.drain();
         assert!(o.truncated);
+    }
+
+    #[test]
+    fn skipped_error_count_is_kept_from_the_final_batch() {
+        let mut o = overlay();
+        o.push_char('x');
+        assert!(
+            o.tx.send(SearchBatch {
+                sg: o.search_gen,
+                matches: Vec::new(),
+                done: true,
+                truncated: false,
+                skipped_errors: 2,
+            })
+            .is_ok()
+        );
+        o.drain();
+        assert_eq!(o.skipped_errors, 2);
+    }
+
+    #[test]
+    fn narrow_footer_keeps_skipped_count_with_status() {
+        let mut o = overlay();
+        o.skipped_errors = 2;
+        o.status = Some("1 replacement applied".into());
+        let mut surface = Surface::new(40, 20);
+        o.render(&mut surface, Rect::full(40, 20));
+        let rendered: String = surface
+            .screen_cells()
+            .iter()
+            .flatten()
+            .map(|cell| cell.str())
+            .collect();
+        assert!(rendered.contains("2 errors skipped"), "{rendered:?}");
+        assert!(rendered.contains("1 replacement"), "{rendered:?}");
     }
 }

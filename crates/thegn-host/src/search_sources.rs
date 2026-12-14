@@ -86,7 +86,7 @@ pub(crate) fn build_search_sources(
             let label = source_label(worktree, tab_title, &pane_name);
             let emulator = pane.emulator();
             let lines = emulator
-                .scrollback_text(SEARCH_HISTORY_MAX_LINES, true)
+                .search_text(SEARCH_HISTORY_MAX_LINES)
                 .unwrap_or_else(|| {
                     let Some(grid) = emulator.grid_snapshot() else {
                         return Vec::new();
@@ -412,6 +412,44 @@ mod tests {
                 .matches()
                 .iter()
                 .any(|item| item.line.contains("ssh"))
+        );
+    }
+
+    #[test]
+    fn fresh_pane_search_jumps_to_newest_duplicate_wrapped_line() {
+        let (session, mut panes) = fixture();
+        let text = format!("{}needle{}", "x".repeat(77), "z".repeat(20));
+        let output = format!("{text}\r\n{text}");
+        panes
+            .table
+            .get_mut(&1)
+            .expect("fixture pane")
+            .feed(output.as_bytes());
+
+        let sources = build_search_sources(SearchScope::Pane(1), &session, &panes, 1);
+        let history = &sources[0].2;
+        let lines: Vec<_> = history.iter().collect();
+        assert!(lines.iter().any(|line| line == &text), "{lines:?}");
+
+        let source_refs = [(sources[0].0, sources[0].1.as_str(), history)];
+        let mut engine = thegn_core::search::SearchEngine::new(SearchScope::Pane(1), 20);
+        engine.set_query("needle", &source_refs);
+        let hit = engine
+            .matches()
+            .first()
+            .expect("query spans a physical wrap");
+        assert_eq!(
+            hit.from_tail, 0,
+            "the rendered source's newest copy was selected"
+        );
+        let (_, top, rows) = panes.table[&1]
+            .emulator()
+            .locate_line_span(&hit.line, hit.from_tail)
+            .expect("the rendered line remains on screen");
+        assert_eq!(top, 2, "jump selects the newest copy's top row");
+        assert_eq!(
+            rows, 2,
+            "jump selects both physical rows in the wrapped line"
         );
     }
 

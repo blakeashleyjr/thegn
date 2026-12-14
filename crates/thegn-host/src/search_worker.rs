@@ -17,6 +17,7 @@
 //! symlinks are never followed (no escape out of the worktree). Globs and the
 //! gitignore/hidden toggles come from [`WalkFilter`].
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +36,19 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// A NUL in this prefix window ⇒ treat the file as binary and skip it.
 const BINARY_SNIFF: usize = 8_192;
 
+fn read_bounded(mut reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
 /// One streamed batch of results, tagged with the generation it belongs to.
 pub struct SearchBatch {
     pub sg: u64,
@@ -43,16 +57,40 @@ pub struct SearchBatch {
     pub done: bool,
     /// The result cap was hit — more matches exist than are shown.
     pub truncated: bool,
+    /// Filesystem walk or file-read errors encountered in this search.
+    pub skipped_errors: usize,
 }
 
 /// Walk `root` honoring `filter`, invoking `on_file(rel, content)` for each
 /// selected, readable, text file. `on_file` returns `false` to stop the walk;
 /// `cancelled` is polled between files so a superseded search stops early.
-fn walk<F, C>(root: &Path, filter: &WalkFilter, mut on_file: F, cancelled: C)
+fn walk<F, C>(root: &Path, filter: &WalkFilter, on_file: F, cancelled: C) -> usize
 where
     F: FnMut(String, String) -> bool,
     C: Fn() -> bool,
 {
+    walk_with_open(
+        root,
+        filter,
+        on_file,
+        cancelled,
+        std::fs::File::open::<&Path>,
+    )
+}
+
+fn walk_with_open<F, C, O>(
+    root: &Path,
+    filter: &WalkFilter,
+    mut on_file: F,
+    cancelled: C,
+    mut open_file: O,
+) -> usize
+where
+    F: FnMut(String, String) -> bool,
+    C: Fn() -> bool,
+    O: FnMut(&Path) -> std::io::Result<std::fs::File>,
+{
+    let mut skipped_errors = 0usize;
     let walker = WalkBuilder::new(root)
         // `hidden(true)` means *skip* hidden entries.
         .hidden(!filter.include_hidden)
@@ -69,13 +107,20 @@ where
 
     for entry in walker {
         if cancelled() {
-            return;
+            return skipped_errors;
         }
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                skipped_errors = skipped_errors.saturating_add(1);
+                continue;
+            }
+        };
         // Only regular files: with follow_links(false), a symlink's file_type is
         // the symlink itself, so `is_file()` is false — symlinks are skipped.
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
+        match entry.file_type() {
+            Some(file_type) if file_type.is_file() => {}
+            Some(_) | None => continue,
         }
         let path = entry.path();
         let Ok(relp) = path.strip_prefix(root) else {
@@ -86,13 +131,27 @@ where
             continue;
         }
         // Size cap.
-        if let Ok(meta) = entry.metadata()
-            && meta.len() > MAX_FILE_BYTES
+        let file = match open_file(path) {
+            Ok(file) => file,
+            Err(_) => {
+                skipped_errors = skipped_errors.saturating_add(1);
+                continue;
+            }
+        };
+        if file
+            .metadata()
+            .map(|metadata| metadata.len() > MAX_FILE_BYTES)
+            .unwrap_or(false)
         {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
+        let bytes = match read_bounded(file) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => {
+                skipped_errors = skipped_errors.saturating_add(1);
+                continue;
+            }
         };
         // Binary sniff.
         if bytes.iter().take(BINARY_SNIFF).any(|&b| b == 0) {
@@ -102,23 +161,25 @@ where
             continue;
         };
         if !on_file(rel, content) {
-            return;
+            return skipped_errors;
         }
     }
+    skipped_errors
 }
 
-/// Synchronous walk+scan for the CLI. Returns `(matches, truncated)`; an invalid
-/// regex is a caller-visible error. Blocking.
+/// Synchronous walk+scan for the CLI. Returns
+/// `(matches, truncated, skipped_errors)`; an invalid regex is a caller-visible
+/// error. Blocking.
 pub fn search_collect(
     root: &Path,
     spec: &SearchSpec,
     filter: &WalkFilter,
     max_results: usize,
-) -> Result<(Vec<Match>, bool), String> {
+) -> Result<(Vec<Match>, bool, usize), String> {
     let matcher = Matcher::build(spec)?;
     let mut all: Vec<Match> = Vec::new();
     let mut truncated = false;
-    walk(
+    let skipped_errors = walk(
         root,
         filter,
         |rel, content| {
@@ -148,7 +209,7 @@ pub fn search_collect(
         all.truncate(max_results);
         truncated = true;
     }
-    Ok((all, truncated))
+    Ok((all, truncated, skipped_errors))
 }
 
 /// Spawn the streamed, cancellable search worker (the overlay path). `sg` is
@@ -177,6 +238,7 @@ pub fn spawn_search(
                     matches: Vec::new(),
                     done: true,
                     truncated: false,
+                    skipped_errors: 0,
                 });
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 return;
@@ -187,7 +249,7 @@ pub fn spawn_search(
         let mut total = 0usize;
         let mut truncated = false;
 
-        walk(
+        let skipped_errors = walk(
             &root,
             &filter,
             |rel, content| {
@@ -219,6 +281,7 @@ pub fn spawn_search(
                             matches: b,
                             done: false,
                             truncated: false,
+                            skipped_errors: 0,
                         })
                         .is_err()
                     {
@@ -242,6 +305,7 @@ pub fn spawn_search(
             matches: std::mem::take(&mut batch),
             done: true,
             truncated,
+            skipped_errors,
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
@@ -270,7 +334,7 @@ mod collect_tests {
             include_hidden: false,
         };
 
-        let (matches, truncated) = search_collect(dir.path(), &spec, &filter, 1).unwrap();
+        let (matches, truncated, _) = search_collect(dir.path(), &spec, &filter, 1).unwrap();
         assert_eq!(matches.len(), 1);
         assert!(truncated, "the second file has a discarded hit");
     }
@@ -309,7 +373,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "hello foo\nfoo again\n").unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git").join("config"), "foo secret\n").unwrap();
-        let (matches, truncated) =
+        let (matches, truncated, _) =
             search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
         // Two hits in a.txt; nothing from `.git/`.
         assert_eq!(matches.len(), 2);
@@ -322,7 +386,7 @@ mod tests {
     fn collect_truncates_at_max() {
         let root = tmpdir();
         std::fs::write(root.join("a.txt"), "x x x x x\n").unwrap();
-        let (matches, truncated) =
+        let (matches, truncated, _) =
             search_collect(&root, &spec("x"), &WalkFilter::default(), 2).unwrap();
         assert_eq!(matches.len(), 2);
         assert!(truncated);
@@ -334,7 +398,7 @@ mod tests {
         let root = tmpdir();
         std::fs::write(root.join("bin"), b"foo\x00\x01bar").unwrap();
         std::fs::write(root.join("txt"), "foo\n").unwrap();
-        let (matches, _) = search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
+        let (matches, _, _) = search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].path, "txt");
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -349,7 +413,7 @@ mod tests {
             include_globs: vec!["*.rs".into()],
             ..WalkFilter::default()
         };
-        let (matches, _) = search_collect(&root, &spec("foo"), &filter, 0).unwrap();
+        let (matches, _, _) = search_collect(&root, &spec("foo"), &filter, 0).unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].path, "a.rs");
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -366,5 +430,72 @@ mod tests {
         };
         assert!(search_collect(&root, &bad, &WalkFilter::default(), 0).is_err());
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_reports_walk_errors() {
+        let parent = tmpdir();
+        let root = parent.join("missing-root");
+        let (_, _, skipped_errors) =
+            search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
+        assert!(skipped_errors > 0);
+        std::fs::remove_dir_all(&parent).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_reports_file_open_errors_and_keeps_other_matches() {
+        let root = tmpdir();
+        std::fs::write(root.join("unreadable.txt"), "hit\n").unwrap();
+        std::fs::write(root.join("readable.txt"), "hit\n").unwrap();
+        let matcher = Matcher::build(&spec("hit")).unwrap();
+        let mut matches = Vec::new();
+        let skipped_errors = walk_with_open(
+            &root,
+            &WalkFilter::default(),
+            |rel, content| {
+                matches.extend(scan_content(&rel, &content, &matcher, 0));
+                true
+            },
+            || false,
+            |path| {
+                if path
+                    .file_name()
+                    .is_some_and(|name| name == "unreadable.txt")
+                {
+                    Err(std::io::Error::other("injected open failure"))
+                } else {
+                    std::fs::File::open(path)
+                }
+            },
+        );
+        assert_eq!(skipped_errors, 1);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "readable.txt");
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn bounded_read_stops_after_the_overflow_byte() {
+        struct GrowingReader {
+            remaining: u64,
+            consumed: u64,
+        }
+
+        impl std::io::Read for GrowingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = (self.remaining as usize).min(buf.len());
+                buf[..n].fill(b'x');
+                self.remaining -= n as u64;
+                self.consumed += n as u64;
+                Ok(n)
+            }
+        }
+
+        let mut reader = GrowingReader {
+            remaining: MAX_FILE_BYTES + 1024,
+            consumed: 0,
+        };
+        assert!(read_bounded(&mut reader).unwrap().is_none());
+        assert_eq!(reader.consumed, MAX_FILE_BYTES + 1);
     }
 }

@@ -241,6 +241,12 @@ pub trait PaneEmulator: Send {
     fn scrollback_text(&self, _max_lines: usize, _include_screen: bool) -> Option<Vec<String>> {
         None
     }
+    /// Logical primary-screen lines for search. Includes soft-wrapped rows even
+    /// when the grid has no scrollback; other history consumers retain the
+    /// `scrollback_text` fallback signal.
+    fn search_text(&self, max_lines: usize) -> Option<Vec<String>> {
+        self.scrollback_text(max_lines, true)
+    }
     /// As `locate_line`, plus the logical line's top absolute grid line and its
     /// row count (wrapped rows included): `(offset, top_line, rows)`.
     fn locate_line_span(&self, _text: &str, _hint_from_bottom: usize) -> Option<(usize, i32, u16)> {
@@ -498,6 +504,70 @@ fn collect_scrollback_line(
     *skipping_trailing_blanks = false;
     newest.push(line);
     newest.len() >= max_lines
+}
+
+fn collect_logical_grid_lines(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    first: i32,
+    last: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    use alacritty_terminal::index::{Column, Line, Point};
+    use alacritty_terminal::term::cell::Flags;
+
+    if max_lines == 0 || grid.columns() == 0 {
+        return Vec::new();
+    }
+    let cols = grid.columns();
+    let mut newest = Vec::new();
+    let mut current: Option<String> = None;
+    let mut skipping_trailing_blanks = true;
+
+    for line_no in (first..last).rev() {
+        let line = Line(line_no);
+        let mut segment = String::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &grid[Point::new(line, Column(col))];
+            if !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                segment.push(cell.c);
+            }
+        }
+        let wraps = grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        match current.take() {
+            Some(logical) if wraps => {
+                segment.push_str(&logical);
+                current = Some(segment);
+            }
+            Some(logical) => {
+                if collect_scrollback_line(
+                    &mut newest,
+                    &mut skipping_trailing_blanks,
+                    logical,
+                    max_lines,
+                ) {
+                    break;
+                }
+                current = Some(segment);
+            }
+            None => current = Some(segment),
+        }
+    }
+
+    if newest.len() < max_lines
+        && let Some(logical) = current
+    {
+        collect_scrollback_line(
+            &mut newest,
+            &mut skipping_trailing_blanks,
+            logical,
+            max_lines,
+        );
+    }
+    newest.reverse();
+    newest
 }
 
 /// The off-thread feed handle for [`AlacrittyEmulator`]: a clone of the
@@ -784,9 +854,6 @@ impl PaneEmulator for AlacrittyEmulator {
     }
 
     fn scrollback_text(&self, max_lines: usize, include_screen: bool) -> Option<Vec<String>> {
-        use alacritty_terminal::index::{Column, Line, Point};
-        use alacritty_terminal::term::cell::Flags;
-
         let term = self.term.lock();
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
@@ -797,68 +864,26 @@ impl PaneEmulator for AlacrittyEmulator {
         if history == 0 {
             return None;
         }
-        if max_lines == 0 {
-            return Some(Vec::new());
-        }
-
-        let cols = grid.columns();
-        if cols == 0 {
-            return Some(Vec::new());
-        }
         let screen = grid.screen_lines() as i32;
         let first = -(history as i32);
         let last = if include_screen { screen } else { 0 };
-        let mut newest = Vec::new();
-        let mut current: Option<String> = None;
-        let mut skipping_trailing_blanks = true;
+        Some(collect_logical_grid_lines(grid, first, last, max_lines))
+    }
 
-        for line_no in (first..last).rev() {
-            let line = Line(line_no);
-            let mut segment = String::with_capacity(cols);
-            for col in 0..cols {
-                let cell = &grid[Point::new(line, Column(col))];
-                if !cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    segment.push(cell.c);
-                }
-            }
-            let wraps = grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-
-            match current.take() {
-                Some(logical) if wraps => {
-                    segment.push_str(&logical);
-                    current = Some(segment);
-                }
-                Some(logical) => {
-                    if collect_scrollback_line(
-                        &mut newest,
-                        &mut skipping_trailing_blanks,
-                        logical,
-                        max_lines,
-                    ) {
-                        break;
-                    }
-                    current = Some(segment);
-                }
-                None => current = Some(segment),
-            }
+    fn search_text(&self, max_lines: usize) -> Option<Vec<String>> {
+        let term = self.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
         }
-
-        if newest.len() < max_lines
-            && let Some(logical) = current
-        {
-            collect_scrollback_line(
-                &mut newest,
-                &mut skipping_trailing_blanks,
-                logical,
-                max_lines,
-            );
-        }
-
-        newest.reverse();
-        Some(newest)
+        let grid = term.grid();
+        let history = grid.history_size();
+        let screen = grid.screen_lines() as i32;
+        Some(collect_logical_grid_lines(
+            grid,
+            -(history as i32),
+            screen,
+            max_lines,
+        ))
     }
 
     fn locate_line_span(&self, text: &str, hint_from_bottom: usize) -> Option<(usize, i32, u16)> {
@@ -879,10 +904,10 @@ impl PaneEmulator for AlacrittyEmulator {
         let target = text.trim_end_matches(' ');
         let first = -(history as i32);
         let last = screen as i32;
-        // Logical lines that END above the cursor row are the ones the history
-        // ring holds (`SearchMatch::from_tail` 0 is the first of them). The
-        // cursor row carries the unterminated partial line and the rows below
-        // it are blank; neither is in the ring, so they get no ordinal.
+        // `search_text` includes the live cursor row, so a logical line ending
+        // there also needs the newest ordinal used by `SearchMatch::from_tail`.
+        // Rows below the cursor are ignored because their blank tail is omitted
+        // from the rendered search source.
         let cursor_line = grid.cursor.point.line.0;
         let mut current: Option<String> = None;
         let mut current_top = 0i32;
@@ -906,7 +931,7 @@ impl PaneEmulator for AlacrittyEmulator {
             }
         };
         let mut ordinal_for = |bottom: i32| -> Option<usize> {
-            (bottom < cursor_line).then(|| {
+            (bottom <= cursor_line).then(|| {
                 let ordinal = next_ordinal;
                 next_ordinal = next_ordinal.saturating_add(1);
                 ordinal
@@ -1308,6 +1333,14 @@ mod tests {
 
         let lines = e.scrollback_text(100, true).expect("grid history");
         assert_eq!(lines, vec![text]);
+    }
+
+    #[test]
+    fn scrollback_text_returns_wrapped_screen_lines_without_history() {
+        let mut e = AlacrittyEmulator::new(3, 5, 100);
+        e.advance(b"helloworld");
+        assert_eq!(e.search_text(100), Some(vec!["helloworld".into()]));
+        assert_eq!(e.scrollback_text(100, false), None);
     }
 
     #[test]
