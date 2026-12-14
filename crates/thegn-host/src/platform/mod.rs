@@ -1256,13 +1256,13 @@ impl DesktopChild {
 /// startup.
 pub fn redirect_stderr_to_logfile() -> Option<StderrGuard> {
     let dir = thegn_core::util::xdg_state_home().join("thegn/logs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("thegn-stderr.log"))
-        .ok()?;
+    let file = open_stderr_logfile(&dir).ok()?;
     redirect_stderr_to(file)
+}
+
+fn open_stderr_logfile(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    thegn_core::fsperm::ensure_private_dir(dir)?;
+    thegn_core::fsperm::open_owner_only_append(&dir.join("thegn-stderr.log"))
 }
 
 /// Whether a cached state file is restricted to its owner. Unix checks the
@@ -1322,7 +1322,7 @@ impl InterruptGuard {
 
 #[cfg(test)]
 mod state_file_tests {
-    use super::{test_symlink, test_symlink_supported, write_state_file};
+    use super::{open_stderr_logfile, test_symlink, test_symlink_supported, write_state_file};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -1355,6 +1355,38 @@ mod state_file_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "tool:db");
         assert!(owner_only(&path, 0o600));
         assert!(owner_only(path.parent().unwrap(), 0o700));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_log_directory_and_file_are_owner_only_on_create_and_reopen() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("thegn/logs");
+        let mut first = open_stderr_logfile(&dir).unwrap();
+        first.write_all(b"first stderr record\n").unwrap();
+        assert_eq!(thegn_core::fsperm::mode_bits(&dir).unwrap(), Some(0o700));
+        assert_eq!(
+            thegn_core::fsperm::mode_bits(&dir.join("thegn-stderr.log")).unwrap(),
+            Some(0o600)
+        );
+
+        std::fs::set_permissions(
+            dir.join("thegn-stderr.log"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let mut second = open_stderr_logfile(&dir).unwrap();
+        second.write_all(b"second stderr record\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("thegn-stderr.log")).unwrap(),
+            "first stderr record\nsecond stderr record\n"
+        );
+        assert_eq!(
+            thegn_core::fsperm::mode_bits(&dir.join("thegn-stderr.log")).unwrap(),
+            Some(0o600)
+        );
     }
 
     #[test]

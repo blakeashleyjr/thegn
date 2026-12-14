@@ -109,6 +109,35 @@ the cap never displaces a rotated generation.
 - **WHEN** the active log file is empty and a single event exceeds the rotation cap
 - **THEN** the event SHALL be appended without rotating, leaving the existing `.1` generation intact
 
+### Requirement: Persisted log files are private to their owner
+
+On Unix, the default `$XDG_STATE_HOME/thegn/logs` directory SHALL have mode
+`0700`. Active stderr, tracing, and audit log files SHALL have mode `0600`
+when created and before an existing owned regular log is reused. A tracing
+rotation replacement SHALL also be created with mode `0600`. Startup rotation
+of stderr and audit logs SHALL secure an existing owned regular log before
+renaming it to `.1`. A configured log destination SHALL keep its configured
+path and the mode of its parent directory while its log file remains private.
+
+#### Scenario: A loose existing log is reopened
+
+- **WHEN** stderr, tracing, or audit opens an existing owned regular log with
+  group or other permission bits
+- **THEN** the opened log SHALL be tightened to `0600` and prior records SHALL
+  remain available
+
+#### Scenario: A loose startup log is rotated
+
+- **WHEN** an oversized stderr or audit log is rotated at startup
+- **THEN** the `.1` generation SHALL have mode `0600` and retain its records,
+  and any replacement active log SHALL have mode `0600`
+
+#### Scenario: A configured log uses a shared parent
+
+- **WHEN** tracing writes to a configured log directory with shared access
+- **THEN** the configured directory path and its mode SHALL be preserved while
+  the active log file has mode `0600`
+
 ### Requirement: Persisted diagnostics redact secret-bearing text
 
 Before writing tracing events or audit records to logs, the diagnostic pipeline

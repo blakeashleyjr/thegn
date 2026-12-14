@@ -713,6 +713,41 @@ pub fn owned_by_current_user(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Restrict an already-open regular file owned by this user to owner-only
+/// permissions. Applying permissions through the handle avoids a second path
+/// lookup after the caller has opened the log.
+pub fn restrict_open_file_to_owner(file: &std::fs::File) -> std::io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !owned_by_current_user(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "log file is not a regular file owned by the current user",
+        ));
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(0o600);
+    }
+    file.set_permissions(permissions)
+}
+
+/// Open an append log without following a Unix leaf symlink, creating it with
+/// owner-only permissions and tightening an existing owned regular file.
+pub fn open_owner_only_append(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    restrict_open_file_to_owner(&file)?;
+    Ok(file)
+}
+
 /// How a daemon-registry endpoint path relates to the current user (THE-246).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointSocket {
@@ -1034,7 +1069,11 @@ impl PrivateDir {
                 Mode::from_bits_truncate(0o600),
             )
             .map_err(nix_io_error)?;
-            Ok(std::fs::File::from(fd))
+            let file = std::fs::File::from(fd);
+            if append {
+                restrict_open_file_to_owner(&file)?;
+            }
+            Ok(file)
         }
         #[cfg(not(unix))]
         {

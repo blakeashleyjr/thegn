@@ -126,6 +126,25 @@ pub fn rotate_if_over(path: &Path, cap_mb: u64) {
     if let Ok(meta) = std::fs::metadata(path)
         && over_cap(meta.len(), cap_mb)
     {
+        let mut options = OpenOptions::new();
+        options.append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW);
+        }
+        let Ok(file) = options.open(path) else {
+            return;
+        };
+        if crate::fsperm::restrict_open_file_to_owner(&file).is_err() {
+            return;
+        }
+        let Ok(open_meta) = file.metadata() else {
+            return;
+        };
+        if !over_cap(open_meta.len(), cap_mb) {
+            return;
+        }
         let mut rotated = path.as_os_str().to_os_string();
         rotated.push(".1");
         let _ = std::fs::rename(path, PathBuf::from(rotated)); // best-effort: rotation is advisory: a failed rotate just keeps appending
@@ -135,11 +154,11 @@ pub fn rotate_if_over(path: &Path, cap_mb: u64) {
 pub fn audit(event: &str) {
     let dir = crate::util::thegn_dir();
     let audit_log = dir.join("audit.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&audit_log)
-    {
+    audit_to_path(&audit_log, event);
+}
+
+fn audit_to_path(audit_log: &Path, event: &str) {
+    if let Ok(mut file) = crate::fsperm::open_owner_only_append(audit_log) {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let event = crate::log_redact::redact_text(event);
@@ -911,9 +930,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BridgeFileSink {
 impl FileSink {
     fn open(cfg: &LogConfig, name: &str) -> io::Result<FileSink> {
         let dir = cfg.dir_path();
-        std::fs::create_dir_all(&dir)?;
+        if cfg.dir.trim().is_empty() {
+            crate::fsperm::ensure_private_dir(&dir)?;
+        } else {
+            std::fs::create_dir_all(&dir)?;
+        }
         let path = dir.join(name);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = crate::fsperm::open_owner_only_append(&path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(FileSink(Arc::new(Mutex::new(Rotating {
             path,
@@ -936,10 +959,7 @@ impl Rotating {
             }
         }
         let _ = std::fs::rename(&self.path, self.numbered(1)); // best-effort: rotation is advisory: a failed rotate just keeps appending
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        self.file = crate::fsperm::open_owner_only_append(&self.path)?;
         self.size = 0;
         Ok(())
     }
@@ -1015,6 +1035,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d); // best-effort: test setup: fresh scratch dir
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracing_log_is_private_on_create_and_reopen_without_changing_configured_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tmp("private-tracing");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            ..LogConfig::default()
+        };
+        let path = dir.join("trace.log");
+
+        let mut sink = FileSink::open(&cfg, "trace.log").unwrap();
+        sink.write_all(b"fresh record\n").unwrap();
+        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(sink);
+        let mut sink = FileSink::open(&cfg, "trace.log").unwrap();
+        sink.write_all(b"reopened record\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fresh record\nreopened record\n"
+        );
+        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
+        assert_eq!(crate::fsperm::mode_bits(&dir).unwrap(), Some(0o755));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_log_is_private_on_create_and_reopen_and_appends_records() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tmp("private-audit");
+        let path = dir.join("audit.log");
+        audit_to_path(&path, "fresh audit record");
+        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        audit_to_path(&path, "reopened audit record");
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("fresh audit record"), "{contents}");
+        assert!(contents.contains("reopened audit record"), "{contents}");
+        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rotation_secures_loose_log_before_rename() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tmp("private-startup-rotation");
+        let path = dir.join("thegn-stderr.log");
+        let contents = vec![b'x'; 2 * 1024 * 1024];
+        std::fs::write(&path, &contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        rotate_if_over(&path, 1);
+
+        assert_eq!(
+            std::fs::read(path.with_file_name("thegn-stderr.log.1")).unwrap(),
+            contents
+        );
+        assert_eq!(
+            crate::fsperm::mode_bits(&path.with_file_name("thegn-stderr.log.1")).unwrap(),
+            Some(0o600)
+        );
+        let replacement = crate::fsperm::open_owner_only_append(&path).unwrap();
+        assert_eq!(
+            crate::fsperm::mode_bits_from_metadata(&replacement.metadata().unwrap()),
+            Some(0o600)
+        );
     }
 
     #[test]
@@ -1116,6 +1212,18 @@ mod tests {
         // Active file + at least one rotated file exist.
         assert!(dir.join("t.log").exists());
         assert!(dir.join("t.log.1").exists());
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                crate::fsperm::mode_bits(&dir.join("t.log")).unwrap(),
+                Some(0o600)
+            );
+            assert_eq!(
+                crate::fsperm::mode_bits(&dir.join("t.log.1")).unwrap(),
+                Some(0o600)
+            );
+            assert!(!std::fs::read(dir.join("t.log.1")).unwrap().is_empty());
+        }
         // Never keep more than max_files rotations.
         assert!(!dir.join("t.log.4").exists());
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
