@@ -602,28 +602,83 @@ impl Drop for McpTokenCleanup<'_> {
     }
 }
 
-/// Split a shell-quoted command into argv without evaluating shell syntax.
-/// This accepts the quoting emitted by the Lead's command and prompt helpers,
-/// while refusing expansions and operators that would require a shell.
+/// Resolve only the first shell-quoted word without evaluating shell syntax.
+/// Later argv validation belongs to `split_lead_argv` for Seatbelt.
 pub(super) fn lead_program_word(command: &str) -> anyhow::Result<Option<String>> {
-    let Some(argv) = split_lead_argv(command) else {
+    let Some(raw_word) = first_lead_word(command) else {
         return Ok(None);
     };
-    if argv.first().is_some_and(|word| is_env_assignment(word)) {
+    if raw_word
+        .split_once('=')
+        .is_some_and(|(name, _)| valid_env_name(name))
+    {
         anyhow::bail!("the Lead command must not start with an environment assignment");
     }
+    let Some(argv) = split_lead_argv(raw_word) else {
+        return Ok(None);
+    };
     Ok(argv.into_iter().next())
 }
 
-fn is_env_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
+fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+/// Return the first syntactic shell word without parsing later arguments.
+/// Bwrap only needs this word for admission; Seatbelt still validates all argv.
+fn first_lead_word(command: &str) -> Option<&str> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut quote = Quote::None;
+    let mut escaped = false;
+    let mut start = None;
+    for (index, ch) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Quote::Single if ch == '\'' => quote = Quote::None,
+            Quote::Single => {}
+            Quote::Double if ch == '"' => quote = Quote::None,
+            Quote::Double if ch == '\\' => escaped = true,
+            Quote::Double => {}
+            Quote::None if ch.is_whitespace() => {
+                if let Some(start) = start {
+                    return Some(&command[start..index]);
+                }
+            }
+            Quote::None if ch == '\'' => {
+                start.get_or_insert(index);
+                quote = Quote::Single;
+            }
+            Quote::None if ch == '"' => {
+                start.get_or_insert(index);
+                quote = Quote::Double;
+            }
+            Quote::None if ch == '\\' => {
+                start.get_or_insert(index);
+                escaped = true;
+            }
+            Quote::None if matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')') => return None,
+            Quote::None if ch.is_control() => return None,
+            Quote::None => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    if escaped || quote != Quote::None {
+        return None;
+    }
+    start.map(|start| &command[start..])
 }
 
 fn split_lead_argv(command: &str) -> Option<Vec<String>> {
@@ -1404,6 +1459,11 @@ mod tests {
             Some("/opt/My Tools/claude".to_owned())
         );
         assert!(lead_program_word("FOO=1 claude").is_err());
+        assert!(lead_program_word("FOO=\"$HOME\" claude").is_err());
+        assert_eq!(
+            lead_program_word("claude --flag \"$HOME\"").unwrap(),
+            Some("claude".to_owned())
+        );
     }
 
     struct Fixture {
@@ -1508,7 +1568,14 @@ mod tests {
                 })
             };
         let program = fx.program.clone();
-        let agent_program = move |_: &str| program.clone();
+        let expected_word = lead_program_word(&fx.cfg.agents[0].command)
+            .ok()
+            .flatten();
+        let agent_program = move |word: &str| {
+            (expected_word.as_deref() == Some(word))
+                .then(|| program.clone())
+                .flatten()
+        };
         let exe = fx.exe.clone();
         let current_exe = move || exe.clone();
         launch_spec_with(
@@ -2431,7 +2498,7 @@ mod tests {
         std::fs::write(local.join("claude"), "").unwrap();
         fx.program = Some(local.join("claude"));
         fx.cfg.agents[0].command = format!(
-            "{} --flag",
+            "{} --flag \"$HOME\"",
             thegn_core::util::sh_quote(&local.join("claude").to_string_lossy())
         );
         let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
@@ -2449,7 +2516,7 @@ mod tests {
     #[test]
     fn launch_refuses_a_leading_environment_assignment() {
         let mut fx = fixture();
-        fx.cfg.agents[0].command = "FOO=1 claude".into();
+        fx.cfg.agents[0].command = "FOO=\"$HOME\" claude".into();
 
         let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
         assert!(

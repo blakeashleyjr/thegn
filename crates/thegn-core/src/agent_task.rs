@@ -1200,9 +1200,14 @@ pub fn provider_id(entry: &crate::config::NamedCommand) -> String {
     {
         return p.to_string();
     }
-    let prog = entry.command.split_whitespace().next().unwrap_or_default();
-    let base = util::basename(prog);
-    base.strip_suffix(".exe").unwrap_or(base).to_string()
+    let prog = crate::account::infer_provider(&entry.command)
+        .map(|provider| provider.id.to_string())
+        .unwrap_or_else(|| {
+            let prog = entry.command.split_whitespace().next().unwrap_or_default();
+            let base = util::basename(prog);
+            base.strip_suffix(".exe").unwrap_or(base).to_string()
+        });
+    prog
 }
 
 #[cfg(test)]
@@ -1318,6 +1323,17 @@ mod tests {
         e.harness = Some("  ".into());
         e.provider = Some("pi".into());
         assert_eq!(provider_id(&e), "pi");
+    }
+
+    #[test]
+    fn provider_id_infers_harness_from_a_quoted_executable_path() {
+        let mut cfg = Config::default();
+        cfg.agents.push(entry("lead", "'/opt/My Tools/claude'"));
+        assert_eq!(provider_id(&cfg.agents[0]), "claude");
+        assert_eq!(
+            effective_agent(&cfg, "lead", None).unwrap().harness,
+            "claude"
+        );
     }
 
     #[test]

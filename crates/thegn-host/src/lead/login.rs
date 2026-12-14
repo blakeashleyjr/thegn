@@ -375,10 +375,12 @@ mod tests {
         let prog = root.path().join("My Tools/claude");
         std::fs::create_dir_all(prog.parent().unwrap()).unwrap();
         std::fs::write(&prog, "fixture executable").unwrap();
-        let command = thegn_core::util::sh_quote(&prog.to_string_lossy());
+        let command = format!(
+            "{} --flag \"$HOME\"",
+            thegn_core::util::sh_quote(&prog.to_string_lossy())
+        );
         let mut cfg = lead_cfg();
         cfg.agents[0].command = command;
-        cfg.agents[0].harness = Some("claude".into());
 
         let login = agent_login(&cfg).unwrap();
         assert_eq!(login.prog, prog.to_string_lossy().into_owned());
@@ -387,7 +389,7 @@ mod tests {
     #[test]
     fn agent_login_refuses_a_leading_environment_assignment() {
         let mut cfg = lead_cfg();
-        cfg.agents[0].command = "FOO=1 claude".into();
+        cfg.agents[0].command = "FOO=\"$HOME\" claude".into();
         cfg.agents[0].harness = Some("claude".into());
 
         let err = match agent_login(&cfg) {
