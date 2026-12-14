@@ -282,6 +282,24 @@ fn existing(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// Resolve the existing part of a path and append any missing components.
+/// This keeps configured masked paths comparable when a socket is created
+/// after the sandbox starts, while resolving aliases in existing parents.
+fn existing_parent_path(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    loop {
+        if let Some(mut resolved) = existing(ancestor) {
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        missing.push(ancestor.file_name()?.to_os_string());
+        ancestor = ancestor.parent()?;
+    }
+}
+
 fn existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = paths
         .iter()
@@ -339,7 +357,7 @@ pub fn mount_plan(
     let masked_files: Vec<PathBuf> = host
         .masked_files
         .iter()
-        .filter_map(|p| existing(p))
+        .filter_map(|p| existing_parent_path(p))
         .collect();
     let mut tmpfs_roots = vec![PathBuf::from("/tmp"), host.home.clone(), home.clone()];
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
