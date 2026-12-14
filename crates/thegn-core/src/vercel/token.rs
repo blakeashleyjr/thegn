@@ -87,6 +87,9 @@ pub fn describe(kind: TokenKind, now_s: i64) -> String {
                 "OIDC, expired".to_string()
             } else if left >= 3600 {
                 format!("OIDC, expires in {}h", left / 3600)
+            } else if left < 60 {
+                // `left / 60` is 0 here: "expires in 0m" reads as expired.
+                "OIDC, expires in under 1m".to_string()
             } else {
                 format!("OIDC, expires in {}m", left / 60)
             }
@@ -181,5 +184,9 @@ mod tests {
         assert_eq!(describe(k(Some(5)), 10), "OIDC, expired");
         assert_eq!(describe(k(None), 0), "OIDC, expiry unknown");
         assert_eq!(describe(k(Some(i64::MIN)), 1), "OIDC, expired");
+        // Under a minute left is still valid, so it must not read "0m".
+        assert_eq!(describe(k(Some(59)), 0), "OIDC, expires in under 1m");
+        assert_eq!(describe(k(Some(1)), 0), "OIDC, expires in under 1m");
+        assert_eq!(describe(k(Some(60)), 0), "OIDC, expires in 1m");
     }
 }
