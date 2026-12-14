@@ -96,53 +96,33 @@ cold-builds from scratch.
 ### Run
 
 ```sh
-just act-list           # list the jobs act sees
-just act-job name=lint  # run one job (start here — lint is the quickest)
-just act                # run the whole workflow (push event)
-just act -- --verbose   # pass extra flags through to act
-just act -- --secret "NIX_GITHUB_TOKEN=$NIX_GITHUB_TOKEN"  # trusted-workflow debugging only
+just act-list           # list ci.yml jobs for pull_request
+just act-job name=lint  # held until independent admission is available
+just act                # held until independent admission is available
 just act-clean          # remove containers if one wedges
 ```
 
-Defaults live in `.actrc`: the `catthehacker/ubuntu:act-latest` runner image is
-pinned by its index digest, and `linux/amd64` keeps runs identical on Apple
-silicon. The current guard admits only the exact digest in `.actrc`, including
-for user actrc and command-line mappings. Wiring this local image to THE-413's
-shared digest-admission/update mechanism remains follow-up work; the guard does
-not stop a clean but unreviewed revision from changing `.actrc` itself.
-`just act` and `just act-job` refuse runs unless every selected image matches
-the pinned digest, and reject overrides that change or add platform mappings.
-Runs are anonymous by default, even
-when a legacy `.secrets` file exists: the guard passes the OS null device as
-act's secret file. Credentialed debugging accepts only a non-empty,
-per-invocation `NIX_GITHUB_TOKEN` via `--secret`; secret files, other secret
-names, env files, host-token injection through `--env`, and credentials
-configured in either actrc are refused. The workflow
-and local composite actions receive this token, so use it only when you trust
-the exact workflow code. The guard checks the secret name, but cannot inspect
-the token's GitHub permission set; use the narrowest token suitable for public
-read rate-limit access. A credentialed run refuses unless `.github/` and the
-repository's `.actrc` match HEAD, and prints the HEAD it is bound to. That is a
-clean-checkout boundary, not an approved revision identity; the guard does not
-verify a revision against a trusted branch or admission record. Other
-uncommitted files still run. The guard reads the user actrc files at `~/.actrc` and
-`$XDG_CONFIG_HOME/act/actrc` (default `~/.config/act/actrc`), where act can also
-read secret or reuse flags. An existing user actrc that cannot be read refuses
-the run and names only its path. Every run uses `--rm`, and the guard refuses
-`--reuse` even when explicitly requested or configured in an actrc. Runs also
-refuse `--action-cache-path` and `--action-offline-mode` so an action cache
-cannot cross runs or revisions. A credentialed run also refuses
-`-W`/`--workflows`, `-C`/`--directory`, `--local-repository`, and a value-taking
-flag left without its value, because the guard only checks this checkout's
-`.github/` and `.actrc`. The guard reads clustered short flags such as
-`-vsNAME=x` the way act
-does, counts the repository `.actrc` flags as if passed on the command line,
-and refuses an unrecognised short letter on a credentialed run. Every run
-passes `--rm`, so act removes its containers after a failed run. The token is
-unnecessary for anonymous access to current public flake inputs. Disposable
-containers limit cross-run state retention, but act still relies on the local
-container engine and its host configuration; this is not a VM boundary or a
-proof that untrusted workflow code is harmless to the developer machine.
+`act-list` names `.github/workflows/ci.yml` and the supported `pull_request`
+event explicitly. The execution recipes use the same workflow and event, but
+the guard currently refuses before invoking act. This fail-closed hold is
+intentional: a repository-local `.actrc` digest cannot approve itself, and the
+checkout has no independent local-act OCI admission record from THE-413.
+THE-413 currently authenticates downloaded bootstrap artifacts; it does not
+admit this OCI image or verify workflow-defined job images.
+
+Execution also remains held because no trusted launcher verifies an approved
+immutable workflow and local-action snapshot, the selected job's need for a
+credential, and that credential's permission class before running the admitted
+snapshot. A clean HEAD is not approval. The guard's historical checks for a
+null-device `.secrets`, explicit token name, cache flags, and `--rm` do not
+contain act's `.env` and `gh auth token` fallback, host engine socket, default
+action cache, local cache server, or shared `act-toolcache` volume. The engine
+can access host state through its socket, and workflow code runs in a mutable
+third-party container. There is no run-scoped cleanup or quarantine for
+failure or interruption. Until a trusted launcher supplies all of those
+boundaries, use the fast path above for local validation and do not invoke act
+with credentials. `act-clean` only removes containers matching act's name
+filter; it does not clean cache, tool-cache, engine, or workspace state.
 
 ### Caveats
 

@@ -679,19 +679,19 @@ check-msrv:
 _act-check:
     @command -v act >/dev/null 2>&1 || { echo "act not found — run inside 'nix develop' (or 'direnv allow'); it's in the dev-shell packages"; exit 1; }
 
-# List the jobs act would run for the push event.
+# List jobs from the CI workflow and its pull_request event only.
 act-list:
-    act -l
+    act pull_request -l -W .github/workflows/ci.yml
 
-# Run the whole CI workflow locally (the `push` event the server gate runs on).
-# Credentials require a clean HEAD. Runs are disposable; `--reuse` is refused.
+# Local workflow execution is held until independent source, OCI image,
+# credential, and disposable-state admission is provided by a trusted launcher.
 # Pass extra act flags after `--`, e.g. `just act -- --verbose`.
 act *ARGS: _act-check
-    python3 -B test/act_guard.py push {{ARGS}}
+    python3 -B test/act_guard.py pull_request -W .github/workflows/ci.yml {{ARGS}}
 
-# Run a single CI job, e.g. `just act-job name=lint` or `just act-job name=test`.
+# Run a selected CI job for pull_request, e.g. `just act-job name=lint`.
 act-job name: _act-check
-    python3 -B test/act_guard.py push -j {{name}}
+    python3 -B test/act_guard.py pull_request -W .github/workflows/ci.yml -j {{name}}
 
 # Remove containers left by a wedged or half-installed run.
 act-clean:
