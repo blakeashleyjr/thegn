@@ -4,8 +4,8 @@
 //!
 //! Threading contract: `spawn_issue_cache_refresh` runs its network + DB work
 //! on `sched::spawn_bg` and pulses the waker once at the end;
-//! `populate_tracker` runs on the hydration thread and reads only the DB
-//! cache (no network).
+//! `populate_tracker` runs on the hydration thread, reads the DB cache and
+//! repo issue overlay, and checks the live plugin registry (no network).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1090,8 +1090,9 @@ pub(crate) fn move_on_merge_failure_message(id: &str, error: &str) -> String {
     )
 }
 
-/// Load the tracker caches into the panel model (hydration-thread side, DB
-/// only — the background refresh keeps the cache warm). Loads every cached
+/// Load tracker caches and configuration into the panel model on the hydration
+/// thread. Cache rows come from the DB; the repo overlay and live plugin
+/// registry determine whether the panel is configured. Loads every cached
 /// provider for this repo and concatenates, so multiple trackers (e.g.
 /// Linear + Jira) aggregate into one list.
 pub(crate) fn populate_tracker(
@@ -1152,7 +1153,7 @@ mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
         format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
-        issues_configured, overdue_notifications, partial_cache_entry, populate_tracker,
+        overdue_notifications, partial_cache_entry, populate_tracker,
         prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
         tracker_failures, tracker_load,
     };
@@ -1160,7 +1161,8 @@ mod tests {
 
     #[test]
     fn repo_overlay_restricting_all_accounts_marks_issues_unconfigured() {
-        use thegn_core::store::CacheStore;
+        let _registry_guard = crate::plugin_providers::test_support::lock_registry();
+        crate::plugin_providers::test_support::clear_registry();
 
         let repo = crate::repo_issues::test_support::git_repo();
         std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n")
@@ -1176,14 +1178,28 @@ mod tests {
             &mut panel,
         );
         assert!(!panel.issues_configured);
+        crate::plugin_providers::test_support::clear_registry();
     }
 
     #[test]
     fn plugin_only_issue_provider_marks_issues_configured() {
-        assert!(issues_configured(
-            &thegn_core::config::IssuesConfig::default(),
-            true
-        ));
+        let _registry_guard = crate::plugin_providers::test_support::lock_registry();
+        crate::plugin_providers::test_support::clear_registry();
+        crate::plugin_providers::test_support::register_provider();
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut panel = crate::panel::PanelData::default();
+        let repo_key = repo.path().to_string_lossy().into_owned();
+        populate_tracker(
+            &db,
+            &repo_key,
+            repo.path(),
+            &thegn_core::config::Config::default(),
+            &mut panel,
+        );
+        assert!(panel.issues_configured);
+        crate::plugin_providers::test_support::clear_registry();
     }
 
     #[test]

@@ -260,9 +260,9 @@ fn deliver(
     }
 }
 
-/// Whether a live config reload moved weather to a different cache row
-/// (provider, location or resolved units) while weather stays active, so the
-/// shown reading belongs to the old place and one immediate poll is owed.
+/// Whether a live reload changed the cache row (provider, location or resolved
+/// units) while weather stays active, or activated weather from an inactive
+/// config, so an immediate poll is owed.
 pub(crate) fn reload_needs_poll(
     old: &WeatherConfig,
     new: &WeatherConfig,

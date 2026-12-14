@@ -4378,8 +4378,9 @@ fn build_panel_with_loc(
         panel.all_files = files;
     }
 
-    // Issue tracker caches — DB-only reads; the background refresh keeps them
-    // warm (see `hydrate_tracker.rs`). Shared across the active repo's
+    // Issue tracker caches come from the DB; configured state also reads this
+    // repo's overlay and the live plugin registry off-loop (see
+    // `hydrate_tracker.rs`). Caches are shared across the active repo's
     // worktrees, with links still loaded for this specific worktree.
     let issue_repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
     crate::hydrate_tracker::populate_tracker(
