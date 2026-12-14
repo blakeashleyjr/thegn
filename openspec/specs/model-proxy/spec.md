@@ -485,6 +485,11 @@ cannot poison aggregate spend.
 - **THEN** its stored row and all log lines contain identifiers, counts, and
   timings only — no prompt or completion text
 
+#### Scenario: Stats reports accounting storage failures
+
+- **WHEN** an accounting query fails while `/stats` reads its rollup
+- **THEN** `/stats` responds with HTTP 500 and reports that stats are unavailable
+
 ### Requirement: Per-scope budgets alert through the usage path and optionally enforce
 
 `[model_proxy.budget]` SHALL define spend ceilings per scope over rolling

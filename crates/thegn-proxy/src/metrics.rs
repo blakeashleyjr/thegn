@@ -38,6 +38,14 @@ fn bump(map: &Mutex<BTreeMap<String, u64>>, label: String, by: u64) {
     *map.lock().unwrap().entry(label).or_insert(0) += by;
 }
 
+/// Escapes a Prometheus label value (`\\`, `"` and newline).
+pub(crate) fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 impl Metrics {
     pub fn new() -> Self {
         Self::default()
@@ -46,7 +54,12 @@ impl Metrics {
     pub fn inc_request(&self, route: &str, backend: &str, outcome: &str) {
         bump(
             &self.requests,
-            format!("route=\"{route}\",backend=\"{backend}\",outcome=\"{outcome}\""),
+            format!(
+                "route=\"{}\",backend=\"{}\",outcome=\"{}\"",
+                escape_label(route),
+                escape_label(backend),
+                escape_label(outcome)
+            ),
             1,
         );
     }
@@ -54,7 +67,11 @@ impl Metrics {
     pub fn inc_backend_attempt(&self, backend: &str, outcome: &str) {
         bump(
             &self.backend_attempts,
-            format!("backend=\"{backend}\",outcome=\"{outcome}\""),
+            format!(
+                "backend=\"{}\",outcome=\"{}\"",
+                escape_label(backend),
+                escape_label(outcome)
+            ),
             1,
         );
     }
@@ -62,7 +79,11 @@ impl Metrics {
     pub fn inc_fallthrough(&self, backend: &str, reason: &str) {
         bump(
             &self.fallthroughs,
-            format!("backend=\"{backend}\",reason=\"{reason}\""),
+            format!(
+                "backend=\"{}\",reason=\"{}\"",
+                escape_label(backend),
+                escape_label(reason)
+            ),
             1,
         );
     }
@@ -71,7 +92,11 @@ impl Metrics {
         if n > 0 {
             bump(
                 &self.tokens,
-                format!("backend=\"{backend}\",type=\"{kind}\""),
+                format!(
+                    "backend=\"{}\",type=\"{}\"",
+                    escape_label(backend),
+                    escape_label(kind)
+                ),
                 n,
             );
         }
@@ -81,7 +106,11 @@ impl Metrics {
         if usd > 0.0 {
             bump(
                 &self.cost_micros,
-                format!("backend=\"{backend}\",source=\"{source}\""),
+                format!(
+                    "backend=\"{}\",source=\"{}\"",
+                    escape_label(backend),
+                    escape_label(source)
+                ),
                 (usd * 1e6) as u64,
             );
         }
@@ -90,7 +119,11 @@ impl Metrics {
     /// Records estimated tokens removed by in-flight compression (group W).
     pub fn add_tokens_saved(&self, backend: &str, n: u64) {
         if n > 0 {
-            bump(&self.tokens_saved, format!("backend=\"{backend}\""), n);
+            bump(
+                &self.tokens_saved,
+                format!("backend=\"{}\"", escape_label(backend)),
+                n,
+            );
         }
     }
 
