@@ -267,6 +267,14 @@ fn quoted_string_end(bytes: &[u8], start: usize) -> usize {
 /// requiring it within the literal's bounded shape keeps `'static` and `'a`
 /// from being mistaken for unterminated literals.
 fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    char_literal_end_with(bytes, start, decode_single_char)
+}
+
+fn char_literal_end_with(
+    bytes: &[u8],
+    start: usize,
+    decode: impl FnOnce(&[u8]) -> Option<char>,
+) -> Option<usize> {
     if bytes.get(start) != Some(&b'\'') {
         return None;
     }
@@ -301,15 +309,19 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
             // Decode just the one char: validating `bytes[index..]` would
             // rescan the rest of the file at every quote.
             let tail = &bytes[index..bytes.len().min(index + 4)];
-            let valid = match std::str::from_utf8(tail) {
-                Ok(text) => text,
-                Err(error) => std::str::from_utf8(&tail[..error.valid_up_to()]).ok()?,
-            };
-            index += valid.chars().next()?.len_utf8();
+            index += decode(tail)?.len_utf8();
         }
     }
 
     (bytes.get(index) == Some(&b'\'')).then_some(index + 1)
+}
+
+fn decode_single_char(tail: &[u8]) -> Option<char> {
+    let valid = match std::str::from_utf8(tail) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&tail[..error.valid_up_to()]).ok()?,
+    };
+    valid.chars().next()
 }
 
 /// Replace the text of every string, byte-string, raw-string and char literal
@@ -941,6 +953,20 @@ let newline = '\n'; let unicode = '\u{1f600}'; let byte_quote = b'"';
         assert_eq!(char_literal_end(b"'\xff'", 0), None);
         assert_eq!(char_literal_end(b"'static str", 0), None);
         assert_eq!(char_literal_end(b"'a", 0), None);
+    }
+
+    #[test]
+    fn char_literal_end_limits_validation_input_for_lifetime_heavy_source() {
+        let source = format!("'é' {}", "&'static str ".repeat(1_024));
+        let mut validated_len = 0;
+        assert_eq!(
+            char_literal_end_with(source.as_bytes(), 0, |tail| {
+                validated_len = tail.len();
+                decode_single_char(tail)
+            }),
+            Some(4)
+        );
+        assert_eq!(validated_len, 4);
     }
 
     #[test]

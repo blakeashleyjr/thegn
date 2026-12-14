@@ -101,17 +101,30 @@ impl EnvGuard {
     /// probe with `account` and returns `[]` for everything else, so a test
     /// never reaches the real provider CLI. `bin_dir` must outlive the guard.
     ///
-    /// The account is read from a sibling file rather than spliced into the
-    /// script, so any text (quotes included) round-trips verbatim, and the new
-    /// `PATH` is built from the value seen under `ENV_LOCK`.
+    /// The account is shell-quoted into the script, so any text (quotes
+    /// included) round-trips verbatim without relying on utilities from `PATH`.
+    /// The new `PATH` is built from the value seen under `ENV_LOCK`.
     pub fn fake_gh_account(bin_dir: &Path, account: &str) -> Self {
+        Self::fake_gh_account_with_path_read_hook(bin_dir, account, || {})
+    }
+
+    fn fake_gh_account_with_path_read_hook(
+        bin_dir: &Path,
+        account: &str,
+        path_read_hook: impl FnOnce(),
+    ) -> Self {
         let gh = bin_dir.join("gh");
-        std::fs::write(bin_dir.join("gh-account"), account).expect("write fake gh account");
-        let script = "#!/bin/sh\ncase \" $* \" in *\" api user \"*) cat \"$(dirname \"$0\")/gh-account\"; printf '\\n' ;; *) printf '[]\\n' ;; esac\n";
+        let quoted_account = account.replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" api user \"*) printf '%s\\n' '{quoted_account}' ;; \\
+             *) printf '[]\\n' ;; esac\n"
+        );
         std::fs::write(&gh, script).expect("write fake gh");
         crate::fsperm::make_executable_for_test(&gh).expect("make fake gh executable");
         let bin_dir = bin_dir.to_path_buf();
         Self::mutate_locked(move || {
+            path_read_hook();
             let inherited = std::env::var_os("PATH").unwrap_or_default();
             let path = std::env::join_paths(
                 std::iter::once(bin_dir).chain(std::env::split_paths(&inherited)),
@@ -685,6 +698,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fake_gh_account_works_when_child_path_contains_only_the_fixture_dir() {
+        let bin = tempfile::tempdir().unwrap();
+        let account = "account with spaces";
+        let _gh = super::EnvGuard::fake_gh_account(bin.path(), account);
+        let output = std::process::Command::new(bin.path().join("gh"))
+            .args(["api", "user", "--jq", ".login"])
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"account with spaces\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fake_gh_account_prepends_a_non_utf8_bin_dir_losslessly() {
         use std::os::unix::ffi::OsStrExt;
         let temp = tempfile::tempdir().unwrap();
@@ -703,12 +732,15 @@ mod tests {
         let marker = "/transient-path-from-another-test";
         let transient = super::EnvGuard::set(&[("PATH", marker)]);
         let waiter = std::thread::spawn(move || {
-            let _gh = super::EnvGuard::fake_gh_account(&bin_path, "41");
-            std::env::var_os("PATH").unwrap()
+            let guard = super::EnvGuard::fake_gh_account_with_path_read_hook(
+                &bin_path,
+                "41",
+                || assert!(super::ENV_LOCK.try_lock().is_err()),
+            );
+            let path = std::env::var_os("PATH").unwrap();
+            drop(guard);
+            path
         });
-        // Give the waiter time to reach the lock while the transient PATH is
-        // still installed; reading PATH before the lock would capture it.
-        std::thread::sleep(std::time::Duration::from_millis(200));
         drop(transient);
         let path = waiter.join().unwrap();
         assert!(
