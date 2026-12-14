@@ -139,8 +139,9 @@ verifies the new commits. Otherwise they refuse with the reason; use
   has a different registration, the row is held the same way before any fold.
   A row queued by an older thegn that did not record this identity is held the
   same way until `thegn merge add` re-enqueues it.
-  A worktree re-created at the same path in the same repository reuses its
-  registration and is caught only by the branch-tip check above.
+  The enqueue snapshot includes physical identities for the worktree root,
+  repository, and linked-worktree registration, so recreating a checkout at the
+  same path is detected even when its branch name and tip are unchanged.
 - If a fixing agent does not start, the row is held `agent_blocked` with no
   attempt spent; `thegn merge retry` re-arms it.
 - If Git cannot read the queued branch or fixer's checkout during a drain, the

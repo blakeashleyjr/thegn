@@ -579,8 +579,9 @@ impl Db {
                 r#"INSERT INTO merge_queue
                      (worktree,branch,target_branch,status,queued_at,updated_at,
                       result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
-                      enqueue_common_dir,enqueue_admin_dir)
-                   VALUES(?1,?2,?3,'queued',?4,?4,NULL,NULL,NULL,?5,NULL,NULL,NULL,NULL)
+                      enqueue_common_dir,enqueue_admin_dir,enqueue_root_identity,
+                      enqueue_common_identity,enqueue_admin_identity)
+                   VALUES(?1,?2,?3,'queued',?4,?4,NULL,NULL,NULL,?5,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
                    ON CONFLICT(worktree) DO UPDATE SET
                      branch=?2, target_branch=?3, status='queued',
                      queued_at=?4, updated_at=?4,
@@ -591,7 +592,9 @@ impl Db {
                        ('queued','folding','verifying','agent_running')
                      THEN merge_queue.agent_attempts ELSE 0 END,
                      location=?5, branch_ref=NULL, candidate_oid=NULL,
-                     enqueue_common_dir=NULL, enqueue_admin_dir=NULL
+                     enqueue_common_dir=NULL, enqueue_admin_dir=NULL,
+                     enqueue_root_identity=NULL, enqueue_common_identity=NULL,
+                     enqueue_admin_identity=NULL
                    WHERE merge_queue.claim_owner IS NULL"#,
                 params![worktree, branch, target_branch, now, location],
             )?;
@@ -638,9 +641,10 @@ fn enqueue_merge_row(
         r#"INSERT INTO merge_queue
              (worktree,branch,target_branch,status,queued_at,updated_at,
               result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
-              enqueue_common_dir,enqueue_admin_dir)
+                      enqueue_common_dir,enqueue_admin_dir,enqueue_root_identity,
+                      enqueue_common_identity,enqueue_admin_identity)
            VALUES(?1,?2,?3,'queued',?4,?4,NULL,NULL,NULL,
-              (SELECT location FROM worktrees WHERE worktree=?1),?5,?6,?7,?8)
+              (SELECT location FROM worktrees WHERE worktree=?1),?5,?6,?7,?8,?9,?10,?11)
            ON CONFLICT(worktree) DO UPDATE SET
              branch=?2, target_branch=?3, status='queued',
              queued_at=?4, updated_at=?4,
@@ -652,7 +656,9 @@ fn enqueue_merge_row(
                  THEN merge_queue.agent_attempts ELSE 0 END,
              location=(SELECT location FROM worktrees WHERE worktree=?1),
              branch_ref=?5, candidate_oid=?6,
-             enqueue_common_dir=?7, enqueue_admin_dir=?8
+             enqueue_common_dir=?7, enqueue_admin_dir=?8,
+             enqueue_root_identity=?9, enqueue_common_identity=?10,
+             enqueue_admin_identity=?11
            WHERE merge_queue.claim_owner IS NULL"#,
         params![
             worktree,
@@ -662,7 +668,10 @@ fn enqueue_merge_row(
             candidate.map(|value| value.branch_ref.as_str()),
             candidate.map(|value| value.candidate_oid.as_str()),
             identity.map(|value| value.common_dir.as_str()),
-            identity.map(|value| value.admin_dir.as_str())
+            identity.map(|value| value.admin_dir.as_str()),
+            identity.map(|value| value.worktree_root_identity.as_str()),
+            identity.map(|value| value.common_dir_identity.as_str()),
+            identity.map(|value| value.admin_dir_identity.as_str())
         ],
     )?;
     if changed != 1 {
@@ -941,7 +950,10 @@ impl WorktreeAuxStore for Db {
         Self::validate_merge_candidate(branch, candidate)?;
         anyhow::ensure!(
             valid_claim_text(&identity.common_dir, 4096)
-                && valid_claim_text(&identity.admin_dir, 4096),
+                && valid_claim_text(&identity.common_dir_identity, 4096)
+                && valid_claim_text(&identity.admin_dir, 4096)
+                && valid_claim_text(&identity.admin_dir_identity, 4096)
+                && valid_claim_text(&identity.worktree_root_identity, 4096),
             "invalid merge enqueue identity"
         );
         enqueue_merge_row(
@@ -967,7 +979,10 @@ impl WorktreeAuxStore for Db {
         Self::validate_merge_candidate(branch, candidate)?;
         anyhow::ensure!(
             valid_claim_text(&identity.common_dir, 4096)
-                && valid_claim_text(&identity.admin_dir, 4096),
+                && valid_claim_text(&identity.admin_dir, 4096)
+                && valid_claim_text(&identity.common_dir_identity, 4096)
+                && valid_claim_text(&identity.admin_dir_identity, 4096)
+                && valid_claim_text(&identity.worktree_root_identity, 4096),
             "invalid merge enqueue identity"
         );
         let conn = self.conn();
@@ -997,24 +1012,48 @@ impl WorktreeAuxStore for Db {
         let pair = self
             .conn()
             .query_row(
-                "SELECT enqueue_common_dir, enqueue_admin_dir FROM merge_queue WHERE worktree=?1",
+                "SELECT enqueue_common_dir, enqueue_admin_dir, enqueue_root_identity, \
+                        enqueue_common_identity, enqueue_admin_identity \
+                 FROM merge_queue WHERE worktree=?1",
                 [worktree],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
         Ok(
-            pair.and_then(|(common_dir, admin_dir)| match (common_dir, admin_dir) {
-                (Some(common_dir), Some(admin_dir)) => Some(MergeEnqueueIdentity {
-                    common_dir,
-                    admin_dir,
-                }),
-                _ => None,
-            }),
+            pair.and_then(
+                |(common_dir, admin_dir, root_identity, common_identity, admin_identity)| {
+                    match (
+                        common_dir,
+                        admin_dir,
+                        root_identity,
+                        common_identity,
+                        admin_identity,
+                    ) {
+                        (
+                            Some(common_dir),
+                            Some(admin_dir),
+                            Some(worktree_root_identity),
+                            Some(common_dir_identity),
+                            Some(admin_dir_identity),
+                        ) => Some(MergeEnqueueIdentity {
+                            common_dir,
+                            admin_dir,
+                            worktree_root_identity,
+                            common_dir_identity,
+                            admin_dir_identity,
+                        }),
+                        _ => None,
+                    }
+                },
+            ),
         )
     }
 

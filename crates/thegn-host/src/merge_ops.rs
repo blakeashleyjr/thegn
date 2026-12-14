@@ -97,19 +97,18 @@ pub(crate) fn enqueue_bound_local_with(
     admin_why: Option<&str>,
 ) -> Result<()> {
     let branch_ref = format!("refs/heads/{branch}");
-    let candidate_oid = CliGit.rev_parse(&GitLoc::from_db(worktree, None), &branch_ref)?;
-    let identity = local_enqueue_identity(Path::new(worktree)).map_err(|reason| {
-        anyhow::anyhow!("cannot record the worktree identity of {worktree}: {reason}")
-    })?;
+    let (candidate, identity) = local_enqueue_snapshot(db, worktree, branch, &branch_ref)?;
+    let candidate_oid = candidate.candidate_oid.clone();
     crate::cmd::dispatch::gate::pipeline_merge_admission(db, worktree, &candidate_oid, admin_why)?;
+    anyhow::ensure!(
+        local_enqueue_snapshot(db, worktree, branch, &branch_ref)? == (candidate.clone(), identity.clone()),
+        "Git worktree identity changed before the enqueue write"
+    );
     db.enqueue_merge_candidate_with_identity(
         worktree,
         branch,
         target,
-        &MergeCandidate {
-            branch_ref,
-            candidate_oid,
-        },
+        &candidate,
         &identity,
     )
 }
@@ -123,23 +122,134 @@ pub(crate) fn enqueue_bound_local_with_lead(
     proof: LeadProof<'_>,
 ) -> Result<()> {
     let branch_ref = format!("refs/heads/{branch}");
-    let candidate_oid = CliGit.rev_parse(&GitLoc::from_db(worktree, None), &branch_ref)?;
-    let identity = local_enqueue_identity(Path::new(worktree)).map_err(|reason| {
-        anyhow::anyhow!("cannot record the worktree identity of {worktree}: {reason}")
-    })?;
+    let (candidate, identity) = local_enqueue_snapshot(db, worktree, branch, &branch_ref)?;
+    let candidate_oid = candidate.candidate_oid.clone();
     crate::cmd::dispatch::gate::pipeline_merge_admission(db, worktree, &candidate_oid, None)?;
+    anyhow::ensure!(
+        local_enqueue_snapshot(db, worktree, branch, &branch_ref)? == (candidate.clone(), identity.clone()),
+        "Git worktree identity changed before the enqueue write"
+    );
     db.enqueue_merge_candidate_with_identity_and_lead(
         worktree,
         branch,
         target,
-        &MergeCandidate {
-            branch_ref,
-            candidate_oid,
-        },
+        &candidate,
         &identity,
         issue_id,
         proof,
     )
+}
+
+fn local_enqueue_snapshot(
+    db: &Db,
+    worktree: &str,
+    branch: &str,
+    branch_ref: &str,
+) -> Result<(MergeCandidate, MergeEnqueueIdentity)> {
+    local_enqueue_snapshot_after(db, worktree, branch, branch_ref, || Ok(()))
+}
+
+fn local_enqueue_snapshot_after(
+    db: &Db,
+    worktree: &str,
+    branch: &str,
+    branch_ref: &str,
+    between_captures: impl FnOnce() -> Result<()>,
+) -> Result<(MergeCandidate, MergeEnqueueIdentity)> {
+    let path = Path::new(worktree);
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve worktree path {worktree}"))?;
+    anyhow::ensure!(
+        canonical.to_str() == Some(worktree),
+        "local merge enqueue requires the canonical registered worktree path"
+    );
+    let git = GitLoc::Local(canonical.clone());
+    let expected_ref = format!("refs/heads/{branch}");
+    anyhow::ensure!(branch_ref == expected_ref, "invalid local enqueue ref");
+    let registry = db.observe_merge_outcome(worktree)?;
+    let registered = registry
+        .registry_identity()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "worktree is not registered; refresh its registration before enqueueing"
+            )
+        })?;
+    anyhow::ensure!(
+        registered.branch.as_deref() == Some(branch),
+        "registered worktree branch changed; refresh it before enqueueing"
+    );
+    anyhow::ensure!(
+        registered.location.as_deref().is_none_or(|location| location.is_empty() || location == "local"),
+        "remote worktrees cannot use a local enqueue snapshot"
+    );
+
+    let capture = || -> Result<(MergeCandidate, MergeEnqueueIdentity)> {
+        let symbolic_ref = git
+            .git_text(&["symbolic-ref", "--quiet", "HEAD"])
+            .map_err(|error| anyhow::anyhow!("cannot read symbolic worktree ref: {error}"))?;
+        anyhow::ensure!(
+            symbolic_ref == branch_ref,
+            "checked out ref does not match requested branch"
+        );
+        let candidate_oid = CliGit.rev_parse(&git, branch_ref)?;
+        let identity = local_enqueue_identity(&canonical).map_err(|reason| {
+            anyhow::anyhow!("cannot record the worktree identity of {worktree}: {reason}")
+        })?;
+        let registered_root = registered
+            .repo_path
+            .as_deref()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "worktree has no registered repository; refresh it before enqueueing"
+                )
+            })?;
+        let common_root = Path::new(&identity.common_dir)
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("repository common directory has no parent"))?;
+        anyhow::ensure!(
+            Path::new(registered_root).canonicalize()?.as_path() == common_root,
+            "worktree repository registration does not match its Git common directory"
+        );
+        let top = git
+            .git_text(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
+            .map_err(|error| anyhow::anyhow!("cannot resolve Git worktree root: {error}"))?;
+        anyhow::ensure!(
+            Path::new(&top) == canonical.as_path(),
+            "Git worktree root does not match registered path"
+        );
+        let common = git
+            .git_text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .map_err(|error| anyhow::anyhow!("cannot resolve Git common directory: {error}"))?;
+        let admin = git
+            .git_text(&["rev-parse", "--path-format=absolute", "--git-dir"])
+            .map_err(|error| anyhow::anyhow!("cannot resolve Git administrative directory: {error}"))?;
+        anyhow::ensure!(
+            Path::new(&common).canonicalize()? == Path::new(&identity.common_dir)
+                && Path::new(&admin).canonicalize()? == Path::new(&identity.admin_dir),
+            "Git registration changed while capturing the enqueue snapshot"
+        );
+        Ok((
+            MergeCandidate {
+                branch_ref: branch_ref.to_owned(),
+                candidate_oid,
+            },
+            identity,
+        ))
+    };
+    let first = capture()?;
+    between_captures()?;
+    let second = capture()?;
+    anyhow::ensure!(
+        first == second,
+        "Git worktree identity changed while capturing enqueue snapshot"
+    );
+    let registry_after = db.observe_merge_outcome(worktree)?;
+    anyhow::ensure!(
+        registry_after.registry_identity() == Some(registered),
+        "worktree registration changed while capturing enqueue snapshot"
+    );
+    Ok(first)
 }
 
 pub(crate) fn local_enqueue_identity(
@@ -183,9 +293,18 @@ pub(crate) fn local_enqueue_identity(
     let admin_dir = admin_dir
         .to_str()
         .ok_or_else(|| "worktree identity is not valid UTF-8".to_string())?;
+    let worktree_root_identity = util::file_identity(&canonical)
+        .ok_or_else(|| "cannot read worktree root physical identity".to_string())?;
+    let common_dir_identity = util::file_identity(Path::new(common_dir))
+        .ok_or_else(|| "cannot read repository physical identity".to_string())?;
+    let admin_dir_identity = util::file_identity(Path::new(admin_dir))
+        .ok_or_else(|| "cannot read worktree registration physical identity".to_string())?;
     Ok(MergeEnqueueIdentity {
         common_dir: common_dir.to_owned(),
+        common_dir_identity,
         admin_dir: admin_dir.to_owned(),
+        admin_dir_identity,
+        worktree_root_identity,
     })
 }
 
@@ -1255,6 +1374,10 @@ mod tests {
             ],
         );
         let db = Db::open_at(&temp.path().join("host.db")).unwrap();
+        let repo_s = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        let worktree_s = worktree.canonicalize().unwrap().to_string_lossy().into_owned();
+        db.put_worktree("feat", &repo_s, &worktree_s, "feat", None, None)
+            .unwrap();
         let mut cfg = Config::default();
         cfg.merge_queue.organize_folders = false;
         cfg.merge_queue.gate_command.clear();
@@ -1627,6 +1750,43 @@ mod tests {
             expected.common_dir,
             format!("{}/.git", repo.canonicalize().unwrap().display())
         );
+        assert!(!expected.worktree_root_identity.is_empty());
+        assert!(!expected.common_dir_identity.is_empty());
+        assert!(!expected.admin_dir_identity.is_empty());
+    }
+
+    #[test]
+    fn enqueue_snapshot_ref_drift_during_capture_is_refused() {
+        let (_temp, _repo, worktree, db, _cfg) = local_candidate_fixture();
+        let worktree_s = std::fs::canonicalize(&worktree)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let error = local_enqueue_snapshot_after(
+            &db,
+            &worktree_s,
+            "feat",
+            "refs/heads/feat",
+            || {
+                std::fs::write(worktree.join("during-capture.txt"), "changed\n")?;
+                git(&worktree, &["add", "-A"]);
+                git(
+                    &worktree,
+                    &[
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "capture race",
+                    ],
+                );
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("identity changed while capturing"));
+        assert!(db.list_merge_queue().unwrap().is_empty());
     }
 
     #[test]

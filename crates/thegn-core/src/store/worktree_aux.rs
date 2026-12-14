@@ -256,11 +256,14 @@ pub struct MergeCandidate {
     pub candidate_oid: String,
 }
 
-/// Repository and linked-worktree identity captured by a deliberate local enqueue (THE-230). Canonical absolute paths.
+/// Repository and linked-worktree identity captured by a deliberate local enqueue (THE-230).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeEnqueueIdentity {
     pub common_dir: String,
+    pub common_dir_identity: String,
     pub admin_dir: String,
+    pub admin_dir_identity: String,
+    pub worktree_root_identity: String,
 }
 
 /// Registry facts relevant to outcome routing. NULL is retained, not fabricated

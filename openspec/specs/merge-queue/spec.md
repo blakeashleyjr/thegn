@@ -1024,9 +1024,13 @@ labelled in user-visible output and retained in the audit record.
 
 ### Requirement: Queued local branch identity is fenced through drain and lifecycle
 
-When a local branch is enqueued, the queue SHALL atomically retain the canonical
-repository common directory, linked-worktree administrative directory, full
-branch ref, and candidate commit OID alongside the row. Under the row's active
+When a local branch is enqueued, the queue SHALL atomically retain the
+worktree-root, repository common-directory, and linked-worktree administrative
+directory physical identities, their canonical paths, the full branch ref, and
+candidate commit OID alongside the row. Enqueue SHALL refuse an unregistered,
+aliased, detached, or internally inconsistent checkout, and SHALL recheck the
+ref and physical identities across capture so concurrent changes write no row.
+Under the row's active
 claim generation, the drain SHALL re-read and compare this identity before each
 fold and immediately before each fixer dispatch. A local path MUST be the
 registered linked worktree captured at enqueue, currently on the queued full

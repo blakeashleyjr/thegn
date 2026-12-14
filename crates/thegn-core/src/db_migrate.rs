@@ -3044,6 +3044,36 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: physical root/common/admin directory identities for local merge enqueue snapshots.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    for column in [
+        "enqueue_root_identity",
+        "enqueue_common_identity",
+        "enqueue_admin_identity",
+    ] {
+        if !has_column(conn, "merge_queue", column) {
+            conn.execute(
+                &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "enqueue_root_identity",
+        "enqueue_common_identity",
+        "enqueue_admin_identity",
+    ] {
+        if !has_column(conn, "merge_queue", column) {
+            bail!("schema v125 migration did not add merge_queue.{column}");
+        }
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -4317,6 +4347,34 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn v125_adds_physical_merge_enqueue_identities_idempotently() {
+        let fresh = Db::open_memory().unwrap();
+        super::verify_v125_schema(fresh.conn()).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY, branch TEXT NOT NULL);
+             PRAGMA user_version = 124;",
+        )
+        .unwrap();
+        let columns = [
+            "enqueue_root_identity",
+            "enqueue_common_identity",
+            "enqueue_admin_identity",
+        ];
+        for column in columns {
+            assert!(!has_column(&conn, "merge_queue", column));
+        }
+        assert!(super::verify_v125_schema(&conn).is_err());
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+        for column in columns {
+            assert!(has_column(&conn, "merge_queue", column));
+        }
     }
 
     #[test]
