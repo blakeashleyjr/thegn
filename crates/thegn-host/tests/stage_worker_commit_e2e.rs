@@ -827,7 +827,7 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         return;
     }
     use thegn_core::semantic::EntityKind;
-    use thegn_core::semantic_graph::entity_id;
+    use thegn_core::semantic_graph::entity_id_at;
     use thegn_core::store::{SemEdgeRow, SemEntityRow, SemanticStore, WorkspaceStore};
 
     let state = IsolatedState::new();
@@ -967,17 +967,19 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
     db.set_worktree_env(worktree_text, "saved")
         .expect("seed saved environment selection");
     let semantic_file = worktree.join("lib.rs").to_string_lossy().into_owned();
-    let callee_id = entity_id(
+    let callee_id = entity_id_at(
         worktree_text,
         &semantic_file,
         "callee",
         EntityKind::Function,
+        1,
     );
-    let caller_id = entity_id(
+    let caller_id = entity_id_at(
         worktree_text,
         &semantic_file,
         "expected_caller",
         EntityKind::Function,
+        2,
     );
     db.replace_file_entities(
         &semantic_file,

@@ -29,6 +29,50 @@ threads); the loop MUST NOT block on graph work.
   event loop and signal completion by pulsing the `TerminalWaker`, and the loop
   only reads the resulting summary when composing chrome
 
+### Requirement: Entity IDs are unique within a file and stable across toolchains
+
+The semantic graph SHALL identify an entity by repository, file, name, kind,
+and a declaration discriminator so same-named declarations in one file remain
+distinct. The ID hash algorithm MUST be fixed by the implementation rather than
+delegated to Rust's unspecified default hasher. When the ID format changes, the
+stored derived index MUST be invalidated so unchanged source files are rebuilt.
+
+#### Scenario: Same-named methods remain separate entities
+
+- **WHEN** a source file contains two methods with the same name in distinct
+  enclosing types
+- **THEN** each method is stored under a different entity ID with its own span
+  and edges
+
+#### Scenario: An ID format change rebuilds cached rows
+
+- **WHEN** stored rows use an earlier entity ID algorithm and the source is
+  unchanged
+- **THEN** the index refreshes those rows and does not keep old and new IDs
+  mixed in the derived graph
+
+### Requirement: Go test names follow the testing package's suffix rule
+
+The coverage heuristic SHALL recognize Go `Test`, `Benchmark`, and `Example`
+entities when the first suffix rune is not lowercase, while a bare prefix alone
+does not qualify by name. Go name detection applies only to Go files; test paths
+such as `_test.go` still qualify by path.
+
+#### Scenario: Go test names with non-lowercase suffixes mark coverage
+
+- **WHEN** a caller in a Go file is named `Test_login` or `Testʰ`
+- **THEN** its callee is classified as covered
+
+#### Scenario: Go test names do not classify ordinary TypeScript functions
+
+- **WHEN** a caller in an ordinary `.ts` file is named `Test_login`
+- **THEN** its callee is not classified as covered by the Go naming rule
+
+#### Scenario: Bare Go test prefixes do not mark coverage
+
+- **WHEN** a caller is named exactly `Test`, `Benchmark`, or `Example`
+- **THEN** it is not classified as a Go test entity
+
 ### Requirement: The graph is invalidated incrementally on source-hash change
 
 thegn SHALL update the graph incrementally by riding the existing diff

@@ -33,15 +33,79 @@ fn parse_span(s: &str) -> (u32, u32) {
     (start, end)
 }
 
+/// Move all incident edges from an obsolete entity ID to its replacement.
+fn remap_semantic_edges(
+    tx: &rusqlite::Transaction<'_>,
+    old_id: &str,
+    new_id: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
+         SELECT ?1, dst_id, kind FROM sem_edge WHERE src_id=?2",
+        params![new_id, old_id],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
+         SELECT src_id, ?1, kind FROM sem_edge WHERE dst_id=?2",
+        params![new_id, old_id],
+    )?;
+    tx.execute("DELETE FROM sem_edge WHERE src_id=?1", params![old_id])?;
+    tx.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![old_id])?;
+    Ok(())
+}
+
 impl SemanticStore for Db {
     /// Replace file entities and remove edges for ids that vanished in the parse.
     fn replace_file_entities(&self, file: &str, entities: &[SemEntityRow]) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        // Edges for ids that disappear in this parse would otherwise keep
-        // contributing to caller_degrees even though callers_of cannot resolve
-        // them. Surviving ids keep their edges for the graph builder to refresh.
+        // Preserve edges when a surviving declaration's line-based ID moves.
+        // Pair declarations by name/kind and source order, then migrate both
+        // edge directions before removing rows that truly disappeared.
         let retained_ids: HashSet<&str> =
             entities.iter().map(|entity| entity.id.as_str()).collect();
+        let old_rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, kind, span FROM sem_entity WHERE file=?1 AND kind != ?2",
+            )?;
+            let rows = stmt.query_map(params![file, FILE_HASH_KIND], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut old_by_name: HashMap<(String, String), Vec<(String, u32)>> = HashMap::new();
+        for (id, name, kind, span) in old_rows {
+            old_by_name
+                .entry((name, kind))
+                .or_default()
+                .push((id, parse_span(&span).0));
+        }
+        for old in old_by_name.values_mut() {
+            old.sort_by_key(|(_, line)| *line);
+        }
+        let mut new_by_name: HashMap<(String, String), Vec<&SemEntityRow>> = HashMap::new();
+        for entity in entities {
+            new_by_name
+                .entry((entity.name.clone(), entity.kind.as_db_str().to_string()))
+                .or_default()
+                .push(entity);
+        }
+        for new in new_by_name.values_mut() {
+            new.sort_by_key(|entity| entity.start_line);
+        }
+        for (key, old) in old_by_name {
+            if let Some(new) = new_by_name.get(&key) {
+                for ((old_id, _), entity) in old.iter().zip(new.iter()) {
+                    if old_id != &entity.id {
+                        remap_semantic_edges(&tx, old_id, &entity.id)?;
+                    }
+                }
+            }
+        }
         let vanished_ids = {
             let mut stmt = tx.prepare("SELECT id FROM sem_entity WHERE file=?1")?;
             let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
@@ -74,7 +138,22 @@ impl SemanticStore for Db {
     }
 
     fn upsert_entity(&self, e: &SemEntityRow) -> Result<()> {
-        self.conn().execute(
+        let tx = self.conn().unchecked_transaction()?;
+        let old_ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM sem_entity WHERE file=?1 AND name=?2 AND kind=?3 AND id != ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![e.file, e.name, e.kind.as_db_str(), e.id],
+                |row| row.get::<_, String>(0),
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if let [old_id] = old_ids.as_slice() {
+            remap_semantic_edges(&tx, old_id, &e.id)?;
+            tx.execute("DELETE FROM sem_entity WHERE id=?1", params![old_id])?;
+        }
+        tx.execute(
             r#"INSERT OR REPLACE INTO sem_entity
                  (id, file, name, kind, span, source_hash)
                VALUES(?1,?2,?3,?4,?5,?6)"#,
@@ -87,6 +166,7 @@ impl SemanticStore for Db {
                 e.source_hash
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -589,6 +669,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(db.callers_of(&callee_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upsert_migrates_a_legacy_caller_id_and_its_edge() {
+        let db = Db::open_memory().unwrap();
+        let file = "/wt/src/use.rs";
+        let legacy_id = entity_id("/wt", file, "caller", EntityKind::Function);
+        let current_id = crate::semantic_graph::entity_id_at(
+            "/wt",
+            file,
+            "caller",
+            EntityKind::Function,
+            1,
+        );
+        let callee_id = entity_id("/wt", "/wt/src/lib.rs", "callee", EntityKind::Function);
+        db.upsert_entity(&row(
+            &legacy_id,
+            file,
+            "caller",
+            EntityKind::Function,
+            "legacy-hash",
+        ))
+        .unwrap();
+        db.upsert_entity(&row(
+            &callee_id,
+            "/wt/src/lib.rs",
+            "callee",
+            EntityKind::Function,
+            "hash",
+        ))
+        .unwrap();
+        db.replace_edges_for_dsts(
+            std::slice::from_ref(&callee_id),
+            &[SemEdgeRow {
+                src_id: legacy_id,
+                dst_id: callee_id.clone(),
+                kind: "ref".to_string(),
+            }],
+        )
+        .unwrap();
+
+        db.upsert_entity(&row(
+            &current_id,
+            file,
+            "caller",
+            EntityKind::Function,
+            "current-hash",
+        ))
+        .unwrap();
+
+        let rows = db.entities_under("/wt").unwrap();
+        assert_eq!(rows.iter().filter(|entity| entity.file == file).count(), 1);
+        assert_eq!(db.callers_of(&callee_id).unwrap()[0].id, current_id);
     }
 
     #[test]

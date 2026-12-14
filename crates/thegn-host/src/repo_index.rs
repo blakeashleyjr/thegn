@@ -23,14 +23,14 @@ use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
 use thegn_core::repo_map::{MapEntity, RepoMap};
 use thegn_core::semantic::{self, Lang};
-use thegn_core::semantic_graph::entity_id;
+use thegn_core::semantic_graph::entity_id_at;
 use thegn_core::store::{SemEntityRow, SemanticStore};
 
 use termwiz::terminal::TerminalWaker;
 
-/// A cheap, stable content hash for the source-changed skip check — must match
-/// the blast-radius builder's so the two share the `source_hash` skip on the
-/// same files.
+/// A cheap, stable content hash for the source-changed skip check. The crawler
+/// and graph builder wrap it in distinct state markers because only the latter
+/// has completed LSP reference resolution.
 fn source_hash(src: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -123,17 +123,24 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
             continue;
         };
         outcome.indexed += 1;
-        let hash = source_hash(&src);
-        // Incremental skip: unchanged source ⇒ its rows are already current
-        // (whether written here or by the blast-radius builder — same hash).
-        if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(hash.as_str()) {
+        // The version prefix invalidates rows written with the previous entity
+        // ID algorithm, even when their source text has not changed.
+        let content_hash = source_hash(&src);
+        let hash = format!("semantic-index-v2:{content_hash}");
+        let graph_hash = format!("semantic-graph-v4:{content_hash}");
+        // The crawler's marker is deliberately distinct from the graph
+        // builder's completion marker: the crawler does not query LSP. It can
+        // still skip rows already completed by the builder for the same text.
+        if db.file_source_hash(&abs_s).ok().flatten().is_some_and(|stored| {
+            stored == hash || stored == graph_hash
+        }) {
             continue;
         }
         let entities = semantic::parse_entities(&src, lang);
         let rows: Vec<SemEntityRow> = entities
             .iter()
             .map(|e| SemEntityRow {
-                id: entity_id(&root_s, &abs_s, &e.name, e.kind),
+                id: entity_id_at(&root_s, &abs_s, &e.name, e.kind, e.start_line),
                 file: abs_s.clone(),
                 name: e.name.clone(),
                 kind: e.kind,
