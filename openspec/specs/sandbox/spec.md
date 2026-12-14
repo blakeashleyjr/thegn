@@ -456,8 +456,10 @@ unsupported requests remains launchable as an explicit lower-trust escape
 hatch. For a local Compose placement, before `up` thegn SHALL also refuse an
 effective service environment that restores a key in the resolved
 `SandboxSpec::env_block`; the check SHALL use the same resolved Compose model
-that is pinned for launch. If that model cannot be inspected while blocked
-keys are configured, launch SHALL be refused. Remote Compose placements remain
+that is pinned for launch. The built-in Git keys SHALL still be checked when
+the model is inspected successfully. If the model cannot be inspected, launch
+SHALL be refused only when additional blocked keys beyond those built-in Git
+keys are configured. Remote Compose placements remain
 unverified and SHALL be reported as host-process isolation. For local Compose,
 runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or

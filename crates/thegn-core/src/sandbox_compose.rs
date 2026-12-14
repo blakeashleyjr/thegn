@@ -211,6 +211,16 @@ pub(crate) fn teardown_projects_in(state_home: &Path, worktree: &Path) -> Vec<St
     projects
 }
 
+const REGISTERED_PROJECT_RECORD_LIMIT: u64 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegisteredProject {
+    pub(crate) project: String,
+    pub(crate) backend: Backend,
+    pub(crate) oci_host: Option<String>,
+    file_name: String,
+}
+
 fn project_record_prefix(worktree: &Path) -> String {
     format!(
         "profile-projects-{}-",
@@ -218,45 +228,101 @@ fn project_record_prefix(worktree: &Path) -> String {
     )
 }
 
-fn register_project(state_home: &Path, project: &str, worktree: &Path) -> anyhow::Result<()> {
+fn project_record_name(
+    worktree: &Path,
+    project: &str,
+    backend: Backend,
+    oci_host: Option<&str>,
+) -> String {
+    let route = format!("{}\0{}", backend.label(), oci_host.unwrap_or_default());
+    format!(
+        "{}{project}-{}.record",
+        project_record_prefix(worktree),
+        crate::util::short_hash(&route, 16)
+    )
+}
+
+pub(crate) fn register_project(
+    state_home: &Path,
+    project: &str,
+    worktree: &Path,
+    backend: Backend,
+    oci_host: Option<&str>,
+) -> anyhow::Result<()> {
     let directory = crate::fsperm::ensure_private_dir_beneath(
         state_home,
         Path::new("thegn/compose-projects"),
     )?;
+    let record = serde_json::json!({
+        "worktree": worktree.to_string_lossy(),
+        "backend": backend.label(),
+        "oci_host": oci_host,
+    });
     directory.write_owner_only_atomic(
-        &format!("{}{project}.record", project_record_prefix(worktree)),
-        worktree.to_string_lossy().as_bytes(),
+        &project_record_name(worktree, project, backend, oci_host),
+        &serde_json::to_vec(&record)?,
     )?;
     Ok(())
 }
 
-fn registered_project_records(state_home: &Path, worktree: &Path) -> Vec<(String, PathBuf)> {
-    let directory = state_home.join("thegn/compose-projects");
+pub(crate) fn registered_project_records(
+    state_home: &Path,
+    worktree: &Path,
+) -> Vec<RegisteredProject> {
+    let Ok(directory) = crate::fsperm::ensure_private_dir_beneath(
+        state_home,
+        Path::new("thegn/compose-projects"),
+    ) else {
+        return Vec::new();
+    };
     let prefix = project_record_prefix(worktree);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
+    let Ok(entries) = std::fs::read_dir(directory.path()) else {
         return Vec::new();
     };
     entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path).ok()?;
-            if !metadata.file_type().is_file() {
-                return None;
-            }
             let file_name = entry.file_name();
             let file_name = file_name.to_str()?;
-            let project = file_name.strip_prefix(&prefix)?.strip_suffix(".record")?;
+            let registered = file_name.strip_prefix(&prefix)?.strip_suffix(".record")?;
+            let (project, route_hash) = registered.rsplit_once('-')?;
             if !project.starts_with(crate::sandbox::CONTAINER_PREFIX)
                 || !project
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                || std::fs::read_to_string(&path).ok()?.trim()
-                    != worktree.to_string_lossy().as_ref()
+                || route_hash.len() != 16
+                || !route_hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
             {
                 return None;
             }
-            Some((project.to_owned(), path))
+            let bytes = directory
+                .read_regular(file_name, REGISTERED_PROJECT_RECORD_LIMIT)
+                .ok()??;
+            let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            if record.get("worktree")?.as_str()? != worktree.to_string_lossy().as_ref() {
+                return None;
+            }
+            let backend = Backend::parse(record.get("backend")?.as_str()?)?;
+            if !matches!(backend, Backend::Docker | Backend::Podman | Backend::PodmanRootful) {
+                return None;
+            }
+            let oci_host = record
+                .get("oci_host")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if project_record_name(worktree, project, backend, oci_host.as_deref()).as_str()
+                != file_name
+            {
+                return None;
+            }
+            Some(RegisteredProject {
+                project: project.to_owned(),
+                backend,
+                oci_host,
+                file_name: file_name.to_owned(),
+            })
         })
         .collect()
 }
@@ -264,17 +330,23 @@ fn registered_project_records(state_home: &Path, worktree: &Path) -> Vec<(String
 fn registered_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
     registered_project_records(state_home, worktree)
         .into_iter()
-        .map(|(project, _)| project)
+        .map(|record| record.project)
         .collect()
 }
 
-pub(crate) fn forget_registered_projects_in(state_home: &Path, worktree: &Path) {
-    for (_, path) in registered_project_records(state_home, worktree) {
-        if let Err(error) = std::fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(target: "thegn::sandbox", %error, "unable to remove Compose project record");
-        }
+pub(crate) fn forget_registered_project_in(state_home: &Path, record: &RegisteredProject) {
+    let Ok(directory) = crate::fsperm::ensure_private_dir_beneath(
+        state_home,
+        Path::new("thegn/compose-projects"),
+    ) else {
+        return;
+    };
+    if let Err(error) = directory.remove_file(&record.file_name) {
+        tracing::debug!(
+            target: "thegn::sandbox",
+            %error,
+            "unable to remove Compose project record"
+        );
     }
 }
 
@@ -1728,7 +1800,13 @@ pub(crate) fn up_and_verify(
     let state_home = crate::util::xdg_state_home();
     let project = probe_project(&state_home, spec, &target);
     if matches!(&spec.placement, Placement::Local) {
-        register_project(&state_home, &project, &spec.worktree)?;
+        register_project(
+            &state_home,
+            &project,
+            &spec.worktree,
+            spec.backend,
+            spec.oci_host.as_deref(),
+        )?;
     }
     let labelled = if matches!(&spec.placement, Placement::Local) {
         let policy = crate::sandbox::expected_policy(spec);
@@ -3450,23 +3528,105 @@ mod tests {
             Some("work"),
         );
         let project = hashed_project_name(&profile_name, worktree);
-        let directory = crate::fsperm::ensure_private_dir_beneath(
+        register_project(
             state_home.path(),
-            Path::new("thegn/compose-projects"),
+            &project,
+            worktree,
+            Backend::Docker,
+            Some("tcp://example-host:2376"),
         )
         .unwrap();
-        directory
-            .write_owner_only_atomic(
-                &format!(
-                    "profile-projects-{}-{project}.record",
-                    crate::util::short_hash(&worktree.to_string_lossy(), 16)
-                ),
-                worktree.to_string_lossy().as_bytes(),
-            )
-            .unwrap();
 
         let projects = teardown_projects_in(state_home.path(), worktree);
         assert!(projects.contains(&project));
         assert!(projects.contains(&hashed_project_name(&default_name, worktree)));
+        let records = registered_project_records(state_home.path(), worktree);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].backend, Backend::Docker);
+        assert_eq!(records[0].oci_host.as_deref(), Some("tcp://example-host:2376"));
+    }
+
+    #[test]
+    fn registered_project_record_matches_trailing_space_worktree_exactly() {
+        let state_home = tempfile::tempdir().unwrap();
+        let worktree = Path::new("/w/my.repo ");
+        let project = hashed_project_name("thegn-work", worktree);
+        register_project(state_home.path(), &project, worktree, Backend::Podman, None).unwrap();
+
+        let records = registered_project_records(state_home.path(), worktree);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].project, project);
+        assert!(registered_project_records(state_home.path(), Path::new("/w/my.repo")).is_empty());
+    }
+
+    #[test]
+    fn registering_same_project_on_another_daemon_keeps_both_routes() {
+        let state_home = tempfile::tempdir().unwrap();
+        let worktree = Path::new("/w/my.repo");
+        let project = hashed_project_name("thegn-work", worktree);
+        register_project(
+            state_home.path(),
+            &project,
+            worktree,
+            Backend::Docker,
+            Some("tcp://example-host:2376"),
+        )
+        .unwrap();
+        register_project(
+            state_home.path(),
+            &project,
+            worktree,
+            Backend::Podman,
+            None,
+        )
+        .unwrap();
+
+        let records = registered_project_records(state_home.path(), worktree);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|record| {
+            record.backend == Backend::Docker
+                && record.oci_host.as_deref() == Some("tcp://example-host:2376")
+        }));
+        assert!(records.iter().any(|record| {
+            record.backend == Backend::Podman && record.oci_host.is_none()
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_compose_registry_cannot_supply_teardown_targets() {
+        let state_home = tempfile::tempdir().unwrap();
+        let redirected = tempfile::tempdir().unwrap();
+        let worktree = Path::new("/w/my.repo");
+        let profile_name = crate::sandbox::container_name_with_profile(
+            &worktree.to_string_lossy(),
+            Some("work"),
+        );
+        let project = hashed_project_name(&profile_name, worktree);
+        let filename = project_record_name(
+            worktree,
+            &project,
+            Backend::Docker,
+            Some("tcp://example-host:2376"),
+        );
+        crate::fsperm::write_owner_only_atomic(
+            &redirected.path().join(filename),
+            worktree.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(state_home.path().join("thegn")).unwrap();
+        std::os::unix::fs::symlink(
+            redirected.path(),
+            state_home.path().join("thegn/compose-projects"),
+        )
+        .unwrap();
+
+        let records = registered_project_records(state_home.path(), worktree);
+        assert!(records.is_empty());
+        let default_name = crate::sandbox::container_name(&worktree.to_string_lossy());
+        assert_eq!(
+            teardown_projects_in(state_home.path(), worktree),
+            vec![hashed_project_name(&default_name, worktree)]
+        );
     }
 }
