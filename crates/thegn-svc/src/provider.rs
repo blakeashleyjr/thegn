@@ -38,7 +38,7 @@ pub(crate) fn provider_http_client() -> reqwest::Client {
 
 /// Same policy with an injectable total deadline; tests use a short one.
 fn provider_http_client_with_deadline(total: std::time::Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::reqwest_client_builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(total)
         // Reap idle keep-alive sockets so a half-open connection to a sprite that

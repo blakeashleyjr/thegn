@@ -155,7 +155,7 @@ fn build_client_with_resolver_and_read_timeout(
     resolver: impl reqwest::dns::Resolve + 'static,
     read_timeout: Duration,
 ) -> Result<Client, CalendarHttpError> {
-    Client::builder()
+    crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         // Compressed bodies are rejected by validate_encoding before reading.

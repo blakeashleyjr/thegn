@@ -929,7 +929,7 @@ fn live_exec_session_semantics() {
                 .query_pairs_mut()
                 .append_pair("signal", "SIGHUP")
                 .append_pair("timeout", "5s");
-            let kill_response = reqwest::Client::new()
+            let kill_response = crate::reqwest_client()
                 .post(kill_url)
                 .bearer_auth(&token)
                 .timeout(Duration::from_secs(15))

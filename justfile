@@ -839,6 +839,7 @@ coverage-html:
 #
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
+    python3 -B test/reqwest-provider-ratchet.py
     bash test/blocking-handler-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
     python3 -B test/user-error-format-ratchet.py

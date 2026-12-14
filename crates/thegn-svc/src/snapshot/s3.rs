@@ -149,7 +149,7 @@ impl S3SnapshotStore {
             .enable_all()
             .build()
             .context("snapshot store runtime")?;
-        let http = reqwest::Client::builder()
+        let http = crate::reqwest_client_builder()
             .timeout(HTTP_TIMEOUT)
             .https_only(!loopback)
             .redirect(reqwest::redirect::Policy::none())

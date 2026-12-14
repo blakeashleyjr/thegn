@@ -590,7 +590,7 @@ mod tests {
             .await
             .unwrap();
         });
-        let client = reqwest::Client::new();
+        let client = thegn_svc::reqwest_client();
         let mut request = client
             .post(format!("http://{address}{endpoint}"))
             .header("content-type", "application/json");

@@ -64,3 +64,51 @@ pub mod vpn;
 pub mod vps;
 pub mod weather;
 pub mod worker;
+
+/// Installs the process-wide ring provider used by reqwest's TLS backend.
+///
+/// This is safe to call repeatedly, including after another caller installed
+/// the same provider.
+#[allow(deprecated)]
+pub fn install_ring_crypto_provider() {
+    match rustls::crypto::ring::default_provider().install_default() {
+        Ok(()) | Err(_) => {}
+    }
+}
+/// Create an async reqwest builder with the ring provider and WebPKI roots.
+pub fn reqwest_client_builder() -> reqwest::ClientBuilder {
+    install_ring_crypto_provider();
+    reqwest::Client::builder().tls_backend_preconfigured(webpki_rustls_config())
+}
+
+/// Create a blocking reqwest builder with the ring provider and WebPKI roots.
+pub fn blocking_reqwest_client_builder() -> reqwest::blocking::ClientBuilder {
+    install_ring_crypto_provider();
+    reqwest::blocking::Client::builder().tls_backend_preconfigured(webpki_rustls_config())
+}
+
+/// Build a reqwest client through the configured async builder.
+pub fn reqwest_client() -> reqwest::Client {
+    reqwest_client_builder()
+        .build()
+        .expect("the shared reqwest TLS configuration must be valid")
+}
+
+/// Build a reqwest client through the configured blocking builder.
+pub fn blocking_reqwest_client() -> reqwest::blocking::Client {
+    blocking_reqwest_client_builder()
+        .build()
+        .expect("the shared reqwest TLS configuration must be valid")
+}
+
+fn webpki_rustls_config() -> rustls::ClientConfig {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports rustls default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}

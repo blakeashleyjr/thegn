@@ -802,8 +802,9 @@ mod tests {
             inflight_cap: 0,
             pool: None,
         };
+        let client = thegn_svc::reqwest_client();
         let response = AzureOpenAiUpstream
-            .open_stream(&reqwest::Client::new(), &backend, b"{}")
+            .open_stream(&client, &backend, b"{}")
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -813,7 +814,7 @@ mod tests {
         );
         let dispatched = AzureOpenAiUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &client,
                 &backend,
                 b"{}",
                 DispatchDeadlines {
@@ -1044,8 +1045,9 @@ mod tests {
             inflight_cap: 0,
             pool: None,
         };
+        let client = thegn_svc::reqwest_client();
         let error = azure_openai_request(
-            &reqwest::Client::new(),
+            &client,
             &backend,
             "https://resource.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-10-21",
             b"{}",
