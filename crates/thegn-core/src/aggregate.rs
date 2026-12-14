@@ -80,16 +80,18 @@ pub struct Aggregation {
 
 impl Aggregation {
     /// Build from raw excerpts, sorting deterministically by
-    /// `(worktree_label, kind severity, file, line, text)` so groups appear in
-    /// label order with failures first inside each group, stable across runs.
+    /// `(worktree_label, worktree, kind severity, file, line, text, detail)`
+    /// so each owning worktree stays contiguous within its display label.
     pub fn from_excerpts(mut excerpts: Vec<Excerpt>) -> Aggregation {
         excerpts.sort_by(|a, b| {
             a.worktree_label
                 .cmp(&b.worktree_label)
+                .then(a.worktree.cmp(&b.worktree))
                 .then(a.kind.cmp(&b.kind))
                 .then(a.file.cmp(&b.file))
                 .then(a.line.cmp(&b.line))
                 .then(a.text.cmp(&b.text))
+                .then(a.detail.cmp(&b.detail))
         });
         Aggregation { excerpts }
     }
@@ -113,9 +115,10 @@ impl Aggregation {
         let mut i = 0;
         while i < self.excerpts.len() {
             let label = &self.excerpts[i].worktree_label;
+            let worktree = &self.excerpts[i].worktree;
             let count = self.excerpts[i..]
                 .iter()
-                .take_while(|e| &e.worktree_label == label)
+                .take_while(|e| &e.worktree_label == label && &e.worktree == worktree)
                 .count();
             rows.push(AggRow::Group {
                 label: label.clone(),
@@ -351,6 +354,48 @@ mod tests {
         let mut shuffled = input;
         shuffled.reverse();
         assert_eq!(Aggregation::from_excerpts(shuffled), agg);
+    }
+
+    #[test]
+    fn same_label_worktrees_have_separate_stable_dividers_and_jump_targets() {
+        let mut a = ex("same", ExcerptKind::CiFailure, "", "build");
+        a.worktree = "/wt/one".into();
+        let mut a_detail = a.clone();
+        a_detail.detail = "secondary detail".into();
+        let mut b = ex("same", ExcerptKind::CiFailure, "", "build");
+        b.worktree = "/wt/two".into();
+        let mut b_other_kind = ex("same", ExcerptKind::DirtyFile, "src/a.rs", "change");
+        b_other_kind.worktree = "/wt/two".into();
+
+        let fwd = Aggregation::from_excerpts(vec![
+            b_other_kind.clone(),
+            a_detail.clone(),
+            b.clone(),
+            a.clone(),
+        ]);
+        let rev = Aggregation::from_excerpts(vec![a, b, a_detail, b_other_kind]);
+        assert_eq!(fwd, rev);
+        assert_eq!(
+            fwd.rows(),
+            vec![
+                AggRow::Group {
+                    label: "same".into(),
+                    count: 2,
+                },
+                AggRow::Excerpt(0),
+                AggRow::Excerpt(1),
+                AggRow::Group {
+                    label: "same".into(),
+                    count: 2,
+                },
+                AggRow::Excerpt(2),
+                AggRow::Excerpt(3),
+            ]
+        );
+        assert_eq!(fwd.jump_target(0).unwrap().worktree, "/wt/one");
+        assert_eq!(fwd.jump_target(1).unwrap().worktree, "/wt/one");
+        assert_eq!(fwd.jump_target(2).unwrap().worktree, "/wt/two");
+        assert_eq!(fwd.jump_target(3).unwrap().worktree, "/wt/two");
     }
 
     #[test]

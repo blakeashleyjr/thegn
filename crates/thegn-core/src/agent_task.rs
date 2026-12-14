@@ -1180,12 +1180,11 @@ pub fn validate_agent_models(cfg: &Config) -> Vec<String> {
 /// The provider id for an entry: its explicit `provider` field, else the
 /// command's program basename (`/usr/bin/aider --foo` → `aider`).
 pub fn provider_id(entry: &crate::config::NamedCommand) -> String {
-    if let Some(p) = entry
-        .harness
-        .as_deref()
-        .or(entry.provider.as_deref())
+    if let Some(p) = [entry.harness.as_deref(), entry.provider.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .find(|p| !p.is_empty())
     {
         return p.to_string();
     }
@@ -1299,6 +1298,14 @@ mod tests {
             drawer_scope: None,
             drawer_cwd: None,
         }
+    }
+
+    #[test]
+    fn provider_id_skips_blank_harness_and_uses_provider() {
+        let mut e = entry("x", "/opt/wrap");
+        e.harness = Some("  ".into());
+        e.provider = Some("pi".into());
+        assert_eq!(provider_id(&e), "pi");
     }
 
     #[test]
