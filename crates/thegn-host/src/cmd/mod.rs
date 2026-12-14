@@ -93,6 +93,7 @@ pub mod session_track;
 pub mod share;
 pub mod skills;
 pub mod skills_doctor;
+pub mod stop;
 pub mod supervise;
 pub mod target;
 pub mod theme;

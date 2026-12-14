@@ -461,6 +461,7 @@ pub mod sprite_hold;
 pub mod ssh_creds;
 pub mod stage_land;
 pub mod startup;
+pub mod stop;
 pub mod store;
 pub mod submodule;
 pub mod syncstate;
