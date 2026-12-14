@@ -980,6 +980,7 @@ impl DrawerRuntime {
     /// lazy; this preserves the existing `[drawer].prewarm` contract while
     /// ensuring the request uses the same pool and async boundary as normal
     /// selection.
+    #[cfg(test)]
     pub(crate) fn prewarm_files(
         &mut self,
         cfg: &thegn_core::config::Config,
@@ -1014,6 +1015,7 @@ impl DrawerRuntime {
     /// Select an occupant from the active-worktree registry. Configured
     /// occupants persist under their declared scope, even though the picker
     /// itself is opened from worktree chrome.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select(
         &mut self,
         cfg: &thegn_core::config::Config,

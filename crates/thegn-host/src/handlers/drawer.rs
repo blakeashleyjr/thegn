@@ -64,6 +64,7 @@ pub(crate) fn cycle(
     runtime.cycle(cfg, scope, dir, git_identity, panes, rect)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select(
     runtime: &mut DrawerRuntime,
     cfg: &Config,

@@ -33092,7 +33092,7 @@ mod startup_deferred_work_tests {
             "crate::db_maintain::arm_after_first_frame()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
-            "drawer_runtime.prewarm_files(",
+            "drawer_runtime.prewarm_files_with_identity(",
         ] {
             assert!(
                 gated.contains(work),
