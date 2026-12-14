@@ -319,6 +319,7 @@ pub mod output_match;
 pub mod outward_gate;
 // Pure lane attempt transitions and queue scheduling policy.
 pub mod lanes;
+pub mod lane_status;
 pub mod overview;
 pub mod pane_memwatch;
 pub mod paste_drop;
