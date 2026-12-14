@@ -70,17 +70,15 @@ fn stage_local_archive_with(
     local_storage: &mut dyn FnMut() -> Option<String>,
     exec: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(PathBuf, Digest, u64), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("archive cache: {e}"))?;
+    thegn_core::fsperm::ensure_private_dir(dir)
+        .map_err(|e| format!("archive cache: {e}"))?;
+    let private_dir = thegn_core::fsperm::open_private_dir(dir)
+        .map_err(|e| format!("archive cache: {e}"))?;
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
-    let lock_path = dir.join(format!("{hex}.tar.lock"));
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
+    let lock = private_dir
+        .open_or_create_regular_nofollow(&format!("{hex}.tar.lock"))
         .map_err(|e| format!("archive cache lock: {e}"))?;
     lock.lock()
         .map_err(|e| format!("archive cache lock: {e}"))?;
@@ -149,12 +147,11 @@ fn stage_local_archive_with(
             if exec(&cmd) && tmp.is_file() {
                 staged = true;
                 break;
-            } else {
-                if let Err(error) = std::fs::remove_file(&tmp)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::debug!(path = %tmp.display(), %error, "could not clean failed archive staging attempt");
-                }
+            }
+            if let Err(error) = std::fs::remove_file(&tmp)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(path = %tmp.display(), %error, "could not clean failed archive staging attempt");
             }
         }
         if !staged {
@@ -708,6 +705,7 @@ mod tests {
         }
         use std::sync::Barrier;
         use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
 
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
@@ -721,24 +719,46 @@ mod tests {
             printf complete-archive > \"$1\"; return 0; fi; return 1; }";
         let producers = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(3));
+        let (producer_entered_tx, producer_entered_rx) = mpsc::channel();
+        let (release_producer_tx, release_producer_rx) = mpsc::channel();
+        let release_producer_rx = Arc::new(std::sync::Mutex::new(release_producer_rx));
 
         let (first, second) = std::thread::scope(|scope| {
-            let start = |barrier: Arc<Barrier>, producers: Arc<AtomicUsize>| {
+            let start = |barrier: Arc<Barrier>, producers: Arc<AtomicUsize>, gated: bool| {
                 let cache = cache.clone();
                 let image = image.clone();
                 let digest = digest.clone();
+                let producer_entered_tx = producer_entered_tx.clone();
+                let release_producer_rx = Arc::clone(&release_producer_rx);
                 scope.spawn(move || {
                     barrier.wait();
                     stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
                         producers.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(100));
+                        if gated {
+                            producer_entered_tx.send(()).unwrap();
+                            release_producer_rx.lock().unwrap().recv().unwrap();
+                        }
                         run_staging_command(cmd, functions)
                     })
                 })
             };
-            let first = start(Arc::clone(&barrier), Arc::clone(&producers));
-            let second = start(Arc::clone(&barrier), Arc::clone(&producers));
+            let first = start(Arc::clone(&barrier), Arc::clone(&producers), true);
+            let second = start(Arc::clone(&barrier), Arc::clone(&producers), false);
             barrier.wait();
+            producer_entered_rx.recv().unwrap();
+            let private_dir = thegn_core::fsperm::open_private_dir(&cache).unwrap();
+            let competing_lock = private_dir
+                .open_or_create_regular_nofollow(&format!(
+                    "{}.tar.lock",
+                    &digest.as_str()["sha256:".len()..]
+                ))
+                .unwrap();
+            assert_eq!(
+                competing_lock.try_lock().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            drop(competing_lock);
+            release_producer_tx.send(()).unwrap();
             (first.join().unwrap(), second.join().unwrap())
         });
 
@@ -749,6 +769,35 @@ mod tests {
         assert_eq!(std::fs::read(&first.0).unwrap(), b"complete-archive");
         assert_eq!(first.1, second.1);
         assert_eq!(first.1, sha256_file_local(&first.0).unwrap());
+        let recorded = std::fs::read_to_string(cache.join(format!(
+            "{}.tar.sha256",
+            &digest.as_str()["sha256:".len()..]
+        )))
+        .unwrap();
+        assert_eq!(Digest::parse(recorded.trim()).unwrap(), first.1);
+    }
+
+    #[test]
+    fn stage_local_archive_lock_is_owner_only() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let functions = "podman() { if [ \"$1\" = image ]; then return 0; fi; \\
+            if [ \"$1\" = save ]; then shift; while [ \"$1\" != -o ]; do shift; done; shift; \\
+            printf archive > \"$1\"; return 0; fi; return 1; }";
+        stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
+            run_staging_command(cmd, functions)
+        })
+        .unwrap();
+        let lock = cache.join(format!("{}.tar.lock", &digest.as_str()["sha256:".len()..]));
+        assert_eq!(thegn_core::fsperm::mode_bits(&lock).unwrap(), Some(0o600));
     }
 
     #[test]
@@ -763,11 +812,26 @@ mod tests {
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
-        let failed =
-            stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |_| false);
-        assert!(failed.is_err());
-
         let hex = &digest.as_str()["sha256:".len()..];
+        let unrelated_tmp = cache.join("unrelated.tar.tmp-preserve");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&unrelated_tmp, b"keep").unwrap();
+        let partial_writer = "podman() { if [ \"$1\" = image ]; then return 0; fi; \\
+            if [ \"$1\" = save ]; then shift; while [ \"$1\" != -o ]; do shift; done; shift; \\
+            printf partial-archive > \"$1\"; return 0; fi; return 1; }";
+        let failed = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
+            if cmd.contains("podman save") {
+                assert!(run_staging_command(cmd, partial_writer));
+            }
+            false
+        });
+        assert!(failed.is_err());
+        assert!(std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with(&format!("{hex}.tar.tmp-"))
+                && !entry.file_name().to_string_lossy().starts_with(&format!("{hex}.tar.sha256.tmp-"))));
+        assert_eq!(std::fs::read(&unrelated_tmp).unwrap(), b"keep");
         std::fs::write(cache.join(format!("{hex}.tar")), b"incomplete-archive").unwrap();
         std::fs::write(
             cache.join(format!("{hex}.tar.sha256")),
