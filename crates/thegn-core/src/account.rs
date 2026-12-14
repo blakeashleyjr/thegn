@@ -183,6 +183,15 @@ pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
 /// exclusive mkdir, so exactly one of any number of concurrent creators of a
 /// name succeeds; the rest get [`AccountHomeError::HomeExists`].
 pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    create_managed_home_with_identity(provider_id, name).map(|(path, _)| path)
+}
+
+/// Create a managed account home and return the identity of the directory
+/// created by this call for registration rollback fencing.
+pub fn create_managed_home_with_identity(
+    provider_id: &str,
+    name: &str,
+) -> Result<(PathBuf, same_file::Handle), AccountHomeError> {
     validate_account_name(name)?;
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
@@ -227,7 +236,17 @@ pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
         }
     };
     match ensure_managed_home_in_private(&private, provider_id, name, &[]) {
-        Ok(path) => Ok(path),
+        Ok(path) => match private.identity_handle() {
+            Ok(identity) => Ok((path, identity)),
+            Err(error) => Err(created_home_error(
+                &path,
+                Some(&private),
+                AccountHomeError::UnsafePath {
+                    path: path.clone(),
+                    error: error.to_string(),
+                },
+            )),
+        },
         Err(error) => Err(created_home_error(&path, Some(&private), error)),
     }
 }
@@ -238,7 +257,11 @@ pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
 /// owner manifest, so a login that already wrote credentials (or any other
 /// user entry) is never deleted. Returns `Ok(true)` when the home was removed
 /// and `Ok(false)` when it was absent or left in place.
-pub fn discard_created_home(provider_id: &str, name: &str) -> std::io::Result<bool> {
+pub fn discard_created_home(
+    provider_id: &str,
+    name: &str,
+    created_identity: &same_file::Handle,
+) -> std::io::Result<bool> {
     if validate_account_name(name).is_err() || provider(provider_id).is_none() {
         return Ok(false);
     }
@@ -251,6 +274,9 @@ pub fn discard_created_home(provider_id: &str, name: &str) -> std::io::Result<bo
     let Some(home) = parent.open_child_nofollow(&component)? else {
         return Ok(false);
     };
+    if &home.identity_handle()? != created_identity {
+        return Ok(false);
+    }
     let entries = home.file_names()?;
     if entries.len() != 1 || entries[0] != OWNER_MANIFEST {
         return Ok(false);
@@ -261,7 +287,41 @@ pub fn discard_created_home(provider_id: &str, name: &str) -> std::io::Result<bo
         return Ok(false);
     }
     home.remove_file(OWNER_MANIFEST)?;
-    parent.remove_empty_child_dir(&component)
+    let still_created_home = parent
+        .open_child_nofollow(&component)?
+        .is_some_and(|current| current.identity_handle().is_ok_and(|id| &id == created_identity));
+    if !still_created_home {
+        restore_owner_manifest(&home, provider_id, name, created_identity)?;
+        return Ok(false);
+    }
+    match parent.remove_empty_child_dir(&component) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            restore_owner_manifest(&home, provider_id, name, created_identity)?;
+            Ok(false)
+        }
+        Err(error) => {
+            restore_owner_manifest(&home, provider_id, name, created_identity)?;
+            Err(error)
+        }
+    }
+}
+
+fn restore_owner_manifest(
+    home: &crate::fsperm::PrivateDir,
+    provider_id: &str,
+    name: &str,
+    created_identity: &same_file::Handle,
+) -> std::io::Result<()> {
+    if &home.identity_handle()? == created_identity
+        && !home.entry_exists_nofollow(OWNER_MANIFEST)?
+    {
+        use std::io::Write as _;
+        let mut marker = home.create_owner_only_exclusive(OWNER_MANIFEST)?;
+        marker.write_all(&owner_manifest(provider_id, name))?;
+        marker.sync_all()?;
+    }
+    Ok(())
 }
 
 fn ensure_managed_home_claiming(
@@ -2064,28 +2124,74 @@ mod tests {
     #[test]
     fn discard_created_home_removes_only_a_manifest_only_home() {
         let _state = crate::testenv::IsolatedState::new();
-        let home = create_managed_home("codex", "discard").unwrap();
-        assert!(discard_created_home("codex", "discard").unwrap());
+        let (home, identity) = create_managed_home_with_identity("codex", "discard").unwrap();
+        assert!(discard_created_home("codex", "discard", &identity).unwrap());
         assert!(!home.exists());
-        assert!(!discard_created_home("codex", "discard").unwrap());
+        assert!(!discard_created_home("codex", "discard", &identity).unwrap());
 
-        let used = create_managed_home("codex", "logged-in").unwrap();
+        let (used, used_identity) =
+            create_managed_home_with_identity("codex", "logged-in").unwrap();
         std::fs::write(used.join("auth.json"), b"credentials").unwrap();
-        assert!(!discard_created_home("codex", "logged-in").unwrap());
+        assert!(!discard_created_home("codex", "logged-in", &used_identity).unwrap());
         assert_eq!(
             std::fs::read(used.join("auth.json")).unwrap(),
             b"credentials"
         );
         assert!(used.join(OWNER_MANIFEST).is_file());
 
-        let foreign = create_managed_home("codex", "foreign").unwrap();
+        let (foreign, foreign_identity) =
+            create_managed_home_with_identity("codex", "foreign").unwrap();
         std::fs::write(
             foreign.join(OWNER_MANIFEST),
             owner_manifest("codex", "other"),
         )
         .unwrap();
-        assert!(!discard_created_home("codex", "foreign").unwrap());
+        assert!(!discard_created_home("codex", "foreign", &foreign_identity).unwrap());
         assert!(foreign.is_dir());
+    }
+
+    #[test]
+    fn discard_created_home_preserves_same_name_replacement() {
+        let state = crate::testenv::IsolatedState::new();
+        let (original, identity) = create_managed_home_with_identity("codex", "swap").unwrap();
+        let aside = state.root().join("original-home-aside");
+        std::fs::rename(&original, &aside).unwrap();
+        let (replacement, replacement_identity) =
+            create_managed_home_with_identity("codex", "swap").unwrap();
+
+        assert_ne!(identity, replacement_identity);
+        assert!(!discard_created_home("codex", "swap", &identity).unwrap());
+        assert!(replacement.is_dir());
+        assert_eq!(
+            std::fs::read(replacement.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("codex", "swap")
+        );
+        assert!(aside.is_dir());
+    }
+
+    #[test]
+    fn failed_home_removal_restores_its_owner_marker() {
+        let state = crate::testenv::IsolatedState::new();
+        let (home_path, identity) =
+            create_managed_home_with_identity("codex", "restore-marker").unwrap();
+        let anchor = state.state_home().join("thegn");
+        let parent = crate::fsperm::ensure_private_dir_beneath(
+            &anchor,
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let home = parent
+            .open_child_nofollow(&home_component("restore-marker"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(home.identity_handle().unwrap(), identity);
+
+        home.remove_file(OWNER_MANIFEST).unwrap();
+        std::fs::write(home_path.join("new-entry"), b"kept").unwrap();
+        restore_owner_manifest(&home, "codex", "restore-marker", &identity).unwrap();
+
+        assert!(home.entry_exists_nofollow(OWNER_MANIFEST).unwrap());
+        assert_eq!(std::fs::read(home_path.join("new-entry")).unwrap(), b"kept");
     }
 
     #[test]

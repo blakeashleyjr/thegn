@@ -6319,11 +6319,12 @@ fn sync_tests_for_worktree(
     worktree: &std::path::Path,
     cfg: &thegn_core::config::Config,
     detect: bool,
+    retry_dropped: bool,
     cache_load: &mut run_test_cache::TestCacheLoad,
     wiring: TestCacheWiring<'_>,
 ) {
     let key = worktree.to_string_lossy();
-    if cache_load.begin_sync(&key) {
+    if cache_load.begin_sync(&key, retry_dropped) {
         run_test_cache::spawn_test_cache_load(cache_load, &key, wiring.tx, wiring.waker);
     }
     if detect && ui.tests.task.is_none() {
@@ -11985,22 +11986,31 @@ async fn event_loop<T: Terminal>(
                             &dir,
                             provider_info.login_argv,
                         );
-                        let queued = panes.table.get_mut(&pane).is_some_and(|target| {
-                            target.write_input(login_line.as_bytes()).is_ok()
-                        });
-                        model.status = match run_pending_db::account_add_drain_status(
-                            panes.table.contains_key(&pane),
-                            queued,
-                        ) {
-                            run_pending_db::AccountAddDrainStatus::LoginQueued => {
-                                format!("Logging into {provider}:{name} — finish in the terminal")
+                        model.status = if let Some(login_line) = login_line {
+                            let queued = panes
+                                .table
+                                .get_mut(&pane)
+                                .is_some_and(|target| {
+                                    target.write_input(login_line.as_bytes()).is_ok()
+                                });
+                            match run_pending_db::account_add_drain_status(
+                                panes.table.contains_key(&pane),
+                                queued,
+                            ) {
+                                run_pending_db::AccountAddDrainStatus::LoginQueued => {
+                                    format!("Logging into {provider}:{name} — finish in the terminal")
+                                }
+                                run_pending_db::AccountAddDrainStatus::PaneNotReading => {
+                                    "pane isn't reading input — command dropped".into()
+                                }
+                                run_pending_db::AccountAddDrainStatus::PaneClosed => {
+                                    run_pending_db::account_gone_pane_status(&provider, &name)
+                                }
                             }
-                            run_pending_db::AccountAddDrainStatus::PaneNotReading => {
-                                "pane isn't reading input — command dropped".into()
-                            }
-                            run_pending_db::AccountAddDrainStatus::PaneClosed => {
-                                run_pending_db::account_gone_pane_status(&provider, &name)
-                            }
+                        } else {
+                            format!(
+                                "Account {provider}:{name} added; auto-login skipped because its path contains terminal control bytes"
+                            )
                         };
                         dirty = true;
                     }
@@ -12262,6 +12272,7 @@ async fn event_loop<T: Terminal>(
                         panel_ui.tests.merge_discovered(&d.nodes);
                         panel_ui.tests.summary.error = None;
                     }
+                    test_cache_load.mark_live_update(&d.worktree);
                     persist_tests_for_worktree(&panel_ui, &d.worktree);
                     dirty = true;
                 }
@@ -12633,6 +12644,7 @@ async fn event_loop<T: Terminal>(
                 run_test_cache::OutcomeDisposition::Apply => {
                     panel_ui.tests.last_output =
                         Some((outcome.worktree.clone(), outcome.stdout_stderr.clone()));
+                    test_cache_load.mark_live_update(&outcome.worktree);
                     panel_ui.tests.running = false;
                     panel_ui.tests.summary.running = false;
                     panel_ui.tests.task = Some(outcome.task.clone());
@@ -20379,6 +20391,7 @@ async fn event_loop<T: Terminal>(
                                         &wt,
                                         keymap.config(),
                                         true,
+                                        true,
                                         &mut test_cache_load,
                                         TestCacheWiring {
                                             tx: &test_cache_tx,
@@ -25462,6 +25475,7 @@ async fn event_loop<T: Terminal>(
                                     &wt,
                                     keymap.config(),
                                     true,
+                                    true,
                                     &mut test_cache_load,
                                     TestCacheWiring {
                                         tx: &test_cache_tx,
@@ -26697,6 +26711,7 @@ async fn event_loop<T: Terminal>(
                                 &wt,
                                 keymap.config(),
                                 true,
+                                false,
                                 &mut test_cache_load,
                                 TestCacheWiring {
                                     tx: &test_cache_tx,
@@ -26735,6 +26750,7 @@ async fn event_loop<T: Terminal>(
                                 &wt,
                                 keymap.config(),
                                 true,
+                                false,
                                 &mut test_cache_load,
                                 TestCacheWiring {
                                     tx: &test_cache_tx,

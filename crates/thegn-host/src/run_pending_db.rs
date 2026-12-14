@@ -191,8 +191,11 @@ pub(crate) fn account_gone_pane_status(provider: &str, name: &str) -> String {
 /// The line typed into the focused pane to log a freshly added account in.
 /// The credential dir comes from `$XDG_STATE_HOME`/`$HOME` and may hold spaces
 /// or shell metacharacters, so every word is shell-quoted.
-pub(crate) fn account_login_line(home_env: &str, dir: &str, login_argv: &[&str]) -> String {
-    format!(
+pub(crate) fn account_login_line(home_env: &str, dir: &str, login_argv: &[&str]) -> Option<String> {
+    if dir.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!(
         "{home_env}={} {}\n",
         thegn_core::util::sh_quote(dir),
         login_argv
@@ -200,7 +203,7 @@ pub(crate) fn account_login_line(home_env: &str, dir: &str, login_argv: &[&str])
             .map(|arg| thegn_core::util::sh_quote(arg))
             .collect::<Vec<_>>()
             .join(" ")
-    )
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,8 +622,10 @@ fn add_account(db: &thegn_core::db::Db, provider: &str) -> anyhow::Result<(Strin
         if taken.contains(&name) {
             continue;
         }
-        let dir = match thegn_core::account::create_managed_home(provider, &name) {
-            Ok(dir) => dir,
+        let (dir, identity) = match thegn_core::account::create_managed_home_with_identity(
+            provider, &name,
+        ) {
+            Ok(created) => created,
             Err(thegn_core::account::AccountHomeError::HomeExists { .. }) => continue,
             Err(error) => return Err(error.into()),
         };
@@ -631,7 +636,9 @@ fn add_account(db: &thegn_core::db::Db, provider: &str) -> anyhow::Result<(Strin
             // Without a row the fresh home would read as a forgotten one and
             // burn this name for every later add; release it while it still
             // holds only the owner marker.
-            if let Err(cleanup) = thegn_core::account::discard_created_home(provider, &name) {
+            if let Err(cleanup) =
+                thegn_core::account::discard_created_home(provider, &name, &identity)
+            {
                 tracing::warn!(target: "thegn::db", %cleanup, %provider, %name, "unregistered account home cleanup failed");
             }
             return Err(error);
@@ -872,15 +879,29 @@ mod tests {
                 "/home/John Smith/.local/state/thegn/accounts/claude/acct1",
                 &["claude", "/login"],
             ),
-            "CLAUDE_CONFIG_DIR='/home/John Smith/.local/state/thegn/accounts/claude/acct1' claude /login\n"
+            Some(
+                concat!(
+                    "CLAUDE_CONFIG_DIR='/home/John Smith/.local/state/thegn/accounts/claude/acct1' ",
+                    "claude /login\n"
+                )
+                .into()
+            )
         );
         assert_eq!(
             account_login_line("CODEX_HOME", "/s/it's;$(x)", &["codex", "login"]),
-            "CODEX_HOME='/s/it'\\''s;$(x)' codex login\n"
+            Some("CODEX_HOME='/s/it'\\''s;$(x)' codex login\n".into())
         );
         assert_eq!(
             account_login_line("CODEX_HOME", "/state/acct1", &["codex", "login"]),
-            "CODEX_HOME=/state/acct1 codex login\n"
+            Some("CODEX_HOME=/state/acct1 codex login\n".into())
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state/has\tcontrol", &["codex", "login"]),
+            None
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state/has\rcontrol", &["codex", "login"]),
+            None
         );
     }
 

@@ -481,9 +481,9 @@ fn test_cache_load_fence_rejects_old_switches_and_preserves_pending_sync() {
     assert!(fence.accept("/wt/a", a_last, "/wt/a", &mut ui, Loaded(None)));
 
     let late = fence.begin_switch("/wt/a");
-    assert!(!fence.begin_sync("/wt/a"));
+    assert!(!fence.begin_sync("/wt/a", true));
     assert!(fence.accept("/wt/a", late, "/wt/a", &mut ui, Loaded(None)));
-    assert!(!fence.begin_sync("/wt/a"));
+    assert!(!fence.begin_sync("/wt/a", true));
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn dropped_test_cache_load_is_retried_by_the_next_sync() {
     ));
     assert!(!fence.is_pending("/wt/a"), "a dropped load stops deferring");
     assert!(
-        fence.begin_sync("/wt/a"),
+        fence.begin_sync("/wt/a", true),
         "Tests entry retries the dropped load"
     );
 
@@ -516,9 +516,74 @@ fn dropped_test_cache_load_is_retried_by_the_next_sync() {
         TestCacheLoadResult::Loaded(None)
     ));
     assert!(
-        !fence.begin_sync("/wt/a"),
+        !fence.begin_sync("/wt/a", true),
         "a completed load is not re-read"
     );
+}
+
+#[test]
+fn explicit_test_actions_do_not_retry_a_dropped_cache_read() {
+    use super::run_test_cache::TestCacheLoadResult::Dropped;
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+    ui.tests.task = Some(crate::panel::TestTask::new("tests", "cargo test", "cargo-test"));
+
+    for _ in 0..2 {
+        let dropped = fence.begin_switch("/wt/a");
+        assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
+        assert!(!fence.begin_sync("/wt/a", false));
+        assert!(!fence.is_pending("/wt/a"));
+        assert!(ui.tests.task.is_some(), "known task remains available to run");
+    }
+}
+
+#[test]
+fn cache_retry_preserves_discovery_applied_after_a_dropped_read() {
+    use super::run_test_cache::TestCacheLoadResult::{Dropped, Loaded};
+    use crate::testkit::model::{TestNode, TestNodeKind, TestState};
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+    let dropped = fence.begin_switch("/wt/a");
+    assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
+
+    let live = TestNode {
+        id: "live::case".into(),
+        label: "live case".into(),
+        depth: 0,
+        kind: TestNodeKind::Test,
+        state: TestState::Unknown,
+        location: None,
+        message: None,
+        placeholder: false,
+    };
+    ui.tests.merge_discovered(std::slice::from_ref(&live));
+    fence.mark_live_update("/wt/a");
+    assert!(fence.begin_sync("/wt/a", true));
+    let retry = fence.begin_switch("/wt/a");
+    let stale = crate::panel::TestCache {
+        nodes: vec![TestNode {
+            id: "stale::case".into(),
+            label: "stale case".into(),
+            depth: 0,
+            kind: TestNodeKind::Test,
+            state: TestState::Pass,
+            location: None,
+            message: None,
+            placeholder: false,
+        }],
+        ..Default::default()
+    };
+    assert!(fence.accept(
+        "/wt/a",
+        retry,
+        "/wt/a",
+        &mut ui,
+        Loaded(Some(Box::new(stale)))
+    ));
+    assert!(ui.tests.nodes.iter().any(|node| node.id == "live::case"));
+    assert!(!ui.tests.nodes.iter().any(|node| node.id == "stale::case"));
 }
 
 #[test]
@@ -2945,7 +3010,8 @@ fn drain_drag_keeps_only_the_latest_position() {
 
 #[test]
 fn drain_drag_empty_queue_returns_first() {
-    let (last, leftover, crossed_slop) = drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
     assert_eq!((last.x, last.y), (3, 4));
     assert!(leftover.is_none());
     assert!(!crossed_slop, "the press position stays within slop");

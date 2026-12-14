@@ -20,10 +20,18 @@ pub(crate) struct TestCacheLoad {
     seq: u64,
     pending: Option<(String, u64)>,
     loaded_for: Option<String>,
+    dropped_for: Option<String>,
+    live_update_for: Option<String>,
 }
 
 impl TestCacheLoad {
     pub(crate) fn begin_switch(&mut self, worktree: &str) -> u64 {
+        if self.live_update_for.as_deref().is_some_and(|live| live != worktree) {
+            self.live_update_for = None;
+        }
+        if self.dropped_for.as_deref().is_some_and(|dropped| dropped != worktree) {
+            self.dropped_for = None;
+        }
         self.seq = self.seq.wrapping_add(1);
         self.pending = Some((worktree.to_owned(), self.seq));
         self.loaded_for = None;
@@ -51,22 +59,38 @@ impl TestCacheLoad {
             return false;
         }
         self.pending = None;
-        // A dropped read leaves `loaded_for` unset so the next `begin_sync`
-        // (Tests entry or run start) retries instead of trusting an empty cache.
-        if let TestCacheLoadResult::Loaded(cache) = result {
-            self.loaded_for = Some(worktree.to_owned());
-            if let Some(cache) = cache {
-                ui.tests.apply_cache(*cache);
+        match result {
+            TestCacheLoadResult::Dropped => self.dropped_for = Some(worktree.to_owned()),
+            TestCacheLoadResult::Loaded(cache) => {
+                self.loaded_for = Some(worktree.to_owned());
+                self.dropped_for = None;
+                // Live discovery after a dropped read is newer than this
+                // SQLite snapshot and must survive a later successful retry.
+                if self.live_update_for.as_deref() != Some(worktree)
+                    && let Some(cache) = cache
+                {
+                    ui.tests.apply_cache(*cache);
+                }
             }
         }
         true
     }
 
-    /// Claim the async path used by Tests entry and explicit run start.
-    /// A previously applied cache is already at least as current as SQLite.
-    pub(crate) fn begin_sync(&mut self, worktree: &str) -> bool {
+    pub(crate) fn mark_live_update(&mut self, worktree: &str) {
+        self.live_update_for = Some(worktree.to_owned());
+    }
+
+    /// Claim a cache read, optionally retrying a read previously dropped by the
+    /// best-effort database queue. A previously applied cache is current enough.
+    pub(crate) fn begin_sync(&mut self, worktree: &str, retry_dropped: bool) -> bool {
         if self.is_pending(worktree) {
             return false;
+        }
+        if self.dropped_for.as_deref() == Some(worktree) && !retry_dropped {
+            return false;
+        }
+        if retry_dropped {
+            self.dropped_for = None;
         }
         self.pending = None;
         self.loaded_for.as_deref() != Some(worktree)
