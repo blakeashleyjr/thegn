@@ -1278,7 +1278,7 @@ const CONVERSATION_QUERY: &str = "query($owner:String!,$name:String!,$number:Int
 repository(owner:$owner,name:$name){pullRequest(number:$number){\
 comments(first:100){nodes{author{login} body createdAt}}\
 reviews(first:100){nodes{author{login} state body submittedAt}}\
-reviewThreads(first:100){nodes{id isResolved path line \
+reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved path line \
 comments(first:50){nodes{author{login} body createdAt diffHunk}}}}}}}";
 
 /// Fetch the deep conversation feed (comments + reviews + review threads) in one

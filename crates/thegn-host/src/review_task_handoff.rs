@@ -425,6 +425,9 @@ fn finish_resolved(
         dispatch_id: task.id,
         source_key: task.source_key.clone(),
         source_revision: task.source_revision.clone(),
+        // Keep the active revision: a refresh fetched before this provider
+        // call still shows the thread unresolved and must not read as a reopen.
+        resolved_revision: None,
         forge: task
             .issue_id
             .strip_prefix("pr:")

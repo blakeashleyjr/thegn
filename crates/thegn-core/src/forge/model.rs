@@ -695,6 +695,10 @@ pub struct PrConversation {
     pub reviews: Vec<PrReview>,
     #[serde(default)]
     pub threads: Vec<ReviewThread>,
+    /// The provider reported that `threads` holds every review thread (no
+    /// further page). False when unknown, so absence proves nothing.
+    #[serde(default)]
+    pub threads_complete: bool,
 }
 
 /// A parsed unified diff for the Files tab.
@@ -925,10 +929,16 @@ pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
         .iter()
         .map(thread_from_node)
         .collect();
+    // Only an explicit `hasNextPage: false` proves the list is whole.
+    let threads_complete = pr
+        .pointer("/reviewThreads/pageInfo/hasNextPage")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
     PrConversation {
         comments,
         reviews,
         threads,
+        threads_complete,
     }
 }
 
@@ -1489,6 +1499,19 @@ mod tests {
             spawn_err(Error::from(ErrorKind::PermissionDenied)),
             GhError::Other(_)
         ));
+    }
+
+    #[test]
+    fn parse_conversation_marks_threads_complete_only_without_a_next_page() {
+        let page = |has_next: serde_json::Value| serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":has_next},"nodes":[]}});
+        assert!(parse_conversation(&page(serde_json::json!(false))).threads_complete);
+        assert!(!parse_conversation(&page(serde_json::json!(true))).threads_complete);
+        // A payload without pageInfo (an older query or another provider)
+        // proves nothing about absent threads.
+        assert!(
+            !parse_conversation(&serde_json::json!({"reviewThreads":{"nodes":[]}}))
+                .threads_complete
+        );
     }
 
     #[test]

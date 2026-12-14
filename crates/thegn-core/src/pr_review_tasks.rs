@@ -18,6 +18,9 @@ pub const MAX_REVIEW_TASK_PROMPT_CHARS: usize = 48 * 1024;
 pub const MAX_REVIEW_EVENT_FIELD_CHARS: usize = 8 * 1024;
 const MAX_IDENTITY_FIELD_CHARS: usize = 2 * 1024;
 const MAX_REVISION_COMMENTS: usize = 64;
+const THREAD_SOURCE_KIND: &str = "review_thread";
+/// Every [`thread_source_key`] starts with this; the decision key does not.
+const THREAD_SOURCE_PREFIX: &str = "review_thread:";
 
 /// Stable, non-snapshot facts for one explicitly watched pull request.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +40,9 @@ pub struct PrReviewTaskContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingReviewTask {
     pub id: i64,
+    /// The `pr:<forge>:<repository>#<number>` owner of the row, so a complete
+    /// snapshot can find this PR's tasks whose thread is no longer reported.
+    pub issue_id: String,
     pub source_key: String,
     pub source_revision: String,
     pub content_revision: String,
@@ -49,6 +55,7 @@ impl From<&ReviewTaskRecord> for ExistingReviewTask {
     fn from(row: &ReviewTaskRecord) -> Self {
         Self {
             id: row.id,
+            issue_id: row.issue_id.clone(),
             source_key: row.source_key.clone(),
             source_revision: row.source_revision.clone(),
             content_revision: row.content_revision.clone(),
@@ -102,7 +109,15 @@ pub struct ReviewTaskUpsert {
 pub struct ReviewTaskResolution {
     pub dispatch_id: i64,
     pub source_key: String,
+    /// The active revision this transition applies to (the conditional guard).
     pub source_revision: String,
+    /// The revision stored on the Done row, when it differs from the active
+    /// one. A resolution observed in a snapshot records the resolved thread's
+    /// revision, so a later un-resolve with no new comment and the same head
+    /// still differs from the stored revision and requeues the task. `None`
+    /// keeps the active revision (the handoff's own resolve), so a stale
+    /// pre-resolve snapshot is not mistaken for a reopen.
+    pub resolved_revision: Option<String>,
     pub forge: String,
     pub repository: String,
     pub pr_number: u64,
@@ -113,10 +128,23 @@ pub struct ReviewTaskResolution {
     pub worktree_path: String,
 }
 
+/// Drop a pending snapshot that the provider no longer reports: the source
+/// returned to the active revision while the task was running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewTaskPendingClear {
+    pub dispatch_id: i64,
+    pub source_key: String,
+    /// The active revision, which the current snapshot matches again.
+    pub source_revision: String,
+    /// The stale pending revision to discard.
+    pub pending_source_revision: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewTaskPlan {
     pub upserts: Vec<ReviewTaskUpsert>,
     pub resolutions: Vec<ReviewTaskResolution>,
+    pub pending_clears: Vec<ReviewTaskPendingClear>,
 }
 
 struct TaskDerivation<'a> {
@@ -147,6 +175,7 @@ pub fn reconcile_review_tasks(
 
     let mut plan = ReviewTaskPlan::default();
     let mut has_unresolved_thread = false;
+    let mut seen_thread_keys = Vec::with_capacity(snapshot.conversation.threads.len());
     for thread in &snapshot.conversation.threads {
         if thread.id.trim().is_empty() {
             // An opaque provider id is mandatory. Never guess identity from an
@@ -154,29 +183,49 @@ pub fn reconcile_review_tasks(
             continue;
         }
         let source_key = thread_source_key(&context, snapshot.pr_number, &thread.id);
+        seen_thread_keys.push(source_key.clone());
         let prior = existing.iter().find(|task| task.source_key == source_key);
         if thread.resolved {
             if let Some(task) = prior.filter(|task| task.status != AgentDispatchStatus::Done) {
-                plan.resolutions.push(resolution(
+                let mut transition = resolution(
                     task,
                     snapshot,
                     &context,
                     &thread.id,
                     &thread.path,
                     thread.line,
-                ));
+                );
+                // The resolved thread hashes differently from the unresolved
+                // one, so a later reopen is a new revision.
+                transition.resolved_revision = Some(thread_revision(snapshot, thread));
+                plan.resolutions.push(transition);
             }
             continue;
         }
         has_unresolved_thread = true;
         let source_revision = thread_revision(snapshot, thread);
         let content_revision = thread_content_revision(thread);
+        if let Some(task) = prior
+            .filter(|task| is_active_run(task.status) && task.source_revision == source_revision)
+            && let Some(stale) = task
+                .pending_source_revision
+                .as_deref()
+                .filter(|pending| *pending != source_revision)
+        {
+            // The source went back to the revision the run is working on, so
+            // the pending snapshot is stale and must not be promoted later.
+            plan.pending_clears.push(ReviewTaskPendingClear {
+                dispatch_id: task.id,
+                source_key: task.source_key.clone(),
+                source_revision: task.source_revision.clone(),
+                pending_source_revision: stale.to_string(),
+            });
+            continue;
+        }
         if prior.is_some_and(|task| {
             task.source_revision == source_revision
-                || (matches!(
-                    task.status,
-                    AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
-                ) && task.pending_source_revision.as_deref() == Some(source_revision.as_str()))
+                || (is_active_run(task.status)
+                    && task.pending_source_revision.as_deref() == Some(source_revision.as_str()))
         }) {
             continue;
         }
@@ -198,6 +247,30 @@ pub fn reconcile_review_tasks(
         )?);
     }
 
+    if snapshot.conversation.threads_complete {
+        // Absence from a complete thread list means the provider no longer
+        // has the thread (deleted, or dropped by a force-push). A truncated
+        // or legacy snapshot proves nothing, so its absences are ignored.
+        let issue_id = review_issue_id(&context, snapshot.pr_number);
+        for task in existing.iter().filter(|task| {
+            task.status != AgentDispatchStatus::Done
+                && task.issue_id == issue_id
+                && task.source_key.starts_with(THREAD_SOURCE_PREFIX)
+                && !seen_thread_keys.contains(&task.source_key)
+        }) {
+            let mut transition = resolution(
+                task,
+                snapshot,
+                &context,
+                "thread no longer reported",
+                "",
+                None,
+            );
+            transition.resolved_revision = Some(absent_revision(&task.source_revision));
+            plan.resolutions.push(transition);
+        }
+    }
+
     let decision_key = decision_source_key(&context, snapshot.pr_number);
     let prior_decision = existing.iter().find(|task| task.source_key == decision_key);
     // A PR-level requested-change body is a fallback only when the provider
@@ -210,10 +283,8 @@ pub fn reconcile_review_tasks(
         let content_revision = decision_content_revision(review);
         if prior_decision.is_none_or(|task| {
             task.source_revision != source_revision
-                && !(matches!(
-                    task.status,
-                    AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
-                ) && task.pending_source_revision.as_deref() == Some(source_revision.as_str()))
+                && !(is_active_run(task.status)
+                    && task.pending_source_revision.as_deref() == Some(source_revision.as_str()))
         }) {
             let feedback = decision_feedback(snapshot, review);
             plan.upserts.push(build_upsert(
@@ -245,6 +316,32 @@ pub fn reconcile_review_tasks(
         ));
     }
     Ok(plan)
+}
+
+fn is_active_run(status: AgentDispatchStatus) -> bool {
+    matches!(
+        status,
+        AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+    )
+}
+
+/// The durable owner id shared by every review task of one pull request.
+fn review_issue_id(context: &PrReviewTaskContext<'_>, pr_number: u64) -> String {
+    format!(
+        "pr:{}:{}#{}",
+        clean_bounded(context.forge, 128),
+        clean_bounded(context.repository, 512),
+        pr_number
+    )
+}
+
+/// The revision stored when a thread disappears from a complete snapshot. It
+/// differs from every thread revision, so the thread reappearing re-tasks it.
+fn absent_revision(active: &str) -> String {
+    let mut canonical = String::new();
+    push_canonical(&mut canonical, "kind", "review_thread_absent", 32);
+    push_canonical(&mut canonical, "active", active, MAX_IDENTITY_FIELD_CHARS);
+    digest(&canonical)
 }
 
 fn build_upsert(
@@ -295,12 +392,7 @@ fn build_upsert(
     };
     Ok(ReviewTaskUpsert {
         existing_id: derived.prior.map(|task| task.id),
-        issue_id: format!(
-            "pr:{}:{}#{}",
-            clean_bounded(context.forge, 128),
-            clean_bounded(context.repository, 512),
-            snapshot.pr_number
-        ),
+        issue_id: review_issue_id(context, snapshot.pr_number),
         worktree_path: clean(context.worktree_path),
         role: clean(context.role),
         status,
@@ -325,6 +417,7 @@ fn resolution(
         dispatch_id: task.id,
         source_key: task.source_key.clone(),
         source_revision: task.source_revision.clone(),
+        resolved_revision: None,
         forge: clean_bounded(context.forge, MAX_REVIEW_EVENT_FIELD_CHARS),
         repository: clean_bounded(context.repository, MAX_REVIEW_EVENT_FIELD_CHARS),
         pr_number: snapshot.pr_number,
@@ -341,7 +434,7 @@ pub fn thread_source_key(
     pr_number: u64,
     thread_id: &str,
 ) -> String {
-    source_key("review_thread", context, pr_number, thread_id)
+    source_key(THREAD_SOURCE_KIND, context, pr_number, thread_id)
 }
 
 pub fn decision_source_key(context: &PrReviewTaskContext<'_>, pr_number: u64) -> String {
@@ -424,7 +517,11 @@ fn thread_revision_prefix(thread: &ReviewThread) -> String {
         &thread.comments.len().to_string(),
         32,
     );
-    for comment in thread.comments.iter().take(MAX_REVISION_COMMENTS) {
+    // The newest comments carry the feedback that matters, so a long thread
+    // hashes its tail: an edit or a delete-plus-add past the first window still
+    // revises the task. A thread within the window hashes exactly as before.
+    let skip = thread.comments.len().saturating_sub(MAX_REVISION_COMMENTS);
+    for comment in thread.comments.iter().skip(skip) {
         push_comment(&mut canonical, comment);
     }
     digest(&canonical)
@@ -596,6 +693,7 @@ mod tests {
     fn existing(upsert: &ReviewTaskUpsert, status: AgentDispatchStatus) -> ExistingReviewTask {
         ExistingReviewTask {
             id: 7,
+            issue_id: upsert.issue_id.clone(),
             source_key: upsert.source_key.clone(),
             source_revision: upsert.source_revision.clone(),
             content_revision: upsert.content_revision.clone(),
@@ -647,6 +745,7 @@ mod tests {
             context(),
             &[ExistingReviewTask {
                 id: 7,
+                issue_id: first.upserts[0].issue_id.clone(),
                 source_key: first.upserts[0].source_key.clone(),
                 source_revision: first.upserts[0].source_revision.clone(),
                 content_revision: first.upserts[0].content_revision.clone(),
@@ -662,6 +761,7 @@ mod tests {
             context(),
             &[ExistingReviewTask {
                 id: 7,
+                issue_id: first.upserts[0].issue_id.clone(),
                 source_key: pending.upserts[0].source_key.clone(),
                 source_revision: first.upserts[0].source_revision.clone(),
                 content_revision: first.upserts[0].content_revision.clone(),
@@ -700,6 +800,136 @@ mod tests {
         assert!(plan.upserts.is_empty());
         assert_eq!(plan.resolutions.len(), 1);
         assert_eq!(plan.resolutions[0].dispatch_id, 7);
+    }
+
+    #[test]
+    fn reopened_thread_after_observed_resolution_is_requeued() {
+        let open = snapshot(thread(false, "fix"));
+        let first = reconcile_review_tasks(&open, context(), &[]).unwrap();
+        let queued = existing(&first.upserts[0], AgentDispatchStatus::Queued);
+        let resolved =
+            reconcile_review_tasks(&snapshot(thread(true, "fix")), context(), &[queued]).unwrap();
+        let transition = &resolved.resolutions[0];
+        let stored = transition
+            .resolved_revision
+            .clone()
+            .expect("an observed resolution stores the resolved revision");
+        assert_ne!(stored, first.upserts[0].source_revision);
+
+        // Un-resolved with no new comment and the same head.
+        let mut done = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        done.source_revision = stored;
+        let reopened = reconcile_review_tasks(&open, context(), &[done]).unwrap();
+        assert_eq!(reopened.upserts.len(), 1);
+        assert_eq!(reopened.upserts[0].existing_id, Some(7));
+        assert_eq!(reopened.upserts[0].status, AgentDispatchStatus::Queued);
+    }
+
+    #[test]
+    fn stale_snapshot_after_the_handoffs_own_resolve_is_not_a_reopen() {
+        // The handoff resolves with `resolved_revision: None`, keeping the
+        // active revision; a refresh fetched before its provider call still
+        // shows the thread unresolved and must not requeue the Done task.
+        let open = snapshot(thread(false, "fix"));
+        let first = reconcile_review_tasks(&open, context(), &[]).unwrap();
+        let done = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        let plan = reconcile_review_tasks(&open, context(), &[done]).unwrap();
+        assert!(plan.upserts.is_empty());
+    }
+
+    #[test]
+    fn snapshot_back_at_the_active_revision_clears_a_stale_pending_one() {
+        let at_r1 = snapshot(thread(false, "fix"));
+        let first = reconcile_review_tasks(&at_r1, context(), &[]).unwrap();
+        let mut moved = at_r1.clone();
+        moved.head_oid = "moved-head".into();
+        let pending = reconcile_review_tasks(&moved, context(), &[]).unwrap();
+        let mut running = existing(&first.upserts[0], AgentDispatchStatus::Running);
+        running.pending_source_revision = Some(pending.upserts[0].source_revision.clone());
+        running.pending_content_revision = Some(pending.upserts[0].content_revision.clone());
+
+        let plan = reconcile_review_tasks(&at_r1, context(), &[running.clone()]).unwrap();
+        assert!(plan.upserts.is_empty());
+        assert_eq!(
+            plan.pending_clears,
+            vec![ReviewTaskPendingClear {
+                dispatch_id: 7,
+                source_key: running.source_key.clone(),
+                source_revision: first.upserts[0].source_revision.clone(),
+                pending_source_revision: pending.upserts[0].source_revision.clone(),
+            }]
+        );
+
+        // The pending snapshot still current: nothing to clear or revise.
+        let plan = reconcile_review_tasks(&moved, context(), &[running]).unwrap();
+        assert!(plan.upserts.is_empty());
+        assert!(plan.pending_clears.is_empty());
+    }
+
+    #[test]
+    fn thread_missing_from_a_complete_snapshot_resolves_its_task() {
+        let open = snapshot(thread(false, "fix"));
+        let first = reconcile_review_tasks(&open, context(), &[]).unwrap();
+        let mut other_pr = existing(&first.upserts[0], AgentDispatchStatus::Queued);
+        other_pr.id = 8;
+        other_pr.source_key = thread_source_key(&context(), 23, "PRRT_kwDOabc");
+        other_pr.issue_id = "pr:github:acme/widget#23".into();
+        let waiting = existing(&first.upserts[0], AgentDispatchStatus::WaitingHuman);
+        let roster = [waiting, other_pr];
+
+        let mut gone = open.clone();
+        gone.conversation.threads.clear();
+        // A truncated or unknown-completeness snapshot proves nothing.
+        let plan = reconcile_review_tasks(&gone, context(), &roster).unwrap();
+        assert!(plan.resolutions.is_empty());
+
+        gone.conversation.threads_complete = true;
+        let plan = reconcile_review_tasks(&gone, context(), &roster).unwrap();
+        assert_eq!(plan.resolutions.len(), 1, "only this PR's thread task");
+        assert_eq!(plan.resolutions[0].dispatch_id, 7);
+        let stored = plan.resolutions[0].resolved_revision.clone().unwrap();
+        assert_ne!(stored, first.upserts[0].source_revision);
+
+        // The thread coming back re-tasks it.
+        let mut done = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        done.source_revision = stored;
+        let back = reconcile_review_tasks(&open, context(), &[done]).unwrap();
+        assert_eq!(back.upserts.len(), 1);
+
+        // A thread still present in a complete snapshot is not resolved.
+        let mut present = open.clone();
+        present.conversation.threads_complete = true;
+        let queued = existing(&first.upserts[0], AgentDispatchStatus::Queued);
+        let plan = reconcile_review_tasks(&present, context(), &[queued]).unwrap();
+        assert!(plan.resolutions.is_empty());
+    }
+
+    #[test]
+    fn revision_tracks_edits_past_the_first_comment_window() {
+        let mut long = thread(false, "first");
+        for index in 2..=70 {
+            long.comments.push(PrComment {
+                id: format!("C{index}"),
+                author: "reviewer".into(),
+                body: format!("comment {index}"),
+                created_at: "2026-08-30T12:00:00Z".into(),
+            });
+        }
+        let before = thread_content_revision(&long);
+        let mut edited = long.clone();
+        edited.comments[65].body = "edited feedback".into();
+        assert_ne!(before, thread_content_revision(&edited));
+
+        // Delete one comment and add one past the window: same count.
+        let mut churned = long.clone();
+        churned.comments.remove(66);
+        churned.comments.push(PrComment {
+            id: "C71".into(),
+            body: "newer feedback".into(),
+            ..Default::default()
+        });
+        assert_eq!(churned.comments.len(), long.comments.len());
+        assert_ne!(before, thread_content_revision(&churned));
     }
 
     #[test]

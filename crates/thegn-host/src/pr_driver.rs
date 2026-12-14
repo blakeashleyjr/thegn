@@ -1423,6 +1423,14 @@ fn refresh_review_tasks(
             )),
         }
     }
+    for clear in plan.pending_clears {
+        if let Err(error) = db.clear_review_task_pending(&clear) {
+            out.warnings.push(format!(
+                "PR #{} stale review revision could not be cleared: {error}",
+                item.number
+            ));
+        }
+    }
     for upsert in plan.upserts {
         let revised = upsert.existing_id.is_some();
         match db.upsert_review_task(&upsert) {

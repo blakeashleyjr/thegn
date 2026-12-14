@@ -6,7 +6,9 @@
 
 use crate::db::Db;
 use crate::issue::{AgentDispatchStatus, ReviewTaskRecord};
-use crate::pr_review_tasks::{REVIEW_TASK_KIND, ReviewTaskResolution, ReviewTaskUpsert};
+use crate::pr_review_tasks::{
+    REVIEW_TASK_KIND, ReviewTaskPendingClear, ReviewTaskResolution, ReviewTaskUpsert,
+};
 use crate::util;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -177,10 +179,12 @@ impl Db {
     /// and the active revision. A refresh may write pending feedback while a
     /// handoff is doing its provider call; reject that transition unless the
     /// pending snapshot is only the same-content/head-only refresh that the
-    /// handoff is expected to verify.
+    /// handoff is expected to verify. A `resolved_revision` replaces the
+    /// stored revision so a later reopen of the same thread is new work.
     pub fn resolve_review_task(&self, transition: &ReviewTaskResolution) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, forge_action_attempts=0, \
+             source_revision=COALESCE(?6, source_revision), \
              next_forge_action_at_ms=NULL, pending_source_revision=NULL, \
              pending_content_revision=NULL, pending_prompt=NULL, \
              pending_expected_head_oid=NULL, pending_role=NULL, \
@@ -196,6 +200,31 @@ impl Db {
                 REVIEW_TASK_KIND,
                 transition.source_key,
                 transition.source_revision,
+                transition.resolved_revision,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Discard a pending snapshot that the provider no longer reports, so the
+    /// end of the active run does not promote it. Scoped by the active and the
+    /// stale pending revision: a newer pending snapshot written since the plan
+    /// was derived is kept.
+    pub fn clear_review_task_pending(&self, clear: &ReviewTaskPendingClear) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches SET pending_source_revision=NULL, \
+             pending_content_revision=NULL, pending_prompt=NULL, \
+             pending_expected_head_oid=NULL, pending_role=NULL, \
+             pending_worktree_path=NULL \
+             WHERE id=?1 AND task_kind=?2 AND source_key=?3 \
+               AND status IN ('spawning','running') \
+               AND source_revision=?4 AND pending_source_revision=?5",
+            params![
+                clear.dispatch_id,
+                REVIEW_TASK_KIND,
+                clear.source_key,
+                clear.source_revision,
+                clear.pending_source_revision,
             ],
         )?;
         Ok(changed > 0)
@@ -382,6 +411,7 @@ mod tests {
             dispatch_id: id,
             source_key: row.source_key,
             source_revision: row.source_revision,
+            resolved_revision: None,
             forge: "github".into(),
             repository: "acme/widget".into(),
             pr_number: 22,
@@ -435,6 +465,69 @@ mod tests {
     }
 
     #[test]
+    fn observed_resolution_stores_the_resolved_revision() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        let mut transition = ReviewTaskResolution {
+            dispatch_id: id,
+            source_key: row.source_key,
+            source_revision: "r1".into(),
+            resolved_revision: Some("r1-resolved".into()),
+            forge: "github".into(),
+            repository: "acme/widget".into(),
+            pr_number: 22,
+            thread_id: "thread".into(),
+            path: "src/lib.rs".into(),
+            line: Some(1),
+            head_oid: "head".into(),
+            worktree_path: "/wt/review".into(),
+        };
+        assert!(db.resolve_review_task(&transition).unwrap());
+        let done = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(done.status, AgentDispatchStatus::Done);
+        assert_eq!(done.source_revision, "r1-resolved");
+
+        // A handoff's own resolve keeps the active revision.
+        let id = db.upsert_review_task(&task("r9", "again")).unwrap();
+        transition.source_revision = "r9".into();
+        transition.resolved_revision = None;
+        assert!(db.resolve_review_task(&transition).unwrap());
+        assert_eq!(
+            db.get_review_task(id).unwrap().unwrap().source_revision,
+            "r9"
+        );
+    }
+
+    #[test]
+    fn stale_pending_revision_is_cleared_and_never_promoted() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        db.update_review_task_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        db.upsert_review_task(&task("r2", "stale")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.pending_source_revision.as_deref(), Some("r2"));
+
+        let mut clear = ReviewTaskPendingClear {
+            dispatch_id: id,
+            source_key: row.source_key,
+            source_revision: "r1".into(),
+            pending_source_revision: "r-other".into(),
+        };
+        // A pending revision other than the one the plan saw is kept.
+        assert!(!db.clear_review_task_pending(&clear).unwrap());
+        clear.pending_source_revision = "r2".into();
+        assert!(db.clear_review_task_pending(&clear).unwrap());
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert!(row.pending_source_revision.is_none());
+        assert!(row.pending_prompt.is_none());
+        assert_eq!(row.status, AgentDispatchStatus::Running);
+        assert!(!db.promote_review_task_pending(id).unwrap());
+        assert_eq!(db.get_review_task(id).unwrap().unwrap().prompt, "first");
+    }
+
+    #[test]
     fn claim_review_task_requires_the_selected_queued_revision() {
         let db = Db::open_memory().unwrap();
         let id = db.upsert_review_task(&task("r1", "first")).unwrap();
@@ -463,6 +556,7 @@ mod tests {
             dispatch_id: id,
             source_key: row.source_key.clone(),
             source_revision: row.source_revision.clone(),
+            resolved_revision: None,
             forge: "github".into(),
             repository: "acme/widget".into(),
             pr_number: 22,
@@ -491,6 +585,7 @@ mod tests {
             dispatch_id: id,
             source_key: row.source_key,
             source_revision: "r1".into(),
+            resolved_revision: None,
             forge: "github".into(),
             repository: "acme/widget".into(),
             pr_number: 22,

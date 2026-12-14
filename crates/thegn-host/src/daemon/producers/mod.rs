@@ -188,12 +188,22 @@ fn wanted_kinds(cfg: &Config) -> BTreeSet<ProducerKind> {
             None
         }
     };
-    let rules = rules(cfg, db.as_ref());
+    armed_kinds_for(cfg, db.as_ref())
+}
+
+/// Blocking: the kinds the daemon arms for `cfg` and the state `db`. The one
+/// source of arming inputs, shared with `thegn doctor` so its report matches
+/// what the daemon runs (per-repo `[autopilot]`, every push sink).
+pub(crate) fn armed_kinds_for(
+    cfg: &Config,
+    db: Option<&thegn_core::db::Db>,
+) -> BTreeSet<ProducerKind> {
+    let rules = rules(cfg, db);
     let inputs = ArmInputs {
         daemon_enabled: cfg.daemon.enabled,
         headless: cfg.daemon.headless_producers,
         rules: &rules,
-        autopilot_any: db.as_ref().is_some_and(|db| autopilot_any(cfg, db)),
+        autopilot_any: db.is_some_and(|db| autopilot_any(cfg, db)),
         pr_queue_enabled: cfg.pr_queue.enabled,
         github_mentions: cfg.notifications.github_mentions,
         push_configured: cfg.notifications.push.is_configured(),
