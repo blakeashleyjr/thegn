@@ -25,6 +25,112 @@ use sha2::{Digest, Sha256};
 pub const RESERVE_LOCK: &str = ".reserve.lock";
 pub const MACHINE0_CREATE_LOCK: &str = ".machine0-create.lock";
 pub const BAKE_NAME_PREFIX: &str = "tg-bake-";
+pub const SCOPED_RECORDS_DIR: &str = "scoped.d";
+
+/// Complete identity for a VPS or Fly registry row. The fields are private so
+/// callers cannot construct a key without passing the validation boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedKey {
+    provider: String,
+    authority: String,
+    account: String,
+    controller: String,
+    name: String,
+}
+
+impl ScopedKey {
+    pub fn new(
+        provider: &str,
+        authority: &str,
+        account: &str,
+        controller: &str,
+        name: &str,
+    ) -> Result<Self> {
+        anyhow::ensure!(!provider.is_empty(), "vps registry: empty provider kind");
+        let parsed_authority = reqwest::Url::parse(authority)
+            .map_err(|_| anyhow::anyhow!("vps registry: invalid API authority"))?;
+        anyhow::ensure!(
+            parsed_authority.username().is_empty() && parsed_authority.password().is_none(),
+            "vps registry: API authority must not contain credentials"
+        );
+        let authority = crate::provider::authority_key(authority)?;
+        anyhow::ensure!(
+            !account.is_empty(),
+            "vps registry: empty account fingerprint"
+        );
+        anyhow::ensure!(!controller.is_empty(), "vps registry: empty controller id");
+        checked_name(name)?;
+        Ok(Self {
+            provider: provider.to_owned(),
+            authority,
+            account: account.to_owned(),
+            controller: controller.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Scoped identity paired with the existing lifecycle payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedRecord {
+    pub key: ScopedKey,
+    pub record: VpsRecord,
+}
+
+/// Fresh provider evidence used to bind a legacy row to its full destination
+/// scope and immutable provider resource ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMigrationProof {
+    pub key: ScopedKey,
+    pub snapshot: VpsRecord,
+    pub resource_id: String,
+}
+
+impl ScopedRecord {
+    pub fn new(key: ScopedKey, record: VpsRecord) -> Result<Self> {
+        anyhow::ensure!(
+            record.name == key.name,
+            "vps registry: scoped key name mismatch"
+        );
+        anyhow::ensure!(
+            record.provider == key.provider,
+            "vps registry: scoped provider mismatch"
+        );
+        anyhow::ensure!(
+            record.account == key.account,
+            "vps registry: scoped account mismatch"
+        );
+        Ok(Self { key, record })
+    }
+}
+
+fn validate_scoped_record(row: &ScopedRecord) -> Result<()> {
+    let key = ScopedKey::new(
+        &row.key.provider,
+        &row.key.authority,
+        &row.key.account,
+        &row.key.controller,
+        &row.key.name,
+    )?;
+    anyhow::ensure!(key == row.key, "vps registry: malformed scoped identity");
+    anyhow::ensure!(
+        row.record.name == key.name,
+        "vps registry: scoped key name mismatch"
+    );
+    anyhow::ensure!(
+        row.record.provider == key.provider,
+        "vps registry: scoped provider mismatch"
+    );
+    anyhow::ensure!(
+        row.record.account == key.account,
+        "vps registry: scoped account mismatch"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Default)]
 pub struct LedgerView {
@@ -374,6 +480,338 @@ fn lock_ledger(root: &thegn_core::fsperm::PrivateDir) -> Result<std::fs::File> {
         .context("vps registry: open the ledger lock")?;
     lock.lock().context("vps registry: take the ledger lock")?;
     Ok(lock)
+}
+
+fn scoped_path(key: &ScopedKey) -> Result<String> {
+    let encoded = serde_json::to_vec(key)?;
+    let digest = Sha256::digest(encoded);
+    let file = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!("{file}.json"))
+}
+
+fn open_scoped_dir(
+    root: &thegn_core::fsperm::PrivateDir,
+    create: bool,
+) -> Result<Option<thegn_core::fsperm::PrivateDir>> {
+    if create {
+        return root
+            .ensure_private_child_dir(SCOPED_RECORDS_DIR)
+            .map(Some)
+            .context("vps registry: scoped records directory is not private");
+    }
+    root.open_child_nofollow(SCOPED_RECORDS_DIR)
+        .map_err(anyhow::Error::from)
+        .and_then(|directory| {
+            if directory.is_none() && root.entry_exists_nofollow(SCOPED_RECORDS_DIR)? {
+                anyhow::bail!("vps registry: scoped records directory is not private");
+            }
+            Ok(directory)
+        })
+        .context("vps registry: scoped records directory is not private")
+}
+
+fn read_scoped_in(
+    directory: &thegn_core::fsperm::PrivateDir,
+    key: &ScopedKey,
+) -> Result<Option<ScopedRecord>> {
+    let path = scoped_path(key)?;
+    let mut file = match directory.open_regular_nofollow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("vps registry: scoped record is unreadable"),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .context("vps registry: scoped record is unreadable")?;
+    let row: ScopedRecord =
+        serde_json::from_slice(&bytes).context("vps registry: scoped record is malformed")?;
+    validate_scoped_record(&row)?;
+    anyhow::ensure!(
+        row.key == *key,
+        "vps registry: scoped record identity mismatch"
+    );
+    Ok(Some(row))
+}
+
+fn write_scoped_in(directory: &thegn_core::fsperm::PrivateDir, row: &ScopedRecord) -> Result<()> {
+    validate_scoped_record(row)?;
+    let path = scoped_path(&row.key)?;
+    let bytes = serde_json::to_vec_pretty(row)?;
+    directory
+        .write_owner_only_atomic(&path, &bytes)
+        .context("vps registry: publish scoped record")
+        .map(|_| ())
+}
+
+/// Strictly read the row for the complete provider/account/controller key.
+pub fn read_scoped_at(d: &Path, key: &ScopedKey) -> Result<Option<ScopedRecord>> {
+    let Some(root) = open_root(d, false)? else {
+        return Ok(None);
+    };
+    let _lock = lock_ledger(&root)?;
+    read_scoped_locked(&root, key)
+}
+
+fn read_scoped_locked(
+    root: &thegn_core::fsperm::PrivateDir,
+    key: &ScopedKey,
+) -> Result<Option<ScopedRecord>> {
+    let Some(directory) = open_scoped_dir(root, false)? else {
+        return Ok(None);
+    };
+    read_scoped_in(&directory, key)
+}
+
+/// Reserve a scoped row under the shared ledger lock, counting sibling
+/// controllers in the same provider authority and account.
+pub fn reserve_scoped_at(
+    d: &Path,
+    row: &ScopedRecord,
+    cap: usize,
+) -> std::result::Result<(), ReserveError> {
+    validate_scoped_record(row).map_err(ReserveError::Store)?;
+    let root = open_root(d, true)
+        .map_err(ReserveError::Store)?
+        .ok_or_else(|| ReserveError::Store(anyhow::anyhow!("registry root was not opened")))?;
+    let _lock = lock_ledger(&root).map_err(ReserveError::Store)?;
+    let directory = open_scoped_dir(&root, true)
+        .map_err(ReserveError::Store)?
+        .ok_or_else(|| ReserveError::Store(anyhow::anyhow!("scoped directory was not opened")))?;
+    if read_scoped_in(&directory, &row.key)
+        .map_err(ReserveError::Store)?
+        .is_some()
+    {
+        return Err(ReserveError::Store(anyhow::anyhow!(
+            "scoped resource name {} already has a reservation",
+            row.key.name
+        )));
+    }
+    let legacy_conflict = read_checked_in(&root, &row.key.name).map_err(ReserveError::Store)?;
+    if legacy_conflict
+        .as_ref()
+        .is_some_and(|legacy| legacy_may_match_scope(legacy, &row.key))
+    {
+        return Err(ReserveError::Store(anyhow::anyhow!(
+            "legacy resource name {} requires scoped migration before reservation",
+            row.key.name
+        )));
+    }
+    let occupied = scoped_occupied_at(&root, &directory, &row.key).map_err(ReserveError::Store)?;
+    if occupied >= cap {
+        return Err(ReserveError::AtCap { occupied, cap });
+    }
+    write_scoped_in(&directory, row).map_err(ReserveError::Store)
+}
+
+fn legacy_may_match_scope(record: &VpsRecord, key: &ScopedKey) -> bool {
+    record.provider == key.provider && (record.account.is_empty() || record.account == key.account)
+}
+
+fn scoped_occupied_at(
+    root: &thegn_core::fsperm::PrivateDir,
+    directory: &thegn_core::fsperm::PrivateDir,
+    key: &ScopedKey,
+) -> Result<usize> {
+    let mut occupied = 0;
+    for file_name in root.file_names()? {
+        if Path::new(&file_name)
+            .extension()
+            .is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
+        let Some(name) = Path::new(&file_name).file_stem() else {
+            occupied += 1;
+            continue;
+        };
+        let Some(name) = name.to_str() else {
+            occupied += 1;
+            continue;
+        };
+        // Name-keyed rows do not carry authority or controller. Matching rows
+        // and every unreadable row are therefore ambiguous members of scope.
+        let legacy = match read_checked_in(root, name) {
+            Ok(Some(record)) => legacy_may_match_scope(&record, key),
+            Ok(None) | Err(_) => true,
+        };
+        if legacy {
+            occupied += 1;
+        }
+    }
+    for file_name in directory.file_names()? {
+        if Path::new(&file_name)
+            .extension()
+            .is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
+        let Some(file_name_text) = file_name.to_str() else {
+            occupied += 1;
+            continue;
+        };
+        let mut file = match directory.open_regular_nofollow(file_name_text) {
+            Ok(file) => file,
+            Err(_) => {
+                occupied += 1;
+                continue;
+            }
+        };
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            occupied += 1;
+            continue;
+        }
+        let row = match serde_json::from_slice::<ScopedRecord>(&bytes) {
+            Ok(row) => row,
+            Err(_) => {
+                occupied += 1;
+                continue;
+            }
+        };
+        // Validate the row path against its complete key. Any row that cannot
+        // be proven outside this account/authority is conservatively counted.
+        let valid = validate_scoped_record(&row).is_ok()
+            && scoped_path(&row.key).is_ok_and(|expected| expected == file_name_text);
+        if !valid
+            || (row.key.provider == key.provider
+                && row.key.authority == key.authority
+                && row.key.account == key.account)
+        {
+            occupied += 1;
+        }
+    }
+    Ok(occupied)
+}
+
+/// Compare and update only when the complete key and expected row still match.
+pub fn compare_update_scoped_at(
+    d: &Path,
+    key: &ScopedKey,
+    expected: &ScopedRecord,
+    replacement: &ScopedRecord,
+) -> Result<bool> {
+    anyhow::ensure!(
+        expected.key == *key && replacement.key == *key,
+        "scoped key mismatch"
+    );
+    let root =
+        open_root(d, true)?.ok_or_else(|| anyhow::anyhow!("registry root was not opened"))?;
+    let _lock = lock_ledger(&root)?;
+    let directory = open_scoped_dir(&root, false)?;
+    let Some(directory) = directory else {
+        return Ok(false);
+    };
+    let Some(current) = read_scoped_in(&directory, key)? else {
+        return Ok(false);
+    };
+    if current != *expected {
+        return Ok(false);
+    }
+    write_scoped_in(&directory, replacement)?;
+    Ok(true)
+}
+
+/// Compare and remove only the exact scoped row; a mismatch leaves it intact.
+pub fn compare_remove_scoped_at(
+    d: &Path,
+    key: &ScopedKey,
+    expected: &ScopedRecord,
+) -> Result<bool> {
+    anyhow::ensure!(expected.key == *key, "scoped key mismatch");
+    let Some(root) = open_root(d, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_ledger(&root)?;
+    let Some(directory) = open_scoped_dir(&root, false)? else {
+        return Ok(false);
+    };
+    let Some(current) = read_scoped_in(&directory, key)? else {
+        return Ok(false);
+    };
+    if current != *expected {
+        return Ok(false);
+    }
+    directory.remove_file(&scoped_path(key)?)?;
+    Ok(true)
+}
+
+/// Migrate a legacy name row after revalidating the caller's fresh identity
+/// proof against the locked snapshot. Publish first so interruption can only
+/// leave duplicate occupied rows, never free capacity.
+pub fn migrate_legacy_scoped_at(
+    d: &Path,
+    key: &ScopedKey,
+    proof: &LegacyMigrationProof,
+) -> Result<ScopedRecord> {
+    migrate_legacy_scoped_with(
+        d,
+        key,
+        proof,
+        write_scoped_in,
+        |root, directory| {
+            root.sync()
+                .context("vps registry: sync scoped directory entry")?;
+            directory
+                .sync()
+                .context("vps registry: sync scoped records")
+        },
+        |root, name| {
+            root.remove_file(name)
+                .map(|_| ())
+                .context("vps registry: retire migrated legacy row")
+        },
+    )
+}
+
+fn migrate_legacy_scoped_with(
+    d: &Path,
+    key: &ScopedKey,
+    proof: &LegacyMigrationProof,
+    publish: impl FnOnce(&thegn_core::fsperm::PrivateDir, &ScopedRecord) -> Result<()>,
+    sync: impl FnOnce(&thegn_core::fsperm::PrivateDir, &thegn_core::fsperm::PrivateDir) -> Result<()>,
+    retire: impl FnOnce(&thegn_core::fsperm::PrivateDir, &str) -> Result<()>,
+) -> Result<ScopedRecord> {
+    anyhow::ensure!(proof.key == *key, "legacy proof scope mismatch");
+    anyhow::ensure!(
+        !proof.resource_id.is_empty(),
+        "legacy proof has no resource id"
+    );
+    anyhow::ensure!(
+        proof.snapshot.name == key.name,
+        "legacy proof name mismatch"
+    );
+    anyhow::ensure!(
+        proof.snapshot.provider == key.provider,
+        "legacy proof provider mismatch"
+    );
+    anyhow::ensure!(
+        proof.snapshot.account == key.account,
+        "legacy proof account mismatch"
+    );
+    let root = open_root(d, false)?.ok_or_else(|| anyhow::anyhow!("legacy registry is absent"))?;
+    let _lock = lock_ledger(&root)?;
+    let legacy = read_checked_in(&root, &key.name)?
+        .ok_or_else(|| anyhow::anyhow!("legacy row is absent"))?;
+    anyhow::ensure!(
+        legacy == proof.snapshot && legacy.instance_id == proof.resource_id,
+        "legacy row changed since identity proof was collected"
+    );
+    let directory = open_scoped_dir(&root, true)?
+        .ok_or_else(|| anyhow::anyhow!("scoped directory was not opened"))?;
+    let destination = ScopedRecord::new(key.clone(), legacy.clone())?;
+    match read_scoped_in(&directory, key)? {
+        Some(existing) if existing == destination => sync(&root, &directory)?,
+        Some(_) => anyhow::bail!("scoped migration destination conflicts with legacy row"),
+        None => {
+            publish(&directory, &destination)?;
+            sync(&root, &directory)?;
+        }
+    }
+    retire(&root, &format!("{}.json", key.name))?;
+    Ok(destination)
 }
 
 /// Write (atomically: tmp + fsync + rename) a record into `d`, under the ledger lock.
@@ -2230,5 +2668,529 @@ mod tests {
         }
         assert!(open_lock_at(&dir, MACHINE0_CREATE_LOCK).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"leave unchanged");
+    }
+
+    fn scoped_row(
+        provider: &str,
+        authority: &str,
+        account: &str,
+        controller: &str,
+        name: &str,
+    ) -> ScopedRecord {
+        let key = ScopedKey::new(provider, authority, account, controller, name).unwrap();
+        let mut record = rec(name, "creating");
+        record.provider = provider.to_owned();
+        record.account = account.to_owned();
+        ScopedRecord::new(key, record).unwrap()
+    }
+
+    fn migration_proof(key: ScopedKey, snapshot: VpsRecord) -> LegacyMigrationProof {
+        LegacyMigrationProof {
+            resource_id: snapshot.instance_id.clone(),
+            key,
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn scoped_records_separate_provider_authority_account_and_controller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let rows = [
+            scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "same"),
+            scoped_row("hetzner", "https://api.example", "acct-b", "ctl-a", "same"),
+            scoped_row("fly", "https://api.example", "acct-a", "ctl-a", "same"),
+            scoped_row(
+                "hetzner",
+                "https://other.example",
+                "acct-a",
+                "ctl-a",
+                "same",
+            ),
+            scoped_row("hetzner", "https://api.example", "acct-a", "ctl-b", "same"),
+        ];
+        for row in &rows {
+            reserve_scoped_at(dir, row, 5).unwrap();
+            assert_eq!(read_scoped_at(dir, &row.key).unwrap(), Some(row.clone()));
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.join(SCOPED_RECORDS_DIR))
+                .unwrap()
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn canonical_authorities_share_capacity_and_credentials_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let first = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "one");
+        let second = scoped_row(
+            "hetzner",
+            "https://API.EXAMPLE:443/",
+            "acct-a",
+            "ctl-b",
+            "two",
+        );
+        assert_eq!(first.key.authority, second.key.authority);
+        reserve_scoped_at(dir, &first, 1).unwrap();
+        assert!(matches!(
+            reserve_scoped_at(dir, &second, 1),
+            Err(ReserveError::AtCap {
+                occupied: 1,
+                cap: 1
+            })
+        ));
+        assert!(
+            ScopedKey::new(
+                "hetzner",
+                "https://user:secret@api.example",
+                "acct-a",
+                "ctl-a",
+                "three"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scoped_capacity_counts_sibling_controllers_and_ambiguous_legacy_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let first = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "one");
+        let sibling = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-b", "two");
+        reserve_scoped_at(dir, &first, 2).unwrap();
+        reserve_scoped_at(dir, &sibling, 2).unwrap();
+        let third = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-c", "three");
+        assert!(matches!(
+            reserve_scoped_at(dir, &third, 2),
+            Err(ReserveError::AtCap {
+                occupied: 2,
+                cap: 2
+            })
+        ));
+
+        let legacy = rec("legacy", "ready");
+        write_at(dir, &legacy).unwrap();
+        assert!(matches!(
+            reserve_scoped_at(dir, &third, 3),
+            Err(ReserveError::AtCap {
+                occupied: 3,
+                cap: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn scoped_reservation_only_conflicts_with_potentially_matching_legacy_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut other_provider = rec("new", "ready");
+        other_provider.provider = "sprites".to_owned();
+        other_provider.account = "acct-a".to_owned();
+        write_at(dir, &other_provider).unwrap();
+        let reservation = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "new");
+        reserve_scoped_at(dir, &reservation, 2).unwrap();
+
+        let other_account_dir = tmp.path().join("other-account-registry");
+        let mut other_account = rec("new", "ready");
+        other_account.account = "acct-b".to_owned();
+        write_at(&other_account_dir, &other_account).unwrap();
+        let same_name_other_account =
+            scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "new");
+        reserve_scoped_at(&other_account_dir, &same_name_other_account, 1).unwrap();
+
+        let matching = rec("matching", "ready");
+        write_at(dir, &matching).unwrap();
+        let blocked = scoped_row(
+            "hetzner",
+            "https://api.example",
+            "acct-a",
+            "ctl-a",
+            "matching",
+        );
+        assert!(matches!(
+            reserve_scoped_at(dir, &blocked, 4),
+            Err(ReserveError::Store(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_capacity_counts_non_utf8_legacy_json_names() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = open_root(dir, true).unwrap().unwrap();
+        let non_utf8_name = std::ffi::OsStr::from_bytes(b"bad-\xff.json");
+        std::fs::write(root.path().join(non_utf8_name), b"not json").unwrap();
+        let candidate = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "new");
+
+        assert!(matches!(
+            reserve_scoped_at(dir, &candidate, 1),
+            Err(ReserveError::AtCap {
+                occupied: 1,
+                cap: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn scoped_compare_update_and_remove_require_exact_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let original = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "same");
+        let sibling = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-b", "same");
+        reserve_scoped_at(dir, &original, 2).unwrap();
+        reserve_scoped_at(dir, &sibling, 2).unwrap();
+        let mut changed = original.clone();
+        changed.record.state = "ready".to_owned();
+        assert!(!compare_update_scoped_at(dir, &original.key, &changed, &changed).unwrap());
+        assert!(compare_update_scoped_at(dir, &original.key, &original, &changed).unwrap());
+        assert!(!compare_remove_scoped_at(dir, &original.key, &original).unwrap());
+        assert!(compare_remove_scoped_at(dir, &original.key, &changed).unwrap());
+        assert_eq!(read_scoped_at(dir, &original.key).unwrap(), None);
+        assert_eq!(read_scoped_at(dir, &sibling.key).unwrap(), Some(sibling));
+    }
+
+    #[test]
+    fn scoped_reader_rejects_malformed_and_mismatched_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let row = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "same");
+        let root = open_root(dir, true).unwrap().unwrap();
+        let scoped = open_scoped_dir(&root, true).unwrap().unwrap();
+        let path = scoped_path(&row.key).unwrap();
+        scoped.write_owner_only_atomic(&path, b"not json").unwrap();
+        assert!(read_scoped_at(dir, &row.key).is_err());
+        scoped.remove_file(&path).unwrap();
+        let wrong = ScopedRecord {
+            key: row.key.clone(),
+            record: rec("different", "creating"),
+        };
+        scoped
+            .write_owner_only_atomic(&path, &serde_json::to_vec(&wrong).unwrap())
+            .unwrap();
+        assert!(read_scoped_at(dir, &row.key).is_err());
+        scoped.remove_file(&path).unwrap();
+        let malformed_other = scoped_row(
+            "hetzner",
+            "https://api.example",
+            "acct-a",
+            "ctl-a",
+            "malformed-other",
+        );
+        scoped
+            .write_owner_only_atomic(&scoped_path(&malformed_other.key).unwrap(), b"not json")
+            .unwrap();
+        assert!(matches!(
+            reserve_scoped_at(dir, &row, 1),
+            Err(ReserveError::AtCap {
+                occupied: 1,
+                cap: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn scoped_directory_creation_stays_beneath_the_held_root_after_path_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("registry");
+        std::fs::create_dir(&dir).unwrap();
+        let root = open_root(&dir, false).unwrap().unwrap();
+        let moved = tmp.path().join("held-registry");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+
+        let scoped = open_scoped_dir(&root, true).unwrap().unwrap();
+        let row = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "same");
+        write_scoped_in(&scoped, &row).unwrap();
+        assert!(moved.join(SCOPED_RECORDS_DIR).is_dir());
+        assert!(!dir.join(SCOPED_RECORDS_DIR).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_directory_open_rejects_a_symlinked_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("registry");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        if let Err(error) =
+            thegn_core::fsperm::create_symlink(&outside, &dir.join(SCOPED_RECORDS_DIR), true)
+        {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) {
+                return;
+            }
+            panic!("could not create scoped-directory symlink fixture: {error}");
+        }
+        let key =
+            ScopedKey::new("hetzner", "https://api.example", "acct-a", "ctl-a", "same").unwrap();
+        assert!(read_scoped_at(&dir, &key).is_err());
+        assert!(matches!(
+            reserve_scoped_at(
+                &dir,
+                &scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "same"),
+                1
+            ),
+            Err(ReserveError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn scoped_migration_rechecks_legacy_snapshot_and_publishes_before_retirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut legacy = rec("same", "ready");
+        legacy.instance_id = "provider-resource-1".to_owned();
+        write_at(dir, &legacy).unwrap();
+        assert!(ScopedKey::new("hetzner", "https://api.example", "", "ctl-a", "same").is_err());
+
+        let mut snapshot = legacy.clone();
+        snapshot.account = "acct-a".to_owned();
+        write_at(dir, &snapshot).unwrap();
+        let key =
+            ScopedKey::new("hetzner", "https://api.example", "acct-a", "ctl-a", "same").unwrap();
+        let proof = migration_proof(key.clone(), snapshot.clone());
+        let mut stale_snapshot = snapshot.clone();
+        stale_snapshot.state = "creating".to_owned();
+        let stale = migration_proof(key.clone(), stale_snapshot);
+        assert!(migrate_legacy_scoped_at(dir, &key, &stale).is_err());
+        let missing_id = LegacyMigrationProof {
+            resource_id: String::new(),
+            ..proof.clone()
+        };
+        assert!(migrate_legacy_scoped_at(dir, &key, &missing_id).is_err());
+        let other_controller = ScopedKey::new(
+            "hetzner",
+            "https://api.example",
+            "acct-a",
+            "ctl-other",
+            "same",
+        )
+        .unwrap();
+        let wrong_controller = migration_proof(other_controller, snapshot.clone());
+        assert!(migrate_legacy_scoped_at(dir, &key, &wrong_controller).is_err());
+        let other_authority = ScopedKey::new(
+            "hetzner",
+            "https://other.example",
+            "acct-a",
+            "ctl-a",
+            "same",
+        )
+        .unwrap();
+        let wrong_authority = migration_proof(other_authority, snapshot.clone());
+        assert!(migrate_legacy_scoped_at(dir, &key, &wrong_authority).is_err());
+        let migrated = migrate_legacy_scoped_at(dir, &key, &proof).unwrap();
+        assert_eq!(read_scoped_at(dir, &key).unwrap(), Some(migrated));
+        assert!(read_checked_at(dir, "same").unwrap().is_none());
+    }
+
+    #[test]
+    fn scoped_migration_publish_failure_preserves_legacy_and_retirement_failure_keeps_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut snapshot = rec("same", "ready");
+        snapshot.account = "acct-a".to_owned();
+        snapshot.instance_id = "provider-resource-1".to_owned();
+        write_at(dir, &snapshot).unwrap();
+        let key =
+            ScopedKey::new("hetzner", "https://api.example", "acct-a", "ctl-a", "same").unwrap();
+        let proof = migration_proof(key.clone(), snapshot.clone());
+
+        let publish_error = migrate_legacy_scoped_with(
+            dir,
+            &key,
+            &proof,
+            |_, _| anyhow::bail!("injected publish failure"),
+            |_, _| Ok(()),
+            |root, name| {
+                root.remove_file(name)
+                    .map(|_| ())
+                    .context("injected test retirement")
+            },
+        );
+        assert!(publish_error.is_err());
+        assert_eq!(
+            read_checked_at(dir, "same").unwrap(),
+            Some(snapshot.clone())
+        );
+        assert_eq!(read_scoped_at(dir, &key).unwrap(), None);
+
+        let retirement_error = migrate_legacy_scoped_with(
+            dir,
+            &key,
+            &proof,
+            write_scoped_in,
+            |root, scoped| {
+                root.sync()?;
+                scoped.sync()?;
+                Ok(())
+            },
+            |_, _| anyhow::bail!("injected retirement failure"),
+        );
+        assert!(retirement_error.is_err());
+        assert_eq!(read_checked_at(dir, "same").unwrap(), Some(snapshot));
+        assert!(read_scoped_at(dir, &key).unwrap().is_some());
+    }
+
+    #[test]
+    fn scoped_migration_retry_syncs_published_destination_before_retirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut snapshot = rec("same", "ready");
+        snapshot.account = "acct-a".to_owned();
+        snapshot.instance_id = "provider-resource-1".to_owned();
+        write_at(dir, &snapshot).unwrap();
+        let key =
+            ScopedKey::new("hetzner", "https://api.example", "acct-a", "ctl-a", "same").unwrap();
+        let proof = migration_proof(key.clone(), snapshot.clone());
+        let retire = |root: &thegn_core::fsperm::PrivateDir, name: &str| {
+            root.remove_file(name)
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
+        };
+
+        let post_publish_error = migrate_legacy_scoped_with(
+            dir,
+            &key,
+            &proof,
+            |directory, row| {
+                write_scoped_in(directory, row)?;
+                anyhow::bail!("injected post-publish sync failure")
+            },
+            |_, _| anyhow::bail!("injected directory sync failure"),
+            retire,
+        );
+        assert!(post_publish_error.is_err());
+        assert!(read_scoped_at(dir, &key).unwrap().is_some());
+        assert_eq!(
+            read_checked_at(dir, "same").unwrap(),
+            Some(snapshot.clone())
+        );
+
+        let retry_sync_error = migrate_legacy_scoped_with(
+            dir,
+            &key,
+            &proof,
+            write_scoped_in,
+            |_, _| anyhow::bail!("directory sync keeps failing"),
+            retire,
+        );
+        assert!(retry_sync_error.is_err());
+        assert_eq!(
+            read_checked_at(dir, "same").unwrap(),
+            Some(snapshot.clone())
+        );
+        let third = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-b", "third");
+        assert!(matches!(
+            reserve_scoped_at(dir, &third, 2),
+            Err(ReserveError::AtCap {
+                occupied: 2,
+                cap: 2
+            })
+        ));
+
+        let migrated = migrate_legacy_scoped_with(
+            dir,
+            &key,
+            &proof,
+            write_scoped_in,
+            |root, directory| {
+                root.sync()?;
+                directory.sync()?;
+                Ok(())
+            },
+            retire,
+        )
+        .unwrap();
+        assert_eq!(read_scoped_at(dir, &key).unwrap(), Some(migrated));
+        assert!(read_checked_at(dir, "same").unwrap().is_none());
+    }
+
+    #[test]
+    fn strict_scoped_read_waits_until_migration_retires_legacy_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut snapshot = rec("same", "ready");
+        snapshot.account = "acct-a".to_owned();
+        snapshot.instance_id = "provider-resource-1".to_owned();
+        write_at(&dir, &snapshot).unwrap();
+        let key =
+            ScopedKey::new("hetzner", "https://api.example", "acct-a", "ctl-a", "same").unwrap();
+        let proof = migration_proof(key.clone(), snapshot);
+        let (published_tx, published_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let migration_dir = dir.clone();
+        let migration_key = key.clone();
+        let migration = std::thread::spawn(move || {
+            migrate_legacy_scoped_with(
+                &migration_dir,
+                &migration_key,
+                &proof,
+                |directory, row| {
+                    write_scoped_in(directory, row)?;
+                    published_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                    Ok(())
+                },
+                |root, directory| {
+                    root.sync()?;
+                    directory.sync()?;
+                    Ok(())
+                },
+                |root, name| {
+                    root.remove_file(name)
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from)
+                },
+            )
+        });
+        published_rx.recv().unwrap();
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let read_dir = dir.clone();
+        let read_key = key.clone();
+        let reader = std::thread::spawn(move || {
+            read_tx.send(read_scoped_at(&read_dir, &read_key)).unwrap();
+        });
+        assert!(
+            read_rx
+                .recv_timeout(std::time::Duration::from_millis(25))
+                .is_err()
+        );
+        resume_tx.send(()).unwrap();
+        migration.join().unwrap().unwrap();
+        assert!(read_rx.recv().unwrap().unwrap().is_some());
+        reader.join().unwrap();
+        assert!(read_checked_at(&dir, "same").unwrap().is_none());
+    }
+
+    #[test]
+    fn scoped_migration_refuses_a_conflicting_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut snapshot = rec("same", "ready");
+        snapshot.account = "acct-a".to_owned();
+        snapshot.instance_id = "provider-resource-1".to_owned();
+        write_at(dir, &snapshot).unwrap();
+        let key =
+            ScopedKey::new("hetzner", "https://api.example", "acct-a", "ctl-a", "same").unwrap();
+        let proof = migration_proof(key.clone(), snapshot.clone());
+        let mut conflicting = snapshot.clone();
+        conflicting.state = "creating".to_owned();
+        let conflict = ScopedRecord::new(key.clone(), conflicting).unwrap();
+        let root = open_root(dir, true).unwrap().unwrap();
+        let scoped = open_scoped_dir(&root, true).unwrap().unwrap();
+        write_scoped_in(&scoped, &conflict).unwrap();
+
+        assert!(migrate_legacy_scoped_at(dir, &key, &proof).is_err());
+        assert_eq!(read_checked_at(dir, "same").unwrap(), Some(snapshot));
+        assert_eq!(read_scoped_at(dir, &key).unwrap(), Some(conflict));
     }
 }
