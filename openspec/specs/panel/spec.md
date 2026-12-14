@@ -112,6 +112,9 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 ### Requirement: Cross-repo "My Work" surface
 
 The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications); selecting a row MUST jump to its linked worktree, or offer to create one from the issue when none is linked.
+When branch names provide issue evidence, the complete issue key SHALL be
+bounded by the start or `/` or `-` on the left and by the end or `/` or `-` on
+the right.
 
 #### Scenario: Row links to an existing worktree
 
@@ -122,6 +125,12 @@ The panel SHALL provide a cross-repo `Mine` section listing actionable work (ass
 
 - **WHEN** the selected row's issue has no linked worktree
 - **THEN** the panel offers to create a worktree from the issue
+
+#### Scenario: Branch issue evidence respects key boundaries
+
+- **WHEN** a branch contains a longer key before a later complete issue key,
+  or contains the key only inside another segment's text
+- **THEN** the complete key matches while the embedded key does not
 
 ### Requirement: Panel data hydrates off the event loop
 

@@ -25,6 +25,26 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
 }
 
 #[test]
+fn local_repo_presence_cache_prunes_expired_working_directories_on_insert() {
+    let now = Instant::now();
+    let mut cache = std::collections::HashMap::from([
+        (
+            std::path::PathBuf::from("/tmp/expired"),
+            (now - LOCAL_REPO_PRESENCE_CACHE_TTL, true),
+        ),
+        (std::path::PathBuf::from("/tmp/current"), (now, false)),
+    ]);
+
+    prune_local_repo_presence_cache(&mut cache, now);
+
+    assert!(!cache.contains_key(std::path::Path::new("/tmp/expired")));
+    assert_eq!(
+        cache.get(std::path::Path::new("/tmp/current")),
+        Some(&(now, false))
+    );
+}
+
+#[test]
 fn hydration_reports_quarantine_reconcile_failure_and_keeps_uncontested_rows() {
     // Regression: hydration used to discard the reconcile error with `let _ =`.
     use std::io::{self, Write};
@@ -1563,13 +1583,15 @@ fn cached_pr_applies_only_to_the_same_worktree_branch_and_repo() {
 #[test]
 fn plan_log_scan_covers_rotation_append_and_idle() {
     // First scan of the process (prev_len == 0): read everything.
-    assert_eq!(plan_log_scan(0, 500), LogScanPlan::FromStart);
+    assert_eq!(plan_log_scan(0, 500, true), LogScanPlan::FromStart);
     // Unchanged length: nothing new — reuse the running total (no re-read).
-    assert_eq!(plan_log_scan(500, 500), LogScanPlan::Unchanged);
+    assert_eq!(plan_log_scan(500, 500, false), LogScanPlan::Unchanged);
     // Grew: scan ONLY the appended suffix, not the whole file (the fix).
-    assert_eq!(plan_log_scan(500, 900), LogScanPlan::Append { offset: 500 });
+    assert_eq!(plan_log_scan(500, 900, false), LogScanPlan::Append { offset: 500 });
     // Shrank (log rotated/truncated): reset and re-scan from the start.
-    assert_eq!(plan_log_scan(900, 100), LogScanPlan::FromStart);
+    assert_eq!(plan_log_scan(900, 100, false), LogScanPlan::FromStart);
+    // A replacement can be larger than the old file before the next pass.
+    assert_eq!(plan_log_scan(500, 900, true), LogScanPlan::FromStart);
 }
 
 #[test]
@@ -1588,7 +1610,7 @@ fn update_log_error_total_is_incremental_and_resets_on_rotation() {
     // must fold in only the appended errors, and reset when the file shrinks.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    let state = std::sync::Mutex::new((0, 0));
+    let state = std::sync::Mutex::new((0, 0, None));
 
     std::fs::write(&path, b"").unwrap();
     let len0 = std::fs::metadata(&path).unwrap().len();
@@ -1624,12 +1646,36 @@ fn update_log_error_total_is_incremental_and_resets_on_rotation() {
 }
 
 #[test]
+fn log_scan_resets_when_replacement_file_is_larger_than_previous_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    let state = std::sync::Mutex::new((0, 0, None));
+    let previous = "2026-06-05T12:00:00 ERROR thegn::a previous\n";
+    std::fs::write(&path, previous).unwrap();
+    assert_eq!(
+        update_log_error_total_in(&state, &path, previous.len() as u64),
+        1
+    );
+
+    let replacement = "2026-06-06T12:00:00 ERROR thegn::b first\n\
+                      2026-06-06T12:00:01 ERROR thegn::b second\n\
+                      2026-06-06T12:00:02 INFO thegn::b new file\n";
+    assert!(replacement.len() > previous.len());
+    std::fs::write(&path, replacement).unwrap();
+    assert_eq!(
+        update_log_error_total_in(&state, &path, replacement.len() as u64),
+        2,
+        "the replacement is scanned from byte zero and the prior ERROR is discarded"
+    );
+}
+
+#[test]
 fn log_scan_read_failure_keeps_offset_for_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    let state = std::sync::Mutex::new((0, 0));
+    let state = std::sync::Mutex::new((0, 0, None));
     assert_eq!(update_log_error_total_in(&state, &path, 40), 0);
-    assert_eq!(*state.lock().unwrap(), (0, 0));
+    assert_eq!(*state.lock().unwrap(), (0, 0, None));
 
     let content = "2026-06-05T12:00:01  ERROR thegn::a  one\n";
     std::fs::write(&path, content).unwrap();
@@ -1644,7 +1690,7 @@ fn log_scan_read_failure_keeps_offset_for_recovery() {
 fn log_scan_retains_partial_error_record_until_newline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    let state = std::sync::Mutex::new((0, 0));
+    let state = std::sync::Mutex::new((0, 0, None));
     let first = "2026-06-05T12:00:01  ERROR thegn::a  one\n2026-06-05T12:00:02  ERR";
     std::fs::write(&path, first).unwrap();
     assert_eq!(
@@ -1666,10 +1712,14 @@ fn log_scan_retains_partial_error_record_until_newline() {
 
 #[test]
 fn log_scan_commit_rejects_a_stale_snapshot() {
-    let state = std::sync::Mutex::new((10, 2));
-    *state.lock().unwrap() = (20, 3);
-    assert!(!commit_log_scan(&state, (10, 2), (30, 4)));
-    assert_eq!(*state.lock().unwrap(), (20, 3));
+    let state = std::sync::Mutex::new((10, 2, Some(1)));
+    *state.lock().unwrap() = (20, 3, Some(2));
+    assert!(!commit_log_scan(
+        &state,
+        (10, 2, Some(1)),
+        (30, 4, Some(1))
+    ));
+    assert_eq!(*state.lock().unwrap(), (20, 3, Some(2)));
 }
 
 #[test]
@@ -4018,6 +4068,17 @@ fn ls_files_errors_are_single_line_and_capped() {
 }
 
 #[test]
+fn ls_files_stream_reader_stops_at_the_payload_limit() {
+    assert_eq!(
+        read_bounded_output(std::io::Cursor::new(b"12345678"), 8).unwrap(),
+        b"12345678"
+    );
+    let mut oversized = std::io::Cursor::new(b"123456789");
+    assert!(read_bounded_output(&mut oversized, 8).is_err());
+    assert_eq!(oversized.position(), 9, "only the cap plus one byte is read");
+}
+
+#[test]
 fn workspace_list_gives_the_sessions_own_fallback_its_root() {
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_workspace("/r/beta", "beta", "repo").unwrap();
@@ -4038,6 +4099,9 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
 #[test]
 fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
     assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
+    assert!(super::branch_names_issue("the-123/the-12", "THE-12"));
+    assert!(!super::branch_names_issue("the-1/xthe-12", "THE-12"));
+    assert!(super::branch_names_issue("feature/the-12-fix", "THE-12"));
     assert!(!super::branch_names_issue(
         "release-2026.12",
         "RELEASE-2026"
