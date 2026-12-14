@@ -83,26 +83,10 @@ impl PhysicalCounters for ProcNetDev {
         out.clear();
         let count = parse(bytes, |name, counters| {
             let interface = IfaceName::new(name);
-            let scope = if let Some(cached) = self.scopes.iter().find(|item| item.name == interface)
-            {
-                cached.scope
-            } else if self.scopes.len() < IFACE_CAP {
-                let name = interface.as_str();
-                let facts = net_kind::facts_at(&self.sysfs_root, name);
-                let kind = net_scope::classify(name, &facts);
-                let scope = net_scope::scope(kind, facts.bonding_slave);
-                self.scopes.push(CachedScope {
-                    name: interface,
-                    scope,
-                });
-                scope
-            } else {
-                Scope::Virtual
-            };
             if out.len() < IFACE_CAP {
                 out.push(IfaceBytes {
                     name: interface,
-                    scope,
+                    scope: Scope::Virtual,
                     rx: counters.rx_bytes,
                     tx: counters.tx_bytes,
                 });
@@ -113,6 +97,25 @@ impl PhysicalCounters for ProcNetDev {
                 io::ErrorKind::InvalidData,
                 "netdev: missing header",
             ));
+        }
+        // Forget interfaces that left, so churning veth/tap names cannot fill the
+        // cache and misfile a later physical NIC as virtual.
+        self.scopes
+            .retain(|cached| out.iter().any(|row| row.name == cached.name));
+        for row in out.iter_mut() {
+            if let Some(cached) = self.scopes.iter().find(|item| item.name == row.name) {
+                row.scope = cached.scope;
+            } else if self.scopes.len() < IFACE_CAP {
+                let name = row.name.as_str();
+                let facts = net_kind::facts_at(&self.sysfs_root, name);
+                let kind = net_scope::classify(name, &facts);
+                let scope = net_scope::scope(kind, facts.bonding_slave);
+                self.scopes.push(CachedScope {
+                    name: row.name,
+                    scope,
+                });
+                row.scope = scope;
+            }
         }
         Ok(())
     }

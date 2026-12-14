@@ -104,6 +104,30 @@ impl WifiTransport for FakeTransport {
     }
 }
 
+#[test]
+fn vanished_interface_does_not_discard_another_station_reading() {
+    let first = managed_interface();
+    let mut surviving = managed_interface();
+    surviving.ifindex = Some(8);
+    surviving.name = Some(bytes::<IFNAME_LEN>(b"wlan1"));
+    let (mut collector, _, _, station_errno) = fixture(
+        vec![first, surviving],
+        Some(connected_station()),
+        None,
+        None,
+        false,
+        false,
+    );
+    assert_eq!(collector.discover(&Env::default()), Health::Warming);
+    station_errno.store(libc::ENODEV, Ordering::SeqCst);
+    let mut frame = MonitorFrame::default();
+
+    collector.sample(&TickCtx::default(), &mut frame).unwrap();
+
+    assert_eq!(frame.parts.net_wifi.ifaces.len(), 1);
+    assert_eq!(frame.parts.net_wifi.ifaces[0].ifindex, 8);
+}
+
 fn bytes<const N: usize>(value: &[u8]) -> InlineBytes<N> {
     let mut output = InlineBytes::default();
     output.bytes[..value.len()].copy_from_slice(value);

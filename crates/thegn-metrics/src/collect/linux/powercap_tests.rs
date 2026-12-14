@@ -223,6 +223,24 @@ fn backwards_energy_without_a_parseable_range_is_absent_and_reprimes() {
 }
 
 #[test]
+fn out_of_range_previous_counter_is_rejected_and_next_sample_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = zone(dir.path(), "intel-rapl:0", "package-0", "100", "110");
+    let mut collector = PowercapCollector::at(dir.path());
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
+    let mut frame = MonitorFrame::default();
+    sample(&mut collector, &mut frame, 1_000).unwrap();
+
+    fs::write(package.join("energy_uj"), "5\n").unwrap();
+    sample(&mut collector, &mut frame, 2_000).unwrap();
+    assert_eq!(frame.parts.powercap.zones[0].watts, None);
+
+    fs::write(package.join("energy_uj"), "15\n").unwrap();
+    sample(&mut collector, &mut frame, 3_000).unwrap();
+    assert!((frame.parts.powercap.zones[0].watts.unwrap() - 0.00001).abs() < 0.000001);
+}
+
+#[test]
 fn not_found_is_gone_and_discover_stamps_on_the_next_sample() {
     struct GoneFs {
         inner: RealFs,
