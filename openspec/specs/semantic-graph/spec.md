@@ -22,10 +22,17 @@ threads); the loop MUST NOT block on graph work.
   location back to the entity that encloses it, and records a
   `caller → callee` edge in the graph
 
+#### Scenario: Graph work never runs on the loop
+
+- **WHEN** the graph is built or updated
+- **THEN** the parse, the `references` calls, and the SQLite writes run off the
+  event loop and signal completion by pulsing the `TerminalWaker`, and the loop
+  only reads the resulting summary when composing chrome
+
 ### Requirement: Entity IDs are unique within a file and stable across toolchains
 
 The semantic graph SHALL identify an entity by repository, file, name, kind,
-and its 1-based start line so same-named declarations in one file remain
+and a declaration discriminator so same-named declarations in one file remain
 distinct. The ID hash algorithm MUST be fixed by the implementation rather than
 delegated to Rust's unspecified default hasher. When the ID format changes, the
 stored derived index MUST be invalidated so unchanged source files are rebuilt.
@@ -46,26 +53,25 @@ stored derived index MUST be invalidated so unchanged source files are rebuilt.
 
 ### Requirement: Go test names follow the testing package's suffix rule
 
-The coverage heuristic SHALL recognize `Test`, `Benchmark`, and `Example`
+The coverage heuristic SHALL recognize Go `Test`, `Benchmark`, and `Example`
 entities when the first suffix rune is not lowercase, while a bare prefix alone
-does not qualify as a test entity.
+does not qualify by name. Go name detection applies only to Go files; test paths
+such as `_test.go` still qualify by path.
 
-#### Scenario: Go test names with underscore suffixes mark coverage
+#### Scenario: Go test names with non-lowercase suffixes mark coverage
 
-- **WHEN** a caller is named `Test_login`
+- **WHEN** a caller in a Go file is named `Test_login` or `Testʰ`
 - **THEN** its callee is classified as covered
+
+#### Scenario: Go test names do not classify ordinary TypeScript functions
+
+- **WHEN** a caller in an ordinary `.ts` file is named `Test_login`
+- **THEN** its callee is not classified as covered by the Go naming rule
 
 #### Scenario: Bare Go test prefixes do not mark coverage
 
 - **WHEN** a caller is named exactly `Test`, `Benchmark`, or `Example`
 - **THEN** it is not classified as a Go test entity
-
-#### Scenario: Graph work never runs on the loop
-
-- **WHEN** the graph is built or updated
-- **THEN** the parse, the `references` calls, and the SQLite writes run off the
-  event loop and signal completion by pulsing the `TerminalWaker`, and the loop
-  only reads the resulting summary when composing chrome
 
 ### Requirement: The graph is invalidated incrementally on source-hash change
 

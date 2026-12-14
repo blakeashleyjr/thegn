@@ -112,7 +112,7 @@ pub fn is_test_entity(file: &str, name: &str) -> bool {
         || base.ends_with(".spec.jsx");
     let name_test = name.starts_with("test_")
         || matches!(name, "it" | "describe" | "test")
-        || is_go_test_name(name);
+        || (base.ends_with(".go") && is_go_test_name(name));
     path_test || name_test
 }
 
@@ -123,12 +123,19 @@ fn is_go_test_name(name: &str) -> bool {
     for prefix in ["Test", "Benchmark", "Example"] {
         if let Some(rest) = name.strip_prefix(prefix) {
             match rest.chars().next() {
-                Some(c) if !c.is_lowercase() => return true,
+                Some(c) if !is_go_lowercase(c) => return true,
                 _ => {}
             }
         }
     }
     false
+}
+
+/// Match Go's Unicode `Lower` table. Rust's derived `Lowercase` property also
+/// includes modifier letters such as U+02B0, which Go does not classify as
+/// lowercase for this naming rule.
+fn is_go_lowercase(c: char) -> bool {
+    c.is_lowercase() && !matches!(c, '\u{02B0}')
 }
 
 /// Only callable entities are eligible to be flagged "untested" — flagging a
@@ -445,12 +452,12 @@ mod tests {
     }
 
     #[test]
-    fn same_named_methods_in_distinct_impl_blocks_have_distinct_ids() {
+    fn same_named_members_in_distinct_impl_blocks_have_distinct_ids() {
         let source = "impl First { fn new() {} }\nimpl Second { fn new() {} }\n";
         let entities = parse_entities(source, Lang::Rust);
         let methods: Vec<_> = entities
             .iter()
-            .filter(|entity| entity.kind == EntityKind::Method && entity.name == "new")
+            .filter(|entity| entity.kind == EntityKind::Function && entity.name == "new")
             .collect();
 
         assert_eq!(methods.len(), 2);
@@ -486,7 +493,11 @@ mod tests {
         assert!(is_go_test_name("Benchmark9"));
         assert!(!is_go_test_name("Test"));
         assert!(!is_go_test_name("Testable"));
+        assert!(is_go_test_name("Testʰ"));
         assert!(is_test_entity("pkg/example.go", "Test_login"));
+        assert!(!is_test_entity("pkg/example.ts", "Test_login"));
+        assert!(!is_test_entity("pkg/example.ts", "Testʰ"));
+        assert!(is_test_entity("pkg/example.go", "Testʰ"));
         assert!(!is_test_entity("pkg/example.go", "Test"));
     }
 

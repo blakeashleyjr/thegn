@@ -236,7 +236,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         let hash = source_hash(&src);
         // The prefix invalidates hashes written before outgoing edges were
         // reconciled. Those entries must pass through reconciliation once.
-        let completed_hash = format!("semantic-graph-v3:{hash}");
+        let completed_hash = format!("semantic-graph-v4:{hash}");
         if db.file_source_hash(&abs_s).ok().flatten().as_deref()
             == Some(completed_hash.as_str())
         {
@@ -983,7 +983,7 @@ mod tests {
         let repo = committed_repo(&[("src/a.rs", a_old), ("src/b.rs", b_src)]);
         std::fs::write(
             repo.path().join("src/a.rs"),
-            "pub fn keeps() { g(); }\npub fn drops() { gg(); }\n",
+            "\npub fn keeps() { g(); }\npub fn drops() { gg(); }\n",
         )
         .unwrap();
 
@@ -1006,14 +1006,14 @@ mod tests {
             &a,
             "keeps",
             thegn_core::semantic::EntityKind::Function,
-            1,
+            2,
         );
         let drops = entity_id_at(
             &root_s,
             &a,
             "drops",
             thegn_core::semantic::EntityKind::Function,
-            2,
+            3,
         );
         let edge = |src: &str| SemEdgeRow {
             src_id: src.to_string(),

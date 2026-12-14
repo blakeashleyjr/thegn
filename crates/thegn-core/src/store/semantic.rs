@@ -17,8 +17,9 @@ use anyhow::Result;
 use crate::semantic::EntityKind;
 
 /// A persisted entity row. `file` is the absolute worktree path; `id` is the
-/// stable [`crate::semantic_graph::entity_id`]; the span is a 1-based inclusive
-/// line range; `source_hash` is the file's source at parse time (the skip key).
+/// stable [`crate::semantic_graph::entity_id_at`]; the span is a 1-based
+/// inclusive line range; `source_hash` is the file's source at parse time (the
+/// skip key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemEntityRow {
     pub id: String,
