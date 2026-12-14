@@ -99,7 +99,7 @@ impl AstGrep {
 
 /// Run ast-grep with fixed wall-clock and output bounds. The vendor receives
 /// stdin from null, and a descendant cannot keep either capture pipe open.
-fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<String, StructuralError> {
+fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>, StructuralError> {
     let limits = Limits {
         quiesce_after_leader: Some(Duration::ZERO),
         term_grace: Duration::from_millis(200),
@@ -119,7 +119,7 @@ fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<String, Structura
 }
 
 /// Map every bounded-run outcome to a provider error or successful JSON.
-fn map_run(run: thegn_proc::Run, timeout: Duration) -> Result<String, StructuralError> {
+fn map_run(run: thegn_proc::Run, timeout: Duration) -> Result<Vec<u8>, StructuralError> {
     match run.end {
         End::Spawn(error) => {
             return Err(StructuralError::other(format!("ast-grep failed to launch: {error}")));
@@ -154,7 +154,7 @@ fn map_run(run: thegn_proc::Run, timeout: Duration) -> Result<String, Structural
                     "ast-grep output incomplete: a descendant held the pipe open",
                 ));
             }
-            Ok(String::from_utf8_lossy(&run.stdout.bytes).into_owned())
+            Ok(run.stdout.bytes)
         }
         Leader::Reaped(status) => {
             // ast-grep exits non-zero on a bad pattern / unsupported lang; a
@@ -297,24 +297,24 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_run_reports_last_three_nonempty_stderr_lines() {
-        let status = crate::platform::gate_test_shell("exit 1").and_then(|mut command| {
-            thegn_proc::run(
-                &mut command,
-                &Limits::silent(Duration::from_secs(1)),
-                &AtomicBool::new(false),
-            )
-            .exit_status()
-        });
-        let Some(status) = status else {
+    fn bounded_run_rejects_stdout_over_8_mib_through_capture() {
+        let Some(mut command) =
+            crate::platform::gate_test_shell("head -c 10000000 /dev/zero")
+        else {
             return;
         };
-        let run = run_with(
-            End::LeaderExited,
-            Leader::Reaped(status),
-            b"first\nsecond\n\nthird\nfourth\n",
-        );
-        let error = map_run(run, Duration::from_secs(10)).unwrap_err();
+        let error = run_capture(&mut command, Duration::from_secs(10)).unwrap_err();
+        assert!(error.message.contains("output exceeded 8 MiB"), "{error}");
+    }
+
+    #[test]
+    fn nonzero_run_reports_last_three_nonempty_stderr_lines() {
+        let Some(mut command) = crate::platform::gate_test_shell(
+            "printf 'first\\nsecond\\n\\nthird\\nfourth\\n' >&2; exit 1",
+        ) else {
+            return;
+        };
+        let error = run_capture(&mut command, Duration::from_secs(1)).unwrap_err();
         assert_eq!(error.message, "second; third; fourth");
     }
 

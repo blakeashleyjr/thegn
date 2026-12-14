@@ -28,16 +28,16 @@ const MAX_STRUCTURAL_STDERR_TAIL: usize = 16 * 1024;
 const READER_GRACE: Duration = Duration::from_millis(500);
 
 /// Resolve difft through an override → PATH → an already-installed managed
-/// copy, returning a *usable* binary path — `None` when nothing resolves (or
-/// the managed copy is not yet installed), so the caller degrades to the
-/// internal viewer. Managed downloads are disabled until reviewed SHA-256 pins
-/// ship.
+/// copy, returning a *usable* Git external-diff command — `None` when nothing
+/// resolves (or the managed copy is not yet installed), so the caller degrades
+/// to the internal viewer. Managed downloads are disabled until reviewed
+/// SHA-256 pins ship.
 pub fn resolve_difft(cfg: &Config) -> Option<String> {
     let tool = thegn_core::difft::difft_tool();
     let over = cfg.managed_tools.get(&tool.name);
     match tool.resolve(over, thegn_core::util::which_path) {
         Resolution::Override { path, args } => Some(std::iter::once(path)
-            .chain(args.into_iter())
+            .chain(args)
             .map(|arg| thegn_core::util::sh_quote(&arg))
             .collect::<Vec<_>>()
             .join(" ")),
@@ -49,10 +49,10 @@ pub fn resolve_difft(cfg: &Config) -> Option<String> {
     }
 }
 
-/// The difft path a read-only diff surface should use under `mode`, or `None` to
-/// render internally. `Off` never uses difft; `Auto`/`Difft` both require the
-/// tool to resolve (the difference — whether to show a "falling back" notice on
-/// a miss — is the caller's, keyed on the mode).
+/// The Git external-diff command a read-only diff surface should use under
+/// `mode`, or `None` to render internally. `Off` never uses difft; `Auto`/`Difft`
+/// both require the tool to resolve (the difference — whether to show a
+/// "falling back" notice on a miss — is the caller's, keyed on the mode).
 pub fn choose(cfg: &Config, mode: StructuralDiff) -> Option<String> {
     match mode {
         StructuralDiff::Off => None,
