@@ -1498,7 +1498,7 @@ fn resolve_issue_branch_lazy(
     let seed = thegn_core::issue::issue_branch_seed(
         detail.issue.branch_hint.as_deref(),
         &detail.issue.number,
-    );
+    )?;
     let taken = worktree::BranchSet::load_checked(root).map_err(anyhow::Error::msg)?;
     let issue_ref = thegn_core::issue::IssueRef::of(&detail.issue)
         .ok_or_else(|| anyhow::anyhow!("tracker did not identify the selected issue account"))?;

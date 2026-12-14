@@ -2511,11 +2511,10 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
     let hello = hello_frame(&state, &ctx);
-    if socket
-        .send(Message::Binary(hello.encode().into()))
-        .await
-        .is_err()
-    {
+    let Some(hello) = wire_message(&hello) else {
+        return;
+    };
+    if socket.send(hello).await.is_err() {
         return;
     }
     loop {
@@ -2545,7 +2544,8 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
             received = rx.recv() => match received {
                 Ok(frame) => {
                     if filter.matches(&frame)
-                        && socket.send(Message::Binary(frame.encode().into())).await.is_err()
+                        && let Some(message) = wire_message(&frame)
+                        && socket.send(message).await.is_err()
                     {
                         return;
                     }
@@ -2562,6 +2562,24 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
+        }
+    }
+}
+
+/// Encode a frame as one websocket message, or drop it (logged) when the wire
+/// cap refuses it: the client decoder treats an oversized frame as fatal, so a
+/// single over-cap frame must cost only itself, never the whole subscription.
+fn wire_message(frame: &EventFrame) -> Option<Message> {
+    match frame.try_encode() {
+        Ok(bytes) => Some(Message::Binary(bytes.into())),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::control::events",
+                kind = frame.kind(),
+                %error,
+                "dropping control frame that exceeds the wire cap"
+            );
+            None
         }
     }
 }
@@ -2937,12 +2955,22 @@ async fn pump_attach(
         }
     };
     let hello = hello_frame(&state, &ctx);
-    let _ = socket.send(Message::Binary(hello.encode().into())).await; // best-effort: client may have disconnected already
-    if socket
-        .send(Message::Binary(reply.snapshot.encode().into()))
-        .await
-        .is_err()
-    {
+    let Some(hello) = wire_message(&hello) else {
+        let _ = socket.close().await;
+        let _ = state.api.detach(&q.client_id, &session).await;
+        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+        return;
+    };
+    if socket.send(hello).await.is_err() {
+        let _ = state.api.detach(&q.client_id, &session).await;
+        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+        return;
+    }
+    let snapshot_sent = match wire_message(&reply.snapshot) {
+        Some(snapshot) => socket.send(snapshot).await.is_ok(),
+        None => false,
+    };
+    if !snapshot_sent {
         let _ = state.api.detach(&q.client_id, &session).await; // best-effort: socket already broken
         let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
         return;
@@ -2952,7 +2980,9 @@ async fn pump_attach(
         tokio::select! {
             frame = frames.recv() => match frame {
                 Some(f) => {
-                    if socket.send(Message::Binary(f.encode().into())).await.is_err() {
+                    if let Some(message) = wire_message(&f)
+                        && socket.send(message).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -2992,6 +3022,21 @@ async fn pump_attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_message_drops_an_oversized_frame_instead_of_sending_it() {
+        // THE-3357: an over-cap frame on the wire makes every receiving decoder
+        // fail `PayloadTooLarge` and disconnect; the sender must drop it.
+        let oversized = EventFrame::Activity {
+            json: "x".repeat(thegn_core::control_wire::MAX_WIRE_PAYLOAD + 1),
+        };
+        assert!(wire_message(&oversized).is_none());
+        let ok = EventFrame::Activity { json: "{}".into() };
+        match wire_message(&ok) {
+            Some(Message::Binary(bytes)) => assert_eq!(&bytes[..], &ok.encode()[..]),
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+    }
 
     #[test]
     fn expiry_defaults_to_15_minutes() {

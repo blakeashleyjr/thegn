@@ -687,6 +687,11 @@ provider and saying the host keeps running and billing.
 Scale-down also keeps and warns by name about an engine
 host whose tenant count or last use cannot be read, or whose creation time and
 use are both unrecorded; it never treats that missing age as idle.
+If the scale-down tick cannot open its database or read host capacity, it
+warns with the error and says idle engine hosts remain running and billing;
+repeated warnings are quieted for 15 minutes. Queued worktrees receive a
+retry hint only after an observed capacity change, and a successful retry or
+worktree deletion removes them from the queue.
 
 `thegn fleet list [--env <name>] [--all] [--json]` lists every
 sandbox the configured `[env.<name>]` providers report (Sprites and Vercel
@@ -833,6 +838,10 @@ oversized worktree maps _partially_ and says so). The same map is a
 read-scope MCP tool (`semantic.map`) on `thegn mcp serve`.
 
 `thegn mcp install <name>` installs a declared `[mcp_servers.<name>]` source.
+The installed binary is assumed to be named `<name>`; when the package ships a
+differently named binary (for example `mcp-server-git` from
+`@modelcontextprotocol/server-git`), set `bin = "mcp-server-git"` in
+`[mcp_servers.<name>.source]`.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories
@@ -941,9 +950,11 @@ uses the `parked` token for those rows. Both are terse by default and take
 `--json`.
 
 `thegn agent backends [--agent <role>]` reports each configured backend's
-current usage headroom (`available`, `exhausted` or `unknown`) and the earliest
-reported reset time. `--json` emits a JSON array. Account paths are used for
-matching but are not included in the output. `thegn agent run --agent <role>`
+current usage headroom (`available`, `exhausted` or `unknown`) and its reset
+time. An active cooldown's reset takes priority; otherwise the time is the
+earliest future reset reported by a matching provider usage window. Expired
+usage resets are omitted. `--json` emits a JSON array. Account paths are used
+for matching but are not included in the output. `thegn agent run --agent <role>`
 prefers the first backend with known headroom, then uses the first eligible
 backend with unknown headroom when no known candidate remains. `--backend <name>`
 pins a backend for that run. With `--wait`, a recognized Claude, Codex or Pi

@@ -411,48 +411,105 @@ fn parse_count(text: &str) -> std::result::Result<(u32, u32), String> {
     Ok((left, right))
 }
 
-fn git_facts(base: &str, wt: &Path) -> std::result::Result<GitFacts, String> {
+/// Locally measured git facts, one result per field: a failure measuring one
+/// fact (e.g. `rev-list base...HEAD` when the base branch exists only as a
+/// remote-tracking ref) must not hide the others that were measured.
+struct MeasuredGit {
+    dirty_files: std::result::Result<u32, String>,
+    /// `(behind, ahead)` relative to the default branch.
+    base_counts: std::result::Result<(u32, u32), String>,
+    /// `Ok(None)` means no upstream is configured; read failures remain errors.
+    upstream: std::result::Result<Option<String>, String>,
+    /// `(behind, ahead)` relative to the upstream; `None` when there is no upstream.
+    upstream_counts: Option<std::result::Result<(u32, u32), String>>,
+}
+
+fn git_facts(base: std::result::Result<&str, String>, wt: &Path) -> MeasuredGit {
     let loc = GitLoc::Local(wt.to_path_buf());
-    let dirty = loc
+    let dirty_files = loc
         .git_text(&["status", "--porcelain"])
         .map(|text| text.lines().filter(|line| !line.is_empty()).count() as u32)
         .map_err(|e| e.to_string());
-    let base_counts = loc
-        .git_text(&[
+    let base_counts = base.and_then(|base| {
+        loc.git_text(&[
             "rev-list",
             "--left-right",
             "--count",
             &format!("{base}...HEAD"),
         ])
         .map_err(|e| e.to_string())
-        .and_then(|text| parse_count(&text));
-    let upstream = loc.git_text(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
-    let upstream_counts = if upstream.is_ok() {
-        Some(
-            loc.git_text(&["rev-list", "--left-right", "--count", "@{u}...HEAD"])
-                .map_err(|e| e.to_string())
-                .and_then(|text| parse_count(&text)),
-        )
-    } else {
-        None
+        .and_then(|text| parse_count(&text))
+    });
+    let upstream = match loc.git_text(&[
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{u}",
+    ]) {
+        Ok(name) => Ok(Some(name)),
+        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+            code: Some(128),
+            stderr_tail,
+        })) if stderr_tail.contains("no upstream configured for branch") => Ok(None),
+        Err(error) => Err(error.to_string()),
     };
-    let dirty_files = dirty?;
-    let (behind_base, ahead_base) = base_counts?;
-    let (behind_upstream, ahead_upstream) = match upstream_counts {
-        Some(counts) => {
-            let (behind, ahead) = counts?;
-            (Some(behind), Some(ahead))
+    let upstream_counts = matches!(&upstream, Ok(Some(_))).then(|| {
+        loc.git_text(&["rev-list", "--left-right", "--count", "@{u}...HEAD"])
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse_count(&text))
+    });
+    MeasuredGit {
+        dirty_files,
+        base_counts,
+        upstream,
+        upstream_counts,
+    }
+}
+
+fn add_measured_git_fields(fields: &mut Vec<Field>, measured: MeasuredGit) {
+    fields.push(match measured.dirty_files {
+        Ok(count) => Field::value(
+            keys::WORKTREE_DIRTY,
+            "Dirty",
+            count.to_string(),
+            Source::Git,
+        ),
+        Err(error) => Field::unknown(keys::WORKTREE_DIRTY, "Dirty", error),
+    });
+    fields.push(match measured.base_counts {
+        Ok((_behind, ahead)) => Field::value(
+            keys::WORKTREE_AHEAD_BASE,
+            "Ahead base",
+            ahead.to_string(),
+            Source::Git,
+        ),
+        Err(error) => Field::unknown(keys::WORKTREE_AHEAD_BASE, "Ahead base", error),
+    });
+    fields.push(match &measured.upstream {
+        Ok(Some(upstream)) => {
+            Field::value(keys::WORKTREE_UPSTREAM, "Upstream", upstream, Source::Git)
         }
-        None => (None, None),
-    };
-    Ok(GitFacts {
-        dirty_files: Some(dirty_files),
-        ahead_base: Some(ahead_base),
-        behind_base: Some(behind_base),
-        ahead_upstream,
-        behind_upstream,
-        upstream: upstream.ok(),
-    })
+        Ok(None) => Field::unset(keys::WORKTREE_UPSTREAM, "Upstream", Source::Git),
+        Err(error) => Field::unknown(keys::WORKTREE_UPSTREAM, "Upstream", error),
+    });
+    fields.push(match (&measured.upstream, measured.upstream_counts) {
+        (Err(error), _) => {
+            Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
+        }
+        (_, Some(Ok((_behind, ahead)))) => Field::value(
+            keys::WORKTREE_AHEAD_UPSTREAM,
+            "Ahead upstream",
+            ahead.to_string(),
+            Source::Git,
+        ),
+        (_, Some(Err(error))) => {
+            Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
+        }
+        (Ok(None), None) => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
+        (Ok(Some(_)), None) => {
+            Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream")
+        }
+    });
 }
 
 fn git_field(key: &str, label: &str, value: Option<u32>, source: Source) -> Field {
@@ -597,17 +654,11 @@ pub fn worktree_fields(
             live.git_source.clone().unwrap_or(Source::Git),
         );
     } else if live.read_git && local {
-        match crate::worktree::default_branch_checked(repo_root)
-            .and_then(|base| git_facts(&base, worktree))
-        {
-            Ok(facts) => add_git_fields(&mut fields, &facts, Source::Git),
-            Err(error) => fields.extend([
-                Field::unknown(keys::WORKTREE_DIRTY, "Dirty", error.clone()),
-                Field::unknown(keys::WORKTREE_AHEAD_BASE, "Ahead base", error.clone()),
-                Field::unknown(keys::WORKTREE_UPSTREAM, "Upstream", error.clone()),
-                Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error),
-            ]),
-        }
+        let base = crate::worktree::default_branch_checked(repo_root);
+        add_measured_git_fields(
+            &mut fields,
+            git_facts(base.as_deref().map_err(Clone::clone), worktree),
+        );
     } else {
         fields.extend([
             Field::not_measured(keys::WORKTREE_DIRTY, "Dirty"),
@@ -1146,6 +1197,146 @@ mod tests {
             ahead.shown,
             crate::info_model::Shown::Value("1".to_string())
         );
+        let upstream = fields
+            .iter()
+            .find(|field| field.key == keys::WORKTREE_UPSTREAM)
+            .unwrap();
+        assert_eq!(upstream.shown, crate::info_model::Shown::Unset);
+        let ahead_upstream = fields
+            .iter()
+            .find(|field| field.key == keys::WORKTREE_AHEAD_UPSTREAM)
+            .unwrap();
+        assert_eq!(
+            ahead_upstream.shown,
+            crate::info_model::Shown::NotMeasured
+        );
+    }
+
+    #[test]
+    fn worktree_base_count_failure_keeps_measured_dirty_and_upstream() {
+        // The default branch is `main` via origin/HEAD, but `main` exists only as
+        // `origin/main` locally, so `rev-list main...HEAD` fails. Only "Ahead base"
+        // may turn unknown; Dirty and Upstream were measured fine.
+        let dir = tempfile::tempdir().unwrap();
+        committed_repo(dir.path());
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        git(
+            dir.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://example.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+        );
+        git(
+            dir.path(),
+            &["branch", "--set-upstream-to=origin/feature", "feature"],
+        );
+        git(dir.path(), &["branch", "-q", "-D", "main"]);
+        std::fs::write(dir.path().join("fixture"), "dirty\n").expect("write fixture");
+
+        let db = crate::db::Db::open_memory().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        db.put_worktree(&path, &path, &path, "feature", None, None)
+            .unwrap();
+        let fields = worktree_fields(
+            &db,
+            dir.path(),
+            dir.path(),
+            &LiveFacts {
+                read_git: true,
+                ..LiveFacts::default()
+            },
+            0,
+        );
+        let shown = |key: &str| {
+            fields
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap()
+                .shown
+                .clone()
+        };
+
+        assert_eq!(
+            shown(keys::WORKTREE_DIRTY),
+            crate::info_model::Shown::Value("1".to_string())
+        );
+        assert!(
+            matches!(
+                shown(keys::WORKTREE_AHEAD_BASE),
+                crate::info_model::Shown::Unknown(_)
+            ),
+            "ahead base should be unknown: {:?}",
+            shown(keys::WORKTREE_AHEAD_BASE)
+        );
+        assert_eq!(
+            shown(keys::WORKTREE_UPSTREAM),
+            crate::info_model::Shown::Value("origin/feature".to_string())
+        );
+        assert_eq!(
+            shown(keys::WORKTREE_AHEAD_UPSTREAM),
+            crate::info_model::Shown::Value("0".to_string())
+        );
+    }
+
+    #[test]
+    fn missing_worktree_keeps_upstream_facts_unknown() {
+        let repo = tempfile::tempdir().unwrap();
+        committed_repo(repo.path());
+        let missing = repo.path().join("gone");
+        let db = crate::db::Db::open_memory().unwrap();
+        let missing_path = missing.to_string_lossy().into_owned();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        db.put_worktree(
+            &missing_path,
+            &repo_path,
+            &missing_path,
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let fields = worktree_fields(
+            &db,
+            repo.path(),
+            &missing,
+            &LiveFacts {
+                read_git: true,
+                ..LiveFacts::default()
+            },
+            0,
+        );
+        let shown = |key: &str| {
+            fields
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap()
+                .shown
+                .clone()
+        };
+
+        assert!(matches!(
+            shown(keys::WORKTREE_UPSTREAM),
+            crate::info_model::Shown::Unknown(_)
+        ));
+        assert!(matches!(
+            shown(keys::WORKTREE_AHEAD_UPSTREAM),
+            crate::info_model::Shown::Unknown(_)
+        ));
     }
 
     #[test]

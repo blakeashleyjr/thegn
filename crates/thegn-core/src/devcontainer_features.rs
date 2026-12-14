@@ -99,8 +99,10 @@ pub fn parse_ref(id: &str) -> FeatureRef {
 }
 
 /// Collect installable [`Feature`]s from a devcontainer. A feature whose value
-/// is `false` is disabled and skipped; an object value supplies options; any
-/// other value means "enable, no options".
+/// is `false` is disabled and skipped; an object value supplies options; a
+/// string value is the `version` option; any other value means
+/// "enable, no options". The native runner exports `VERSION` unconditionally,
+/// leaving each feature's install script to decide whether to read it.
 pub fn features_of(dc: &DevContainer) -> Vec<Feature> {
     dc.features
         .iter()
@@ -113,6 +115,7 @@ pub fn features_of(dc: &DevContainer) -> Vec<Feature> {
                     .iter()
                     .filter_map(|(k, val)| scalar(val).map(|s| (k.clone(), s)))
                     .collect(),
+                Value::String(version) => BTreeMap::from([("version".into(), version.clone())]),
                 _ => BTreeMap::new(),
             };
             Some(Feature {
@@ -219,14 +222,39 @@ rm -rf "$_tg_d"
 /// The ordered feature-install [`ProvisionStep`]s for a devcontainer, to be
 /// appended to the plan (after the toolchain, before the lifecycle commands).
 /// Empty when there are no features. `remote_user` seeds the feature env.
+///
+/// Step ids are `devcontainer.feature.<short-name>`. When two features share a
+/// short name, colliding ids gain a positional suffix. The allocator reserves
+/// every plain id first, so a feature named `node.1` cannot collide with the
+/// suffixed id for `node`; labels always keep the short name.
 pub fn feature_steps(dc: &DevContainer, remote_user: &str) -> Vec<ProvisionStep> {
     let ordered = install_order(&features_of(dc), &dc.override_feature_install_order);
+    let names: Vec<String> = ordered
+        .iter()
+        .map(|f| parse_ref(&f.id).short_name().to_string())
+        .collect();
+    let mut allocated = std::collections::BTreeSet::new();
+    let reserved: std::collections::BTreeSet<String> = names.iter().cloned().collect();
     ordered
         .iter()
-        .map(|f| {
-            let name = parse_ref(&f.id).short_name().to_string();
+        .zip(&names)
+        .enumerate()
+        .map(|(index, (f, name))| {
+            let shared = names.iter().filter(|other| *other == name).count() > 1;
+            let id = if shared {
+                let mut id = format!("devcontainer.feature.{name}.{}", index + 1);
+                while reserved.contains(id.strip_prefix("devcontainer.feature.").unwrap_or(&id))
+                    || allocated.contains(&id)
+                {
+                    id.push_str(".1");
+                }
+                id
+            } else {
+                format!("devcontainer.feature.{name}")
+            };
+            allocated.insert(id.clone());
             ProvisionStep {
-                id: format!("devcontainer.feature.{name}"),
+                id,
                 label: format!("devcontainer feature: {name}"),
                 kind: StepKind::Exec(install_script(f, remote_user)),
             }
@@ -379,6 +407,64 @@ mod tests {
         assert_eq!(steps[0].id, "devcontainer.feature.git");
         assert_eq!(steps[1].id, "devcontainer.feature.node");
         assert!(matches!(&steps[0].kind, StepKind::Exec(s) if s.contains("features/git:1")));
+    }
+
+    #[test]
+    fn feature_steps_with_shared_short_name_get_distinct_ids() {
+        let dc = parse(
+            r#"{ "image": "x",
+                "features": {
+                    "ghcr.io/a/node:1": {},
+                    "ghcr.io/b/node:1": {},
+                    "ghcr.io/devcontainers/features/git:1": {}
+                } }"#,
+        )
+        .unwrap();
+        let steps = feature_steps(&dc, "root");
+        let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+        let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate step ids: {ids:?}");
+        // Unique short names keep the plain id; labels keep the short name.
+        assert!(ids.contains(&"devcontainer.feature.git"), "{ids:?}");
+        let node_labels = steps
+            .iter()
+            .filter(|s| s.label == "devcontainer feature: node")
+            .count();
+        assert_eq!(node_labels, 2);
+    }
+
+    #[test]
+    fn feature_step_ids_reserve_plain_names_before_suffixes() {
+        let dc = parse(
+            r#"{ "image": "x", "features": {
+                "ghcr.io/a/node:1": {},
+                "ghcr.io/b/node:1": {},
+                "ghcr.io/c/node.1:1": {}
+            } }"#,
+        )
+        .unwrap();
+        let steps = feature_steps(&dc, "root");
+        let ids: Vec<&str> = steps.iter().map(|step| step.id.as_str()).collect();
+        let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate step ids: {ids:?}");
+        assert!(ids.contains(&"devcontainer.feature.node.1.1"), "{ids:?}");
+        assert!(ids.contains(&"devcontainer.feature.node.1"), "{ids:?}");
+    }
+
+    #[test]
+    fn string_feature_value_is_the_version_option() {
+        let dc = parse(
+            r#"{ "image": "x",
+                "features": { "ghcr.io/devcontainers/features/go:1": "1.21" } }"#,
+        )
+        .unwrap();
+        let feats = features_of(&dc);
+        assert_eq!(feats.len(), 1);
+        assert_eq!(
+            feats[0].options,
+            BTreeMap::from([("version".to_string(), "1.21".to_string())])
+        );
+        assert!(install_script(&feats[0], "root").contains("export VERSION=1.21"));
     }
 
     #[test]

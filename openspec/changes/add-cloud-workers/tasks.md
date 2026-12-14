@@ -21,7 +21,7 @@
 - [x] 8. THE-2876: add the worker threat model, untrusted input/output envelope,
   explicit credential scheme checks and same-handle file permission reader,
   shared egress decision, and approval-surface pins.
-- [ ] 9. THE-2877: `WorkerProvider` service trait, schema v125 worker ledger and
+- [ ] 9. THE-2877: `WorkerProvider` service trait, schema v126 worker ledger and
   event log, roster rows, production driver ownership and startup reattach,
   fake provider and conformance suite. Stream/list overlap, account-scoped
   recovery, final-event draining and several crash-boundary acceptance tests

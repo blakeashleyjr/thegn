@@ -45,7 +45,9 @@ capability row (Read scope) projected across the catalog surfaces, including
 read-on-demand filesystem scan that runs off the event loop, MUST NOT spawn the
 harness or spend tokens, and MUST NOT include credential material or transcript
 bodies in results. Sessions in worktrees thegn does not track SHALL still be
-listed, marked as unlinked.
+listed, marked as unlinked. Each record's session id MUST be the native id the
+harness uses when callers resume or fork it; for Codex this is the thread UUID,
+including when a revised rollout filename also carries a distinct rollout UUID.
 
 #### Scenario: Listing a worktree's sessions
 

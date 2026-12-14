@@ -277,7 +277,9 @@ adds a platform note, and succeeds there. `setup` takes no config and installs
 or verifies the managed copy regardless of an override or `bs` on `PATH`.
 `path`, `run`, and `attach` use this executable order: the existing
 `[managed_tools.bugstalker].path` override, `PATH`, then the managed BugStalker
-`0.4.6` pin. Run a session in a thegn pane when the program needs that pane's
+`0.4.6` pin. When the override wins, its `args` are passed to `bs` before the
+program (or the attach flags), for example `args = ["--theme", "none"]`. Run a
+session in a thegn pane when the program needs that pane's
 sandbox or placement. The command inherits the invoking process context; it
 does not create a separate remote placement.
 

@@ -255,8 +255,9 @@ mod db_open_memo;
 /// v122: stores whether the merge-gate result used the sealed runner.
 /// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
 /// v124: durable lane queue rows and lane event log (THE-2963).
-/// v125: cloud worker ledger and event log (THE-2877). Purely additive new tables.
-pub const SCHEMA_VERSION: i64 = 125;
+/// v125: verified failed-job identities retained independently of CI log eviction.
+/// v126: cloud worker ledger and event log (THE-2877). Purely additive new tables.
+pub const SCHEMA_VERSION: i64 = 126;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2041,7 +2042,11 @@ impl Db {
         // Fast/current opens retain a process-lifetime shared lease instead.
         let schema_access = if let Some(path) = shared_path {
             prepare_schema_access(&conn, path, initial_ver).map_err(|error| {
-                if initial_ver > SCHEMA_VERSION {
+                // Only a refused (non-overridden) newer schema is reported as
+                // `NewerSchema`. Under the downgrade override, a lock or I/O
+                // failure must surface as itself: mapping it to the refusal
+                // would tell the operator to set the override they already set.
+                if schema_refusal(initial_ver, SCHEMA_VERSION, allow_downgrade).is_some() {
                     MigrationAccessError::NewerSchema {
                         observed: initial_ver,
                         supported: SCHEMA_VERSION,
@@ -2224,6 +2229,7 @@ impl Db {
                     crate::db_migrate::verify_v118_schema(&conn)?;
                     crate::db_migrate::verify_v124_schema(&conn)?;
                     crate::db_migrate::verify_v125_schema(&conn)?;
+                    crate::db_migrate::verify_v126_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2383,6 +2389,14 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_ci_log_cache_worktree
               ON ci_log_cache(worktree, fetched_at);
+            -- Verified failed-job identities outlive the bounded CI log cache.
+            CREATE TABLE IF NOT EXISTS ci_run_failed_jobs (
+              worktree TEXT NOT NULL,
+              run_id   TEXT NOT NULL,
+              job_id   TEXT NOT NULL,
+              job_name TEXT NOT NULL,
+              PRIMARY KEY (worktree, run_id, job_id)
+            );
             -- v62: intent marker for a single `(worktree, run, job, head)`
             -- autofix spend. It is cache-side state, never provider truth.
             CREATE TABLE IF NOT EXISTS ci_autofix_dedupe (
@@ -2975,6 +2989,7 @@ impl Db {
         crate::db_migrate::migrate_v123(&conn)?;
         crate::db_migrate::migrate_v124(&conn)?;
         crate::db_migrate::migrate_v125(&conn)?;
+        crate::db_migrate::migrate_v126(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3090,6 +3105,7 @@ impl Db {
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v124_schema(&conn)?;
             crate::db_migrate::verify_v125_schema(&conn)?;
+            crate::db_migrate::verify_v126_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3236,7 +3252,10 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        for row in rows.filter_map(|r| r.ok()) {
+        // Propagate decode/step errors: silently skipping a bad row would
+        // return a short inbox with no indication anything was lost.
+        for row in rows {
+            let row = row?;
             if out.len() >= limit {
                 break;
             }
@@ -3280,7 +3299,9 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        for row in rows.filter_map(|r| r.ok()) {
+        // Propagate decode/step errors rather than under-counting the badge.
+        for row in rows {
+            let row = row?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

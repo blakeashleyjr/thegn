@@ -112,6 +112,7 @@ fn expansion_error(e: ExpansionError) -> ControlError {
             ControlError::InvalidArgument(format!("{e}: narrow the requested window"))
         }
         ExpansionError::Budget(_) => ControlError::ResourceExhausted(e.to_string()),
+        ExpansionError::UnsupportedRecurrence => ControlError::InvalidArgument(e.to_string()),
         ExpansionError::InvalidSpan | ExpansionError::Arithmetic => {
             ControlError::Internal(anyhow::anyhow!("{e}"))
         }

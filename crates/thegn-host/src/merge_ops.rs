@@ -1762,7 +1762,7 @@ mod tests {
             "-C".into(),
             remote_repo.to_str().unwrap().into(),
             "rev-parse".into(),
-            "--abbrev-ref".into(),
+            "--symbolic-full-name".into(),
             "HEAD".into(),
         ]);
         // Stub only the exact enqueue lookup; never evaluate a provider script

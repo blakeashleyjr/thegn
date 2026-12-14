@@ -1589,7 +1589,7 @@ pub(crate) fn db_worktree_list_with_snapshot(
     // best-effort: the stamp is a cache annotation for the report; the skip
     // below is what keeps the contested rows out of routing this pass. It is
     // reconciled every pass, so resolving the ambiguity clears it.
-    let _ = db.reconcile_legacy_tab_quarantine(&contested, QUARANTINE_AMBIGUOUS_TAB);
+    reconcile_tab_quarantine(db, &contested, QUARANTINE_AMBIGUOUS_TAB);
     for w in rows {
         if ambiguous.contains(&(w.repo_root.clone(), w.tab_name.clone())) {
             continue;
@@ -1766,6 +1766,20 @@ fn observe_rows_warm(
             .collect()
     };
     crate::worktree_snapshot::observe_rows_cheap(rows, |path| cached.get(path).cloned())
+}
+
+/// Best-effort legacy tab quarantine reconcile: a database error leaves stale
+/// stamps (or contested rows unstamped) for `thegn doctor`, so it is logged
+/// rather than dropped.
+fn reconcile_tab_quarantine(db: &thegn_core::db::Db, contested: &[String], reason: &str) {
+    if let Err(error) = db.reconcile_legacy_tab_quarantine(contested, reason) {
+        tracing::warn!(
+            target: "thegn::db",
+            error = %format!("{error:#}"),
+            contested = contested.len(),
+            "legacy tab quarantine reconcile failed; quarantine stamps may be stale"
+        );
+    }
 }
 
 /// The reason string stamped on registry rows whose legacy tab name is
@@ -2016,9 +2030,13 @@ fn collect_sidebar_status(
     let gate_remote_scans = lifecycle.enabled && lifecycle.serve_cached_glyphs;
 
     // Badge counts (item 28): unread + alert notifications grouped by worktree.
-    status.unread_counts = db
-        .get_unread_counts_by_worktree(counted_kinds)
-        .unwrap_or_default();
+    status.unread_counts = match db.get_unread_counts_by_worktree(counted_kinds) {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::warn!(%error, "unread notification badge query failed during hydration");
+            Default::default()
+        }
+    };
     status.alert_counts = db
         .get_alert_counts_by_worktree(alert_kinds)
         .unwrap_or_default();
@@ -2932,6 +2950,75 @@ fn cached_pr_applies(
             }
             _ => true,
         }
+}
+
+#[cfg(test)]
+mod canonical_pr_hydration_tests {
+    use super::cached_pr_applies;
+    use thegn_core::forge::model::{PanelState, PrPanel, PrStatus};
+    use thegn_core::remote::GitLoc;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
+    fn matching_pr_published_for_canonical_branch_passes_hydration_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(root.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed: {status}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "hydrate-test"]);
+        git(&["config", "user.email", "hydrate@example.invalid"]);
+        std::fs::write(root.path().join("README"), "topic\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-qm", "topic"]);
+        git(&["branch", "-M", "topic"]);
+        git(&["tag", "topic"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fork/widget.git",
+        ]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/org/widget.git",
+        ]);
+        git(&["config", "branch.topic.remote", "upstream"]);
+        git(&["config", "branch.topic.pushRemote", "origin"]);
+        let loc = GitLoc::Local(root.path().to_path_buf());
+        let scope = thegn_core::forge::checkout::checkout_scope(&loc).unwrap();
+        assert_eq!(scope.branch, "topic");
+        let panel = PrPanel {
+            state: PanelState::Pr(Box::new(PrStatus {
+                number: 7,
+                state: "OPEN".into(),
+                url: "https://github.com/org/widget/pull/7".into(),
+                head_ref_name: "topic".into(),
+                ..Default::default()
+            })),
+            worktree: GitLoc::worktree_cache_key(root.path()),
+            branch: scope.branch.clone(),
+            fetched_at: 0,
+            threads: Vec::new(),
+            issues: Vec::new(),
+            source_scope: Some(scope.clone()),
+        };
+
+        assert!(cached_pr_applies(
+            &panel,
+            &GitLoc::worktree_cache_key(root.path()),
+            &loc.path(),
+            &scope.branch,
+            Some(&scope),
+        ));
+    }
 }
 
 /// Map the typed PR cache into the panel's pr/checks/threads/issues fields.

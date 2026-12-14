@@ -20,6 +20,9 @@ bundle.rs
 # per-OS `OsStr` constructors, so only the two identity fixtures are cfg-gated.
 config_daemon.rs
 config_write.rs
+# TEST-ONLY cfg (THE-3359): the nested-worktree ownership regression creates a
+# real symlinked alias of a crawl root; std has no portable symlink API.
+db_semantic.rs
 fsperm.rs
 merge_guard.rs
 profile.rs
@@ -62,6 +65,9 @@ devcontainer_select.rs
 # remote.rs: TEST-ONLY cfg(unix) (THE-2731): two bounded-cleanup tests drive `sh -c sleep`; the
 # production cleanup deadline logic is platform-neutral.
 remote.rs
+# git_memo.rs: TEST-ONLY cfg(unix) (THE-3380): raw non-UTF-8 OsString construction and stable
+# ctime-linked-worktree cache fixtures use Unix semantics; the production memo stays platform-free.
+git_memo.rs
 # TEST-ONLY cfg (THE-516): symlink-alias and raw non-UTF-8 path fixtures for
 # exact Git worktree/repository identity need std::os::unix APIs; the
 # production identity code routes platform bytes through util.rs.

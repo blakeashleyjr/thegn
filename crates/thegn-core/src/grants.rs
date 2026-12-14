@@ -28,6 +28,14 @@ pub enum GrantKind {
 }
 
 impl GrantKind {
+    /// Every grant kind, in manifest order.
+    pub const ALL: [GrantKind; 4] = [
+        GrantKind::Exec,
+        GrantKind::Download,
+        GrantKind::NpmInstall,
+        GrantKind::CargoInstall,
+    ];
+
     /// Parse the manifest token (`process:exec`, `download_file`,
     /// `npm:install`, `cargo:install`).
     pub fn parse(s: &str) -> Option<GrantKind> {
@@ -178,12 +186,7 @@ mod tests {
 
     #[test]
     fn grant_kind_parse_round_trip() {
-        for k in [
-            GrantKind::Exec,
-            GrantKind::Download,
-            GrantKind::NpmInstall,
-            GrantKind::CargoInstall,
-        ] {
+        for k in GrantKind::ALL {
             assert_eq!(GrantKind::parse(k.token()), Some(k));
         }
         assert_eq!(GrantKind::parse("bogus"), None);

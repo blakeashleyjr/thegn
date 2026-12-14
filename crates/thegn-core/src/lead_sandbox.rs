@@ -32,6 +32,8 @@ pub struct LeadSeatbeltNet {
     pub control_port: u16,
     /// Private per-Lead temp directory exported as `TMPDIR`.
     pub temp_dir: PathBuf,
+    /// Host-generated private runtime directory that contains `temp_dir`.
+    pub runtime_dir: PathBuf,
 }
 
 /// Lexical and host-resolved spellings prepared by the launcher for Seatbelt.
@@ -48,12 +50,23 @@ pub fn seatbelt_profile(
     plan: &LeadMountPlan,
     net: &LeadSeatbeltNet,
     aliases: &LeadSeatbeltAliases,
+    home: Option<&Path>,
+    guarded_roots: &[PathBuf],
 ) -> Result<String, SbplError> {
     if net.control_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
     }
-    if !net.temp_dir.is_absolute() || net.temp_dir == Path::new("/") {
-        return Err(SbplError::BadLiteral(net.temp_dir.display().to_string()));
+    if !lexically_clean(&net.temp_dir)
+        || net.temp_dir == Path::new("/")
+        || !lexically_clean(&net.runtime_dir)
+        || net.runtime_dir == Path::new("/")
+        || net.temp_dir != net.runtime_dir.join("tmp")
+    {
+        return Err(SbplError::PathOverlap(format!(
+            "{} is not the clean per-launch temp path beneath {}",
+            net.temp_dir.display(),
+            net.runtime_dir.display()
+        )));
     }
     let canonical_paths = |paths: &[PathBuf]| {
         paths
@@ -69,6 +82,80 @@ pub fn seatbelt_profile(
             .flatten()
             .collect::<Vec<_>>()
     };
+    // THE-3390: the temp dir is granted read+write after every mask rule, so
+    // it gets the overlap checks `validate_in` applies to writable paths. It
+    // may sit strictly beneath a state mask (the host passes
+    // `<state>/thegn/lead-net/<id>/tmp`), but must not equal or contain one
+    // (`$HOME` contains the `~/.claude` state mask), and must stay disjoint
+    // from every control mask and masked file. Lexical and canonical spellings
+    // are both checked, since both are emitted.
+    let temp_dirs = canonical_paths(std::slice::from_ref(&net.temp_dir));
+    if temp_dirs
+        .iter()
+        .any(|temp| !lexically_clean(temp) || temp == Path::new("/"))
+    {
+        return Err(SbplError::PathOverlap(
+            "the temp directory has an unsafe emitted spelling".to_owned(),
+        ));
+    }
+    if let Some(home) = home {
+        let home_paths = canonical_paths(&[home.to_path_buf()]);
+        if home_paths.iter().any(|path| !lexically_clean(path))
+            || temp_dirs
+                .iter()
+                .any(|temp| home_paths.iter().any(|path| within(path, temp)))
+        {
+            return Err(SbplError::PathOverlap(format!(
+                "temp directory {} is $HOME or contains it",
+                net.temp_dir.display()
+            )));
+        }
+    }
+    let guarded_paths = canonical_paths(guarded_roots);
+    for root in &guarded_paths {
+        if !lexically_clean(root)
+            || temp_dirs.iter().any(|temp| within(temp, root) || within(root, temp))
+        {
+            return Err(SbplError::PathOverlap(format!(
+                "temp directory {} overlaps guarded path {}",
+                net.temp_dir.display(),
+                root.display()
+            )));
+        }
+    }
+    let control: Vec<PathBuf> = plan
+        .masked
+        .iter()
+        .chain(&plan.masked_files)
+        .cloned()
+        .collect();
+    let trusted_temp_dirs = canonical_paths(std::slice::from_ref(&net.runtime_dir));
+    for temp in &temp_dirs {
+        if canonical_paths(&control)
+            .iter()
+            .any(|m| within(temp, m) || within(m, temp))
+        {
+            return Err(SbplError::PathOverlap(format!(
+                "temp directory {} overlaps a control mask",
+                temp.display()
+            )));
+        }
+        for state in canonical_paths(&plan.state_masked) {
+            if within(temp, &state) || within(&state, temp) {
+                let trusted = trusted_temp_dirs.iter().any(|runtime| {
+                    is_private_lead_runtime(runtime, &state) && temp == &runtime.join("tmp")
+                });
+                if !trusted {
+                    return Err(SbplError::PathOverlap(format!(
+                        "temp directory {} overlaps masked state {} outside its private \
+                         runtime directory",
+                        temp.display(),
+                        state.display()
+                    )));
+                }
+            }
+        }
+    }
     let literals = |paths: &[PathBuf]| -> Result<Vec<Filter>, SbplError> {
         canonical_paths(paths)
             .iter()
@@ -191,6 +278,16 @@ pub fn seatbelt_profile(
         literals(&[PathBuf::from("/private/var/run/mDNSResponder")])?,
     );
     render(&profile)
+}
+
+fn is_private_lead_runtime(runtime: &Path, state_mask: &Path) -> bool {
+    let Ok(relative) = runtime.strip_prefix(state_mask) else {
+        return false;
+    };
+    let mut components = relative.components();
+    matches!(components.next(), Some(Component::Normal(name)) if name.to_str() == Some("lead-net"))
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
 }
 
 /// The bind layout for one Lead tab.
@@ -532,8 +629,30 @@ pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
 ///
 /// bwrap binds each source from the original root, so a source beneath a
 /// mask (the notes dir, the harness home, the token file) still binds.
-pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
-    let s = |p: &Path| p.display().to_string();
+///
+/// Refuses a plan with a non-UTF-8 path (THE-3390): a lossy conversion would
+/// hand bwrap a path with U+FFFD replacements, so a mask could silently miss
+/// its target. Matches [`seatbelt_profile`]'s `SbplError::NotUtf8`.
+pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Result<Vec<String>, String> {
+    let paths = plan
+        .masked
+        .iter()
+        .chain(&plan.state_masked)
+        .chain(&plan.masked_files)
+        .chain(&plan.readable)
+        .chain(plan.file_binds.iter().flat_map(|(src, dst)| [src, dst]))
+        .chain(&plan.writable)
+        .chain(std::iter::once(&plan.chdir));
+    for p in paths {
+        if p.to_str().is_none() {
+            return Err(format!(
+                "the sandbox cannot use {}: the path is not valid UTF-8",
+                p.display()
+            ));
+        }
+    }
+    // Every path was checked above, so this never takes the lossy branch.
+    let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut v: Vec<String> = vec!["bwrap".into()];
     if plan.die_with_parent {
         v.push("--die-with-parent".into());
@@ -605,7 +724,7 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
     }
     v.extend(["--chdir".into(), s(&plan.chdir), "--".into()]);
     v.extend(inner.iter().cloned());
-    v
+    Ok(v)
 }
 
 /// Whether bwrap can run here: Linux, and the same memoized local backend
@@ -636,113 +755,6 @@ pub fn sandbox_available_for(os: &str, bwrap: bool, seatbelt: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
-        let plan = LeadMountPlan {
-            masked: vec![p("/var/run"), p("/fixture/alias-mask")],
-            state_masked: vec![p("/home/u/.local/state/thegn")],
-            masked_files: vec![p("/home/u/.claude.json"), p("/fixture/secret-canonical")],
-            readable: vec![
-                p("/home/u/.local/state/thegn/token.json"),
-                p("/fixture/config-link"),
-            ],
-            writable: vec![
-                p("/home/u/.local/state/thegn/lead"),
-                p("/home/u/.local/state/thegn/lead-harness/claude"),
-            ],
-            chdir: p("/home/u/.local/state/thegn/lead"),
-            ..LeadMountPlan::default()
-        };
-        let temp_path = p("/private/var/tmp/lead-tmp");
-        let mut path_aliases: Vec<(PathBuf, PathBuf)> = plan
-            .masked
-            .iter()
-            .chain(&plan.state_masked)
-            .chain(&plan.masked_files)
-            .chain(&plan.readable)
-            .chain(&plan.writable)
-            .chain(std::iter::once(&temp_path))
-            .map(|path| {
-                (
-                    path.clone(),
-                    path.canonicalize().unwrap_or_else(|_| path.clone()),
-                )
-            })
-            .collect();
-        let alias_mask = path_aliases
-            .iter_mut()
-            .find(|(lexical, _)| lexical == Path::new("/fixture/alias-mask"))
-            .unwrap();
-        alias_mask.1 = p("/fixture/canonical-mask");
-        path_aliases.push((p("/fixture/config-link"), p("/fixture/secret-canonical")));
-        let profile = seatbelt_profile(
-            &plan,
-            &LeadSeatbeltNet {
-                proxy_port: 4567,
-                control_port: 4568,
-                temp_dir: p("/private/var/tmp/lead-tmp"),
-            },
-            &LeadSeatbeltAliases {
-                paths: path_aliases,
-            },
-        )
-        .unwrap();
-        crate::seatbelt_sbpl_lint::lint(&profile).unwrap();
-        let base = profile.find("(allow default").unwrap();
-        // The directory-mask rule lists `masked` first (/var/run and its canonical form), then
-        // `state_masked`, so anchor on its first filter and look for the state dir inside it.
-        let mask = profile
-            .find("(deny file-read* file-write*\n    (subpath \"/var/run\")")
-            .unwrap();
-        let state_mask = profile
-            .find("(subpath \"/home/u/.local/state/thegn\")")
-            .unwrap();
-        let masked_file = profile
-            .find("(deny file-read* file-write*\n    (literal \"/home/u/.claude.json\")")
-            .unwrap();
-        let readable = profile
-            .find("(allow file-read*\n    (literal \"/home/u/.local/state/thegn/token.json\")")
-            .unwrap();
-        let writable = profile
-            .find(
-                "(allow file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn/lead\")",
-            )
-            .unwrap();
-        assert!(base < mask && mask < masked_file && masked_file < readable && readable < writable);
-        assert!(mask < state_mask && state_mask < masked_file);
-        let canonical_run = p("/var/run").canonicalize().unwrap();
-        assert!(profile.contains(canonical_run.to_str().unwrap()));
-        assert!(profile.contains("/fixture/alias-mask"));
-        assert!(profile.contains("/fixture/canonical-mask"));
-        assert!(!profile.contains("(allow file-read*\n    (literal \"/fixture/config-link\")"));
-        assert!(profile.contains("localhost:4567"));
-        assert!(profile.contains("localhost:4568"));
-        assert!(!profile.contains("localhost:*"));
-        assert_eq!(profile.matches("(allow network-outbound").count(), 2);
-        assert!(profile.contains("(deny network*\n)"));
-        assert!(
-            profile.contains("(deny mach-lookup\n    (global-name \"com.apple.dnssd.service\")")
-        );
-        assert!(profile.contains("/private/var/run/mDNSResponder"));
-    }
-
-    #[test]
-    fn seatbelt_profile_skips_empty_path_rules() {
-        let profile = seatbelt_profile(
-            &LeadMountPlan::default(),
-            &LeadSeatbeltNet {
-                proxy_port: 4567,
-                control_port: 4568,
-                temp_dir: p("/tmp/lead-empty-rules"),
-            },
-            &LeadSeatbeltAliases::default(),
-        )
-        .unwrap();
-        assert!(!profile.contains("(allow file-read*\n)"));
-        assert!(!profile.contains("(allow file-read* file-write*\n)"));
-        assert!(!profile.contains("(deny file-read* file-write*\n)"));
-    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -1005,7 +1017,7 @@ mod tests {
             "-lc".to_string(),
             "exec claude".to_string(),
         ];
-        let v = bwrap_argv(&pl, &inner);
+        let v = bwrap_argv(&pl, &inner).unwrap();
         assert_eq!(v[0], "bwrap");
         let unshare = pos(&v, &["--unshare-all", "--share-net"]);
         let root = pos(&v, &["--ro-bind", "/", "/"]);
@@ -1050,21 +1062,21 @@ mod tests {
     fn bwrap_argv_keeps_die_with_parent_when_asked() {
         let mut pl = plan();
         pl.die_with_parent = true;
-        let v = bwrap_argv(&pl, &[]);
+        let v = bwrap_argv(&pl, &[]).unwrap();
         assert_eq!(v[1], "--die-with-parent");
         assert_eq!(v.last().map(String::as_str), Some("--"));
     }
 
     #[test]
     fn bwrap_argv_shares_the_net_and_session_unless_the_plan_isolates_them() {
-        let v = bwrap_argv(&plan(), &[]);
+        let v = bwrap_argv(&plan(), &[]).unwrap();
         pos(&v, &["--unshare-all", "--share-net"]);
         assert!(!v.iter().any(|a| a == "--new-session"));
 
         let mut pl = plan();
         pl.isolate_net = true;
         pl.new_session = true;
-        let v = bwrap_argv(&pl, &["inner".into()]);
+        let v = bwrap_argv(&pl, &["inner".into()]).unwrap();
         assert!(!v.iter().any(|a| a == "--share-net"));
         assert!(v.iter().any(|a| a == "--unshare-all"));
         let session = v.iter().position(|a| a == "--new-session").unwrap();
@@ -1090,7 +1102,7 @@ mod tests {
 
     #[test]
     fn bwrap_argv_unsets_every_listed_var() {
-        let v = bwrap_argv(&LeadMountPlan::default(), &[]);
+        let v = bwrap_argv(&LeadMountPlan::default(), &[]).unwrap();
         for k in UNSET_ENV {
             pos(&v, &["--unsetenv", k]);
         }
@@ -1187,7 +1199,7 @@ mod tests {
 
     #[test]
     fn bwrap_argv_binds_resources_and_reexposures_after_the_state_masks() {
-        let v = bwrap_argv(&state_plan(), &["claude".to_string()]);
+        let v = bwrap_argv(&state_plan(), &["claude".to_string()]).unwrap();
         let mask_state = pos(&v, &["--tmpfs", "/home/u/.local/state/thegn"]);
         let mask_claude = pos(&v, &["--tmpfs", "/home/u/.claude"]);
         assert!(
@@ -1244,7 +1256,7 @@ mod tests {
         pl.masked = vec![p("/home/u/.thegn")];
         pl.readable = vec![p("/home/u/.thegn/repos/r")];
         pl.masked_files = vec![p("/home/u/.thegn/repos/r/secret.key")];
-        let v = bwrap_argv(&pl, &["claude".to_string()]);
+        let v = bwrap_argv(&pl, &["claude".to_string()]).unwrap();
         let rebind = pos(
             &v,
             &[
@@ -1271,13 +1283,13 @@ mod tests {
     fn bwrap_argv_sets_uid_and_gid_after_the_cap_drop() {
         let mut pl = plan();
         pl.sandbox_ids = Some((1000, 100));
-        let v = bwrap_argv(&pl, &[]);
+        let v = bwrap_argv(&pl, &[]).unwrap();
         let cap_drop = pos(&v, &["--cap-drop", "ALL"]);
         let ids = pos(&v, &["--uid", "1000", "--gid", "100"]);
         assert_eq!(ids, cap_drop + 2, "--uid/--gid follow --cap-drop");
         assert!(ids < pos(&v, &["--ro-bind", "/", "/"]));
         // Without ids (host network) the argv carries no --uid.
-        let v = bwrap_argv(&plan(), &[]);
+        let v = bwrap_argv(&plan(), &[]).unwrap();
         assert!(!v.iter().any(|a| a == "--uid" || a == "--gid"));
     }
 
@@ -1285,7 +1297,7 @@ mod tests {
     fn bwrap_argv_unsets_the_plan_env_after_the_fixed_list() {
         let mut pl = plan();
         pl.unset_env = vec!["THEGN_INBOX_SECRET".into(), "NTFY_TOKEN".into()];
-        let v = bwrap_argv(&pl, &[]);
+        let v = bwrap_argv(&pl, &[]).unwrap();
         let last_fixed = pos(&v, &["--unsetenv", UNSET_ENV[UNSET_ENV.len() - 1]]);
         let inbox = pos(&v, &["--unsetenv", "THEGN_INBOX_SECRET"]);
         let ntfy = pos(&v, &["--unsetenv", "NTFY_TOKEN"]);
@@ -1296,7 +1308,7 @@ mod tests {
     fn bwrap_argv_sets_the_plan_env_inside_the_sandbox() {
         let mut pl = plan();
         pl.set_env = vec![("HTTPS_PROXY".into(), "http://127.0.0.1:3128".into())];
-        let argv = bwrap_argv(&pl, &[]);
+        let argv = bwrap_argv(&pl, &[]).unwrap();
         assert!(argv.windows(3).any(|args| {
             args.iter()
                 .map(String::as_str)

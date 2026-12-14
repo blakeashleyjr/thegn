@@ -83,7 +83,7 @@ service boundaries.
 
 ## Runtime, ledger and driver (THE-2877)
 
-Amends the statement above: schema v125 adds `cloud_workers` (id, env,
+Amends the statement above: schema v126 adds `cloud_workers` (id, env,
 provider, provider ref, worktree, base SHA, state, roster row id, cost,
 created/updated) and the append-only `cloud_worker_events` log.
 

@@ -410,7 +410,7 @@ pub(crate) struct AgentTaskRun<'a> {
     pub timeout_secs: u64,
     /// When `Some`, run the agent command INSIDE this resolved sandbox. `None`
     /// is reserved for an explicit, audited host opt-out. The floor decision
-    /// itself is made by [`agent_floor_gate`] before this run — a fail-closed
+    /// itself is made by `agent_floor_gate` before this run — a fail-closed
     /// miss never reaches here.
     pub sandbox: Option<thegn_core::sandbox::SandboxSpec>,
     /// Run with a credential-free environment. Every autonomous handoff
@@ -782,6 +782,39 @@ pub(crate) fn agent_floor_gate(
     agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
 }
 
+/// Resolve a queue agent dispatch using the caller's already-open state DB.
+/// CI log ingestion uses this so its fixture and dispatch gate share a private
+/// database without changing process-global state paths.
+pub(crate) fn agent_floor_gate_with_db(
+    full: &thegn_core::config::Config,
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+) -> AgentDispatch {
+    if !sandbox_on {
+        return match effective_uncontained_agent_sandbox_with_db(full, worktree, db) {
+            Ok((effective, profile_known)) => {
+                uncontained_agent_gate(&effective, Some(worktree), profile_known)
+            }
+            Err(reason) => AgentDispatch::InfraHold(reason),
+        };
+    }
+    let effective = effective_queue_fixer_sandbox_with_db(full, worktree, db).map(|sandbox| {
+        require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed))
+    });
+    agent_floor_gate_with_effective_check_and_db(
+        full,
+        db,
+        worktree,
+        floor,
+        on_miss,
+        effective,
+        |_| None,
+    )
+}
+
 /// Resolve a queued agent sandbox while requiring a particular profile. Used
 /// by merge gates, whose isolation policy is independent of the worktree's
 /// ordinary sandbox profile.
@@ -851,6 +884,14 @@ fn effective_uncontained_agent_sandbox(
 ) -> Result<(thegn_core::config::SandboxConfig, bool), String> {
     let db = thegn_core::db::Db::open()
         .map_err(|error| format!("could not read the worktree isolation pin: {error:#}"))?;
+    effective_uncontained_agent_sandbox_with_db(full, worktree, &db)
+}
+
+fn effective_uncontained_agent_sandbox_with_db(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    db: &thegn_core::db::Db,
+) -> Result<(thegn_core::config::SandboxConfig, bool), String> {
     let selection = db
         .worktree_sandbox_profile(worktree)
         .map_err(|error| format!("could not read the worktree isolation pin: {error:#}"))?;
@@ -880,7 +921,7 @@ fn effective_uncontained_agent_sandbox(
     }
     let mut environment = environment;
     crate::handlers::repo_trust::apply_zone(
-        &db,
+        db,
         full,
         &worktree_path.to_string_lossy(),
         &mut environment,
@@ -949,6 +990,18 @@ fn effective_agent_sandbox_at(
     repo_root: &std::path::Path,
     worktree: &std::path::Path,
 ) -> Result<thegn_core::config::SandboxConfig, String> {
+    let db = thegn_core::db::Db::open().map_err(|error| {
+        format!("could not read the worktree sandbox selection; refusing queued agent: {error:#}")
+    })?;
+    effective_agent_sandbox_at_with_db(full, repo_root, worktree, &db)
+}
+
+fn effective_agent_sandbox_at_with_db(
+    full: &thegn_core::config::Config,
+    repo_root: &std::path::Path,
+    worktree: &std::path::Path,
+    db: &thegn_core::db::Db,
+) -> Result<thegn_core::config::SandboxConfig, String> {
     if let Some(parse_error) = thegn_core::config::repo_overlay_parse_error(repo_root) {
         return Err(format!(
             "{} failed to parse; refusing to run the queued agent without the repo's sandbox policy",
@@ -956,9 +1009,6 @@ fn effective_agent_sandbox_at(
         ));
     }
     let loc = thegn_core::remote::GitLoc::Local(worktree.to_path_buf());
-    let db = thegn_core::db::Db::open().map_err(|error| {
-        format!("could not read the worktree sandbox selection; refusing queued agent: {error:#}")
-    })?;
     let selected = db
         .effective_env_selection(&worktree.to_string_lossy(), &repo_root.to_string_lossy())
         .map_err(|error| {
@@ -973,7 +1023,7 @@ fn effective_agent_sandbox_at(
             env.name
         ));
     }
-    crate::handlers::repo_trust::apply_zone(&db, full, &worktree.to_string_lossy(), &mut env);
+    crate::handlers::repo_trust::apply_zone(db, full, &worktree.to_string_lossy(), &mut env);
     Ok(env.sandbox)
 }
 
@@ -987,6 +1037,21 @@ fn effective_queue_fixer_sandbox(
     let repo_root = crate::merge_ops::repo_root_of(worktree_path)
         .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
     effective_queue_fixer_sandbox_at(full, &repo_root, worktree_path)
+}
+
+fn effective_queue_fixer_sandbox_with_db(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    db: &thegn_core::db::Db,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let worktree_path = std::path::Path::new(worktree);
+    let repo_root = crate::merge_ops::repo_root_of(worktree_path)
+        .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
+    let mut sandbox = effective_agent_sandbox_at_with_db(full, &repo_root, worktree_path, db)?;
+    sandbox.git.mode = thegn_core::config::SandboxGitMode::Full;
+    sandbox.git.credential = thegn_core::config::GitCredential::None;
+    sandbox.git.deploy_key.clear();
+    Ok(sandbox)
 }
 
 fn effective_queue_fixer_sandbox_at(
@@ -1023,6 +1088,38 @@ fn agent_floor_gate_with_effective_check(
     effective: Result<thegn_core::config::SandboxConfig, String>,
     check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
 ) -> AgentDispatch {
+    let effective = match effective {
+        Ok(effective) => effective,
+        Err(reason) => return AgentDispatch::InfraHold(reason),
+    };
+    let db = match thegn_core::db::Db::open() {
+        Ok(db) => db,
+        Err(error) => {
+            return AgentDispatch::InfraHold(format!(
+                "could not read the worktree isolation pin; refusing queued agent: {error:#}"
+            ));
+        }
+    };
+    agent_floor_gate_with_effective_check_and_db(
+        full,
+        &db,
+        worktree,
+        floor,
+        on_miss,
+        Ok(effective),
+        check,
+    )
+}
+
+fn agent_floor_gate_with_effective_check_and_db(
+    full: &thegn_core::config::Config,
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    effective: Result<thegn_core::config::SandboxConfig, String>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
     use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
     let effective = match effective {
         Ok(effective) => effective,
@@ -1034,15 +1131,14 @@ fn agent_floor_gate_with_effective_check(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("agent-task");
-    let pinned_profile =
-        match thegn_core::db::Db::open().and_then(|db| db.worktree_sandbox_profile(worktree)) {
-            Ok(profile) => profile,
-            Err(error) => {
-                return AgentDispatch::InfraHold(format!(
-                    "could not read the worktree isolation pin; refusing queued agent: {error:#}"
-                ));
-            }
-        };
+    let pinned_profile = match db.worktree_sandbox_profile(worktree) {
+        Ok(profile) => profile,
+        Err(error) => {
+            return AgentDispatch::InfraHold(format!(
+                "could not read the worktree isolation pin; refusing queued agent: {error:#}"
+            ));
+        }
+    };
     let global = thegn_core::config::SandboxConfig {
         profile: pinned_profile.unwrap_or(full.sandbox.profile),
         ..full.sandbox.clone()

@@ -202,7 +202,10 @@ pub fn meta_identity(meta: &std::fs::Metadata) -> (u64, i64) {
 ///
 /// Canonical paths are not enough: a bind mount resolves to a different
 /// canonical path for the same inode, so identity has to come from the
-/// filesystem. Unix uses `(st_dev, st_ino)`; elsewhere the canonical path is
+/// filesystem. Unix uses `(st_dev, st_ino)`; Windows uses the volume serial
+/// number and full 128-bit file ID from `GetFileInformationByHandleEx`, so a file
+/// replaced in place (for example a state DB restored from backup) gets a new
+/// identity. Elsewhere, or when the handle query fails, the canonical path is
 /// the best available approximation.
 pub fn file_identity(path: &std::path::Path) -> Option<String> {
     #[cfg(unix)]
@@ -213,12 +216,72 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        if let Some(identity) = windows_file_identity(path) {
+            return Some(identity);
+        }
         Some(
             std::fs::canonicalize(path)
                 .ok()?
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+}
+
+/// Volume serial number plus full file ID of `path` (file or directory).
+#[cfg(windows)]
+fn windows_file_identity(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    // Metadata-only access (no read/write rights) with backup semantics so
+    // directories open too; std's default share mode never blocks others.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: `file` owns a live kernel handle and `info` is valid output
+    // storage for the fixed-size Win32 structure.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // SAFETY: the call above initialized all fields on success.
+    let info = unsafe { info.assume_init() };
+    Some(format!(
+        "{:x}:{:02x?}",
+        info.VolumeSerialNumber, info.FileId.Identifier
+    ))
+}
+
+/// Return a filesystem identity suitable for memoizing schema verification.
+/// A path-only fallback is useful to callers that group filesystem paths, but
+/// cannot prove that a database was not replaced in place.
+pub(crate) fn file_identity_for_memo(path: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        file_identity(path)
+    }
+    #[cfg(windows)]
+    {
+        windows_file_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -524,9 +587,12 @@ fn identity_outcome(run: thegn_proc::Run) -> (Result<Vec<u8>, String>, bool) {
     (result, withhold)
 }
 
+/// Why a native path could not be captured within a caller's byte bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NativePathError {
+pub enum NativePathError {
+    /// The native path representation exceeds the requested bound.
     TooLong,
+    /// This platform has no supported native byte representation.
     #[allow(
         dead_code,
         reason = "constructed only on targets that are neither unix nor windows"
@@ -537,7 +603,7 @@ pub(crate) enum NativePathError {
 /// Capture the platform representation only after checking its borrowed size.
 /// This keeps a hostile path from forcing an allocation before the identity
 /// bound has been established.
-pub(crate) fn native_path_bytes_bounded(
+pub fn native_path_bytes_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, NativePathError> {
@@ -658,8 +724,31 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
 /// distinct sandboxes. FNV-1a 64-bit → fixed `len` base36 chars (36^6 ≈ 2.2e9 of
 /// space at the default length — ample for disambiguating worktrees).
 pub fn short_hash(s: &str, len: usize) -> String {
+    short_hash_bytes(s.as_bytes(), len)
+}
+
+/// [`short_hash`] of a path. A UTF-8 path hashes exactly as its string does, so
+/// existing digests are unchanged. A path that is not UTF-8 hashes its native
+/// bytes behind a NUL prefix instead of its lossy rendering: two such
+/// paths that differ only in invalid bytes stay distinct, and the prefix keeps
+/// the input from matching any UTF-8 path (a real path never contains NUL).
+pub fn path_short_hash(path: &Path, len: usize) -> String {
+    match path.to_str() {
+        Some(text) => short_hash(text, len),
+        None => {
+            let raw = native_path_bytes_bounded(path, 1024 * 1024)
+                .unwrap_or_else(|_| path.as_os_str().as_encoded_bytes().to_vec());
+            let mut input = Vec::with_capacity(raw.len() + 1);
+            input.push(0);
+            input.extend_from_slice(&raw);
+            short_hash_bytes(&input, len)
+        }
+    }
+}
+
+fn short_hash_bytes(bytes: &[u8], len: usize) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis
-    for b in s.as_bytes() {
+    for b in bytes {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
     }
@@ -2231,6 +2320,62 @@ fn platform_hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two worktrees whose paths differ only in invalid UTF-8 bytes once shared
+    /// one lossy rendering (`/w/\u{FFFD}/main`), so they resolved to one provider
+    /// id and one remote sandbox (THE-3365).
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_worktrees_get_distinct_provider_ids() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let a = Path::new(OsStr::from_bytes(b"/w/\xff/main"));
+        let b = Path::new(OsStr::from_bytes(b"/w/\xfe/main"));
+        let lossy = Path::new("/w/\u{FFFD}/main");
+        assert_ne!(path_short_hash(a, 12), path_short_hash(b, 12));
+        assert_ne!(path_short_hash(a, 12), path_short_hash(lossy, 12));
+        for template in [
+            "",
+            "{hash}",
+            "{slug}",
+            "{repo}-{slug}",
+            "{worktree}",
+            "{repo}-{worktree}",
+        ] {
+            let ia = crate::envbuild::effective_provider_id(template, a, Some("repo"));
+            let ib = crate::envbuild::effective_provider_id(template, b, Some("repo"));
+            let il = crate::envbuild::effective_provider_id(template, lossy, Some("repo"));
+            assert_ne!(ia, ib, "template {template:?}");
+            assert_ne!(ia, il, "template {template:?}");
+            let legacy_a = crate::envbuild::legacy_effective_provider_id(template, a, Some("repo"));
+            let legacy_b = crate::envbuild::legacy_effective_provider_id(template, b, Some("repo"));
+            assert_ne!(legacy_a, legacy_b, "legacy template {template:?}");
+        }
+        // A UTF-8 path keeps its exact pre-fix digest, so live sandboxes keep
+        // their ids.
+        let utf8 = Path::new("/w/x/main");
+        assert_eq!(path_short_hash(utf8, 12), short_hash("/w/x/main", 12));
+    }
+
+    #[test]
+    fn file_identity_changes_when_a_file_is_replaced_in_place() {
+        // THE-3367: the DB open memo keys verification on this identity, so a
+        // state DB restored from backup over the live path must not keep the
+        // old identity (it did on Windows when identity was path-only).
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("state.db");
+        let backup = dir.path().join("backup.db");
+        std::fs::write(&live, b"live").unwrap();
+        std::fs::write(&backup, b"backup").unwrap();
+        let before = file_identity(&live).unwrap();
+        assert_eq!(file_identity(&live).as_deref(), Some(before.as_str()));
+        std::fs::rename(&backup, &live).unwrap();
+        let after = file_identity(&live).unwrap();
+        assert_ne!(before, after, "a replaced file needs a fresh identity");
+        // Directories still have an identity (callers key directories too).
+        assert!(file_identity(dir.path()).is_some());
+        assert!(file_identity(&dir.path().join("absent")).is_none());
+    }
 
     #[test]
     fn kvm_probe_opens_read_write_without_touching_the_device() {

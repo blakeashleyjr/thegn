@@ -225,6 +225,8 @@ impl Default for Profile {
 pub enum SbplError {
     /// A literal contains a quote, backslash, or control character.
     BadLiteral(String),
+    /// A sandbox path grant overlaps a path that must remain protected.
+    PathOverlap(String),
     /// A path cannot be represented as a UTF-8 SBPL string.
     NotUtf8(String),
     /// A literal contains a control character.
@@ -248,6 +250,9 @@ impl std::fmt::Display for SbplError {
         match self {
             Self::BadLiteral(value) => {
                 write!(f, "SBPL literal contains an unsafe character: {value:?}")
+            }
+            Self::PathOverlap(value) => {
+                write!(f, "Seatbelt path grant overlaps a protected path: {value}")
             }
             Self::NotUtf8(path) => {
                 write!(f, "SBPL path is not valid UTF-8: {path}")

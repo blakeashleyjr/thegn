@@ -48,6 +48,19 @@ re-parsed, and entities that vanished from a re-parsed file MUST be removed.
 - **WHEN** a re-parse of a file no longer contains a previously-recorded entity
 - **THEN** that entity's row and the edges touching it are removed from the graph
 
+#### Scenario: A caller that drops a call loses its edge
+
+- **WHEN** a re-parsed file's entity no longer names a callee it has an edge to,
+  and that callee's file is not re-queried in the same pass
+- **THEN** that caller → callee edge is removed, while edges from callers that
+  still name the callee are kept
+
+#### Scenario: An oversized diff completes as an empty pass
+
+- **WHEN** the worktree's `git diff HEAD` exceeds the bounded probe's output limit
+- **THEN** the graph pass completes with no edges written and is recorded as
+  done, so later refreshes do not re-run the same oversized diff
+
 ### Requirement: Blast-radius, coverage, and risk are computed by pure tested logic
 
 thegn SHALL compute the blast-radius summary — caller count, distinct caller
@@ -187,6 +200,28 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
 - **WHEN** the fs-watcher reports changed paths in an indexed worktree
 - **THEN** only files whose `source_hash` differs are re-parsed, and
   entities that vanished from a re-parsed file are removed
+
+#### Scenario: A file with no entities is not re-parsed while unchanged
+
+- **WHEN** a git-listed tree-sitter file parses to zero entities (an empty
+  module, an import-only file) and a later crawl finds it unchanged
+- **THEN** its recorded `source_hash` skips the re-parse and the crawl does
+  not report a change for it
+
+#### Scenario: Sweeps keep files whose existence cannot be determined
+
+- **WHEN** a missing-file sweep cannot stat an indexed file (a permission or
+  I/O error rather than "not found")
+- **THEN** the file's rows are kept; only a positively absent file is pruned,
+  and the unreadable worktree remains protected
+
+#### Scenario: Equivalent worktree roots share semantic index ownership
+
+- **WHEN** a semantic crawl uses a symlinked or trailing-slash spelling of a
+  registered worktree root
+- **THEN** indexed rows under its canonical spelling are selected and stale
+  rows owned by that worktree are pruned
+- **AND** stale rows owned by a nested registered worktree are preserved
 
 ### Requirement: The repo map is rendered by pure ranked logic
 

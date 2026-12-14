@@ -281,7 +281,7 @@ fn parse_worktree_identity_records(
 
     // `-z` is an exact framing contract. Missing the final NUL is a truncated
     // capture, not permission to reinterpret path bytes as line records.
-    if !porcelain.last().is_some_and(|byte| *byte == 0) {
+    if porcelain.last().is_none_or(|byte| *byte != 0) {
         return Err(IdentityError::GitProbeFailed {
             operation: "truncated Git worktree framing",
         });
@@ -1339,8 +1339,66 @@ pub enum RenameRecovery {
     RolledBack,
 }
 
+const RENAME_INTENT_DIR: &str = "thegn-rename-state";
+const RENAME_INTENT_FILE: &str = "intent.json";
+const LEGACY_RENAME_INTENT_FILE: &str = "thegn-rename-intent.json";
+const RENAME_INTENT_LIMIT: u64 = 1024 * 1024;
+
+fn rename_intent_dir_path(root: &Path) -> PathBuf {
+    util::git_common_dir(root).join(rename_intent_dir_name())
+}
+
+fn rename_intent_dir_name() -> String {
+    #[cfg(unix)]
+    {
+        format!("{RENAME_INTENT_DIR}-{}", nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        RENAME_INTENT_DIR.to_owned()
+    }
+}
+
 fn rename_intent_path(root: &Path) -> PathBuf {
-    util::git_common_dir(root).join("thegn-rename-intent.json")
+    rename_intent_dir_path(root).join(RENAME_INTENT_FILE)
+}
+
+fn legacy_rename_intent_path(root: &Path) -> PathBuf {
+    util::git_common_dir(root).join(LEGACY_RENAME_INTENT_FILE)
+}
+
+fn open_rename_intent_dir(root: &Path) -> std::io::Result<crate::fsperm::PrivateDir> {
+    let name = rename_intent_dir_name();
+    crate::fsperm::ensure_private_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&name),
+    )
+}
+
+fn read_legacy_rename_intent(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path = legacy_rename_intent_path(root);
+    let file = match crate::fsperm::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !crate::fsperm::owned_by_current_user(&file.metadata()?) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "legacy rename intent is owned by another user",
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(RENAME_INTENT_LIMIT.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > RENAME_INTENT_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "legacy rename intent exceeds the read limit",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn write_rename_intent(root: &Path, intent: &RenameIntent) -> Result<(), String> {
@@ -1351,22 +1409,44 @@ fn write_rename_intent(root: &Path, intent: &RenameIntent) -> Result<(), String>
             path.display()
         )
     })?;
-    crate::fsperm::write_owner_only_atomic(&path, &bytes).map_err(|error| {
-        format!(
-            "could not write rename intent at {}: {error}",
-            path.display()
-        )
-    })
+    open_rename_intent_dir(root)
+        .map_err(|error| {
+            format!(
+                "could not access rename intent directory at {}: {error}",
+                path.display()
+            )
+        })?
+        .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "could not write rename intent at {}: {error}",
+                path.display()
+            )
+        })
 }
 
 fn clear_rename_intent(root: &Path) -> Result<(), String> {
     let path = rename_intent_path(root);
-    match std::fs::remove_file(&path) {
+    let directory = open_rename_intent_dir(root).map_err(|error| {
+        format!(
+            "could not access rename intent directory at {}: {error}",
+            path.display()
+        )
+    })?;
+    directory.remove_file(RENAME_INTENT_FILE).map_err(|error| {
+        format!(
+            "could not remove rename intent at {}: {error}",
+            path.display()
+        )
+    })?;
+    let legacy = legacy_rename_intent_path(root);
+    match std::fs::remove_file(&legacy) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
-            "could not remove rename intent at {}: {error}",
-            path.display()
+            "could not remove legacy rename intent at {}: {error}",
+            legacy.display()
         )),
     }
 }
@@ -1405,7 +1485,23 @@ pub fn reconcile_rename_intent(root: &Path) -> Result<Option<RenameRecovery>, St
 /// only. This does not run git or acquire the repository mutation lock.
 pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     let path = rename_intent_path(root);
-    match std::fs::symlink_metadata(&path) {
+    let directory = match open_rename_intent_dir(root) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "could not inspect rename intent at {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    if directory
+        .entry_exists_nofollow(RENAME_INTENT_FILE)
+        .map_err(|error| format!("could not inspect rename intent at {}: {error}", path.display()))?
+    {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(legacy_rename_intent_path(root)) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!(
@@ -1419,9 +1515,35 @@ pub(crate) fn reconcile_rename_intent_locked(
     root: &Path,
 ) -> Result<Option<RenameRecovery>, String> {
     let path = rename_intent_path(root);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let directory = match open_rename_intent_dir(root) {
+        Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "could not read rename intent at {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let bytes = match directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => match read_legacy_rename_intent(root) {
+            Ok(Some(bytes)) => {
+                directory
+                    .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
+                    .map_err(|error| {
+                        format!("could not migrate rename intent at {}: {error}", path.display())
+                    })?;
+                bytes
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "could not read legacy rename intent at {}: {error}",
+                    legacy_rename_intent_path(root).display()
+                ));
+            }
+        },
         Err(error) => {
             return Err(format!(
                 "could not read rename intent at {}: {error}",
@@ -3228,6 +3350,62 @@ mod tests {
         );
         assert!(!rename_intent_path(&repo).exists());
         assert!(branch_exists(&repo, "old"));
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn rename_intent_reconciles_journal_from_the_legacy_common_dir_path() {
+        let repo = temp_repo("rename-intent-legacy-path");
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
+        let legacy = legacy_rename_intent_path(&repo);
+        std::fs::write(&legacy, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+        assert!(rename_intent_pending(&repo).unwrap());
+        assert_eq!(
+            reconcile_rename_intent(&repo).unwrap(),
+            Some(RenameRecovery::NotStarted)
+        );
+        assert!(!legacy.exists());
+        assert!(!rename_intent_path(&repo).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_intent_in_shared_git_dir_keeps_mode_and_private_journal_intact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("rename-intent-shared-git-dir");
+        let common_dir = util::git_common_dir(&repo);
+        std::fs::set_permissions(&common_dir, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let before = std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777;
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
+
+        write_rename_intent(&repo, &intent).unwrap();
+
+        let after = std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(after, before, "shared git directory mode changed");
+        let state_dir = rename_intent_dir_path(&repo);
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let journal = std::fs::read(rename_intent_path(&repo)).unwrap();
+        assert_eq!(serde_json::from_slice::<RenameIntent>(&journal).unwrap(), intent);
+        assert_eq!(
+            reconcile_rename_intent(&repo).unwrap(),
+            Some(RenameRecovery::NotStarted)
+        );
+        assert_eq!(
+            std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777,
+            before
+        );
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

@@ -377,9 +377,9 @@ from the complete native process pass, which exists on Linux; elsewhere the
 heading reads "per-pane totals unavailable on this platform" and only the
 sampled processes are placed under their panes. Panes closed since the last
 sample fold into "unattributed panes". The list is capped at 64 rows —
-processes are trimmed first, then panes, behind a "+N more" row; workspaces
-and worktrees always show. Like the Processes tab, sampling happens only while
-the popup is open.
+processes are trimmed first, then gate/agent job rows nested under `thegn`,
+then panes, behind a "+N more" row; workspaces and worktrees always show. Like
+the Processes tab, sampling happens only while the popup is open.
 
 While the popup is open each row also shows a short CPU trend (the last
 few samples, up to 8 cells). A row needs two samples before its trend

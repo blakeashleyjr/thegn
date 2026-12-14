@@ -50,6 +50,14 @@ stats sample arrives, without enabling the full process sampler.
 - **THEN** the popup refreshes its self/daemon fallback rows from that sample
   without starting a full process scan
 
+#### Scenario: Unknown pane CPU uses the measured outside bucket
+
+- **WHEN** at least one sampled pane has unknown CPU and the attribution popup
+  has a sampler `other` CPU reading
+- **THEN** the popup SHALL report that `other` reading for `outside thegn`
+  instead of subtracting a partial pane sum from the system total
+- **AND** it SHALL keep the pane and attributed CPU readings unknown
+
 ### Requirement: Git spawn telemetry attributes source sites
 
 The live performance rollup SHALL attribute recorded Git spawns by source

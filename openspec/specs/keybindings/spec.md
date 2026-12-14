@@ -41,6 +41,12 @@ Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` �
 - **WHEN** a workspace defines a keybind that differs from the user default
 - **THEN** the workspace binding takes effect in that workspace
 
+#### Scenario: Inspection surfaces see the same layers as the host
+
+- **WHEN** the active profile's `[profiles.<name>.keybinds]` rebinds an action
+- **THEN** the hint strip, cheatsheet, `thegn keys list` and `thegn keys validate` show that chord and report the conflicts it creates, applying the layers in the same order as the host keymap
+- **AND** `leader` and `space` are one key in both, so `Ctrl leader` collides with `Ctrl Space`
+
 #### Scenario: IDE presets map file keys to palette modes
 
 - **WHEN** the `vscode` keymap preset is active

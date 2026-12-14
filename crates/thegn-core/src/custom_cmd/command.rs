@@ -2,7 +2,7 @@
 //! an invitation to guess whether quoting a value would be safe in context.
 
 use super::{TemplateCtx, TemplateError, resolve};
-use crate::config::GitCommand;
+use crate::config::{GitCmdOutput, GitCommand};
 use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -290,7 +290,11 @@ fn validate_shell(template: &str) -> Result<(), TemplateError> {
 }
 
 fn validate(cmd: &GitCommand) -> Result<Mode, TemplateError> {
-    if cmd.timeout_secs == 0 || cmd.timeout_secs > MAX_TIMEOUT_SECS {
+    // Terminal-mode commands run in a pane and are never timed, so only the
+    // captured modes (`none`, `popup`) bound the wall-clock limit.
+    if cmd.output != GitCmdOutput::Terminal
+        && (cmd.timeout_secs == 0 || cmd.timeout_secs > MAX_TIMEOUT_SECS)
+    {
         return Err(err("timeout_secs must be between 1 and 86400"));
     }
     let mode = mode(cmd)?;

@@ -1,5 +1,6 @@
 //! Canonical privilege requests declared by devcontainer inputs.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -14,7 +15,18 @@ pub enum PrivilegeRequest {
     EngineSocket(PathBuf),
     Init,
     RunArg(String),
+    DeviceRequest(GpuDeviceRequest),
     Entrypoint(String),
+}
+
+/// A GPU request normalized to Docker's `--gpus` request semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDeviceRequest {
+    pub driver: String,
+    pub device_ids: Vec<String>,
+    pub count: i64,
+    pub capabilities: Vec<Vec<String>>,
+    pub options: BTreeMap<String, String>,
 }
 
 /// Where a privilege request originated.
@@ -89,11 +101,39 @@ pub fn requests_from_merged(
         });
     }
     if let Some(run_args) = config.get("runArgs").and_then(Value::as_array) {
-        for value in run_args.iter().filter_map(Value::as_str) {
-            requests.push((
-                PrivilegeRequest::RunArg(value.into()),
-                origin("runArgs", Some(value)),
-            ));
+        let mut index = 0;
+        while index < run_args.len() {
+            let Some(value) = run_args[index].as_str() else {
+                index += 1;
+                continue;
+            };
+            let (gpu_value, consumed) = if let Some(gpu_value) = value.strip_prefix("--gpus=") {
+                (Some(gpu_value), 1)
+            } else if value == "--gpus" {
+                (run_args.get(index + 1).and_then(Value::as_str), 2)
+            } else {
+                (None, 1)
+            };
+            if let Some(gpu_value) = gpu_value {
+                if let Some(request) = parse_gpu_request(gpu_value) {
+                    requests.push((
+                        PrivilegeRequest::DeviceRequest(request),
+                        origin("runArgs", Some(value)),
+                    ));
+                } else {
+                    requests.push((
+                        PrivilegeRequest::RunArg(value.into()),
+                        origin("runArgs", Some(value)),
+                    ));
+                }
+                index += consumed;
+            } else {
+                requests.push((
+                    PrivilegeRequest::RunArg(value.into()),
+                    origin("runArgs", Some(value)),
+                ));
+                index += 1;
+            }
         }
     }
     if let Some(mounts) = config.get("mounts").and_then(Value::as_array) {
@@ -160,6 +200,32 @@ pub fn requests_from_inspect(
             }
         }
     }
+    // Host namespace sharing is a container escape surface: express each as
+    // the `docker run` flag that would request it, so it needs the same
+    // explicit grant as a declared `runArgs` entry.
+    for (field, flag) in [
+        ("PidMode", "--pid"),
+        ("IpcMode", "--ipc"),
+        ("NetworkMode", "--network"),
+        ("UsernsMode", "--userns"),
+        ("UTSMode", "--uts"),
+    ] {
+        if host.get(field).and_then(Value::as_str) == Some("host") {
+            requests.push(PrivilegeRequest::RunArg(format!("{flag}=host")));
+        }
+    }
+    if let Some(device_requests) = host.get("DeviceRequests").and_then(Value::as_array) {
+        for device_request in device_requests {
+            requests.push(PrivilegeRequest::DeviceRequest(
+                inspect_gpu_request(device_request),
+            ));
+        }
+    }
+    push_strings(host.get("DeviceCgroupRules"), |rule| {
+        requests.push(PrivilegeRequest::RunArg(format!(
+            "--device-cgroup-rule={rule}"
+        )));
+    });
     if let Some(mounts) = inspect.get("Mounts").and_then(Value::as_array) {
         for mount in mounts {
             if let Some(source) = mount.get("Source").and_then(Value::as_str) {
@@ -184,6 +250,143 @@ pub fn compare(requests: &[PrivilegeRequest], approved: &[PrivilegeRequest]) -> 
     } else {
         PrivilegeVerdict::Refused
     }
+}
+
+fn inspect_gpu_request(request: &Value) -> GpuDeviceRequest {
+    GpuDeviceRequest {
+        driver: request
+            .get("Driver")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
+        device_ids: request
+            .get("DeviceIDs")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        count: request.get("Count").and_then(Value::as_i64).unwrap_or(0),
+        capabilities: request
+            .get("Capabilities")
+            .and_then(Value::as_array)
+            .map(|sets| {
+                sets.iter()
+                    .map(|set| {
+                        set.as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        options: request
+            .get("Options")
+            .and_then(Value::as_object)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        value.as_str().map(|value| (key.clone(), value.into()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// Parse the single CSV record accepted by Docker's `--gpus` option.
+fn parse_gpu_request(value: &str) -> Option<GpuDeviceRequest> {
+    let fields = parse_csv_record(value)?;
+    let mut driver = String::new();
+    let mut device_ids = Vec::new();
+    let mut count = None;
+    let mut capabilities = None;
+    let mut options = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for field in fields {
+        let (key, raw, has_value) = match field.split_once('=') {
+            Some((key, raw)) => (key, raw, true),
+            None => (field.as_str(), "", false),
+        };
+        if !seen.insert(key.to_owned()) {
+            return None;
+        }
+        match key {
+            "driver" if has_value => driver = raw.into(),
+            "device" if has_value => {
+                device_ids = raw.split(',').map(str::to_owned).collect();
+            }
+            "count" if has_value => count = Some(parse_gpu_count(raw)?),
+            "capabilities" if has_value => {
+                let mut required: Vec<String> = raw.split(',').map(str::to_owned).collect();
+                required.push("gpu".into());
+                capabilities = Some(vec![required]);
+            }
+            "options" if has_value => {
+                for option in parse_csv_record(raw)? {
+                    let (key, value) = option.split_once('=')?;
+                    options.insert(key.to_owned(), value.to_owned());
+                }
+            }
+            value if !has_value => count = Some(parse_gpu_count(value)?),
+            _ => return None,
+        }
+    }
+    let count = count.unwrap_or(if device_ids.is_empty() { 1 } else { 0 });
+    Some(GpuDeviceRequest {
+        driver,
+        device_ids,
+        count,
+        capabilities: capabilities.unwrap_or_else(|| vec![vec!["gpu".into()]]),
+        options,
+    })
+}
+
+fn parse_gpu_count(value: &str) -> Option<i64> {
+    if value == "all" {
+        Some(-1)
+    } else {
+        value.parse().ok()
+    }
+}
+
+fn parse_csv_record(value: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = value.chars().peekable();
+    let mut quoted = false;
+    let mut closed_quote = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' if !quoted && field.is_empty() && !closed_quote => quoted = true,
+            '"' if quoted => {
+                quoted = false;
+                closed_quote = true;
+            }
+            ',' if !quoted => {
+                fields.push(std::mem::take(&mut field));
+                closed_quote = false;
+            }
+            _ if closed_quote => return None,
+            _ => field.push(ch),
+        }
+    }
+    if quoted {
+        return None;
+    }
+    fields.push(field);
+    Some(fields)
 }
 
 fn declares(repo_value: Option<&Value>, item: Option<&str>) -> bool {
@@ -333,6 +536,92 @@ mod tests {
         assert!(requests.contains(&PrivilegeRequest::Privileged));
         assert!(requests.contains(&PrivilegeRequest::Device("/dev/kvm".into())));
         assert_eq!(compare(&requests, &[]), PrivilegeVerdict::Refused);
+    }
+
+    #[test]
+    fn inspect_host_namespaces_and_device_requests_are_refused() {
+        let inspect = json!({ "HostConfig": {
+            "PidMode": "host",
+            "IpcMode": "host",
+            "NetworkMode": "host",
+            "UsernsMode": "host",
+            "UTSMode": "host",
+            "DeviceRequests": [{ "Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]] }],
+            "DeviceCgroupRules": ["c 189:* rmw"]
+        }});
+        let requests = requests_from_inspect(&inspect, &[]).unwrap();
+        for arg in [
+            "--pid=host",
+            "--ipc=host",
+            "--network=host",
+            "--userns=host",
+            "--uts=host",
+            "--device-cgroup-rule=c 189:* rmw",
+        ] {
+            assert!(
+                requests.contains(&PrivilegeRequest::RunArg(arg.into())),
+                "{arg} missing from {requests:?}"
+            );
+        }
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, PrivilegeRequest::DeviceRequest(_)))
+        );
+        for request in &requests {
+            assert_eq!(
+                compare(std::slice::from_ref(request), &[]),
+                PrivilegeVerdict::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn inspected_gpu_requests_match_csv_grants_and_preserve_driver_and_devices() {
+        let inspect = json!({"HostConfig": {"DeviceRequests": [{
+            "Driver": "nvidia",
+            "DeviceIDs": ["GPU-0", "GPU-1"],
+            "Count": 0,
+            "Capabilities": [["gpu"]],
+            "Options": {}
+        }]}});
+        let requests = requests_from_inspect(&inspect, &[]).unwrap();
+        let merged_grant = |value: &str| {
+            let merged = json!({
+                "configuration": { "runArgs": [value] },
+                "mergedConfiguration": { "runArgs": [value] }
+            });
+            requests_from_merged(&merged, &[]).unwrap().remove(0).0
+        };
+        let exact_grant = merged_grant("--gpus=driver=nvidia,\"device=GPU-0,GPU-1\"");
+        assert_eq!(requests, vec![exact_grant.clone()]);
+        assert_eq!(compare(&requests, &[exact_grant]), PrivilegeVerdict::Allowed);
+
+        let automatic_driver = json!({"HostConfig": {"DeviceRequests": [{
+            "Driver": "",
+            "DeviceIDs": ["GPU-0", "GPU-1"],
+            "Count": 0,
+            "Capabilities": [["gpu"]],
+            "Options": {}
+        }]}});
+        let changed_driver = requests_from_inspect(&automatic_driver, &[]).unwrap();
+        assert_eq!(compare(&changed_driver, &requests), PrivilegeVerdict::Refused);
+
+        let changed_devices = merged_grant("--gpus=driver=nvidia,\"device=GPU-0,GPU-2\"");
+        assert_eq!(compare(&requests, &[changed_devices]), PrivilegeVerdict::Refused);
+    }
+
+    #[test]
+    fn inspect_default_namespace_modes_are_not_requests() {
+        let inspect = json!({ "HostConfig": {
+            "PidMode": "",
+            "IpcMode": "private",
+            "NetworkMode": "bridge",
+            "UsernsMode": "",
+            "DeviceRequests": null,
+            "DeviceCgroupRules": null
+        }});
+        assert_eq!(requests_from_inspect(&inspect, &[]), Ok(vec![]));
     }
 
     #[test]

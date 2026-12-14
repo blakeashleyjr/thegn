@@ -804,7 +804,12 @@ pub(crate) fn provider_sandbox_name_checked(
                     &id,
                     &legacy_id,
                     |candidate| {
-                        verify_generated_candidate(provider_kind, &account, candidate, worktree)
+                        verify_generated_candidate(
+                            provider_kind,
+                            &account,
+                            candidate,
+                            std::path::Path::new(worktree),
+                        )
                     },
                 )?;
             }
@@ -812,6 +817,108 @@ pub(crate) fn provider_sandbox_name_checked(
         }
         _ => Ok(None),
     }
+}
+
+/// Resolve an environment's generated ID while the caller still has the
+/// original native worktree path.
+pub(crate) fn provider_sandbox_name_for_path(
+    cfg: &thegn_core::config::Config,
+    worktree: &std::path::Path,
+    repo_name: Option<&str>,
+    env_name: &str,
+    derived: &str,
+) -> anyhow::Result<String> {
+    use thegn_core::store::PoolStore;
+
+    let Some(envc) = cfg.env.get(env_name) else {
+        return Err(anyhow::anyhow!("provider env '{env_name}' has no provider config"));
+    };
+    if let Some(worktree_key) = worktree.to_str() {
+        let db = thegn_core::db::Db::open()
+            .context("open the state database to read the warm-pool sandbox binding")?;
+        if let Some(bound) = db
+            .worktree_provider_sandbox(worktree_key)
+            .context(UNREADABLE_BINDING_CONTEXT)?
+        {
+            thegn_core::envbuild::ProviderId::parse(&bound).map_err(|_| {
+                anyhow::anyhow!("persisted provider sandbox binding is not canonical")
+            })?;
+            return Ok(bound);
+        }
+    }
+    if !is_generated_provider_id(&envc.provider.id) {
+        return Ok(derived.to_owned());
+    }
+    let Some(provider_kind) = durable_identity_provider_kind(&envc.provider) else {
+        return Ok(derived.to_owned());
+    };
+    let account = provider_identity_account(&envc.provider, provider_kind)?;
+    let lossy_worktree = worktree.to_string_lossy();
+    let legacy_id = thegn_core::envbuild::legacy_effective_provider_id(
+        &envc.provider.id,
+        std::path::Path::new(lossy_worktree.as_ref()),
+        repo_name,
+    )
+    .to_string();
+    let key_path = identity_worktree_path(worktree)?;
+    let key = crate::provider_identity_marker::IdentityKey {
+        derivation_version: 2,
+        worktree_path: key_path,
+        provider_kind: provider_kind.to_owned(),
+        account_fingerprint: account.clone(),
+        identity_template: envc.provider.id.clone(),
+    };
+    let legacy_worktree_path = if worktree.to_str().is_some() {
+        key.worktree_path.clone()
+    } else {
+        worktree.to_string_lossy().into_owned()
+    };
+    let legacy_key = crate::provider_identity_marker::IdentityKey {
+        derivation_version: 1,
+        worktree_path: legacy_worktree_path,
+        ..key.clone()
+    };
+    let verify = |candidate: &str| {
+        verify_generated_candidate(provider_kind, &account, candidate, worktree)
+    };
+    if worktree.to_str().is_none() {
+        crate::provider_identity_marker::resolve_or_reserve_native(
+            key,
+            legacy_key,
+            derived,
+            &legacy_id,
+            verify,
+        )
+    } else {
+        crate::provider_identity_marker::resolve_or_reserve(
+            key,
+            legacy_key,
+            derived,
+            &legacy_id,
+            verify,
+        )
+    }
+}
+
+fn identity_worktree_path(worktree: &std::path::Path) -> anyhow::Result<String> {
+    if let Some(path) = worktree.to_str() {
+        return Ok(path.to_owned());
+    }
+    let bytes = thegn_core::util::native_path_bytes_bounded(worktree, 1024 * 1024)
+        .map_err(|_| anyhow::anyhow!("native worktree path exceeds the identity bound"))?;
+    let encoded = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!("native-path-v1:{encoded}"))
+}
+
+fn provider_owner_path_bytes(worktree: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    if let Some(path) = worktree.to_str() {
+        return Ok(path.as_bytes().to_vec());
+    }
+    thegn_core::util::native_path_bytes_bounded(worktree, 1024 * 1024)
+        .map_err(|_| anyhow::anyhow!("native worktree path exceeds the ownership bound"))
 }
 
 fn is_generated_provider_id(configured: &str) -> bool {
@@ -872,8 +979,14 @@ fn verify_generated_candidate(
     provider_kind: &str,
     account: &str,
     candidate: &str,
-    worktree: &str,
+    worktree: &std::path::Path,
 ) -> anyhow::Result<bool> {
+    // Sprites' local ledger records are controller-owned rather than bound to
+    // an exact worktree. That evidence cannot authorize a lossy-ID adoption
+    // for a native path; retain the safe new identity instead.
+    if provider_kind == "sprites" && worktree.to_str().is_none() {
+        return Ok(false);
+    }
     let Some(record) = thegn_svc::vps::registry::read_checked(candidate)? else {
         return Ok(false);
     };
@@ -885,7 +998,8 @@ fn verify_generated_candidate(
     let expected_owner = if provider_kind == "sprites" {
         thegn_svc::vps::controller::controller_id()?
     } else {
-        thegn_svc::vps::registry::worktree_owner(worktree.as_bytes())
+        let bytes = provider_owner_path_bytes(worktree)?;
+        thegn_svc::vps::registry::worktree_owner(&bytes)
     };
     anyhow::ensure!(
         record.owner == expected_owner && record.account == account,

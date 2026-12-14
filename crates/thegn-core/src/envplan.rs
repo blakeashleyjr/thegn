@@ -293,9 +293,29 @@ pub fn store_roots_in(text: &str) -> Vec<String> {
         }
     };
     // Scan byte-wise for the two prefixes; take the path up to the next char that
-    // can't be in a store path (whitespace, quotes, parens, etc.).
-    let stop =
-        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ':' | ';' | ',');
+    // can't be in a store path (whitespace, quotes, parens, shell expansion and
+    // redirection/pipe metacharacters, etc.) — so `${X:-/nix/store/<h>-foo}` yields
+    // `/nix/store/<h>-foo`, not `…-foo}`.
+    let stop = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '{'
+                    | '}'
+                    | '$'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '&'
+            )
+    };
     for prefix in ["/nix/store/", "/run/current-system"] {
         let mut hay = text;
         while let Some(i) = hay.find(prefix) {
@@ -397,8 +417,14 @@ fn referenced_tools(contents: &str) -> Vec<String> {
             while let Some(i) = hay.find(marker) {
                 let rest = &hay[i + marker.len()..];
                 if let Some(first) = rest.split_whitespace().next() {
-                    let first = first.trim_end_matches(')');
-                    push(first);
+                    // Cut at the substitution's close (and any separator glued
+                    // to it): `"$(zoxide)"` → `zoxide`. Keep quotes and
+                    // backticks inside a command word so the charset check
+                    // rejects forms such as `python"3"` instead of guessing.
+                    let end = first
+                        .find([')', ';', '|', '&'])
+                        .unwrap_or(first.len());
+                    push(&first[..end]);
                 }
                 hay = rest;
             }
@@ -1063,7 +1089,11 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
     // else `home-manager switch` from the user's home flake. Dormant unless the
     // caller (host) populated the carriers — so a default `Portable` plan is
     // unchanged. Must come before the dotfiles upload + the checkpoint.
+    // Every host-parity step runs `nix`, so the whole block is gated on Nix being
+    // present or installable: with `allow_nix = false` on a non-Nix tier we emit
+    // nothing here rather than steps that would fail against a nix-less sandbox.
     if opts.strategy == ShellStrategy::HostParity
+        && (nix_installed || opts.allow_nix)
         && (!opts.home_store_roots.is_empty()
             || !opts.nix_home_flake.trim().is_empty()
             || !opts.home_profile_installs.is_empty())
@@ -1071,7 +1101,7 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
         // Host-parity needs `nix` (to substitute the closure / run home-manager /
         // receive the p2p push). The Nix tier already installed it; on any other
         // tier, install it now.
-        if !nix_installed && opts.allow_nix {
+        if !nix_installed {
             steps.push(ProvisionStep {
                 id: "nix".into(),
                 label: "Install Nix".into(),
@@ -1157,9 +1187,16 @@ fn git_exclude_script(wd: &str) -> String {
 /// that writes `nix.conf` (`printf '{conf}' > …`). Two hazards: a `%` is read by
 /// `printf` as a conversion directive (a presigned/S3 cache URL with `%2F`… would
 /// corrupt or error the output), and a `'` closes the shell single-quote (turning
-/// the generated script into a syntax error). `%` → `%%`; `'` → `'\''`.
+/// the generated script into a syntax error). `%` → `%%`; `'` → `'\''`. A `\` is
+/// read by `printf` as an escape (`\n` would inject a newline), so `\` → `\\`; and
+/// literal CR/LF are dropped so a value can never add its own `nix.conf` lines.
 fn printf_fmt_escape(s: &str) -> String {
-    s.replace('%', "%%").replace('\'', "'\\''")
+    s.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('%', "%%")
+        .replace('\'', "'\\''")
 }
 
 /// Single-user Nix install (no systemd/daemon — sprites are minimal microVMs),
@@ -1882,7 +1919,7 @@ fn dotfiles_repo_script(repo: &str) -> String {
     let rq = sh_quote(repo);
     format!(
         "d=\"$HOME/.dotfiles\"; \
-         [ -d \"$d/.git\" ] || git clone {rq} \"$d\" 2>&1; \
+         [ -d \"$d/.git\" ] || git clone -- {rq} \"$d\" 2>&1; \
          cd \"$d\" 2>/dev/null && for s in install.sh bootstrap.sh setup.sh; do \
            [ -f \"$s\" ] && sh \"$s\" && break; \
          done; true"
@@ -4036,5 +4073,127 @@ mod tests {
         for (_, s) in &steps {
             assert!(!s.contains("git clone"), "no clone in a base image");
         }
+    }
+
+    // THE-3366: hunt follow-ups (HUNT-core-48).
+
+    #[test]
+    fn store_roots_in_stops_at_parameter_expansion_brace() {
+        let rc = "export X=\"${X:-/nix/store/abc123-foo}\"\n\
+                  Y=${Y:-/nix/store/def456-bar}$Z\n\
+                  source </nix/store/ghi789-baz>/dev/null|/nix/store/jkl012-qux&";
+        let roots = store_roots_in(rc);
+        assert_eq!(
+            roots,
+            vec![
+                "/nix/store/abc123-foo".to_string(),
+                "/nix/store/def456-bar".to_string(),
+                "/nix/store/ghi789-baz".to_string(),
+                "/nix/store/jkl012-qux".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dotfiles_repo_script_ends_git_options_before_the_repo() {
+        let s = dotfiles_repo_script("--upload-pack=touch /tmp/pwned");
+        assert!(
+            s.contains("git clone -- '--upload-pack=touch /tmp/pwned' \"$d\""),
+            "repo must follow `--` so it can't be read as an option: {s}"
+        );
+    }
+
+    #[test]
+    fn scan_dotfile_flags_argless_command_substitution_in_quotes() {
+        let p = scan_dotfile(".zshrc", "eval \"$(zoxide)\"\n", &[]);
+        assert!(
+            p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "zoxide"),
+            "{p:?}"
+        );
+        // `<(tool)` with no arguments too.
+        let p = scan_dotfile(".bashrc", "source <(starship)\n", &[]);
+        assert!(
+            p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "starship"),
+            "{p:?}"
+        );
+
+        // Quoting inside the command word can form a different command name:
+        // `python"3"` invokes `python3`, so don't report `python` as missing.
+        let p = scan_dotfile(".zshrc", "eval \"$(python\"3\" --version)\"\n", &[]);
+        assert!(
+            !p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "python"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn plan_host_parity_without_nix_emits_no_nix_dependent_steps() {
+        let opts = PlanOpts {
+            strategy: crate::config::ShellStrategy::HostParity,
+            allow_nix: false,
+            home_store_roots: vec!["/nix/store/abc-zsh".into()],
+            home_closure_p2p: true,
+            home_profile_installs: vec!["/nix/store/abc-zsh".into()],
+            nix_home_flake: "github:me/dots#me".into(),
+            checkpoint: false,
+            ..Default::default()
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        let ids: Vec<&str> = p.steps.iter().map(|s| s.id.as_str()).collect();
+        for id in [
+            "nix",
+            "home_closure_push",
+            "home_profile",
+            "home_closure",
+            "home_switch",
+        ] {
+            assert!(!ids.contains(&id), "{id} needs nix: {ids:?}");
+        }
+        // Same for the cache-substitute path.
+        let opts = PlanOpts {
+            home_closure_p2p: false,
+            ..opts
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        assert!(
+            !p.steps.iter().any(|s| s.id == "home_closure"),
+            "{:?}",
+            p.steps.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        // The flake fallback is also skipped when it is the only configured
+        // host-parity input and Nix is disallowed.
+        let opts = PlanOpts {
+            home_store_roots: vec![],
+            home_profile_installs: vec![],
+            ..opts
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        assert!(
+            !p.steps.iter().any(|s| s.id == "home_switch"),
+            "{:?}",
+            p.steps.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cache_values_escape_backslash_and_drop_newlines_for_printf() {
+        use crate::config::NixInstaller;
+        let cache = BinaryCache {
+            url: "https://c/a\\nb\nextra-substituters = https://evil".into(),
+            key: "k\r\ntrusted-users = *".into(),
+            push: false,
+        };
+        let s = nix_install_script(NixInstaller::Official, None, Some(&cache), None, None);
+        // `\` doubled so printf emits a literal backslash instead of a newline.
+        assert!(s.contains("https://c/a\\\\nb"), "{s}");
+        // No raw CR/LF inside the generated script's printf format string.
+        let conf_start = s.find("experimental-features").expect("conf");
+        let conf = &s[conf_start..];
+        let conf = &conf[..conf.find('\'').expect("closing quote")];
+        assert!(!conf.contains('\n') && !conf.contains('\r'), "{conf:?}");
+        assert_eq!(printf_fmt_escape("a\\b\r\nc"), "a\\\\bc");
     }
 }

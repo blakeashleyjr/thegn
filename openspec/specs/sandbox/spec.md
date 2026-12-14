@@ -494,6 +494,18 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 - **WHEN** the worktree closes
 - **THEN** the `-tgvpn` sidecar is removed and the ephemeral node de-registers
 
+### Requirement: Background close reports unreadable environment selections
+
+When a background close cannot read a worktree's environment selection, it
+SHALL send the warning through the shared close warning path before performing
+path-only sandbox cleanup.
+
+#### Scenario: An unreadable selection warns before path-only cleanup
+
+- **WHEN** a background close cannot read the worktree's environment selection
+- **THEN** the warning is delivered through the shared close warning path
+- **AND** cleanup proceeds by worktree path only
+
 ### Requirement: SealedTunnel profile has no direct host egress
 
 The `SealedTunnel` profile SHALL apply the same lockdown as `sealed` but route egress through the tunnel, MUST degrade to `network=none` when no VPN is configured, and plain `sealed` MUST refuse a VPN.
@@ -1213,6 +1225,13 @@ host provisioning steps or record the success marker.
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
 
+#### Scenario: Host parity without Nix skips Nix-dependent personal-layer steps
+
+- **WHEN** a host-backed sandbox uses the host-parity shell strategy with
+  `allow_nix = false`
+- **THEN** its plan omits closure transfer, profile installation, substitution,
+  and home-manager activation steps that require Nix
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite
@@ -1780,7 +1799,23 @@ sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
-because the optional cache is absent.
+because the optional cache is absent. The fail-soft wrapper a sandbox executes
+SHALL be private to that launch identity and bound read-only; its host source
+SHALL not be inside any writable sandbox mount. Only its own fallback log
+directory SHALL be writable. If effective file access or a conflicting mount
+prevents that protection, auto mode SHALL use direct rustc. Private cache
+sources SHALL stay distinct for distinct worktree identities, sandbox names and
+destinations, even when their display or sanitized names match.
+
+#### Scenario: One sandbox cannot replace another's compiler wrapper
+
+- **WHEN** two sandboxes launch with compiler cache auto and one renames a file over its wrapper path
+- **THEN** the attempt fails on the read-only bind, and the other sandbox runs only the host-written wrapper from its own private directory
+
+#### Scenario: Unrestricted access cannot protect the wrapper source
+
+- **WHEN** compiler cache auto is requested with unrestricted file access or a writable mount covering the wrapper source
+- **THEN** the launch uses direct rustc without applying the compiler wrapper
 
 #### Scenario: The dev shell injects a disabled wrapper
 

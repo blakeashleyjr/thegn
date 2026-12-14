@@ -3044,9 +3044,31 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v125: cloud worker ledger and its append-only provider event log (THE-2877).
-/// Purely additive new tables.
+/// v125: retain verified failed-job names after the bounded CI-log cache evicts them.
 pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ci_run_failed_jobs (
+           worktree TEXT NOT NULL,
+           run_id   TEXT NOT NULL,
+           job_id   TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           PRIMARY KEY (worktree, run_id, job_id)
+         );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT worktree, run_id, job_id, job_name FROM ci_run_failed_jobs LIMIT 0")
+        .map_err(|error| {
+            anyhow::anyhow!("schema v125 ci_run_failed_jobs table is unusable ({error})")
+        })?;
+    Ok(())
+}
+
+/// v126: cloud worker ledger and its append-only provider event log (THE-2877).
+/// Purely additive new tables.
+pub(crate) fn migrate_v126(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS cloud_workers (
@@ -3139,28 +3161,28 @@ pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_v126_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
                 waiting_approval, roster_id, cost_usd, events_cursor, collected,
                 archived, cancel_pending, note, created_ms, updated_ms FROM cloud_workers LIMIT 0",
     )
-    .map_err(|e| anyhow::anyhow!("schema v125 cloud_workers table is unusable ({e})"))?;
+    .map_err(|e| anyhow::anyhow!("schema v126 cloud_workers table is unusable ({e})"))?;
     conn.prepare(
         "SELECT seq, worker_id, provider_event_id, at_ms, kind, detail
          FROM cloud_worker_events LIMIT 0",
     )
-    .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_events table is unusable ({e})"))?;
+    .map_err(|e| anyhow::anyhow!("schema v126 cloud_worker_events table is unusable ({e})"))?;
     conn.prepare("SELECT worker_id, provider_event_id, approval_id, approval_summary FROM cloud_worker_events LIMIT 0")
-        .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_events projection is unusable ({e})"))?;
+        .map_err(|e| anyhow::anyhow!("schema v126 cloud_worker_events projection is unusable ({e})"))?;
     conn.prepare("SELECT worker_id, provider_event_id FROM cloud_worker_event_ids LIMIT 0")
         .map_err(|e| {
-            anyhow::anyhow!("schema v125 cloud_worker_event_ids table is unusable ({e})")
+            anyhow::anyhow!("schema v126 cloud_worker_event_ids table is unusable ({e})")
         })?;
     conn.prepare(
         "SELECT worker_id, request_id, summary, resolved FROM cloud_worker_approvals LIMIT 0",
     )
-    .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_approvals table is unusable ({e})"))?;
+    .map_err(|e| anyhow::anyhow!("schema v126 cloud_worker_approvals table is unusable ({e})"))?;
     let unique_indexes = {
         let mut statement = conn.prepare(
             "SELECT name FROM pragma_index_list('cloud_worker_events') WHERE \"unique\"=1",
@@ -3180,7 +3202,7 @@ pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
     }
     if !has_event_key {
         anyhow::bail!(
-            "schema v125 cloud_worker_events is missing UNIQUE(worker_id, provider_event_id)"
+            "schema v126 cloud_worker_events is missing UNIQUE(worker_id, provider_event_id)"
         );
     }
     Ok(())
@@ -7821,11 +7843,11 @@ mod tests {
     }
 
     #[test]
-    fn v125_creates_cloud_worker_tables_idempotently() {
+    fn v126_creates_cloud_worker_tables_idempotently() {
         let conn = Connection::open_in_memory().unwrap();
-        super::migrate_v125(&conn).unwrap();
-        super::migrate_v125(&conn).unwrap();
-        super::verify_v125_schema(&conn).unwrap();
+        super::migrate_v126(&conn).unwrap();
+        super::migrate_v126(&conn).unwrap();
+        super::verify_v126_schema(&conn).unwrap();
         conn.execute(
             "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
              VALUES ('w1', 'build-host-1', 'fake-worker', 'queued', 1, 1)",

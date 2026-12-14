@@ -25,6 +25,93 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
 }
 
 #[test]
+fn hydration_reports_quarantine_reconcile_failure_and_keeps_uncontested_rows() {
+    // Regression: hydration used to discard the reconcile error with `let _ =`.
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use thegn_core::store::WorkspaceStore;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a",
+        "feat/a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a-2",
+        "feat-a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/solo",
+        "/repo/app",
+        "/repo/.worktrees/solo",
+        "solo",
+        None,
+        None,
+    )
+    .unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_quarantine_stamp BEFORE UPDATE OF identity_state ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'quarantine stamp rejected'); END;",
+        )
+        .unwrap();
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (listed, _) =
+            super::db_worktree_list_with_snapshot(&db, &thegn_core::config::Config::default());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "/repo/.worktrees/solo");
+    });
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN thegn::db:"), "log: {log}");
+    assert!(
+        log.contains("legacy tab quarantine reconcile failed"),
+        "log: {log}"
+    );
+}
+
+#[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }

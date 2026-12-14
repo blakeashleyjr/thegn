@@ -334,11 +334,15 @@ impl ManagedTool {
         over: Option<&ToolOverride>,
         which: impl Fn(&str) -> Option<String>,
     ) -> Resolution {
+        // Trim once and use the trimmed value both for the "unset" check and
+        // the returned path, so `" /opt/bs "` spawns `/opt/bs` rather than a
+        // confusing not-found on a path with surrounding whitespace.
         if let Some(o) = over
-            && !o.path.trim().is_empty()
+            && let path = o.path.trim()
+            && !path.is_empty()
         {
             return Resolution::Override {
-                path: o.path.clone(),
+                path: path.to_string(),
                 args: o.args.clone(),
             };
         }
@@ -412,6 +416,36 @@ mod tests {
             }
         );
         assert_eq!(r.tier(), "override");
+    }
+
+    /// Regression (THE-3392): the override path was checked trimmed but
+    /// returned verbatim, so `" /opt/pi "` spawned a not-found path.
+    #[test]
+    fn resolve_override_returns_trimmed_path() {
+        let t = tool();
+        let over = ToolOverride {
+            path: "  /opt/pi \t".into(),
+            args: vec![],
+        };
+        let r = t.resolve(Some(&over), |_| None);
+        assert_eq!(
+            r,
+            Resolution::Override {
+                path: "/opt/pi".into(),
+                args: vec![]
+            }
+        );
+        // Whitespace-only still means "unset".
+        let blank = ToolOverride {
+            path: "   ".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            t.resolve(Some(&blank), |_| Some("/usr/bin/pi".into())),
+            Resolution::OnPath {
+                path: "/usr/bin/pi".into()
+            }
+        );
     }
 
     #[test]

@@ -2648,18 +2648,31 @@ pub(crate) fn fleet_widget(
     Some((text, warn))
 }
 
-/// `owner/repo` parsed from a forge PR/issue URL
-/// (`https://github.com/owner/repo/pull/7` → `owner/repo`).
+/// The repo path parsed from a forge PR/issue URL
+/// (`https://github.com/owner/repo/pull/7` → `owner/repo`,
+/// `https://gitlab.com/group/sub/project/-/merge_requests/7` → `group/sub/project`).
 fn forge_repo_from_url(url: &str) -> Option<String> {
+    if let Some(identity) = thegn_core::forge::model::repo_identity_from_pr_url(url) {
+        return Some(identity.path);
+    }
+
+    // Keep the permissive display fallback for forge URL forms that the
+    // stricter PR suffix parser does not recognize (for example, URLs with
+    // additional suffix text after the number).
     let rest = url.split("://").nth(1)?;
     let mut parts = rest.split('/');
     let _host = parts.next()?;
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    if owner.is_empty() || repo.is_empty() {
+    // The repo path runs up to GitLab's `/-/` route marker or GitHub's
+    // `pull`/`issues` segment, so nested GitLab groups (`group/sub/project`)
+    // keep their full path instead of being cut to two segments.
+    let segments: Vec<&str> = parts
+        .take_while(|seg| !matches!(*seg, "-" | "pull" | "pulls" | "issues"))
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.len() < 2 {
         return None;
     }
-    Some(format!("{owner}/{repo}"))
+    Some(segments.join("/"))
 }
 
 /// Resolve a BOTTOM-bar widget id to its display text + color.

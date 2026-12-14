@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use futures::future::BoxFuture;
-use thegn_core::control_wire::EventFrame;
+use thegn_core::control_wire::{EventFrame, MAX_FEED_SESSION_LEN};
 use thegn_core::session_fork::{DaemonRecipe, ForkSource};
 use thegn_core::store::IntentStore;
 use thegn_svc::control::{ControlError, ControlResult, ForkSpec, OpenSpec, SessionInfo};
@@ -53,6 +53,15 @@ pub(crate) async fn spawn_session(
     if request.argv.is_empty() {
         cleanup_handoff(request.handoff.as_deref());
         return Err(ControlError::Conflict("empty argv".into()));
+    }
+    // Every pane frame carries the session id in a header whose length prefix
+    // is a `u16`; bound ids here, at creation, so no session can exist whose
+    // snapshots and deltas the wire cannot represent.
+    if request.id.is_empty() || request.id.len() > MAX_FEED_SESSION_LEN {
+        cleanup_handoff(request.handoff.as_deref());
+        return Err(ControlError::InvalidArgument(format!(
+            "session id must be 1..={MAX_FEED_SESSION_LEN} bytes"
+        )));
     }
     let (pane_tx, pane_rx) = mpsc::channel(256);
     let cwd = request.cwd.as_ref().map(std::path::PathBuf::from);

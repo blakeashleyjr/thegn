@@ -346,6 +346,19 @@ mod tests {
     }
 
     #[test]
+    fn ceiling_mem_math_saturates_instead_of_overflowing() {
+        // A huge declared mem_mb times overcommit must not panic (debug) or
+        // wrap to a tiny ceiling (release); the exact u128 product is kept.
+        let huge = spec(1000, u64::MAX / 100 + 1);
+        let c = independent_effective_ceiling(Some(huge), None, 100, 200, 100).unwrap();
+        assert_eq!(c.mem_mb, (u64::MAX / 100 + 1) * 2);
+        assert!(c.mem_mb >= u64::MAX / 200, "no wrap to a tiny ceiling");
+        let c = independent_effective_ceiling(Some(spec(1000, 1 << 40)), None, 100, u32::MAX, 100)
+            .unwrap();
+        assert!(c.mem_mb >= 1 << 40, "large overcommit saturates upward");
+    }
+
+    #[test]
     fn live_mem_gate_edges() {
         let probed = parse_headroom(FULL).unwrap(); // 16_000_000 KB avail = 15_625 MiB... (16384000/1024=16000)
         // 16000 MiB available × 85% = 13600 MiB budget.

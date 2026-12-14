@@ -16,6 +16,12 @@ A bundle SHALL be a named declarative unit (`[bundle.<name>]`) of env vars, acco
 - **THEN** the worktree bundle's keys override while unset keys fall through to
   the workspace bundle rather than discarding it
 
+#### Scenario: A workspace binding without a workspace is refused
+
+- **WHEN** a workspace-scope binding is set or cleared with no workspace slug
+- **THEN** the call returns an error and no binding is written under an empty
+  workspace scope
+
 ### Requirement: A single compose seam resolves env for every pane
 
 Pane environment SHALL be resolved by one core `compose()` seam returning env overrides, blocked keys, and mounts, and it MUST be applied to every pane spawn — shells as well as agents — so a shell in a bound worktree sees that bundle's identity rather than the launching shell's.
@@ -28,7 +34,7 @@ Pane environment SHALL be resolved by one core `compose()` seam returning env ov
 
 ### Requirement: Opt-in .env is allowlisted, low-precedence, and filtered
 
-A worktree `.env` SHALL load only when explicitly opted in and allowlisted by content hash, MUST load at low precedence (never overriding bundle-set values), and MUST drop credential-like keys (`*_TOKEN`/`*_KEY`/`*_SECRET`/`*_PASSWORD`) by default.
+A worktree `.env` SHALL load only when explicitly opted in and allowlisted by content hash (SHA-256 of the file content, stable across toolchains; an allowlist value recorded by an older build in another format MUST read as not allowed), MUST load at low precedence (never overriding bundle-set values), and MUST drop credential-like keys (`*_TOKEN`/`*_KEY`/`*_SECRET`/`*_PASSWORD`) by default.
 
 #### Scenario: .env cannot inject a secret or override creds
 
@@ -86,3 +92,17 @@ signature could not be recorded.
 
 - **WHEN** dotfiles have been published but their signature cannot be written
 - **THEN** materialization returns an error and the pane launch is refused
+
+#### Scenario: Switching dotfile mode replaces a published directory
+
+- **WHEN** a bundle that published a directory entry in `template` mode is
+  switched to `symlink` mode (or a source directory becomes a file)
+- **THEN** the old directory is moved aside and replaced, not refused on every
+  later launch
+
+#### Scenario: Template dotfiles pick up nested edits
+
+- **WHEN** a file below a top-level template entry is edited, even within the
+  same second as the last materialization
+- **THEN** the next materialization re-copies the template; an unchanged tree
+  is still a no-op

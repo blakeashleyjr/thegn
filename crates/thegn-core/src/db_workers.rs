@@ -1,5 +1,5 @@
 //! Cloud worker ledger rows and the bounded, deduplicated provider event log
-//! (schema v125, THE-2877).
+//! (schema v126, THE-2877).
 //!
 //! The ledger row is written **before** the provider create call (intent: no
 //! `provider_ref`), together with the worker's `agent_dispatches` roster row

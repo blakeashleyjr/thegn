@@ -703,6 +703,21 @@ pub struct PrDiff {
     pub files: Vec<DiffFile>,
 }
 
+impl PrDiff {
+    /// Clear line anchors from cached hunks whose headers cannot be parsed.
+    /// Older snapshots may contain counters inherited from the prior hunk.
+    pub(crate) fn clear_malformed_hunk_anchors(&mut self) {
+        for hunk in self.files.iter_mut().flat_map(|file| &mut file.hunks) {
+            if parse_hunk_header(&hunk.header).is_none() {
+                for line in &mut hunk.lines {
+                    line.old_lineno = None;
+                    line.new_lineno = None;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffFile {
     /// New-side path (`b/…`); refined from the `+++` header.
@@ -749,8 +764,10 @@ pub enum DiffLineKind {
 /// anything it can't classify is skipped rather than panicking.
 pub fn parse_unified_diff(raw: &str) -> PrDiff {
     let mut files: Vec<DiffFile> = Vec::new();
-    let mut old_no = 0u64;
-    let mut new_no = 0u64;
+    // `None` while the current hunk's header was unparsable (or before any
+    // hunk): its lines then carry no line numbers rather than inheriting the
+    // previous hunk's counters, so inline comments on them are refused.
+    let mut counters: Option<(u64, u64)> = None;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             files.push(DiffFile {
@@ -759,6 +776,7 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
                 is_submodule: false,
                 hunks: Vec::new(),
             });
+            counters = None;
             continue;
         }
         let Some(file) = files.last_mut() else {
@@ -793,10 +811,7 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
             continue;
         }
         if line.starts_with("@@") {
-            if let Some((os, ns)) = parse_hunk_header(line) {
-                old_no = os;
-                new_no = ns;
-            }
+            counters = parse_hunk_header(line);
             file.hunks.push(DiffHunk {
                 header: line.to_string(),
                 lines: Vec::new(),
@@ -814,21 +829,22 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
             _ => continue, // `\ No newline at end of file`, stray lines, etc.
         };
         let text = line[1..].to_string();
-        let (old_lineno, new_lineno) = match kind {
-            DiffLineKind::Context => {
-                let pair = (Some(old_no), Some(new_no));
-                old_no += 1;
-                new_no += 1;
+        let (old_lineno, new_lineno) = match (kind, counters.as_mut()) {
+            (_, None) => (None, None),
+            (DiffLineKind::Context, Some((old_no, new_no))) => {
+                let pair = (Some(*old_no), Some(*new_no));
+                *old_no += 1;
+                *new_no += 1;
                 pair
             }
-            DiffLineKind::Add => {
-                let n = Some(new_no);
-                new_no += 1;
+            (DiffLineKind::Add, Some((_, new_no))) => {
+                let n = Some(*new_no);
+                *new_no += 1;
                 (None, n)
             }
-            DiffLineKind::Del => {
-                let o = Some(old_no);
-                old_no += 1;
+            (DiffLineKind::Del, Some((old_no, _))) => {
+                let o = Some(*old_no);
+                *old_no += 1;
                 (o, None)
             }
         };
@@ -1350,6 +1366,40 @@ mod tests {
         // A round-trip through serde preserves the structure.
         let json = serde_json::to_string(&diff).unwrap();
         assert_eq!(serde_json::from_str::<PrDiff>(&json).unwrap(), diff);
+    }
+
+    /// THE-3378: an unparsable `@@` header must not inherit the previous
+    /// hunk's counters; its lines carry no line numbers so inline comments on
+    /// them are refused instead of anchoring to the wrong line.
+    #[test]
+    fn malformed_hunk_header_yields_no_line_numbers() {
+        let raw = [
+            "diff --git a/f.rs b/f.rs",
+            "--- a/f.rs",
+            "+++ b/f.rs",
+            "@@ -10,2 +10,2 @@",
+            " ctx",
+            "+add",
+            "@@ garbage @@",
+            " ctx2",
+            "+add2",
+            "-del2",
+            "@@ -40,1 +41,1 @@",
+            " ctx3",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        let hunks = &diff.files[0].hunks;
+        assert_eq!(hunks.len(), 3);
+        assert_eq!(hunks[0].lines[1].new_lineno, Some(11));
+        for line in &hunks[1].lines {
+            assert_eq!((line.old_lineno, line.new_lineno), (None, None), "{line:?}");
+        }
+        assert_eq!(
+            (hunks[2].lines[0].old_lineno, hunks[2].lines[0].new_lineno),
+            (Some(40), Some(41)),
+            "a later valid header recovers"
+        );
     }
 
     #[test]

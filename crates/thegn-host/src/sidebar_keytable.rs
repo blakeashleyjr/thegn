@@ -435,8 +435,18 @@ pub fn hints(tier: HintTier) -> Vec<(String, String)> {
 /// such as `thegn keys hints`) keeps every row. Without this the footer went on
 /// printing `Ctrl-1-9  jump workspace` three lines under the digits the same
 /// sidebar had just stopped painting. See THE-70.
+#[cfg(test)]
 pub fn footer_hints(
     cfg: &thegn_core::config::Config,
+    ctrl_digits_reportable: Option<bool>,
+    sort: crate::sidebar::SortMode,
+) -> Vec<(String, String)> {
+    let layers = cfg.effective_keybinds(None, None);
+    footer_hints_with_layers(&layers, ctrl_digits_reportable, sort)
+}
+
+pub(crate) fn footer_hints_with_layers(
+    layers: &[thegn_core::config::KeybindConfig],
     ctrl_digits_reportable: Option<bool>,
     sort: crate::sidebar::SortMode,
 ) -> Vec<(String, String)> {
@@ -445,7 +455,11 @@ pub fn footer_hints(
         ("summon-worktree-1", "jump worktree"),
         ("summon-project-1", "jump project"),
     ] {
-        if let Some(chord) = crate::keymap::chord_hint_for(cfg, id) {
+        if let Some(chord) = crate::keymap::chord_hint_for_mode_with_layers(
+            id,
+            crate::keymap::Mode::Normal,
+            layers,
+        ) {
             if ctrl_digits_reportable == Some(false) && needs_modified_key_reporting(&chord) {
                 continue;
             }
