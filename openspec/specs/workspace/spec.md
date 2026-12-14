@@ -373,6 +373,13 @@ cannot escape `[sandbox.limits]`.
 - **THEN** its process group is killed, the hook is reported failed with its
   captured output, and the worktree remains usable
 
+#### Scenario: A hook timeout identifies the wait target
+
+- **WHEN** the hook process does not exit before its configured timeout
+- **THEN** the failure message says the runner was waiting for the hook process
+  to exit, and the host diagnostic records that spawn completed before the
+  child-wait deadline and pipe draining had not started
+
 #### Scenario: Hooks do not inherit the user's shell secrets
 
 - **WHEN** thegn was launched from a shell exporting `GH_TOKEN` and a hook

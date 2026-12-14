@@ -433,6 +433,9 @@ Commands with an empty value are ignored. `timeout_secs` must be greater than
 zero and defaults to 120. `wait` defaults to `false` and is valid only for
 `post_create`; setting it holds the first pane behind the host-side
 post-create completion gate. It never blocks the compositor event loop.
+Timeout failures identify that the runner was waiting for the hook process to
+exit. The host diagnostic records that spawn completed and pipe draining had
+not started when the child-wait deadline expired.
 
 Failure defaults are `block` for `pre_create` and `pre_destroy`, and `warn`
 for the other four events. A blocking `pre_create` prevents the git checkout
