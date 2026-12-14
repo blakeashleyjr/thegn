@@ -81,3 +81,20 @@ meaning in colour alone; glyphs SHALL degrade through the active glyph set.
 
 - **WHEN** `NO_COLOR` is set
 - **THEN** every status in the tour is still readable as a word or glyph
+
+### Requirement: Classic setup shows the configured appearance and forge action
+
+The classic setup wizard SHALL show a configured user theme as a selectable
+theme and SHALL show recognized keymap aliases by their canonical preset name.
+When a forge draft uses an existing forge name, its action SHALL say that it
+will replace the configured forge.
+
+#### Scenario: Re-run setup with a user theme and keymap alias
+
+- **WHEN** the configured theme is `my-user-theme` and the keymap is `intellij`
+- **THEN** Appearance SHALL select `my-user-theme` and display the canonical `jetbrains` keymap
+
+#### Scenario: Draft an existing forge name
+
+- **WHEN** a forge draft uses the name of an already-configured forge
+- **THEN** its action SHALL be labeled `replace forge`
