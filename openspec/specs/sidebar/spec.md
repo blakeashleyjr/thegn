@@ -921,6 +921,13 @@ still render at the workspace root, never vanish from the tree.
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
 
+#### Scenario: A folder cannot be deleted while its creation is pending
+
+- **WHEN** the user attempts to delete a folder that still has an optimistic
+  negative id
+- **THEN** the folder remains visible until its persisted id is available and
+  the user can retry the deletion
+
 ### Requirement: Manual ordering is scoped to a sibling run
 
 Within a workspace, a worktree's ordering neighbourhood SHALL be its

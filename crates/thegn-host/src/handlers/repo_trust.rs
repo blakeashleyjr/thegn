@@ -54,11 +54,27 @@ pub(crate) struct TrustedDevcontainer {
 /// The approvals a repo currently has (from the `repo_trust` table). Empty
 /// (fail-closed) on any DB error.
 pub(crate) fn approvals_for(db: &Db, repo_root: &str) -> Approvals {
-    match db.repo_trust_approved(repo_root) {
-        Ok(list) => Approvals::from_canonical(list),
+    Approvals::from_canonical(approved_canonical_for(db, repo_root))
+}
+
+fn approved_canonical_for(db: &Db, repo_root: &str) -> Vec<String> {
+    approved_canonical_from(db.repo_trust_approved(repo_root), repo_root)
+}
+
+fn approved_canonical_from(
+    result: anyhow::Result<Vec<String>>,
+    repo_root: &str,
+) -> Vec<String> {
+    match result {
+        Ok(list) => list,
         Err(e) => {
-            tracing::warn!(target: "thegn::config_trust", error = %e, "repo_trust read failed; deny-all");
-            Approvals::deny_all()
+            tracing::warn!(
+                target: "thegn::config_trust",
+                repo = %repo_root,
+                error = %e,
+                "repo_trust read failed; deny-all"
+            );
+            Vec::new()
         }
     }
 }
@@ -156,7 +172,7 @@ pub(crate) fn resolve_env_trusted(
         profile: selected_env.profile.or(worktree_selection.profile),
     };
     let pin = worktree_selection.profile;
-    let approved_canonical = db.repo_trust_approved(&root_s).unwrap_or_default();
+    let approved_canonical = approved_canonical_for(db, &root_s);
     let approvals = Approvals::from_canonical(approved_canonical.clone());
     let (mut env, resolved) = cfg.resolve_env_with(
         repo_root,
@@ -472,9 +488,7 @@ pub(crate) fn apply_zone(db: &Db, cfg: &Config, worktree: &str, env: &mut Enviro
             dropped.len()
         );
         let issue = format!("zone-egress:{}:{}", zrow.name, dropped.len());
-        if let Ok(existing) = db.get_all_notifications(200)
-            && !existing.iter().any(|n| n.source_ref == issue)
-        {
+        if !db.has_notification("zone_egress", &issue).unwrap_or(false) {
             let _ = crate::automation_events::emit(db, "zone_egress", &issue, &msg, worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
     }
@@ -512,9 +526,7 @@ fn surface(
         thegn_core::repo_trust::request_id(&sig.join("\n"))
     );
     // Skip if we already recorded this exact set.
-    if let Ok(existing) = db.get_all_notifications(200)
-        && existing.iter().any(|n| n.source_ref == issue_id)
-    {
+    if db.has_notification(CLAMP_KIND, &issue_id).unwrap_or(false) {
         return;
     }
     let denied = events.len();
@@ -540,7 +552,10 @@ fn local_env_admitted(
 
 #[cfg(test)]
 mod tests {
-    use super::{devcontainer_overlay, environment_from_reads, local_env_admitted, subst_ctx};
+    use super::{
+        apply_zone, devcontainer_overlay, environment_from_reads,
+        local_env_admitted, subst_ctx, surface,
+    };
     use thegn_core::config::SandboxConfig;
     use thegn_core::config_resolve::Approvals;
     use thegn_core::sandbox_pin::EnvSelection;
@@ -686,5 +701,145 @@ mod tests {
             "SSH_AUTH_SOCK",
             named_profile_admits
         ));
+    }
+
+    #[test]
+    fn repo_trust_dedup_finds_an_old_source_after_newer_notifications() {
+        use thegn_core::store::NotificationStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let pending = [thegn_core::config_resolve::GatedRequest {
+            key: "sandbox.network".into(),
+            value: serde_json::json!("host"),
+            summary: "network access".into(),
+        }];
+        surface(&db, "/repo", "/worktree", &[], &pending);
+        for index in 0..205 {
+            db.put_notification("other", &format!("newer-{index}"), "newer", "/worktree")
+                .unwrap();
+        }
+
+        surface(&db, "/repo", "/worktree", &[], &pending);
+
+        let notes = db.get_all_notifications(usize::MAX).unwrap();
+        let trust_notes = notes
+            .iter()
+            .filter(|note| note.source_ref.starts_with("repo-trust:"))
+            .count();
+        assert_eq!(trust_notes, 1);
+    }
+
+    #[test]
+    fn zone_egress_dedup_finds_an_old_source_after_newer_notifications() {
+        use thegn_core::store::{NotificationStore, WorkspaceStore, ZoneStore};
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let zone_id = db.create_zone("restricted", 1).unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.assign_workspace_zone("/repo", Some(zone_id)).unwrap();
+        let cfg = thegn_core::config::Config {
+            zone: std::collections::BTreeMap::from([(
+                "restricted".into(),
+                thegn_core::zone::ZoneConfig {
+                    network_allow: vec!["allowed.example".into()],
+                    ..Default::default()
+                },
+            )]),
+            ..thegn_core::config::Config::default()
+        };
+        let mut env = thegn_core::env::Environment {
+            name: "default".into(),
+            placement: thegn_core::placement::Placement::Local,
+            sandbox: SandboxConfig {
+                network_allow: vec!["blocked.example".into()],
+                ..Default::default()
+            },
+            data: thegn_core::config::DataMode::LocalExec,
+            unresolved_selection: false,
+        };
+        apply_zone(&db, &cfg, "/repo", &mut env);
+        for index in 0..205 {
+            db.put_notification("other", &format!("newer-{index}"), "newer", "/repo")
+                .unwrap();
+        }
+
+        env.sandbox.network_allow = vec!["blocked.example".into()];
+        apply_zone(&db, &cfg, "/repo", &mut env);
+
+        let notes = db.get_all_notifications(usize::MAX).unwrap();
+        let zone_notes = notes
+            .iter()
+            .filter(|note| note.source_ref.starts_with("zone-egress:"))
+            .count();
+        assert_eq!(zone_notes, 1);
+    }
+
+    #[test]
+    fn resolver_logs_missing_repo_trust_table_and_keeps_overlay_gated() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[sandbox]\nnetwork_allow = [\"blocked.example\"]\n",
+        )
+        .unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.conn_for_test()
+            .execute_batch("DROP TABLE repo_trust")
+            .unwrap();
+        let cfg = thegn_core::config::Config::default();
+        let root_path = root.path().to_path_buf();
+        let loc = thegn_core::remote::GitLoc::from_db(&root_path.to_string_lossy(), None);
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            resolve_env_trusted(
+                &cfg,
+                &root_path,
+                &loc,
+                &root_path.to_string_lossy(),
+                &EnvSelection::none(),
+                Some(&db),
+            )
+            .unwrap()
+        });
+
+        assert!(!resolved
+            .environment
+            .sandbox
+            .network_allow
+            .contains(&"blocked.example".to_owned()));
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("repo_trust read failed; deny-all"));
+        assert!(log.contains("no such table: repo_trust"));
     }
 }

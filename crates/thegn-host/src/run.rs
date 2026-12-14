@@ -23642,7 +23642,7 @@ async fn event_loop<T: Terminal>(
                                     &mut model,
                                     arg,
                                     &refresh_tx,
-                                    &waker,
+                                    Some(&waker),
                                 );
                                 dirty = true;
                                 continue;
@@ -30847,6 +30847,7 @@ async fn event_loop<T: Terminal>(
                                     &panes,
                                     focused,
                                     &current_config,
+                                    &refresh_tx,
                                     &waker,
                                 );
                             }

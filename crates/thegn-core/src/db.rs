@@ -263,7 +263,8 @@ mod db_open_memo;
 /// v128: durable sandbox backend hint generation fence (THE-3109).
 /// v129: exact-head lane verification reviews, claims and results (THE-2967-S1).
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
-pub const SCHEMA_VERSION: i64 = 130;
+/// v131: indexes notification identity lookups used to deduplicate source events.
+pub const SCHEMA_VERSION: i64 = 131;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
