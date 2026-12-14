@@ -325,6 +325,21 @@ notifications or status text.
 - **THEN** the queue reports it under `queued`, leaves it pending confirmation,
   and does not count it as merged or as a generic direct request
 
+#### Scenario: A pull request closed during the merge request is recorded closed
+
+- **WHEN** a direct or auto-merge request returns and the follow-up read of the
+  same PR reports it `CLOSED` without a merge
+- **THEN** the row is recorded `closed` with "closed on the forge without
+  merging", counted as dropped, and not reported as requested, armed, merged, or
+  needing a human; `pr merge` reports that the PR is closed and nothing was merged
+
+#### Scenario: A row held for a human mid-pass receives no effect
+
+- **WHEN** another dispatcher moves a queued row to `needs_human` after the pass
+  loaded it and before a merge, CI rerun, or agent dispatch
+- **THEN** the pre-effect re-attestation refuses the effect, the row stays
+  `needs_human`, and the other dispatcher's reason stays in its detail
+
 #### Scenario: An ambiguous merge result stays unknown
 
 - **WHEN** a merge request may have reached the forge but no matching outcome

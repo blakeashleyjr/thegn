@@ -520,6 +520,7 @@ pub(crate) fn merge_outcome_text(
             "PR head moved to {} after it was reviewed; nothing was merged. Refresh and confirm again",
             observed.chars().take(12).collect::<String>()
         )),
+        MergeOutcome::Closed => Err("PR is closed on the forge; nothing was merged".into()),
         MergeOutcome::Rejected(reason) => Err(format!("merge refused: {reason}")),
         MergeOutcome::Unknown(reason) => Err(format!(
             "merge result unknown ({reason}); check the PR before retrying"
@@ -940,6 +941,26 @@ mod tests {
             merge_outcome_text(&requested).unwrap(),
             "merge requested; the forge has not confirmed it yet"
         );
+    }
+
+    #[test]
+    fn a_pr_closed_during_the_merge_is_reported_closed() {
+        for auto in [false, true] {
+            let forge = FakeForge::new(Ok(()), Ok(status(7, "CLOSED", reviewed(7).head)));
+            let outcome = merge_reviewed_head(
+                &forge,
+                &loc(),
+                &reviewed(7),
+                MergeMethod::Squash,
+                false,
+                auto,
+            );
+            assert_eq!(outcome, thegn_core::pr_merge_outcome::MergeOutcome::Closed);
+            assert_eq!(
+                merge_outcome_text(&outcome).unwrap_err(),
+                "PR is closed on the forge; nothing was merged"
+            );
+        }
     }
 
     #[test]

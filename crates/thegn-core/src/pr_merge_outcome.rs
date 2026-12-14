@@ -15,6 +15,9 @@ pub enum MergeOutcome {
     Requested,
     /// The reviewed head changed before the provider accepted the merge.
     StaleHead { observed: String },
+    /// A follow-up read observed the PR closed without merging (closed
+    /// concurrently, or by the forge), so nothing was or will be merged.
+    Closed,
     /// The provider definitively refused the operation.
     Rejected(String),
     /// The request may have been accepted, but its result could not be confirmed.
@@ -38,6 +41,20 @@ pub fn classify_merge(
                 status.head_ref_oid
             )),
             None => MergeOutcome::Unknown("merged PR has no expected head evidence".into()),
+        };
+    }
+
+    if let Some(status) = after
+        && !status.state.is_empty()
+        && !status.state.eq_ignore_ascii_case("OPEN")
+    {
+        return if status.state.eq_ignore_ascii_case("CLOSED") {
+            MergeOutcome::Closed
+        } else {
+            MergeOutcome::Unknown(format!(
+                "forge reports unexpected PR state {}",
+                status.state
+            ))
         };
     }
 
@@ -81,6 +98,55 @@ mod tests {
             head_ref_oid: head.into(),
             ..PrStatus::default()
         }
+    }
+
+    #[test]
+    fn a_closed_follow_up_read_is_closed_not_requested_or_armed() {
+        for direct in [true, false] {
+            for result in [
+                Ok(()),
+                Err(ForgeError::Other("pull request is closed".into())),
+            ] {
+                assert_eq!(
+                    classify_merge(
+                        direct,
+                        &result,
+                        Some(&status("CLOSED", "reviewed")),
+                        Some("reviewed")
+                    ),
+                    MergeOutcome::Closed
+                );
+            }
+            // A closed PR whose head also moved is still closed, not stale.
+            assert_eq!(
+                classify_merge(
+                    direct,
+                    &Ok(()),
+                    Some(&status("closed", "other")),
+                    Some("reviewed")
+                ),
+                MergeOutcome::Closed
+            );
+            assert_eq!(
+                classify_merge(
+                    direct,
+                    &Ok(()),
+                    Some(&status("LOCKED", "reviewed")),
+                    Some("reviewed")
+                ),
+                MergeOutcome::Unknown("forge reports unexpected PR state LOCKED".into())
+            );
+        }
+        // A forge that reports no state keeps the old open-PR classification.
+        assert_eq!(
+            classify_merge(
+                true,
+                &Ok(()),
+                Some(&status("", "reviewed")),
+                Some("reviewed")
+            ),
+            MergeOutcome::Requested
+        );
     }
 
     #[test]

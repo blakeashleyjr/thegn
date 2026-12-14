@@ -668,6 +668,20 @@ pub(crate) fn drive_queue(
                         out.merge_unknown.push(item.number);
                         out.warnings.push(format!("PR #{}: {detail}", item.number));
                     }
+                    thegn_core::pr_merge_outcome::MergeOutcome::Closed => {
+                        let detail = "closed on the forge without merging";
+                        if let Err(error) = db.update_pr_status(
+                            &item.key,
+                            PrqStatus::Closed.as_str(),
+                            Some(Blocker::Closed.as_str()),
+                            Some(detail),
+                            Some(&head),
+                        ) {
+                            tracing::debug!(target: "thegn::prq", %error, "could not persist closed PR");
+                        }
+                        step(PrqStatus::Closed.as_str(), detail, &mut progress);
+                        out.dropped.push(item.number);
+                    }
                     thegn_core::pr_merge_outcome::MergeOutcome::Rejected(why) => {
                         let detail = format!("merge refused: {why}");
                         if let Err(error) = db.update_pr_status(
@@ -1265,6 +1279,7 @@ pub(crate) fn reattest(
         worktree: item.worktree.clone(),
         branch: item.branch.clone(),
         checkout_gen: item.checkout_gen,
+        status: item.status.clone(),
     };
     pr_queue::attest_queue_row(&snapshot, current.as_ref())?;
     let lease = db
@@ -2315,6 +2330,7 @@ mod tests {
         queue_on_merge: std::sync::atomic::AtomicBool,
         confirm_direct: std::sync::atomic::AtomicBool,
         expected_head_cap: std::sync::atomic::AtomicBool,
+        close_on_merge: std::sync::atomic::AtomicBool,
     }
     impl FakeForge {
         fn new(pr: Option<PrStatus>) -> Self {
@@ -2330,6 +2346,7 @@ mod tests {
                 queue_on_merge: std::sync::atomic::AtomicBool::new(false),
                 confirm_direct: std::sync::atomic::AtomicBool::new(true),
                 expected_head_cap: std::sync::atomic::AtomicBool::new(true),
+                close_on_merge: std::sync::atomic::AtomicBool::new(false),
             }
         }
         fn with_conversation(self, conversation: thegn_core::forge::model::PrConversation) -> Self {
@@ -2373,6 +2390,12 @@ mod tests {
         fn without_direct_confirmation(self) -> Self {
             self.confirm_direct
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+            self
+        }
+        /// The PR is closed (unmerged) concurrently with the merge request.
+        fn closing_on_merge(self) -> Self {
+            self.close_on_merge
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self
         }
         fn without_expected_head_cap(self) -> Self {
@@ -2442,6 +2465,14 @@ mod tests {
                 && let Some(status) = self.pr.lock().unwrap().as_mut()
             {
                 status.head_ref_oid = head;
+            }
+            if self
+                .close_on_merge
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(status) = self.pr.lock().unwrap().as_mut()
+            {
+                status.state = "CLOSED".into();
+                return Ok(());
             }
             if let Some(error) = self.merge_error.lock().unwrap().clone() {
                 return Err(error);
@@ -3948,6 +3979,93 @@ mod tests {
         assert!(out.merged.is_empty());
         assert_eq!(out.merge_requested, vec![7]);
         assert!(steps.contains(&PrqStatus::Merging.as_str().to_owned()));
+    }
+
+    #[test]
+    fn pr_closed_during_merge_request_is_recorded_closed_not_ready_or_requested() {
+        for merge_mode in [
+            thegn_core::config::PrMergeMode::Thegn,
+            thegn_core::config::PrMergeMode::AutoMerge,
+        ] {
+            let (dir, db) = temp_db("prq-merge-closed");
+            let row = enqueue_merge_test_row(&dir, &db);
+            let forge = FakeForge::new(Some(green_pr())).closing_on_merge();
+            let mut config = cfg();
+            config.merge_mode = merge_mode;
+            let mut steps = Vec::new();
+            let out = drive_queue(
+                &config,
+                &Config::default(),
+                &forge,
+                Path::new("/repo"),
+                &db,
+                vec![PrItem::from(&row)],
+                |step| steps.push(step.status.to_owned()),
+            );
+            assert!(out.merged.is_empty(), "{merge_mode:?}: {out:?}");
+            assert!(out.merge_requested.is_empty(), "{merge_mode:?}: {out:?}");
+            assert!(out.auto_merge_armed.is_empty(), "{merge_mode:?}: {out:?}");
+            assert!(out.needs_human.is_empty(), "{merge_mode:?}: {out:?}");
+            assert_eq!(out.dropped, vec![7], "{merge_mode:?}: {out:?}");
+            assert_eq!(
+                steps.last().map(String::as_str),
+                Some(PrqStatus::Closed.as_str())
+            );
+            let persisted = db.list_pr_queue().unwrap().remove(0);
+            assert_eq!(
+                persisted.status,
+                PrqStatus::Closed.as_str(),
+                "{merge_mode:?}"
+            );
+            assert_eq!(
+                persisted.detail.as_deref(),
+                Some("closed on the forge without merging")
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_held_needs_human_after_load_is_not_merged() {
+        let (dir, db) = temp_db("prq-merge-held-mid-pass");
+        let row = enqueue_merge_test_row(&dir, &db);
+        let item = PrItem::from(&row);
+        // Another dispatcher holds the row after this pass loaded it.
+        db.update_pr_status(
+            &row.key,
+            PrqStatus::NeedsHuman.as_str(),
+            None,
+            Some("two active rows on one worktree"),
+            None,
+        )
+        .unwrap();
+        let forge = FakeForge::new(Some(green_pr()));
+        let mut config = cfg();
+        config.merge_mode = thegn_core::config::PrMergeMode::Thegn;
+        let out = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            Path::new("/repo"),
+            &db,
+            vec![item],
+            |_| {},
+        );
+        assert!(
+            !forge.calls().iter().any(|call| call.starts_with("merge ")),
+            "{:?}",
+            forge.calls()
+        );
+        assert!(out.merged.is_empty(), "{out:?}");
+        assert_eq!(out.needs_human, vec![7], "{out:?}");
+        let persisted = db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(persisted.status, PrqStatus::NeedsHuman.as_str());
+        assert!(
+            persisted
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("two active rows on one worktree")),
+            "{persisted:?}"
+        );
     }
 
     #[test]
