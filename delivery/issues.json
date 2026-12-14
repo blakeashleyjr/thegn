@@ -1512,6 +1512,13 @@
       ]
     },
     {
+      "issue": "THE-2899",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "add-codex-app-server-worker"
+      ]
+    },
+    {
       "issue": "THE-2942",
       "project": "Client API & Remote Access",
       "changes": [
