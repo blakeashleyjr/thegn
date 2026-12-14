@@ -119,9 +119,18 @@ impl CpuFreqProbe {
         {
             // Without an online list (non-hotplug kernels, fixtures) the file
             // set stays as discovered.
-            let online = match std::fs::File::open(root.join("online")) {
+            let online_path = root.join("online");
+            let online = match std::fs::File::open(&online_path) {
                 Ok(file) => Some(file),
-                Err(_) => None,
+                Err(error) => {
+                    tracing::trace!(
+                        target: "thegn::metrics::cpu",
+                        path = %online_path.display(),
+                        %error,
+                        "could not open CPU online list; using discovered CPU files"
+                    );
+                    None
+                }
             };
             let online_raw = online.as_ref().and_then(read_online).unwrap_or_default();
             Self {

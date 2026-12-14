@@ -1942,6 +1942,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     let state_home = std::env::temp_dir().join(format!("tg-host-width-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::testenv::sidebar_writer_test_guard();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -1961,6 +1962,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
         model.status
     );
 
+    assert!(writer.reset(), "width writer should drain before cleanup");
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -1973,6 +1975,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     let state_home = std::env::temp_dir().join(format!("tg-host-wmax-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::testenv::sidebar_writer_test_guard();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -1994,6 +1997,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     assert_eq!(sb.width, Some(50));
 
     crate::layout::set_window_cols(0);
+    assert!(writer.reset(), "width writer should drain before cleanup");
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2059,11 +2063,11 @@ fn sidebar_sync_mirrors_mode_for_the_masthead_hidden_chip() {
 #[test]
 fn sidebar_e_toggles_wide_expand_and_persists() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _writer = crate::testenv::sidebar_writer_test_guard();
     // Persisting the flag opens the global DB; redirect it to a temp dir.
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::testenv::sidebar_writer_test_guard();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2099,6 +2103,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     let _ = press(&mut sb, '<', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
     assert!(!sb.expanded);
 
+    assert!(writer.reset(), "expanded state writer should drain before cleanup");
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2110,10 +2115,10 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
 fn sidebar_i_cycles_row_detail_and_persists() {
     use thegn_core::config::FocusDetail;
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _writer = crate::testenv::sidebar_writer_test_guard();
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::testenv::sidebar_writer_test_guard();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2146,6 +2151,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     reloaded.load(&db, SIDEBAR_SCOPE);
     assert_eq!(reloaded.focus_detail_override, Some(FocusDetail::Cursor));
 
+    assert!(writer.reset(), "focus detail writer should drain before cleanup");
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2166,10 +2172,10 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     // — the sidebar rendered unpinned. Pins now live in the global
     // SIDEBAR_SCOPE: they reload regardless of the active workspace.
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _writer = crate::testenv::sidebar_writer_test_guard();
     let state_home = std::env::temp_dir().join(format!("tg-host-wspin-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::testenv::sidebar_writer_test_guard();
 
     // Two DB-backed workspaces; the active one is "/tmp/app" (session.id).
     let session = Session {
@@ -2230,6 +2236,7 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
         "pin restored from the global scope on reload",
     );
 
+    assert!(writer.reset(), "pin writer should drain before cleanup");
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }

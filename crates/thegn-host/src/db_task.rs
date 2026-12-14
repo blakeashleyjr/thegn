@@ -68,6 +68,10 @@ enum Msg {
     },
     /// A barrier: the writer acks once every earlier job has run or been retained.
     Flush(SyncSender<()>),
+    /// Test-only barrier that drains earlier jobs, then releases the connection
+    /// so the next isolated state root opens its own database.
+    #[cfg(test)]
+    ResetForTest(SyncSender<()>),
 }
 
 struct QueuedJob {
@@ -191,6 +195,12 @@ fn run(rx: Receiver<Msg>, open: impl Fn() -> anyhow::Result<Db>, state: Arc<Queu
             // FIFO: acking means every prior job has run or remains retained.
             Msg::Flush(ack) => {
                 drain_retained(&mut db, &mut warned, &open, &mut retained, &state);
+                let _ = ack.send(()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            }
+            #[cfg(test)]
+            Msg::ResetForTest(ack) => {
+                drain_retained(&mut db, &mut warned, &open, &mut retained, &state);
+                db = None;
                 let _ = ack.send(()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             }
         }
@@ -449,6 +459,17 @@ fn enqueue_latest(writer: &Writer, key: String, job: impl FnOnce(&Db) + Send + '
 pub(crate) fn flush(timeout: Duration) -> bool {
     let (ack_tx, ack_rx) = sync_channel(0);
     if writer().tx.send(Msg::Flush(ack_tx)).is_err() {
+        return false;
+    }
+    ack_rx.recv_timeout(timeout).is_ok()
+}
+
+/// Drain queued test writes and close the connection before an isolated state
+/// root is removed or the test redirects the state environment to another root.
+#[cfg(test)]
+pub(crate) fn reset_writer_for_test(timeout: Duration) -> bool {
+    let (ack_tx, ack_rx) = sync_channel(0);
+    if writer().tx.send(Msg::ResetForTest(ack_tx)).is_err() {
         return false;
     }
     ack_rx.recv_timeout(timeout).is_ok()

@@ -465,6 +465,28 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_writer_reopens_for_each_isolated_state_root() {
+        {
+            let _first_state = crate::testenv::IsolatedState::new();
+            let writer = crate::testenv::sidebar_writer_test_guard();
+            SidebarState::default().persist("root:first", "first");
+            let rows = read_sidebar_state_from_writer().unwrap();
+            assert!(rows.iter().any(|(key, value)| key == "root:first" && value == "first"));
+            assert!(writer.reset(), "first isolated writer should drain and close");
+        }
+
+        {
+            let _second_state = crate::testenv::IsolatedState::new();
+            let writer = crate::testenv::sidebar_writer_test_guard();
+            SidebarState::default().persist("root:second", "second");
+            let rows = read_sidebar_state_from_writer().unwrap();
+            assert!(rows.iter().any(|(key, value)| key == "root:second" && value == "second"));
+            assert!(!rows.iter().any(|(key, _)| key == "root:first"));
+            assert!(writer.reset(), "second isolated writer should drain and close");
+        }
+    }
+
+    #[test]
     fn load_reads_sidebar_flat() {
         // The `sidebar_flat` ui_state key restores the flat layout on startup.
         let db = thegn_core::db::Db::open_memory().unwrap();

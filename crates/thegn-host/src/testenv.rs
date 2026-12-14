@@ -29,10 +29,43 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SIDEBAR_WRITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-pub(crate) fn sidebar_writer_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    SIDEBAR_WRITER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+pub(crate) struct SidebarWriterTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn sidebar_writer_test_guard() -> SidebarWriterTestGuard {
+    let guard = SidebarWriterTestGuard {
+        _lock: SIDEBAR_WRITER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    };
+    if !guard.reset() {
+        tracing::error!(
+            target: "thegn::test",
+            "timed out preparing the sidebar test DB writer"
+        );
+    }
+    guard
+}
+
+#[cfg(test)]
+impl SidebarWriterTestGuard {
+    pub(crate) fn reset(&self) -> bool {
+        crate::db_task::reset_writer_for_test(std::time::Duration::from_secs(10))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SidebarWriterTestGuard {
+    fn drop(&mut self) {
+        if !self.reset() {
+            tracing::error!(
+                target: "thegn::test",
+                "timed out resetting the sidebar test DB writer"
+            );
+        }
+    }
 }
 
 /// RAII guard that serializes on [`ENV_LOCK`], sets one or more process env
