@@ -869,6 +869,7 @@ fn refusal_constructor_preserves_each_class_and_field() {
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
+        RefusalClass::InvalidEnvironment,
     ] {
         let error = refusal(
             &spec,
@@ -909,6 +910,7 @@ fn refusal_remediation_every_class_has_label_and_text() {
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
+        RefusalClass::InvalidEnvironment,
     ] {
         let label = class.label();
         assert!(!label.is_empty());
@@ -3922,6 +3924,98 @@ fn wrap_script_does_not_double_exec_a_pre_execd_simple_inner() {
         "exec /nix/store/devenv/bin/devenv shell -- zsh -l"
     );
     assert!(!devenv_line.contains("-- exec "), "{devenv_line}");
+}
+
+#[test]
+fn guarded_entry_rejects_invalid_environment_names_and_nul_values_without_echoing_them() {
+    let invalid_name = "BAD;NAME_SENTINEL";
+    let dummy_value = "DO_NOT_PRINT_THIS_SENTINEL";
+    let mut cases = Vec::new();
+
+    let mut blocked = spec(Backend::Bwrap);
+    blocked.env_block.push(invalid_name.into());
+    cases.push(blocked);
+
+    let mut overridden = spec(Backend::Bwrap);
+    overridden
+        .env_overrides
+        .insert(invalid_name.into(), dummy_value.into());
+    cases.push(overridden);
+
+    let mut nul_value = spec(Backend::Bwrap);
+    nul_value
+        .env_overrides
+        .insert("SAFE_NAME".into(), format!("before\0{dummy_value}"));
+    cases.push(nul_value);
+
+    for case in cases {
+        let error = enter_argv_guarded(&case, "true").unwrap_err();
+        match &error {
+            EnterError::Refused(refusal) => {
+                assert_eq!(refusal.class, RefusalClass::InvalidEnvironment);
+                assert_eq!(
+                    refusal.message,
+                    "sandbox environment refused: invalid name or NUL value"
+                );
+            }
+            other => panic!("expected typed environment refusal, got {other:?}"),
+        }
+        let diagnostics = format!("{error:?} {error}");
+        assert!(!diagnostics.contains(invalid_name), "{diagnostics}");
+        assert!(!diagnostics.contains(dummy_value), "{diagnostics}");
+    }
+}
+
+#[test]
+fn guarded_entry_accepts_leading_underscore_and_digit_after_first_character() {
+    let mut sandbox = spec(Backend::Bwrap);
+    sandbox.mounts.clear();
+    sandbox.file_access = FileAccess::None;
+    sandbox.env_block.push("_BLOCK2".into());
+    sandbox
+        .env_overrides
+        .insert("A2VALUE".into(), "valid".into());
+
+    assert!(enter_argv_guarded(&sandbox, "true").is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn override_exports_round_trip_shell_values_after_blocking_inherited_values() {
+    let mut sandbox = spec(Backend::Bwrap);
+    sandbox.env_block.push("BLOCKED_KEY".into());
+    sandbox
+        .env_overrides
+        .insert("BLOCKED_KEY".into(), "replacement".into());
+    sandbox
+        .env_overrides
+        .insert("EMPTY_VALUE".into(), String::new());
+    sandbox
+        .env_overrides
+        .insert("MULTILINE_VALUE".into(), "first line\nsecond line".into());
+    sandbox
+        .env_overrides
+        .insert("QUOTED_VALUE".into(), "it's quoted".into());
+    sandbox.init_script = Some(format!(
+        "sh -c {} sh {} {} {} {} && printf passed",
+        crate::util::sh_quote(
+            r#"test "${EMPTY_VALUE+x}" = x && test "$BLOCKED_KEY" = "$1" && test "$EMPTY_VALUE" = "$2" && test "$MULTILINE_VALUE" = "$3" && test "$QUOTED_VALUE" = "$4""#,
+        ),
+        crate::util::sh_quote("replacement"),
+        crate::util::sh_quote(""),
+        crate::util::sh_quote("first line\nsecond line"),
+        crate::util::sh_quote("it's quoted"),
+    ));
+    let script = wrap_script(&sandbox, "true");
+    let result = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("BLOCKED_KEY", "inherited")
+        .output()
+        .expect("fixture shell should run");
+
+    assert!(result.status.success());
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "passed");
 }
 
 #[test]

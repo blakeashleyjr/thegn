@@ -303,6 +303,31 @@ A sandboxed worktree SHALL remain on the host filesystem and MUST be bind-mounte
 - **THEN** the worktree is bind-mounted at its real path and git status/diff read
   from the host see the same working tree the sandboxed process edits
 
+### Requirement: Sandbox environment names are safe to render
+
+Before constructing either sandbox entry mode, thegn SHALL validate every name
+in `SandboxSpec.env_overrides` and `SandboxSpec.env_block` as
+`[A-Za-z_][A-Za-z0-9_]*`, and SHALL reject override values containing NUL.
+Invalid environment input SHALL produce a typed refusal whose diagnostics do
+not include the offending name or value. Valid override values SHALL retain
+their bytes, including empty strings, quotes, spaces, and newlines. Entry
+scripts SHALL unset blocked names before applying overrides and run the init
+script after both operations.
+
+#### Scenario: Invalid environment input is refused without disclosure
+
+- **WHEN** either environment name set contains a name outside the allowed
+  syntax, or an override value contains NUL
+- **THEN** guarded sandbox entry returns a typed refusal without echoing the
+  offending name or value
+
+#### Scenario: Valid overrides retain their value and initialization order
+
+- **WHEN** a blocked inherited name also has a valid override containing shell
+  quotes, an empty value, or newlines
+- **THEN** the blocked inherited value is removed, the override is applied
+  byte-for-byte, and the init script observes the override
+
 ### Requirement: Live directly managed OCI containers require a verified worktree owner
 
 Before reusing or replacing a running non-Apple OCI sandbox container that
