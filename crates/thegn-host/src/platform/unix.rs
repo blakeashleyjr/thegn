@@ -1043,8 +1043,8 @@ pub(crate) fn publish_private_executable(
 const PUBLISH_STAGING_ATTEMPTS: u32 = 16;
 
 /// Exclusively create a mode-`0700` staging file at `temporary`, or at a
-/// `<temporary>.<pid>.<n>` sibling when that name is taken. The returned path
-/// is always one this call created.
+/// `<temporary>.<pid>.<random>` sibling when that name is taken. The returned
+/// path is always one this call created.
 fn create_private_staging(
     temporary: &std::path::Path,
 ) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
@@ -1061,9 +1061,16 @@ fn create_private_staging(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => error,
         Err(error) => return Err(error),
     };
-    for attempt in 1..=PUBLISH_STAGING_ATTEMPTS {
+    for _ in 0..PUBLISH_STAGING_ATTEMPTS {
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).map_err(|error| {
+            std::io::Error::other(format!("generate private staging name: {error}"))
+        })?;
         let mut name = temporary.as_os_str().to_os_string();
-        name.push(format!(".{}.{attempt}", std::process::id()));
+        name.push(format!(".{}.", std::process::id()));
+        for byte in nonce {
+            name.push(format!("{byte:02x}"));
+        }
         let candidate = std::path::PathBuf::from(name);
         match open(&candidate) {
             Ok(file) => return Ok((file, candidate)),
@@ -1076,7 +1083,7 @@ fn create_private_staging(
 
 #[cfg(test)]
 mod publish_private_executable_tests {
-    use super::publish_private_executable;
+    use super::{publish_private_executable, PUBLISH_STAGING_ATTEMPTS};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1101,6 +1108,41 @@ mod publish_private_executable_tests {
             2,
             "only the foreign file and the target: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn occupied_staging_names_are_kept_and_publish_uses_a_fresh_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("tool.staged");
+        let path = dir.path().join("tool");
+        let occupied = std::iter::once(temporary.clone())
+            .chain((1..=PUBLISH_STAGING_ATTEMPTS).map(|attempt| {
+                std::path::PathBuf::from(format!(
+                    "{}.{}.{}",
+                    temporary.display(),
+                    std::process::id(),
+                    attempt
+                ))
+            }))
+            .collect::<Vec<_>>();
+        for (index, candidate) in occupied.iter().enumerate() {
+            std::fs::write(candidate, format!("foreign staging {index}")).unwrap();
+        }
+
+        publish_private_executable(&temporary, &path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        for (index, candidate) in occupied.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(candidate).unwrap(),
+                format!("foreign staging {index}").as_bytes()
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\nexit 0\n");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), occupied.len() + 1);
     }
 
     #[test]
