@@ -74,16 +74,19 @@ pub(crate) const SANITIZED_DIFF: &[&str] = &[
 ];
 
 /// F18 audit: UI Git reads must not invoke repository-configured fsmonitor or
-/// hooks. Keep this in the service read runners; the core Git helper also
-/// serves writes, which intentionally retain the user's hooks and signers.
+/// hooks, or inherit automatic submodule recursion from repository config. Keep
+/// this in the service read runners; the core Git helper also serves writes,
+/// which intentionally retain the user's hooks and signers.
 const READ_ONLY_CONFIG: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "submodule.recurse=false",
 ];
 
-fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     // Remote and provider locations run git on the remote host through their
     // own exec contract, which expects the caller's argv unchanged; the fence
     // protects the local host's git, so it applies to local locations only.
@@ -2203,7 +2206,13 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
     if let Some(b) = crate::bridge::for_loc(loc) {
         let branch_range = base.as_ref().map(|b| format!("{b}...HEAD"));
         let mut specs: Vec<Vec<&str>> = vec![
-            vec!["status", "--porcelain=v1", "-z", "--no-renames"],
+            vec![
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
             vec!["rev-list", "--left-right", "--count", "@{u}...HEAD"],
             vec!["rev-parse", "--abbrev-ref", "HEAD"],
             // Uncommitted working-tree stat (staged + unstaged) vs HEAD.
@@ -2248,7 +2257,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
         };
         let submodule_status_idx = include_submodules.then_some(specs.len());
         if include_submodules {
-            specs.push(vec!["submodule", "status", "--recursive"]);
+            specs.push(vec!["submodule", "status"]);
         }
         let want = specs.len();
         let cmds: Vec<Vec<String>> = specs
@@ -2880,7 +2889,13 @@ impl GitBackend for CliGit {
     fn status(&self, loc: &GitLoc) -> Result<Vec<FileStatus>> {
         parse_status_porcelain(&run(
             loc,
-            &["status", "--porcelain=v1", "-z", "--no-renames"],
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
         )?)
     }
 
@@ -3663,10 +3678,50 @@ mod tests {
                 "core.fsmonitor=false",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "submodule.recurse=false",
                 "status",
                 "--porcelain=v1"
             ]
         );
+    }
+
+    #[test]
+    fn status_does_not_run_clean_filters_from_a_submodule_config() {
+        let (dir, loc) = private_repo();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        super::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "tracked.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
+        super::testutil::git_in(&sub, &["add", ".gitattributes"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
+
+        let marker = dir.path().join("clean-filter-ran");
+        let filter = dir.path().join("clean-filter.sh");
+        std::fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        super::testutil::git_in(
+            &sub,
+            &["config", "filter.canary.clean", &format!("sh '{}'", filter.display())],
+        );
+        std::fs::write(sub.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        super::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
+        super::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
+
+        CliGit.status(&loc).unwrap();
+
+        assert!(!marker.exists(), "status must not run a nested clean filter");
     }
 
     #[test]

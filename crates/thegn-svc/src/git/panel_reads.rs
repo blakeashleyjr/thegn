@@ -11,7 +11,7 @@ use thegn_core::{
     },
 };
 
-use super::{Hunk, parse_unified_hunks, submodule};
+use super::{Hunk, parse_unified_hunks, read_argv, submodule};
 
 /// A panel read result that keeps resource and cancellation outcomes explicit.
 #[derive(Debug)]
@@ -57,7 +57,13 @@ fn command_text(
     if cancelled(cancel) {
         return Err(PanelGitRead::Cancelled);
     }
-    let outcome = loc.git_run_env_confirmed(&[("GIT_NO_LAZY_FETCH", "1")], args, policy, cancel);
+    let guarded_args = read_argv(loc, args);
+    let outcome = loc.git_run_env_confirmed(
+        &[("GIT_NO_LAZY_FETCH", "1")],
+        &guarded_args,
+        policy,
+        cancel,
+    );
     if cancelled(cancel) && outcome.is_success() {
         return Err(PanelGitRead::Cancelled);
     }
@@ -312,14 +318,20 @@ fn panel_submodule_scan_with(
     if cancelled(cancel) {
         return PanelGitRead::Cancelled;
     }
-    let status_output = match read(&["submodule", "status", "--recursive"]) {
+    let status_output = match read(&["submodule", "status"]) {
         Ok(output) => output,
         Err(error) => return promote(error),
     };
     if cancelled(cancel) {
         return PanelGitRead::Cancelled;
     }
-    let ordinary_output = match read(&["status", "--porcelain=v1", "-z", "--no-renames"]) {
+    let ordinary_output = match read(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ]) {
         Ok(output) => output,
         Err(error) => return promote(error),
     };
@@ -599,5 +611,123 @@ mod tests {
         });
         assert!(matches!(result, PanelGitRead::Cancelled));
         assert_eq!(calls, 1, "the scan must not dispatch its next command");
+    }
+
+    #[test]
+    fn panel_submodule_scan_does_not_run_nested_clean_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&sub)
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&sub)
+                .args(["add", "tracked.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&sub)
+                .args([
+                    "-c",
+                    "user.name=Panel fixture",
+                    "-c",
+                    "user.email=panel@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&sub)
+                .args(["add", ".gitattributes"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&sub)
+                .args([
+                    "-c",
+                    "user.name=Panel fixture",
+                    "-c",
+                    "user.email=panel@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "filter attribute",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let marker = dir.path().join("clean-filter-ran");
+        let filter = dir.path().join("clean-filter.sh");
+        fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&sub)
+                .args([
+                    "config",
+                    "filter.canary.clean",
+                    &format!("sh '{}'", filter.display()),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(sub.join("tracked.txt"), "changed\n").unwrap();
+        fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args(["add", ".gitmodules", "sub"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args([
+                    "-c",
+                    "user.name=Panel fixture",
+                    "-c",
+                    "user.email=panel@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "add submodule",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            panel_submodule_scan(&loc, "HEAD", &policy(), &cancel),
+            PanelGitRead::Ready(_)
+        ));
+        assert!(!marker.exists(), "panel scan must not run a nested clean filter");
     }
 }

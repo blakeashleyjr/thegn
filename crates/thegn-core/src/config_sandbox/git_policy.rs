@@ -361,10 +361,9 @@ fn carve_out_conflict(
 ///   `refs/heads/main`; host code that later commits, merges or fast-forwards
 ///   in that worktree must verify `HEAD` is the lane branch first;
 /// - the rw index plus the rw worktree let the sandbox plant a gitlink plus
-///   `<sub>/.git` pointing at its own git dir; host `git status` recurses into
-///   populated submodules and would run that dir's `core.fsmonitor`, so host
-///   git in a sandboxed worktree must run with `--ignore-submodules` and
-///   `-c core.fsmonitor=false` (or equivalent);
+///   `<sub>/.git` pointing at its own git dir; host Git reads must not recurse
+///   into submodules or allow repository-controlled config to execute filters,
+///   fsmonitor hooks, textconv, or diff drivers;
 /// - the object store is rw, so existing object files (including main's
 ///   blobs) can be rewritten in place.
 ///

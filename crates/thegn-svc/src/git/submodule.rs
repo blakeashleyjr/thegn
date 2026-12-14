@@ -175,17 +175,24 @@ fn recorded_gitlinks(loc: &GitLoc) -> Result<HashMap<String, String>> {
     parse_stage_gitlinks(&out)
 }
 
-/// Read recursive submodule state plus ordinary status evidence in one
-/// provider-side operation. An absent root .gitmodules is an empty state, not
-/// an error, so ordinary git views remain usable.
+/// Read top-level submodule state plus ordinary status evidence in one
+/// provider-side operation. Nested submodules are not traversed because they
+/// may contain repository-controlled config. An absent root .gitmodules is an
+/// empty state, not an error, so ordinary git views remain usable.
 pub(crate) fn states(loc: &GitLoc) -> Result<Vec<SubmoduleState>> {
     if !has_gitmodules(loc) {
         return Ok(Vec::new());
     }
-    let status_output = run(loc, &["submodule", "status", "--recursive"])?;
+    let status_output = run(loc, &["submodule", "status"])?;
     let ordinary_status = parse_status_porcelain(&run_text_strict(
         loc,
-        &["status", "--porcelain=v1", "-z", "--no-renames"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ],
     )?)?;
     // The recorded pointer is part of the state read. If it cannot be read,
     // fail the submodule field so the host can retain its last-known value;

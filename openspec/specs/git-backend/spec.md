@@ -194,10 +194,22 @@ automatically continuing or aborting uncertain state.
 ### Requirement: Submodule state is a bounded provider read
 
 When strict `.gitmodules` metadata is present, the service Git adapter SHALL
-derive registered/initialized/dirty/conflicted gitlink state, recorded pointer
-changes, and direction/summary facts from bounded local Git operations. The
+derive registered/initialized top-level gitlink state, recorded pointer
+changes, and direction/summary facts from bounded local Git operations. It
+SHALL NOT inspect nested submodule worktrees for dirty or untracked state. The
 read MUST be skipped when metadata is absent and MUST NOT fetch missing
 submodule commits.
+
+Host Git reads of a sandbox-writable worktree SHALL disable automatic
+submodule recursion. Status reads SHALL ignore all submodule worktree state,
+and submodule state scans SHALL inspect only top-level gitlinks without
+recursing into nested repositories.
+
+#### Scenario: Sandboxed submodule filters do not run on the host
+
+- **WHEN** a sandbox plants a submodule with a configured clean filter and the
+  host refreshes status or submodule state
+- **THEN** neither read executes the nested clean filter
 
 #### Scenario: Metadata-free repositories pay no submodule read
 
