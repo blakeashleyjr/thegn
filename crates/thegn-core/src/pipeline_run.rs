@@ -742,7 +742,7 @@ pub fn wait_candidates(
                 return Err(WaitSelectError::NotActive(id, r.status.as_str()));
             }
             let sid = r.session_id.as_deref().unwrap_or_default();
-            if sid.is_empty() {
+            if sid.trim().is_empty() {
                 return Err(WaitSelectError::NoSession(id));
             }
             Ok(vec![target(r)])
@@ -751,7 +751,10 @@ pub fn wait_candidates(
             let got: Vec<WaitTarget> = rows
                 .iter()
                 .filter(|r| {
-                    waitable(r.status) && r.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                    waitable(r.status)
+                        && r.session_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
                 })
                 .map(target)
                 .collect();
@@ -1689,6 +1692,19 @@ mod tests {
         );
         // …while --any skips it silently (its wake would never fire anyway).
         assert!(wait_candidates(&rows, None).is_err());
+    }
+
+    #[test]
+    fn a_whitespace_only_session_id_counts_as_no_session() {
+        let rows = vec![row(7, "linear:A-1", Some("code"), S::Running, Some(" "))];
+        assert_eq!(
+            wait_candidates(&rows, Some(7)),
+            Err(WaitSelectError::NoSession(7))
+        );
+        assert_eq!(
+            wait_candidates(&rows, None),
+            Err(WaitSelectError::NoneActive)
+        );
     }
 
     #[test]

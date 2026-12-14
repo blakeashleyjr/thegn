@@ -701,6 +701,11 @@ fn unmet(lane: &LaneFacts, req: Requirement, sup: &Supervisor) -> EscalationReas
 /// the lane would re-validate forever. Exact matching here keeps read and write
 /// keyed identically.
 ///
+/// The comparison is also case-sensitive, for the same reason: SQLite's
+/// UNIQUE key on `commit_sha` is exact, so a case-folding read would find a
+/// row that every write misses. Surrounding whitespace is trimmed here and on
+/// write (`Db::record_validation`), so both sides see the same key.
+///
 /// An empty or too-short string matches nothing — an unrecorded commit must
 /// never read as "matches the current tip".
 fn commit_matches(a: &str, b: &str) -> bool {
@@ -710,7 +715,7 @@ fn commit_matches(a: &str, b: &str) -> bool {
     {
         return false;
     }
-    a.eq_ignore_ascii_case(b)
+    a == b
 }
 
 #[cfg(test)]
@@ -1385,6 +1390,24 @@ mod tests {
         l.validations = vec![green("nextest", "4babb09")];
         let action = one(l);
         assert_eq!(action.token(), "validate");
+    }
+
+    #[test]
+    fn a_validation_recorded_against_a_differently_cased_sha_is_not_current() {
+        // Storage keys on exact `commit_sha` equality, so a case-folding read
+        // would find a row every write misses: each run would insert a fresh
+        // `attempts = 1` row and the retry budget would never be reached.
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", &HEAD.to_ascii_uppercase())];
+        assert_eq!(one(l).token(), "validate");
+    }
+
+    #[test]
+    fn a_validation_whose_sha_differs_only_by_surrounding_whitespace_is_current() {
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", &format!(" {HEAD}\n"))];
+        l.child_stages = vec!["review".into()];
+        assert_eq!(one(l).token(), "hold");
     }
 
     #[test]

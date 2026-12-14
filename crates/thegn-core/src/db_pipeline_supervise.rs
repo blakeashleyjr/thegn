@@ -76,6 +76,9 @@ impl Db {
             exit_code,
             digest,
         } = *v;
+        // Key on the trimmed sha: the planner's read (`commit_matches`) trims
+        // both sides, so a stray newline here must not mint a second row.
+        let commit_sha = commit_sha.trim();
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let existing: Option<u32> = tx
@@ -345,6 +348,44 @@ mod tests {
             db.validation_digest(7, "nextest", HEAD).unwrap().as_deref(),
             Some("FAIL config::a")
         );
+    }
+
+    #[test]
+    fn a_sha_with_surrounding_whitespace_upserts_the_same_row() {
+        // The planner trims before matching; if the write did not, each run
+        // would insert a fresh `attempts = 1` row and never exhaust retries.
+        let db = db();
+        db.record_validation(
+            &run(
+                7,
+                "nextest",
+                HEAD,
+                ValidationClass::EnvironmentError,
+                None,
+                "d",
+            ),
+            NOW,
+        )
+        .unwrap();
+        const PADDED: &str = " 4babb0901f2c3d4e5f60718293a4b5c6d7e8f901\n";
+        assert_eq!(PADDED.trim(), HEAD);
+        let w = db
+            .record_validation(
+                &run(
+                    7,
+                    "nextest",
+                    PADDED,
+                    ValidationClass::EnvironmentError,
+                    None,
+                    "d",
+                ),
+                NOW + 1,
+            )
+            .unwrap();
+        assert_eq!(w.attempts, 2);
+        let got = db.validations_for_dispatch(7).unwrap();
+        assert_eq!(got.len(), 1, "a second row was appended: {got:?}");
+        assert_eq!(got[0].commit_sha, HEAD);
     }
 
     #[test]
