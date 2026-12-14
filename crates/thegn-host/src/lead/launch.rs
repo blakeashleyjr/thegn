@@ -584,6 +584,7 @@ fn launch_spec_with(
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         },
         prompt_file,
     };

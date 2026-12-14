@@ -1707,6 +1707,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         spec_tx
             .send(SpecBatch {
@@ -1950,6 +1951,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         spec_tx
             .send(SpecBatch {
@@ -2091,6 +2093,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         spec_tx
             .send(SpecBatch {
@@ -2680,6 +2683,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         // The canceled request and its retry target the same live leaf. The
         // old completion must not clear the retry's in-flight reservation.

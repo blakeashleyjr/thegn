@@ -318,6 +318,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         let cmd = cmd_from(&spec).unwrap();
         assert_eq!(cmd.get_program(), "bwrap");

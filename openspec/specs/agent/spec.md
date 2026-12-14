@@ -13,6 +13,51 @@ future AI layer must be strictly additive.
 
 ## Requirements
 
+### Requirement: Codex uses a confirmed provider VM as its command boundary
+
+When a Codex launch has a confirmed provider VM placement, thegn SHALL disable
+Codex's nested command sandbox for that launch so commands run within the VM's
+existing isolation boundary. The command-scoped override MUST preserve Codex's
+approval policy and MUST leave one effective sandbox mode. Local launches,
+local fallback, SSH, Kubernetes, and placements without a confirmed provider
+VM SHALL retain their configured Codex sandbox. Claude launches SHALL retain
+thegn's existing launch settings; Claude user settings may independently
+enable Claude's bash sandbox. Text and JSON launch summaries SHALL report the
+policy applied by daemon-side composition for the session returned to the
+caller, including launch-time fallback and backend retry.
+
+#### Scenario: Codex launches inside a provider VM
+
+- **WHEN** a Codex agent launches on a confirmed provider VM
+- **THEN** the provider VM owns command isolation and Codex's nested command
+  sandbox is disabled in the final launch configuration
+- **AND** text and JSON launch summaries identify provider VM command isolation
+
+#### Scenario: A non-provider launch retains the configured sandbox
+
+- **WHEN** Codex launches locally, on SSH or Kubernetes, through local
+  fallback, or without a confirmed provider VM
+- **THEN** the configured Codex sandbox remains effective
+- **AND** the launch summary does not report provider sandbox takeover
+
+#### Scenario: Launch-time fallback reports the local policy
+
+- **WHEN** daemon-side preparation falls back from a provider target to local
+- **THEN** the opened session and launch summary report the local configured
+  Codex sandbox policy
+
+#### Scenario: Backend retry reports the returned session policy
+
+- **WHEN** a quota retry switches from Codex to a Claude backend
+- **THEN** the text and JSON summaries do not report provider sandbox takeover
+  for the returned Claude session
+
+#### Scenario: Claude settings are independent
+
+- **WHEN** Claude launches on a provider VM
+- **THEN** thegn does not change Claude's launch settings, while Claude user
+  settings may still enable its bash sandbox
+
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
 The account resolver SHALL reject an empty or whitespace-only account name

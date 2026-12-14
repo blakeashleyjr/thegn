@@ -641,6 +641,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         }
     }
 

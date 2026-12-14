@@ -1038,6 +1038,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
 
         let receipt = admit_tool_launch("/workspace/project", &launch, Source::Mcp)
@@ -1062,6 +1063,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         let at_root = LaunchSpec {
             cwd: None,
@@ -1085,6 +1087,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
 
         assert!(matches!(
@@ -1103,6 +1106,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
 
         assert!(matches!(
@@ -2475,6 +2479,7 @@ mod tests {
             warnings: Vec::new(),
             degraded,
             remote,
+            provider_sandbox: false,
         }
     }
 

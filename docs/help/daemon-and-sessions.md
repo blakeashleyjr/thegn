@@ -327,6 +327,14 @@ prompt is never truncated.
 headless agent in a worktree, optionally block until it exits, and print what
 it said.
 
+When Codex launches inside a confirmed provider VM, thegn disables Codex's
+nested command sandbox for that launch; the VM is the command isolation
+boundary and thegn's admission and approval policies still apply. Local,
+fallback, SSH, Kubernetes, and unconfirmed placements keep the configured
+Codex sandbox. Claude's launch settings are unchanged; Claude user settings may
+independently enable its bash sandbox. The launch summary reports when the
+provider boundary took over.
+
 ```sh
 thegn agent run --agent codex --worktree ~/wt/fix-login \
   --brief-file brief.md --var issue=THE-42 --track linear:THE-42 --wait

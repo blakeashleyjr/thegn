@@ -534,6 +534,10 @@ pub(crate) fn exit_hint(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
+fn provider_sandbox_summary(info: &thegn_svc::control::SessionInfo) -> Option<String> {
+    info.provider_sandbox.clone()
+}
+
 pub(crate) fn progress_line(session: &str, elapsed: Duration, tail: &[u8]) -> String {
     let last = output_tail(tail)
         .lines()
@@ -914,6 +918,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
+    let mut provider_sandbox = provider_sandbox_summary(&info);
     if let Some((from, to, reason)) = fallback_notice.as_ref() {
         let note = format!("fell back from {from} to local env {to}: {reason}");
         let worktree_for_notice = wt.clone();
@@ -942,11 +947,15 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "provision": provision.as_str(),
                 "backend": backend,
                 "fallback": fallback_json(fallback_notice.as_ref()),
+                "provider_sandbox": provider_sandbox,
             }))?;
         } else {
             outln!("{}", display_cell(&info.id));
             if let Some(backend) = backend.as_deref() {
                 outln!("backend {backend}");
+            }
+            if let Some(summary) = provider_sandbox.as_deref() {
+                outln!("provider sandbox: {summary}");
             }
             if let Some(row) = row {
                 outln!("dispatch {row} tracked");
@@ -1051,6 +1060,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 .await?;
                 info = retry_info;
                 backend = Some(next_backend);
+                provider_sandbox = provider_sandbox_summary(&info);
                 observed = observe_until_exit(
                     &client,
                     &info.id,
@@ -1142,6 +1152,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             "duration_ms": duration_ms,
             "backend": backend,
             "fallback": fallback_json(fallback_notice.as_ref()),
+            "provider_sandbox": provider_sandbox,
         });
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
@@ -1176,6 +1187,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
+        }
+        if let Some(summary) = provider_sandbox.as_deref() {
+            outln!("[agent run: provider sandbox: {summary}]");
         }
         if let Some(row) = row {
             outln!("dispatch {row} tracked");
@@ -1876,7 +1890,7 @@ mod tests {
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
         credential_refusal, credential_refusal_blocking, env_choice, exit_hint, fallback_json, local_fallback_env,
         model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
-        process_exit_code, progress_line, pull_result, quota_retry_gate, remembered_consent,
+        process_exit_code, progress_line, provider_sandbox_summary, pull_result, quota_retry_gate, remembered_consent,
         run_harness, should_stop_after_run, stop_result, strip_ansi, tail_lines,
         tracked_exit_status,
     };
@@ -1917,6 +1931,25 @@ mod tests {
                 .expect("typed refusal message")
                 .contains("security:")
         );
+    }
+
+    #[test]
+    fn provider_sandbox_summary_uses_the_opened_session_policy() {
+        let mut initial = thegn_svc::control::SessionInfo::default();
+        initial.provider_sandbox = Some(
+            "provider VM boundary owns command isolation; Codex command sandbox disabled".into(),
+        );
+        assert!(provider_sandbox_summary(&initial).is_some());
+
+        // Daemon-side launch-time fallback returns a session with the local
+        // configured sandbox, so it carries no provider takeover summary.
+        let fallback = thegn_svc::control::SessionInfo::default();
+        assert!(provider_sandbox_summary(&fallback).is_none());
+
+        // A quota retry on a Claude backend reports the retry session's actual
+        // policy, even when the first Codex session used the provider boundary.
+        let retry = thegn_svc::control::SessionInfo::default();
+        assert!(provider_sandbox_summary(&retry).is_none());
     }
 
     #[test]

@@ -115,6 +115,7 @@ message SessionInfo {
   optional int64 lease_expires_at = 9;
   bool error_active = 10;
   optional string forked_from = 11; // stable source lineage, empty = none
+  optional string provider_sandbox = 12; // launch policy applied by daemon composition
 }
 
 message AttachRequest {

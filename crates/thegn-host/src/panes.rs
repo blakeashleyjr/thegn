@@ -659,6 +659,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         degraded: false,
         // An ssh/mosh terminal runs on the remote end, not as a local host shell.
         remote: !connection.is_empty(),
+        provider_sandbox: false,
     })
 }
 
@@ -691,6 +692,7 @@ fn admitted_terminal_spec(
         warnings,
         degraded,
         remote: false,
+        provider_sandbox: false,
     }
 }
 
@@ -3116,6 +3118,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         let chrome = layout::compute(160, 40, true, true);
 
@@ -3152,6 +3155,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         }
     }
 

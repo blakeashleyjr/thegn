@@ -893,6 +893,7 @@ mod tests {
                 warnings: Vec::new(),
                 degraded: false,
                 remote: false,
+                provider_sandbox: false,
             };
             let mut batch: Result<Vec<(u32, LaunchSpec)>, SpecError> =
                 Ok(vec![(3, shell()), (5, shell())]);
@@ -964,6 +965,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         }
     }
 
@@ -1011,6 +1013,7 @@ mod tests {
                     warnings: Vec::new(),
                     degraded: false,
                     remote: false,
+                    provider_sandbox: false,
                 },
             )]);
             assert_eq!(

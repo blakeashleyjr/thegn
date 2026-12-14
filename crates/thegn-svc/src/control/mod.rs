@@ -187,6 +187,10 @@ pub struct SessionInfo {
     /// field's owner fills it; see [`open_fields`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub honoured: Vec<String>,
+    /// Command sandbox policy actually applied by daemon-side launch
+    /// composition. Present on the open reply only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_sandbox: Option<String>,
 }
 
 /// One bounded terminal-history search hit.

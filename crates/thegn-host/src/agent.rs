@@ -198,6 +198,9 @@ pub struct LaunchSpec {
     /// host shell?" is `backend == "host" && !remote` — see
     /// [`reject_host_prewarm`].
     pub remote: bool,
+    /// Codex's nested command sandbox was replaced by a confirmed provider VM
+    /// boundary for this launch.
+    pub provider_sandbox: bool,
 }
 
 impl LaunchSpec {
@@ -7134,8 +7137,16 @@ pub fn compose_spec(
     } else {
         resolve_command(cfg, choice).map_err(|why| anyhow::anyhow!("{why}"))?
     };
-    // A provider pane lands at $HOME; prefix `cd <workdir>` so direnv/devShell load.
     let placement = sb.spec.as_ref().map(|s| &s.placement);
+    let provider_sandbox = provider_sandbox_vm_target(placement)
+        .then(|| {
+            let codex = thegn_core::harness::harness("codex")?;
+            codex.provider_sandbox_command(&cmd)
+        })
+        .flatten();
+    let provider_sandbox_disabled = provider_sandbox.is_some();
+    let cmd = provider_sandbox.unwrap_or(cmd);
+    // A provider pane lands at $HOME; prefix `cd <workdir>` so direnv/devShell load.
     let cmd = crate::provider_workdir::with_workdir_cd(choice, placement, cmd);
     let cmd = if sb.is_remote {
         format!(
@@ -7319,7 +7330,35 @@ pub fn compose_spec(
         warnings,
         degraded,
         remote,
+        provider_sandbox: provider_sandbox_disabled,
     })
+}
+
+/// A confirmed built-in provider VM target. Configured exec bridges do not
+/// provide evidence about the isolation boundary they reach.
+fn provider_sandbox_vm_target(
+    placement: Option<&thegn_core::placement::Placement>,
+) -> bool {
+    let Some(thegn_core::placement::Placement::Provider(provider)) = placement else {
+        return false;
+    };
+    let kind = thegn_core::config_env_tables::EnvProviderKind::of(&provider.provider);
+    let bridge = match kind {
+        thegn_core::config_env_tables::EnvProviderKind::Sprites => "sprite-exec",
+        thegn_core::config_env_tables::EnvProviderKind::Vercel => "vercel-exec",
+        thegn_core::config_env_tables::EnvProviderKind::Machine0 => "machine0-ssh",
+        thegn_core::config_env_tables::EnvProviderKind::Fly
+        | thegn_core::config_env_tables::EnvProviderKind::Hetzner
+        | thegn_core::config_env_tables::EnvProviderKind::DigitalOcean => "vps-ssh",
+        _ => return false,
+    };
+    let expected = vec![
+        thegn_core::util::self_exe_str(),
+        bridge.to_string(),
+        provider.id.clone(),
+        "--".to_string(),
+    ];
+    provider.control_prefix == expected && provider.interactive_prefix == expected
 }
 
 /// Compose the [`LaunchSpec`] for running `choice` in `worktree`. Records the

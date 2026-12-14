@@ -60,6 +60,14 @@ answer is never asked again.
 Remote Sprites and Vercel environments get the same MCP entries and hooks, run
 through a resolver that finds `thegn` inside the environment.
 
+For Codex agent sessions on a confirmed provider VM, the VM is the command
+isolation boundary, so thegn selects Codex's unrestricted command sandbox for
+that launch while keeping Codex's approval policy. The launch summary reports
+when this policy was applied; local, SSH, Kubernetes, fallback, and unconfirmed
+provider launches keep the configured Codex sandbox. Claude's launch settings
+are unchanged, though Claude user settings may independently enable its bash
+sandbox.
+
 Hermes keeps its servers in `~/.hermes/config.yaml` (or `$HERMES_HOME`) under
 `mcp_servers:`. thegn edits that file as text, so your comments, key order and
 quoting stay byte for byte; each thegn entry has a `# x-thegn-managed` comment
