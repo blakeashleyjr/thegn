@@ -766,7 +766,29 @@ fn mount_exposure_warnings(
             &workspace.sandbox_mounts,
         );
     }
-    crate::sandbox_runtime_escape::exposure_warnings(&labelled, runtime_dir, home)
+    let canonical_runtime = runtime_dir
+        .map(crate::sandbox_runtime_escape::canonical_or_normalized);
+    let canonical_home = crate::sandbox_runtime_escape::canonical_or_normalized(home);
+    let parsed: Vec<_> = labelled
+        .iter()
+        .filter_map(|(label, spec)| {
+            crate::sandbox_mounts::parse_mount_checked(spec)
+                .ok()
+                .map(|mut mount| {
+                    mount.host = crate::sandbox_runtime_escape::canonical_or_normalized(
+                        std::path::Path::new(&mount.host),
+                    )
+                    .to_string_lossy()
+                    .into_owned();
+                    (label.as_str(), spec.as_str(), mount)
+                })
+        })
+        .collect();
+    crate::sandbox_runtime_escape::exposure_warnings_for_parsed(
+        &parsed,
+        canonical_runtime.as_deref(),
+        &canonical_home,
+    )
 }
 
 fn validate_normalized(body: &str) -> Vec<String> {
@@ -3613,6 +3635,30 @@ sidebar_workspace_sort = "attention"
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("env.pipeline.sandbox.mounts[0]"));
         assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_exposure_warning_resolves_symlinked_host_and_runtime_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "thegn-mount-warning-{}",
+            std::process::id()
+        ));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        let real_run = root.join("real/run");
+        let runtime = real_run.join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::os::unix::fs::symlink(&real_run, root.join("run-link")).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec![root.join("run-link").display().to_string()];
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), &root);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

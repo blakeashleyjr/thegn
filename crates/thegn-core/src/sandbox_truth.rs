@@ -72,6 +72,15 @@ fn is_decoration(w: &str) -> bool {
     w.starts_with('-') || (w.contains('=') && !w.starts_with('/'))
 }
 
+fn passthrough_flag_takes_value(wrapper: &str, flag: &str) -> bool {
+    matches!(
+        (wrapper, flag),
+        ("sudo", "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from")
+            | ("nice", "-n" | "--adjustment")
+            | ("env", "-u" | "--unset" | "-C" | "--chdir")
+    )
+}
+
 /// The command words of a shell script body: the first real word of each
 /// command in the pipeline/list, skipping pass-throughs.
 ///
@@ -87,17 +96,31 @@ fn script_command_words(script: &str) -> Vec<String> {
         .flat_map(|p| p.split("||"))
         .flat_map(|p| p.split('|'))
     {
+        let mut passthrough: Option<String> = None;
+        let mut skip_value = false;
         for tok in part.split_whitespace() {
+            if skip_value {
+                skip_value = false;
+                continue;
+            }
             if is_decoration(tok) {
+                if let Some(wrapper) = passthrough.as_deref()
+                    && passthrough_flag_takes_value(wrapper, tok)
+                {
+                    skip_value = true;
+                }
                 continue;
             }
             let w = command_word(tok);
             if w.is_empty() {
                 continue;
             }
-            let passthrough = PASSTHROUGH.contains(&w.as_str());
+            let is_passthrough = PASSTHROUGH.contains(&w.as_str());
+            if is_passthrough {
+                passthrough = Some(w.clone());
+            }
             out.push(w);
-            if !passthrough {
+            if !is_passthrough {
                 // The command for this part is named; the rest are its arguments.
                 break;
             }
@@ -111,7 +134,13 @@ fn script_command_words(script: &str) -> Vec<String> {
 fn command_words(argv: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut expect_command = true;
+    let mut passthrough: Option<String> = None;
+    let mut skip_value = false;
     for el in argv {
+        if expect_command && skip_value {
+            skip_value = false;
+            continue;
+        }
         // A Windows path with spaces (`C:\Program Files\Docker\docker.exe`) is
         // one command word, not a script body.
         let win_path = expect_command
@@ -139,11 +168,16 @@ fn command_words(argv: &[String]) -> Vec<String> {
             continue;
         }
         if is_decoration(el) {
-            // A pass-through's own flags (`sudo -n`) keep the expectation open.
+            if passthrough.as_deref().is_some_and(|wrapper| {
+                passthrough_flag_takes_value(wrapper, el)
+            }) {
+                skip_value = true;
+            }
             continue;
         }
         let w = command_word(el);
         expect_command = PASSTHROUGH.contains(&w.as_str());
+        passthrough = expect_command.then(|| w.clone());
         out.push(w);
     }
     out

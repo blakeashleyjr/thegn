@@ -166,6 +166,41 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** the text report classifies unbound sandboxes as unknown with the
   reason `could not read worktrees`
 
+### Requirement: Sandbox truth recognizes wrapped runtimes
+
+Containment observation SHALL follow pass-through command wrappers and skip
+values consumed by their options, including `sudo -u/-g/-C`, `nice -n`, and
+`env -u/-C`, so a wrapped runtime is reported as the runtime actually invoked.
+
+#### Scenario: Wrapper option value precedes the runtime
+
+- **WHEN** a launch argv contains `sudo -u root podman`, `nice -n 5 bwrap`, or
+  `env -u HOME docker`
+- **THEN** containment observation reports podman, bwrap, or docker
+
+### Requirement: Runtime exposure warnings resolve host paths
+
+`config validate` SHALL resolve mount host paths and `$XDG_RUNTIME_DIR` through
+symlinks, with lexical normalization when paths cannot be fully resolved,
+before checking whether a mount exposes the runtime directory.
+
+#### Scenario: A mount reaches the runtime directory through a symlink
+
+- **WHEN** a configured mount source is a symlink to an ancestor of
+  `$XDG_RUNTIME_DIR`
+- **THEN** `config validate` warns that the mount exposes the runtime directory
+
+### Requirement: User namespace status does not report cache contention
+
+Concurrent bwrap user namespace status requests SHALL wait for the memo lock or
+share a single probe, rather than return a transient `Unknown` status because
+another request holds the cache.
+
+#### Scenario: A status request arrives during a cache update
+
+- **WHEN** another thread holds the user namespace status cache lock
+- **THEN** the request waits and returns the cached or newly probed status
+
 ### Requirement: TUI parity probe reports skipped runs consistently
 
 The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell

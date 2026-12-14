@@ -119,45 +119,50 @@ fn cache() -> &'static Mutex<Option<Cached>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+fn probe_guard() -> &'static Mutex<()> {
+    static PROBE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+    PROBE_GUARD.get_or_init(|| Mutex::new(()))
+}
+
 fn cache_fresh(status: &UsernsStatus, age: Duration) -> bool {
     *status == UsernsStatus::Available || age < NEGATIVE_TTL
 }
 
 /// Run the shared probe and memoize Present indefinitely and negative answers for 30 seconds.
 pub fn status() -> UsernsStatus {
-    match cache().try_lock() {
-        Ok(slot) => {
-            if let Some(cached) = slot.as_ref()
-                && cache_fresh(&cached.status, cached.at.elapsed())
-            {
-                return cached.status.clone();
-            }
-        }
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-            let slot = poisoned.into_inner();
-            if let Some(cached) = slot.as_ref()
-                && cache_fresh(&cached.status, cached.at.elapsed())
-            {
-                return cached.status.clone();
-            }
-        }
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return UsernsStatus::Unknown("bwrap probe cache is busy".into());
+    memoized_status(cache(), probe_guard(), probe_uncached)
+}
+
+fn memoized_status(
+    cache: &Mutex<Option<Cached>>,
+    probe_guard: &Mutex<()>,
+    probe: impl FnOnce() -> (UsernsStatus, Option<PathBuf>),
+) -> UsernsStatus {
+    let _probe_guard = probe_guard
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = slot.as_ref()
+            && cache_fresh(&cached.status, cached.at.elapsed())
+        {
+            return cached.status.clone();
         }
     }
-    let (result, path) = probe_uncached();
-    if let Ok(mut slot) = cache().try_lock() {
-        *slot = Some(Cached {
-            status: result.clone(),
-            path,
-            at: Instant::now(),
-        });
-    }
+    let (result, path) = probe();
+    *cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Cached {
+        status: result.clone(),
+        path,
+        at: Instant::now(),
+    });
     result
 }
 
 /// Forget the process memo after an explicit caller-requested availability recheck.
 pub(crate) fn clear_status_cache() {
+    let _probe_guard = probe_guard()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     *cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
@@ -257,6 +262,7 @@ fn is_setuid(_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     #[test]
     fn classifies_restricted_ubuntu_apparmor() {
         let facts = HostFacts {
@@ -334,5 +340,21 @@ mod tests {
             &UsernsStatus::Denied(BwrapFailure::NoPermissionNs),
             Duration::from_secs(30)
         ));
+    }
+
+    #[test]
+    fn status_waits_for_cache_lock_contention_instead_of_returning_unknown() {
+        let cache = Arc::new(Mutex::new(None));
+        let probe_guard = Arc::new(Mutex::new(()));
+        let held = cache.lock().unwrap();
+        let worker_cache = Arc::clone(&cache);
+        let worker_guard = Arc::clone(&probe_guard);
+        let worker = std::thread::spawn(move || {
+            memoized_status(&worker_cache, &worker_guard, || {
+                (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap")))
+            })
+        });
+        drop(held);
+        assert_eq!(worker.join().unwrap(), UsernsStatus::Available);
     }
 }

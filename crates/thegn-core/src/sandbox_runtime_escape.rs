@@ -46,18 +46,6 @@ pub(crate) fn canonical_or_normalized(path: &Path) -> PathBuf {
 }
 
 fn canonical_or_normalized_inner(path: &Path, depth: usize) -> PathBuf {
-    if depth < 40
-        && let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-        && let Ok(target) = std::fs::read_link(path)
-    {
-        let target = if target.is_absolute() {
-            target
-        } else {
-            path.parent().unwrap_or_else(|| Path::new("/")).join(target)
-        };
-        return canonical_or_normalized_inner(&target, depth + 1);
-    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -65,6 +53,19 @@ fn canonical_or_normalized_inner(path: &Path, depth: usize) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
+    let absolute = lexical_normalize(&absolute);
+    if depth < 40
+        && let Ok(metadata) = std::fs::symlink_metadata(&absolute)
+        && metadata.file_type().is_symlink()
+        && let Ok(target) = std::fs::read_link(&absolute)
+    {
+        let target = if target.is_absolute() {
+            target
+        } else {
+            absolute.parent().unwrap_or_else(|| Path::new("/")).join(target)
+        };
+        return canonical_or_normalized_inner(&target, depth + 1);
+    }
     if let Ok(path) = std::fs::canonicalize(&absolute) {
         return path;
     }
@@ -288,12 +289,25 @@ pub fn exposure_warnings(
     runtime_dir: Option<&Path>,
     home: &Path,
 ) -> Vec<String> {
+    let parsed: Vec<_> = mounts
+        .iter()
+        .filter_map(|(label, spec)| {
+            crate::sandbox_mounts::parse_mount_checked(spec)
+                .ok()
+                .map(|mount| (label.as_str(), spec.as_str(), mount))
+        })
+        .collect();
+    exposure_warnings_for_parsed(&parsed, runtime_dir, home)
+}
+
+pub(crate) fn exposure_warnings_for_parsed(
+    mounts: &[(&str, &str, crate::sandbox::Mount)],
+    runtime_dir: Option<&Path>,
+    home: &Path,
+) -> Vec<String> {
     let profiles = home.join(".claude-profiles");
     let mut warnings = Vec::new();
-    for (label, spec) in mounts {
-        let Ok(mount) = crate::sandbox_mounts::parse_mount_checked(spec) else {
-            continue;
-        };
+    for (label, spec, mount) in mounts {
         let host = Path::new(&mount.host);
         let exposes_runtime = match runtime_dir {
             Some(runtime_dir) => runtime_dir.starts_with(host),
@@ -332,7 +346,8 @@ fn covers_a_uid_runtime_dir(host: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ESCAPE_ENTRIES, EscapeKind, EscapeMask, exposure_warnings, host_escape_paths,
+        ESCAPE_ENTRIES, EscapeKind, EscapeMask, canonical_or_normalized, exposure_warnings,
+        host_escape_paths,
         host_runtime_escape_masks, kind_from_metadata, mounts_expose, oci_mask_args,
         plan_escape_masks, runtime_escape_masks,
     };
@@ -358,6 +373,23 @@ mod tests {
 
     fn rt() -> PathBuf {
         PathBuf::from("/run/user/1000")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_resolves_symlink_before_missing_parent_segments() {
+        let root = std::env::temp_dir().join(format!("thegn-canonical-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+
+        let actual = canonical_or_normalized(&root.join("link/missing/../thing"));
+        assert_eq!(actual, real.join("thing"));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn all_present(path: &Path) -> Option<EscapeKind> {
