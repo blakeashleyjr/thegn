@@ -632,7 +632,7 @@ pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rec
         .map(|p| p.y + p.height)
         // Anchor row scrolled off: fall back to the top of the list area.
         .unwrap_or(rect.y + 2);
-    let rows = menu.entries.len().min(rect.rows);
+    let (_, rows) = menu_window(menu.entries.len(), menu.cursor, rect.rows);
     let max_top = (rect.y + rect.rows).saturating_sub(rows).max(rect.y);
     Rect {
         x: rect.x,
@@ -640,6 +640,30 @@ pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rec
         cols: rect.cols,
         rows,
     }
+}
+
+/// The menu entries shown in a bounded viewport and the first entry's index.
+/// The selected entry stays in the viewport as the cursor moves past its end.
+pub(crate) fn menu_window(entry_count: usize, cursor: usize, visible_rows: usize) -> (usize, usize) {
+    let rows = entry_count.min(visible_rows);
+    if rows == 0 {
+        return (0, 0);
+    }
+    let cursor = cursor.min(entry_count - 1);
+    (cursor.saturating_add(1).saturating_sub(rows), rows)
+}
+
+/// Resolve a screen row in the menu viewport back to its full entry index.
+pub(crate) fn menu_entry_at(
+    menu: &RowMenu,
+    menu_rect: Rect,
+    screen_y: usize,
+) -> Option<usize> {
+    if screen_y < menu_rect.y || screen_y >= menu_rect.y + menu_rect.rows {
+        return None;
+    }
+    let (start, _) = menu_window(menu.entries.len(), menu.cursor, menu_rect.rows);
+    Some(start + screen_y - menu_rect.y)
 }
 
 /// The column (from the rail's left edge) of the rail-mode glyph on row 0:
@@ -2749,11 +2773,9 @@ fn draw_row_menu(
     // cover anyway so this isn't a hole waiting for a layout change.
     crate::caret::cover(mrect);
     let width = mrect.cols;
-    for (i, entry) in menu.entries.iter().enumerate() {
-        let y = mrect.y + i;
-        if y >= rect.y + rect.rows {
-            break;
-        }
+    let (start, rows) = menu_window(menu.entries.len(), menu.cursor, mrect.rows);
+    for (i, entry) in menu.entries.iter().enumerate().skip(start).take(rows) {
+        let y = mrect.y + i - start;
         let sel = i == menu.cursor;
         // Panel2/Raise so the menu reads as raised above the Panel-tinted zone.
         let bg = if sel { col(S::Raise) } else { col(S::Panel2) };
@@ -2915,6 +2937,28 @@ mod tests {
         // A trailing separator with nothing beyond it ⇒ stay put.
         let trailing = vec![entry("a"), RowMenuEntry::separator()];
         assert_eq!(menu_step(&trailing, 0, 1), 0);
+    }
+
+    #[test]
+    fn menu_window_keeps_the_cursor_visible_and_hit_tests_full_indices() {
+        let menu = RowMenu {
+            entries: (0..5).map(|index| entry(&index.to_string())).collect(),
+            cursor: 4,
+            ..RowMenu::default()
+        };
+        let (start, rows) = menu_window(menu.entries.len(), menu.cursor, 3);
+        assert_eq!((start, rows), (2, 3));
+        assert_eq!(start + rows - 1, menu.cursor);
+
+        let rect = Rect {
+            x: 0,
+            y: 7,
+            cols: 10,
+            rows,
+        };
+        assert_eq!(menu_entry_at(&menu, rect, 7), Some(2));
+        assert_eq!(menu_entry_at(&menu, rect, 9), Some(4));
+        assert_eq!(menu_entry_at(&menu, rect, 10), None);
     }
 
     #[test]

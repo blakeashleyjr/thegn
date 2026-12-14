@@ -948,17 +948,25 @@ applied atomically: it can never leave a partially-reordered state.
 ### Requirement: Persisted sidebar view state is tombstone-free and pruned
 
 The sidebar's persisted view state SHALL live in the single global `ui_state`
-scope `sidebar`, and boolean keys (`collapse:*`, `pin:*`) MUST be deleted —
-never tombstoned with a `"0"` value — when they return to their default
-state. Loading MUST sweep legacy tombstone rows and rewrite legacy sort-mode
-spellings (`activity`) to the canonical value. Removing a workspace,
-worktree, or folder MUST prune its `collapse:`/`pin:` keys by prefix so
-`ui_state` never accumulates orphans.
+scope `sidebar`. Collapse keys are boolean; pin keys store their ordinal in
+the pin order. Both MUST be deleted when they return to their default state,
+never tombstoned with a `"0"` value. Loading MUST sweep legacy tombstone rows,
+accept legacy `pin:* = "1"` values, and rewrite legacy sort-mode spellings
+(`activity`) to the canonical value. Removing a workspace, worktree, or folder
+MUST prune its `collapse:`/`pin:` keys by prefix so `ui_state` never
+accumulates orphans.
 
 #### Scenario: Unpinning deletes the key
 
 - **WHEN** the user unpins a row
 - **THEN** its `pin:` key is removed from `ui_state` rather than set to `"0"`
+
+#### Scenario: Pin order survives restart
+
+- **WHEN** the user pins rows in a chosen order and the sidebar state is loaded
+  after restart
+- **THEN** the pinned rows retain that order regardless of their key order in
+  `ui_state`
 
 #### Scenario: Removing a workspace prunes its view keys
 

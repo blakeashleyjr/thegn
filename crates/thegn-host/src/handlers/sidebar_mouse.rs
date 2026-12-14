@@ -404,8 +404,7 @@ pub(crate) fn on_menu_mouse(
     if !press {
         return None;
     }
-    if my >= mrect.y && my < mrect.y + mrect.rows {
-        let i = my - mrect.y;
+    if let Some(i) = crate::sidebar_view::menu_entry_at(&menu, mrect, my) {
         if let Some(entry) = menu.entries.get(i).filter(|e| !e.is_separator()) {
             let id = entry.id.clone();
             sb.menu = None;

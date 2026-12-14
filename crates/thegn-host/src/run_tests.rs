@@ -2204,7 +2204,9 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     // (`/tmp/app`) scope — the heart of the fix.
     let global = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
     assert!(
-        global.iter().any(|(k, v)| k == "pin:lib" && v == "1"),
+        global
+            .iter()
+            .any(|(k, v)| k == "pin:lib" && v == "order:0"),
         "pin saved in the global sidebar scope",
     );
     let ws_scoped =

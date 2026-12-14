@@ -1343,8 +1343,12 @@ impl SidebarState {
                 self.unpersist(&format!("pin:{key}"));
             } else {
                 self.view.pins.push(key.clone());
-                self.persist(&format!("pin:{key}"), "1");
             }
+        }
+        // Persist the complete order after every toggle. Reindexing avoids
+        // collisions when a pin is removed and another is added later.
+        for (order, key) in self.view.pins.iter().enumerate() {
+            self.persist(&format!("pin:{key}"), &format!("order:{order}"));
         }
         self.rebuild(model, session);
         SidebarOutcome::Redraw
