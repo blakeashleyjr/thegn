@@ -190,6 +190,15 @@ evidence of a potentially live remote authorization.
   old key, and any incomplete cleanup remains recorded with its value-free path
   and fingerprint for the next recovery attempt
 
+#### Scenario: Recovery survives interrupted local promotion and provider construction
+
+- **WHEN** recovery finds the primary private key stranded at its recorded
+  backup path with the canonical public half still naming the primary, or the
+  auxiliary recovery transport cannot be constructed
+- **THEN** it restores the primary private key before choosing a recovery
+  direction, and a failed auxiliary connect falls through to a primary-key
+  authorization probe before recovery fails
+
 #### Scenario: Per-account scoping bounds a compromise
 
 - **WHEN** `managed_key_scope = "per-account"` is set and a new DigitalOcean

@@ -68,6 +68,8 @@ enum Fault {
     None,
     /// Stop the process at the nth phase boundary (1-based).
     CrashAtPhase(usize),
+    /// Fail to construct the auxiliary recovery transport.
+    FailAuxiliaryRecoveryConnect,
     /// Fail the nth remote command (1-based) before it runs.
     FailBeforeRun(usize),
     /// Run the nth remote command, then lose its success response.
@@ -120,8 +122,17 @@ impl RotationRemote for FakeRemote {
         record: &AuthorizedKeyRecord,
         key: &Path,
         _public: &str,
-        _label: &str,
+        label: &str,
     ) -> Result<FakeTransport> {
+        if matches!(self.fault, Fault::FailAuxiliaryRecoveryConnect)
+            && label == "recovery provider"
+            && key
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".next-"))
+        {
+            bail!("injected auxiliary recovery transport construction failure");
+        }
         Ok(FakeTransport {
             home: self.homes.join(&record.instance),
             identity: key.to_path_buf(),
@@ -718,4 +729,60 @@ fn recovery_fails_closed_when_neither_key_can_prove_the_primary_is_authorized() 
         recovery_pending(),
         "custody keeps the recovery plan when recovery cannot finish"
     );
+}
+
+#[test]
+fn recovery_restores_primary_private_half_stranded_by_interrupted_promotion() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let remote = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(10), 1);
+    assert!(matches!(
+        run_rotation(&remote, &fixture.key_path),
+        Run::Crashed
+    ));
+    assert_eq!(remote.fired().as_deref(), Some("retirement-recorded"));
+    let backup = ledger()
+        .into_iter()
+        .find_map(|record| record.rotation_recovery?.backup_key_path)
+        .expect("rotation recovery records its backup path");
+
+    // Match a crash between promote_pair's private and public renames.
+    std::fs::rename(&fixture.key_path, &backup).unwrap();
+    assert!(!fixture.key_path.exists());
+    assert!(public_path(&fixture.key_path).exists());
+    assert!(!public_path(&backup).exists());
+
+    let resume = FakeRemote::new(&fixture.homes, Fault::None, 100);
+    match run_rotation(&resume, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no fault is armed"),
+    }
+    let (_, leftovers) = assert_consistent(&fixture, "interrupted private-half promotion");
+    assert!(leftovers.is_empty(), "stray local key files {leftovers:?}");
+}
+
+#[test]
+fn recovery_probes_primary_when_auxiliary_transport_cannot_be_built() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let remote = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(10), 1);
+    assert!(matches!(
+        run_rotation(&remote, &fixture.key_path),
+        Run::Crashed
+    ));
+    assert_eq!(remote.fired().as_deref(), Some("retirement-recorded"));
+
+    let resume = FakeRemote::new(&fixture.homes, Fault::FailAuxiliaryRecoveryConnect, 100);
+    match run_rotation(&resume, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no crash is armed"),
+    }
+    assert!(
+        resume.runs.get() > 0,
+        "the primary probe and recovery commands should run after auxiliary connect fails"
+    );
+    let (_, leftovers) = assert_consistent(&fixture, "auxiliary recovery connect failure");
+    assert!(leftovers.is_empty(), "stray local key files {leftovers:?}");
 }
