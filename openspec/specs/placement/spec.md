@@ -190,6 +190,29 @@ price a Sprites sandbox from its per-sprite usage when no explicit price
 override exists. By default, `fleet list` SHALL hide down records and report
 their count; `fleet list --all` SHALL show them.
 
+### Requirement: Metered provider usage gates capped creates
+
+Before reserving local capacity or sending a create request, Sprites and
+Vercel create admission SHALL include their available metered usage when
+checking a configured `[placement.fleet_budget.<provider>] max_hourly` ceiling.
+An unavailable, incomplete, or explicitly unreported usage result SHALL remain
+unknown and SHALL refuse a new create while that ceiling is enabled; it SHALL
+NOT be treated as zero spend. The refusal SHALL name the configured ceiling.
+
+#### Scenario: Reported usage over the ceiling blocks a new environment
+
+- **WHEN** provider usage is reported above its configured `max_hourly` and
+  local instance capacity remains
+- **THEN** create is refused before a ledger intent or provider request is
+  made, and the error names the ceiling
+
+#### Scenario: Unreported usage remains unknown
+
+- **WHEN** the provider returns an explicitly unreported usage fixture while
+  a usage ceiling is configured
+- **THEN** admission refuses because usage cannot be verified rather than
+  admitting the create as zero spend
+
 #### Scenario: Warm Sprites sandbox has a usage-based cost
 
 - **WHEN** `env status` reads a Sprites sandbox whose usage API reports usage
