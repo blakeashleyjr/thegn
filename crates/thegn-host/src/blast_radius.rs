@@ -218,7 +218,7 @@ fn build_graph_with_loc_and_file_persist_hook(
 
     // Per-file parse cache, keyed by absolute path (caller files are re-used
     // across changed callees).
-    let mut cache: HashMap<String, FileParse> = HashMap::new();
+    let mut cache: HashMap<std::path::PathBuf, FileParse> = HashMap::new();
     let mut changed_any = false;
 
     for f in &files {
@@ -256,7 +256,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         }
         // Seed the cache with the just-parsed data (avoids a re-read below).
         cache.insert(
-            abs_s.clone(),
+            abs.clone(),
             FileParse {
                 // Caller upserts must not make a later changed-file turn look
                 // reconciled before that file has had its own pass.
@@ -364,16 +364,17 @@ fn build_graph_with_loc_and_file_persist_hook(
                 if l.scope == thegn_svc::lsp::LocationScope::Outside {
                     continue;
                 }
-                let cfile = l.path.to_string_lossy().into_owned();
+                let cpath = l.path;
                 let cline = l.line_1based();
                 // Skip self-references within the callee's own body.
-                if cfile == abs_s && ent.contains(cline) {
+                if cpath == abs && ent.contains(cline) {
                     continue;
                 }
-                ensure_parsed(&mut cache, &cfile);
-                let Some(parse) = cache.get(&cfile) else {
+                ensure_parsed(&mut cache, root, &cpath);
+                let Some(parse) = cache.get(&cpath) else {
                     continue;
                 };
+                let cfile = cpath.to_string_lossy().into_owned();
                 // Innermost enclosing entity (last-by-start), mirroring the core
                 // mapper's rule.
                 let Some(caller) = parse.entities.iter().rev().find(|e| e.contains(cline)) else {
@@ -547,16 +548,26 @@ fn head_diff_text(loc: &GitLoc) -> Option<String> {
 
 /// Ensure `abs` (an absolute path) is parsed into the cache. Best-effort: an
 /// unreadable / unsupported-language file simply leaves no entry.
-fn ensure_parsed(cache: &mut HashMap<String, FileParse>, abs: &str) {
+fn ensure_parsed(cache: &mut HashMap<std::path::PathBuf, FileParse>, root: &Path, abs: &Path) {
     if cache.contains_key(abs) {
         return;
     }
-    if let Some(lang) = Lang::from_path(abs)
-        && let Ok(src) = std::fs::read_to_string(abs)
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        return;
+    };
+    let Ok(canonical_file) = std::fs::canonicalize(abs) else {
+        return;
+    };
+    if !canonical_file.starts_with(&canonical_root) {
+        return;
+    }
+    let abs_display = abs.to_string_lossy();
+    if let Some(lang) = Lang::from_path(&abs_display)
+        && let Ok(src) = std::fs::read_to_string(&canonical_file)
     {
         let entities = semantic::parse_entities(&src, lang);
         cache.insert(
-            abs.to_string(),
+            abs.to_path_buf(),
             FileParse {
                 hash: source_hash(&src),
                 entities,
@@ -805,6 +816,25 @@ mod tests {
         assert!(
             skip < parse,
             "outside paths must be rejected before parsing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_parsed_rejects_an_in_worktree_symlink_to_an_outside_file() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.rs");
+        std::fs::write(&outside_file, "pub fn outside() {}\n").unwrap();
+        let linked_file = worktree.path().join("linked.rs");
+        std::os::unix::fs::symlink(&outside_file, &linked_file).unwrap();
+
+        let mut cache = HashMap::new();
+        ensure_parsed(&mut cache, worktree.path(), &linked_file);
+
+        assert!(
+            !cache.contains_key(&linked_file),
+            "an in-tree link must not cause an outside file to be read"
         );
     }
 
