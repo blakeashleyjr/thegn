@@ -3,6 +3,35 @@
 //! This module has no database, process, or host dependencies. The daemon owns
 //! those effects and uses these decisions to select work safely.
 
+/// Reviewer decision for one lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Ok,
+    Fixed,
+    Rejected,
+}
+
+impl ReviewVerdict {
+    /// Stable word stored in the lane verification table.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Fixed => "fixed",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "ok" => Self::Ok,
+            "fixed" => Self::Fixed,
+            "rejected" => Self::Rejected,
+            _ => return None,
+        })
+    }
+}
+
 /// Persisted lifecycle state for one lane attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneState {
@@ -81,9 +110,23 @@ pub fn next_queued(rows: &[QueuedLane]) -> Option<i64> {
         .map(|row| row.id)
 }
 
+/// Whether a reviewed lane has an admissible exact-head verifier candidate.
+pub fn verification_eligible(
+    head_sha: &str,
+    reviewed_head_sha: &str,
+    commits_ahead: u32,
+    verdict: ReviewVerdict,
+) -> bool {
+    commits_ahead > 0
+        && matches!(verdict, ReviewVerdict::Ok | ReviewVerdict::Fixed)
+        && head_sha == reviewed_head_sha
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LaneState, QueuedLane, has_slot, next_queued};
+    use super::{
+        LaneState, QueuedLane, ReviewVerdict, has_slot, next_queued, verification_eligible,
+    };
 
     #[test]
     fn slot_admission_never_exceeds_resized_capacity() {
@@ -148,5 +191,19 @@ mod tests {
         }
         assert!(!Queued.can_transition_to(Done));
         assert!(!Running.can_transition_to(Queued));
+    }
+
+    #[test]
+    fn verification_requires_admissible_verdict_commits_and_the_exact_reviewed_head() {
+        assert!(verification_eligible("abc", "abc", 1, ReviewVerdict::Ok));
+        assert!(verification_eligible("abc", "abc", 1, ReviewVerdict::Fixed));
+        assert!(!verification_eligible("abc", "abc", 0, ReviewVerdict::Ok));
+        assert!(!verification_eligible(
+            "abc",
+            "abc",
+            1,
+            ReviewVerdict::Rejected
+        ));
+        assert!(!verification_eligible("def", "abc", 1, ReviewVerdict::Ok));
     }
 }

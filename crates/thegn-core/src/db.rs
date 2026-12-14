@@ -9,7 +9,9 @@
 //! list-sessions` for sessions; this is a cache + history layer. rusqlite is
 //! bundled, so there's no system sqlite dependency.
 
-pub use crate::db_lanes::{LaneRow, NewLane};
+pub use crate::db_lanes::{
+    LaneRow, LaneVerification, NewLane, VerificationClaim, VerificationResult,
+};
 use crate::util;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -259,7 +261,8 @@ mod db_open_memo;
 /// v126: cloud worker ledger and event log (THE-2877). Purely additive new tables.
 /// v127: bounded sandbox backend hint cache (THE-3109).
 /// v128: durable sandbox backend hint generation fence (THE-3109).
-pub const SCHEMA_VERSION: i64 = 128;
+/// v129: exact-head lane verification reviews, claims and results (THE-2967-S1).
+pub const SCHEMA_VERSION: i64 = 129;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2240,6 +2243,7 @@ impl Db {
                     crate::db_migrate::verify_v126_schema(&conn)?;
                     crate::db_migrate::verify_v127_schema(&conn)?;
                     crate::db_migrate::verify_v128_schema(&conn)?;
+                    crate::db_migrate::verify_v129_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3002,6 +3006,8 @@ impl Db {
         crate::db_migrate::migrate_v126(&conn)?;
         crate::db_migrate::migrate_v127(&conn)?;
         crate::db_migrate::migrate_v128(&conn)?;
+        crate::db_migrate::verify_v124_schema(&conn)?;
+        crate::db_migrate::migrate_v129(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3120,6 +3126,7 @@ impl Db {
             crate::db_migrate::verify_v126_schema(&conn)?;
             crate::db_migrate::verify_v127_schema(&conn)?;
             crate::db_migrate::verify_v128_schema(&conn)?;
+            crate::db_migrate::verify_v129_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

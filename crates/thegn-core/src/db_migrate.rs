@@ -3309,6 +3309,58 @@ pub(crate) fn verify_v128_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v129: persist exact-head lane review eligibility and verifier leases/results.
+pub(crate) fn migrate_v129(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lane_verifications (
+           lane_id INTEGER PRIMARY KEY REFERENCES lanes(id) ON DELETE CASCADE,
+           head_sha TEXT NOT NULL,
+           reviewed_head_sha TEXT NOT NULL,
+           commits_ahead INTEGER NOT NULL CHECK(commits_ahead >= 0),
+           review_verdict TEXT NOT NULL,
+           state TEXT NOT NULL CHECK(state IN ('reviewed','verifying','verified','verify-failed')),
+           verifier_owner TEXT,
+           claim_generation INTEGER NOT NULL DEFAULT 0 CHECK(claim_generation >= 0),
+           lease_until_ms INTEGER,
+           claimed_head_sha TEXT,
+           result_exit_code INTEGER,
+           diagnostic TEXT,
+           completed_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_lane_verifications_reviewed
+           ON lane_verifications(state, lane_id DESC);
+         CREATE INDEX IF NOT EXISTS idx_lane_verifications_lease
+           ON lane_verifications(state, lease_until_ms);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v129_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT lane_id, head_sha, reviewed_head_sha, commits_ahead, review_verdict, state,
+                verifier_owner, claim_generation, lease_until_ms, claimed_head_sha, result_exit_code,
+                diagnostic, completed_ms FROM lane_verifications LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v129 lane_verifications is unusable ({error})"))?;
+    for (name, columns) in [
+        ("idx_lane_verifications_reviewed", vec!["state", "lane_id"]),
+        ("idx_lane_verifications_lease", vec!["state", "lease_until_ms"]),
+    ] {
+        let actual = {
+            let mut statement = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        anyhow::ensure!(
+            actual.iter().map(String::as_str).collect::<Vec<_>>() == columns,
+            "schema v129 index {name} has unexpected columns"
+        );
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7999,5 +8051,27 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v129_creates_exact_head_lane_verification_state_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v124(&conn).unwrap();
+        super::migrate_v129(&conn).unwrap();
+        super::migrate_v129(&conn).unwrap();
+        super::verify_v129_schema(&conn).unwrap();
+        let columns = {
+            let mut statement = conn
+                .prepare("SELECT name FROM pragma_table_info('lane_verifications') ORDER BY cid")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(columns.contains(&"claim_generation".to_owned()));
+        assert!(columns.contains(&"claimed_head_sha".to_owned()));
+        assert!(columns.contains(&"diagnostic".to_owned()));
     }
 }
