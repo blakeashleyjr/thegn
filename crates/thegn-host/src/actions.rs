@@ -2089,9 +2089,7 @@ pub(crate) fn dispatch_pr_view_key(
             }
         }
         PrViewOutcome::Act(action) => {
-            if matches!(&action, crate::pr_view::PrViewAction::OpenUrl(_)) {
-                run_pr_view_action(session, refresh_tx, waker, model, action);
-            } else if let Some(message) = crate::pr_view::pr_view_write_refusal(v) {
+            if let Some(message) = crate::pr_view::pr_view_action_refusal(v, &action) {
                 model.status = message.into();
             } else {
                 run_pr_view_action(session, refresh_tx, waker, model, action);
