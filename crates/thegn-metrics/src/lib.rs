@@ -248,16 +248,23 @@ pub enum DiskKind {
 /// not-yet-created worktrees dir still reports its parent fs. `None` on a
 /// non-unix target or `statvfs` error.
 #[cfg(unix)]
-// The statvfs widenings below are identity conversions on 64-bit Linux
-// (fsblkcnt_t/c_ulong are u64 there) but real u32→u64 widenings on macOS —
-// clippy only sees the native target, so it calls them useless.
-#[allow(clippy::useless_conversion)]
 pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
     let mut p = path;
     while !p.exists() {
         p = p.parent()?;
     }
-    let st = nix::sys::statvfs::statvfs(p).ok()?;
+    statvfs_space(p)
+}
+
+/// [`disk_space`] for exactly `path`, without the ancestor walk: a path that
+/// cannot be stat'ed is `None` rather than its parent filesystem's capacity.
+#[cfg(unix)]
+// The statvfs widenings below are identity conversions on 64-bit Linux
+// (fsblkcnt_t/c_ulong are u64 there) but real u32→u64 widenings on macOS —
+// clippy only sees the native target, so it calls them useless.
+#[allow(clippy::useless_conversion)]
+pub(crate) fn statvfs_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
+    let st = nix::sys::statvfs::statvfs(path).ok()?;
     // Widen everything to u64 up front: `fsblkcnt_t` is u32 on macOS (u64 on
     // Linux) while `f_frsize` is c_ulong, so the field types only agree on
     // 64-bit Linux. `Into` is an identity there and lossless on macOS —

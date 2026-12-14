@@ -358,6 +358,15 @@ its configured hours.
 - **WHEN** free-space history covers too little span to extrapolate
 - **THEN** the projection shows as unavailable rather than a confident number
 
+#### Scenario: Filesystem capacity falls back across mount aliases
+
+- **WHEN** one filesystem has several mount points and its shortest mount
+  cannot be accessed
+- **THEN** each capacity probe uses its exact mount path, without substituting
+  an ancestor filesystem
+- **AND** the sampler reports capacity from the next accessible mount alias
+- **AND** it omits the filesystem row only when every alias is unreadable
+
 #### Scenario: Cleaning a fat worktree
 
 - **WHEN** the user invokes clean on a listed worktree
@@ -376,6 +385,26 @@ device order.
 - **THEN** aggregate reads use a down arrow and writes use an up arrow
 - **AND** physical-device plots start at the first row and follow physical
   device order without virtual-device gaps
+
+### Requirement: NVIDIA fallback aggregates each available reading
+
+When NVML is unavailable and the monitor reads `nvidia-smi`, it SHALL combine
+all GPU rows independently by field: maximum utilization and temperature, and
+sums of available memory and power. A row with unavailable utilization SHALL
+still contribute its valid memory, temperature, and power readings. If finite
+per-device power values overflow when summed as `f32`, power SHALL be absent
+while other available readings remain present.
+
+#### Scenario: NVIDIA row has unavailable utilization
+
+- **WHEN** an `nvidia-smi` row has unavailable utilization but valid optional
+  readings, and another row supplies utilization
+- **THEN** its valid optional readings contribute to the aggregate
+
+#### Scenario: NVIDIA power sum overflows
+
+- **WHEN** finite per-device power values produce a non-finite `f32` sum
+- **THEN** power is absent while available utilization remains present
 
 ### Requirement: Metrics targets accept command collectors
 
