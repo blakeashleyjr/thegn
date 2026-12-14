@@ -10,26 +10,19 @@
 //! at 14-22 ms on the daily path with a pathological tail (a resync walk over a
 //! large checkout) that could hold the first frame for seconds.
 //!
-//! Now the same sequence runs on its own Background thread (mirrors `crash-scan`)
-//! and signals completion through [`HealGate`]. The first git-reading consumer —
-//! the initial model hydration — awaits the gate **bounded**
-//! ([`BARRIER_TIMEOUT_MS`]): on the daily path the wait returns instantly (the
-//! heal is spawned before hydration is), past the timeout the consumer proceeds
-//! anyway and the heal's own Model-refresh fixup corrects the pass when it
-//! lands. That fixup (send `RefreshKind::Model` + pulse the waker — the
-//! `git_watch::spawn_main_checkout_heal` pattern) also repaints when the heal
-//! repairs something the first frame already rendered.
+//! The sequence starts only after the first successful terminal frame, on its
+//! own Background thread (mirrors `crash-scan`). Its Model-refresh fixup (send
+//! `RefreshKind::Model` + pulse the waker, following
+//! `git_watch::spawn_main_checkout_heal`) repaints when the heal repairs
+//! something the first frame already rendered.
 //!
-//! Spawn failure is fail-safe in the same direction as the cpu-cap wrap: the
-//! gate stays uncompleted, waiters fall out at the timeout, launch proceeds.
+//! Spawn failure is fail-safe: launch already has its first frame and proceeds
+//! without waiting for the optional repair.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
-
-/// Bound on how long the first git-reading consumer waits for the heal.
-pub(crate) const BARRIER_TIMEOUT_MS: u64 = 250;
 
 /// Completion signal for the startup heal: a flag + `Condvar`.
 pub(crate) struct HealGate {
@@ -63,7 +56,20 @@ impl HealGate {
         true
     }
 
-    fn complete(&self) {
+    /// Wait until the startup heal has finished. This runs only on the
+    /// hydration worker, after the first terminal write has released startup.
+    pub(crate) fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let (guard, _) = self
+                .cv
+                .wait_timeout(done, Duration::from_secs(60))
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+        }
+    }
+
+    pub(crate) fn complete(&self) {
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.cv.notify_all();
     }
@@ -84,6 +90,7 @@ pub(crate) fn spawn(
     gate: std::sync::Arc<HealGate>,
     workspaces_dir: Option<PathBuf>,
 ) {
+    let failure_gate = std::sync::Arc::clone(&gate);
     let spawned = thegn_core::thread_name::try_spawn_named("thegn-heal", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         let (healed, _roots) = run(&cwd, &group_paths, start);
@@ -117,10 +124,11 @@ pub(crate) fn spawn(
         }
     });
     if let Err(e) = spawned {
+        failure_gate.complete();
         tracing::warn!(
             target: "thegn::startup",
             error = %e,
-            "failed to spawn the startup-heal thread — hydration proceeds at the gate timeout"
+            "failed to spawn the startup-heal thread — hydration proceeds without repair"
         );
     }
 }
@@ -184,11 +192,33 @@ mod tests {
     #[test]
     fn wait_times_out_on_uncompleted_gate() {
         let gate = HealGate::new();
-        // Uses the param, NOT BARRIER_TIMEOUT_MS — no slow tests.
+        // Uses the supplied short timeout so the unit test stays quick.
         assert!(!gate.wait_bounded(Duration::from_millis(5)));
         // A late complete() still lands and is observable afterwards.
         gate.complete();
         assert!(gate.wait_bounded(Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn startup_work_waits_until_the_successful_write_releases_the_gate() {
+        let gate = HealGate::new();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_gate = std::sync::Arc::clone(&gate);
+        let worker_started = std::sync::Arc::clone(&started);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            worker_gate.wait();
+            worker_started.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        // The writer is held open: startup healing and hydration must remain
+        // parked until its successful-write notification completes the gate.
+        waiting_rx.recv().unwrap();
+        assert!(!started.load(std::sync::atomic::Ordering::Acquire));
+        gate.complete();
+        worker.join().unwrap();
+        assert!(started.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

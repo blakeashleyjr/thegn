@@ -957,32 +957,18 @@ pub async fn main(
     crate::db_maintain::install_notice(refresh_tx.clone(), waker.clone());
     crate::mem_watch::install_notice(refresh_tx.clone(), waker.clone());
     crate::mise_provider::install_refresh(refresh_tx.clone(), waker.clone());
-    // Defensive self-heal: strip any stray `core.worktree` that leaked into a
-    // main checkout's shared `.git/config` (which silently retargets every git
-    // read — diff panel included — at another worktree) and fast-forward a main
-    // checkout left stale by a ref move, over the launch dir, each worktree
-    // group's path and the shared `.git`'s canonical checkout. OFF-LOOP
-    // (THE-78): this used to run synchronously here — blocking I/O before the
-    // first frame — and now runs on its own Background thread behind
-    // `heal_gate`, which the first git-reading consumer (the initial model
-    // hydration below) awaits bounded; a healed checkout pulses a Model
-    // refresh.
+    // Defer defensive self-heal until after the first successful frame. The
+    // initial model may therefore read the checkout before healing; the
+    // background worker sends a Model refresh if it changes anything.
     let heal_gate = crate::startup_heal::HealGate::new();
-    crate::startup_heal::spawn(
-        cwd.clone(),
-        session
-            .worktrees
-            .iter()
-            .map(|g| std::path::PathBuf::from(&g.path))
-            .collect(),
-        start,
-        waker.clone(),
-        refresh_tx.clone(),
-        std::sync::Arc::clone(&heal_gate),
-        Some(std::path::PathBuf::from(thegn_core::util::expand_tilde(
-            &cfg.workspaces_dir,
-        ))),
-    );
+    let startup_heal_groups = session
+        .worktrees
+        .iter()
+        .map(|g| std::path::PathBuf::from(&g.path))
+        .collect();
+    let startup_heal_workspaces_dir = Some(std::path::PathBuf::from(
+        thegn_core::util::expand_tilde(&cfg.workspaces_dir),
+    ));
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -1167,85 +1153,6 @@ pub async fn main(
     );
     crate::snapshot::set_scrollback_lines(cfg.session.scrollback_lines as usize);
     crate::perf_timing::startup_phase("palette_setup", palette_t0);
-
-    // Startup sweep of merged worktrees past their grace period
-    // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
-    // reason: it stats worktrees and shells out to git. This is the sweep's
-    // primary trigger — there is no timer, so an entry that comes due while
-    // thegn is closed (or idle) is collected at the next launch.
-    crate::merge_sweep::spawn(
-        cfg.clone(),
-        std::env::current_dir().unwrap_or_default(),
-        crate::merge_sweep::SweepNotify {
-            refresh_tx: refresh_tx.clone(),
-            waker: waker.clone(),
-            report_empty: false,
-        },
-    );
-
-    // Check registered repos for interrupted rename journals off-thread.
-    // This stats each repo and runs git only when a journal is present.
-    crate::handlers::worktree_rename::spawn_launch_sweep(refresh_tx.clone(), waker.clone());
-
-    // Startup orphan GC: remove any thegn containers whose worktrees no
-    // longer exist in the DB. Best-effort; runs off-thread so launch is instant.
-    {
-        let gc_wanted_without_repo_overlay = crate::sandbox_gc_gate::startup_gc_wanted(&cfg);
-        let startup_gc_cfg = cfg.clone();
-        let gc_refresh_tx = refresh_tx.clone();
-        let gc_waker = waker.clone();
-        tokio::task::spawn_blocking(move || {
-            let Ok(db) = thegn_core::db::Db::open() else {
-                return;
-            };
-            // CRITICAL: a FAILED worktrees query must NOT be treated as "no
-            // worktrees" — with an empty list every thegn container looks like an
-            // orphan and run_gc would delete ALL of them, including live panes'.
-            // Skip the sweep entirely on a query error (transient SQLITE_BUSY from
-            // a concurrent instance is exactly the case CLAUDE.md warns about).
-            let Ok(rows) = db.worktrees() else {
-                tracing::warn!(target: "thegn::sandbox", "orphan GC skipped: worktrees query failed");
-                return;
-            };
-            // The container sweep below shells out to podman/docker for seconds;
-            // the rows are all it needs, so release the connection first
-            // (THE-2630: a held handle at the idle-bench sample).
-            drop(db);
-            if !gc_wanted_without_repo_overlay
-                && !crate::sandbox_gc_gate::repo_overlay_wants_startup_gc(
-                    &startup_gc_cfg,
-                    rows.iter()
-                        .map(|row| std::path::Path::new(&row.repo_root))
-                        .collect::<std::collections::BTreeSet<_>>(),
-                )
-            {
-                tracing::debug!(target: "thegn::sandbox", "orphan GC skipped: sandbox disabled");
-                return;
-            }
-            let db_worktrees: Vec<String> = rows.into_iter().map(|r| r.worktree).collect();
-            let removed = thegn_core::sandbox::run_gc(&db_worktrees);
-            if !removed.is_empty() {
-                let message = format!(
-                    "sandbox: removed {} orphan container(s): {}",
-                    removed.len(),
-                    removed.join(", ")
-                );
-                thegn_core::msg::info(&message);
-                if crate::merge_sweep::deliver_toast_lines(
-                    vec![(thegn_core::notification::Priority::Info, message)],
-                    None,
-                    &gc_refresh_tx,
-                ) && let Err(error) = gc_waker.wake()
-                {
-                    tracing::debug!(target: "thegn::sandbox", %error, "orphan GC terminal wake failed");
-                }
-                // Hand the list to the loop so the Sandbox section's orphan
-                // notice actually renders — the field existed but nothing
-                // ever wrote it outside tests.
-                let _ = STARTUP_ORPHANS_REMOVED.set(removed); // best-effort: first-set-wins: the notice renders once
-            }
-        });
-    }
 
     // Config reload events ride a tokio channel so the loop drains them on wake;
     // the notify watcher thread `send`s + pulses the waker.
@@ -1531,6 +1438,10 @@ pub async fn main(
         recorder_workers.clone(),
         theme_store,
         theme_users,
+        cwd,
+        startup_heal_groups,
+        startup_heal_workspaces_dir,
+        heal_gate,
         start,
         shutdown,
         event_bus,
@@ -7639,6 +7550,10 @@ async fn event_loop<T: Terminal>(
     recorder_workers: std::sync::Arc<RecorderWorkers>,
     mut theme_store: crate::theme_store::ThemeStore,
     mut theme_users: Vec<thegn_core::theme_user::UserTheme>,
+    cwd: std::path::PathBuf,
+    startup_heal_groups: Vec<std::path::PathBuf>,
+    startup_heal_workspaces_dir: Option<std::path::PathBuf>,
+    heal_gate: std::sync::Arc<crate::startup_heal::HealGate>,
     start: std::time::Instant,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event_bus: thegn_core::event_bus::EventBus,
@@ -8314,13 +8229,6 @@ async fn event_loop<T: Terminal>(
     let (preview_tx, mut preview_rx) =
         tokio_mpsc::unbounded_channel::<crate::preview_watch::ScanResult>();
     let (probe_tx, mut probe_rx) = tokio_mpsc::unbounded_channel::<crate::preview::ProbeResult>();
-    request_preview_scan(
-        &mut preview_supervisor,
-        &session,
-        keymap.config(),
-        &preview_tx,
-        &waker,
-    );
     // Reverse host→sandbox tunnels (P0b model-proxy-by-default, P1 host services):
     // per-worktree, started in `connect_worktree_bridge`, stopped on close.
     let reverse_tunnel_supervisor = crate::revtunnel::ReverseTunnelSupervisor::new();
@@ -8965,35 +8873,6 @@ async fn event_loop<T: Terminal>(
     model.notification_delivery_configured =
         crate::handlers::config_reload::delivery_configured(&startup_notifications);
     install_push_workers(&notify_state, startup_notifications);
-    // Surface any unacknowledged crash report from a previous run (this process
-    // OR the daemon — the crash dir is shared) as a notification naming the
-    // report path, then acknowledge it so it never re-surfaces. Entirely
-    // off-loop: its own Background thread opens the DB and pulses the waker; no
-    // work lands on the event loop before the first frame. Reuses the existing
-    // `process_failed` (Alert) kind — the message names it as a thegn crash.
-    {
-        let ns = std::sync::Arc::clone(&notify_state);
-        let wk = waker.clone();
-        thegn_core::thread_name::try_spawn_named("thegn-crashscan", move || {
-            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-            let reports = thegn_core::diagnostics::unacknowledged_reports();
-            if reports.is_empty() {
-                return;
-            }
-            let Ok(db) = thegn_core::db::Db::open() else {
-                return;
-            };
-            for path in reports {
-                let p = path.display().to_string();
-                let msg = format!("thegn crashed on a previous run — crash report at {p}");
-                let _ = crate::notify::record(&db, &ns, "process_failed", &p, &msg, ""); // best-effort: cache write: the crash report file itself was already written; the notification row is a nicety
-                thegn_core::diagnostics::acknowledge(&path);
-            }
-            let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-            // best-effort: watcher thread: a failed spawn just disables crash-report notifications this session
-        })
-        .ok();
-    }
     // First-run onboarding wizard (item 489) + the first-launch keymap picker
     // (item 621); the wizard wins when both would arm (it has a keymap step).
     let (mut onboarding, rebuild) = crate::handlers::onboarding::startup(
@@ -10445,6 +10324,133 @@ async fn event_loop<T: Terminal>(
             // has reached stdout successfully.
             if std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some() {
                 bench_first_frame_exit();
+            }
+            crate::startup_heal::spawn(
+                cwd.clone(),
+                startup_heal_groups.clone(),
+                start,
+                waker.clone(),
+                refresh_tx.clone(),
+                std::sync::Arc::clone(&heal_gate),
+                startup_heal_workspaces_dir.clone(),
+            );
+            // Startup discovery and maintenance scans are admitted only after
+            // the writer confirms a successful composed-frame write.
+            // Startup sweep of merged worktrees past their grace period
+            // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
+            // reason: it stats worktrees and shells out to git. This is the sweep's
+            // primary trigger — there is no timer, so an entry that comes due while
+            // thegn is closed (or idle) is collected at the next launch.
+            crate::merge_sweep::spawn(
+                current_config.clone(),
+                cwd.clone(),
+                crate::merge_sweep::SweepNotify {
+                    refresh_tx: refresh_tx.clone(),
+                    waker: waker.clone(),
+                    report_empty: false,
+                },
+            );
+
+            // Check registered repos for interrupted rename journals off-thread.
+            // This stats each repo and runs git only when a journal is present.
+            crate::handlers::worktree_rename::spawn_launch_sweep(refresh_tx.clone(), waker.clone());
+
+            // Startup orphan GC: remove any thegn containers whose worktrees no
+            // longer exist in the DB. Best-effort; runs off-thread so launch is instant.
+            {
+                let gc_wanted_without_repo_overlay =
+                    crate::sandbox_gc_gate::startup_gc_wanted(&current_config);
+                let startup_gc_cfg = current_config.clone();
+                let gc_refresh_tx = refresh_tx.clone();
+                let gc_waker = waker.clone();
+                tokio::task::spawn_blocking(move || {
+                    let Ok(db) = thegn_core::db::Db::open() else {
+                        return;
+                    };
+                    // CRITICAL: a FAILED worktrees query must NOT be treated as "no
+                    // worktrees" — with an empty list every thegn container looks like an
+                    // orphan and run_gc would delete ALL of them, including live panes'.
+                    // Skip the sweep entirely on a query error (transient SQLITE_BUSY from
+                    // a concurrent instance is exactly the case CLAUDE.md warns about).
+                    let Ok(rows) = db.worktrees() else {
+                        tracing::warn!(target: "thegn::sandbox", "orphan GC skipped: worktrees query failed");
+                        return;
+                    };
+                    // The container sweep below shells out to podman/docker for seconds;
+                    // the rows are all it needs, so release the connection first
+                    // (THE-2630: a held handle at the idle-bench sample).
+                    drop(db);
+                    if !gc_wanted_without_repo_overlay
+                        && !crate::sandbox_gc_gate::repo_overlay_wants_startup_gc(
+                            &startup_gc_cfg,
+                            rows.iter()
+                                .map(|row| std::path::Path::new(&row.repo_root))
+                                .collect::<std::collections::BTreeSet<_>>(),
+                        )
+                    {
+                        tracing::debug!(target: "thegn::sandbox", "orphan GC skipped: sandbox disabled");
+                        return;
+                    }
+                    let db_worktrees: Vec<String> = rows.into_iter().map(|r| r.worktree).collect();
+                    let removed = thegn_core::sandbox::run_gc(&db_worktrees);
+                    if !removed.is_empty() {
+                        let message = format!(
+                            "sandbox: removed {} orphan container(s): {}",
+                            removed.len(),
+                            removed.join(", ")
+                        );
+                        thegn_core::msg::info(&message);
+                        if crate::merge_sweep::deliver_toast_lines(
+                            vec![(thegn_core::notification::Priority::Info, message)],
+                            None,
+                            &gc_refresh_tx,
+                        ) && let Err(error) = gc_waker.wake()
+                        {
+                            tracing::debug!(target: "thegn::sandbox", %error, "orphan GC terminal wake failed");
+                        }
+                        // Hand the list to the loop so the Sandbox section's orphan
+                        // notice actually renders — the field existed but nothing
+                        // ever wrote it outside tests.
+                        let _ = STARTUP_ORPHANS_REMOVED.set(removed); // best-effort: first-set-wins: the notice renders once
+                    }
+                });
+            }
+
+            request_preview_scan(
+                &mut preview_supervisor,
+                &session,
+                &current_config,
+                &preview_tx,
+                &waker,
+            );
+            // Surface any unacknowledged crash report from a previous run (this process
+            // OR the daemon — the crash dir is shared) as a notification naming the
+            // report path, then acknowledge it so it never re-surfaces. This scan starts
+            // only after the first successful frame. Its Background thread opens the DB
+            // and pulses the waker. Reuses the existing
+            // `process_failed` (Alert) kind — the message names it as a thegn crash.
+            {
+                let ns = std::sync::Arc::clone(&notify_state);
+                let wk = waker.clone();
+                thegn_core::thread_name::try_spawn_named("thegn-crashscan", move || {
+                    crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+                    let reports = thegn_core::diagnostics::unacknowledged_reports();
+                    if reports.is_empty() {
+                        return;
+                    }
+                    let Ok(db) = thegn_core::db::Db::open() else {
+                        return;
+                    };
+                    for path in reports {
+                        let p = path.display().to_string();
+                        let msg = format!("thegn crashed on a previous run — crash report at {p}");
+                        let _ = crate::notify::record(&db, &ns, "process_failed", &p, &msg, ""); // best-effort: cache write: the crash report file itself was already written; the notification row is a nicety
+                        thegn_core::diagnostics::acknowledge(&path);
+                    }
+                    let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                    // best-effort: watcher thread: a failed spawn just disables crash-report notifications this session
+                })
+                .ok();
             }
             // Deferred startup work is armed only after the writer confirms a
             // successful composed-frame write, not when bytes enter its queue.
@@ -33912,6 +33918,12 @@ mod startup_deferred_work_tests {
         let gated = &source[open..=close];
 
         for work in [
+            "crate::startup_heal::spawn(",
+            "crate::merge_sweep::spawn(",
+            "spawn_launch_sweep(",
+            "startup_gc_wanted(&current_config)",
+            "request_preview_scan(",
+            "thegn-crashscan",
             "crate::db_maintain::arm_after_first_frame()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
@@ -33922,6 +33934,36 @@ mod startup_deferred_work_tests {
                 "startup work escaped successful write gate: {work}"
             );
         }
+    }
+
+    #[test]
+    fn startup_heal_and_scans_are_started_only_after_successful_frame_write() {
+        let source = include_str!("run.rs");
+        let frame_gate = source
+            .find("if let Some(first_written_at) = writer.take_first_successful_frame(")
+            .expect("successful terminal write gate");
+        let startup_heal = source[frame_gate..]
+            .find("crate::startup_heal::spawn(")
+            .map(|offset| frame_gate + offset)
+            .expect("startup heal spawn");
+        let event_loop = source
+            .find("async fn event_loop<T: Terminal>(")
+            .expect("event loop definition");
+        let before_gate = &source[event_loop..frame_gate];
+        for work in [
+            "crate::startup_heal::spawn(",
+            "crate::merge_sweep::spawn(",
+            "spawn_launch_sweep(",
+            "startup_gc_wanted(&current_config)",
+            "request_preview_scan(",
+            "thegn-crashscan",
+        ] {
+            assert!(
+                !before_gate.contains(work),
+                "startup work started before a successful write: {work}"
+            );
+        }
+        assert!(startup_heal > frame_gate);
     }
 }
 
