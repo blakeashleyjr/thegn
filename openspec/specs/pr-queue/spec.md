@@ -192,6 +192,8 @@ a re-queue SHALL clear the prior refusal.
 
 - **WHEN** a user runs `pr queue rm <number>` or `pr queue clear`
 - **THEN** the named entry (or every entry for the repo) is removed
+- **AND** the sidebar section reports the `x` or `c` action's result in the
+  status line as well as a toast
 
 Rebinding a row's verified identity or checkout SHALL require the explicit
 `pr queue rebind` command.

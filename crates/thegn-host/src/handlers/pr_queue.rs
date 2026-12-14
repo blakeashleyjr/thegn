@@ -729,6 +729,7 @@ pub(crate) fn drain_msgs(
                 *ctx.want_model_refresh = true;
             }
             PrqMsg::Note(m) => {
+                ctx.model.status = m.clone();
                 ctx.toasts.success(m, now);
                 *ctx.want_model_refresh = true;
             }
@@ -770,6 +771,7 @@ pub(crate) fn drain_msgs(
             }
             PrqMsg::Failed(m) => {
                 *ctx.inflight = false;
+                ctx.model.status = m.clone();
                 ctx.toasts
                     .info_ttl(m, now, std::time::Duration::from_secs(8));
                 *ctx.want_model_refresh = true;
@@ -1646,6 +1648,38 @@ mod tests {
             assert!(drain_msgs(&mut rx, ctx, &mut spent, &mut rotation));
             assert_eq!(rx.len(), 2);
             assert_eq!(row_detail(ctx), Some("step 0".to_string()));
+        });
+    }
+
+    #[test]
+    fn prq_drain_reports_one_shot_results_in_status_line() {
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            let mut rotation = 0usize;
+            let fresh = || {
+                crate::ingress_budget::IterationBudget::new(
+                    Instant::now(),
+                    crate::ingress_budget::LOOP_DEADLINE,
+                    false,
+                )
+            };
+
+            assert!(tx
+                .send(PrqMsg::Note("Removed PR #1 from the queue.".into()))
+                .is_ok());
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
+
+            assert!(tx
+                .send(PrqMsg::Failed(
+                    "PR #1 was not removed: a PR agent is running for it".into(),
+                ))
+                .is_ok());
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(
+                ctx.model.status,
+                "PR #1 was not removed: a PR agent is running for it"
+            );
         });
     }
 
