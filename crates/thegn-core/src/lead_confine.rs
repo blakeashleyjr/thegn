@@ -145,7 +145,6 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::AutomationsList
         | Verb::AutomationsTest
         | Verb::SkillsList
-        | Verb::PreviewFetch
         | Verb::ModelProxyStatus
         | Verb::ModelProxyStats
         | Verb::AutopilotStatus
@@ -650,7 +649,7 @@ mod tests {
         (Verb::KillSession, Allow),
         (Verb::OpenWorktree, Refuse),
         (Verb::OpenEditor, Refuse),
-        (Verb::PreviewFetch, Allow),
+        (Verb::PreviewFetch, Refuse),
         (Verb::Wait, Allow),
         (Verb::Split, Refuse),
         (Verb::LaunchPreset, Refuse),
