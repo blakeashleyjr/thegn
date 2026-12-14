@@ -37,6 +37,18 @@ use thegn_svc::control::{AgentLaunch, OpenSpec};
 
 use crate::agent::{LaunchExtras, LaunchSpec};
 
+/// Run launch preparation on a blocking thread without holding the daemon's
+/// shared DB mutex. Resolvers open any DB connection they need themselves.
+pub(crate) async fn resolve_off_db_lock<T, F>(resolve: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(resolve)
+        .await
+        .context("launch resolution task failed")?
+}
+
 /// The worktree an [`OpenSpec`] launches in (`worktree`, else `cwd`).
 pub(crate) fn spec_worktree(spec: &OpenSpec) -> Option<String> {
     spec.worktree
@@ -61,7 +73,7 @@ pub(crate) async fn read_branch(worktree: Option<String>) -> Option<String> {
 
 /// Resolve an agent launch into the same `LaunchSpec` an interactive pane gets.
 /// `branch` is the live branch, read by the caller outside the DB lock
-/// ([`read_branch`]).
+/// (`read_branch`).
 pub(crate) fn resolve(
     cfg: &Config,
     db: &Db,
@@ -169,7 +181,7 @@ fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<
 
 /// Resolve `tools.run` exclusively through a fresh trusted `[[tools]]` entry.
 /// An agent or bare harness with the same name is intentionally invisible.
-/// Takes no `Db`: the branch is read from git by the caller ([`read_branch`]),
+/// Takes no `Db`: the branch is read from git by the caller (`read_branch`),
 /// not the registry.
 pub(crate) fn resolve_tool(
     cfg: &Config,
@@ -399,7 +411,7 @@ fn resolve_inner(
     };
 
     // A fresh launch whose native session id the daemon assigned
-    // ([`assign_native_session_id`]) carries the harness's flag for it.
+    // (`assign_native_session_id`) carries the harness's flag for it.
     let cmd = match launch
         .native_session_id
         .as_deref()

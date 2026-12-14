@@ -307,23 +307,23 @@ pub(crate) fn run<'a>(
                 let source_command = command.clone();
                 let fork_branch =
                     super::agent_open::read_branch(super::agent_open::spec_worktree(&open)).await;
-                let resolved = service
-                    .with_db(move |db| {
-                        let fresh = crate::config_source::fresh(&snapshot)
-                            .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-                        let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                        super::agent_open::resolve_fork(
-                            cfg,
-                            db,
-                            &open,
-                            &launch,
-                            &source_harness,
-                            &source_command,
-                            fork_branch,
-                        )
-                    })
-                    .await
-                    .map_err(|error| ControlError::Conflict(error.to_string()))?;
+                let resolved = super::agent_open::resolve_off_db_lock(move || {
+                    let fresh = crate::config_source::fresh(&snapshot)
+                        .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
+                    let cfg = fresh.as_ref().unwrap_or(&snapshot);
+                    let db = thegn_core::db::Db::open()?;
+                    super::agent_open::resolve_fork(
+                        cfg,
+                        &db,
+                        &open,
+                        &launch,
+                        &source_harness,
+                        &source_command,
+                        fork_branch,
+                    )
+                })
+                .await
+                .map_err(|error| ControlError::Conflict(error.to_string()))?;
                 let cwd = resolved
                     .cwd
                     .as_ref()

@@ -2228,40 +2228,58 @@ impl DaemonService {
                     let snapshot = (*self.config).clone();
                     let mut launch = launch.clone();
                     let spec2 = spec.clone();
+                    let spec_for_resolve = spec2.clone();
                     let require_roster = confine.is_some();
+                    let cfg = super::agent_open::resolve_off_db_lock(move || {
+                        let fresh = crate::config_source::fresh(&snapshot).map_err(|error| {
+                            anyhow::anyhow!("configuration refused: {error}")
+                        })?;
+                        Ok(fresh.unwrap_or(snapshot))
+                    })
+                    .await
+                    .map_err(|e| ControlError::Conflict(e.to_string()))?;
                     // Live branch read happens before the DB lock is taken.
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
                             .await;
-                    self.with_db(move |db| {
-                        // Per-request config: a `[[agents]]` entry added or
-                        // retuned since the daemon started is honoured now,
-                        // not after a restart. The snapshot is the fallback
-                        // when the file no longer loads. Both the retained
-                        // recipe and the actual resolution use this same cfg.
-                        let fresh = crate::config_source::fresh(&snapshot)
-                            .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-                        let cfg = fresh.as_ref().unwrap_or(&snapshot);
+                    let cfg_for_assignment = cfg.clone();
+                    let (assigned, launch) = self.with_db(move |db| {
                         if require_roster {
                             validate_confined_agent_roster(db, &spec2)?;
                         }
-                        super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
                         let assigned =
-                            super::agent_open::assign_native_session_id(cfg, &mut launch, || {
-                                let mut b = [0u8; 16];
-                                // No entropy means no assigned id: the launch is
-                                // cold-restartable, never given a guessable one.
-                                getrandom::fill(&mut b).ok().map(|()| b)
-                            });
-                        let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
-                        let resolved =
-                            super::agent_open::resolve(cfg, db, &spec2, &launch, branch)?;
-                        Ok((recipe, Some(resolved), assigned))
+                            super::agent_open::assign_native_session_id(
+                                &cfg_for_assignment,
+                                &mut launch,
+                                || {
+                                    let mut b = [0u8; 16];
+                                    // No entropy means no assigned id: the launch is
+                                    // cold-restartable, never given a guessable one.
+                                    getrandom::fill(&mut b).ok().map(|()| b)
+                                },
+                            );
+                        Ok((assigned, launch))
                     })
                     .await
-                    .map_err(|e| ControlError::Conflict(e.to_string()))?
+                    .map_err(|e| ControlError::Conflict(e.to_string()))?;
+                    super::agent_open::ensure_configured_agent(&cfg, &launch.agent)
+                        .map_err(|error| ControlError::Conflict(error.to_string()))?;
+                    let recipe = super::fork::agent_recipe(&cfg, &launch, &spec2);
+                    let resolved = super::agent_open::resolve_off_db_lock(move || {
+                        let db = Db::open()?;
+                        super::agent_open::resolve(
+                            &cfg,
+                            &db,
+                            &spec_for_resolve,
+                            &launch,
+                            branch,
+                        )
+                    })
+                    .await
+                    .map_err(|e| ControlError::Conflict(e.to_string()))?;
+                    (recipe, Some(resolved), assigned)
                 }
                 None => (
                     Some(thegn_core::session_fork::DaemonRecipe::Raw(
@@ -4381,15 +4399,14 @@ impl ControlApi for DaemonService {
             let name = request.name.clone();
             let worktree_for_resolve = worktree.clone();
             let branch = super::agent_open::read_branch(Some(worktree.clone())).await;
-            let launch = self
-                .with_db(move |_db| {
-                    let fresh = crate::config_source::fresh(&snapshot)
-                        .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-                    let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                    super::agent_open::resolve_tool(cfg, &worktree_for_resolve, &name, branch)
-                })
-                .await
-                .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            let launch = super::agent_open::resolve_off_db_lock(move || {
+                let fresh = crate::config_source::fresh(&snapshot)
+                    .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
+                let cfg = fresh.as_ref().unwrap_or(&snapshot);
+                super::agent_open::resolve_tool(cfg, &worktree_for_resolve, &name, branch)
+            })
+            .await
+            .map_err(|error| ControlError::Conflict(error.to_string()))?;
             let source = if request.automation_origin.is_some() {
                 thegn_core::command_authority::Source::Automation
             } else {
@@ -5613,6 +5630,36 @@ fn redact_session_search_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_db_calls_finish_while_launch_resolution_is_blocked() {
+        let (svc, _) = service(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let resolution = tokio::spawn(super::super::agent_open::resolve_off_db_lock(move || {
+            entered_tx.send(()).expect("signal blocked resolution");
+            release_rx.recv().expect("release blocked resolution");
+            Ok(())
+        }));
+        tokio::task::spawn_blocking(move || entered_rx.recv())
+            .await
+            .expect("barrier waiter")
+            .expect("resolution reached barrier");
+
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.with_db(|_| Ok(())),
+        )
+        .await
+        .expect("shared DB call is independent of blocked launch resolution")
+        .expect("shared DB call succeeds");
+
+        release_tx.send(()).expect("release launch resolution");
+        resolution
+            .await
+            .expect("resolution task joins")
+            .expect("resolution succeeds");
+    }
 
     #[test]
     fn stale_initial_layout_update_is_rejected_before_snapshot_creation() {
