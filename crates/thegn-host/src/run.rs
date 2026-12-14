@@ -2697,6 +2697,33 @@ pub(crate) fn activate_worktree_tab_key(session: &mut crate::session::Session, k
     true
 }
 
+/// Apply the worktree-tab portion of a region key event to the live host model.
+/// The interactive loop and contention fixture share this handler so synthetic
+/// tab inputs exercise the same selection and model-refresh path.
+pub(crate) fn handle_worktree_tab_key(
+    session: &mut crate::session::Session,
+    model: &mut FrameModel,
+    sb: &mut SidebarState,
+    key: &str,
+    switch_at: &mut Option<(std::time::Instant, crate::perf::SwitchKind)>,
+) -> bool {
+    if !activate_worktree_tab_key(session, key) {
+        return false;
+    }
+    *switch_at = Some((
+        std::time::Instant::now(),
+        crate::perf::SwitchKind::Worktree,
+    ));
+    refresh_tab_model(model, session, sb);
+    true
+}
+
+/// The host loop and isolated contention fixture share the hydration result
+/// acceptance rule so stale completions cannot replace the visible model.
+pub(crate) const fn hydration_generation_is_current(generation: u64, current: u64) -> bool {
+    generation == current
+}
+
 /// Switch the active workspace to `target` (optionally landing on the named
 /// group), keeping the outgoing workspace's panes alive in `pool`.
 ///
@@ -13527,7 +13554,7 @@ async fn event_loop<T: Terminal>(
                 &mut pending_adopts,
                 &mut pending_editor_opens,
             );
-            if generation != hydration_gen {
+            if !hydration_generation_is_current(generation, hydration_gen) {
                 continue;
             }
             if next_model.panel.reconcile_pending_reads(&model.panel) {
@@ -24730,12 +24757,13 @@ async fn event_loop<T: Terminal>(
                                             chrome.center,
                                         );
                                     }
-                                } else if activate_worktree_tab_key(&mut session, &key) {
-                                    switch_at = Some((
-                                        std::time::Instant::now(),
-                                        crate::perf::SwitchKind::Worktree,
-                                    ));
-                                    refresh_tab_model(&mut model, &session, &mut sb);
+                                } else if handle_worktree_tab_key(
+                                    &mut session,
+                                    &mut model,
+                                    &mut sb,
+                                    &key,
+                                    &mut switch_at,
+                                ) {
                                     need_relayout = true;
                                     reconcile_drawer_runtime(
                                         &session,
