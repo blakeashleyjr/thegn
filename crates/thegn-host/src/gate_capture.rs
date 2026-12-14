@@ -714,6 +714,18 @@ mod tests {
     }
 
     #[test]
+    fn timeout_with_killed_orphan_zombie_is_still_timeout() {
+        let output = run(
+            shell!("trap '' TERM; (trap '' TERM; exec sleep 30) & wait"),
+            Duration::from_millis(120),
+        );
+        assert!(
+            matches!(output, CaptureResult::Timeout { .. }),
+            "force-killed orphan zombies must not quarantine the workspace: {output:?}"
+        );
+    }
+
+    #[test]
     fn cancel_probe_stops_an_unbounded_gate_and_reaps_it() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&cancelled);

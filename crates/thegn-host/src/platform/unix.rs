@@ -1179,10 +1179,68 @@ impl GroupHandle {
     /// Whether the owned process group has no live members. This is an
     /// observation only; the handle never signals by a potentially reused ID.
     pub fn is_empty(&self) -> bool {
-        matches!(
-            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
+        let probe = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(self.pgid),
+            None,
+        );
+        if matches!(probe, Err(nix::errno::Errno::ESRCH)) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(has_live_members) = linux_group_has_live_members(self.pgid) {
+            return !has_live_members;
+        }
+        false
+    }
+}
+
+/// `killpg(..., 0)` includes zombies, which may remain after their parent was
+/// reaped when PID 1 does not promptly reap orphans. Linux procfs lets us
+/// distinguish those dead members from processes that can still use the group.
+#[cfg(target_os = "linux")]
+fn linux_group_has_live_members(pgid: i32) -> Option<bool> {
+    let processes = std::fs::read_dir("/proc").ok()?;
+    for process in processes {
+        let process = process.ok()?;
+        if process.file_name().to_str()?.parse::<u32>().is_err() {
+            continue;
+        }
+        let stat = match std::fs::read_to_string(process.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let Some((process_group, state)) = linux_process_group_state(&stat) else {
+            return None;
+        };
+        if process_group == pgid && state != 'Z' && state != 'X' {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_group_state(stat: &str) -> Option<(i32, char)> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    fields.next()?;
+    Some((fields.next()?.parse().ok()?, state))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_group_state_tests {
+    #[test]
+    fn process_group_state_parses_after_the_last_comm_parenthesis() {
+        assert_eq!(
+            super::linux_process_group_state("42 (worker ) name) Z 1 42 42 0"),
+            Some((42, 'Z'))
+        );
+        assert_eq!(
+            super::linux_process_group_state("43 (worker) S 1 42 42 0"),
+            Some((42, 'S'))
+        );
     }
 }
 
