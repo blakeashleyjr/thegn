@@ -565,7 +565,7 @@ impl WorkspaceStore for Db {
                     .unwrap_or_else(|| "repo".into()),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Swap the persisted sort positions of two workspaces (by repo_path). The
@@ -889,7 +889,7 @@ impl WorkspaceStore for Db {
             "SELECT {WORKTREE_RECORD_COLUMNS} FROM worktrees ORDER BY position, created_at, worktree"
         ))?;
         let rows = stmt.query_map([], decode_worktree_record)?;
-        Ok(rows.collect()?)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn worktree_record(&self, worktree: &str) -> Result<Option<WorktreeRow>> {
@@ -2130,6 +2130,25 @@ mod tests {
         let store: &dyn WorkspaceStore = &db;
         db.conn().execute_batch("DROP TABLE worktrees").unwrap();
         assert!(store.worktree_record("private/missing").is_err());
+    }
+
+    #[test]
+    fn workspace_list_propagates_row_decode_errors() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspaces SET repo_path=CAST(X'80' AS BLOB) WHERE repo_path='/repo'",
+                [],
+            )
+            .unwrap();
+
+        assert!(
+            db.workspaces().is_err(),
+            "a malformed workspace row must not produce a partial live-root set"
+        );
     }
 
     #[test]

@@ -2342,6 +2342,48 @@ fn prune_keeps_the_home_group_of_a_plain_dir_workspace() {
 }
 
 #[test]
+fn prune_skips_session_pruning_when_worktree_registry_has_a_malformed_row() {
+    use thegn_core::store::WorkspaceStore;
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree(
+        "repo/remote",
+        "/repo",
+        "/remote/wt",
+        "remote",
+        Some(r#"{"host":"build-host-1","path":"/srv/wt","port":22,"forward_agent":false}"#),
+        None,
+    )
+    .unwrap();
+    db.put_worktree("repo/local", "/repo", "/wt/local", "local", None, None)
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/local'",
+            [],
+        )
+        .unwrap();
+    assert!(db.worktrees().is_err());
+
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![WorktreeGroup::new(
+            "repo/remote",
+            GroupKind::Branch,
+            "/remote/wt",
+        )],
+        active: 0,
+    };
+
+    assert_eq!(
+        prune_stale_worktree_groups(&mut session, &db, "s", &Default::default()),
+        0
+    );
+    assert_eq!(session.worktrees.len(), 1);
+    assert_eq!(session.worktrees[0].path, "/remote/wt");
+}
+
+#[test]
 fn db_worktree_list_marks_a_missing_local_registry_row_git_no_longer_lists() {
     let base =
         std::env::temp_dir().join(format!("tg-the73-db-remnant-gone-{}", std::process::id()));

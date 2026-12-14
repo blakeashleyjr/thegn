@@ -65,18 +65,7 @@ impl Lane {
     }
 
     pub(crate) fn submit(&'static self, job: Job) -> crate::sched::Admission {
-        let slot = self
-            .slot
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut slot = slot;
-        let name = self.name;
-        let now = thegn_core::util::now();
-        if slot.is_none() && now < self.retry_after.load(Ordering::Acquire) {
-            return crate::sched::Admission::Unavailable;
-        }
-        if let Err(error) = ensure_started_with(&mut slot, name, |name| {
+        self.submit_with(job, thegn_core::util::now(), |name| {
             let (tx, rx) = mpsc::sync_channel::<Job>(1);
             let thread = thegn_core::thread_name::try_spawn_named(name, move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
@@ -90,7 +79,26 @@ impl Lane {
                 tx,
                 _thread: thread,
             })
-        }) {
+        })
+    }
+
+    fn submit_with(
+        &self,
+        job: Job,
+        now: i64,
+        start: impl FnOnce(&'static str) -> std::io::Result<LaneHandle>,
+    ) -> crate::sched::Admission {
+        let slot = self
+            .slot
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = slot;
+        let name = self.name;
+        if slot.is_none() && now < self.retry_after.load(Ordering::Acquire) {
+            return crate::sched::Admission::Unavailable;
+        }
+        if let Err(error) = ensure_started_with(&mut slot, name, start) {
             let failures = self.start_failures.fetch_add(1, Ordering::AcqRel) + 1;
             self.retry_after.store(
                 now.saturating_add(lane_start_backoff_secs(failures)),
@@ -164,10 +172,14 @@ pub(crate) fn begin(flag: &'static AtomicBool, what: &'static str) -> Option<Rou
 ///
 /// Armed after each round with [`thegn_core::scan_sched::next_due_at`]: the
 /// moment the earliest row reaches its TTL. Between sweeps a lane therefore has
-/// no work in hand; the ticker slot still fires, but costs two atomic loads.
+/// no work in hand; admission returns before any DB or lane work.
 /// A config reload changes the fingerprint and re-opens the gate; a kick
-/// ([`kick`]) re-opens it too.
+/// (`kick`) re-opens it too.
 pub(crate) struct DueGate {
+    // Serializes admission, kick publication, and arming. The atomics retain
+    // cheap visibility for revision snapshots while this lock makes the
+    // revision check and deadline write indivisible from pump admission.
+    state: Mutex<()>,
     next_due: AtomicI64,
     shape_fp: AtomicU64,
     kicked: AtomicBool,
@@ -177,6 +189,7 @@ pub(crate) struct DueGate {
 impl DueGate {
     pub(crate) const fn new() -> Self {
         Self {
+            state: Mutex::new(()),
             // Open: the first pump of the process always runs.
             next_due: AtomicI64::new(0),
             shape_fp: AtomicU64::new(0),
@@ -194,6 +207,10 @@ impl DueGate {
         fp: u64,
         trigger: thegn_core::scan_sched::RoundTrigger,
     ) -> bool {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use thegn_core::scan_sched::RoundTrigger;
         match trigger {
             RoundTrigger::Watch | RoundTrigger::Kick => true,
@@ -207,12 +224,20 @@ impl DueGate {
     /// Record when the next pump has work. `None` (nothing tracked) closes the
     /// gate until a kick or a config change.
     pub(crate) fn revision(&self) -> u64 {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.revision.load(Ordering::Acquire)
     }
 
-    /// Arm only if no kick arrived since the round started. The second check
-    /// closes the race where a kick lands between the first check and store.
+    /// Arm only if no kick arrived since the round started. The state lock
+    /// keeps the revision check and deadline publication indivisible from kick.
     pub(crate) fn arm(&self, next_due: Option<i64>, fp: u64, revision: u64) {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.revision.load(Ordering::Acquire) != revision || self.kicked.load(Ordering::Acquire)
         {
             return;
@@ -220,21 +245,25 @@ impl DueGate {
         self.next_due
             .store(next_due.unwrap_or(i64::MAX), Ordering::Release);
         self.shape_fp.store(fp, Ordering::Release);
-        if self.revision.load(Ordering::Acquire) != revision || self.kicked.load(Ordering::Acquire)
-        {
-            self.next_due.store(0, Ordering::Release);
-        }
     }
 
     /// Re-open the gate and mark the next round as a kick.
     pub(crate) fn kick(&self) {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.next_due.store(0, Ordering::Release);
         self.kicked.store(true, Ordering::Release);
     }
 
-    /// Consume a pending kick: `true` once per [`DueGate::kick`].
+    /// Consume a pending kick: `true` once per `DueGate::kick`.
     pub(crate) fn take_kick(&self) -> bool {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.kicked.swap(false, Ordering::AcqRel)
     }
 }
@@ -330,7 +359,7 @@ pub(crate) fn log_stretched_once(lane: &'static str, rows: usize, ttl: u64) {
     );
 }
 
-/// [`candidate_paths`] joined with a cache's fetch stamps and the on-screen
+/// `candidate_paths` joined with a cache's fetch stamps and the on-screen
 /// worktree, ready for [`thegn_core::scan_sched::plan`].
 fn targets(
     db: &Db,
@@ -513,6 +542,25 @@ mod tests {
     }
 
     #[test]
+    fn consumed_kick_cannot_be_overwritten_by_a_stale_round_deadline() {
+        use thegn_core::scan_sched::RoundTrigger;
+
+        let gate = DueGate::new();
+        let fp = shape_fingerprint(&[900, 2, 1]);
+        gate.arm(Some(10_000), fp, gate.revision());
+        let round_revision = gate.revision();
+
+        gate.kick();
+        assert!(gate.take_kick(), "the admitted kick pump consumes its latch");
+        gate.arm(Some(10_000), fp, round_revision);
+
+        assert!(
+            gate.admit(1, fp, RoundTrigger::Pump),
+            "the stale round must not publish its future deadline after the kick is consumed"
+        );
+    }
+
+    #[test]
     fn arming_does_not_close_a_gate_with_an_unconsumed_kick() {
         use thegn_core::scan_sched::RoundTrigger;
 
@@ -580,10 +628,7 @@ mod lane_tests {
         let mut slot = None;
         assert!(
             ensure_started_with(&mut slot, "thegn-msr-retry", |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "simulated thread limit",
-                ))
+                Err(std::io::Error::other("simulated thread limit"))
             })
             .is_err()
         );
@@ -601,6 +646,58 @@ mod lane_tests {
         })
         .unwrap();
         assert!(slot.is_some(), "the next startup attempt is retained");
+    }
+
+    #[test]
+    fn lane_submit_retries_startup_after_backoff_and_runs_the_job() {
+        let lane = Lane::new("thegn-msr-injected-retry");
+        let attempts = AtomicU64::new(0);
+        let first = lane.submit_with(
+            Box::new(|| {}),
+            10,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("simulated thread limit"))
+            },
+        );
+        assert_eq!(first, crate::sched::Admission::Unavailable);
+
+        let early = lane.submit_with(
+            Box::new(|| {}),
+            10,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("must be suppressed during backoff"))
+            },
+        );
+        assert_eq!(early, crate::sched::Admission::Unavailable);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let admitted = lane.submit_with(
+            Box::new(move || done_tx.send(()).unwrap()),
+            11,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::sync_channel::<Job>(1);
+                let thread = std::thread::Builder::new()
+                    .name("thegn-msr-injected-retry".into())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            job();
+                        }
+                    })?;
+                Ok(LaneHandle {
+                    tx,
+                    _thread: thread,
+                })
+            },
+        );
+        assert_eq!(admitted, crate::sched::Admission::Admitted);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("eligible submission runs its job");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

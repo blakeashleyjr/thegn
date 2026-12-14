@@ -514,8 +514,10 @@ fn retain_live_memos(
     last_walk.retain(|path, _| path.to_str().is_some_and(|path| live_set.contains(path)));
     active_generation.retain(|path, _| live_set.contains(path.as_str()));
     generation.retain(|profile, _| {
-        live.iter()
-            .any(|path| profile.starts_with(std::path::Path::new(path).join("target")))
+        live.iter().any(|path| {
+            let target = std::path::Path::new(path).join("target");
+            profile == &target.join("debug") || profile == &target.join("release")
+        })
     });
 }
 
@@ -733,7 +735,7 @@ fn profile_output_bytes(profile: &std::path::Path) -> std::io::Result<u64> {
 /// lock is held from before inventory through the final unlink so Cargo cannot
 /// begin a profile build midway through pruning. The same window then removes
 /// orphan artifacts: `deps/`, `incremental/` and `build/` entries whose unit
-/// hash names no live fingerprint (see [`orphan_inventory`]).
+/// hash names no live fingerprint (see `orphan_inventory`).
 fn reap_generation_footprints(
     fresh: &[(String, thegn_core::disk::DiskUsage)],
     min_age_days: u32,
@@ -969,7 +971,7 @@ fn reap_generation_footprints(
 /// that no live fingerprint carries. Names without such a suffix are ignored.
 /// Any symlink directly under one of the three roots aborts the whole scan
 /// (the caller then removes nothing), and every candidate is measured with
-/// [`measure_safe_tree`], which also refuses symlinks and out-of-profile paths.
+/// `measure_safe_tree`, which also refuses symlinks and out-of-profile paths.
 fn orphan_inventory(
     profile: &std::path::Path,
     live: &std::collections::HashSet<&str>,
@@ -1457,6 +1459,7 @@ fn branch_of(db: &Db, path: &str) -> String {
 mod generation_tests {
     use super::*;
     use std::fs;
+    use thegn_core::store::{WorktreeAuxStore, WorkspaceStore};
 
     #[test]
     fn disk_memos_drop_removed_worktree_paths() {
@@ -1470,6 +1473,14 @@ mod generation_tests {
         let mut generation: GenerationMemo = [
             (
                 std::path::PathBuf::from("/wt/live/target/debug"),
+                (1, 2, None),
+            ),
+            (
+                std::path::PathBuf::from("/wt/live/target/release"),
+                (1, 2, None),
+            ),
+            (
+                std::path::PathBuf::from("/wt/live/target/nested"),
                 (1, 2, None),
             ),
             (
@@ -1493,10 +1504,29 @@ mod generation_tests {
 
         assert_eq!(last_walk.len(), 1);
         assert!(last_walk.contains_key(std::path::Path::new("/wt/live")));
-        assert_eq!(generation.len(), 1);
+        assert_eq!(generation.len(), 2);
         assert!(generation.contains_key(std::path::Path::new("/wt/live/target/debug")));
+        assert!(generation.contains_key(std::path::Path::new("/wt/live/target/release")));
+        assert!(!generation.contains_key(std::path::Path::new("/wt/live/target/nested")));
         assert_eq!(active_generation.len(), 1);
         assert!(active_generation.contains_key("/wt/live"));
+    }
+
+    #[test]
+    fn disk_orphan_sweep_preserves_cache_when_registry_iteration_fails() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/live", "/repo", "/wt/live", "live", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/live", 123, 45).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/live'",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(sweep_orphans(&db), 0);
+        assert!(db.all_worktree_disk().unwrap().contains_key("/wt/live"));
     }
 
     #[test]
