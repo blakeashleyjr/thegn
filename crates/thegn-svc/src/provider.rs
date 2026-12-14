@@ -1480,46 +1480,43 @@ impl RemoteProvider for SpritesProvider {
                 ));
             }
             let dir = self.ledger_dir();
-            // A ready record proves prior ownership. An unresolved intent is a
-            // hard stop, and the fresh intent below must never prove ownership.
-            let prior_record = {
-                let (dir, scope, name) = (dir.clone(), scope.clone(), self.name.clone());
+            // Proven before the reserve, so a 409 can tell "ours from an earlier
+            // attempt" from "someone else's name": the fresh intent written
+            // below must never be what proves a foreign sprite ours.
+            let prior = {
+                let (dir, scope, name, legacy) = (
+                    dir.clone(),
+                    scope.clone(),
+                    self.name.clone(),
+                    self.legacy_ids.clone(),
+                );
                 tokio::task::spawn_blocking(move || {
-                    crate::sprites::ledger::scoped_record_at(&dir, &scope, &name)
+                    crate::sprites::ledger::prove_owned_at(&dir, &scope, &name, &legacy)
                 })
                 .await
-                .context("sprites: ledger worker failed")??
+                .context("sprites: ledger worker failed")?
+                .is_ok()
             };
-            let prior = match prior_record.as_ref() {
-                Some(record) if record.state == "ready" => true,
-                Some(_) => {
-                    return Err(anyhow!(
-                        "sprites: {} has an unresolved create intent; reconcile it before retrying",
-                        self.name
-                    ));
-                }
-                None => false,
+            let mut guard = {
+                let (dir, scope, name, cap) = (
+                    dir.clone(),
+                    scope.clone(),
+                    self.name.clone(),
+                    self.max_instances,
+                );
+                tokio::task::spawn_blocking(move || {
+                    crate::sprites::ledger::reserve_at(&dir, &scope, &name, cap)
+                })
+                .await
+                .context("sprites: ledger worker failed")?
+                .context("sprites: could not record the create intent; refusing to create")?
             };
-            if !prior {
-                let mut guard = {
-                    let (dir, scope, name, cap) = (
-                        dir.clone(),
-                        scope.clone(),
-                        self.name.clone(),
-                        self.max_instances,
-                    );
-                    tokio::task::spawn_blocking(move || {
-                        crate::sprites::ledger::reserve_create_at(&dir, &scope, &name, cap)
-                    })
-                    .await
-                    .context("sprites: ledger worker failed")?
-                    .context("sprites: could not record the create intent; refusing to create")?
-                };
-                // From here the POST may take effect, and cancellation or an
-                // ambiguous response must leave the intent for reconciliation.
-                guard.preserve();
-                drop(guard);
-            }
+            // From here the POST may take effect, and this future may be
+            // cancelled mid-request: keep the intent unless the create was
+            // definitively refused (removed explicitly below), so the reaper can
+            // resolve an ambiguous outcome.
+            guard.preserve();
+            drop(guard);
 
             // Bounded per-request timeout + a small retry budget: a cold-booting
             // control plane can stall or transiently 5xx, and an untimed create is
@@ -1541,80 +1538,18 @@ impl RemoteProvider for SpritesProvider {
                     Ok(resp) => {
                         let status = resp.status();
                         if status.is_success() {
-                            let mut response = resp;
-                            if let Some(declared) = response.content_length()
-                                && declared > CONTROL_BODY_LIMIT as u64
-                            {
-                                return Err(anyhow!(
-                                    "sprites: POST /sprites response exceeded the {CONTROL_BODY_LIMIT}-byte body limit (declared {declared} bytes)"
-                                ));
-                            }
-                            let mut bytes = Vec::new();
-                            let mut interrupted = None;
-                            loop {
-                                match response.chunk().await {
-                                    Ok(Some(chunk)) => {
-                                        if chunk.len()
-                                            > CONTROL_BODY_LIMIT.saturating_sub(bytes.len())
-                                        {
-                                            return Err(anyhow!(
-                                                "sprites: POST /sprites response exceeded the {CONTROL_BODY_LIMIT}-byte body limit"
-                                            ));
-                                        }
-                                        bytes.extend_from_slice(&chunk);
-                                    }
-                                    Ok(None) => break,
-                                    Err(error) => {
-                                        interrupted = Some(error);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(error) = interrupted {
-                                ambiguous = true;
-                                last = Some(format!(
-                                    "{:#}",
-                                    redacted_transport_error("sprites", "POST /sprites", &error)
-                                ));
-                                if attempt + 1 < CONTROL_ATTEMPTS {
-                                    tokio::time::sleep(CONTROL_BACKOFF).await;
-                                }
-                                continue;
-                            }
-                            let body = if bytes.is_empty() {
-                                serde_json::Value::Null
-                            } else {
-                                serde_json::from_slice(&bytes)
-                                    .context("sprites: decode POST /sprites response JSON")?
-                            };
+                            let body = response_json(resp, "sprites", "POST /sprites").await?;
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
-                                let confirmed_absent = if ambiguous {
-                                    drop(_permit);
-                                    matches!(
-                                        self.list_inventory().await,
-                                        crate::vps::Inventory::Complete(rows)
-                                            if !rows.iter().any(|row| row == &self.name)
-                                    )
-                                } else {
-                                    true
-                                };
-                                if !prior && confirmed_absent {
-                                    self.forget_record(&dir, &self.name).await;
-                                }
+                                self.forget_record(&dir, &self.name).await;
                                 let shown = echoed
                                     .chars()
                                     .filter(|character| !character.is_control())
                                     .take(64)
                                     .collect::<String>();
-                                let reconciliation = if ambiguous && !confirmed_absent {
-                                    "; the earlier attempt remains unresolved; inspect provider inventory with `thegn fleet list`; its ledger row blocks another create"
-                                } else {
-                                    "; inspect provider inventory with `thegn fleet list`"
-                                };
                                 return Err(anyhow!(
-                                    "sprites: create answered with sprite name {shown:?}, not the requested {requested}; refusing it{reconciliation}",
+                                    "sprites: create answered with sprite name {shown:?}, not the requested {requested}; refusing it (if a sprite was made, thegn env reap --provider sprites --unrecorded lists it)",
                                     requested = self.name
                                 ));
                             }
@@ -1625,24 +1560,11 @@ impl RemoteProvider for SpritesProvider {
                         if status == reqwest::StatusCode::UNAUTHORIZED {
                             let error = lifecycle_status_error("sprites", "POST /sprites", status);
                             if ambiguous {
-                                drop(_permit);
-                                let absent = matches!(
-                                    self.list_inventory().await,
-                                    crate::vps::Inventory::Complete(rows)
-                                        if !rows.iter().any(|row| row == &self.name)
-                                );
-                                if absent && !prior {
-                                    self.forget_record(&dir, &self.name).await;
-                                }
-                                return Err(error.context(if absent {
-                                    "sprites: earlier create attempt is absent from complete inventory"
-                                } else {
-                                    "sprites: an earlier create attempt may have succeeded; its ledger intent is retained; inspect provider inventory with `thegn fleet list`"
-                                }));
+                                return Err(error.context(
+                                    "sprites: an earlier create attempt may have succeeded; its ledger intent is retained",
+                                ));
                             }
-                            if !prior {
-                                self.forget_record(&dir, &self.name).await;
-                            }
+                            self.forget_record(&dir, &self.name).await;
                             return Err(error);
                         }
                         if status == reqwest::StatusCode::CONFLICT {
@@ -1653,25 +1575,10 @@ impl RemoteProvider for SpritesProvider {
                             }
                             // Someone else's name: drop the fresh intent so it
                             // can never prove a foreign sprite ours.
+                            self.forget_record(&dir, &self.name).await;
                             let ambiguity = if ambiguous {
-                                drop(_permit);
-                                match self.list_inventory().await {
-                                    crate::vps::Inventory::Complete(rows)
-                                        if rows.iter().any(|row| row == &self.name) =>
-                                    {
-                                        " (the same name is listed after an earlier create attempt; inspect provider inventory with `thegn fleet list`; its unresolved ledger row blocks another create)"
-                                    }
-                                    crate::vps::Inventory::Complete(_) => {
-                                        " (the earlier create and same-name conflict disagree with complete inventory; inspect provider inventory with `thegn fleet list`; its unresolved ledger row blocks another create)"
-                                    }
-                                    crate::vps::Inventory::Partial { .. }
-                                    | crate::vps::Inventory::Unknown(_)
-                                    | crate::vps::Inventory::UnknownError(_) => {
-                                        " (an earlier create may have succeeded; inspect provider inventory with `thegn fleet list`; its unresolved ledger row blocks another create)"
-                                    }
-                                }
+                                " (an earlier attempt in this create may have made it: thegn env reap --provider sprites --unrecorded lists it, and thegn env adopt records it)"
                             } else {
-                                self.forget_record(&dir, &self.name).await;
                                 ""
                             };
                             return Err(anyhow!(
@@ -1691,20 +1598,12 @@ impl RemoteProvider for SpritesProvider {
                         }
                     }
                     Err(e) => {
-                        if e.is_builder() {
-                            // Request construction failed before any bytes could
-                            // be sent; this is a definite local refusal.
-                            refused = true;
-                        } else {
-                            ambiguous = true;
-                        }
+                        ambiguous = true;
                         last = Some(format!(
                             "{:#}",
                             redacted_transport_error("sprites", "POST /sprites", &e)
                         ));
-                        // `send` has not produced an HTTP status: resets during
-                        // an exchange are ambiguous but retryable within budget.
-                        if e.is_builder() || (e.status().is_some() && !transient_err(&e)) {
+                        if !transient_err(&e) {
                             break;
                         }
                     }
@@ -1714,26 +1613,13 @@ impl RemoteProvider for SpritesProvider {
                 }
             }
             let Some(name) = created else {
-                if refused && !prior {
-                    let absent = if ambiguous {
-                        drop(_permit);
-                        matches!(
-                            self.list_inventory().await,
-                            crate::vps::Inventory::Complete(rows)
-                                if !rows.iter().any(|row| row == &self.name)
-                        )
-                    } else {
-                        true
-                    };
-                    if !ambiguous || absent {
-                        self.forget_record(&dir, &self.name).await;
-                    }
+                if refused {
+                    self.forget_record(&dir, &self.name).await;
                 }
                 // Otherwise (transport failure, exhausted 5xx) the intent stays
                 // for the reaper: the sprite may exist.
                 return Err(anyhow!(
-                    "sprites create failed for {} ({})",
-                    self.name,
+                    "sprites create failed ({})",
                     last.unwrap_or_else(|| "no response".into())
                 ));
             };
