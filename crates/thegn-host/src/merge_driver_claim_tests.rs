@@ -231,6 +231,111 @@ fn claimed_row_is_released_after_the_drain() {
 }
 
 #[test]
+fn finish_settles_and_releases_even_when_heartbeat_marked_claim_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("queue.sqlite");
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let db = Db::open_at(&db_path).unwrap();
+    let item = registered_row(&db, &root, "/worktrees/heartbeat-lost", "heartbeat-lost");
+    let claim = match claim::RowClaim::admit(&db, &item, &root.to_string_lossy(), "queued", "main")
+        .unwrap()
+    {
+        claim::Admission::Claimed(claim) => claim,
+        _ => panic!("fresh queue row must be admitted"),
+    };
+
+    claim.lost.store(true, Ordering::Release);
+    claim.finish(&db).unwrap();
+
+    assert_eq!(
+        db.observe_merge_claim(&item.worktree)
+            .unwrap()
+            .unwrap()
+            .phase,
+        "unclaimed"
+    );
+}
+
+#[test]
+fn heartbeat_database_open_error_is_reported_after_the_claim_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("queue.sqlite");
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let db = Db::open_at(&db_path).unwrap();
+    let item = registered_row(&db, &root, "/worktrees/heartbeat-open", "heartbeat-open");
+    let row = match claim::RowClaim::admit(&db, &item, &root.to_string_lossy(), "queued", "main")
+        .unwrap()
+    {
+        claim::Admission::Claimed(row) => row,
+        _ => panic!("fresh queue row must be admitted"),
+    };
+    row.stop_heartbeat();
+    let open_error = match Db::open_at(&dir.path().join("repo")) {
+        Ok(_) => panic!("opening a database at an existing directory must fail"),
+        Err(error) => error,
+    };
+    claim::record_heartbeat_open_error(&row.heartbeat_error, open_error);
+    assert!(!row.lost());
+
+    let result = row.finish(&db);
+
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .starts_with(claim::HEARTBEAT_OPEN_ERROR)
+    );
+    assert_eq!(
+        db.observe_merge_claim(&item.worktree)
+            .unwrap()
+            .unwrap()
+            .phase,
+        "unclaimed"
+    );
+}
+
+#[test]
+fn heartbeat_spawn_failure_settles_and_releases_the_fresh_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("queue.sqlite");
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let db = Db::open_at(&db_path).unwrap();
+    let item = registered_row(&db, &root, "/worktrees/heartbeat-spawn", "heartbeat-spawn");
+    let mut fresh_claim = db
+        .admit_merge_claim(&MergeClaimRequest {
+            worktree: item.worktree.clone(),
+            branch: item.branch.clone(),
+            repo_root: root.to_string_lossy().into_owned(),
+            target_branch: "main".into(),
+            location: String::new(),
+            expected_status: "queued".into(),
+            lease_until_ms: util::now_ms() + 60_000,
+            owner_hint: Some("test heartbeat spawn failure".into()),
+        })
+        .unwrap()
+        .unwrap();
+
+    let error = claim::cleanup_heartbeat_spawn_failure(
+        &db,
+        &mut fresh_claim,
+        std::io::Error::new(std::io::ErrorKind::Other, "thread limit"),
+    );
+
+    assert!(error.to_string().contains("thread limit"));
+    assert_eq!(
+        db.observe_merge_claim(&item.worktree)
+            .unwrap()
+            .unwrap()
+            .phase,
+        "unclaimed"
+    );
+}
+
+#[test]
 fn drain_transitions_are_recorded_in_the_audit_trail() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("queue.sqlite");

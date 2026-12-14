@@ -1201,10 +1201,12 @@ fn drive_queue_with(
                 && let Err(error) = claim.finish(db)
                 && !claim_lost
             {
-                out.warnings.push(format!(
-                    "{}: could not release merge claim: {error}",
-                    item.branch
-                ));
+                let message = if error.to_string().starts_with(claim::HEARTBEAT_OPEN_ERROR) {
+                    format!("{}: {error}", item.branch)
+                } else {
+                    format!("{}: could not release merge claim: {error}", item.branch)
+                };
+                out.warnings.push(message);
             }
             if claim_lost {
                 continue 'items;
@@ -1807,10 +1809,17 @@ fn drive_queue_with(
                     }
                     None => {}
                 },
-                Err(error) if !claim_lost => out.warnings.push(format!(
-                    "{}: could not settle and release merge claim: {error}",
-                    item.branch
-                )),
+                Err(error) if !claim_lost => {
+                    let message = if error.to_string().starts_with(claim::HEARTBEAT_OPEN_ERROR) {
+                        format!("{}: {error}", item.branch)
+                    } else {
+                        format!(
+                            "{}: could not settle and release merge claim: {error}",
+                            item.branch
+                        )
+                    };
+                    out.warnings.push(message);
+                }
                 Err(_) => {
                     if !out.warnings.iter().any(|warning| {
                         warning.starts_with(&item.branch)
