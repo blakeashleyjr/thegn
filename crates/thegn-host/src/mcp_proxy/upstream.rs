@@ -41,7 +41,46 @@ enum RpcFail {
     Transport(String),
     /// The upstream answered with a JSON-RPC error — it is alive (does not feed
     /// the breaker), but the call did not succeed.
-    Rpc(i32, String),
+    Rpc(i32, String, Option<Value>),
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn into_child(mut self) -> Result<Child, String> {
+        self.0
+            .take()
+            .ok_or_else(|| "upstream child unavailable after reader setup".to_string())
+    }
+}
+
+impl Drop for ChildGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reap an upstream when setup fails before Upstream owns it"
+    )]
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            if let Err(error) = child.kill() {
+                tracing::debug!(
+                    target: "thegn::mcp_proxy",
+                    %error,
+                    "could not kill upstream after setup failure"
+                );
+            }
+            if let Err(error) = child.wait() {
+                tracing::debug!(
+                    target: "thegn::mcp_proxy",
+                    %error,
+                    "could not reap upstream after setup failure"
+                );
+            }
+        }
+    }
 }
 
 /// A running upstream MCP server.
@@ -94,11 +133,18 @@ impl Upstream {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::inherit());
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| format!("spawn upstream `{name}` ({prog}): {e}"))?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let mut child = ChildGuard(Some(child));
+        let stdin = child
+            .child_mut()
+            .and_then(|child| child.stdin.take())
+            .ok_or("no stdin")?;
+        let stdout = child
+            .child_mut()
+            .and_then(|child| child.stdout.take())
+            .ok_or("no stdout")?;
 
         // Reader thread: one parsed JSON message per line onto the channel.
         let (tx, rx) = channel::<Value>();
@@ -125,7 +171,7 @@ impl Upstream {
 
         let mut up = Upstream {
             name: name.to_string(),
-            child,
+            child: child.into_child()?,
             stdin,
             rx,
             next_id: 0,
@@ -166,7 +212,7 @@ impl Upstream {
         )
         .map_err(|f| match f {
             RpcFail::Transport(e) => format!("`{}` initialize: {e}", self.name),
-            RpcFail::Rpc(c, m) => format!("`{}` initialize rejected ({c}): {m}", self.name),
+            RpcFail::Rpc(c, m, _) => format!("`{}` initialize rejected ({c}): {m}", self.name),
         })?;
         // MCP requires this notification after a successful initialize.
         self.notify("notifications/initialized", json!({}))?;
@@ -178,7 +224,7 @@ impl Upstream {
     pub fn refresh_tools(&mut self) -> Result<bool, String> {
         let list = self.rpc("tools/list", json!({})).map_err(|f| match f {
             RpcFail::Transport(e) => format!("`{}` tools/list: {e}", self.name),
-            RpcFail::Rpc(c, m) => format!("`{}` tools/list error ({c}): {m}", self.name),
+            RpcFail::Rpc(c, m, _) => format!("`{}` tools/list error ({c}): {m}", self.name),
         })?;
         let changed = list != self.tools;
         self.tools = list;
@@ -211,19 +257,20 @@ impl Upstream {
         tool: &str,
         args: &Value,
         now_ms: i64,
-    ) -> Result<Value, (i32, String)> {
+    ) -> Result<Value, (i32, String, Option<Value>)> {
         if !self.breaker.allow(now_ms) {
-            return Err(route::breaker_open_error(&self.name));
+            let (code, message) = route::breaker_open_error(&self.name);
+            return Err((code, message, None));
         }
         match self.rpc("tools/call", json!({ "name": tool, "arguments": args })) {
             Ok(result) => {
                 self.breaker.on_success();
                 Ok(result)
             }
-            Err(RpcFail::Rpc(code, msg)) => {
+            Err(RpcFail::Rpc(code, msg, data)) => {
                 // The upstream answered — alive, but the call errored. Forward it.
                 self.breaker.on_success();
-                Err((code, msg))
+                Err((code, msg, data))
             }
             Err(RpcFail::Transport(e)) => {
                 self.breaker.on_failure(now_ms);
@@ -246,6 +293,7 @@ impl Upstream {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.cancel_request(id);
                 return Err(RpcFail::Transport("timed out".into()));
             }
             match self.rx.recv_timeout(remaining) {
@@ -254,19 +302,14 @@ impl Upstream {
                     // / log lines / out-of-order ids the upstream may emit.
                     if msg.get("id") == Some(&json!(id)) {
                         if let Some(err) = msg.get("error") {
-                            let code =
-                                err.get("code").and_then(Value::as_i64).unwrap_or(-32000) as i32;
-                            let m = err
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("upstream error")
-                                .to_string();
-                            return Err(RpcFail::Rpc(code, m));
+                            let (code, message, data) = parse_rpc_error(err);
+                            return Err(RpcFail::Rpc(code, message, data));
                         }
                         return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    self.cancel_request(id);
                     return Err(RpcFail::Transport("timed out".into()));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -276,12 +319,140 @@ impl Upstream {
         }
     }
 
+    fn cancel_request(&mut self, id: u64) {
+        if let Err(error) = writeln!(self.stdin, "{}", cancellation_notification(id))
+            .and_then(|_| self.stdin.flush())
+        {
+            tracing::debug!(
+                target: "thegn::mcp_proxy",
+                request_id = id,
+                %error,
+                "upstream cancellation notification could not be sent"
+            );
+        }
+    }
+
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         writeln!(self.stdin, "{msg}")
             .and_then(|_| self.stdin.flush())
             .map_err(|e| e.to_string())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rpc_error;
+    #[cfg(unix)]
+    use super::{ChildGuard, RpcFail, Upstream};
+    use serde_json::{Value, json};
+    #[cfg(unix)]
+    use std::io::{BufRead, BufReader};
+    #[cfg(unix)]
+    use std::process::{Command, Stdio};
+    #[cfg(unix)]
+    use std::sync::mpsc::channel;
+    #[cfg(unix)]
+    use std::time::Duration;
+    #[cfg(unix)]
+    use thegn_core::mcp::proxy::breaker::{Breaker, BreakerConfig};
+
+    #[test]
+    #[cfg(unix)]
+    fn child_guard_kills_and_reaps_child_on_early_setup_return() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sleep command available for process cleanup test");
+        let pid = child.id();
+        drop(ChildGuard(Some(child)));
+        let pid = pid.to_string();
+        let status = Command::new("kill")
+            .args(["-0", pid.as_str()])
+            .status()
+            .expect("kill command available for process cleanup test");
+        assert!(!status.success(), "guard left child process {pid} alive");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn timed_out_rpc_sends_cancellation_notification_with_request_id() {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "IFS= read -r request; IFS= read -r cancellation; printf '%s\\n' \"$cancellation\"",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh command available for timeout cancellation test");
+        let stdin = child.stdin.take().expect("piped child stdin");
+        let stdout = child.stdout.take().expect("piped child stdout");
+        let (tx, rx) = channel();
+        let mut upstream = Upstream {
+            name: "test".into(),
+            child,
+            stdin,
+            rx,
+            next_id: 0,
+            breaker: Breaker::new(BreakerConfig::default()),
+            timeout: Duration::from_millis(50),
+            tools: json!({ "tools": [] }),
+            exposure: Vec::new(),
+            health_checked_at: None,
+        };
+
+        assert!(matches!(
+            upstream.rpc("tools/call", json!({})),
+            Err(RpcFail::Transport(message)) if message == "timed out"
+        ));
+        drop(tx);
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let message: Value = serde_json::from_str(line.trim()).unwrap();
+
+        assert_eq!(message["method"], "notifications/cancelled");
+        assert_eq!(message["params"]["requestId"], 1);
+    }
+
+    #[test]
+    fn upstream_error_code_and_data_are_preserved_safely() {
+        let err = json!({ "code": 42, "message": "denied", "data": { "reason": "policy" } });
+        assert_eq!(
+            parse_rpc_error(&err),
+            (42, "denied".into(), Some(err["data"].clone()))
+        );
+
+        let overflow = json!({ "code": 4_294_934_528_i64, "message": "overflow" });
+        assert_eq!(
+            parse_rpc_error(&overflow),
+            (-32000, "overflow".into(), None)
+        );
+    }
+}
+
+fn cancellation_notification(id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": id },
+    })
+}
+
+fn parse_rpc_error(err: &Value) -> (i32, String, Option<Value>) {
+    let code = err
+        .get("code")
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok())
+        .unwrap_or(-32000);
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream error")
+        .to_string();
+    (code, message, err.get("data").cloned())
 }
 
 impl Drop for Upstream {

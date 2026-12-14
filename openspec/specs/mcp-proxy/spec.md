@@ -30,6 +30,12 @@ logic, unit-tested without child processes.
 - **THEN** the proxy answers a JSON-RPC error and sends nothing to any
   upstream
 
+#### Scenario: Invalid and batched JSON-RPC input receives an error
+
+- **WHEN** the proxy receives a non-object JSON value or a batch array
+- **THEN** it replies with `-32600` Invalid Request and a null id instead of
+  silently dropping the input
+
 ### Requirement: Tool exposure is default-deny per upstream
 
 An upstream SHALL contribute nothing to the proxy until its
@@ -88,6 +94,13 @@ successful probe). While a breaker is open, calls to that upstream's tools
 MUST fail fast with an error naming the upstream, other upstreams MUST be
 unaffected, and the advertised tool table MUST NOT churn. Breaker transitions
 MUST be a pure, clock-injected state machine in `thegn-core`.
+
+An upstream JSON-RPC error's valid 32-bit code, message, and optional `data`
+MUST be forwarded without alteration. A code outside the signed 32-bit range
+MUST use the proxy's generic upstream error code. When a `tools/call` request
+times out, the proxy MUST send `notifications/cancelled` for that request id
+before reporting the transport failure. If upstream startup succeeds but
+reader setup fails, the proxy MUST kill and reap the child before returning.
 
 #### Scenario: One dead upstream leaves the rest serving
 

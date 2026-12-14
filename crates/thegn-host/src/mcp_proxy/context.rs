@@ -19,7 +19,9 @@ pub fn resolve_from_cwd() -> WorktreeContext {
 /// Resolve the worktree identity anchored at `cwd`.
 pub fn resolve(cwd: &Path) -> WorktreeContext {
     let toplevel_path = git_path(cwd, &["rev-parse", "--show-toplevel"]);
-    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD");
+    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .filter(|b| b != "HEAD")
+        .or_else(|| git(cwd, &["symbolic-ref", "--short", "HEAD"]));
     // The shared object store's parent is the primary checkout → the "repo".
     let common_path = git_path(
         cwd,
@@ -171,6 +173,17 @@ mod tests {
         assert!(partition_key(ProxyScope::Workspace, &context).is_err());
         // The placeholder fallback remains useful independently of partition identity.
         assert_eq!(context.repo_root.as_deref(), toplevel.to_str());
+    }
+
+    #[test]
+    fn unborn_branch_resolves_from_symbolic_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("fresh-repo");
+        init_repo(&repo);
+
+        let context = resolve(&repo);
+
+        assert_eq!(context.branch.as_deref(), Some("main"));
     }
 
     #[cfg(unix)]

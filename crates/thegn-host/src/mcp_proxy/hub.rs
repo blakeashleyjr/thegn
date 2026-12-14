@@ -233,6 +233,13 @@ impl Hub {
     /// Handle one JSON-RPC request, returning the response value — or `None` for
     /// a notification (no `id`), which gets no reply.
     pub fn handle(&mut self, req: &Value) -> Option<Value> {
+        if !req.is_object() {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request" },
+            }));
+        }
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         // Notifications (no id) get no response.
@@ -247,17 +254,15 @@ impl Hub {
             "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
             "prompts/list" => Ok(json!({ "prompts": [] })),
             "ping" => Ok(json!({})),
-            other => Err((-32601, format!("method not found: {other}"))),
+            other => Err((-32601, format!("method not found: {other}"), None)),
         };
         Some(match result {
             Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-            Err((code, msg)) => {
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
-            }
+            Err((code, msg, data)) => rpc_error_response(id, code, msg, data),
         })
     }
 
-    fn tools_call(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+    fn tools_call(&mut self, params: &Value) -> Result<Value, (i32, String, Option<Value>)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
             .get("arguments")
@@ -266,14 +271,18 @@ impl Hub {
         // Route is a table lookup — a filtered/unknown name never reaches an
         // upstream.
         let Some(tr) = self.aggregate.route(name).cloned() else {
-            return Err(route::unknown_tool_error(name));
+            let (code, message) = route::unknown_tool_error(name);
+            return Err((code, message, None));
         };
         let now = now_ms();
         let up = self
             .upstreams
             .iter_mut()
             .find(|u| u.name == tr.upstream)
-            .ok_or_else(|| route::breaker_open_error(&tr.upstream))?;
+            .ok_or_else(|| {
+                let (code, message) = route::breaker_open_error(&tr.upstream);
+                (code, message, None)
+            })?;
         up.call_tool(&tr.tool, &args, now)
     }
 
@@ -294,6 +303,14 @@ impl Hub {
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
+}
+
+fn rpc_error_response(id: Value, code: i32, message: String, data: Option<Value>) -> Value {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
 /// Where a hub's upstream env comes from.
@@ -394,7 +411,8 @@ pub fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnvSource, Hub, ServerSelection, effective_global_instances};
+    use super::{EnvSource, Hub, ServerSelection, effective_global_instances, rpc_error_response};
+    use serde_json::json;
     use std::collections::BTreeMap;
     use thegn_core::mcp::proxy::partition::WorktreeContext;
 
@@ -501,5 +519,34 @@ mod tests {
             Some("the daemon returned no env for this server")
         );
         assert_eq!(hub.tool_count(), 0);
+    }
+
+    #[test]
+    fn non_object_json_rpc_values_receive_invalid_request_reply() {
+        let mut hub = Hub::build(
+            &thegn_core::config::Config::default(),
+            &WorktreeContext::default(),
+        );
+
+        for request in [json!(5), json!([{"jsonrpc":"2.0","id":1,"method":"ping"}])] {
+            let reply = hub
+                .handle(&request)
+                .expect("invalid requests receive replies");
+            assert_eq!(reply["jsonrpc"], "2.0");
+            assert_eq!(reply["id"], serde_json::Value::Null);
+            assert_eq!(reply["error"]["code"], -32600);
+        }
+    }
+
+    #[test]
+    fn upstream_error_data_is_included_in_the_forwarded_reply() {
+        let data = json!({ "reason": "policy" });
+
+        let reply = rpc_error_response(json!(9), 42, "denied".into(), Some(data.clone()));
+
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["error"]["code"], 42);
+        assert_eq!(reply["error"]["message"], "denied");
+        assert_eq!(reply["error"]["data"], data);
     }
 }
