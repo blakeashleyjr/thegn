@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use thegn_svc::provider::{Provider, RemoteProvider, SpritesProvider};
+use thegn_svc::provider::{Provider, SpritesProvider};
 use thegn_svc::provider_conformance::{Fixture, suite};
 use thegn_svc::sprites::ledger::OwnerScope;
 use thegn_svc::vps::registry;
@@ -334,12 +334,25 @@ async fn sprites_passes_the_conformance_suite() {
                     && rule.get("action").and_then(serde_json::Value::as_str) == Some("deny")
             }))
         })),
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_delete_missing_is_ok",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "stopped_run_is_retried_once",
             "create_respects_cap",
             "stop_resume_round_trip"
@@ -531,6 +544,14 @@ async fn fly_passes_the_conformance_suite() {
         runs: None,
         unfinished_listing: None,
         egress_allows_all: None,
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -538,7 +559,12 @@ async fn fly_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -663,6 +689,14 @@ async fn vps_passes_the_conformance_suite() {
         refuse_runs_stopped: None,
         runs: None,
         egress_allows_all: None,
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -670,7 +704,12 @@ async fn vps_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -908,7 +947,12 @@ async fn machine0_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
