@@ -38,10 +38,15 @@ fn make_room<T>(cache: &mut HashMap<PathBuf, (T, Instant)>, path: &Path) {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn cache() -> &'static Mutex<HashMap<PathBuf, (Vec<BranchInfo>, Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Vec<BranchInfo>, Instant)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct BranchCache {
+    generation: u64,
+    entries: HashMap<PathBuf, (Vec<BranchInfo>, Instant)>,
+}
+
+fn cache() -> &'static Mutex<BranchCache> {
+    static CACHE: OnceLock<Mutex<BranchCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BranchCache::default()))
 }
 
 /// `(branch, worktree path)` for every worktree of a repo holding a branch
@@ -73,15 +78,39 @@ pub(crate) fn put_holders(repo_root: &Path, holders: Holders) {
 /// The cached branch list for `repo_root` plus its age, if present.
 pub(crate) fn get(repo_root: &Path) -> Option<(Vec<BranchInfo>, Duration)> {
     let map = cache().lock().unwrap();
-    map.get(repo_root)
+    map.entries
+        .get(repo_root)
         .map(|(branches, at)| (branches.clone(), at.elapsed()))
+}
+
+/// Generation captured before a branch-list fetch. Ref invalidation advances
+/// it, preventing an older in-flight fetch from repopulating the cache.
+pub(crate) fn generation() -> u64 {
+    cache().lock().unwrap().generation
 }
 
 /// Store a freshly-fetched branch list for `repo_root`.
 pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
     let mut map = cache().lock().unwrap();
-    make_room(&mut map, repo_root);
-    map.insert(repo_root.to_path_buf(), (branches, Instant::now()));
+    make_room(&mut map.entries, repo_root);
+    map.entries
+        .insert(repo_root.to_path_buf(), (branches, Instant::now()));
+}
+
+/// Store a branch list only if no ref invalidation occurred during its fetch.
+pub(crate) fn put_if_current(
+    repo_root: &Path,
+    branches: Vec<BranchInfo>,
+    generation: u64,
+) -> bool {
+    let mut map = cache().lock().unwrap();
+    if map.generation != generation {
+        return false;
+    }
+    make_room(&mut map.entries, repo_root);
+    map.entries
+        .insert(repo_root.to_path_buf(), (branches, Instant::now()));
+    true
 }
 
 /// Drop every cached list — the next hydration re-fetches for whatever repo is
@@ -90,7 +119,11 @@ pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
 /// `git` subprocess, which must never run on the loop, so we clear the whole
 /// (tiny, in-memory) map instead. Cheap — no I/O.
 pub(crate) fn invalidate_all() {
-    cache().lock().unwrap().clear();
+    {
+        let mut map = cache().lock().unwrap();
+        map.generation = map.generation.wrapping_add(1);
+        map.entries.clear();
+    }
     holders_cache().lock().unwrap().clear();
     // The memoised in-process HEAD reads share the same ref-move signal.
     crate::worktree_snapshot::invalidate_head_reads();
@@ -385,6 +418,16 @@ mod tests {
         assert_eq!(got, branches);
 
         invalidate_all();
+        assert!(get(&root).is_none());
+    }
+
+    #[test]
+    fn invalidation_rejects_a_branch_list_fetched_before_the_ref_move() {
+        let root = PathBuf::from("/tmp/thegn-branch-cache-inflight-test-repo");
+        let fetched_generation = generation();
+        invalidate_all();
+
+        assert!(!put_if_current(&root, Vec::new(), fetched_generation));
         assert!(get(&root).is_none());
     }
 }

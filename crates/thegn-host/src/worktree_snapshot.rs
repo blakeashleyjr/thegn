@@ -189,31 +189,60 @@ const HEAD_READ_CAP: usize = 4096;
 /// Path-keyed memo of local `current_branch` answers, including failures and
 /// detached/unborn results so a broken row does not re-read every tick.
 #[derive(Default)]
+struct HeadReadState {
+    map: HashMap<String, (BranchObservation, Instant)>,
+    next_prune_at: usize,
+}
+
+#[derive(Default)]
 pub(crate) struct HeadReadCache {
-    map: Mutex<HashMap<String, (BranchObservation, Instant)>>,
+    state: Mutex<HeadReadState>,
 }
 
 impl HeadReadCache {
     fn get(&self, path: &str, ttl: Duration) -> Option<BranchObservation> {
-        let map = self.map.lock().unwrap();
-        map.get(path)
+        let state = self.state.lock().unwrap();
+        state.map
+            .get(path)
             .filter(|(_, at)| at.elapsed() < ttl)
             .map(|(obs, _)| obs.clone())
     }
 
     fn put(&self, path: &str, obs: BranchObservation, ttl: Duration) {
-        let mut map = self.map.lock().unwrap();
-        if map.len() >= HEAD_READ_CAP {
-            map.clear();
-        } else if map.len() >= 64 {
-            // Amortised prune of expired entries, only once the map is non-tiny.
-            map.retain(|_, (_, at)| at.elapsed() < ttl);
+        let mut state = self.state.lock().unwrap();
+        if !state.map.contains_key(path)
+            && state.map.len() >= 64
+            && state.map.len() >= state.next_prune_at
+        {
+            // Prune at geometrically growing thresholds, not on every insert.
+            state.map.retain(|_, (_, at)| at.elapsed() < ttl);
+            if state.map.len() >= HEAD_READ_CAP {
+                // At the hard limit, remove the oldest half so subsequent
+                // inserts have room without clearing live observations.
+                let mut oldest: Vec<_> = state
+                    .map
+                    .iter()
+                    .map(|(key, (_, at))| (key.clone(), *at))
+                    .collect();
+                oldest.sort_unstable_by_key(|(_, at)| *at);
+                for (key, _) in oldest.into_iter().take(HEAD_READ_CAP / 2) {
+                    state.map.remove(&key);
+                }
+            }
+            state.next_prune_at = state
+                .map
+                .len()
+                .saturating_mul(2)
+                .max(64)
+                .min(HEAD_READ_CAP);
         }
-        map.insert(path.to_string(), (obs, Instant::now()));
+        state
+            .map
+            .insert(path.to_string(), (obs, Instant::now()));
     }
 
     pub(crate) fn clear(&self) {
-        self.map.lock().unwrap().clear();
+        self.state.lock().unwrap().map.clear();
     }
 }
 
@@ -587,6 +616,30 @@ mod tests {
         assert_eq!(reads.get(), 3);
     }
 
+    #[test]
+    fn head_read_cache_evicts_incrementally_without_clearing_live_rows() {
+        let memo = HeadReadCache::default();
+        let ttl = Duration::from_secs(60);
+        for index in 0..(HEAD_READ_CAP + 256) {
+            memo.put(
+                &format!("/repo/wt-{index}"),
+                BranchObservation::Branch(format!("branch-{index}")),
+                ttl,
+            );
+        }
+
+        let state = memo.state.lock().unwrap();
+        assert!(state.map.len() <= HEAD_READ_CAP);
+        assert!(
+            state.map.contains_key(&format!("/repo/wt-{}", HEAD_READ_CAP + 255)),
+            "the newest observation should survive capacity pressure"
+        );
+        assert!(
+            state.map.contains_key(&format!("/repo/wt-{}", HEAD_READ_CAP - 1)),
+            "crossing the old cap must not clear all live observations"
+        );
+    }
+
     fn provider_location() -> String {
         thegn_core::remote::GitLoc::provider_db_string(
             &["fly".into(), "ssh".into(), "--".into()],
@@ -617,6 +670,39 @@ mod tests {
             "-m",
             "initial",
         ]);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture: initialize an unborn repository off the event loop"
+    )]
+    fn init_unborn_checkout(dir: &Path) {
+        let status = thegn_core::util::git_cmd(dir)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+    }
+
+    #[test]
+    fn cheap_observation_does_not_publish_an_unborn_symbolic_head() {
+        let temp = tempfile::TempDir::new().unwrap();
+        init_unborn_checkout(temp.path());
+        let path = temp.path().to_str().unwrap();
+        let rows = [row(path, "main")];
+        let git = crate::git_handle::get();
+        let memo = HeadReadCache::default();
+
+        let observed = observe_rows_cheap_in(
+            &memo,
+            HEAD_READ_TTL,
+            &rows,
+            |_| None,
+            &*git,
+            |loc| git.current_branch(loc),
+        );
+
+        assert_eq!(observed[path], BranchObservation::Unavailable);
     }
 
     #[test]

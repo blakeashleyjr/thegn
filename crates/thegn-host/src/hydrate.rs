@@ -2814,6 +2814,7 @@ pub(crate) fn branch_list_load(
 fn apply_branch_refresh(
     root: Option<&Path>,
     need_fetch: bool,
+    fetch_generation: Option<u64>,
     fetched: Option<std::result::Result<Vec<thegn_core::gitrefs::BranchInfo>, String>>,
     cached: Option<Vec<thegn_core::gitrefs::BranchInfo>>,
 ) -> Vec<thegn_core::gitrefs::BranchInfo> {
@@ -2821,7 +2822,11 @@ fn apply_branch_refresh(
         match fetched {
             Some(Ok(branches)) => {
                 if let Some(root) = root {
-                    crate::branch_cache::put(root, branches.clone());
+                    if let Some(generation) = fetch_generation {
+                        crate::branch_cache::put_if_current(root, branches.clone(), generation);
+                    } else {
+                        crate::branch_cache::put(root, branches.clone());
+                    }
                     clear_branch_failure(root);
                 }
                 branches
@@ -3721,6 +3726,8 @@ fn build_panel_with_loc(
         crate::branch_cache::BRANCH_CACHE_TTL,
         failure_age,
     );
+    let branch_fetch_generation =
+        need_branch_fetch.then(crate::branch_cache::generation);
 
     // THE-718: `status`, `diff HEAD` (+ its entity summary) and the stash count
     // are a pure function of the worktree and its git dir. While a live diff
@@ -3947,6 +3954,7 @@ fn build_panel_with_loc(
     let branches_raw = apply_branch_refresh(
         repo_root.as_deref(),
         need_branch_fetch,
+        branch_fetch_generation,
         fetched_branches,
         cached_branches.map(|(branches, _)| branches),
     );

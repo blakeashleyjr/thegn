@@ -75,6 +75,27 @@ repositories.
 - **WHEN** a Git read fails for a cwd with Git metadata
 - **THEN** the affected panel data remains marked unavailable
 
+### Requirement: Worktree branch observations distinguish unborn HEADs
+
+Local Git-backed branch reads SHALL report no branch for an unborn HEAD, matching
+the CLI backend. Cheap hydration observations SHALL preserve that absence rather
+than presenting the symbolic unborn target as a checked-out branch. Branch-list
+cache writes SHALL be rejected when a ref invalidation occurred after the fetch
+began, and bounded HEAD-read caches SHALL retain live entries when they reach
+capacity.
+
+#### Scenario: Hydrate a repository before its first commit
+
+- **WHEN** a registered worktree has an unborn HEAD
+- **THEN** its branch observation is unavailable or unborn, never the symbolic
+  target as a verified branch
+
+#### Scenario: A ref moves during a branch-list fetch
+
+- **WHEN** ref invalidation occurs after a branch-list fetch starts and before
+  it completes
+- **THEN** the stale fetch result does not repopulate the shared branch cache
+
 ### Requirement: Key references do not displace panel content
 
 The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel

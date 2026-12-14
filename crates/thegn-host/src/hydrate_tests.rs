@@ -2482,15 +2482,20 @@ fn test_branch(name: &str) -> thegn_core::gitrefs::BranchInfo {
 #[test]
 fn failed_branch_fetch_preserves_cached_observation() {
     let good = vec![test_branch("main")];
-    let branches =
-        apply_branch_refresh(None, true, Some(Err("failure".into())), Some(good.clone()));
+    let branches = apply_branch_refresh(
+        None,
+        true,
+        None,
+        Some(Err("failure".into())),
+        Some(good.clone()),
+    );
     assert_eq!(branches, good);
 
-    let branches = apply_branch_refresh(None, true, Some(Err("failure".into())), None);
+    let branches = apply_branch_refresh(None, true, None, Some(Err("failure".into())), None);
     assert!(branches.is_empty(), "cold failure has no fabricated data");
 
     let fresh = vec![test_branch("feature")];
-    let branches = apply_branch_refresh(None, true, Some(Ok(fresh.clone())), None);
+    let branches = apply_branch_refresh(None, true, None, Some(Ok(fresh.clone())), None);
     assert_eq!(branches, fresh);
 }
 
@@ -2503,6 +2508,7 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     let branches = apply_branch_refresh(
         Some(root),
         true,
+        None,
         Some(Err("malformed branch row".into())),
         crate::branch_cache::get(root).map(|(branches, _)| branches),
     );
@@ -2512,7 +2518,13 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     assert_eq!(cached, good);
 
     let fresh = vec![test_branch("feature")];
-    let branches = apply_branch_refresh(Some(root), true, Some(Ok(fresh.clone())), None);
+    let branches = apply_branch_refresh(
+        Some(root),
+        true,
+        Some(crate::branch_cache::generation()),
+        Some(Ok(fresh.clone())),
+        None,
+    );
     assert_eq!(branches, fresh);
     assert!(branch_failure_age(root, std::time::Instant::now()).is_none());
     let (cached, _) = crate::branch_cache::get(root).expect("successful refresh updates cache");

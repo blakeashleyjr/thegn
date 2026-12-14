@@ -12,6 +12,16 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Zone assignment picker reports every omitted zone
+
+The zone assignment picker SHALL show the true number of zones omitted by its
+visible row cap, including zones beyond any hydration display limit.
+
+#### Scenario: The zone catalog contains more than sixty-four zones
+
+- **WHEN** the picker displays its capped zone list
+- **THEN** the `+N more` row counts every zone that is not displayed
+
 ### Requirement: HTTP session IDs stay within one URL path segment
 
 The typed HTTP control client SHALL percent-encode a session ID as one path
