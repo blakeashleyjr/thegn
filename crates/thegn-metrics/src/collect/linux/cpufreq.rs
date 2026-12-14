@@ -837,7 +837,8 @@ mod tests {
         assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(2_400_000));
 
         drop(_socket);
-        fs::write(dir.join("cpuinfo_avg_freq"), "2_100_000").unwrap();
+        fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
+        fs::write(dir.join("cpuinfo_avg_freq"), "2100000").unwrap();
         collector
             .sample(&crate::collect::TickCtx { tick: 5, now_ms: 5 }, &mut frame)
             .unwrap();
@@ -858,7 +859,7 @@ mod tests {
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(dir.join("cpuinfo_avg_freq")).unwrap();
-        fs::remove_file(dir.join("scaling_cur_freq")).unwrap();
+        assert!(!dir.join("scaling_cur_freq").exists());
 
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
         collector.discover(&Env::default());
