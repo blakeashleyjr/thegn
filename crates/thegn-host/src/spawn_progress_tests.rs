@@ -406,6 +406,35 @@ fn hub_set_targets_and_take_latest_round_trip() {
     hub.set_targets(&HashMap::from([(12, None)]));
 }
 
+#[test]
+fn sampler_does_not_publish_for_retired_or_replaced_targets() {
+    let mut targets = HashMap::from([(
+        11,
+        TargetSlot {
+            pid: Some(100),
+            latest: None,
+        },
+    )]);
+    let payload = Some(vec![sample(&["sleep", "1"], Instant::now())]);
+
+    // set_targets may remove a pane or replace its pid while procfs sampling
+    // runs outside the lock. A completed old sample must not recreate a slot
+    // or overwrite the new pid's payload.
+    targets.remove(&11);
+    publish_sampled(&mut targets, 11, 100, payload.clone());
+    assert!(!targets.contains_key(&11), "retired slots stay retired");
+
+    targets.insert(
+        11,
+        TargetSlot {
+            pid: Some(200),
+            latest: None,
+        },
+    );
+    publish_sampled(&mut targets, 11, 100, payload);
+    assert!(targets[&11].latest.is_none(), "old pid samples are discarded");
+}
+
 /// Poll until `cond` holds (fixed sleeps flake on loaded machines); panics
 /// with `what` after a generous deadline.
 fn wait_for(what: &str, cond: impl Fn() -> bool) {
