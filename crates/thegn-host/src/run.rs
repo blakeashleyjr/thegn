@@ -104,6 +104,16 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn retain_lsp_diagnostics_roots(
+    diagnostics: &mut crate::lsp::LspDiagnostics,
+    worktree_roots: impl IntoIterator<Item = PathBuf>,
+    active_root: &Path,
+) {
+    let mut keep: std::collections::HashSet<PathBuf> = worktree_roots.into_iter().collect();
+    keep.insert(active_root.to_path_buf());
+    diagnostics.retain_roots(|root| keep.contains(root));
+}
+
 fn fence_vanished_paths(
     session: &crate::session::Session,
     creating_tabs: &std::collections::HashSet<(String, usize)>,
@@ -13980,25 +13990,21 @@ async fn event_loop<T: Terminal>(
             // preserved task entries. First evict partitions whose worktree tab
             // is gone (closed/deleted) so the store doesn't grow for the life
             // of the process — a pure in-memory set check, no fs I/O.
-            lsp_diags.retain_roots(|root| {
-                session
-                    .worktrees
-                    .iter()
-                    .any(|g| std::path::Path::new(&g.path) == root)
-            });
-            // Retire language servers whose worktree is gone: frees their
-            // registry slots and negative cache, and tears the subprocesses
-            // down. Only when the root set changed, and off-loop — the
-            // supervisor's client map can be held by a spawn in progress.
-            // The active root is included even when it is the `current_dir()`
-            // fallback (no local worktree path), so its server is not churned.
+            let active_root = active_tab_path(&session);
             let mut live_roots: std::collections::HashSet<std::path::PathBuf> = session
                 .worktrees
                 .iter()
                 .filter(|g| !g.path.is_empty())
                 .map(|g| std::path::PathBuf::from(&g.path))
                 .collect();
-            live_roots.insert(active_tab_path(&session));
+            live_roots.insert(active_root.clone());
+            retain_lsp_diagnostics_roots(&mut lsp_diags, live_roots.iter().cloned(), &active_root);
+            // Retire language servers whose worktree is gone: frees their
+            // registry slots and negative cache, and tears the subprocesses
+            // down. Only when the root set changed, and off-loop — the
+            // supervisor's client map can be held by a spawn in progress.
+            // The active root is included even when it is the `current_dir()`
+            // fallback (no local worktree path), so its server is not churned.
             if live_roots != lsp_reconciled_roots {
                 lsp_reconciled_roots = live_roots.clone();
                 lsp_reconcile_epoch += 1;
@@ -15663,8 +15669,12 @@ async fn event_loop<T: Terminal>(
                         let require_containment = new_cfg.lsp.require_containment;
                         let lsp = lsp_supervisor.handle();
                         tokio::task::spawn_blocking(move || {
-                            let released = lsp.reconfigure(epoch, enabled, &servers);
-                            lsp.set_require_containment(epoch, require_containment);
+                            let released = lsp.reconfigure(
+                                epoch,
+                                enabled,
+                                require_containment,
+                                &servers,
+                            );
                             if released > 0 {
                                 tracing::debug!(
                                     target: "thegn::lsp",
@@ -32921,6 +32931,33 @@ fn drain_budget(
         crate::ingress_budget::LOOP_DEADLINE,
         input_pending,
     )
+}
+
+#[cfg(test)]
+mod lsp_root_retention_tests {
+    use super::retain_lsp_diagnostics_roots;
+    use crate::lsp::LspDiagnostics;
+    use std::path::{Path, PathBuf};
+    use thegn_svc::lsp::DiagnosticKey;
+
+    #[test]
+    fn hydration_retains_the_active_current_directory_fallback_root() {
+        let active = PathBuf::from("/active-fallback");
+        let mut diagnostics = LspDiagnostics::new();
+        diagnostics.mark_incomplete(
+            [DiagnosticKey {
+                root: active.clone(),
+                server_identity: "rust".into(),
+                generation: 1,
+                path: active.join("src/main.rs"),
+            }],
+            &active,
+        );
+
+        retain_lsp_diagnostics_roots(&mut diagnostics, [], &active);
+
+        assert!(diagnostics.active_loss(Path::new("/active-fallback")) > 0);
+    }
 }
 
 #[cfg(test)]

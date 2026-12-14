@@ -93,8 +93,9 @@ admitted FIFO per worktree root,
 with at most four in flight and sixteen queued. A request beyond those limits
 SHALL fail with `Overloaded`. The supervisor SHALL cap live and starting
 server processes at 64 host-wide, 32 per worktree root, and 16 per registry
-key across roots. A start refused by any instance cap SHALL fail promptly
-with a bounded error and SHALL NOT invoke the process starter. Closing or
+key across roots. Unavailable and failed negative-cache slots SHALL NOT
+consume these process caps. A start refused by any instance cap SHALL fail
+promptly with a bounded error and SHALL NOT invoke the process starter. Closing or
 evicting a slot SHALL release its instance capacity.
 Callers coalesced behind a start SHALL be released with not-available when
 that slot is closed, its root is retired, or its registry entry is reconfigured,
@@ -361,3 +362,18 @@ text SHALL occur only when projecting into string-based UI models.
 - **WHEN** a server returns a URI with an unsupported scheme, ambiguous
   authority, query, fragment, invalid escape, or encoded path separator
 - **THEN** the location is rejected instead of being treated as a path
+
+### Requirement: Lost diagnostics remain visibly incomplete until resynchronized
+
+When a diagnostic loss cannot be marked per document because the mark budget
+is exhausted, the host SHALL mark the stream wide and retain that loss until
+every stored document covered at escalation has received a complete
+publication, or the stream is retired. Complete publications for unrelated
+documents SHALL NOT clear the escalated loss.
+
+#### Scenario: An unrelated document completes after loss escalation
+
+- **WHEN** document-mark capacity is exhausted and another document in the
+  same stream receives a complete publication
+- **THEN** the escalated stream loss remains visible until all stored documents
+  covered by the escalation have completed publication
