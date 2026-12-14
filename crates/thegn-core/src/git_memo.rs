@@ -699,6 +699,9 @@ struct GitDiscoveryInput {
     content: Option<String>,
 }
 
+// Keep the explicit error match because the ignored-result ratchet rejects
+// `.ok()` here; this local allow reconciles that gate with Clippy's stylistic lint.
+#[allow(clippy::manual_ok_err)]
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
     let dot_git_meta = match std::fs::metadata(&dot_git) {

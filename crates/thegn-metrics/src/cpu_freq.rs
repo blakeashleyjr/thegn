@@ -111,6 +111,9 @@ fn online_cpu_ids(raw: &[u8]) -> Option<Vec<u32>> {
 impl CpuFreqProbe {
     /// Discover each CPU's preferred frequency file, in CPU index order. The
     /// set is rediscovered whenever `<root>/online` changes (CPU hotplug).
+    // Keep the explicit error match because the ignored-result ratchet rejects
+    // `.ok()` here; this local allow reconciles that gate with Clippy's stylistic lint.
+    #[allow(clippy::manual_ok_err)]
     pub(crate) fn discover(
         #[cfg(target_os = "linux")] root: &Path,
         #[cfg(not(target_os = "linux"))] _root: &Path,

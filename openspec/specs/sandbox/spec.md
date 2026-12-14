@@ -1566,6 +1566,12 @@ only `mise install` after revalidating the target identity and approval.
 - **WHEN** an operator approves the Thegn request and installs the toolchain
 - **THEN** Thegn invokes `mise install` without invoking `mise trust`
 
+#### Scenario: Remote trust refresh reports transport failures
+
+- **WHEN** `repo trust` cannot refresh a remote worktree's mise declaration
+- **THEN** the command reports the refresh failure instead of listing an empty
+  request set
+
 ### Requirement: Local and remote detection agree
 
 Local detection and the remote detection probe SHALL recognize the same
