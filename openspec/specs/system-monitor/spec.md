@@ -286,13 +286,20 @@ and offers a kill signal only as a distinct second confirmation, and surfaces
 signal failures (no such process, permission denied) rather than swallowing
 them. The signal action MUST be a TUI-only surface — it SHALL NOT be projected
 to the CLI, control API, MCP, or plugin surfaces, and therefore adds no
-capability-catalog row.
+capability-catalog row. Text fragments in process names, owner attribution,
+and worktree names SHALL be matched case-insensitively using Unicode lowercase;
+exact worktree-name matching SHALL use the same comparison.
 
 #### Scenario: Filtering the process list
 
 - **WHEN** the user presses `/` on the Processes tab and types a fragment
 - **THEN** only rows whose name, pid, or owner match remain, without a fresh
   enumeration pass
+
+#### Scenario: Unicode text filter matching
+
+- **WHEN** a process is named `Ärger` and the user filters for `ärger`
+- **THEN** the process remains in the filtered results
 
 #### Scenario: Killing a runaway build
 
