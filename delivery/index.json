@@ -3342,6 +3342,19 @@
       "summary": "Make SSH/mosh remote workspaces and client/server mode available on the stable channel; Kubernetes placement and direct iroh stay dev-only."
     },
     {
+      "change": "show-typed-branch-refs",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-787",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Show typed local, remote-tracking, and tag refs while preserving canonical identity and safe local actions.",
+      "delivered_at": "2026-12-11"
+    },
+    {
       "change": "sidebar-finished-pipelines-age-out",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

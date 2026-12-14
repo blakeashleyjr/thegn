@@ -169,6 +169,37 @@ pub struct Branch {
     pub is_head: bool,
 }
 
+/// The namespace a row in the Branches panel came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchRefKind {
+    Local,
+    RemoteTracking,
+    Tag,
+}
+
+impl BranchRefKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::RemoteTracking => "remote",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+/// A Git ref shown in the Branches panel. `full_ref` is the canonical refname
+/// (for example `refs/heads/main` or `refs/tags/main`), so equal short names
+/// in different namespaces remain distinct through selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    pub kind: BranchRefKind,
+    pub full_ref: String,
+    pub name: String,
+    pub sha: String,
+    pub date: i64,
+    pub subject: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeInfo {
     pub path: String,
@@ -401,6 +432,20 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn diff_files(&self, loc: &GitLoc, base: &str) -> Result<Vec<DiffEntry>>;
     fn branches(&self, loc: &GitLoc) -> Result<Vec<Branch>>;
     fn current_branch(&self, loc: &GitLoc) -> Result<String>;
+    /// The canonical symbolic HEAD ref, or `None` for detached / unborn HEAD.
+    fn current_branch_ref(&self, loc: &GitLoc) -> Result<Option<String>> {
+        let (exit, reference) = run_status(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
+        if exit == 1 {
+            return Ok(None);
+        }
+        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+        let reference = reference.trim().to_string();
+        anyhow::ensure!(
+            reference.starts_with("refs/heads/"),
+            "HEAD points outside refs/heads"
+        );
+        Ok(Some(reference))
+    }
     /// Commits the current branch is `(ahead, behind)` its upstream tracking
     /// branch. `None` when the branch has no configured upstream (or HEAD is
     /// detached) — the sidebar simply omits the ↑/↓ glyphs in that case.
@@ -642,16 +687,34 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         // NB: `for-each-ref` uses `%XX` for hex bytes, NOT `git log`'s `%xXX`
         // — `%x1f` would emit the literal text "%x1f". Pass a real 0x1f byte so
         // `parse_branches` finds its separators (see the round-trip test).
-        let out = run(
+        let out = run_text_strict(
             loc,
             &[
                 "for-each-ref",
                 "refs/heads",
                 "--sort=-committerdate",
-                "--format=%(HEAD)\u{1f}%(refname:short)\u{1f}%(upstream:short)\u{1f}%(upstream:track)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
+                "--format=%(HEAD)\u{1f}%(refname)\u{1f}%(upstream:short)\u{1f}%(upstream:track)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
             ],
         )?;
         thegn_core::gitrefs::parse_branches(&out)
+    }
+
+    /// All local branches, remote-tracking refs, and tags for the Branches
+    /// panel. Ref names stay fully qualified so overlapping short names are
+    /// unambiguous to readers and action dispatch.
+    fn branch_refs(&self, loc: &GitLoc) -> Result<Vec<BranchRef>> {
+        let out = run_text_strict(
+            loc,
+            &[
+                "for-each-ref",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+                "--sort=-committerdate",
+                "--format=%(refname)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
+            ],
+        )?;
+        parse_branch_refs(&out)
     }
 
     /// The stash as structured entries (empty on a stash-less repo). Routes
@@ -809,6 +872,56 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn unstage(&self, loc: &GitLoc, path: &str) -> Result<()> {
         run_w(loc, &[], &["reset", "-q", "HEAD", "--", path]).map(|_| ())
     }
+}
+
+fn parse_branch_refs(out: &str) -> Result<Vec<BranchRef>> {
+    thegn_core::gitrefs::check_git_output(
+        out,
+        thegn_core::gitrefs::MAX_GIT_OUTPUT_BYTES,
+        thegn_core::gitrefs::MAX_GIT_FIELD_BYTES,
+    )?;
+    anyhow::ensure!(
+        out.is_empty() || out.ends_with('\n'),
+        "malformed ref list: missing final newline"
+    );
+    out.split_terminator('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let malformed = || anyhow::anyhow!("malformed ref row {}", index + 1);
+            let mut fields = line.splitn(4, '\u{1f}');
+            let full_ref = fields.next().ok_or_else(malformed)?.to_string();
+            let (kind, prefix) = if full_ref.starts_with("refs/heads/") {
+                (BranchRefKind::Local, "refs/heads/")
+            } else if full_ref.starts_with("refs/remotes/") {
+                (BranchRefKind::RemoteTracking, "refs/remotes/")
+            } else if full_ref.starts_with("refs/tags/") {
+                (BranchRefKind::Tag, "refs/tags/")
+            } else {
+                anyhow::bail!("unsupported ref namespace on row {}", index + 1);
+            };
+            let name = full_ref
+                .strip_prefix(prefix)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(malformed)?
+                .to_string();
+            let sha = fields.next().ok_or_else(malformed)?.to_string();
+            anyhow::ensure!(
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "malformed ref object id on row {}",
+                index + 1
+            );
+            let date = fields.next().ok_or_else(malformed)?.parse::<i64>().unwrap_or(0);
+            let subject = fields.next().ok_or_else(malformed)?.to_string();
+            Ok(BranchRef {
+                kind,
+                full_ref,
+                name,
+                sha,
+                date,
+                subject,
+            })
+        })
+        .collect()
 }
 
 /// The permanent fallback: every op via the `git` CLI (through `GitLoc`, so it
@@ -5044,6 +5157,81 @@ mod tests {
             full.iter().find(|b| b.name == "main").unwrap().subject,
             "second"
         );
+    }
+
+    #[test]
+    fn branch_refs_keep_overlapping_branch_tag_and_remote_identities() {
+        let repo = testutil::TestRepo::new("branch-refs");
+        repo.commit_file("a.txt", "1", "first");
+        testutil::git_in(&repo.dir, &["branch", "release"]);
+        let release_tip = repo.head();
+        repo.commit_file("a.txt", "2", "second");
+        testutil::git_in(&repo.dir, &["tag", "-a", "release", "-m", "annotated", "HEAD"]);
+        testutil::git_in(
+            &repo.dir,
+            &["update-ref", "refs/remotes/origin/release", &release_tip],
+        );
+        testutil::git_in(&repo.dir, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        testutil::git_in(&repo.dir, &["config", "branch.release.remote", "origin"]);
+        testutil::git_in(
+            &repo.dir,
+            &["config", "branch.release.merge", "refs/heads/release"],
+        );
+
+        let refs = CliGit.branch_refs(&repo.loc()).unwrap();
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::Local
+                && reference.full_ref == "refs/heads/release"
+                && reference.name == "release"
+        }));
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::RemoteTracking
+                && reference.full_ref == "refs/remotes/origin/release"
+                && reference.name == "origin/release"
+        }));
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::Tag
+                && reference.full_ref == "refs/tags/release"
+                && reference.name == "release"
+                && reference.sha != release_tip
+        }));
+        let branches = CliGit.branches_full(&repo.loc()).unwrap();
+        let current = branches.iter().find(|branch| branch.name == "release").unwrap();
+        assert!(current.is_head);
+        assert_eq!(current.upstream.as_deref(), Some("origin/release"));
+        assert_eq!(
+            CliGit.current_branch_ref(&repo.loc()).unwrap().as_deref(),
+            Some("refs/heads/release")
+        );
+    }
+
+    #[test]
+    fn branch_ref_parser_rejects_oversized_fields_before_building_rows() {
+        let oversized = format!("refs/heads/{}\u{1f}{}\u{1f}0\u{1f}subject\n", "x".repeat(
+            thegn_core::gitrefs::MAX_GIT_FIELD_BYTES
+        ), "a".repeat(40));
+        assert!(parse_branch_refs(&oversized).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_refs_reject_invalid_utf8_even_when_replacement_character_ref_exists() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let repo = testutil::TestRepo::new("branch-refs-invalid-utf8");
+        repo.commit_file("a.txt", "1", "first");
+        testutil::git_in(&repo.dir, &["branch", "release�"]);
+        let invalid_ref = std::ffi::OsString::from_vec(b"refs/heads/release\xff".to_vec());
+        let output = thegn_core::util::git_cmd(&repo.dir)
+            .arg("update-ref")
+            .arg(invalid_ref)
+            .arg(repo.head())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let error = CliGit.branch_refs(&repo.loc()).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"));
     }
 
     #[test]

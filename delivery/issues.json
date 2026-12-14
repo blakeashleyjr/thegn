@@ -569,6 +569,13 @@
       "no_spec_rationale": "Phase 1 (classify, approve, plan) archived as add-pipeline-supervisor-policy. Phases 2-4 of the supervisor policy layer are still open and have no proposal yet."
     },
     {
+      "issue": "THE-787",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "show-typed-branch-refs"
+      ]
+    },
+    {
       "issue": "THE-801",
       "project": "Client API & Remote Access",
       "changes": [

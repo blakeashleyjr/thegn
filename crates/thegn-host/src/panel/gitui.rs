@@ -487,6 +487,9 @@ pub(crate) fn branch_pull_op(
     row: Option<&crate::panel::BranchRow>,
 ) -> Option<crate::gitmut::GitOp> {
     let row = row?;
+    if row.kind != thegn_svc::git::BranchRefKind::Local {
+        return None;
+    }
     Some(if row.is_head {
         crate::gitmut::GitOp::Pull
     } else {
@@ -505,6 +508,9 @@ pub(crate) fn branch_push_op(
     force: thegn_svc::git::ForceMode,
 ) -> Option<crate::gitmut::GitOp> {
     let row = row?;
+    if row.kind != thegn_svc::git::BranchRefKind::Local {
+        return None;
+    }
     if !row.is_head && force != thegn_svc::git::ForceMode::None {
         return None;
     }
@@ -1312,7 +1318,12 @@ pub fn list_labels(view: GitView, data: &crate::panel::PanelData) -> Option<Vec<
                 .map(|c| format!("{} {}", c.short, c.subject))
                 .collect(),
         ),
-        GitView::Branches => Some(data.branches.iter().map(|b| b.name.clone()).collect()),
+        GitView::Branches => Some(
+            data.branches
+                .iter()
+                .map(|b| format!("{} {}", b.kind.label(), b.name))
+                .collect(),
+        ),
         GitView::Stash => Some(data.stashes.iter().map(|s| s.message.clone()).collect()),
         _ => None,
     }
@@ -3291,6 +3302,8 @@ mod tests {
 
     fn branch_row(name: &str, is_head: bool) -> crate::panel::BranchRow {
         crate::panel::BranchRow {
+            kind: thegn_svc::git::BranchRefKind::Local,
+            full_ref: format!("refs/heads/{name}"),
             name: name.into(),
             is_head,
             held_by: Vec::new(),
@@ -3348,6 +3361,26 @@ mod tests {
     fn branch_shortcuts_have_no_operation_without_a_branch_row() {
         assert!(branch_pull_op(None).is_none());
         assert!(branch_push_op(None, thegn_svc::git::ForceMode::None).is_none());
+    }
+
+    #[test]
+    fn branch_shortcuts_reject_remote_and_tag_rows() {
+        for kind in [
+            thegn_svc::git::BranchRefKind::RemoteTracking,
+            thegn_svc::git::BranchRefKind::Tag,
+        ] {
+            let mut row = branch_row("same-name", false);
+            row.kind = kind;
+            row.full_ref = match kind {
+                thegn_svc::git::BranchRefKind::RemoteTracking => {
+                    "refs/remotes/origin/same-name".into()
+                }
+                thegn_svc::git::BranchRefKind::Tag => "refs/tags/same-name".into(),
+                thegn_svc::git::BranchRefKind::Local => unreachable!(),
+            };
+            assert!(branch_pull_op(Some(&row)).is_none());
+            assert!(branch_push_op(Some(&row), thegn_svc::git::ForceMode::None).is_none());
+        }
     }
 
     #[test]
