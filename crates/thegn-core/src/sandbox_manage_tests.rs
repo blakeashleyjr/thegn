@@ -486,14 +486,15 @@ fn plan_gc_without_owner_listing_removes_nothing() {
 }
 
 #[test]
-fn plan_gc_remove_is_subset_of_full_listing() {
+fn plan_gc_quarantines_legacy_names_for_explicit_migration() {
     let active = Vec::new();
     let all = vec!["thegn-present".to_string()];
     let mine = vec!["thegn-present".to_string(), "thegn-absent".to_string()];
 
     let plan = plan_gc(&active, &all, Some(&mine), Some(&mine));
 
-    assert_eq!(plan.remove, vec!["thegn-present"]);
+    assert!(plan.remove.is_empty());
+    assert_eq!(plan.unverified, vec!["thegn-present"]);
 }
 
 #[test]
@@ -608,7 +609,7 @@ fn suffix_like_live_main_container_is_never_removed() {
 }
 
 #[test]
-fn dead_labelled_container_is_removed_and_legacy_keeps_the_name_rule() {
+fn dead_labelled_container_is_removed_and_legacy_is_quarantined() {
     let plan = GcPlan {
         remove: vec!["thegn-dead".into(), "thegn-legacy".into()],
         unverified: Vec::new(),
@@ -621,8 +622,8 @@ fn dead_labelled_container_is_removed_and_legacy_keeps_the_name_rule() {
         }
     });
 
-    assert_eq!(refined.remove, vec!["thegn-dead", "thegn-legacy"]);
-    assert!(refined.unverified.is_empty());
+    assert_eq!(refined.remove, vec!["thegn-dead"]);
+    assert_eq!(refined.unverified, vec!["thegn-legacy"]);
 }
 
 #[test]

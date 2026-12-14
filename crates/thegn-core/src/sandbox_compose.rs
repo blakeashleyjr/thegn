@@ -56,13 +56,14 @@ pub(crate) fn down_argv_for(
     Some(argv)
 }
 
-/// Compose projects use a path-specific suffix while ordinary OCI container
-/// names retain their historic slug-only form.
+/// Compose projects add a path-specific suffix to the already path-bound OCI
+/// name so service resources remain distinct from containers in other worktrees.
 pub(crate) fn hashed_project_name(name: &str, worktree: &Path) -> String {
-    format!(
-        "{name}-{}",
-        crate::util::short_hash(&worktree.to_string_lossy(), 6)
-    )
+    let suffix = worktree.to_str().map_or_else(
+        || crate::sandbox::worktree_name_token_for_path(worktree),
+        |worktree| crate::util::short_hash(worktree, 6),
+    );
+    format!("{name}-{suffix}")
 }
 
 fn adoption_record_path(state_home: &Path, name: &str, worktree: &Path) -> PathBuf {
@@ -202,7 +203,7 @@ fn probe_project(state_home: &Path, spec: &SandboxSpec, target: &ComposeTarget) 
 
 #[cfg(test)]
 pub(crate) fn teardown_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
-    let name = crate::sandbox::container_name(&worktree.to_string_lossy());
+    let name = crate::sandbox::container_name_for_path(worktree);
     let mut projects = teardown_projects_for(state_home, &name, &[worktree]);
     for project in registered_projects_in(state_home, worktree) {
         if !projects.contains(&project) {
@@ -984,6 +985,15 @@ pub(crate) fn owner_label_override_with_policy(
     owner: &str,
     policy: Option<&str>,
 ) -> Option<String> {
+    owner_label_override_for_worktree(services, owner, policy, None)
+}
+
+fn owner_label_override_for_worktree(
+    services: &[String],
+    owner: &str,
+    policy: Option<&str>,
+    worktree: Option<&Path>,
+) -> Option<String> {
     let (managed_key, managed_value) = OWNED_LABEL.split_once('=')?;
     let mut labelled = serde_json::Map::new();
     let mut services: Vec<_> = services
@@ -1014,6 +1024,18 @@ pub(crate) fn owner_label_override_with_policy(
                 serde_json::Value::String(policy.into()),
             );
         }
+        if let Some(worktree) = worktree {
+            labels.insert(
+                crate::sandbox_manage::WORKTREE_LABEL_KEY.into(),
+                serde_json::Value::String(crate::sandbox_manage::worktree_label_value(
+                    worktree.as_os_str().as_encoded_bytes(),
+                )),
+            );
+            labels.insert(
+                crate::sandbox_manage::ROLE_LABEL_KEY.into(),
+                serde_json::Value::String(crate::sandbox_manage::MAIN_ROLE.into()),
+            );
+        }
         labelled.insert(service, serde_json::json!({"labels": labels}));
     }
     (!labelled.is_empty()).then(|| serde_json::json!({"services": labelled}).to_string())
@@ -1030,7 +1052,7 @@ fn labelled_compose(
     existing: Option<PathBuf>,
     write: impl FnOnce(&str) -> std::io::Result<PathBuf>,
 ) -> ComposeSpec {
-    labelled_compose_with_policy(compose, services_stdout, owner, existing, None, write)
+    labelled_compose_with_policy(compose, services_stdout, owner, existing, None, None, write)
 }
 
 fn labelled_compose_with_policy(
@@ -1039,6 +1061,7 @@ fn labelled_compose_with_policy(
     owner: &str,
     existing: Option<PathBuf>,
     policy: Option<&str>,
+    worktree: Option<&Path>,
     write: impl FnOnce(&str) -> std::io::Result<PathBuf>,
 ) -> ComposeSpec {
     let with_existing = || {
@@ -1059,7 +1082,7 @@ fn labelled_compose_with_policy(
         .filter(|service| !service.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let Some(body) = owner_label_override_with_policy(&services, owner, policy) else {
+    let Some(body) = owner_label_override_for_worktree(&services, owner, policy, worktree) else {
         return with_existing();
     };
     match write(&body) {
@@ -1147,9 +1170,9 @@ pub(crate) fn sweep_stale_adoption_records_in(
         }
     };
 
-    let live_slugs = live_worktrees
+    let live_worktree_tokens = live_worktrees
         .iter()
-        .map(|worktree| crate::util::slugify(worktree))
+        .map(|worktree| crate::sandbox::worktree_name_token_for_path(Path::new(worktree)))
         .collect::<Vec<_>>();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1197,7 +1220,7 @@ pub(crate) fn sweep_stale_adoption_records_in(
         };
         let body = body.trim();
         if !body.starts_with(crate::sandbox::CONTAINER_PREFIX)
-            || !adoption_record_is_stale(body, &live_slugs)
+            || !adoption_record_is_stale(body, &live_worktree_tokens)
         {
             continue;
         }
@@ -1211,8 +1234,24 @@ pub(crate) fn sweep_stale_adoption_records_in(
     removed
 }
 
-fn adoption_record_is_stale(body: &str, live_slugs: &[String]) -> bool {
-    !live_slugs.iter().any(|slug| body.ends_with(slug))
+fn adoption_record_is_stale(body: &str, live_worktree_tokens: &[String]) -> bool {
+    if !body.starts_with(&format!("{}v2-", crate::sandbox::CONTAINER_PREFIX)) {
+        return false;
+    }
+    let mut parts = body.rsplit('-');
+    let Some(final_digest) = parts.next() else {
+        return false;
+    };
+    let live = match final_digest.len() {
+        32 => live_worktree_tokens
+            .iter()
+            .any(|token| final_digest.starts_with(token)),
+        28 => parts
+            .next()
+            .is_some_and(|token| live_worktree_tokens.iter().any(|live| live == token)),
+        _ => return false,
+    };
+    !live
 }
 
 fn remote_environment_policy_refusal(blocked_env: &[String]) -> Option<String> {
@@ -2203,6 +2242,7 @@ pub(crate) fn up_and_verify(
             &owner_identity(),
             existing,
             Some(&policy),
+            Some(&spec.worktree),
             |body| {
                 let directory = crate::fsperm::ensure_private_dir_beneath(
                     &state_home,
@@ -2613,6 +2653,45 @@ mod tests {
         assert!(parsed["services"].get("bad/name").is_none());
         assert_eq!(owner_label_override(&["bad/name".into()], "owner"), None);
         assert_eq!(owner_label_override(&[], "owner"), None);
+    }
+
+    #[test]
+    fn compose_service_labels_bind_worktree_and_main_role() {
+        let path = Path::new("/repo/live");
+        let body = owner_label_override_for_worktree(
+            &["web".into()],
+            "owner",
+            Some("policy-v1"),
+            Some(path),
+        )
+        .expect("valid service label override");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+        let labels = &parsed["services"]["web"]["labels"];
+        let worktree_label = crate::sandbox_manage::worktree_label_value(
+            path.as_os_str().as_encoded_bytes(),
+        );
+        assert_eq!(
+            labels[crate::sandbox_manage::WORKTREE_LABEL_KEY].as_str(),
+            Some(worktree_label.as_str())
+        );
+        assert_eq!(
+            labels[crate::sandbox_manage::ROLE_LABEL_KEY].as_str(),
+            Some(crate::sandbox_manage::MAIN_ROLE)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_project_locator_preserves_non_utf8_worktree_identity() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let first = PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xff".to_vec()));
+        let second = PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xfe".to_vec()));
+        let name = "thegn-v2-repo-0123456789abcdef0123456789abcdef";
+        assert_ne!(
+            hashed_project_name(name, &first),
+            hashed_project_name(name, &second)
+        );
     }
 
     #[test]
@@ -3103,15 +3182,21 @@ mod tests {
 
     #[test]
     fn adoption_record_is_stale_table() {
-        let live_slugs = vec!["live-wt".to_string(), "profile-live-wt".to_string()];
+        let live_tokens = vec![
+            crate::sandbox::worktree_name_token_for_path(Path::new("/live/wt")),
+            crate::sandbox::worktree_name_token_for_path(Path::new("/other/wt")),
+        ];
+        let live_default = crate::sandbox::container_name("/live/wt");
+        let live_profile = crate::sandbox::container_name_with_profile("/other/wt", Some("work"));
+        let gone = crate::sandbox::container_name("/gone/wt");
         for (body, expected) in [
-            ("thegn-gone", true),
-            ("thegn-live-wt", false),
-            ("thegn-profile-live-wt", false),
-            ("thegn-live-wt-extra", true),
+            ("thegn-legacy-live", false),
+            (gone.as_str(), true),
+            (live_default.as_str(), false),
+            (live_profile.as_str(), false),
         ] {
             assert_eq!(
-                adoption_record_is_stale(body, &live_slugs),
+                adoption_record_is_stale(body, &live_tokens),
                 expected,
                 "{body}"
             );

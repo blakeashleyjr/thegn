@@ -867,7 +867,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         warnings.push(format!("{env_name} not configured; running on the host"));
         degraded_from_provider = true;
     }
-    let base_cname = sandbox::container_name_for_config_profile(worktree, &cfg.profile);
+    let base_cname = sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(worktree),
+        Some(cfg.profile.trim()),
+    );
     let hardening = sb.profile;
     let cname = base_cname;
     if let Some(refusal) = static_tunnel_refusal(
@@ -2004,10 +2007,12 @@ pub(crate) fn deregister_vpn(path: &str) {
     if !sb.vpn.is_enabled() {
         return;
     }
-    // Profile-aware: the sidecar was created from the container's REAL name
-    // (`thegn-{profile}-{slug}` under a profile), so a plain-name teardown
-    // missed it entirely.
-    let name = sandbox::container_name_with_profile(path, Some(&thegn_core::profile::name()));
+    // Profile-aware: the sidecar was created from the same profile-scoped
+    // locator as the container, so teardown must resolve that locator too.
+    let name = sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(path),
+        Some(&thegn_core::profile::name()),
+    );
     let Some(vpn) = sandbox::build_vpn_spec(&sb.vpn, &name, sb.profile) else {
         return;
     };

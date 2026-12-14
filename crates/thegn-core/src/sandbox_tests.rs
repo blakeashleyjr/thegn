@@ -476,6 +476,14 @@ fn build_vpn_spec_hostname_defaults_to_name_then_overrides() {
     // Default: container name.
     let spec = build_vpn_spec(
         &vpn_cfg(VpnProviderKind::Tailscale),
+        &format!("thegn-{}", "x".repeat(160)),
+        SandboxProfile::Hardened,
+    )
+    .unwrap();
+    assert!(spec.hostname.len() <= 63);
+
+    let spec = build_vpn_spec(
+        &vpn_cfg(VpnProviderKind::Tailscale),
         "thegn-repo-feat",
         SandboxProfile::Hardened,
     )
@@ -487,6 +495,10 @@ fn build_vpn_spec_hostname_defaults_to_name_then_overrides() {
     cfg.tailscale.hostname = "custom-node".into();
     let spec = build_vpn_spec(&cfg, "thegn-repo-feat", SandboxProfile::Hardened).unwrap();
     assert_eq!(spec.hostname, "custom-node");
+
+    cfg.tailscale.hostname = "custom-".to_string() + &"node".repeat(40);
+    let spec = build_vpn_spec(&cfg, "thegn-repo-feat", SandboxProfile::Hardened).unwrap();
+    assert!(spec.hostname.len() <= 63);
 }
 
 #[test]
@@ -1391,10 +1403,10 @@ fn foreign_or_unknown_owner_refuses_and_keeps_the_container() {
 }
 
 #[test]
-fn slug_colliding_worktrees_get_a_foreign_verdict() {
+fn container_names_separate_slug_aliases_and_profiles() {
     let first = "/w/feat-a";
     let second = "/w/feat_a";
-    assert_eq!(container_name(first), container_name(second));
+    assert_ne!(container_name(first), container_name(second));
     let first_label = crate::sandbox_manage::worktree_label_value(first.as_bytes());
     let second_label = crate::sandbox_manage::worktree_label_value(second.as_bytes());
     assert_ne!(first_label, second_label);
@@ -1404,6 +1416,75 @@ fn slug_colliding_worktrees_get_a_foreign_verdict() {
             first.as_bytes()
         ))
     );
+    assert_ne!(
+        container_name_with_profile("/c", Some("a-b")),
+        container_name_with_profile("/b-c", Some("a")),
+        "profile/worktree delimiter aliases must not share a name"
+    );
+    for (left, right) in [
+        ("/repo/a/b", "/repo/a-b"),
+        ("/repo/a-b", "/repo/a_b"),
+        ("/repo/a_b", "/repo/A_B"),
+        ("/repo/café", "/repo/cafe\u{301}"),
+    ] {
+        assert_ne!(container_name(left), container_name(right));
+    }
+    assert!(container_name("").len() <= 63);
+    assert!(container_name(&format!("/repo/{}", "x".repeat(4096))).len() <= 63);
+    for profile in [
+        None,
+        Some("default"),
+        Some("sealed"),
+        Some("a-very-long-profile-name"),
+    ] {
+        let name = container_name_with_profile(&format!("/repo/{}", "x".repeat(4096)), profile);
+        assert!(name.len() <= 63, "profile {profile:?} generated {name:?}");
+        assert!(crate::sandbox::agent_container_name(&name).len() <= 63);
+        assert!(crate::sandbox::vpn_sidecar_name(&name).len() <= 63);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn container_name_for_path_preserves_non_utf8_identity() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let first = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xff".to_vec()));
+    let second = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xfe".to_vec()));
+    assert_ne!(
+        crate::sandbox::container_name_for_path(&first),
+        crate::sandbox::container_name_for_path(&second)
+    );
+    assert_ne!(
+        crate::sandbox::container_name_for_path_with_profile(&first, Some("sealed")),
+        crate::sandbox::container_name_for_path_with_profile(&second, Some("sealed"))
+    );
+}
+
+#[test]
+fn hashed_names_do_not_alias_companion_suffix_worktrees() {
+    let worktree = "/repo/alpha";
+    for suffix in [
+        crate::sandbox::AGENT_CONTAINER_SUFFIX,
+        crate::sandbox::VPN_SIDECAR_SUFFIX,
+    ] {
+        let suffixed = format!("{worktree}{suffix}");
+        assert_ne!(
+            container_name(worktree),
+            container_name(&suffixed),
+            "a worktree ending in {suffix} must have a distinct main-container name"
+        );
+        let companion = if suffix == crate::sandbox::AGENT_CONTAINER_SUFFIX {
+            crate::sandbox::agent_container_name(&container_name(worktree))
+        } else {
+            crate::sandbox::vpn_sidecar_name(&container_name(worktree))
+        };
+        assert_ne!(
+            container_name(&suffixed),
+            companion,
+            "a suffix-like main locator must not alias the other worktree's companion"
+        );
+    }
 }
 
 #[test]
@@ -3788,16 +3869,17 @@ fn remote_enter_argv_wraps_with_ssh() {
     );
 }
 
-// Per-profile container naming (G1).
+// Per-profile container naming.
 #[test]
-fn container_name_with_profile_adds_slug() {
+fn container_name_with_profile_uses_a_bounded_profile_locator() {
     let default = container_name_with_profile("/wt/feat", None);
     let explicit_default = container_name_with_profile("/wt/feat", Some("default"));
     let named = container_name_with_profile("/wt/feat", Some("work"));
     assert_eq!(default, container_name("/wt/feat"));
     assert_eq!(explicit_default, container_name("/wt/feat"));
     assert!(named.starts_with(CONTAINER_PREFIX));
-    assert!(named.contains("work"));
+    assert!(named.contains("-wo-"));
+    assert!(named.len() <= 63);
     assert!(named != default);
 }
 
@@ -3967,8 +4049,7 @@ fn agent_container_name_roundtrips_and_is_not_orphan() {
 
 #[test]
 fn identify_orphans_spares_vpn_sidecar_and_profile_containers_of_live_worktrees() {
-    // Regression: a live worktree launched with a non-default profile
-    // (`thegn-{profile}-{slug}`) or a VPN sidecar (`-tgvpn`) must never be
+    // Regression: a live worktree launched with a non-default profile or a VPN sidecar must never be
     // reaped by run_gc. The old exact-name allow-list only knew the plain and
     // `-tgagent` forms and force-removed these live containers.
     let active = vec!["/wt/feat".to_string()];
@@ -4000,7 +4081,7 @@ fn identify_orphans_spares_vpn_sidecar_and_profile_containers_of_live_worktrees(
 }
 
 #[test]
-fn identify_orphans_keeps_a_live_worktree_whose_slug_ends_in_a_companion_suffix() {
+fn identify_orphans_keeps_v2_worktrees_whose_paths_end_in_companion_suffixes() {
     let active = vec!["/wt/feat-tgvpn".to_string(), "/wt/fix-tgagent".to_string()];
     let feat = container_name("/wt/feat-tgvpn");
     let containers = vec![
@@ -4019,10 +4100,10 @@ fn identify_orphans_keeps_a_live_worktree_whose_slug_ends_in_a_companion_suffix(
 
 #[test]
 fn identify_orphans_overkeeps_a_main_container_that_aliases_a_companion() {
-    // Positive control: this name is already kept at the base as the live
-    // worktree's VPN companion; the raw-name pass preserves that decision.
+    // Preserve the ambiguous pre-v2 locator for explicit migration; it can be
+    // either this live worktree's companion or another worktree's main name.
     let active = vec!["/wt/feat".to_string()];
-    let containers = vec![container_name("/wt/feat-tgvpn")];
+    let containers = vec!["thegn-wt-feat-tgvpn".to_string()];
 
     assert!(identify_orphans(&active, &containers).is_empty());
 }
