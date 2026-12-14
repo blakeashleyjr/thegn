@@ -150,14 +150,30 @@ fn stat_ppid(pid: u32) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Parse `/proc/<pid>/cmdline` (NUL-separated argv) into a `Vec`, dropping empty
-/// trailing entries. `None` when unreadable or empty (e.g. a kernel thread).
+/// Parse `/proc/<pid>/cmdline` (NUL-separated argv), preserving empty arguments.
+/// `None` when unreadable or empty (e.g. a kernel thread).
 #[cfg(target_os = "linux")]
 pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let argv: Vec<String> = raw
+    parse_proc_cmdline(&raw)
+}
+
+/// Decode Linux's NUL-terminated argv, consuming only its final terminator.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_cmdline(raw: &[u8]) -> Option<Vec<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let args = if raw.last() == Some(&0) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    if args.is_empty() {
+        return None;
+    }
+    let argv: Vec<String> = args
         .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
     (!argv.is_empty()).then_some(argv)
@@ -245,16 +261,28 @@ pub(crate) fn descendants_under(pid: u32) -> Option<Vec<ProcSample>> {
         let Some(ticks) = stat_starttime(pid) else {
             continue;
         };
-        let age_secs = uptime - ticks as f64 / ticks_per_sec;
-        if age_secs < 0.0 {
-            continue;
-        }
-        let Some(started) = now.checked_sub(std::time::Duration::from_secs_f64(age_secs)) else {
+        let Some(started) = started_at(now, uptime, ticks, ticks_per_sec) else {
             continue;
         };
         out.push(ProcSample { argv, started });
     }
     Some(out)
+}
+
+/// When a process with `starttime` `ticks` started, given the current
+/// `/proc/uptime` reading. `None` for an age that is negative or not finite
+/// (a broken or faked `/proc/uptime` can read NaN or infinity, and
+/// `Duration::from_secs_f64` panics on those) or that predates `now`'s epoch.
+#[cfg(any(target_os = "linux", test))]
+fn started_at(
+    now: std::time::Instant,
+    uptime: f64,
+    ticks: u64,
+    ticks_per_sec: f64,
+) -> Option<std::time::Instant> {
+    let age_secs = uptime - ticks as f64 / ticks_per_sec;
+    let age = std::time::Duration::try_from_secs_f64(age_secs).ok()?;
+    now.checked_sub(age)
 }
 
 /// `starttime` (field 22 of `/proc/<pid>/stat`, ticks since boot), parsed
@@ -491,7 +519,6 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
         .collect();
     // A truncated blob can yield fewer entries than argc promised; take what is
     // there rather than dropping the whole answer.
-    let argv: Vec<String> = argv.into_iter().filter(|s| !s.is_empty()).collect();
     (!argv.is_empty()).then_some(argv)
 }
 
@@ -656,6 +683,33 @@ mod tests {
         let argv = parse_procargs2(&b).expect("argv");
         assert_eq!(argv, vec!["sh".to_string()]);
         assert!(!argv.iter().any(|a| a.contains("SECRET")));
+    }
+
+    /// Regression (THE-3494): proc capture must retain empty argv fields all
+    /// the way through the shell-ready relaunch command.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_cmdline_preserves_empty_arguments_for_relaunch() {
+        let argv = parse_proc_cmdline(b"rg\0\0two words\0\0").expect("argv");
+        let command = crate::session::PaneCmd { argv, cwd: None };
+        assert_eq!(command.display(), "rg '' 'two words' ''");
+    }
+
+    /// macOS limits argv parsing by argc, so empty argv entries survive while
+    /// environment strings after that count remain excluded.
+    #[test]
+    fn procargs2_preserves_empty_arguments_for_relaunch() {
+        let b = blob(
+            4,
+            "/usr/bin/rg",
+            0,
+            &["rg", "", "two words", ""],
+            &["SECRET=value"],
+        );
+        let argv = parse_procargs2(&b).expect("argv");
+        let command = crate::session::PaneCmd { argv, cwd: None };
+        assert_eq!(command.display(), "rg '' 'two words' ''");
+        assert!(!command.argv.iter().any(|arg| arg.contains("SECRET")));
     }
 
     #[test]
@@ -1052,5 +1106,22 @@ mod tests {
         assert_eq!(tokens.len(), 20);
         let stat = format!("1234 (foo (bar)) {}", tokens.join(" "));
         assert_eq!(parse_stat_starttime(&stat), Some(42));
+    }
+
+    /// Regression (THE-3494): a NaN or infinite `/proc/uptime` reading made
+    /// `descendants_under` panic in `Duration::from_secs_f64`, because
+    /// `age_secs < 0.0` lets NaN through. Bad readings must skip the process.
+    #[test]
+    fn started_at_rejects_non_finite_and_negative_ages_without_panicking() {
+        let now = std::time::Instant::now();
+        assert_eq!(started_at(now, f64::NAN, 100, 100.0), None);
+        assert_eq!(started_at(now, f64::INFINITY, 100, 100.0), None);
+        assert_eq!(started_at(now, f64::NEG_INFINITY, 100, 100.0), None);
+        assert_eq!(started_at(now, 10.0, 100, f64::NAN), None);
+        assert_eq!(started_at(now, 0.5, 100, 100.0), None, "negative age");
+        assert_eq!(
+            started_at(now, 3.0, 100, 100.0),
+            now.checked_sub(std::time::Duration::from_secs(2))
+        );
     }
 }

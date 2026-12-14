@@ -54,10 +54,20 @@ pub struct PaneCmd {
 }
 
 impl PaneCmd {
-    /// A shell-ready command line for the overlay + relaunch (naive join; argv
-    /// elements with spaces are rare for the editor/REPL programs this targets).
+    /// A shell-ready command line for the overlay + relaunch. Each argv
+    /// element is POSIX shell-quoted, and the executable word is always quoted
+    /// so shell reserved words replay as command names.
     pub fn display(&self) -> String {
-        self.argv.join(" ")
+        let Some((program, args)) = self.argv.split_first() else {
+            return String::new();
+        };
+        let program = format!("'{}'", program.replace('\'', "'\\''"));
+        let args = thegn_core::util::sh_join(args);
+        if args.is_empty() {
+            program
+        } else {
+            format!("{program} {args}")
+        }
     }
 }
 
@@ -1755,6 +1765,40 @@ mod tests {
             Some("/home/u/repo/src")
         );
         assert!(!back.pane_cwds.contains_key(&99), "stale leaf cwd pruned");
+    }
+
+    /// Regression (THE-3494): `display` joined argv with spaces, so an empty
+    /// argument vanished and one containing spaces split in two when the
+    /// relaunch line was replayed through the shell.
+    #[test]
+    fn pane_cmd_display_shell_quotes_each_argument() {
+        let cmd = PaneCmd {
+            argv: vec![
+                "rg".into(),
+                String::new(),
+                "two words".into(),
+                "it's".into(),
+                "src/main.rs".into(),
+            ],
+            cwd: None,
+        };
+        assert_eq!(cmd.display(), r"rg '' 'two words' 'it'\''s' src/main.rs");
+        let plain = PaneCmd {
+            argv: vec!["nvim".into(), "src/main.rs".into()],
+            cwd: None,
+        };
+        assert_eq!(plain.display(), "nvim src/main.rs");
+    }
+
+    /// Regression (THE-3494): `time` is a shell keyword when left bare at the
+    /// start of a command, so quote argv[0] even when it is otherwise safe.
+    #[test]
+    fn pane_cmd_display_quotes_a_reserved_executable_word() {
+        let cmd = PaneCmd {
+            argv: vec!["time".into(), "-p".into(), "true".into()],
+            cwd: None,
+        };
+        assert_eq!(cmd.display(), "'time' -p true");
     }
 
     #[test]
