@@ -211,14 +211,15 @@ mod tests {
         assert!(!capture_pane_session(&mut session, &panes, 1));
     }
 
-    #[cfg(unix)]
     #[test]
     fn non_utf8_cwd_is_not_saved_as_a_lossy_hint() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let cwd = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
-            b'/', b't', b'm', b'p', b'/', 0xff,
-        ]));
+        let cwd = std::path::PathBuf::from(
+            crate::platform::config_file_capture::invalid_native_string(),
+        );
+        if cwd.to_str().is_some() {
+            // Unsupported platforms use a UTF-8 fallback fixture.
+            return;
+        }
         let mut pane_cwds = std::collections::BTreeMap::from([(7, "/old/path".to_owned())]);
 
         store_cwd_hint(&mut pane_cwds, 7, &cwd);
