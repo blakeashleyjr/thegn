@@ -141,6 +141,13 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** `thegn doctor` lists each such ssh env with bounded probes for
   reachability, `mosh-server`, `dtach` and a container runtime
 
+#### Scenario: Explicit unreachable backend is reported as host unreachable
+
+- **WHEN** a remote placement's explicit backend probe is unreachable and the
+  configured backend chain contains no suitable backend
+- **THEN** the sandbox halt reports the remote host as unreachable rather than
+  claiming that no runtime is installed
+
 #### Scenario: SSH env without a usable persistence transport warns before refusing a pane
 
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the

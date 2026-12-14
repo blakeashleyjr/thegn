@@ -35,6 +35,13 @@ no Go templates, and rejects `--security-opt` and `--pids-limit` outright.
   `container image exists` / `container pull`, both of which exit 64 (EX_USAGE)
   and would fail the backend out of the chain on every launch
 
+#### Scenario: Internal network listing accepts Apple's id field
+
+- **WHEN** `container network ls --format json` returns network objects with
+  their name in `id`
+- **THEN** thegn recognizes an existing `thegn-none` network and does not try
+  to recreate it
+
 #### Scenario: Unsupported hardening flags are dropped and reported
 
 - **WHEN** a hardened profile resolves onto a backend whose `run` rejects
