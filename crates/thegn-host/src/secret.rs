@@ -324,33 +324,46 @@ fn explain_file_ref(
 /// per env on a locked/absent Secret Service). Caches only the boolean —
 /// never the secret value — for 60s. [`store`]/[`forget`] clear the memo.
 pub fn resolve_present_cached(secret_ref: &str) -> bool {
+    resolve_present_cached_with(secret_ref, |parsed| {
+        resolve_ref_for_outcome(parsed, "host")
+    })
+}
+
+fn resolve_present_cached_with(
+    secret_ref: &str,
+    resolve: impl FnOnce(&SecretRef) -> Result<Option<String>, SecretResolveFailure>,
+) -> bool {
     use std::time::{Duration, Instant};
     let now = Instant::now();
-    if let Ok(mut guard) = presence_memo().lock() {
-        if let Some((v, at)) = guard.get(secret_ref)
+    let generation = if let Ok(guard) = presence_memo().lock() {
+        if let Some((v, at)) = guard.entries.get(secret_ref)
             && now.duration_since(*at) < Duration::from_secs(60)
         {
             return *v;
         }
-        let parsed = SecretRef::parse(secret_ref, BareAs::EnvName);
-        let resolved = resolve_ref_for_outcome(&parsed, "host");
-        match resolved {
-            Ok(value) => {
-                let present = value.is_some();
-                guard.insert(secret_ref.to_string(), (present, now));
-                return present;
-            }
-            Err(SecretResolveFailure::OutcomeUnknown) => return false,
-            Err(_) => {
-                guard.insert(secret_ref.to_string(), (false, now));
-                return false;
-            }
-        }
+        guard.generation
+    } else {
+        return matches!(
+            resolve(&SecretRef::parse(secret_ref, BareAs::EnvName)),
+            Ok(Some(_))
+        );
+    };
+
+    let parsed = SecretRef::parse(secret_ref, BareAs::EnvName);
+    let present = match resolve(&parsed) {
+        Ok(value) => value.is_some(),
+        Err(SecretResolveFailure::OutcomeUnknown) => return false,
+        Err(_) => false,
+    };
+
+    if let Ok(mut guard) = presence_memo().lock()
+        && guard.generation == generation
+    {
+        guard
+            .entries
+            .insert(secret_ref.to_string(), (present, Instant::now()));
     }
-    matches!(
-        resolve_ref_for_outcome(&SecretRef::parse(secret_ref, BareAs::EnvName), "host"),
-        Ok(Some(_))
-    )
+    present
 }
 
 /// Return a token-presence result without starting provider credential I/O.
@@ -381,6 +394,7 @@ pub fn resolve_present_nonblocking(secret_ref: &str) -> Option<bool> {
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     guard
+        .entries
         .get(secret_ref)
         .and_then(|(present, at)| {
             (now.duration_since(*at) < Duration::from_secs(60)).then_some(*present)
@@ -401,12 +415,41 @@ pub fn present(r: &SecretRef) -> bool {
     }
 }
 
-fn presence_memo()
--> &'static std::sync::Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>> {
-    static MEMO: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>,
-    > = std::sync::OnceLock::new();
-    MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct PresenceMemo {
+    generation: u64,
+    entries: std::collections::HashMap<String, (bool, std::time::Instant)>,
+}
+
+fn presence_memo() -> &'static std::sync::Mutex<PresenceMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<PresenceMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| {
+        std::sync::Mutex::new(PresenceMemo {
+            generation: 0,
+            entries: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn clear_presence_memo() {
+    if let Ok(mut memo) = presence_memo().lock() {
+        memo.generation = memo.generation.wrapping_add(1);
+        memo.entries.clear();
+    }
+}
+
+struct PresenceCacheInvalidation;
+
+impl PresenceCacheInvalidation {
+    fn new() -> Self {
+        clear_presence_memo();
+        Self
+    }
+}
+
+impl Drop for PresenceCacheInvalidation {
+    fn drop(&mut self) {
+        clear_presence_memo();
+    }
 }
 
 /// Persist a UI/CLI-entered `token` for `name` (e.g. an env name like `fly-dev`),
@@ -416,9 +459,7 @@ fn presence_memo()
 /// (`keyring:<name>` or `file:<path>`), so the token itself never lands in
 /// `config.toml`.
 pub fn store(name: &str, token: &str) -> Result<String> {
-    if let Ok(mut m) = presence_memo().lock() {
-        m.clear();
-    }
+    let _invalidate = PresenceCacheInvalidation::new();
     store_with_dir(name, token, keyring_set, secrets_dir_path)
 }
 
@@ -451,7 +492,12 @@ fn store_with_dir(
         .op_hold()
         .context("hold the secrets lock for the keyring write")?;
     match set(name, token, Some(hold)) {
-        KeyringOutcome::Completed(Ok(())) => return Ok(format!("keyring:{name}")),
+        KeyringOutcome::Completed(Ok(())) => {
+            let private = open_secrets_in(&dir)?;
+            file_del_with(&private, name)
+                .with_context(|| format!("remove stale file-backed secret for `{name}`"))?;
+            return Ok(format!("keyring:{name}"));
+        }
         KeyringOutcome::TimedOut => anyhow::bail!(
             "keyring write outcome unknown for `{name}`; nothing was written to a file; retry once the keyring responds"
         ),
@@ -486,9 +532,7 @@ fn store_with_dir(
 /// configs; pointing it at [`store`] instead is a separate, opt-in change. CI
 /// tokens are what genuinely still require this path.
 pub fn store_file(name: &str, token: &str) -> Result<String> {
-    if let Ok(mut m) = presence_memo().lock() {
-        m.clear();
-    }
+    let _invalidate = PresenceCacheInvalidation::new();
     let dir = secrets_dir()?;
     let _lock = lock_secrets_in(&dir)?;
     let private = open_secrets_in(&dir)?;
@@ -559,9 +603,7 @@ impl ForgetReport {
 /// Remove a stored secret and retain the outcome from each backend for callers
 /// that need to report uncertainty (notably `thegn secret rm`).
 pub fn forget_with_report(name: &str) -> ForgetReport {
-    if let Ok(mut m) = presence_memo().lock() {
-        m.clear();
-    }
+    let _invalidate = PresenceCacheInvalidation::new();
     let dir = match secrets_dir_path() {
         Ok(dir) => dir,
         Err(error) => {
@@ -2953,6 +2995,71 @@ mod tests {
         .unwrap();
         assert!(result.starts_with("file:"));
         assert_eq!(file_get_in(temp.path(), "acct").unwrap(), "tok");
+    }
+
+    #[test]
+    fn successful_keyring_set_removes_previous_file_fallback() {
+        let temp = private_temp();
+        store_in(temp.path(), "acct", "old-token", |_, _, _| {
+            KeyringOutcome::Completed(Err(KeyringWriteError::Unavailable(
+                "offline".into(),
+            )))
+        })
+        .unwrap();
+        assert_eq!(file_get_in(temp.path(), "acct").unwrap(), "old-token");
+
+        let result = store_in(temp.path(), "acct", "new-token", |_, _, _| {
+            KeyringOutcome::Completed(Ok(()))
+        })
+        .unwrap();
+
+        assert_eq!(result, "keyring:acct");
+        assert!(file_get_in(temp.path(), "acct").is_err());
+        assert_eq!(non_lock_entries(temp.path()), 0);
+    }
+
+    #[test]
+    fn successful_keyring_set_reports_fallback_removal_failure() {
+        let temp = private_temp();
+        store_in(temp.path(), "acct", "old-token", |_, _, _| {
+            KeyringOutcome::Completed(Err(KeyringWriteError::Unavailable(
+                "offline".into(),
+            )))
+        })
+        .unwrap();
+        let sidecar = account_path(&token_path_in(temp.path(), "acct").unwrap());
+        std::fs::write(&sidecar, "different-account").unwrap();
+
+        let error = store_in(temp.path(), "acct", "new-token", |_, _, _| {
+            KeyringOutcome::Completed(Ok(()))
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("remove stale file-backed secret"));
+        assert_eq!(std::fs::read_to_string(sidecar).unwrap(), "different-account");
+    }
+
+    #[test]
+    fn presence_resolution_does_not_hold_cache_lock_or_reinsert_after_invalidation() {
+        let secret_ref = format!("keyring:presence-lock-test-{}", std::process::id());
+        clear_presence_memo();
+        let reference = secret_ref.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let resolving = std::thread::spawn(move || {
+            resolve_present_cached_with(&reference, |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(Some("resolved-secret".to_string()))
+            })
+        });
+
+        started_rx.recv().unwrap();
+        assert!(presence_memo().try_lock().is_ok());
+        clear_presence_memo();
+        release_tx.send(()).unwrap();
+        assert!(resolving.join().unwrap());
+        assert_eq!(resolve_present_nonblocking(&secret_ref), None);
     }
 
     #[cfg(feature = "iroh")]
