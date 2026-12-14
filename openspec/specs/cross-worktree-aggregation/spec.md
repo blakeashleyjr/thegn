@@ -67,6 +67,12 @@ to.
 - **THEN** the cross-worktree section lists those failures grouped by worktree,
   each row naming its worktree and source
 
+#### Scenario: Repeated worktree labels are distinguishable
+
+- **WHEN** multiple worktrees have the same display label
+- **THEN** their group headers include a repository or worktree directory name
+  so each group can be identified
+
 #### Scenario: Section is empty when nothing needs attention
 
 - **WHEN** no worktree has an aggregated item
