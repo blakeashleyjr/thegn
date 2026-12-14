@@ -385,6 +385,9 @@ pub trait WorkspaceStore {
     /// Record which worktree group is active (for restoring focus on resurrect).
     fn set_active_tab(&self, session: &str, tab: &str, now: i64) -> Result<()>;
 
+    /// Clear only the active worktree group pointer, preserving other session state.
+    fn clear_active_tab(&self, session: &str) -> Result<()>;
+
     /// Record the workspace (repo path) that was focused at the last switch.
     /// Stored as a global `ui_state` pointer ("" scope) so startup can reopen
     /// the workspace the user was actually in — independent of the

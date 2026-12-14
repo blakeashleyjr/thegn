@@ -2972,7 +2972,7 @@ mod tests {
             session: "s689".into(),
             groups: vec![g1, g2],
             tabs: vec![t1, t2],
-            active: None,
+            active: Some("app/gone".into()),
             now: 1,
         };
         // Sweep removes one worktree, then the queued snapshot is written.
@@ -2988,10 +2988,47 @@ mod tests {
         );
         let tabs = db.group_tabs_for_session("s689").unwrap();
         assert!(tabs.iter().all(|t| t.group_name == "app/kept"));
+        assert_eq!(
+            db.active_tab("s689").unwrap().as_deref(),
+            Some("app/kept"),
+            "active group must fall back to the first surviving group"
+        );
         // A re-created directory is a live worktree again: no filtering.
         std::fs::create_dir_all(&gone).unwrap();
         crate::session::Session::write_layout(&db, &snap).unwrap();
         assert_eq!(db.groups_for_session("s689").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removed_sole_group_clears_active_pointer_and_preserves_pins() {
+        use thegn_core::store::WorkspaceStore;
+        let (_td, path) = unique_tmp("empty-layout");
+        std::fs::create_dir_all(&path).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let (group, tab) = layout_rows(&path_str, "app/gone");
+        let snap = crate::session::LayoutSnapshot {
+            session: "s-empty-layout".into(),
+            groups: vec![group],
+            tabs: vec![tab],
+            active: Some("app/gone".into()),
+            now: 2,
+        };
+        let db = Db::open_memory().unwrap();
+        db.set_active_tab("s-empty-layout", "app/gone", 1).unwrap();
+        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1)
+            .unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        note_worktree_removed(&path);
+
+        crate::session::Session::write_layout(&db, &snap).unwrap();
+
+        assert!(db.groups_for_session("s-empty-layout").unwrap().is_empty());
+        assert_eq!(db.active_tab("s-empty-layout").unwrap(), None);
+        assert_eq!(
+            db.pin_state("s-empty-layout").unwrap().as_deref(),
+            Some("[\"pin\"]")
+        );
+        forget_removed_worktree(&path);
     }
 
     #[test]

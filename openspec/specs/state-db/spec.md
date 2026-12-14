@@ -261,6 +261,24 @@ The persisted layout SHALL model tabs as belonging to worktree groups (one group
 - **WHEN** the host restarts with multiple worktrees each holding multiple tabs
 - **THEN** each worktree group and its previously active tab are restored
 
+#### Scenario: Restore focus to a pane in the restored tree
+
+- **WHEN** a persisted tab has malformed layout data or a focused pane id that
+  is absent from its restored tree
+- **THEN** the host restores focus to the first pane in the restored tree
+
+#### Scenario: Keep the active group pointer within the persisted groups
+
+- **WHEN** a layout snapshot's active group is removed before the snapshot is
+  written
+- **THEN** the host records the first surviving group as active, when one exists
+
+#### Scenario: Clear the active group pointer when no groups survive
+
+- **WHEN** a layout snapshot is written after every group has been removed
+- **THEN** the host clears the persisted active group pointer while preserving
+  other session state
+
 ### Requirement: Per-pane scrollback is captured on snapshot and repainted on restore
 
 thegn SHALL capture a bounded tail of each pane's scrollback when a session is
