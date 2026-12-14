@@ -455,22 +455,11 @@ pub(crate) fn pane_shell_argv(
         phase.finish();
         argv
     } else {
-        // SSH / Mosh connection. Split the remainder on whitespace so a target
-        // carrying flags (e.g. `ssh -p 2222 user@host`, as the new-terminal
-        // wizard emits for a registered host on a non-default port) becomes
-        // distinct argv entries rather than one mangled hostname.
-        let mut v = vec![];
-        if let Some(rest) = terminal_connection.strip_prefix("mosh ") {
-            v.push("mosh".to_string());
-            v.extend(rest.split_whitespace().map(str::to_string));
-        } else {
-            let rest = terminal_connection
-                .strip_prefix("ssh ")
-                .unwrap_or(terminal_connection);
-            v.push("ssh".to_string());
-            v.extend(rest.split_whitespace().map(str::to_string));
+        let mut words = terminal_connection_words(terminal_connection);
+        if !matches!(words.first().map(String::as_str), Some("ssh" | "mosh")) {
+            words.insert(0, "ssh".into());
         }
-        v
+        words
     };
     if raw.is_empty() {
         return ("sh".to_string(), vec![]);
@@ -478,6 +467,71 @@ pub(crate) fn pane_shell_argv(
     let exe = raw[0].clone();
     let args = raw.into_iter().skip(1).collect();
     (exe, args)
+}
+
+/// Split a persisted terminal connection into argv words. Quoted words retain
+/// their argument boundaries; ordinary whitespace-separated connection strings
+/// keep their existing interpretation.
+pub(crate) fn terminal_connection_words(connection: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in connection.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            started = true;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+        } else if let Some(active_quote) = quote {
+            if ch == active_quote {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if escaped {
+        word.push('\\');
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// Encode argv as a readable command string suitable for terminal persistence.
+/// Bare words stay readable while whitespace and shell quote characters are
+/// escaped so they return as one word through `terminal_connection_words`.
+pub(crate) fn terminal_connection_string(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || "-_./=:@".contains(ch))
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Build a [`crate::agent::LaunchSpec`] for a terminal connection (local shell /

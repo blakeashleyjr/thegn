@@ -941,42 +941,10 @@ pub(crate) fn terminal_host(conn: &str, kind: &str) -> (String, String, bool) {
     if c.is_empty() || c == "local" || c == "shell" || kind == "local" {
         return ("local".into(), "local".into(), true);
     }
-    let command = c
-        .strip_prefix("ssh ")
-        .or_else(|| c.strip_prefix("mosh "))
-        .unwrap_or(c)
-        .trim();
-    let mut args = command.split_whitespace();
-    let mut target = None;
-    'arguments: while let Some(arg) = args.next() {
-        if arg == "--" {
-            target = args.next();
-            break;
-        }
-        if let Some(options) = arg.strip_prefix('-') {
-            let mut flags = options.chars();
-            while let Some(flag) = flags.next() {
-                if matches!(
-                    flag,
-                    'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm'
-                        | 'O' | 'o' | 'p' | 'Q' | 'R' | 'S' | 'W' | 'w'
-                ) {
-                    if flags.next().is_none() {
-                        let Some(_value) = args.next() else {
-                            break 'arguments;
-                        };
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        target = Some(arg);
-        break;
-    }
-    let target = target.unwrap_or(command);
-    let host = target.rsplit('@').next().unwrap_or(target).trim();
-    let host = if host.is_empty() { target } else { host };
+    let target = crate::terminal_wizard::connection_target(c)
+        .unwrap_or_else(|| c.to_string());
+    let host = target.rsplit('@').next().unwrap_or(&target).trim();
+    let host = if host.is_empty() { target.as_str() } else { host };
     (host.to_lowercase(), host.to_string(), false)
 }
 
@@ -4501,6 +4469,32 @@ mod tests {
             terminal_host("Box1.internal", "remote"),
             ("box1.internal".into(), "Box1.internal".into(), false)
         );
+        assert_eq!(
+            terminal_host("ssh -J bastion builder", "remote"),
+            ("builder".into(), "builder".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh builder", "remote"),
+            ("builder".into(), "builder".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -p 2222 -J bastion builder", "remote"),
+            ("builder".into(), "builder".into(), false)
+        );
+    }
+
+    #[test]
+    fn terminal_host_options_share_group_and_tab_bar_label() {
+        let terminals = vec![
+            term("with-jump", "remote", "ssh -J bastion builder"),
+            term("plain", "remote", "ssh builder"),
+        ];
+
+        let groups = terminal_hosts_ordered(&terminals);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "builder");
+        assert_eq!(groups[0].1, "builder");
+        assert_eq!(groups[0].3.len(), 2);
     }
 
     #[test]
