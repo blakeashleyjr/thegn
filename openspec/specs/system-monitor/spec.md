@@ -337,6 +337,12 @@ its configured hours.
 - **THEN** the existing clean path runs off the event loop and the row updates
   after the next measurement
 
+### Requirement: Disk I/O labels and plots preserve device identity
+
+Aggregate disk I/O SHALL label reads with a down arrow and writes with an up
+arrow. Per-device history plots SHALL assign rows only to physical devices, in
+device order.
+
 ### Requirement: Metrics targets accept command collectors
 
 The `[[metrics.targets]]` table SHALL accept `kind = "prometheus"` (the
@@ -630,6 +636,12 @@ across restarts.
 - **WHEN** no sample exists for a history bucket
 - **THEN** the bucket is represented as NaN
 - **AND** rendering preserves the gap instead of drawing a zero
+
+#### Scenario: A GPU card is runtime-suspended
+
+- **WHEN** an engine row reports a tracked GPU card as runtime-suspended
+- **THEN** every history ring for that card records a NaN gap
+- **AND** samples after resume are separated from samples before suspension
 
 #### Scenario: History is updated and restarted
 

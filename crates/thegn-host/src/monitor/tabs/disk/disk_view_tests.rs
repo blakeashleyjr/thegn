@@ -875,6 +875,58 @@ fn mirrored_io_plot_places_newest_read_and_write_samples_at_the_right_edge() {
 }
 
 #[test]
+fn disk_io_labels_read_down_and_write_up() {
+    let mut model = DiskModel::default();
+    model.absorb_frame(&frame_fixture());
+    let mut grid = CellGrid::new(70, 8);
+    super::paint_io(&mut grid, Rect::full(70, 8), &model);
+
+    let rendered = (0..grid.cols())
+        .filter_map(|x| grid.get(x, 1))
+        .map(|cell| cell.ch)
+        .collect::<String>();
+    let glyphs = crate::caps::active_glyphs();
+    assert!(
+        rendered.find(glyphs.arrow_down).unwrap() < rendered.find(glyphs.arrow_up).unwrap(),
+        "read is shown before write with the down then up convention: {rendered}"
+    );
+}
+
+#[test]
+fn disk_io_plot_rows_skip_non_physical_devices() {
+    let mut frame = frame_fixture();
+    frame.parts.diskstats.devices.truncate(5);
+    for device in &mut frame.parts.diskstats.devices[..3] {
+        device.physical = false;
+        device.kind = DevKind::Loop;
+    }
+    let mut model = DiskModel::default();
+    model.absorb_frame(&frame);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut grid = CellGrid::new(40, 16);
+        super::paint_io(&mut grid, Rect::full(40, 16), &model);
+
+        let row_has_plot = |first_row: usize| {
+            (first_row..first_row + 2).any(|y| {
+                (1..19).any(|x| {
+                    grid.get(x, y)
+                        .is_some_and(|cell| ('\u{2801}'..='\u{28ff}').contains(&cell.ch))
+                })
+            })
+        };
+        assert!(
+            row_has_plot(4),
+            "first physical device uses the first plot row"
+        );
+        assert!(
+            row_has_plot(7),
+            "second physical device uses the second plot row"
+        );
+        assert!(!row_has_plot(10), "no third physical device plot is present");
+    });
+}
+
+#[test]
 fn filesystem_fill_history_tracks_newest_sample_and_is_drawn_at_the_right_edge() {
     let mut model = DiskModel::default();
     let mut frame = frame_fixture();

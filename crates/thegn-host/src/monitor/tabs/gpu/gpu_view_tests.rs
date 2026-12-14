@@ -667,7 +667,7 @@ fn odd_ending_braille_run_keeps_its_first_half_cell() {
 }
 
 #[test]
-fn missing_aux_readings_keep_time_alignment_and_paint_blank_gaps() {
+fn missing_and_suspended_readings_keep_time_alignment_and_paint_blank_gaps() {
     let mut warmup = GpuModel::default();
     let mut first_missing = fixture(0, GpuKind::Apu, RuntimeStatus::Active);
     first_missing.parts.gpu_engines.devices[0].vram_used = None;
@@ -788,10 +788,22 @@ fn missing_aux_readings_keep_time_alignment_and_paint_blank_gaps() {
     let mut suspended = fixture(6, GpuKind::Apu, RuntimeStatus::Suspended);
     suspended.parts.gpu_engines.devices[0].vram_used = None;
     model.absorb_frame(&suspended);
-    assert_eq!(model.histories[0].memory.len(), len);
-    assert_eq!(model.histories[0].gtt.len(), len);
-    assert_eq!(model.histories[0].clocks.len(), len);
-    assert_eq!(model.histories[0].power.len(), len);
+    let history = &model.histories[0];
+    for ring in [
+        &history.busy,
+        &history.vcn,
+        &history.memory,
+        &history.gtt,
+        &history.clocks,
+        &history.power,
+    ]
+    .into_iter()
+    .chain(history.activity.iter())
+    {
+        assert_eq!(ring.len(), len + 1);
+        let newest = ring.values[(ring.next + HISTORY_CAP - 1) % HISTORY_CAP];
+        assert!(newest.is_nan(), "suspend records a gap in every GPU history ring");
+    }
 }
 
 #[test]
