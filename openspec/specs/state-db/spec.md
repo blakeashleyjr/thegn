@@ -160,7 +160,15 @@ It SHALL list `live-backup-*` directories and pre-migration database copies
 older than seven days, including their sizes, while preserving the newest copy
 of each kind. Apply mode SHALL take the database maintenance lease, recheck
 worktree eligibility before deletion, and SHALL NOT remove the live database
-or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
+or its WAL/SHM files. A backup that vanished between the plan and its removal
+SHALL be skipped, and a per-backup recheck or removal error SHALL be reported
+for that entry without stopping the rest of the cleanup; the command then
+exits non-zero. The preview SHALL fall back to the immutable read-only view
+when a non-empty WAL has no `-shm` index, provided the checkpointed main
+database contains the worktree schema needed by the preview. If that schema is
+absent from the checkpointed snapshot, tidy SHALL refuse with recovery guidance
+instead of returning a raw query error. `--json` SHALL emit one machine-readable
+report.
 
 #### Scenario: Tidy previews only eligible worktrees and expired backups
 
@@ -176,6 +184,26 @@ or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
 - **THEN** it removes only the listed worktree rows and backups, preserves
   worktrees with folders or active dispatches and the newest backup of each
   kind, and leaves the live database and its WAL/SHM files in place
+
+#### Scenario: One bad backup does not abort apply
+
+- **WHEN** `thegn db tidy --apply` finds one planned backup gone and cannot
+  recheck another
+- **THEN** it skips the vanished copy, removes the remaining eligible copies,
+  lists the failed copy with its error in the report, and exits non-zero
+
+#### Scenario: Tidy previews after a crash left a WAL without its index
+
+- **WHEN** `thegn db tidy` runs while `thegn.db-wal` is non-empty and
+  `thegn.db-shm` is missing
+- **THEN** it previews from the immutable view of the main database file
+  instead of failing
+
+#### Scenario: Tidy refuses an incomplete checkpointed schema
+
+- **WHEN** the WAL without its index contains the worktree schema, but the
+  checkpointed main database does not
+- **THEN** tidy explains that the database must be recovered before previewing
 
 #### Scenario: Tidy preserves uncertain and remote worktree locations
 

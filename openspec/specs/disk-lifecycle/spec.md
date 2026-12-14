@@ -163,16 +163,18 @@ accounting as `thegn disk`, so a lane's `target/` and a worktree's `target/` are
 the same unit; only lanes classified `eligible` contribute to the eligible
 total.
 
-Ownership MUST come from the lane's own git checkout. A lane with no checkout of
-its own SHALL be reported with unknown ownership rather than attributed to the
-checkout that contains it, because ownership is what makes a lane reclaimable.
-A checkout whose git dir does not resolve or has no readable `HEAD` SHALL also be
-unknown. The owner is the lane's own checkout path, not a job.
-Activity MUST be Cargo's own per-profile `.cargo-lock` — held, never waited on —
-or the newest write anywhere in the lane, using the same recent-activity window
-as low-disk eviction. A lane SHALL be eligible only when it is a build lane, has
-a verifiable owner, holds no build lock, and has been idle longer than that
-window; every other lane MUST be reported `held` or `unknown` with its reason.
+Checkout-lane ownership MUST come from the lane's own git checkout, never from
+the checkout that contains it. A checkout whose git dir does not resolve or has
+no readable `HEAD` SHALL have unknown ownership. The owner is the lane's own
+checkout path, not a job. A bare Cargo target lane has no checkout; its ownership
+may instead be proven by the owner marker described below. Activity MUST be
+Cargo's own per-profile `.cargo-lock` — held, never waited on — or the newest
+write anywhere in the lane, using the same recent-activity window as low-disk
+eviction. A held lock or recent write takes precedence over missing ownership:
+the lane is `held` because a build may own it. A lane SHALL be eligible only
+when it is a build lane, has a verifiable checkout owner or bare-lane owner
+proof, holds no build lock, and has been idle longer than that window; every
+other lane MUST be reported `held` or `unknown` with its reason.
 
 #### Scenario: Active, idle, locked, and unowned lanes
 
@@ -194,12 +196,24 @@ classifies `eligible`: a build lane with a verifiable owner, no held Cargo lock,
 and no write inside the recent-activity window. It MUST re-read lane directory
 identity, kind, owner and branch, Cargo lock state, newest write, and measured
 bytes for each candidate immediately before removal. A candidate whose evidence
-changed, or is ambiguous, SHALL be retained and reported with the reason.
+changed, or is ambiguous, SHALL be retained and reported with the reason and
+the fresh class from that re-check: `held` only on positive activity evidence
+(a held Cargo lock, a recent write, or a newest write later than the report),
+otherwise `unknown`. A decrease in newest mtime, such as deleting the newest old
+artifact, is ambiguous and SHALL be `unknown`, not activity. Lanes SHALL be
+accounted by their own directory, so two lanes whose names render alike are
+reported separately.
 
 Removal SHALL take only regenerable build output: a checkout lane's `target/`
-subtree, leaving its `.git`, `Cargo.toml` and sources. A lane directory SHALL never be
-removed whole, and a bare Cargo target dir SHALL be reported `unknown` until an
-ownership proof exists. Shared build targets created for a worktree SHALL carry
+subtree, leaving its `.git`, `Cargo.toml` and sources. A checkout lane directory
+SHALL never be removed whole. A bare Cargo target dir is itself build output: it
+SHALL be reported `unknown` and kept until an ownership proof exists, and SHALL
+be removed whole only on that proof. The proof is an owner marker
+(`.thegn-lane-owner`) whose worktree id equals its absolute creator path and
+names a registered worktree, whose creator path no longer exists while its
+parent directory does, and whose last use is outside the recent-activity window,
+on a lane that holds no `.git`, `Cargo.toml`, `src/` or `.rs` file and no held
+Cargo lock. Shared build targets created for a worktree SHALL carry
 an atomically written owner marker naming that worktree before Cargo receives
 the target path. Cargo build locks SHALL be held across each removal, and a
 failed or partial removal SHALL make the command exit non-zero.
@@ -219,6 +233,14 @@ recovered bytes.
   in the lane is written before apply
 - **THEN** apply skips the lane, reports it as held with the fresh evidence, and
   removes nothing from it
+
+#### Scenario: A bare target lane's owner is gone
+
+- **WHEN** a bare Cargo target lane carries an owner marker naming a registered
+  worktree whose path no longer exists, unused for longer than the
+  recent-activity window, holding no sources and no held Cargo lock
+- **THEN** the inventory reports it `eligible` and apply removes the lane
+  directory whole; without that proof it is reported `unknown` and kept
 
 #### Scenario: Ownership changes after report
 

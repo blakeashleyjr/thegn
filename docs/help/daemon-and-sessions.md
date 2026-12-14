@@ -471,7 +471,10 @@ Keep it out of shared or sandbox-mounted directories. At startup the daemon
 tightens a parent you own to `0700`, which removes any other user's access to
 that directory, and refuses a symlinked parent or one it cannot chmod or
 verify, such as a directory owned by another user. These Unix mode rules are
-Unix-only; Windows uses a named pipe secured by its DACL instead.
+Unix-only; Windows uses a named pipe secured by its DACL instead, and the
+Windows client checks that the pipe's server runs as the same user before it
+sends a token. `[daemon] socket` must be an absolute UTF-8 path; the daemon
+refuses to start on a relative or non-UTF-8 value and names it.
 
 ## Lifetimes
 
@@ -487,8 +490,12 @@ Set it to `0` to keep retrying indefinitely; retries still use increasing
 backoff delays.
 
 `[daemon] idle_exit_secs` (default 30 minutes) exits the daemon once it
-holds no sessions at all. A daemon started by `thegn serve` ignores it —
-it keeps its listener up for clients that have not attached yet.
+holds no sessions at all. An admitted session resets the idle window even if
+it exits before the next check. Idle exit checks admission under the same
+registration locks used by opens: an open that wins keeps the daemon running;
+if idle exit closes admission first, the open gets "daemon is shutting down".
+A daemon started by `thegn serve` ignores it — it keeps its listener up for
+clients that have not attached yet.
 
 ## Turning it off
 

@@ -530,15 +530,16 @@ pub fn pr_url_in_repo(url: &str, nwo: &str) -> bool {
 /// `(source_ref, message)` rows, where `source_ref` is
 /// `ghn:<thread id>:<updated_at>` — stable per mention event, so the
 /// emit-once store dedupe fires exactly once per (re-)mention. Pure.
-pub fn parse_mention_notifications(json: &str, nwo: &str) -> Vec<(String, String)> {
-    let v: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let Some(items) = v.as_array() else {
-        return Vec::new();
-    };
-    items
+pub fn parse_mention_notifications(
+    json: &str,
+    nwo: &str,
+) -> Result<Vec<(String, String)>, ForgeError> {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| ForgeError::Other(format!("notification parse error: {error}")))?;
+    let items = v
+        .as_array()
+        .ok_or_else(|| ForgeError::Other("notification response was not an array".into()))?;
+    Ok(items
         .iter()
         .filter(|n| {
             n.pointer("/reason").and_then(|r| r.as_str()) == Some("mention")
@@ -563,7 +564,7 @@ pub fn parse_mention_notifications(json: &str, nwo: &str) -> Vec<(String, String
                 format!("mentioned in {kind}: {title}"),
             ))
         })
-        .collect()
+        .collect())
 }
 
 /// Parse the GraphQL reviewThreads response into rows (unresolved first).
@@ -1150,13 +1151,31 @@ mod tests {
              "repository":{"full_name":"other/repo"},
              "subject":{"title":"elsewhere","type":"Issue"}}
         ]"#;
-        let rows = parse_mention_notifications(json, "o/r");
+        let rows = parse_mention_notifications(json, "o/r").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "ghn:11:2026-08-20T10:00:00Z");
         assert!(rows[0].1.contains("fix the panel"), "{}", rows[0].1);
-        // Garbage / non-array payloads parse to nothing.
-        assert!(parse_mention_notifications("not json", "o/r").is_empty());
-        assert!(parse_mention_notifications("{}", "o/r").is_empty());
+        assert!(matches!(
+            parse_mention_notifications("not json", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
+        assert!(matches!(
+            parse_mention_notifications("{}", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn notification_parser_distinguishes_malformed_from_valid_empty_output() {
+        assert!(parse_mention_notifications("[]", "o/r").unwrap().is_empty());
+        assert!(matches!(
+            parse_mention_notifications("not json", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
+        assert!(matches!(
+            parse_mention_notifications("{}", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
     }
 
     #[test]

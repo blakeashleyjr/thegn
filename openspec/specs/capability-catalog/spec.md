@@ -200,10 +200,46 @@ and `merge.drain`. Reads SHALL require Read scope, writes Write scope,
 `approvals.resolve` Admin scope and `merge.drain` MergeAdd scope. All HTTP routes
 SHALL be `POST` with a JSON body.
 
+With a `workspace` filter, `overview.get` SHALL scope every worktree-bound
+section to that workspace's worktrees: notification totals SHALL count only
+their unread notifications, and queue rows bound to no worktree SHALL be
+omitted. Without a filter, global totals and every queue row SHALL pass.
+
+#### Scenario: A workspace-filtered overview hides other workspaces' counts
+
+- **WHEN** `overview.get` is called with `workspace` set
+- **THEN** `notifications` counts only that workspace's worktrees' unread
+  notifications and `pr_queue` holds no row without a worktree
+
 #### Scenario: Resolving an approval needs Admin
 
 - **WHEN** a Write-scoped caller invokes `approvals.resolve`
 - **THEN** the call is refused for insufficient scope
+
+### Requirement: notifications.ack preserves approval requests
+
+`notifications.ack` SHALL NOT mark an approval-request row (an
+`agent_attention` row with a well-formed `approval:` source ref) read, whether
+it names the row's `id`, its `worktree` or `all`. This requirement applies to
+`notifications.ack`; the human inbox clear has its own attention handling.
+
+#### Scenario: The Lead acks a pending request
+
+- **WHEN** a Write-scoped caller invokes `notifications.ack` with `{all: true}`
+  while an approval request is pending
+- **THEN** the request stays unread and listed by `approvals.list`
+
+### Requirement: Approval keys canonicalize commit SHA case
+
+Every approval key (the request's source ref, the recorded grant and the push
+nonce) SHALL be built from the lower-case commit sha, so a request and its
+decision match whatever hex case either used.
+
+#### Scenario: A request and its decision differ in SHA case
+
+- **WHEN** a request names an upper-case commit sha and `approvals.resolve`
+  names the same sha in lower case
+- **THEN** the request row is retired and its push nonce is voided
 
 ### Requirement: Lead-authored rules are limited to two actions
 

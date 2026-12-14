@@ -188,7 +188,10 @@ environment override. This is trusted user/workspace configuration, not a key
 a repository may set through `.thegn.toml`.
 
 `Alt-/` opens a plain `git diff` in a pane; `thegn wt diff` prints one
-from any shell.
+from any shell. Without `--base`, it diffs against the branch point with the
+default branch that `origin/HEAD` names: the local branch when it is current,
+or the remote-tracking `origin/<branch>` when the local branch is missing or
+strictly behind it.
 
 ## Structural diffs (difftastic)
 
@@ -220,7 +223,8 @@ flags regardless of this setting. Provide `difft` on PATH or via
 `[managed_tools.difft] path`; `thegn doctor` shows which one resolved. Its
 **Source-control workflow posture** section also reports the git version against
 the merge-queue fold's floor, jj colocation, and custom merge drivers, which
-folds refuse to run.
+folds refuse to run. The driver probe has a three-second deadline; when its
+output exceeds the cap, doctor reports the probe as incomplete.
 
 ## Coexisting with jujutsu
 
@@ -278,9 +282,15 @@ TTL, which defaults to ten minutes.
 — the undo for "the agent made a mess". It is palette-runnable and
 bindable like the sync actions.
 If snapshot creation fails, thegn restores the index; if that restoration also
-fails, the error says the changes are staged. If a patch cannot be reapplied
-after it is moved, the error says to undo with `z`; if `rebase --abort` fails
-after an edit stop, the error gives the command to run.
+fails, the error says the changes are staged. If moving a patch to the index
+stops on a conflict, the patch is kept and staged once you resolve and continue
+(or skip) in thegn; aborting leaves the original commit as it was. Continuing
+with `git rebase --continue` outside thegn does not restage it; the stopped
+operation says the patch was not moved and directs you to recover it with `z`.
+If a patch cannot be reapplied after it is moved, the error says where it was
+saved and to undo with `z`; if `rebase --abort` fails after an edit stop, the
+error gives the command to run. Removing a whole-commit patch drops that
+commit; splitting one out leaves the commit unchanged.
 
 ## Which git does what
 

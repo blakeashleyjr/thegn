@@ -1399,6 +1399,34 @@ fn hostkey_report() {
     }
 }
 
+/// The `agent sock` wording for one sandbox tier. The socket is reachable only
+/// when BOTH the variable is passed through and its directory (`/run/user`) is
+/// mounted; either half alone is reported as such.
+fn agent_sock_exposure(seals: bool, sock_passed: bool, bus_mount: bool) -> &'static str {
+    match (seals, sock_passed, bus_mount) {
+        (true, _, _) => "sealed (SSH_AUTH_SOCK dropped; /run/user not mounted)",
+        (false, true, true) => "reachable (SSH_AUTH_SOCK + /run/user mounted)",
+        (false, true, false) => {
+            "SSH_AUTH_SOCK passed, but /run/user not mounted (socket unreachable)"
+        }
+        (false, false, true) => {
+            "/run/user mounted, but SSH_AUTH_SOCK not passed (socket not advertised)"
+        }
+        (false, false, false) => "not exposed",
+    }
+}
+
+/// Whether a configured mount exposes a host `/run/user` path at a matching
+/// guest `/run/user` destination. Both sides must retain the path components.
+fn has_user_runtime_mount(mounts: &[String]) -> bool {
+    let runtime_dir = std::path::Path::new("/run/user");
+    mounts.iter().any(|spec| {
+        thegn_core::sandbox_mounts::parse_mount_paths(spec).is_some_and(|(source, destination)| {
+            source.starts_with(runtime_dir) && destination.starts_with(runtime_dir)
+        })
+    })
+}
+
 /// The per-tier secret-exposure listing: exactly which secret-bearing env vars,
 /// sockets, and mounts each sandbox tier's effective config would hand a pane
 /// (THE-66). Makes the trade visible before it bites.
@@ -1417,7 +1445,8 @@ fn exposure_report(cfg: &Config) {
                 || matches!(*k, "SSH_AUTH_SOCK" | "GH_TOKEN" | "GITHUB_TOKEN")
         })
         .collect();
-    let bus_mount = mounts.iter().any(|m| m.starts_with("/run/user"));
+    let bus_mount = has_user_runtime_mount(mounts);
+    let sock_passed = pass.iter().any(|k| k == "SSH_AUTH_SOCK");
     let gpg_mount = mounts.iter().find(|m| m.contains(".gnupg"));
     for tier in [
         SandboxProfile::Open,
@@ -1446,15 +1475,7 @@ fn exposure_report(cfg: &Config) {
         }
         outln!(
             "    agent sock  {}",
-            if seals {
-                "sealed (SSH_AUTH_SOCK dropped; /run/user not mounted)"
-            } else if bus_mount {
-                "reachable (SSH_AUTH_SOCK + /run/user mounted)"
-            } else if pass.iter().any(|k| k == "SSH_AUTH_SOCK") {
-                "SSH_AUTH_SOCK passed, but /run/user not mounted (socket unreachable)"
-            } else {
-                "not exposed"
-            }
+            agent_sock_exposure(seals, sock_passed, bus_mount)
         );
         match gpg_mount {
             Some(m) => outln!("    gpg home    {m}"),
@@ -5786,10 +5807,17 @@ fn gh_authenticated() -> bool {
         .is_ok()
 }
 
-/// Report the core CLI dependencies every startup git read leans on: `git`
-/// (presence + version) and `gh` (presence + auth). These are best-effort at
-/// runtime, so a missing binary otherwise produces no message — doctor is where
-/// it surfaces. Detection only; never panics if git/gh are absent.
+/// The `(config key, value)` rows for the two root-directory settings in the
+/// Paths section, labelled with their canonical config keys (`projects_dir`,
+/// not its deprecated `workspaces_dir` alias), so a label copied into
+/// config.toml is accepted without a deprecation warning.
+fn root_path_settings(cfg: &Config) -> [(&'static str, &str); 2] {
+    [
+        ("worktrees_dir", cfg.worktrees_dir.as_str()),
+        ("projects_dir", cfg.workspaces_dir.as_str()),
+    ]
+}
+
 /// Where thegn resolves its paths, and whether they exist.
 ///
 /// Two different notions of "home" are in play and they normally coincide, so
@@ -5837,10 +5865,7 @@ fn paths_report(cfg: &Config) {
             mark(&path)
         );
     }
-    for (key, value) in [
-        ("worktrees_dir", cfg.worktrees_dir.as_str()),
-        ("workspaces_dir", cfg.workspaces_dir.as_str()),
-    ] {
+    for (key, value) in root_path_settings(cfg) {
         if thegn_core::config_validate::validate_path_setting(key, value).is_err() {
             outln!("  {key:<15} <invalid: control characters>");
             continue;
@@ -5866,6 +5891,10 @@ fn paths_report(cfg: &Config) {
     }
 }
 
+/// Report the core CLI dependencies every startup git read leans on: `git`
+/// (presence + version) and `gh` (presence + auth). These are best-effort at
+/// runtime, so a missing binary otherwise produces no message — doctor is where
+/// it surfaces. Detection only; never panics if git/gh are absent.
 fn core_deps_report() {
     outln!("Core dependencies");
     match thegn_core::util::which_path("git") {
@@ -6393,18 +6422,41 @@ fn current_worktree_root() -> Option<std::path::PathBuf> {
 
 /// Names of custom `merge.<name>.driver` definitions in the repo's git config
 /// (the drivers a `.gitattributes merge=<name>` can route a fold into).
+/// Runs under the doctor probe bound, so a git config `include.path` on a hung
+/// filesystem cannot block doctor.
 // off-loop: doctor is a synchronous CLI verb.
-#[expect(clippy::disallowed_methods)]
-fn custom_merge_drivers() -> Vec<String> {
-    let out = thegn_core::util::git_cmd(std::path::Path::new("."))
-        .args(["config", "--get-regexp", r"^merge\..*\.driver$"])
-        .stdin(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    if !out.status.success() {
-        return Vec::new();
+fn custom_merge_drivers() -> MergeDriverProbe {
+    let mut command = thegn_core::util::git_cmd(std::path::Path::new("."));
+    command.args([
+        "config",
+        "--name-only",
+        "--get-regexp",
+        r"^merge\..*\.driver$",
+    ]);
+    merge_drivers_from(command)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeDriverProbe {
+    drivers: Vec<String>,
+    incomplete: bool,
+}
+
+/// Parse `merge.<name>.driver` names from a bounded run of `command`.
+/// Timeout and failures keep the historical empty result; capped output is
+/// marked incomplete so its retained prefix is never presented as the list.
+fn merge_drivers_from(command: std::process::Command) -> MergeDriverProbe {
+    let run = doctor_probe(command);
+    if run.stdout.truncated {
+        return MergeDriverProbe {
+            drivers: Vec::new(),
+            incomplete: true,
+        };
     }
-    String::from_utf8_lossy(&out.stdout)
+    if !(run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof) {
+        return MergeDriverProbe::default();
+    }
+    let drivers = String::from_utf8_lossy(&run.stdout.bytes)
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         // `merge.<name>.driver` → `<name>`.
@@ -6413,7 +6465,11 @@ fn custom_merge_drivers() -> Vec<String> {
                 .and_then(|r| r.strip_suffix(".driver"))
         })
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    MergeDriverProbe {
+        drivers,
+        incomplete: false,
+    }
 }
 
 /// Cheap, non-interactive signing probe: sign a throwaway commit object over the
@@ -6498,12 +6554,14 @@ fn source_control_report(cfg: &Config) {
         None => outln!("  jj colocated  (not inside a repo)"),
     }
     let drivers = custom_merge_drivers();
-    if drivers.is_empty() {
+    if drivers.incomplete {
+        outln!("  merge drivers probe incomplete (output exceeded the doctor cap)");
+    } else if drivers.drivers.is_empty() {
         outln!("  merge drivers none declared");
     } else {
         outln!(
             "  merge drivers {} (refused by merge-queue folds; conflicts defer to a human)",
-            drivers.join(", ")
+            drivers.drivers.join(", ")
         );
     }
     outln!("  sign commits  {}", yn(mq.sign_commits));
@@ -6561,13 +6619,16 @@ fn source_control_json(cfg: &Config) -> serde_json::Value {
     } else {
         None
     };
+    let merge_drivers = custom_merge_drivers();
+    let merge_drivers_complete = !merge_drivers.incomplete;
     serde_json::json!({
         "git_version": ver.map(|(a, b, c)| format!("{a}.{b}.{c}")),
         "merge_tree_floor": format!("{}.{}", MERGE_TREE_FLOOR.0, MERGE_TREE_FLOOR.1),
         "merge_tree_ok": ver.map(|(a, b, _)| (a, b) >= MERGE_TREE_FLOOR),
         "land_strategy": mq.land_strategy.as_str(),
         "jj_colocated": root.as_ref().map(|r| thegn_core::jj::is_colocated(r)),
-        "custom_merge_drivers": custom_merge_drivers(),
+        "custom_merge_drivers": merge_drivers.drivers,
+        "custom_merge_drivers_complete": merge_drivers_complete,
         "sign_commits": mq.sign_commits,
         "signing": signing,
         "rerere": mq.rerere,
@@ -6618,6 +6679,16 @@ fn reserved_backend_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<St
         }
     }
     lines
+}
+
+/// The chain's first usable backend, before the isolation floor is applied.
+/// Labelled `first usable` (not `selected`) so it cannot read as a second,
+/// disagreeing selection next to the floor-aware `selected` row.
+fn first_usable_line(first: Option<&str>) -> String {
+    match first {
+        Some(name) => format!("  first usable  {name} (before the isolation floor)"),
+        None => "  first usable  (none usable)".to_owned(),
+    }
 }
 
 /// Print the resolved sandbox boundary honestly: which backend(s) would run, the
@@ -6720,10 +6791,12 @@ fn sandbox_report(cfg: &Config) {
         selected.label(),
         selected_class.as_str()
     );
-    match thegn_core::sandbox_support::first_ready(&report) {
-        Some(r) => outln!("  selected      {} (first usable in the chain)", r.name),
-        None => outln!("  selected      (none usable \u{2014} panes run on the host)"),
-    }
+    outln!(
+        "{}",
+        first_usable_line(
+            thegn_core::sandbox_support::first_ready(&report).map(|r| r.name.as_str())
+        )
+    );
     // Per-backend container-management ops (the Containers tab + `sandbox
     // gc/prune` surface). Reported for every usable OCI backend in the chain so
     // it's clear which ops each engine advertises (apple is list-only; podman/
@@ -11470,5 +11543,96 @@ args = ["--verbose"]
         env.ssh.host = "-oProxyCommand=id".into();
         cfg.env.insert("bad-target".into(), env);
         assert!(ssh_env_placements(&cfg).is_empty());
+    }
+
+    #[test]
+    fn paths_report_labels_projects_root_with_canonical_key() {
+        let cfg = Config {
+            workspaces_dir: "/srv/projects".into(),
+            ..Config::default()
+        };
+        let rows = root_path_settings(&cfg);
+        assert!(rows.iter().all(|(key, _)| *key != "workspaces_dir"));
+        assert!(rows.contains(&("projects_dir", "/srv/projects")));
+    }
+
+    #[test]
+    fn agent_sock_reachable_only_when_variable_passed_and_dir_mounted() {
+        // `/run/user` mounted but SSH_AUTH_SOCK not passed: not reachable.
+        let only_mount = agent_sock_exposure(false, false, true);
+        assert!(!only_mount.starts_with("reachable"), "{only_mount}");
+        assert!(only_mount.contains("not passed"), "{only_mount}");
+        assert!(agent_sock_exposure(false, true, true).starts_with("reachable"));
+        assert!(agent_sock_exposure(false, true, false).contains("not mounted"));
+        assert_eq!(agent_sock_exposure(false, false, false), "not exposed");
+        assert!(agent_sock_exposure(true, true, true).starts_with("sealed"));
+
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec!["/run/user/1000".into()];
+        assert!(has_user_runtime_mount(&cfg.sandbox.mounts));
+        cfg.sandbox.mounts = vec!["/run/user-cache".into()];
+        assert!(!has_user_runtime_mount(&cfg.sandbox.mounts));
+        cfg.sandbox.mounts = vec!["/run/user/1000:/runtime".into()];
+        assert!(!has_user_runtime_mount(&cfg.sandbox.mounts));
+        cfg.sandbox.mounts = vec!["/tmp/runtime:/run/user/1000".into()];
+        assert!(!has_user_runtime_mount(&cfg.sandbox.mounts));
+    }
+
+    #[test]
+    fn sandbox_report_first_usable_row_is_not_a_second_selected_row() {
+        let some = first_usable_line(Some("bwrap"));
+        assert!(some.trim_start().starts_with("first usable"), "{some}");
+        assert!(some.contains("bwrap"));
+        let none = first_usable_line(None);
+        assert_eq!(none, "  first usable  (none usable)");
+    }
+
+    #[test]
+    fn merge_driver_probe_is_bounded_and_timeout_means_no_drivers() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf 'merge.hung.driver cat\\n'; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        let drivers = merge_drivers_from(command);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "probe was not bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(drivers.drivers.is_empty(), "{drivers:?}");
+        assert!(!drivers.incomplete);
+    }
+
+    #[test]
+    fn merge_driver_probe_parses_driver_names() {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'merge.ours.driver true\\nmerge.union-x.driver cat %%A\\n'",
+        ]);
+        assert_eq!(
+            merge_drivers_from(command),
+            MergeDriverProbe {
+                drivers: vec!["ours".into(), "union-x".into()],
+                incomplete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn merge_driver_probe_marks_capped_long_value_incomplete() {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            r#"printf 'merge.long.driver '
+head -c 5000 /dev/zero | tr '\0' x
+printf '\nmerge.after.driver cat\n'"#,
+        ]);
+        assert_eq!(
+            merge_drivers_from(command),
+            MergeDriverProbe {
+                drivers: Vec::new(),
+                incomplete: true,
+            }
+        );
     }
 }

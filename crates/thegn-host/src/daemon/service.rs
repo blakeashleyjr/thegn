@@ -36,6 +36,10 @@ use super::tombstone::Tombstone;
 const SESSION_SEARCH_MAX_RESULTS: usize = 1_000;
 const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
 const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
+/// How long `sessions.search` waits for one live actor to hand over its
+/// history. A wedged actor (full mailbox, stuck loop) is skipped and the reply
+/// is marked truncated, rather than holding the whole request open forever.
+const SESSION_SEARCH_ACTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
     worktree.is_none_or(|path| {
@@ -165,6 +169,40 @@ pub(crate) struct CiLogFlight {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CiLogFlightBusy;
 
+#[derive(Debug)]
+struct WorktreeCreateRegistrationFailure {
+    path: String,
+    rollback_failed: bool,
+}
+
+impl std::fmt::Display for WorktreeCreateRegistrationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rollback_failed {
+            write!(
+                f,
+                "worktrees.create registration failed; rollback failed; checkout may remain at {}",
+                self.path
+            )
+        } else {
+            write!(
+                f,
+                "worktrees.create could not register the worktree; rollback completed for {}",
+                self.path
+            )
+        }
+    }
+}
+
+impl std::error::Error for WorktreeCreateRegistrationFailure {}
+
+fn worktree_create_control_error(error: anyhow::Error) -> ControlError {
+    if let Some(failure) = error.downcast_ref::<WorktreeCreateRegistrationFailure>() {
+        ControlError::FailedPrecondition(failure.to_string())
+    } else {
+        ControlError::Internal(error)
+    }
+}
+
 impl CiLogFlights {
     pub(crate) const fn new() -> Self {
         Self {
@@ -284,6 +322,10 @@ pub(crate) struct DaemonService {
     pub shutdown_serial: tokio::sync::Mutex<()>,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
+    /// Bumped each time a session is admitted to `sessions` (under the
+    /// registration locks). Idle-exit compares it between samples, so a
+    /// session that opens and closes between two samples still counts as use.
+    pub session_opens: std::sync::atomic::AtomicU64,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
     /// moment late still gets the exit code and the final screen instead of a
     /// 404. Deliberately a *separate* map from `sessions`: the idle-exit check
@@ -409,6 +451,38 @@ impl DaemonService {
         Ok((true, Some(root), roster))
     }
 
+    /// Drop shared-layout authority for every session that has left the live
+    /// table. Keep the session-table lock through both map sweeps so a new
+    /// session cannot be admitted between the membership snapshot and retain.
+    /// Return true when this call addressed an ended session that had layout
+    /// state, allowing its caller to return the binding's expired response.
+    async fn sweep_ended_layouts(&self, addressed: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        let addressed_live = sessions.contains_key(addressed);
+        let addressed_had_state = !addressed_live
+            && (self
+                .shared_layouts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(addressed)
+                || self
+                    .layout_owners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys()
+                    .any(|(session, _)| session == addressed));
+        let keep = |session: &str| sessions.contains_key(session);
+        self.shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|session, _| keep(session));
+        self.layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, _), _| keep(session));
+        addressed_had_state
+    }
+
     fn layout_admitted(&self, ctx: &thegn_svc::control::auth::AuthCtx, session: &str) -> bool {
         Self::layout_admin(ctx)
             || self
@@ -443,6 +517,9 @@ impl DaemonService {
         session: &str,
     ) -> ControlResult<()> {
         ctx.require(thegn_core::control::Scope::Write)?;
+        if self.sweep_ended_layouts(session).await {
+            return Err(Self::layout_error(LayoutError::Expired));
+        }
         let (live, _, _) = self.live_layout_context(session).await?;
         if !live {
             return Err(Self::not_found(session));
@@ -488,6 +565,9 @@ impl DaemonService {
         session: &str,
     ) -> ControlResult<LayoutSnapshot> {
         ctx.require(thegn_core::control::Scope::Read)?;
+        if self.sweep_ended_layouts(session).await {
+            return Err(Self::layout_error(LayoutError::Expired));
+        }
         if !self.layout_admitted(ctx, session) {
             return Err(Self::layout_owner_error());
         }
@@ -538,6 +618,9 @@ impl DaemonService {
         update: LayoutUpdate,
     ) -> ControlResult<LayoutSnapshot> {
         ctx.require(thegn_core::control::Scope::Write)?;
+        if self.sweep_ended_layouts(&update.session_id).await {
+            return Err(Self::layout_error(LayoutError::Expired));
+        }
         if !self.layout_admitted(ctx, &update.session_id) {
             return Err(Self::layout_owner_error());
         }
@@ -1512,6 +1595,54 @@ impl DaemonService {
         }
     }
 
+    /// The `exited` outcome of a session that was live at a wait's lookup and
+    /// has since gone: the actor buries its tombstone before it drops its
+    /// mailbox or matchers, so the exit code is read from the graveyard.
+    async fn exited_after_live(&self, session: &str) -> WaitOutcome {
+        WaitOutcome {
+            matched: true,
+            condition: "exited".into(),
+            exit_code: self
+                .tombs
+                .lock()
+                .await
+                .get(session, now_ms())
+                .and_then(|t| t.exit_code),
+        }
+    }
+
+    /// Wait for the exit frame after a live actor rejects or drops a request.
+    /// The actor publishes this only after inserting its tombstone, so a
+    /// mailbox handoff cannot resolve with a missing exit code.
+    async fn exited_after_live_feed(
+        &self,
+        rx: &mut broadcast::Receiver<Arc<EventFrame>>,
+        session: &str,
+    ) -> WaitOutcome {
+        loop {
+            match rx.recv().await {
+                Ok(frame) => {
+                    if let EventFrame::SessionExit {
+                        session: exited,
+                        code,
+                    } = &*frame
+                        && exited == session
+                    {
+                        return WaitOutcome {
+                            matched: true,
+                            condition: "exited".into(),
+                            exit_code: *code,
+                        };
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => {
+                    return self.exited_after_live(session).await;
+                }
+            }
+        }
+    }
+
     pub(crate) fn emit(&self, frame: EventFrame) {
         let _ = self.events.send(Arc::new(frame)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
     }
@@ -1655,6 +1786,32 @@ where
         .filter(|row| is_local(row))
         .find(|row| canonicalize(&row.worktree) == want)
         .map(|row| IssueRoot::Repo(std::path::PathBuf::from(&row.repo_root)))
+}
+
+/// The registered repo root whose merge queue `merge.list` reads for
+/// `requested`: a registered workspace root, or a registered worktree's
+/// `repo_root` (remote rows included: the queue is keyed by the registry's
+/// strings, so no host filesystem access is needed for them). Matching follows
+/// `registered_issue_root` and runs no git. `None` when unregistered.
+fn registered_merge_root<F>(
+    workspaces: &[thegn_core::models::WorkspaceRow],
+    worktrees: &[thegn_core::models::WorktreeRow],
+    requested: &str,
+    canonicalize: F,
+) -> Option<std::path::PathBuf>
+where
+    F: Fn(&str) -> std::path::PathBuf,
+{
+    match registered_issue_root(workspaces, worktrees, requested, canonicalize)? {
+        IssueRoot::Repo(root) => Some(root),
+        // Only an exact match to a non-local row yields `Global`.
+        IssueRoot::Global => worktrees
+            .iter()
+            .find(|row| row.worktree == requested)
+            .map(|row| row.repo_root.trim())
+            .filter(|root| !root.is_empty())
+            .map(std::path::PathBuf::from),
+    }
 }
 
 impl DaemonService {
@@ -2759,20 +2916,38 @@ impl ControlApi for DaemonService {
 
             let mut hits = Vec::new();
             let mut histories = Vec::new();
-            for (session_id, worktree, tx) in targets {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                if tx
-                    .send(SessionMsg::SearchHistory { reply: reply_tx })
-                    .await
-                    .is_err()
-                {
-                    continue;
+            // Every actor is asked at once, each under its own deadline, so one
+            // wedged session costs at most one timeout and never the request.
+            let replies = futures::future::join_all(targets.into_iter().map(
+                |(session_id, worktree, tx)| async move {
+                    let ask = async {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        tx.send(SessionMsg::SearchHistory { reply: reply_tx })
+                            .await
+                            .ok()?;
+                        reply_rx.await.ok()
+                    };
+                    let reply = tokio::time::timeout(SESSION_SEARCH_ACTOR_TIMEOUT, ask).await;
+                    (session_id, worktree, reply)
+                },
+            ))
+            .await;
+            let mut missed_actor = false;
+            for (session_id, worktree, reply) in replies {
+                match reply {
+                    Ok(Some(history)) => histories.push((session_id, worktree, history, None)),
+                    // The actor ended mid-search: its tombstone tail below
+                    // stands in for it.
+                    Ok(None) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "thegn::daemon",
+                            session = %session_id,
+                            "sessions.search skipped an actor that did not answer in time"
+                        );
+                        missed_actor = true;
+                    }
                 }
-                let history = match reply_rx.await {
-                    Ok(history) => history,
-                    Err(_) => continue,
-                };
-                histories.push((session_id, worktree, history, None));
             }
             // Tombstones already retain a small, bounded plain-text tail. Add
             // that existing memory to the same off-loop matcher; do not read
@@ -2845,7 +3020,7 @@ impl ControlApi for DaemonService {
                 if let Some(error) = engine.error() {
                     return Err(ControlError::InvalidArgument(error.to_string()));
                 }
-                let mut truncated = engine.truncated();
+                let mut truncated = engine.truncated() || missed_actor;
                 for matched in engine.matches() {
                     let Some((session_id, worktree, closed_at_ms)) =
                         metadata.get(matched.pane_id as usize)
@@ -3424,13 +3599,49 @@ impl ControlApi for DaemonService {
             // waiting on the feed rather than lost in the gap.
             let mut rx = self.events.subscribe();
 
+            // ONE lookup, and every branch below works off its answer. A second
+            // lookup would race the actor's teardown: a session that buries its
+            // tombstone and leaves the table in between would read as a 404 or a
+            // conflict, though a closed session still answers. The live sender
+            // stays valid for the whole call (a send to a gone actor simply
+            // fails), and the feed was subscribed first, so a later exit is seen.
+            //
             // A dead session answers every condition at once. No supervisor
             // should ever block on a corpse, and the exit code is the answer it
             // actually wanted.
-            if let Lookup::Dead(t) = self.lookup(session).await {
+            let tx = match self.lookup(session).await {
+                Lookup::Live(tx) => tx,
+                Lookup::Unknown => return Err(Self::not_found(session)),
+                Lookup::Dead(t) => {
+                    if let WaitCondition::OutputMatches { regex } = &cond {
+                        // ...except a pattern that genuinely appears in the retained
+                        // tail: it did match, and saying "exited" would be a lie.
+                        let re = thegn_core::output_match::compile_wait_regex(regex)
+                            .map_err(|e| ControlError::Conflict(e.to_string()))?;
+                        if thegn_core::output_match::first_match_line(
+                            &re,
+                            t.history_tail.iter().map(String::as_str),
+                        )
+                        .is_some()
+                        {
+                            return Ok(WaitOutcome {
+                                matched: true,
+                                condition: "output_matches".into(),
+                                exit_code: t.exit_code,
+                            });
+                        }
+                    }
+                    return Ok(Self::exited_outcome(&t));
+                }
+            };
+
+            // The actor inserts its tombstone before broadcasting SessionExit.
+            // If this request subscribed just after that broadcast but looked
+            // up the still-present live entry before teardown removed it, the
+            // feed cannot deliver the frame retroactively. Recheck only the
+            // tombstone (never the session table) to close that handoff.
+            if let Some(t) = self.tombstone(session).await {
                 if let WaitCondition::OutputMatches { regex } = &cond {
-                    // ...except a pattern that genuinely appears in the retained
-                    // tail: it did match, and saying "exited" would be a lie.
                     let re = thegn_core::output_match::compile_wait_regex(regex)
                         .map_err(|e| ControlError::Conflict(e.to_string()))?;
                     if thegn_core::output_match::first_match_line(
@@ -3451,10 +3662,10 @@ impl ControlApi for DaemonService {
 
             match cond {
                 // Event-driven, never polled: block on the feed until the
-                // target session exits.
+                // target session exits. The session was live at the lookup and
+                // the feed predates it, so its exit frame is still ahead of us.
                 WaitCondition::Exited => {
-                    // best-effort: registered-send that surfaces 404 via `?`; the discard drops only the success value
-                    let _ = self.entry_tx(session).await?; // 404 if already gone
+                    drop(tx);
                     let feed = async {
                         loop {
                             match rx.recv().await {
@@ -3506,7 +3717,6 @@ impl ControlApi for DaemonService {
                         _ => PaneAgentState::Done,
                     };
                     let label = state_label(want);
-                    let tx = self.live_tx(session).await?;
 
                     // Level check before blocking: a condition that is ALREADY
                     // true must resolve now, not wait for a transition that has
@@ -3521,6 +3731,7 @@ impl ControlApi for DaemonService {
                         });
                     }
 
+                    drop(tx);
                     let feed = await_state(&mut rx, session, want, label);
                     Ok(with_timeout(feed, timeout_ms, label).await)
                 }
@@ -3532,14 +3743,20 @@ impl ControlApi for DaemonService {
                         // caller's mistake and deserves a 4xx, not an internal
                         // error raised from a task nobody is awaiting.
                         .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    let tx = self.live_tx(session).await?;
                     let (reply_tx, reply_rx) = oneshot::channel();
-                    tx.send(SessionMsg::WatchOutput {
-                        re: Box::new(re),
-                        reply: reply_tx,
-                    })
-                    .await
-                    .map_err(|_| Self::not_found(session))?;
+                    let sent = tx
+                        .send(SessionMsg::WatchOutput {
+                            re: Box::new(re),
+                            reply: reply_tx,
+                        })
+                        .await;
+                    drop(tx);
+                    if sent.is_err() {
+                        // If the tombstone is not visible yet, wait for the
+                        // actor's exit frame; publication follows the tombstone.
+                        let feed = self.exited_after_live_feed(&mut rx, session);
+                        return Ok(with_timeout(feed, timeout_ms, "output_matches").await);
+                    }
 
                     // The actor checks the retained scrollback on receipt, so a
                     // pattern that already scrolled past resolves immediately;
@@ -3557,15 +3774,12 @@ impl ControlApi for DaemonService {
                             // observable, so the outcome is knowable here — and
                             // a supervisor that waited on a line it never got
                             // still has to tell a clean finish from a crash.
-                            Err(_) => WaitOutcome {
-                                matched: true,
-                                condition: "exited".into(),
-                                exit_code: self
-                                    .tombs
-                                    .lock()
-                                    .await
-                                    .get(session, now_ms())
-                                    .and_then(|t| t.exit_code),
+                            // The actor buries the tombstone before dropping
+                            // the matcher, so read it first; fall back to the
+                            // exit frame only if it is not visible yet.
+                            Err(_) => match self.tombstone(session).await {
+                                Some(t) => Self::exited_outcome(&t),
+                                None => self.exited_after_live_feed(&mut rx, session).await,
                             },
                         }
                     };
@@ -3743,12 +3957,29 @@ impl ControlApi for DaemonService {
         worktree: &'a str,
     ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
         Box::pin(async move {
-            let wt = worktree.to_string();
+            // Confined like every control-plane git/merge verb: the repo root
+            // comes from the registry, never from running git on the caller's
+            // string. A path thegn does not know has no thegn queue, so it reads
+            // as an empty queue (the MCP contract), identically for a real
+            // unregistered repo, a non-repo and a missing path.
+            let (workspaces, worktrees) = self
+                .with_db(|db| {
+                    use thegn_core::store::WorkspaceStore;
+                    Ok((db.workspaces()?, db.worktrees()?))
+                })
+                .await?;
+            let requested = worktree.to_string();
             tokio::task::spawn_blocking(move || {
+                let Some(root) =
+                    registered_merge_root(&workspaces, &worktrees, &requested, |path| {
+                        std::fs::canonicalize(path)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path))
+                    })
+                else {
+                    return Ok(Vec::new());
+                };
                 let db = thegn_core::db::Db::open()?;
-                let root = crate::merge_ops::repo_root_of(std::path::Path::new(&wt))
-                    .ok_or_else(|| anyhow::anyhow!("{wt}: not inside a git repository"))?;
-                crate::merge_ops::rows_for_repo(&db, &root)
+                crate::merge_driver::rows_for_registered_repo(&db, &root)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
@@ -4259,10 +4490,8 @@ impl ControlApi for DaemonService {
                     let source = note.source.as_deref().unwrap_or("api");
                     // `thegn agent hook` carries its worktree as
                     // `agent-hook:<agent>@<path>`: the wire note has no field.
-                    let worktree = source
-                        .strip_prefix("agent-hook:")
-                        .and_then(|rest| rest.split_once('@'))
-                        .map(|(_, path)| path.to_string())
+                    let worktree = thegn_svc::control::agent_hook_worktree(source)
+                        .map(str::to_string)
                         .unwrap_or_default();
                     let message = if note.body.is_empty() {
                         note.title.clone()
@@ -5210,21 +5439,38 @@ impl ControlApi for DaemonService {
                             anyhow::bail!("worktrees.create: {message}");
                         }
                     };
-                {
+                // The registration itself is NOT best-effort: a created worktree
+                // is always registered, so a failed `put_worktree` rolls the
+                // worktree back (after the DB lock is released: the rollback runs
+                // git) and reports the path, instead of handing the caller an
+                // error for a worktree that exists on disk but not in the registry.
+                let registered = {
                     let db = db.lock().expect("daemon db lock");
                     let tab = thegn_core::repo::branch_tab(&slug, branch);
-                    let _ = db.put_worktree(&tab, &root_w, &wt_w, branch, None, None); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    if let Some(id) = &issue {
-                        let _ = db.link_issue(&wt_w, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    }
-                    if let Some(warning) = crate::cmd::wt::file_configured_default(
-                        &db,
-                        cfg.default_folder.as_deref(),
-                        &root_w,
-                        &wt_w,
-                    ) {
-                        tracing::warn!(target: "thegn::worktree_create", "{warning}");
-                    }
+                    db.put_worktree(&tab, &root_w, &wt_w, branch, None, None)
+                        .map(|_| {
+                            if let Some(id) = &issue {
+                                let _ = db.link_issue(&wt_w, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                            }
+                            if let Some(warning) = crate::cmd::wt::file_configured_default(
+                                &db,
+                                cfg.default_folder.as_deref(),
+                                &root_w,
+                                &wt_w,
+                            ) {
+                                tracing::warn!(target: "thegn::worktree_create", "{warning}");
+                            }
+                        })
+                };
+                if registered.is_err() {
+                    let rollback_failed = crate::worktree_lifecycle::rollback_remove(
+                        cfg, root, path, branch,
+                    )
+                    .is_err();
+                    return Err(anyhow::Error::new(WorktreeCreateRegistrationFailure {
+                        path: wt_w,
+                        rollback_failed,
+                    }));
                 }
                 if background_post_create
                     && let Err(e) = crate::worktree_lifecycle::spawn_event(
@@ -5244,7 +5490,7 @@ impl ControlApi for DaemonService {
             })
             .await
             .map_err(join)?
-            .map_err(ControlError::Internal)?;
+            .map_err(worktree_create_control_error)?;
             if let Some(env_name) = req.env_name.as_deref() {
                 let path = wt_str.clone();
                 let env_name = env_name.to_string();
@@ -5620,6 +5866,72 @@ fn redact_session_search_line(line: &str) -> String {
 mod tests {
     use super::*;
 
+    const FORK_WRITER_MARKER: &str = "the-3410-controlled-handoff";
+
+    struct ForkWriterGate {
+        started: tokio::sync::oneshot::Sender<std::path::PathBuf>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    static FORK_WRITER_GATE: std::sync::Mutex<Option<ForkWriterGate>> = std::sync::Mutex::new(None);
+    static FORK_WRITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn controlled_fork_handoff(child: &str, text: &str) -> anyhow::Result<std::path::PathBuf> {
+        let path = super::super::fork::write_handoff(child, text)?;
+        if !text.contains(FORK_WRITER_MARKER) {
+            return Ok(path);
+        }
+        let gate = FORK_WRITER_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing controlled fork writer gate"))?;
+        gate.started
+            .send(path.clone())
+            .map_err(|_| anyhow::anyhow!("fork writer test stopped waiting"))?;
+        gate.release
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|error| anyhow::anyhow!("fork writer was not released: {error}"))?;
+        Ok(path)
+    }
+
+    struct ResetForkWriter;
+
+    impl Drop for ResetForkWriter {
+        fn drop(&mut self) {
+            super::super::fork::set_test_handoff_writer(None);
+        }
+    }
+
+    async fn open_fork_history_source(service: &DaemonService) -> SessionInfo {
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let source = service
+            .open(OpenSpec {
+                argv: vec![
+                    sh,
+                    "-c".into(),
+                    format!("printf '{FORK_WRITER_MARKER}\\n'; while :; do sleep 1; done"),
+                ],
+                ..Default::default()
+            })
+            .await
+            .expect("open fork history source");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let EventFrame::PaneSnapshot { bytes, .. } =
+                service.snapshot(&source.id).await.expect("source snapshot")
+                && String::from_utf8_lossy(&bytes).contains(FORK_WRITER_MARKER)
+            {
+                return source;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "source history arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     #[test]
     fn stale_initial_layout_update_is_rejected_before_snapshot_creation() {
         let stale_epoch = LayoutUpdate {
@@ -5694,6 +6006,47 @@ mod tests {
             .await
             .expect("worktree-scoped tombstone search");
         assert!(other_worktree.hits.is_empty());
+    }
+
+    /// One wedged actor must not hang `sessions.search` (THE-3426): it is
+    /// skipped after a bounded wait, the reply says it is truncated, and the
+    /// sessions that did answer are still searched.
+    #[tokio::test(start_paused = true)]
+    async fn session_search_skips_a_wedged_actor_and_reports_truncation() {
+        let (svc, _) = service(0);
+        // Accepts the request into its mailbox and never answers.
+        let (wedged_tx, _wedged_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("wedged".into(), shutdown_test_entry(wedged_tx));
+        let (live_tx, mut live_rx) = mpsc::channel(1);
+        let mut answering = shutdown_test_entry(live_tx);
+        answering.meta.id = "answering".into();
+        svc.sessions
+            .lock()
+            .await
+            .insert("answering".into(), answering);
+        tokio::spawn(async move {
+            while let Some(msg) = live_rx.recv().await {
+                if let SessionMsg::SearchHistory { reply } = msg {
+                    let mut history = thegn_core::history::HistoryBuffer::new(4);
+                    history.push_line_at("needle-42", std::time::SystemTime::now());
+                    let _ = reply.send(history);
+                }
+            }
+        });
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            svc.search_sessions("needle-42", None, false),
+        )
+        .await
+        .expect("a wedged actor must not hang the search")
+        .expect("search");
+        assert!(reply.truncated, "a skipped actor marks the reply truncated");
+        assert_eq!(reply.hits.len(), 1, "{:?}", reply.hits);
+        assert_eq!(reply.hits[0].session_id, "answering");
     }
 
     #[tokio::test]
@@ -6281,6 +6634,297 @@ mod tests {
 
         assert_eq!(tokio::time::Instant::now(), started);
         assert!(svc.sessions.lock().await.is_empty());
+    }
+    /// THE-3423: a real PTY session that opens and exits between samples is
+    /// real use. Sampling only `sessions.len()` would miss that admission.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let window = std::time::Duration::from_secs(30);
+        let janitor = tokio::spawn(super::super::idle_exit_loop(
+            Arc::clone(&svc),
+            shutdown.clone(),
+            window,
+        ));
+        // Samples at 10s and 20s: idle since 10s.
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "brief-use".into(),
+                argv: vec![sh, "-c".into(), "exit 0".into()],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "sh".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+                prompt_file: None,
+            },
+        )
+        .await
+        .expect("short-lived session admitted");
+        // The child's exit is real time even under the paused clock: bound
+        // the wait by the wall clock, not a fixed number of yields.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if svc.sessions.lock().await.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            svc.sessions.lock().await.is_empty(),
+            "child exited between samples"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert!(
+            !shutdown.is_cancelled(),
+            "a short-lived session must reset the idle window"
+        );
+        assert!(svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        // Idle again from the 40s sample: the window ends at 70s.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
+        assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        janitor.await.expect("idle-exit loop ends after cancelling");
+    }
+
+    /// THE-3423: admission and the final idle check contend on the production
+    /// registration locks. The winner stays alive; a later open is refused.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_exit_fence_serializes_real_admission_and_refuses_loser() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let order = std::sync::atomic::Ordering::Acquire;
+        let sampled = svc.session_opens.load(order);
+        let registration = svc.actor_tasks.lock().await;
+        let opening = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+                crate::daemon::fork::spawn_session(
+                    &svc,
+                    crate::daemon::fork::SpawnRequest {
+                        id: "wins-fence".into(),
+                        argv: vec![sh, "-c".into(), "sleep 30".into()],
+                        cwd: None,
+                        env: Vec::new(),
+                        rows: 24,
+                        cols: 80,
+                        worktree: None,
+                        program: "sh".into(),
+                        recipe: None,
+                        forked_from: None,
+                        handoff: None,
+                        prompt_file: None,
+                    },
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let fence = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { super::super::close_admission_if_idle(&svc, sampled).await })
+        };
+        tokio::task::yield_now().await;
+        drop(registration);
+        opening
+            .await
+            .expect("open task joins")
+            .expect("open wins admission");
+        assert!(!fence.await.expect("fence joins"));
+        assert!(
+            svc.accepting.load(order),
+            "an admitted open keeps admission open"
+        );
+        svc.shutdown_sessions().await;
+        let sampled = svc.session_opens.load(order);
+        assert!(super::super::close_admission_if_idle(&svc, sampled).await);
+        assert!(
+            !svc.accepting.load(order),
+            "idle-exit closes the gate before it cancels"
+        );
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let refused = crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "loses-fence".into(),
+                argv: vec![sh, "-c".into(), "sleep 30".into()],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "sh".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+                prompt_file: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(thegn_svc::control::ControlError::Conflict(message))
+                if message == "daemon is shutting down"
+        ));
+    }
+
+    /// THE-3423: the lease pass waits for the DB mutex on the blocking pool.
+    /// On a single-worker runtime, a pass that locked it inline parked the
+    /// only worker until the holder let go, so nothing else could run.
+    #[test]
+    fn lease_pass_waits_for_the_db_off_the_async_worker() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (watchdog_tx, watchdog_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let db = Arc::clone(&svc.db);
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                let guard = db.lock().expect("db lock");
+                held_tx.send(()).expect("signal held");
+                if watchdog_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok()
+                {
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_millis(500));
+                }
+                released.store(true, std::sync::atomic::Ordering::Release);
+                drop(guard);
+            })
+        };
+        held_rx.recv().expect("holder took the db lock");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let worker_stayed_free = runtime.block_on(async {
+            let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
+            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx));
+            let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
+            let progress = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let _ = progress_tx.send(());
+            });
+            watchdog_tx.send(()).expect("start bounded watchdog");
+            let acknowledged =
+                tokio::time::timeout(std::time::Duration::from_millis(250), progress_rx)
+                    .await
+                    .is_ok();
+            lease.abort();
+            progress.abort();
+            acknowledged && !released.load(std::sync::atomic::Ordering::Acquire)
+        });
+        release_tx.send(()).expect("release db lock holder");
+        holder.join().expect("holder thread");
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            worker_stayed_free,
+            "the lease pass blocked the async worker on the DB mutex"
+        );
+    }
+
+    /// THE-3423: post-bind teardown retires the row and its leases and unlinks
+    /// only the bound Unix socket.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_teardown_runs_when_post_bind_startup_fails() {
+        use std::os::unix::fs::MetadataExt as _;
+        use thegn_core::store::ControlStore as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bound socket");
+        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
+        let identity = (metadata.dev(), metadata.ino());
+        {
+            let db = svc.db.lock().expect("db lock");
+            db.put_daemon(&thegn_core::store::DaemonRow {
+                daemon_id: svc.daemon_id.clone(),
+                pid: i64::from(std::process::id()),
+                scope: "v1-scope-a".into(),
+                endpoint: sock.display().to_string(),
+                tcp_addr: None,
+                control_origin: None,
+                hostname: "build-host-1".into(),
+                version: "test".into(),
+                started_at: now_ms(),
+                heartbeat_at: now_ms(),
+            })
+            .expect("daemon row");
+            db.put_lease("s1", &svc.daemon_id, None, "relay", None, now_ms())
+                .expect("lease row");
+        }
+
+        let result = super::super::with_daemon_teardown(
+            async { Err(anyhow::anyhow!("bind 127.0.0.1:7777: address in use")) },
+            &svc,
+            &sock,
+            Some(identity),
+        )
+        .await;
+
+        let error = result.expect_err("the startup error is returned");
+        assert!(format!("{error:#}").contains("address in use"));
+        let db = svc.db.lock().expect("db lock");
+        assert!(
+            db.daemons()
+                .expect("daemons")
+                .iter()
+                .all(|row| row.daemon_id != svc.daemon_id),
+            "registry row retired"
+        );
+        assert!(db.leases(&svc.daemon_id).expect("leases").is_empty());
+        assert!(!sock.exists(), "socket file removed");
+        assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        assert!(svc.shutdown.is_cancelled());
+        drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_teardown_preserves_replacement_socket() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        let original = std::os::unix::net::UnixListener::bind(&sock).expect("original socket");
+        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
+        let identity = (metadata.dev(), metadata.ino());
+        std::fs::remove_file(&sock).expect("unlink old path");
+        let replacement =
+            std::os::unix::net::UnixListener::bind(&sock).expect("replacement socket");
+
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, &sock, Some(identity))
+            .await
+            .expect("teardown succeeds");
+
+        assert!(
+            sock.exists(),
+            "teardown must leave the replacement endpoint"
+        );
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        drop(replacement);
+        drop(original);
     }
 
     #[tokio::test(start_paused = true)]
@@ -7052,6 +7696,58 @@ mod tests {
         db.worktrees().unwrap().remove(0)
     }
 
+    /// `merge.list` resolves its repo root from the registry alone: a remote
+    /// row's registered root is used as-is, an unregistered path is `None`.
+    #[test]
+    fn registered_merge_root_matching_rules() {
+        use std::path::PathBuf;
+        let workspaces = [ws("/r")];
+        let rows = [
+            wt_row("/r-wt", "/r", "local"),
+            wt_row("/prov/wt", "/r", r#"{"kind":"provider"}"#),
+        ];
+        let canon = |p: &str| PathBuf::from(p);
+        let root = |p: &str| registered_merge_root(&workspaces, &rows, p, canon);
+        assert_eq!(root("/r"), Some(PathBuf::from("/r")));
+        assert_eq!(root("/r-wt"), Some(PathBuf::from("/r")));
+        assert_eq!(root("/prov/wt"), Some(PathBuf::from("/r")));
+        assert_eq!(root("/r/sub"), None, "a subpath is not registered");
+        assert_eq!(root("/elsewhere"), None);
+    }
+
+    /// `merge.list` never runs git on an unregistered caller path (THE-3426):
+    /// a real git repo with queued rows that thegn's registry does not know
+    /// reads as an empty queue, while the same repo once registered lists them.
+    #[tokio::test]
+    async fn merge_list_reads_only_registered_repos() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = claimed_queue_repo(false);
+        let root_s = root.to_string_lossy().to_string();
+        let nested = root.join("unregistered-queue-row");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_s = nested.to_string_lossy().into_owned();
+        use thegn_core::store::WorktreeAuxStore;
+        thegn_core::db::Db::open()
+            .unwrap()
+            .enqueue_merge(&nested_s, "orphan", "main")
+            .unwrap();
+
+        let (unregistered, _rx) = service(0);
+        assert!(
+            unregistered.merge_list(&root_s).await.unwrap().is_empty(),
+            "an unregistered repo is never resolved through git"
+        );
+
+        let registered = service_with_registered(&root, &root).await;
+        let rows = registered.merge_list(&root_s).await.unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "unregistered queue paths are ignored: {rows:?}"
+        );
+        assert_eq!(rows[0].worktree, root_s);
+    }
+
     #[test]
     fn registered_issue_root_matching_rules() {
         use std::path::PathBuf;
@@ -7718,6 +8414,104 @@ mod tests {
             svc.db.lock().unwrap().worktree_env(&info.path).unwrap(),
             Some("build".into())
         );
+    }
+
+    /// A created worktree is always registered (THE-3426): when the registry
+    /// write fails, `worktrees.create` rolls the worktree back and reports the
+    /// failure, rather than answering success for an unregistered worktree.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
+    async fn worktree_create_rolls_back_when_registration_fails() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = thegn_core::util::git_cmd(repo.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+
+        let state = tempfile::tempdir().unwrap();
+        let db_path = state.path().join("daemon.db");
+        let (mut svc, _rx) = service(0);
+        svc.db = Arc::new(Mutex::new(Db::open_at(&db_path).unwrap()));
+        let expected_path = thegn_core::worktree::allocate_worktree_path(
+            repo.path(),
+            "registration-fails",
+            &thegn_core::config::Config::default(),
+        )
+        .unwrap()
+        .display()
+        .to_string();
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_worktree_rows BEFORE INSERT ON worktrees
+                 BEGIN SELECT RAISE(ABORT, 'registry write refused'); END;",
+            )
+            .unwrap();
+
+        let result = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                repo: Some(repo.path().to_string_lossy().into_owned()),
+                branch: Some("registration-fails".into()),
+                ..Default::default()
+            })
+            .await;
+        match &result {
+            Err(ControlError::FailedPrecondition(message)) => {
+                assert!(message.contains("could not register"), "{message}");
+                assert!(message.contains("rollback completed"), "{message}");
+                assert!(
+                    message.contains(&expected_path),
+                    "the caller can locate the checkout: {message}"
+                );
+                assert!(
+                    !message.contains("registry write refused"),
+                    "database details stay private: {message}"
+                );
+            }
+            other => panic!("an unregistered worktree must not be reported created: {other:?}"),
+        }
+        let listed = git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            listed.matches("worktree ").count(),
+            1,
+            "the created worktree is rolled back: {listed}"
+        );
+
+        let rollback_failure =
+            worktree_create_control_error(anyhow::Error::new(WorktreeCreateRegistrationFailure {
+                path: "/safe/recovery/path".into(),
+                rollback_failed: true,
+            }));
+        match rollback_failure {
+            ControlError::FailedPrecondition(message) => {
+                assert!(message.contains("rollback failed"), "{message}");
+                assert!(message.contains("/safe/recovery/path"), "{message}");
+                assert!(message.contains("may remain"), "{message}");
+            }
+            other => panic!("rollback failure must reach the caller safely: {other:?}"),
+        }
     }
 
     #[test]
@@ -8498,6 +9292,7 @@ mod tests {
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
@@ -9980,6 +10775,287 @@ mod tests {
             );
             assert_eq!(out.condition, "exited", "{cond:?}");
             assert_eq!(out.exit_code, Some(5), "the outcome survives: {cond:?}");
+        }
+    }
+
+    /// The actor's exit frame can precede removal from the live table. A
+    /// waiter that subscribes in that interval has already missed the frame,
+    /// but the tombstone written before the broadcast makes the result
+    /// available from the one live lookup's follow-up check.
+    #[tokio::test]
+    async fn wait_after_exit_broadcast_before_live_removal_keeps_the_exit_code() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(17)),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(17),
+        });
+
+        let out = svc
+            .wait("s1", WaitCondition::Exited, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(17));
+    }
+
+    /// Teardown closes and drains the actor mailbox only after the tombstone
+    /// is written. Even while the live entry is still visible, a rejected
+    /// output-watch request therefore resolves with the known child status.
+    #[tokio::test]
+    async fn output_wait_after_mailbox_close_keeps_the_tombstone_exit_code() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let (msg_tx, msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        drop(msg_rx);
+
+        let waiter = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                svc.wait(
+                    "s1",
+                    WaitCondition::OutputMatches {
+                        regex: "never-seen".into(),
+                    },
+                    Some(5_000),
+                )
+                .await
+            }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(23)),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(23),
+        });
+
+        let out = waiter.await.unwrap().unwrap();
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(23));
+    }
+
+    /// Shared-layout authority does not outlive its session (THE-3426): once a
+    /// session leaves the live table, the next layout call drops its snapshot
+    /// and every owner row — including one left by a client that disconnected
+    /// without releasing — so a long-running daemon's maps stay bounded.
+    #[tokio::test]
+    async fn layout_authority_is_pruned_once_its_session_ends() {
+        let (svc, _rx) = service(0);
+        let ctx = thegn_svc::control::auth::AuthCtx {
+            pairing_id: "pair-1".into(),
+            label: "remote client".into(),
+            scopes: thegn_core::control::ScopeSet::parse("write"),
+            lead_confined: false,
+        };
+        for id in ["ended", "alive"] {
+            let (msg_tx, _msg_rx) = mpsc::channel(1);
+            svc.sessions
+                .lock()
+                .await
+                .insert(id.into(), shutdown_test_entry(msg_tx));
+            svc.admit_layout(&ctx, "client-a", id).await.expect("admit");
+        }
+        svc.shared_layouts.lock().unwrap().insert(
+            "ended".into(),
+            LayoutSnapshot {
+                binding: thegn_core::shared_layout::LayoutBinding {
+                    session_id: "ended".into(),
+                    workspace: "/w".into(),
+                    owner: "pair-1".into(),
+                    epoch: "d0".into(),
+                },
+                sequence: 0,
+                panes: vec!["ended".into()],
+            },
+        );
+        // The session ends; its client never releases.
+        svc.sessions.lock().await.remove("ended");
+
+        let ended_read = svc.shared_layout_read(&ctx, "ended").await;
+        assert!(
+            matches!(
+                &ended_read,
+                Err(ControlError::FailedPrecondition(message)) if message.contains("expired")
+            ),
+            "an ended binding keeps its expired response: {ended_read:?}"
+        );
+        assert!(
+            !svc.shared_layouts.lock().unwrap().contains_key("ended"),
+            "the expired response does not retain the snapshot"
+        );
+        assert!(
+            svc.layout_owners
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(session, _)| session != "ended"),
+            "the expired response does not retain authority"
+        );
+
+        svc.admit_layout(&ctx, "client-b", "alive")
+            .await
+            .expect("admit on the live session");
+
+        let owners = svc.layout_owners.lock().unwrap();
+        assert!(
+            owners.keys().all(|(session, _)| session == "alive"),
+            "owner rows of an ended session are dropped: {owners:?}"
+        );
+        assert_eq!(owners.len(), 2, "the live session keeps both clients");
+        assert!(
+            !svc.shared_layouts.lock().unwrap().contains_key("ended"),
+            "an ended session's snapshot is dropped"
+        );
+    }
+
+    /// Hold the first layout map after the sweep has started. A registration
+    /// racing that sweep must wait for the session-membership lock and then
+    /// install fresh authority after cleanup, rather than being removed using
+    /// the sweep's stale live-session snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn layout_sweep_serializes_with_concurrent_session_registration() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let layouts = Arc::clone(&svc.shared_layouts);
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_task = tokio::task::spawn_blocking(move || {
+            let _guard = layouts.lock().unwrap();
+            locked_tx.send(()).expect("report layout-map lock acquired");
+            release_rx.recv().expect("release layout-map lock");
+        });
+        locked_rx.await.expect("layout-map lock is held");
+
+        let sweep_svc = Arc::clone(&svc);
+        let sweep = tokio::spawn(async move { sweep_svc.sweep_ended_layouts("ended").await });
+        tokio::task::yield_now().await;
+
+        let registration_svc = Arc::clone(&svc);
+        let (started_tx, started_rx) = oneshot::channel();
+        let registration = tokio::spawn(async move {
+            started_tx.send(()).expect("report registration start");
+            let (msg_tx, _msg_rx) = mpsc::channel(1);
+            registration_svc
+                .sessions
+                .lock()
+                .await
+                .insert("fresh".into(), shutdown_test_entry(msg_tx));
+            registration_svc
+                .layout_owners
+                .lock()
+                .unwrap()
+                .insert(("fresh".into(), "client".into()), "pair".into());
+            registration_svc.shared_layouts.lock().unwrap().insert(
+                "fresh".into(),
+                LayoutSnapshot {
+                    binding: thegn_core::shared_layout::LayoutBinding {
+                        session_id: "fresh".into(),
+                        workspace: "/w".into(),
+                        owner: "pair".into(),
+                        epoch: "d0".into(),
+                    },
+                    sequence: 0,
+                    panes: vec!["fresh".into()],
+                },
+            );
+        });
+        started_rx.await.expect("registration task started");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(()).expect("release layout-map lock");
+        lock_task.await.expect("layout-map lock task completes");
+        sweep.await.expect("sweep completes");
+        registration.await.expect("registration completes");
+
+        assert!(svc.sessions.lock().await.contains_key("fresh"));
+        assert!(
+            svc.layout_owners
+                .lock()
+                .unwrap()
+                .contains_key(&("fresh".into(), "client".into()))
+        );
+        assert!(svc.shared_layouts.lock().unwrap().contains_key("fresh"));
+    }
+
+    /// A session that exits while a wait is being resolved still answers
+    /// `exited` with its code (THE-3426). The interleave is forced with the
+    /// session-table lock on the current-thread runtime: the waiter's lookup
+    /// sees the live session, and the teardown (remove from the table, bury the
+    /// tombstone, drop the mailbox, emit the exit) lands before the waiter can
+    /// read the table again. A second lookup there answered 404 / Conflict.
+    #[tokio::test]
+    async fn a_wait_racing_the_session_teardown_still_answers_exited() {
+        for cond in [
+            WaitCondition::Exited,
+            WaitCondition::Idle,
+            WaitCondition::Blocked,
+            WaitCondition::Done,
+            WaitCondition::OutputMatches {
+                regex: "NEVER".into(),
+            },
+        ] {
+            let (svc, _rx) = service(0);
+            let svc = Arc::new(svc);
+            let (msg_tx, msg_rx) = mpsc::channel(4);
+            svc.sessions
+                .lock()
+                .await
+                .insert("s1".into(), shutdown_test_entry(msg_tx));
+
+            let table = Arc::clone(&svc.sessions);
+            let held = table.lock().await;
+            let waiter = tokio::spawn({
+                let svc = Arc::clone(&svc);
+                let cond = cond.clone();
+                async move { svc.wait("s1", cond, Some(5_000)).await }
+            });
+            // Let the waiter subscribe and queue on the table lock.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+            // FIFO: the waiter's lookup runs first, then this teardown.
+            let mut guard = table.lock().await;
+            guard.remove("s1");
+            svc.tombs.lock().await.insert(
+                "s1".into(),
+                super::super::tombstone::tests::tomb("s1", Some(7)),
+                now_ms(),
+            );
+            drop(msg_rx);
+            svc.emit(EventFrame::SessionExit {
+                session: "s1".into(),
+                code: Some(7),
+            });
+            drop(guard);
+
+            let out = waiter
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("a closed session still answers {cond:?}: {e:?}"));
+            assert!(out.matched, "{cond:?}");
+            assert_eq!(out.condition, "exited", "{cond:?}");
+            assert_eq!(out.exit_code, Some(7), "the outcome survives: {cond:?}");
         }
     }
 
@@ -12643,6 +13719,200 @@ mod tests {
         assert!(dead.to_string().contains("sessions.open"));
         // `EnvVarGuard` restores the caller's state root after all daemon work
         // has stopped, so this test never touches the normal profile.
+    }
+
+    /// A rejected lineage insert must leave the fork successful while the
+    /// daemon warning includes the real SQLite cause and child id.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fork_lineage_database_failure_is_logged_without_failing_fork() {
+        use std::io::{self, Write};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (service, _events) = service(0);
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let source = service
+            .open(OpenSpec {
+                argv: vec![sh, "-c".into(), "while :; do sleep 1; done".into()],
+                ..Default::default()
+            })
+            .await
+            .expect("open source");
+        service
+            .db
+            .lock()
+            .unwrap()
+            .conn_for_test()
+            .execute_batch(
+                "CREATE TRIGGER reject_session_fork BEFORE INSERT ON session_forks \
+                 BEGIN SELECT RAISE(ABORT, 'injected lineage database cause'); END;",
+            )
+            .expect("install lineage failure trigger");
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let child = ControlApi::fork(
+            &service,
+            ForkSpec {
+                session: source.id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("lineage failure does not fail an otherwise successful fork");
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).expect("UTF-8 log");
+        assert!(log.contains("WARN"), "log: {log}");
+        assert!(log.contains(&child.id), "log: {log}");
+        assert!(
+            log.contains("injected lineage database cause"),
+            "log: {log}"
+        );
+        assert!(!log.contains("the daemon could not complete the request"));
+        service.kill(&child.id).await.expect("kill child");
+        service.kill(&source.id).await.expect("kill source");
+    }
+
+    /// A blocked handoff writer must not prevent a sibling task from running
+    /// on the same current-thread runtime while the fork request is pending.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fork_request_schedules_handoff_off_current_thread_runtime() {
+        let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
+        let _state = crate::testenv::IsolatedState::new();
+        let (service, _events) = service(0);
+        let service = Arc::new(service);
+        let source = open_fork_history_source(&service).await;
+        let source_id = source.id.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *FORK_WRITER_GATE.lock().unwrap() = Some(ForkWriterGate {
+            started: started_tx,
+            release: release_rx,
+        });
+        super::super::fork::set_test_handoff_writer(Some(controlled_fork_handoff));
+        let _reset_writer = ResetForkWriter;
+
+        let fork_service = Arc::clone(&service);
+        let fork = tokio::spawn(async move {
+            ControlApi::fork(
+                fork_service.as_ref(),
+                ForkSpec {
+                    session: source_id,
+                    scrollback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        let path = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("handoff writer started")
+            .expect("writer returned its path");
+        let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _sent = progress_tx.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), progress_rx)
+            .await
+            .expect("sibling task ran while writer was blocked")
+            .expect("progress signal");
+        release_tx.send(()).expect("release blocked handoff writer");
+        let child = fork
+            .await
+            .expect("fork task joined")
+            .expect("fork succeeded");
+        assert!(
+            path.exists(),
+            "child actor owns the handoff after fork succeeds"
+        );
+        service.kill(&child.id).await.expect("kill child");
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < cleanup_deadline,
+                "child actor cleaned its handoff"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        service.kill(&source.id).await.expect("kill source");
+    }
+
+    /// Cancelling a fork after its blocking writer starts leaves cleanup with
+    /// the writer until it finishes, then removes the unowned handoff file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_fork_cleans_handoff_after_writer_finishes() {
+        let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
+        let _state = crate::testenv::IsolatedState::new();
+        let (service, _events) = service(0);
+        let service = Arc::new(service);
+        let source = open_fork_history_source(&service).await;
+        let source_id = source.id.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *FORK_WRITER_GATE.lock().unwrap() = Some(ForkWriterGate {
+            started: started_tx,
+            release: release_rx,
+        });
+        super::super::fork::set_test_handoff_writer(Some(controlled_fork_handoff));
+        let _reset_writer = ResetForkWriter;
+
+        let fork_service = Arc::clone(&service);
+        let fork = tokio::spawn(async move {
+            ControlApi::fork(
+                fork_service.as_ref(),
+                ForkSpec {
+                    session: source_id,
+                    scrollback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        let path = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("handoff writer started")
+            .expect("writer returned its path");
+        fork.abort();
+        assert!(
+            fork.await
+                .expect_err("fork task is cancelled")
+                .is_cancelled()
+        );
+        release_tx.send(()).expect("release blocked handoff writer");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "orphan handoff was removed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        service.kill(&source.id).await.expect("kill source");
     }
 
     /// A daemon keeps its boot config as a fallback, but an agent open uses the

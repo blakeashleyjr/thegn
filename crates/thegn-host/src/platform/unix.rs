@@ -1752,3 +1752,44 @@ mod interrupt_guard_tests {
         assert!(!guard.fired());
     }
 }
+
+#[cfg(test)]
+mod autopilot_status_path_tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "test fixture git")]
+    fn status_rejects_non_utf8_path_from_a_real_git_checkout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let checkout = temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"checkout-\xff".to_vec()));
+        std::fs::create_dir(&checkout).expect("create checkout");
+        let output = thegn_core::util::git_cmd(&checkout)
+            .args(["init", "--quiet"])
+            .output()
+            .expect("run git init");
+        assert!(output.status.success(), "git init failed: {output:?}");
+
+        let error = crate::cmd::autopilot::status_from(
+            &thegn_core::config::Config::default(),
+            &checkout,
+            true,
+        )
+        .expect_err("status must reject a native path it cannot key losslessly");
+        assert!(error.to_string().contains("unambiguous UTF-8 repository path"));
+    }
+
+    #[test]
+    fn autopilot_repository_key_rejects_replacement_character_collisions() {
+        let invalid = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/thegn-repo-\xff".to_vec(),
+        ));
+        let replacement = std::path::Path::new("/tmp/thegn-repo-\u{fffd}");
+        let invalid_key = crate::autopilot_driver::autopilot_repo_key(&invalid);
+        let replacement_key = crate::autopilot_driver::autopilot_repo_key(replacement);
+
+        assert!(invalid_key.is_none());
+        assert!(replacement_key.is_none());
+    }
+}

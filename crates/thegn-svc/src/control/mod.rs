@@ -330,6 +330,8 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
             widen_permissions: a.widen_permissions,
             fork: a.fork,
             native_session_id: a.native_session_id.is_some(),
+            resume: a.resume.is_some(),
+            continue_last: a.continue_last,
         }),
         already_capped: spec.already_capped,
         automation_origin: spec.automation_origin.is_some(),
@@ -763,6 +765,17 @@ pub struct PushedNote {
     /// Automation ancestry for loop prevention; absent for human/API pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_origin: Option<AutomationOrigin>,
+}
+
+/// Extract the worktree encoded in an agent-hook notification source.
+///
+/// The source format is `agent-hook:<agent>@<worktree>` because the wire note
+/// has no separate worktree field.
+pub fn agent_hook_worktree(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("agent-hook:")
+        .and_then(|rest| rest.split_once('@'))
+        .map(|(_, worktree)| worktree)
 }
 
 /// Wire-safe automation ancestry shared by generated sessions and notes.

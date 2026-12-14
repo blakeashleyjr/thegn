@@ -331,13 +331,22 @@ fn is_graph_char(ch: char) -> bool {
     matches!(ch, '*' | '|' | '/' | '\\' | '_' | '-' | '.' | ' ')
 }
 
-fn log_graph_args(n: &str, local: bool) -> Vec<&str> {
-    let mut args = vec!["log", "--graph"];
-    if local {
-        args.extend(["--no-show-signature", "--color=never"]);
-    }
-    args.extend(["--format=%x1f%h%x1f%D%x1f%s", "-n", n]);
-    args
+/// `git log --graph` argv for [`parse_log_graph`]. Signature and colour
+/// output are disabled for every location (local, remote and provider alike):
+/// `log.showSignature` or `color.ui=always` would otherwise splice verifier or
+/// ANSI text into the graph and make the parser reject the whole read. Both
+/// flags predate every git the remote paths support (`reflog` already passes
+/// `--no-show-signature` unconditionally).
+fn log_graph_args(n: &str) -> Vec<&str> {
+    vec![
+        "log",
+        "--graph",
+        "--no-show-signature",
+        "--color=never",
+        "--format=%x1f%h%x1f%D%x1f%s",
+        "-n",
+        n,
+    ]
 }
 
 /// Parse unified-diff output (`git diff -U3 -- <path>`) into hunks, capping
@@ -541,7 +550,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// The last `n` commits as graph rows (glyph prefix + sha/subject/refs).
     fn log_graph(&self, loc: &GitLoc, n: usize) -> Result<Vec<LogRow>> {
         let n = n.to_string();
-        let out = run(loc, &log_graph_args(&n, !loc.is_remote()))?;
+        let out = run(loc, &log_graph_args(&n))?;
         parse_log_graph(&out)
     }
 
@@ -747,6 +756,9 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     }
 
     /// Full commit metadata and first-parent diff for the read-only detail region.
+    /// `--no-show-signature`: a UI read must not execute the repo's configured
+    /// `gpg.program` (honoured via `log.showSignature`), and verifier text is
+    /// not part of the detail view.
     fn commit_show(&self, loc: &GitLoc, sha: &str) -> Result<String> {
         run(
             loc,
@@ -754,6 +766,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
                 "-c",
                 "diff.noprefix=false",
                 "show",
+                "--no-show-signature",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -863,7 +876,7 @@ fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
 fn decode_strict(bytes: Vec<u8>, args: &[&str]) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| {
         anyhow::anyhow!(
-            "git {} output is not valid UTF-8 (non-UTF-8 path); refusing a lossy decode",
+            "git {} output is not valid UTF-8 (path or commit metadata); refusing a lossy decode",
             args.join(" ")
         )
     })
@@ -2189,6 +2202,38 @@ fn stat_gitdir(loc: &GitLoc) -> Option<std::path::PathBuf> {
     }
 }
 
+/// The bridged glyph batch's branch read. `symbolic-ref` (not `rev-parse
+/// --abbrev-ref HEAD`) so an unborn branch — a worktree with no commits yet —
+/// still names its branch, matching the local CLI/gix reads.
+const GLYPH_BRANCH_ARGV: [&str; 4] = ["symbolic-ref", "--quiet", "--short", "HEAD"];
+
+/// Map a `GLYPH_BRANCH_ARGV` result to the branch glyph: exit 0 is the
+/// branch name, exit 1 is a detached HEAD (reported as `"HEAD"`, like the
+/// other backends), anything else is a failed read. Pure.
+fn glyph_branch_from_symbolic_ref(exit: i32, stdout: &str, stderr: &str) -> Result<String> {
+    match exit {
+        0 => Ok(stdout.trim().to_string()),
+        1 => Ok("HEAD".to_string()),
+        _ => Err(anyhow::anyhow!(
+            "git symbolic-ref HEAD failed (exit {exit}): {}",
+            stderr.trim()
+        )),
+    }
+}
+
+/// Classify `git config --get branch.<b>.merge` when the branch has no
+/// resolvable tracking ref: exit 1 (key absent) is the genuine no-upstream
+/// state, exit 0 (merge ref configured but unmappable) and any other exit (a
+/// config read error, e.g. 3 for an unparsable file) are failed reads, so the
+/// caller keeps its last-known counts. Pure.
+fn no_upstream_from_merge_config(code: i32) -> Result<Option<(usize, usize)>> {
+    match code {
+        1 => Ok(None),
+        0 => anyhow::bail!("configured upstream cannot be resolved to a tracking ref"),
+        _ => anyhow::bail!("git config --get branch merge exited with status {code}"),
+    }
+}
+
 /// The bridged half of [`GitBackend::glyph_reads`]: for a **bridged** loc the
 /// reads ride ONE `exec.batch` over the persistent connection instead of two
 /// bridge RPCs plus a per-op `sprite exec` spawn for ahead-behind. `None`
@@ -2205,7 +2250,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
         let mut specs: Vec<Vec<&str>> = vec![
             vec!["status", "--porcelain=v1", "-z", "--no-renames"],
             vec!["rev-list", "--left-right", "--count", "@{u}...HEAD"],
-            vec!["rev-parse", "--abbrev-ref", "HEAD"],
+            GLYPH_BRANCH_ARGV.to_vec(),
             // Uncommitted working-tree stat (staged + unstaged) vs HEAD.
             vec![
                 "diff",
@@ -2261,14 +2306,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 let ahead_behind = Ok((r[1].exit == 0)
                     .then(|| parse_ahead_behind(&r[1].stdout))
                     .flatten());
-                let branch = if r[2].exit == 0 {
-                    Ok(r[2].stdout.trim().to_string())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "git rev-parse failed: {}",
-                        r[2].stderr.trim()
-                    ))
-                };
+                let branch = glyph_branch_from_symbolic_ref(r[2].exit, &r[2].stdout, &r[2].stderr);
                 let uncommitted = if r[3].exit == 0 {
                     typed_numstat_z(r[3].stdout.as_bytes())
                 } else {
@@ -2876,6 +2914,66 @@ fn parse_commit_times(out: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
+fn cli_ahead_behind_with(
+    loc: &GitLoc,
+    mut run: impl FnMut(&GitLoc, &[&str]) -> Result<(i32, String)>,
+) -> Result<Option<(usize, usize)>> {
+    // Resolve the symbolic branch and its configured upstream separately so
+    // an expected missing upstream stays distinct from a failed count read.
+    // Routes through the persistent bridge when connected (no per-op spawn).
+    let (exit, branch) = run(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if exit == 1 {
+        return Ok(None);
+    }
+    anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+    let branch_ref = format!("refs/heads/{}", branch.trim());
+    let (exit, upstream) = run(
+        loc,
+        &[
+            "for-each-ref",
+            "--format=%(upstream)",
+            "--count=1",
+            &branch_ref,
+        ],
+    )?;
+    anyhow::ensure!(
+        exit == 0,
+        "git for-each-ref upstream lookup exited with status {exit}"
+    );
+    let upstream = upstream.trim();
+    if upstream.is_empty() {
+        // A configured merge ref the remote cannot map to a tracking ref is
+        // a failed read, not the genuine no-upstream state.
+        let (code, _) = run(
+            loc,
+            &[
+                "config",
+                "--get",
+                &format!("branch.{}.merge", branch.trim()),
+            ],
+        )?;
+        return no_upstream_from_merge_config(code);
+    }
+    let (exit, out) = run(
+        loc,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{upstream}...HEAD"),
+        ],
+    )?;
+    anyhow::ensure!(
+        exit == 0,
+        "git rev-list upstream count exited with status {exit}"
+    );
+    // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
+    // right side is HEAD (commits ahead).
+    parse_ahead_behind(&out)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
+}
+
 impl GitBackend for CliGit {
     fn status(&self, loc: &GitLoc) -> Result<Vec<FileStatus>> {
         parse_status_porcelain(&run(
@@ -2948,64 +3046,7 @@ impl GitBackend for CliGit {
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
-        // Resolve the symbolic branch and its configured upstream separately so
-        // an expected missing upstream stays distinct from a failed count read.
-        // Routes through the persistent bridge when connected (no per-op spawn).
-        let (exit, branch) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-        if exit == 1 {
-            return Ok(None);
-        }
-        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
-        let branch_ref = format!("refs/heads/{}", branch.trim());
-        let (exit, upstream) = run_status(
-            loc,
-            &[
-                "for-each-ref",
-                "--format=%(upstream)",
-                "--count=1",
-                &branch_ref,
-            ],
-        )?;
-        anyhow::ensure!(
-            exit == 0,
-            "git for-each-ref upstream lookup exited with status {exit}"
-        );
-        let upstream = upstream.trim();
-        if upstream.is_empty() {
-            // A configured merge ref the remote cannot map to a tracking ref is
-            // a failed read, not the genuine no-upstream state.
-            let (code, _) = run_status(
-                loc,
-                &[
-                    "config",
-                    "--get",
-                    &format!("branch.{}.merge", branch.trim()),
-                ],
-            )?;
-            anyhow::ensure!(
-                code != 0,
-                "configured upstream cannot be resolved to a tracking ref"
-            );
-            return Ok(None);
-        }
-        let (exit, out) = run_status(
-            loc,
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("{upstream}...HEAD"),
-            ],
-        )?;
-        anyhow::ensure!(
-            exit == 0,
-            "git rev-list upstream count exited with status {exit}"
-        );
-        // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
-        // right side is HEAD (commits ahead).
-        parse_ahead_behind(&out)
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
+        cli_ahead_behind_with(loc, run_status)
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
@@ -5517,8 +5558,11 @@ mod tests {
 
     #[test]
     fn parse_log_graph_argv_disables_signature_and_color_output() {
+        // One argv for every location: a remote/provider loc with
+        // log.showSignature or color.ui=always must not get verifier/ANSI text
+        // spliced into the graph (THE-3431).
         assert_eq!(
-            log_graph_args("6", true),
+            log_graph_args("6"),
             vec![
                 "log",
                 "--graph",
@@ -5529,10 +5573,35 @@ mod tests {
                 "6",
             ]
         );
+    }
+
+    #[test]
+    fn glyph_branch_read_names_an_unborn_branch() {
+        // The bridged batch's branch spec must name the branch of a worktree
+        // with no commits yet, where `rev-parse --abbrev-ref HEAD` exits 128.
+        let repo = tempfile::tempdir().unwrap();
+        testutil::git_in(repo.path(), &["init", "-q", "-b", "fresh"]);
+        let out = thegn_core::util::git_cmd(repo.path())
+            .args(GLYPH_BRANCH_ARGV)
+            .output()
+            .unwrap();
+        let branch = glyph_branch_from_symbolic_ref(
+            out.status.code().unwrap(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
+        .unwrap();
+        assert_eq!(branch, "fresh");
+    }
+
+    #[test]
+    fn glyph_branch_mapping_reports_detached_as_head_and_errors_otherwise() {
         assert_eq!(
-            log_graph_args("6", false),
-            vec!["log", "--graph", "--format=%x1f%h%x1f%D%x1f%s", "-n", "6",]
+            glyph_branch_from_symbolic_ref(0, "main\n", "").unwrap(),
+            "main"
         );
+        assert_eq!(glyph_branch_from_symbolic_ref(1, "", "").unwrap(), "HEAD");
+        assert!(glyph_branch_from_symbolic_ref(128, "", "fatal: not a git repository").is_err());
     }
 
     #[test]
@@ -5974,6 +6043,50 @@ mod tests {
     }
 
     #[test]
+    fn missing_upstream_classification_keeps_config_errors_as_errors() {
+        // `git config --get` exits 1 only for an absent key; other non-zero
+        // exits (3 = unparsable config, 2/4/...) are failed reads, not the
+        // genuine no-upstream state (THE-3431).
+        assert_eq!(no_upstream_from_merge_config(1).unwrap(), None);
+        assert!(no_upstream_from_merge_config(0).is_err());
+        assert!(no_upstream_from_merge_config(3).is_err());
+        assert!(no_upstream_from_merge_config(128).is_err());
+    }
+
+    #[test]
+    fn ahead_behind_preserves_config_lookup_errors_and_missing_upstream() {
+        let loc = GitLoc::provider(vec!["controlled-runner".into()], "/remote/repo");
+        let mut calls = Vec::new();
+        let mut run = |_: &GitLoc, args: &[&str]| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args.first().copied() {
+                Some("symbolic-ref") => Ok((0, "main\n".into())),
+                Some("for-each-ref") => Ok((0, String::new())),
+                Some("config") => Ok((3, "fatal: bad config line 1".into())),
+                _ => unreachable!("unexpected ahead_behind command: {args:?}"),
+            }
+        };
+
+        assert!(cli_ahead_behind_with(&loc, &mut run).is_err());
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2][0], "config");
+
+        calls.clear();
+        let mut run = |_: &GitLoc, args: &[&str]| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args.first().copied() {
+                Some("symbolic-ref") => Ok((0, "main\n".into())),
+                Some("for-each-ref") => Ok((0, String::new())),
+                Some("config") => Ok((1, String::new())),
+                _ => unreachable!("unexpected ahead_behind command: {args:?}"),
+            }
+        };
+        assert_eq!(cli_ahead_behind_with(&loc, &mut run).unwrap(), None);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2][0], "config");
+    }
+
+    #[test]
     fn commit_diff_of_a_merge_matches_first_parent() {
         use super::GitBackend;
         let repo = tempfile::tempdir().unwrap();
@@ -6162,6 +6275,56 @@ mod read_fence_tests {
     }
 
     #[test]
+    fn commit_show_never_runs_gpg_program_under_log_show_signature() {
+        let (dir, loc) = private_repo();
+        let tree = super::run(&loc, &["hash-object", "-t", "tree", "-w", "/dev/null"]).unwrap();
+        // A hand-built commit carrying a (fake) gpgsig header, so the
+        // verifier would run if signature display were honoured.
+        let object = format!(
+            "tree {}\nauthor A <a@example.invalid> 0 +0000\ncommitter A <a@example.invalid> 0 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree.trim()
+        );
+        let object_path = dir.path().join("commit.obj");
+        std::fs::write(&object_path, object).unwrap();
+        let sha = super::run(
+            &loc,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                object_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let marker = dir.path().join("gpg-ran");
+        let signer = dir.path().join("gpg.sh");
+        std::fs::write(
+            &signer,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        match thegn_core::fsperm::make_executable_for_test(&signer) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("make signer fixture executable: {error}"),
+        }
+        super::testutil::git_in(
+            dir.path(),
+            &["config", "gpg.program", signer.to_str().unwrap()],
+        );
+        super::testutil::git_in(dir.path(), &["config", "log.showSignature", "true"]);
+
+        let shown = CliGit.commit_show(&loc, sha.trim()).unwrap();
+
+        assert!(shown.contains("signed"));
+        assert!(
+            !marker.exists(),
+            "commit detail must not execute the repo's gpg.program"
+        );
+    }
+
+    #[test]
     fn stageable_diff_reads_never_run_external_diff_or_attribute_drivers() {
         let (dir, loc) = private_repo();
         std::fs::write(dir.path().join("sample.txt"), "base\n").unwrap();
@@ -6297,7 +6460,7 @@ mod strict_text_tests {
             .to_string();
         assert_eq!(
             err,
-            "git ls-files -z output is not valid UTF-8 (non-UTF-8 path); refusing a lossy decode"
+            "git ls-files -z output is not valid UTF-8 (path or commit metadata); refusing a lossy decode"
         );
     }
 }

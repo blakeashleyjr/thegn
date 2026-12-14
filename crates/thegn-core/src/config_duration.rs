@@ -464,6 +464,41 @@ mod tests {
         );
     }
 
+    /// `[daemon] input_hold_*` take part in strict duration validation
+    /// (THE-3426): the cap is bounded by `input_hold::MAX_CAP_SECS`, the quiet
+    /// window by the generic duration range, and the error names the field.
+    #[test]
+    fn input_hold_durations_are_range_checked() {
+        use crate::input_hold::MAX_CAP_SECS;
+        let cap_ok = format!("[daemon]\ninput_hold_cap_secs={MAX_CAP_SECS}\n");
+        assert!(errors_for_str(&cap_ok).is_empty(), "{cap_ok}");
+        let cap_bad = "[daemon]\ninput_hold_cap_secs=100000\n";
+        let errors = errors_for_str(cap_bad);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("daemon.input_hold_cap_secs") && e.contains("240")),
+            "{errors:?}"
+        );
+        let quiet_bad = format!(
+            "[daemon]\ninput_hold_quiet_secs={}\n",
+            MAX_DURATION_SECS + 1
+        );
+        assert!(
+            errors_for_str(&quiet_bad)
+                .iter()
+                .any(|e| e.contains("daemon.input_hold_quiet_secs")),
+            "{quiet_bad}"
+        );
+        let mut cfg = Config::default();
+        cfg.daemon.input_hold_cap_secs = MAX_CAP_SECS + 1;
+        assert!(
+            errors_for_config(&cfg)
+                .iter()
+                .any(|e| e.contains("daemon.input_hold_cap_secs")),
+        );
+    }
+
     #[test]
     fn unsigned_programmatic_extremes_are_diagnosed_without_narrowing() {
         for seconds in [

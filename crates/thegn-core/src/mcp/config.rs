@@ -19,8 +19,9 @@ config_enum! {
     /// `[mcp_servers.<name>.proxy] scope` — the partition granularity the
     /// mcp-proxy hub runs an upstream at. `global` shares one instance across
     /// every connection; `workspace`/`worktree` give one instance per scope
-    /// key, with `{workspace}`/`{worktree}`/`{repo_root}`/`{branch}` templated
-    /// into that instance's env/args (per-project memory namespaces — THE-49).
+    /// key, with `{workspace}`/`{worktree}`/`{repo_root}`/`{worktree_root}`/
+    /// `{branch}` templated into that instance's env/args (per-project memory
+    /// namespaces — THE-49).
     pub enum ProxyScope: "mcp proxy scope" {
         Global = "global", Workspace = "workspace", Worktree = "worktree",
     } default = Global;

@@ -87,11 +87,23 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             let fresh_live = move || -> Option<Vec<String>> {
                 Some(fresh.sessions.blocking_lock().keys().cloned().collect())
             };
-            let in_flight = spawning_relaunches.lock().ok().map(|ids| ids.clone());
-            reap_pass_with_in_flight(&db, &live_ids, &in_flight.unwrap_or_default(), &fresh_live)
+            let in_flight = in_flight_relaunches(&spawning_relaunches);
+            reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
         })
         .await;
     }
+}
+
+/// Snapshot the in-process relaunch guard set. A poisoned mutex still holds
+/// the ids of relaunches in progress (a panicking holder does not clear them),
+/// so recover the data like the other daemon locks: reading it as empty would
+/// leave a slow relaunch protected only by the status-age check.
+fn in_flight_relaunches(
+    ids: &std::sync::Mutex<std::collections::HashSet<i64>>,
+) -> std::collections::HashSet<i64> {
+    ids.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn reap_pass_with_in_flight(
@@ -178,7 +190,7 @@ fn reap_running(
     // Snapshot under the shared mutex, then release it before any filesystem
     // or git work. A large stale roster must not stop unrelated daemon DB
     // operations for the duration of hundreds of subprocesses.
-    let (rows, runs, attestations) = match db.lock() {
+    let (rows, runs, evidence) = match db.lock() {
         Ok(db) => {
             // Never include `Spawning`: a retry reserves the row that way
             // mid-relaunch without bumping `run_gen`, so its old session and
@@ -195,19 +207,8 @@ fn reap_running(
                     // Same lock as the roster snapshot: the generation each plan
                     // entry is fenced on. A row we cannot fence is not planned.
                     let runs = db.running_dispatch_run_refs().unwrap_or_default();
-                    let mut attestations = std::collections::HashMap::new();
-                    for row in &rows {
-                        match db.latest_gate_attestation(row.id) {
-                            Ok(Some(attestation)) => {
-                                attestations.insert(row.id, attestation);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
-                            }
-                        }
-                    }
-                    (rows, runs, attestations)
+                    let evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    (rows, runs, evidence)
                 }
                 Err(e) => {
                     tracing::debug!(target: "thegn::pipeline", error = %e, "reap pass could not snapshot");
@@ -217,7 +218,7 @@ fn reap_running(
         }
         Err(_) => return,
     };
-    let plan = crate::cmd::dispatch::reap_plan_rows(&rows, Some(live_ids), &attestations);
+    let plan = crate::cmd::dispatch::reap_plan_rows(&rows, Some(live_ids), &evidence);
     // One fresh liveness read for the whole apply phase.
     let fresh: Option<std::collections::HashSet<String>> =
         fresh_live().map(|v| v.into_iter().collect());
@@ -249,11 +250,19 @@ fn reap_running(
         };
         match &r.verdict {
             ReapVerdict::CloseDone => {
+                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
+                else {
+                    tracing::debug!(
+                        target: "thegn::pipeline", row = r.id,
+                        "reap skipped: done-gate evidence unavailable at apply"
+                    );
+                    continue;
+                };
                 if matches!(
-                    db.compare_and_set_dispatch_status_run(
+                    db.compare_and_set_dispatch_status_run_fenced(
                         run,
                         r.observed_status,
-                        AgentDispatchStatus::Done,
+                        fence,
                         None,
                     ),
                     Ok(true)
@@ -327,6 +336,21 @@ mod tests {
     use thegn_core::issue::NewDispatch;
     use thegn_core::pipeline_gate_attest::{GateAttestation, GateOutcome, GateRunner};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn in_flight_relaunches_survive_a_poisoned_guard_mutex() {
+        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashSet::from([7_i64])));
+        let poisoner = ids.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison the relaunch guard set");
+        })
+        .join();
+        assert!(ids.is_poisoned());
+        // The relaunch of row 7 is still in progress: the stale-spawning pass
+        // must keep skipping it rather than read the set as empty.
+        assert!(in_flight_relaunches(&ids).contains(&7));
+    }
 
     #[expect(
         clippy::disallowed_methods,

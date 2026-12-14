@@ -959,22 +959,27 @@ fn retry_delay(
     headers: &reqwest::header::HeaderMap,
     rate_limited: bool,
 ) -> Option<std::time::Duration> {
-    let retry_after = headers.get(reqwest::header::RETRY_AFTER).and_then(|value| {
-        let value = value.to_str().ok()?.trim();
-        if let Ok(seconds) = value.parse::<u64>() {
-            return Some(std::time::Duration::from_secs(seconds));
-        }
-        let retry_at = chrono::DateTime::parse_from_rfc2822(value)
-            .ok()?
-            .timestamp();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs() as i64;
-        Some(std::time::Duration::from_secs(
-            retry_at.saturating_sub(now).max(0) as u64,
-        ))
-    });
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| {
+            let value = value.to_str().ok()?.trim();
+            if let Ok(seconds) = value.parse::<u64>() {
+                return Some(std::time::Duration::from_secs(seconds));
+            }
+            let retry_at = chrono::DateTime::parse_from_rfc2822(value)
+                .ok()?
+                .timestamp();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs() as i64;
+            Some(std::time::Duration::from_secs(
+                retry_at.saturating_sub(now).max(0) as u64,
+            ))
+        })
+        // `Retry-After: 0` (or a past HTTP date) carries no backoff; let a future
+        // `x-ratelimit-reset` decide instead of opening the circuit for zero time.
+        .filter(|delay| !delay.is_zero());
     let reset = headers
         .get("x-ratelimit-reset")
         .and_then(|value| value.to_str().ok())

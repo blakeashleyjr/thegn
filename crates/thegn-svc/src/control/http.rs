@@ -39,6 +39,16 @@ use super::{
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
+pub(super) const MAX_AUDIT_RESOURCE_BYTES: usize = 256;
+
+fn audit_resource(target: &str) -> &str {
+    let mut end = target.len().min(MAX_AUDIT_RESOURCE_BYTES);
+    while !target.is_char_boundary(end) {
+        end -= 1;
+    }
+    &target[..end]
+}
+
 /// Shared state for the control router. One instance per listener, so the
 /// unix-socket listener can carry `local_admin` while the TCP one never does.
 #[derive(Clone)]
@@ -389,9 +399,9 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(rest) = v.strip_prefix("Bearer ")
+        && let Some(rest) = auth::strip_bearer_scheme(v)
     {
-        return Some(rest.trim().to_string());
+        return Some(rest.to_string());
     }
     headers
         .headers
@@ -402,7 +412,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 
 /// Authenticate the request and enforce the verb's required scope — the single
 /// chokepoint every authenticated handler goes through. Read handlers call
-/// this; mutating handlers call [`authed_target`] with the acted-on resource so
+/// this; mutating handlers call `authed_target` with the acted-on resource so
 /// the audit record names it.
 // The Err IS the handler's whole response (a rejection short-circuits the
 // request); it's produced once per request, so its size is irrelevant.
@@ -411,7 +421,7 @@ async fn authed(state: &ControlState, headers: &HeaderMap, verb: Verb) -> Result
     authed_target(state, headers, verb, "").await
 }
 
-/// [`authed`] carrying the target resource (session id / worktree path /
+/// `authed` carrying the target resource (session id / worktree path /
 /// pairing id) for the audit record. Every mutating verb (write/git/admin) and
 /// every auth/scope rejection emits one record on `thegn::control::audit`.
 #[allow(clippy::result_large_err)]
@@ -424,7 +434,7 @@ pub(super) async fn authed_target(
     authed_shaped(state, headers, verb, target, &RequestShape::Opaque).await
 }
 
-/// [`authed_target`] for the verbs whose Lead confinement depends on the
+/// `authed_target` for the verbs whose Lead confinement depends on the
 /// request body (`sessions.open`, `dispatches.put`): the handler describes the
 /// parsed body as a [`RequestShape`]. Every authenticated route reaches the
 /// Lead check through here, so a Lead-confined caller ([`AuthCtx::lead_confined`])
@@ -438,6 +448,7 @@ pub(super) async fn authed_shaped(
     target: &str,
     shape: &RequestShape<'_>,
 ) -> Result<AuthCtx, Response> {
+    let audit_target = audit_resource(target);
     let ctx = if auth::implicit_local_admin(
         state.local_admin,
         state.daemon_euid,
@@ -446,7 +457,7 @@ pub(super) async fn authed_shaped(
         AuthCtx::local_admin()
     } else {
         let Some(token) = bearer(headers) else {
-            audit_anon(verb, target, AuditOutcome::Unauthorized);
+            audit_anon(verb, audit_target, AuditOutcome::Unauthorized);
             return Err(error_json(
                 StatusCode::UNAUTHORIZED,
                 ControlErrorCode::Unauthorized,
@@ -483,7 +494,7 @@ pub(super) async fn authed_shaped(
         match verified {
             Some(ctx) => ctx,
             None => {
-                audit_anon(verb, target, AuditOutcome::Unauthorized);
+                audit_anon(verb, audit_target, AuditOutcome::Unauthorized);
                 return Err(error_json(
                     StatusCode::UNAUTHORIZED,
                     ControlErrorCode::Unauthorized,
@@ -495,7 +506,7 @@ pub(super) async fn authed_shaped(
     if let Some(admitted) = headers.admitted_capability.as_deref()
         && thegn_core::capability::lookup(admitted).is_none_or(|cap| cap.verb != verb)
     {
-        audit(&ctx, verb, target, AuditOutcome::NoScope);
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(error_json(
             StatusCode::BAD_REQUEST,
             ControlErrorCode::BadRequest,
@@ -503,13 +514,13 @@ pub(super) async fn authed_shaped(
         ));
     }
     if let Err(e) = ctx.require(required_scope(verb)) {
-        audit(&ctx, verb, target, AuditOutcome::NoScope);
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(e.into_response());
     }
     if matches!(verb, Verb::MergeAdd | Verb::MergeDrain)
         && !thegn_core::control::route_to_host_token_allows_worktree(ctx.scopes, &ctx.label, target)
     {
-        audit(&ctx, verb, target, AuditOutcome::NoScope);
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(error_json(
             StatusCode::FORBIDDEN,
             ControlErrorCode::NoScope,
@@ -519,7 +530,7 @@ pub(super) async fn authed_shaped(
     if ctx.lead_confined
         && let Err(refusal) = thegn_core::lead_confine::check(verb, shape)
     {
-        audit(&ctx, verb, target, AuditOutcome::LeadConfined);
+        audit(&ctx, verb, audit_target, AuditOutcome::LeadConfined);
         return Err(error_json(
             StatusCode::FORBIDDEN,
             ControlErrorCode::NoScope,
@@ -530,7 +541,7 @@ pub(super) async fn authed_shaped(
     // own errors surface in the handler's response; this record proves who was
     // allowed to invoke what, against which resource.)
     if is_audited(verb) {
-        audit(&ctx, verb, target, AuditOutcome::Ok);
+        audit(&ctx, verb, audit_target, AuditOutcome::Ok);
     }
     Ok(ctx)
 }
@@ -1425,7 +1436,7 @@ pub(super) async fn record(
     Path(s): Path<String>,
     body: axum::Json<RecordSpec>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::RecordSession).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::RecordSession, &s).await {
         return r;
     }
     match state.api.record_session(&s, body.0).await {
@@ -1647,7 +1658,8 @@ pub(super) async fn create_worktree(
     headers: HeaderMap,
     body: axum::Json<super::WorktreeCreateReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::WorktreeCreate).await {
+    let repo = body.0.repo.as_deref().unwrap_or_default();
+    if let Err(r) = authed_target(&state, &headers, Verb::WorktreeCreate, repo).await {
         return r;
     }
     match state.api.worktree_create(body.0).await {
@@ -1663,7 +1675,7 @@ pub(super) async fn assign_worktree_folder(
     headers: HeaderMap,
     body: axum::Json<super::FolderAssignReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::FolderAssign).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::FolderAssign, &body.0.worktree).await {
         return r;
     }
     if let Err(e) = body.0.action() {
@@ -1737,7 +1749,7 @@ pub(super) async fn zone_assign(
     headers: HeaderMap,
     body: axum::Json<super::ZoneAssignReq>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::ZoneAssign).await {
+    if let Err(response) = authed_target(&state, &headers, Verb::ZoneAssign, &body.0.repo).await {
         return response;
     }
     if let Err(error) = body.0.action() {
@@ -2069,7 +2081,7 @@ pub(super) async fn dispatch_set_status(
     Path(id): Path<i64>,
     body: axum::Json<DispatchStatusBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesSetStatus).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::DispatchesSetStatus, &id.to_string()).await {
         return r;
     }
     let status = thegn_core::issue::AgentDispatchStatus::parse(&body.0.status);
@@ -2328,7 +2340,9 @@ pub(super) async fn notify_push(
     headers: HeaderMap,
     body: axum::Json<super::PushedNote>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::NotifyPush).await {
+    let source = body.0.source.as_deref().unwrap_or_default();
+    let worktree = super::agent_hook_worktree(source).unwrap_or_default();
+    if let Err(r) = authed_target(&state, &headers, Verb::NotifyPush, worktree).await {
         return r;
     }
     match state.api.notify_push(body.0).await {
@@ -2369,7 +2383,8 @@ pub(super) async fn tools_run(
     headers: HeaderMap,
     body: axum::Json<super::ToolRunRequest>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ToolsRun).await {
+    let worktree = body.0.worktree.as_deref().unwrap_or_default();
+    if let Err(r) = authed_target(&state, &headers, Verb::ToolsRun, worktree).await {
         return r;
     }
     match state.api.tools_run(body.0).await {

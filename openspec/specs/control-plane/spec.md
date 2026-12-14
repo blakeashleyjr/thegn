@@ -186,6 +186,11 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 - **WHEN** a pane delta arrives from the daemon with no chrome/geometry change
 - **THEN** the render plan resolves to `Panes` and does not recompose chrome
 
+#### Scenario: A lagging attach still receives the session exit
+
+- **WHEN** a session exits while an attached client's frame channel is full because the client has fallen behind
+- **THEN** the daemon preserves the terminal `SessionExit` frame until the client drains room for it, regardless of how long the client remains paused, before closing that client's stream, so the client can tell an exit from a lost connection
+
 #### Scenario: Expired session degrades gracefully
 
 - **WHEN** the compositor reattaches a persisted daemon session that no longer exists
@@ -538,6 +543,12 @@ a wildcard origin MUST be rejected at config validation.
 - **THEN** the response carries no CORS allowance and the browser blocks the
   call, while non-browser clients are unaffected
 
+#### Scenario: The bearer scheme is matched case-insensitively
+
+- **WHEN** a client sends `authorization: bearer <token>` (any letter case of
+  the scheme) over HTTP or gRPC
+- **THEN** the token is verified exactly as for `Authorization: Bearer <token>`
+
 #### Scenario: An allowed origin drives the API with its token
 
 - **WHEN** an operator lists a GUI's origin in `cors_origins` and the GUI
@@ -588,6 +599,22 @@ when no tracing subscriber is installed.
 - **WHEN** a client whose token lacks `write` calls `sessions.input`
 - **THEN** the call is rejected and one audit record is captured with outcome
   `no_scope`, containing no secret material
+
+#### Scenario: A body-addressed mutation names its resource on every transport
+
+- **WHEN** a client calls `sessions.record` or `dispatches.set_status` over
+  HTTP or gRPC, or calls `worktrees.create` with a repo, `folders.assign` with
+  a worktree, `zones.assign` with a repo, or `tools.run` with a worktree over
+  HTTP
+- **THEN** the audit record's resource is the session id, dispatch id,
+  worktree or repository the request acts on, not empty
+
+#### Scenario: Agent-hook notifications carry their worktree in audit
+
+- **WHEN** a client pushes a notification with source
+  `agent-hook:<agent>@<worktree>` over HTTP
+- **THEN** the audit record's resource is the worktree; an ordinary push with
+  no agent-hook source keeps an empty resource
 
 ### Requirement: Sessions record server-side as asciicast
 
@@ -848,16 +875,26 @@ request and authenticated caller identity for the lifetime of its in-memory laun
 registry. A repeated id with an identical request and caller MAY replay the original
 session; reuse with any changed request field or caller SHALL be refused. The
 registry SHALL retain only a digest of the request, not its prompt or environment
-contents. After the dispatch row has published a session id, a retry after daemon
-restart SHALL resolve through that row's current run generation, stage issuer,
-worktree, and session id, and SHALL refuse to spawn another session when the
-published identity cannot be verified. This recovery does not cover a daemon crash
-between process creation and dispatch-row publication.
+contents. When its bounded registry has no slot for a new launch, the daemon SHALL
+refuse admission without evicting an unexpired replay record. An automatic stage
+advance SHALL reserve registry capacity before creating its child dispatch row; when
+capacity is unavailable, the parent remains eligible for a later advance retry. After
+the dispatch row has published a session id, a retry after daemon restart SHALL
+resolve through that row's current run generation, stage issuer, worktree, and
+session id, and SHALL refuse to spawn another session when the published identity
+cannot be verified. This recovery does not cover a daemon crash between process
+creation and dispatch-row publication.
 
 #### Scenario: A retry repeats the same stage open
 
 - **WHEN** a stage open is retried with the same launch id, request, and caller
 - **THEN** the daemon replays the original session without opening a second one
+
+#### Scenario: A full launch registry leaves an automatic advance retryable
+
+- **WHEN** the launch registry has no slot for the next stage
+- **THEN** the executor leaves the parent without a reserved child row, and a later
+  retry after capacity becomes available may advance that same parent once
 
 #### Scenario: A launch id is reused for a changed stage open
 

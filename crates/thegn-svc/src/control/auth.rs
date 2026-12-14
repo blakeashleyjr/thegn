@@ -83,6 +83,26 @@ pub fn implicit_local_admin(
     }
 }
 
+/// Strip the `Bearer` auth scheme from an `Authorization` value and return the
+/// trimmed credential. The scheme is matched case-insensitively (RFC 9110
+/// §11.1: auth schemes are case-insensitive), so `bearer <t>` and
+/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP and gRPC
+/// adapters so both transports parse the header identically.
+pub fn strip_bearer_scheme(value: &str) -> Option<&str> {
+    const SCHEME: &str = "bearer";
+    let scheme = value.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &value[SCHEME.len()..];
+    // At least one separating space/tab is required (`Bearerxyz` is not a
+    // bearer credential).
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -285,6 +305,16 @@ mod tests {
     use super::*;
     use thegn_core::control::Scope;
     use thegn_core::db::Db;
+
+    #[test]
+    fn bearer_scheme_is_matched_case_insensitively() {
+        for value in ["Bearer tok", "bearer tok", "BEARER tok", "bEaReR\ttok "] {
+            assert_eq!(strip_bearer_scheme(value), Some("tok"), "{value:?}");
+        }
+        for value in ["Bearertok", "Basic tok", "Bear tok", "", "béarer tok"] {
+            assert_eq!(strip_bearer_scheme(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn implicit_admin_requires_enabled_authenticated_matching_peer() {

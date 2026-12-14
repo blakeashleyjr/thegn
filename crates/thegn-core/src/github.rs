@@ -1803,7 +1803,7 @@ impl Forge for GithubCli {
     }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, GhError> {
         let json = fetch_gh_notifications(loc)?;
-        Ok(parse_mention_notifications(&json, &repo.nwo()))
+        parse_mention_notifications(&json, &repo.nwo())
     }
     fn open_in_browser(&self, loc: &GitLoc, branch: Option<&str>) -> Result<(), GhError> {
         match branch {

@@ -29,13 +29,18 @@ A keybind SHALL open a fuzzy command palette that searches bound actions, launch
 Palette search providers SHALL query in-memory snapshots through the
 substrate-free core search contract. Non-empty action queries SHALL rank exact
 label matches, label prefixes, word prefixes, then fuzzy subsequences, with
-frecency breaking ties only within a class. Empty action queries SHALL retain
-their input frecency order. The section merge SHALL use the fixed order
+frecency breaking ties only within a class. A NaN supplied through
+`with_frecency` SHALL be stored as 0.0; direct NaN values in the public field
+SHALL compare as 0.0 at every ranking boundary. Empty action queries SHALL
+retain their input frecency order. The section merge SHALL use the fixed order
 Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
 with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
 be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
-substring.
+substring. Smart case SHALL be decided once for the whole query: an uppercase
+letter anywhere in it makes every match pass, including each word of the
+word-prefix pass, case-sensitive. Frecency SHALL be ordered totally, with NaN
+values treated as 0.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score

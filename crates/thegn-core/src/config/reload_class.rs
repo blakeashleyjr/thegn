@@ -311,6 +311,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("zone.*", NextUse, H::None),
     ("managed_tools.*", NextUse, H::None),
     // MCP servers/proxy are wired at launch (unsure: Restart).
+    // `profile_env` is a per-request exception: it reads the current config,
+    // while these Restart rows still guide launch-time consumers and `config set`.
     ("mcp_servers.*", Restart, H::None),
     ("mcp_proxy.*", Restart, H::None),
     ("lead.*", Restart, H::None),

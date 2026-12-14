@@ -30,10 +30,27 @@ mod status_route;
 const WORKTREE_DIFF_MEMO_CAP: usize = 4096;
 const WORKTREE_DIFF_RACY_MARGIN: Duration = Duration::from_secs(2);
 
+/// Git's own stat check compares ctime and inode (and device) as well as
+/// length and mtime: tools that preserve mtimes (`cp -p`, `rsync -a`,
+/// `tar x`) can replace a file with same-size content and an old mtime, which
+/// only the change time or inode reveals.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileStatSignature {
     len: u64,
     modified: SystemTime,
+    /// `(seconds, nanoseconds)` of the inode change time, where available.
+    changed: Option<(i64, i64)>,
+    /// `(device, inode)`, where available.
+    identity: Option<(u64, u64)>,
+}
+
+/// The ctime and `(device, inode)` parts of a `FileStatSignature`.
+type ChangeAndIdentity = (Option<(i64, i64)>, Option<(u64, u64)>);
+
+fn change_and_identity(metadata: &std::fs::Metadata) -> ChangeAndIdentity {
+    let (device, inode, seconds, nanoseconds) =
+        crate::plugin::platform::voice_model_identity_metadata(metadata);
+    (seconds.zip(nanoseconds), device.zip(inode))
 }
 
 fn file_stat_signature(path: &std::path::Path) -> Option<FileStatSignature> {
@@ -45,9 +62,12 @@ fn file_stat_signature(path: &std::path::Path) -> Option<FileStatSignature> {
         Ok(modified) => modified,
         Err(_) => return None,
     };
+    let (changed, identity) = change_and_identity(&metadata);
     Some(FileStatSignature {
         len: metadata.len(),
         modified,
+        changed,
+        identity,
     })
 }
 
@@ -980,6 +1000,42 @@ mod tests {
             8,
             "rewritten content should run clean once for its five lines"
         );
+    }
+
+    /// THE-3432: an mtime-preserving rewrite (`cp -p`, `rsync -a`, `tar x`)
+    /// with same-size content must not serve the memoized row.
+    #[test]
+    fn mtime_preserving_same_size_rewrite_invalidates_the_memo() {
+        let repo = filtered_dirty_repo("memo-mtime-preserving-rewrite");
+        let tracked = repo.dir.join("tracked.txt");
+        let identity = crate::plugin::platform::voice_model_identity_metadata(
+            &std::fs::metadata(&tracked).unwrap(),
+        );
+        if identity.0.is_none()
+            || identity.1.is_none()
+            || identity.2.is_none()
+            || identity.3.is_none()
+        {
+            return;
+        }
+        backdate(&tracked, 10);
+        let modified = std::fs::metadata(&tracked).unwrap().modified().unwrap();
+        let first = totals(&repo.dir, "HEAD").unwrap();
+        assert_eq!(first, cli_totals_with_nonrequired_filter(&repo, "HEAD"));
+
+        // Same 14-byte length, different lines, original mtime restored.
+        std::fs::write(&tracked, "x\ny\nz\nw\nv\nu\nt\n").unwrap();
+        std::fs::File::open(&tracked)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let after = std::fs::metadata(&tracked).unwrap();
+        assert_eq!(after.len(), 14);
+        assert_eq!(after.modified().unwrap(), modified);
+
+        let native = totals(&repo.dir, "HEAD").unwrap();
+        assert_ne!(native, first, "stale memoized row served");
+        assert_eq!(native, cli_totals_with_nonrequired_filter(&repo, "HEAD"));
     }
 
     #[test]
@@ -2074,6 +2130,54 @@ mod tests {
     }
 
     #[test]
+    fn large_status_route_streams_clean_verification_without_a_whole_file_read() {
+        if !cfg!(target_os = "linux") || !thegn_core::util::have("sh") {
+            return;
+        }
+        let repo = TestRepo::new("filter-status-streaming-verify");
+        std::fs::write(repo.dir.join("tracked.dat"), "base\n").unwrap();
+        std::fs::write(
+            repo.dir.join(".gitattributes"),
+            "tracked.dat filter=tgproc\n",
+        )
+        .unwrap();
+        repo.out(&["add", "tracked.dat", ".gitattributes"]);
+        repo.out(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"]);
+        repo.out(&["config", "core.bigFileThreshold", "1"]);
+        std::fs::write(repo.dir.join("tracked.dat"), "axse\n").unwrap();
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let canned = script_dir.path().join("server-bytes");
+        let marker = script_dir.path().join("spawn-marker");
+        std::fs::write(&canned, filter_server_bytes(b"base\n", 1)).unwrap();
+        let process = format!(
+            "sh -c 'echo x >> \"$1\"; cat \"$2\"; exec cat >/dev/null' sh {} {}",
+            marker.display(),
+            canned.display()
+        );
+        configure_filter(&repo, &process, "cat");
+
+        let discovered = gix::discover(&repo.dir).unwrap();
+        let (status_repo, mut status_route) = super::routed_status(discovered).unwrap();
+        let mut route = status_route.take().unwrap();
+        let items = status_repo
+            .status(gix::progress::Discard)
+            .unwrap()
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_iter(None)
+            .unwrap();
+        let mut kept = None;
+        for item in items {
+            let item = item.unwrap();
+            if item.location().to_vec() == b"tracked.dat" {
+                kept = Some(route.keep(&item).unwrap());
+            }
+        }
+        assert_eq!(kept, Some(false), "the clean filter matches the index blob");
+        assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn worktree_diff_status_walk_routes_same_size_edits() {
         if !cfg!(target_os = "linux") || !thegn_core::util::have("sh") {
             return;
@@ -2194,14 +2298,21 @@ mod tests {
         );
     }
 
+    /// gix's `FastEq` rules, except that index sizes are compared as git
+    /// does, after truncating the worktree length to 32 bits (THE-3432).
     #[test]
-    fn size_differs_matches_fast_eq() {
+    fn size_differs_matches_git_truncated_size_rule() {
+        const FOUR_GIB: u64 = 1 << 32;
         let cases = [
             (4, false, 5, true),
             (4, false, 4, false),
             (0, false, 5, false),
             (0, true, 5, true),
             (0, true, 0, false),
+            // The index stores `st_size` truncated to u32.
+            (4, false, FOUR_GIB + 4, false),
+            (4, false, FOUR_GIB + 5, true),
+            (0, true, FOUR_GIB, false),
         ];
         for (entry_size, empty_blob, len, expected) in cases {
             assert_eq!(
@@ -2209,5 +2320,19 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Large candidates always take the streaming route beyond the bounded
+    /// whole-file buffer, even when Git's configured threshold is raised.
+    #[test]
+    fn huge_status_candidates_respect_the_large_file_threshold() {
+        use super::status_route::may_clean_whole;
+        const FOUR_GIB: u64 = 1 << 32;
+        assert!(may_clean_whole(10, 0));
+        assert!(!may_clean_whole(10, 1));
+        assert!(!may_clean_whole(u64::from(u32::MAX), 512 << 20));
+        assert!(!may_clean_whole(FOUR_GIB + 4, 512 << 20));
+        assert!(!may_clean_whole(FOUR_GIB + 4, 8 * FOUR_GIB));
+        assert!(!may_clean_whole(FOUR_GIB + 4, 0));
     }
 }

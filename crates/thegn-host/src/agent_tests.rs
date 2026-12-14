@@ -3445,8 +3445,11 @@ fn permissioned_launch_is_command_scoped_and_never_touches_the_repository() {
 
         // Resume and continue carry the same grant; an unattestable harness
         // (the pi stage) refuses rather than dropping it.
-        for (resume, cont) in [(Some("abc-123"), false), (None, true)] {
-            let cmd = command_for(&cfg, "worker", "", true, resume, cont, Some("code")).unwrap();
+        // A headless resume needs a prompt (THE-3409); it rides inside the
+        // template, so the grant still ends the command.
+        for (prompt, resume, cont) in [("carry on", Some("abc-123"), false), ("", None, true)] {
+            let cmd =
+                command_for(&cfg, "worker", prompt, true, resume, cont, Some("code")).unwrap();
             assert!(
                 cmd.ends_with(&format!(
                     " --settings {}",

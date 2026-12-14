@@ -34,9 +34,22 @@ pub trait BranchOps: GitBackend {
             .map(|_| after_ref_mutation(loc))
     }
 
+    /// Create branch `name` at revision `base`.
     fn create_branch(&self, loc: &GitLoc, name: &str, base: &str) -> Result<()> {
         let (name, base) = (op::branch_name(name)?, op::revision(base)?);
         run_w(loc, &[], &["branch", name, base]).map(|_| after_ref_mutation(loc))
+    }
+
+    /// Create branch `name` at the local branch `base`.
+    fn create_branch_from_local_branch(
+        &self,
+        loc: &GitLoc,
+        name: &str,
+        base: &str,
+    ) -> Result<()> {
+        let (name, base) = (op::branch_name(name)?, op::branch_name(base)?);
+        let base = format!("refs/heads/{base}");
+        run_w(loc, &[], &["branch", name, &base]).map(|_| after_ref_mutation(loc))
     }
 
     fn delete_branch(&self, loc: &GitLoc, name: &str, force: bool) -> Result<()> {
@@ -50,11 +63,17 @@ pub trait BranchOps: GitBackend {
         run_w_network(loc, &[], &["push", remote, "--delete", name]).map(|_| ())
     }
 
-    /// Merge `branch` into the current branch (`--no-edit`); a conflict
-    /// surfaces as MERGE_HEAD via `merge_state`.
-    fn merge(&self, loc: &GitLoc, branch: &str) -> Result<()> {
-        let branch = op::revision(branch)?;
-        run_w(loc, &[("GIT_EDITOR", ":")], &["merge", "--no-edit", branch]).map(|_| ())
+    /// Merge revision `revision` into the current branch (`--no-edit`);
+    /// a conflict surfaces as MERGE_HEAD via `merge_state`. The operand is
+    /// preserved so remote-tracking refs and commit ids remain valid.
+    fn merge(&self, loc: &GitLoc, revision: &str) -> Result<()> {
+        let revision = op::revision(revision)?;
+        run_w(
+            loc,
+            &[("GIT_EDITOR", ":")],
+            &["merge", "--no-edit", revision],
+        )
+        .map(|_| ())
     }
 
     fn merge_continue(&self, loc: &GitLoc) -> Result<()> {
@@ -544,6 +563,90 @@ mod tests {
             "main2\n",
             "abort restored the worktree"
         );
+    }
+
+    /// THE-3430: branch-menu operands must be fully qualified so a same-named
+    /// tag cannot win Git's ref resolution.
+    #[test]
+    fn merge_resolves_a_name_shared_with_a_tag_to_the_branch() {
+        let repo = TestRepo::new("br-merge-tag-shadow");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "v1"]);
+        repo.commit_file("tagged.txt", "old\n", "tagged");
+        git_in(&repo.dir, &["tag", "v1"]);
+        repo.commit_file("branch.txt", "new\n", "branch tip");
+        let branch_tip = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("main.txt", "main\n", "main add");
+        let loc = repo.loc();
+
+        CliGit.merge(&loc, "refs/heads/v1").unwrap();
+        assert!(
+            repo.dir.join("branch.txt").exists(),
+            "the branch tip, not the stale tag, was merged"
+        );
+        let parents = out_in(&repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), branch_tip);
+        assert!(
+            CliGit.merge(&loc, "-v1").is_err(),
+            "option-shaped names are refused"
+        );
+    }
+
+    /// THE-3430: local-branch bases are qualified even when Git is configured
+    /// to stop at the first ambiguous ref match.
+    #[test]
+    fn create_branch_from_local_branch_ignores_a_same_named_tag() {
+        let repo = TestRepo::new("br-create-tag-shadow");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        git_in(&repo.dir, &["tag", "main"]);
+        repo.commit_file("g.txt", "next\n", "c1");
+        let tip = repo.head();
+        git_in(&repo.dir, &["config", "core.warnAmbiguousRefs", "false"]);
+        let loc = repo.loc();
+
+        CliGit
+            .create_branch_from_local_branch(&loc, "from-branch", "main")
+            .unwrap();
+        let at = out_in(&repo.dir, &["rev-parse", "refs/heads/from-branch"]);
+        assert_eq!(at.trim(), tip);
+
+        // Revision bases remain available for SHA and other non-branch refs.
+        CliGit.create_branch(&loc, "from-sha", &tip).unwrap();
+        let at = out_in(&repo.dir, &["rev-parse", "refs/heads/from-sha"]);
+        assert_eq!(at.trim(), tip);
+    }
+
+    #[test]
+    fn merge_preserves_remote_tracking_and_sha_revision_operands() {
+        let repo = TestRepo::new("br-merge-revisions");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "topic"]);
+        repo.commit_file("topic.txt", "topic\n", "topic");
+        let topic_tip = repo.head();
+        git_in(&repo.dir, &["update-ref", "refs/remotes/origin/topic", &topic_tip]);
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("main.txt", "main\n", "main");
+        let loc = repo.loc();
+
+        CliGit.merge(&loc, "origin/topic").unwrap();
+        let parents = out_in(&repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), topic_tip);
+
+        let sha_repo = TestRepo::new("br-merge-sha");
+        ident(&sha_repo.dir);
+        sha_repo.commit_file("base.txt", "base\n", "base");
+        git_in(&sha_repo.dir, &["checkout", "-q", "-b", "topic"]);
+        sha_repo.commit_file("topic.txt", "topic\n", "topic");
+        let topic_sha = sha_repo.head();
+        git_in(&sha_repo.dir, &["checkout", "-q", "main"]);
+        sha_repo.commit_file("main.txt", "main\n", "main");
+        CliGit.merge(&sha_repo.loc(), &topic_sha).unwrap();
+        let parents = out_in(&sha_repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), topic_sha);
     }
 
     /// THE-718: `merge_state` answers from `stat`s of the per-worktree git dir

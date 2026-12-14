@@ -1972,6 +1972,20 @@ fn join_key(path: &str, key: &str) -> String {
 mod tests {
     use super::*;
 
+    /// `thegn config validate` rejects an out-of-range input-hold cap with a
+    /// pointed error naming the field and its bound (THE-3426).
+    #[test]
+    fn validate_rejects_an_out_of_range_input_hold_cap() {
+        let errors = validate_str("[daemon]\ninput_hold_cap_secs = 100000\n");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("input_hold_cap_secs") && e.contains("240")),
+            "{errors:?}"
+        );
+        assert!(validate_str("[daemon]\ninput_hold_cap_secs = 240\n").is_empty());
+    }
+
     #[test]
     fn client_scope_rejects_both_for_every_surface_except_perf_monitor() {
         assert!(validate_str("[client.scope]\nperf_monitor = \"both\"\n").is_empty());

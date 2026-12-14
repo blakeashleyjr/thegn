@@ -576,8 +576,10 @@ provider edge cases remain called out below where they have not been exercised.
   destroy it on `env down`, `env reap`, `land`, worktree delete and the opt-in
   reaper, and that it counts toward `max_instances`. On a tty you type the
   sprite name back; with no tty you need `--yes`. It writes a `ready` record
-  with `created_at` set to now, so lifetime counts from adoption. It refuses a
-  record owned by another controller, account or provider, refuses when
+  with `created_at` set to now, so lifetime counts from adoption (`fleet
+  inspect --probe` counts lifetime left the same way). It refuses a record
+  owned by another controller, account or provider before asking you to type
+  the name, refuses when
   `max_instances` is reached, and says "already recorded" if the sprite is
   already yours. It never touches the sprite itself. Stable and dev instances
   keep separate ledgers. A matching marker with an eligible lease can recover
@@ -731,7 +733,8 @@ lists the sandbox. A partial listing proves nothing.
 - `thegn doctor` has a "Remote live readiness" block per sprites and vercel
   env (offline; names only, never values): whether the token resolves and the
   controller id is readable, ledger counts, ledger sandboxes no worktree or
-  spare is bound to, and which env var names, git token and agent logins go
+  spare is bound to (or "unknown" when the worktree table can't be read,
+  rather than calling every sandbox unbound), and which env var names, git token and agent logins go
   into the sandbox. Sprites credential forwarding itself is unchanged.
 
 ### Build and test jobs on a Sprite

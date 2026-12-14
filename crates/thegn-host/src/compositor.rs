@@ -255,8 +255,11 @@ pub fn compose_damaged_pane(
         let mut run = String::new();
         let mut offset = 0;
         for &(row, left, right) in &snap.damaged_rows {
-            if row >= rect.rows || left >= rect.cols || right < left {
-                offset += right.saturating_sub(left).saturating_add(1);
+            // Advance by exactly what the emulator packed for this row (zero
+            // for a row it skipped), whether or not it is painted here.
+            let width = snap.damaged_row_width((row, left, right));
+            if width == 0 || row >= rect.rows || left >= rect.cols {
+                offset += width;
                 continue;
             }
             flush_run(surface, &mut run);
@@ -294,7 +297,7 @@ pub fn compose_damaged_pane(
             }
             flush_run(surface, &mut run);
             rows.push(row);
-            offset += right.saturating_sub(left).saturating_add(1);
+            offset += width;
         }
         rows
     })
@@ -707,6 +710,67 @@ mod tests {
             "the update damages at least one row"
         );
         assert!(composed_rows.len() <= 2);
+    }
+
+    /// A damage-tracking emulator that hands back a fixed snapshot, so a test
+    /// can feed `compose_damaged_pane` damage spans alacritty does not produce.
+    struct FixedDamage {
+        rows: usize,
+        cols: usize,
+        damaged_rows: Vec<(usize, usize, usize)>,
+        cells: &'static str,
+    }
+
+    impl PaneEmulator for FixedDamage {
+        fn advance(&mut self, _bytes: &[u8]) {}
+        fn resize(&mut self, _rows: u16, _cols: u16) {}
+        fn size(&self) -> (u16, u16) {
+            (self.rows as u16, self.cols as u16)
+        }
+        fn cell(&self, _row: u16, _col: u16) -> Option<crate::emulator::GridCell> {
+            None
+        }
+        fn cursor(&self) -> (u16, u16) {
+            (0, 0)
+        }
+        fn grid_damage_snapshot_into(&self, out: &mut crate::emulator::GridSnapshot) -> bool {
+            out.rows = self.rows;
+            out.cols = self.cols;
+            out.damaged_rows.clone_from(&self.damaged_rows);
+            out.cells.clear();
+            out.cells
+                .extend(self.cells.chars().map(|ch| crate::emulator::SnapCell {
+                    ch,
+                    ..Default::default()
+                }));
+            true
+        }
+    }
+
+    /// HUNT-host-42: a damaged row the emulator packs no cells for (an empty
+    /// `right < left` span, or a span outside the snapshot's own dimensions)
+    /// advanced the compositor's cell offset by `right - left + 1` anyway, so
+    /// every later row was painted from shifted cells. The invalid left edge
+    /// fits the pane rect but exceeds the smaller snapshot width.
+    #[test]
+    fn a_damaged_row_with_no_packed_cells_does_not_shift_later_rows() {
+        let emu = FixedDamage {
+            rows: 2,
+            cols: 3,
+            damaged_rows: vec![(0, 3, 3), (1, 0, 2)],
+            cells: "xyz",
+        };
+        let mut surface = Surface::new(4, 3);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 3,
+        };
+        let painted = compose_damaged_pane(&mut surface, &emu, rect);
+        assert_eq!(painted, vec![1]);
+        let text = surface.screen_chars_to_string();
+        assert_eq!(text.lines().nth(1), Some("xyz "), "got: {text:?}");
     }
 
     #[test]

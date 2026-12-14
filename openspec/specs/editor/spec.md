@@ -61,6 +61,13 @@ Every host "open in editor" path (panel keys, drawer command, git after-actions,
 - WHEN `thegn config edit` runs with `[editor] command` set
 - THEN the template — not `$EDITOR` — opens the config file
 
+#### Scenario: Config edit refuses a non-UTF-8 path
+
+- WHEN `thegn --config <path> config edit` receives a path that is not valid
+  UTF-8
+- THEN it exits with an actionable refusal before seeding the file or launching
+  an editor
+
 ### Requirement: Editor targets include projects and source positions
 
 The editor seam SHALL accept a project root, a file, or a file with optional

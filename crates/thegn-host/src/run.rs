@@ -5842,7 +5842,13 @@ fn dispatch_menu_choice(
                 GitInputKind::BranchRename { old: name },
             ));
         }
-        MenuChoice::BranchMerge(name) => enqueue(panel_ui, model, GitOp::Merge { branch: name }),
+        MenuChoice::BranchMerge(name) => enqueue(
+            panel_ui,
+            model,
+            GitOp::Merge {
+                branch: format!("refs/heads/{name}"),
+            },
+        ),
         MenuChoice::BranchCreate => {
             *ov.input = Some((
                 menu::InputOverlay::new("new branch name", ""),

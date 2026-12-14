@@ -550,3 +550,31 @@ fn probe_reports_availability_and_the_authority_note() {
             .is_unavailable()
     );
 }
+
+#[test]
+fn a_missing_cwd_fails_the_fetch_and_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("typo-dir");
+    let mut acct = account(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            r#"echo '{"method":"snapshot","params":{}}'; echo '{"method":"done","params":{}}'"#
+                .into(),
+        ],
+        &[],
+    );
+    acct.cwd = missing.to_string_lossy().into_owned();
+    let result = block_on(CommandBackend::new(&acct).fetch("", 5));
+    match result {
+        Err(InboxError::Io(why)) => assert!(why.contains("cwd not found"), "{why}"),
+        other => panic!("expected Io(cwd not found), got {other:?}"),
+    }
+    let report = probe(&acct);
+    match &report.availability {
+        Availability::Unavailable(why) => assert!(why.contains("cwd not found"), "{why}"),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    acct.cwd = dir.path().to_string_lossy().into_owned();
+    assert!(probe(&acct).availability.is_ready());
+}

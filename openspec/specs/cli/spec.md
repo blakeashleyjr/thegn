@@ -162,6 +162,21 @@ cannot drift.
 - **THEN** its output is byte-identical to `thegn wt list` and no deprecation
   breaks the invocation
 
+### Requirement: Diff defaults resolve the repository's current default ref
+
+When `thegn wt diff` or the in-app diff viewer chooses a default base, it SHALL
+preserve the fully qualified ref selected from `origin/HEAD` or the local
+`main`/`master` fallback through merge-base resolution. It MUST NOT reduce the
+selected ref to an ambiguous short name that Git could resolve to a same-named
+tag. When a local branch is absent or strictly behind its origin-tracking ref,
+the remote-tracking ref SHALL be used as the default base.
+
+#### Scenario: A same-named tag cannot shadow the default branch
+
+- **WHEN** the selected local default branch is newer than a tag with the same
+  short name
+- **THEN** CLI and in-app diffs use the selected branch ref's merge-base
+
 ### Requirement: Recent repo counts are non-negative and rows are complete
 
 `thegn repo recent [count]` and the hidden legacy spelling `thegn recent
@@ -544,6 +559,29 @@ it; a missing trusted attestation SHALL name that requirement.
 - **THEN** `set-status done` is not gated and behaves exactly as it did before
   this change
 
+#### Scenario: Reap does not auto-close a row the done gate would refuse
+
+- **WHEN** `dispatch reap --apply` (or the daemon's periodic reaper) plans a
+  row whose artifact, report, and trusted attestation all look complete, but
+  the row's typed dispatch kind refuses a gated close or its report is bound to
+  an older or changed artifact commit
+- **THEN** neither path closes the row `done`; the CLI reports `needs_decision`
+  for a refusal and `unknown` when the kind or binding cannot be read, while
+  the daemon leaves those verdicts untouched
+
+### Requirement: Dispatch put and row identity reject ambiguous input
+
+`thegn dispatch put` SHALL refuse `--force-reason` when no `--chunk` is given,
+since only a chunk put has a gate to override. The dispatch identity path used
+by `put` and `claim` SHALL reject a canonical worktree root that cannot be
+represented as UTF-8 before storing it. Other roster writers are outside this
+requirement.
+
+#### Scenario: A put without a chunk refuses a force reason
+
+- **WHEN** `dispatch put` is given `--force-reason` without `--chunk`
+- **THEN** it exits non-zero naming the flag and writes no row
+
 ### Requirement: Dispatch verification is a read-only CLI verb
 
 `thegn dispatch verify <id>` SHALL report the run-completion verdict for one
@@ -781,6 +819,17 @@ never treated as a doctor failure.
 - **WHEN** `thegn doctor` runs on a machine with no completion files anywhere
 - **THEN** every entry is reported `absent` with its fix command and the command
   exits 0
+
+#### Scenario: An absent zsh entry names a directory zsh will load
+
+- **WHEN** `thegn doctor` reports a zsh entry `absent`
+- **THEN** its fix creates the destination directory and writes to `~/.zfunc`,
+  the directory the CLI guide gives hand-installers
+- **AND** it prints the shell-quoted `fpath=(… $fpath)` setup separately from
+  the install command, to add before `compinit` because no user-writable
+  directory is on zsh's default `fpath`
+- **AND** an existing completion in an earlier search location keeps lookup
+  priority over a later `~/.zfunc` copy
 
 ### Requirement: Doctor explains active-network classification
 

@@ -212,6 +212,48 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
     }
 }
 
+/// Whether [`adopt`] could adopt `name`, decided before any confirmation:
+/// `Ok(true)` = already recorded under `scope` (adopt is a no-op),
+/// `Ok(false)` = no record (adopt would write one), `Err` = adopt would refuse
+/// (a record held by another provider, controller or account, or an
+/// unreadable record). Read-only; [`adopt`] re-checks under the lock.
+pub fn check_adoptable(scope: &OwnerScope, name: &str) -> Result<bool> {
+    check_adoptable_at(&registry::dir(), scope, name)
+}
+
+/// [`check_adoptable`] against an explicit ledger directory.
+pub fn check_adoptable_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<bool> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if scope.owner.is_empty() || scope.account.is_empty() {
+        bail!("sprites: no owner scope; refusing to adopt {name}");
+    }
+    let existing = registry::read_checked_at(dir, name)
+        .with_context(|| format!("sprites: cannot read the ledger record for {name}"))?;
+    match existing {
+        None => Ok(false),
+        Some(existing) if in_scope(&existing, scope) => Ok(true),
+        Some(existing) if existing.provider != LEDGER_PROVIDER => bail!(
+            "sprites: the name {name} is recorded by another provider ({}); refusing to adopt it",
+            existing.provider
+        ),
+        Some(_) => {
+            bail!("sprites: {name} is recorded by another controller/account; refusing to adopt it")
+        }
+    }
+}
+
+/// The sprites record for `name` under `scope`, or `None` when there is none
+/// (a record held by another provider, controller or account is `None` too).
+pub fn scoped_record(scope: &OwnerScope, name: &str) -> Result<Option<VpsRecord>> {
+    scoped_record_at(&registry::dir(), scope, name)
+}
+
+/// [`scoped_record`] against an explicit ledger directory.
+pub fn scoped_record_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<Option<VpsRecord>> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    Ok(registry::read_checked_at(dir, name)?.filter(|record| in_scope(record, scope)))
+}
+
 /// Mark `name` `ready` after a successful create.
 pub fn commit(scope: &OwnerScope, name: &str) -> Result<()> {
     commit_at(&registry::dir(), scope, name)
@@ -687,6 +729,68 @@ mod tests {
                 .provider,
             "vercel",
             "the vercel record is untouched"
+        );
+    }
+
+    #[test]
+    fn check_adoptable_matches_adopt_without_writing() {
+        let (_state, dir) = ledger();
+        assert!(!check_adoptable_at(dir.path(), &scope(), "sx-a").unwrap());
+        assert!(
+            registry::read_checked_at(dir.path(), "sx-a")
+                .unwrap()
+                .is_none(),
+            "the precheck writes nothing"
+        );
+        adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap();
+        assert!(check_adoptable_at(dir.path(), &scope(), "sx-a").unwrap());
+        reserve_at(dir.path(), &other_owner(), "sx-b", 0)
+            .unwrap()
+            .preserve();
+        reserve_at(dir.path(), &other_account(), "sx-c", 0)
+            .unwrap()
+            .preserve();
+        for name in ["sx-b", "sx-c"] {
+            let text = format!(
+                "{:#}",
+                check_adoptable_at(dir.path(), &scope(), name).unwrap_err()
+            );
+            assert!(text.contains("another controller/account"), "{text}");
+            assert!(!text.contains("acct1-"), "{text}");
+        }
+        let mut vercel = record(&scope(), "vx-a", "ready", 1);
+        vercel.provider = "vercel".into();
+        registry::write_at(dir.path(), &vercel).unwrap();
+        let text = format!(
+            "{:#}",
+            check_adoptable_at(dir.path(), &scope(), "vx-a").unwrap_err()
+        );
+        assert!(text.contains("another provider"), "{text}");
+    }
+
+    #[test]
+    fn scoped_record_returns_only_this_scopes_sprites_record() {
+        let (_state, dir) = ledger();
+        assert!(
+            scoped_record_at(dir.path(), &scope(), "sx-a")
+                .unwrap()
+                .is_none()
+        );
+        adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap();
+        let rec = scoped_record_at(dir.path(), &scope(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, "ready");
+        assert!(rec.created_at > 0);
+        assert!(
+            scoped_record_at(dir.path(), &other_owner(), "sx-a")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            scoped_record_at(dir.path(), &other_account(), "sx-a")
+                .unwrap()
+                .is_none()
         );
     }
 

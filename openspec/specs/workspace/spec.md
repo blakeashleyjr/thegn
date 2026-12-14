@@ -515,6 +515,22 @@ sandbox binding, and branch-tip stability.
   bounded unique-commit limit
 - **THEN** it is classified `empty`, `unknown`, or `unknown`, respectively
 
+#### Scenario: Local branch of a remote target is kept
+
+- **WHEN** `--target` names a remote-tracking branch such as `origin/main` and
+  a linked worktree is on the local branch that tracks it as upstream or has
+  the branch suffix after the configured remote name (`main`, including when
+  the remote name contains `/`)
+- **THEN** the worktree is kept as the target branch, even with `--cherry`
+  and a tip equal to the target, and this protection is checked again before
+  apply removes any planned candidate
+
+#### Scenario: Local upstream does not protect a lane from remote-target rules
+
+- **WHEN** `--target` names a local branch and a merged lane tracks that local
+  branch as its upstream
+- **THEN** the lane is not kept solely because of that upstream configuration
+
 ### Requirement: Worktree pruning recognizes contained trees and missing rows
 
 `thegn wt prune --merged --contained` SHALL allow a branch when merging its tip

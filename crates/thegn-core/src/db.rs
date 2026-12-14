@@ -1313,6 +1313,12 @@ impl Db {
         &self.conn
     }
 
+    /// Raw connection for dependent crates' tests that inject SQL faults.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Mutable connection accessor for tests that install per-connection hooks
     /// (rusqlite 0.41's `busy_handler` takes `&mut self`).
     #[cfg(test)]

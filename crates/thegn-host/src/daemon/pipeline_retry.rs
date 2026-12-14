@@ -98,8 +98,43 @@ struct Observer {
     pending: Mutex<HashSet<String>>,
     permits: tokio::sync::Semaphore,
     overflowed: AtomicBool,
-    /// Set while a reconcile runs, so concurrent triggers coalesce.
-    reconciling: AtomicBool,
+    /// Coalesces concurrent reconcile triggers without dropping any.
+    reconcile: ReconcileGate,
+}
+
+/// Single-runner gate for the durable exit reconcile. A trigger that arrives
+/// while a pass runs cannot simply return: the running pass may already have
+/// read its candidate list, so exits lost in the new lag/overflow would wait
+/// for some later trigger. Instead every trigger sets `rerun`, and the runner
+/// keeps passing until no trigger arrived during its last pass.
+#[derive(Default)]
+struct ReconcileGate {
+    running: AtomicBool,
+    rerun: AtomicBool,
+}
+
+impl ReconcileGate {
+    async fn run<F, Fut>(&self, mut pass: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        self.rerun.store(true, Ordering::SeqCst);
+        loop {
+            if self.running.swap(true, Ordering::SeqCst) {
+                return; // the runner will see `rerun` and pass again
+            }
+            while self.rerun.swap(false, Ordering::SeqCst) {
+                pass().await;
+            }
+            self.running.store(false, Ordering::SeqCst);
+            // A trigger may have set `rerun` after the last swap but before
+            // `running` cleared, and returned seeing a runner: take it over.
+            if !self.rerun.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
 }
 
 type BoxFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -118,7 +153,7 @@ pub(crate) fn spawn(
         pending: Mutex::new(HashSet::new()),
         permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
         overflowed: AtomicBool::new(false),
-        reconciling: AtomicBool::new(false),
+        reconcile: ReconcileGate::default(),
     });
     tokio::spawn(async move {
         loop {
@@ -228,11 +263,7 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
 /// was in fact already handled a harmless no-op.
 fn reconcile_missed_exits(obs: Arc<Observer>) -> BoxFut {
     Box::pin(async move {
-        if obs.reconciling.swap(true, Ordering::SeqCst) {
-            return; // one already running: it reads the same durable state
-        }
-        reconcile_pass(&obs).await;
-        obs.reconciling.store(false, Ordering::SeqCst);
+        obs.reconcile.run(|| reconcile_pass(&obs)).await;
     })
 }
 
@@ -931,6 +962,7 @@ mod tests {
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
             accepting: AtomicBool::new(true),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 MAX_TOMBSTONES,
                 TOMBSTONE_TTL_MS,
@@ -1762,5 +1794,40 @@ mod tests {
             started.elapsed() < Duration::from_millis(250),
             "an exit with no dispatch candidates should not retry"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_trigger_during_a_running_pass_reruns_it() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = ReconcileGate::default();
+        let passes = AtomicUsize::new(0);
+        gate.run(|| {
+            let n = passes.fetch_add(1, Ordering::SeqCst);
+            let gate = &gate;
+            async move {
+                if n == 0 {
+                    // A second lag/overflow lands after this pass read its
+                    // candidates: the trigger finds a runner and returns.
+                    gate.run(|| async {}).await;
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
+            2,
+            "the coalesced trigger must cause one more pass"
+        );
+        assert!(!gate.running.load(Ordering::SeqCst));
+        assert!(!gate.rerun.load(Ordering::SeqCst));
+
+        // An idle trigger runs exactly one pass.
+        let passes = AtomicUsize::new(0);
+        gate.run(|| {
+            passes.fetch_add(1, Ordering::SeqCst);
+            async {}
+        })
+        .await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
     }
 }

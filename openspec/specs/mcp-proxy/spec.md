@@ -115,6 +115,26 @@ reconcile that changes the advertised tool set, the proxy MUST emit
 - **THEN** the upstream starts, the tool table grows, and connected agents
   receive `notifications/tools/list_changed`
 
+#### Scenario: A changed Lead profile refuses the old profile
+
+- **WHEN** `[lead] mcp_profile` changes on disk while the daemon keeps running
+- **THEN** the next `mcp_proxy.profile_env` request refuses the former profile
+  for the Lead and authorizes the newly configured profile against the newly
+  admitted config
+
+#### Scenario: Membership and server env changes apply to the same profile
+
+- **WHEN** `[mcp_proxy.profiles]` membership or a member's `[mcp_servers]`
+  env changes while `[lead] mcp_profile` stays the same
+- **THEN** the same profile remains authorized and `mcp_proxy.profile_env`
+  returns its updated membership and resolved env
+
+#### Scenario: Failed config admission refuses profile env
+
+- **WHEN** the config reload for `mcp_proxy.profile_env` fails
+- **THEN** the request is refused and does not answer from the daemon's boot
+  snapshot or a retained display-only generation
+
 ### Requirement: The proxy holds upstream credentials; agents never see them
 
 Upstream `env` values SHALL support `env:`, `file:`, and `keyring:` secret
@@ -182,11 +202,16 @@ refused without replacing the destination.
 
 `[mcp_servers.<name>.proxy] scope = "global"|"workspace"|"worktree"` (default
 `global`) SHALL give an upstream one instance per scope key, with
-`{workspace}`, `{worktree}`, `{repo_root}`, and `{branch}` placeholders
-expanded in that instance's env/args from the connecting shim's worktree
-context (resolved from its cwd). A connection whose context cannot satisfy an
-upstream's scope MUST have that upstream withheld with an inspectable reason
-rather than being served a shared or misattributed instance.
+`{workspace}`, `{worktree}`, `{repo_root}`, `{worktree_root}`, and `{branch}`
+placeholders expanded in that instance's env/args from the connecting shim's
+worktree context (resolved from its cwd). `{worktree_root}` SHALL be the
+absolute path of the connecting worktree's toplevel. The scope key MUST derive
+from an absolute identity — the repository's git common dir for `workspace`,
+the worktree's absolute toplevel for `worktree` — never from a directory
+basename, so same-named repos or worktrees in different locations never share
+an instance. A connection whose context cannot satisfy an upstream's scope
+MUST have that upstream withheld with an inspectable reason rather than being
+served a shared or misattributed instance.
 
 #### Scenario: Two workspaces, two memory namespaces
 
@@ -194,6 +219,14 @@ rather than being served a shared or misattributed instance.
   and agents connect from worktrees of two different workspaces
 - **THEN** two upstream instances run, each with its own expanded env, and
   each agent only reaches its workspace's instance
+
+#### Scenario: Same-named repos stay partitioned
+
+- **WHEN** agents connect from two repositories whose directories share a
+  basename (for example `/a/acme` and `/b/acme`), or from worktrees named
+  `main` in two repositories
+- **THEN** their workspace and worktree scope keys differ, so they never
+  share an upstream instance
 
 #### Scenario: Context-less connection withholds scoped upstreams
 

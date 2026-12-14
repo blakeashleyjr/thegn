@@ -248,6 +248,10 @@ pub struct AgentShape<'a> {
     pub widen_permissions: bool,
     pub fork: bool,
     pub native_session_id: bool,
+    /// `AgentLaunch::resume` is set: resume a named harness session in place.
+    pub resume: bool,
+    /// `AgentLaunch::continue_last`: continue the harness's latest session.
+    pub continue_last: bool,
 }
 
 /// The parts of a `sessions.open` request the confinement looks at.
@@ -429,6 +433,14 @@ fn check_open(open: &OpenShape<'_>) -> Result<(), ConfineRefusal> {
     }
     if agent.fork || agent.native_session_id {
         return Err(ConfineRefusal::Field("fork"));
+    }
+    // An in-place resume reattaches a harness transcript the Lead did not
+    // start: a stronger form of what the `fork` refusal blocks (THE-3417).
+    if agent.resume {
+        return Err(ConfineRefusal::Field("resume"));
+    }
+    if agent.continue_last {
+        return Err(ConfineRefusal::Field("continue_last"));
     }
     if agent.prompt_len > MAX_LEAD_PROMPT_BYTES {
         return Err(ConfineRefusal::PromptTooLarge {
@@ -1125,6 +1137,16 @@ mod tests {
             AgentShape {
                 name: "coder",
                 native_session_id: true,
+                ..AgentShape::default()
+            },
+            AgentShape {
+                name: "coder",
+                resume: true,
+                ..AgentShape::default()
+            },
+            AgentShape {
+                name: "coder",
+                continue_last: true,
                 ..AgentShape::default()
             },
         ] {

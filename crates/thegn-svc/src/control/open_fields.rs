@@ -37,8 +37,16 @@
 //! (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell` (WS09-P5-05).
 //!
 //! Known bypasses of rule 2 today (harmless while no security field exists;
-//! the first owner above to add a field must close both before it ships):
+//! the first owner above to add a field must close every one before it ships):
 //!
+//! - [`ControlClient::split`](super::client::ControlClient::split),
+//!   [`ControlClient::fork`](super::client::ControlClient::fork) and
+//!   [`ControlClient::tools_run`](super::client::ControlClient::tools_run) each
+//!   create a session (`POST /v1/sessions/{id}/split`, `/v1/sessions/fork`,
+//!   `/v1/tools/run`) without running [`check_honoured`]. None sends an
+//!   `OpenSpec` from the client today, so there is nothing to echo yet; a field
+//!   that reaches one of these paths must route its reply through the same
+//!   refusal as `open`.
 //! - `thegn api call sessions.open` goes through
 //!   [`ControlClient::call_raw`](super::client::ControlClient::call_raw), which
 //!   POSTs `/v1/sessions` directly and never runs [`check_honoured`].
@@ -231,6 +239,53 @@ mod tests {
             serde_json::from_value::<SessionInfo>(value).unwrap(),
             echoed
         );
+    }
+
+    /// Rule 2's bypass list names every `ControlClient` method that returns a
+    /// new session without going through `open` (THE-3417: `split`, `fork`
+    /// and `tools_run` were missing). A new session-creating client method
+    /// must either run `check_honoured` through `open` or be listed.
+    #[test]
+    fn single_line_session_creators_are_open_or_listed_bypasses() {
+        let client = include_str!("client.rs");
+        let module_doc: String = include_str!("open_fields.rs")
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bypasses = module_doc
+            .split("Known bypasses of rule 2")
+            .nth(1)
+            .expect("open_fields documents its known bypasses");
+        for name in ["split", "fork", "tools_run"] {
+            assert!(
+                bypasses.contains(&format!("ControlClient::{name}")),
+                "known session creator ControlClient::{name} must remain documented"
+            );
+        }
+        let mut creators = Vec::new();
+        for line in client.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("pub async fn ") else {
+                continue;
+            };
+            if !line.contains("-> Result<SessionInfo>") {
+                continue;
+            }
+            let name = rest.split('(').next().unwrap_or_default();
+            creators.push(name.to_string());
+        }
+        assert!(
+            creators.iter().any(|name| name == "open"),
+            "the scan must still see ControlClient::open: {creators:?}"
+        );
+        for name in creators.iter().filter(|name| name.as_str() != "open") {
+            assert!(
+                bypasses.contains(&format!("ControlClient::{name}")),
+                "ControlClient::{name} creates a session without check_honoured; list it \
+                 under open_fields' known bypasses of rule 2 (or route it through open)"
+            );
+        }
     }
 
     #[test]

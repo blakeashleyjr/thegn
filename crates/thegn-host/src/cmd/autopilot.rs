@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use thegn_core::config::Config;
+use thegn_core::config::{AutopilotConfig, Config};
 use thegn_core::store::AutopilotStore;
 
 #[derive(clap::Subcommand, Clone)]
@@ -25,18 +25,38 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     }
 }
 
+/// The policy and journal key `status` reports for `root`. The journal is
+/// UTF-8 keyed, so reject unsupported native paths before either lookup.
+pub(crate) fn status_target(cfg: &Config, root: &Path) -> Result<(AutopilotConfig, String)> {
+    let key = crate::autopilot_driver::autopilot_repo_key(root)
+        .ok_or_else(|| {
+            anyhow::anyhow!("autopilot requires an unambiguous UTF-8 repository path")
+        })?;
+    Ok((cfg.repo_autopilot(root), key))
+}
+
 fn status(cfg: &Config, repo: Option<&str>, json: bool) -> Result<()> {
     let start = repo
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let root = thegn_core::repo::main_worktree(&start).ok_or_else(|| {
+    status_from(cfg, &start, json)
+}
+
+pub(crate) fn status_from(cfg: &Config, start: &Path, json: bool) -> Result<()> {
+    let common = thegn_core::repo::canonical_common_dir(start).map_err(|_| {
         anyhow::Error::new(super::NotFound(format!(
             "not a git repository: {}",
             start.display()
         )))
     })?;
-    let root_s = root.to_string_lossy().into_owned();
-    let policy = cfg.repo_autopilot(Path::new(&root_s));
+    let common = common.as_path();
+    let root = if common.file_name().is_some_and(|name| name == ".git") {
+        common.parent().map(Path::to_path_buf)
+    } else {
+        Some(common.to_path_buf())
+    }
+    .ok_or_else(|| anyhow::anyhow!("could not resolve repository root: {}", start.display()))?;
+    let (policy, root_s) = status_target(cfg, &root)?;
     let runs = thegn_core::db::Db::open()?.list_autopilot_runs(&root_s, 100)?;
     if json {
         return super::emit_json(&serde_json::json!({

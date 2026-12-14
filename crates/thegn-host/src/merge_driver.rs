@@ -352,7 +352,24 @@ pub(crate) fn rows_for_repo(
         .collect()
 }
 
-/// One membership test (see [`rows_for_repo`]): DB repo_path when known, else a
+/// Daemon control requests are confined to registered paths, so queue
+/// membership must not fall back to inspecting arbitrary local checkout paths.
+pub(crate) fn rows_for_registered_repo(
+    db: &Db,
+    root: &Path,
+) -> anyhow::Result<Vec<thegn_core::db::MergeQueueRow>> {
+    let root_s = root.to_string_lossy().into_owned();
+    db.list_merge_queue()?
+        .into_iter()
+        .filter_map(|row| match db.repo_root_for(&row.worktree) {
+            Ok(Some(repo_root)) if !repo_root.is_empty() && repo_root == root_s => Some(Ok(row)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
+/// One membership test (see `rows_for_repo`): DB repo_path when known, else a
 /// local `git worktree list` fallback only for an unregistered local worktree.
 fn row_belongs_to_repo(
     db: &Db,

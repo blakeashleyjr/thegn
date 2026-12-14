@@ -81,6 +81,13 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 - **THEN** the daemon refuses before launch resolution and preserves any
   existing daemon-owned worktree agent binding
 
+#### Scenario: A Lead-confined open cannot resume a harness session
+
+- **WHEN** a Lead-confined `sessions.open` request sets `agent.resume` or
+  `agent.continue_last`
+- **THEN** the transport and the daemon's own re-check refuse it naming the
+  field, as they refuse `agent.fork`, before any launch resolution or spawn
+
 #### Scenario: Malformed dispatch identity is refused before launch
 
 - **WHEN** a caller supplies a malformed issue identity

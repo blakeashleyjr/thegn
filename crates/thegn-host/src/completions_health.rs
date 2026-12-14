@@ -116,9 +116,32 @@ impl Target {
             "{} completions {} > {}",
             self.command,
             self.shell.as_str(),
-            self.path().display()
+            shell_quote_path(&self.path())
         )
     }
+
+    /// The command an `absent` row prints, plus — for zsh — separate `fpath`
+    /// setup guidance. No user-writable directory is on zsh's default `fpath`,
+    /// so writing the file alone yields one that doctor then reports `fresh`
+    /// but zsh never loads (`docs/cli.md` gives the same line to hand-installers).
+    pub fn absent_fix(&self) -> String {
+        let fix = format!(
+            "mkdir -p {} && {}",
+            shell_quote_path(&self.dir),
+            self.fix_command()
+        );
+        match self.shell {
+            Shell::Zsh => format!(
+                "{fix}\n  zsh setup: add fpath=({} $fpath) to ~/.zshrc before compinit",
+                shell_quote_path(&self.dir)
+            ),
+            Shell::Bash | Shell::Fish => fix,
+        }
+    }
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 /// What an installed file is.
@@ -217,7 +240,10 @@ pub fn search_paths(env: &Env, exe: &Path) -> Vec<Target> {
             Shell::Zsh => [
                 env.data_home().map(|d| d.join("zsh/site-functions")),
                 env.home_join(".zsh/completions"),
-                // The location `docs/cli.md` tells a hand-installer to use.
+                // Preferred for an absent row because `docs/cli.md` tells
+                // hand-installers to use this directory. Existing files retain
+                // the lookup order above; `Target::absent_fix` carries the
+                // `fpath` line required to load this user-writable directory.
                 env.home_join(".zfunc"),
                 prefix.as_ref().map(|p| p.join("share/zsh/site-functions")),
                 Some(PathBuf::from("/usr/local/share/zsh/site-functions")),
@@ -353,18 +379,24 @@ pub fn report_with(
     gen_script: &mut dyn FnMut(Shell, &str) -> Vec<u8>,
 ) -> Report {
     let targets = search_paths(env, exe);
+    report_with_targets(env, exe, &targets, gen_script)
+}
+
+fn report_with_targets(
+    env: &Env,
+    exe: &Path,
+    targets: &[Target],
+    gen_script: &mut dyn FnMut(Shell, &str) -> Vec<u8>,
+) -> Report {
     let mut rows = Vec::new();
     for shell in Shell::ALL {
         for command in commands_for(exe) {
-            let mine = targets
+            let mine: Vec<&Target> = targets
                 .iter()
-                .filter(|t| t.shell == shell && t.command == command);
+                .filter(|t| t.shell == shell && t.command == command)
+                .collect();
             let mut row = None;
-            let mut first: Option<&Target> = None;
-            for target in mine {
-                if first.is_none() {
-                    first = Some(target);
-                }
+            for target in &mine {
                 let Ok(installed) = std::fs::read(target.path()) else {
                     continue;
                 };
@@ -385,8 +417,18 @@ pub fn report_with(
                 break;
             }
             rows.push(row.unwrap_or_else(|| {
+                let preferred = if shell == Shell::Zsh {
+                    env.home_join(".zfunc")
+                } else {
+                    None
+                };
+                let first = preferred
+                    .as_ref()
+                    .and_then(|dir| mine.iter().find(|target| &target.dir == dir))
+                    .copied()
+                    .or_else(|| mine.first().copied());
                 let (path, fix) = first
-                    .map(|t| (t.path(), t.fix_command()))
+                    .map(|t| (t.path(), t.absent_fix()))
                     .unwrap_or_default();
                 Row {
                     shell,
@@ -429,6 +471,14 @@ mod tests {
             .collect()
     }
 
+    fn user_targets(env: &Env, exe: &Path) -> Vec<Target> {
+        let home = PathBuf::from(env.home.as_deref().expect("test HOME"));
+        search_paths(env, exe)
+            .into_iter()
+            .filter(|target| target.dir.starts_with(&home))
+            .collect()
+    }
+
     #[test]
     fn search_paths_honour_xdg_when_set() {
         let e = Env {
@@ -437,6 +487,8 @@ mod tests {
             xdg_config_home: Some("/xdg/config".into()),
         };
         let t = search_paths(&e, Path::new("/opt/thegn/bin/thegn"));
+        // Existing files keep the XDG search priority; `.zfunc` is reserved
+        // as the destination suggested only when no file exists.
         assert_eq!(
             dirs_for(&t, Shell::Zsh, "thegn")[0],
             "/xdg/data/zsh/site-functions/_thegn"
@@ -560,7 +612,7 @@ mod tests {
             .find(|row| row.shell == Shell::Bash && row.command == "tg")
             .expect("row");
         assert_eq!(tg.state, State::Absent);
-        assert!(tg.fix.ends_with("bash-completion/completions/tg"));
+        assert!(tg.fix.ends_with("bash-completion/completions/tg'"));
     }
 
     /// A dev-channel install is reported under the names it was actually
@@ -586,7 +638,99 @@ mod tests {
                 .iter()
                 .all(|r| r.command == "thegn-dev" || r.command == "tg-dev")
         );
-        assert!(row.rows[0].fix.starts_with("thegn-dev completions "));
+        assert!(row.rows[0].fix.contains(" && thegn-dev completions "));
+    }
+
+    /// HUNT-host-42: an `absent` zsh row told the user to write
+    /// `~/.local/share/zsh/site-functions/_thegn` — not on zsh's default
+    /// `fpath` and not where `docs/cli.md` points — so following doctor's fix
+    /// produced a file doctor called `fresh` and zsh never loaded. The row now
+    /// names `~/.zfunc` and carries the `fpath` line that makes zsh load it.
+    #[test]
+    fn an_absent_zsh_row_suggests_the_documented_fpath_directory() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let odd_home = home.path().join("home with spaces; $dollar");
+        std::fs::create_dir_all(&odd_home).expect("create test HOME");
+        let h = odd_home.display().to_string();
+        let e = env(&h);
+        let exe = odd_home.join("bin/thegn");
+        let targets = user_targets(&e, &exe);
+        let r = report_with_targets(&e, &exe, &targets, &mut |_, _| b"unused".to_vec());
+        let zsh = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Zsh && row.command == "thegn")
+            .expect("row");
+        assert_eq!(zsh.state, State::Absent);
+        let zfunc = odd_home.join(".zfunc");
+        let destination = zfunc.join("_thegn");
+        assert_eq!(zsh.path, destination);
+        let (command, guidance) = zsh.fix.split_once('\n').expect("separate zsh guidance");
+        assert_eq!(
+            command,
+            format!(
+                "mkdir -p {} && thegn completions zsh > {}",
+                shell_quote_path(&zfunc),
+                shell_quote_path(&destination)
+            )
+        );
+        assert_eq!(
+            guidance,
+            format!(
+                "  zsh setup: add fpath=({} $fpath) to ~/.zshrc before compinit",
+                shell_quote_path(&zfunc)
+            )
+        );
+        // Bash and fish load their user directories by default: no extra hint.
+        let bash = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Bash && row.command == "thegn")
+            .expect("row");
+        assert!(!bash.fix.contains('\n'), "{}", bash.fix);
+
+        // Following the suggested destination is found on the next report.
+        std::fs::create_dir_all(&zfunc).expect("mkdir");
+        std::fs::write(&destination, b"unused").expect("write");
+        let r = report_with_targets(&e, &exe, &targets, &mut |_, _| b"unused".to_vec());
+        let zsh = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Zsh && row.command == "thegn")
+            .expect("row");
+        assert_eq!(zsh.state, State::Fresh);
+        assert_eq!(zsh.path, destination);
+    }
+
+    #[test]
+    fn existing_zsh_file_keeps_lookup_priority_when_both_copies_exist() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let h = home.path().display().to_string();
+        let e = Env {
+            xdg_data_home: Some(home.path().join(".local/share").display().to_string()),
+            ..env(&h)
+        };
+        let exe = home.path().join("bin/thegn");
+        let targets = user_targets(&e, &exe);
+        let xdg_file = home
+            .path()
+            .join(".local/share/zsh/site-functions/_thegn");
+        let zfunc_file = home.path().join(".zfunc/_thegn");
+        std::fs::create_dir_all(xdg_file.parent().expect("XDG parent")).expect("mkdir XDG");
+        std::fs::create_dir_all(zfunc_file.parent().expect("zfunc parent"))
+            .expect("mkdir zfunc");
+        std::fs::write(&xdg_file, b"current").expect("write current XDG file");
+        std::fs::write(&zfunc_file, b"stale").expect("write stale zfunc file");
+
+        let r = report_with_targets(&e, &exe, &targets, &mut |_, _| b"current".to_vec());
+        let zsh = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Zsh && row.command == "thegn")
+            .expect("row");
+        assert_eq!(zsh.state, State::Fresh);
+        assert_eq!(zsh.path, xdg_file);
+        assert!(zsh.fix.ends_with(&shell_quote_path(&xdg_file)));
     }
 
     #[test]
@@ -668,7 +812,7 @@ mod tests {
             .find(|row| row.shell == Shell::Bash && row.command == "tg")
             .expect("row");
         assert_eq!(bash.state, State::Absent);
-        assert!(bash.fix.starts_with("tg completions bash > "));
+        assert!(bash.fix.contains(" && tg completions bash > "));
         assert!(r.needs_attention());
 
         std::fs::write(dir.join("_thegn"), b"#compdef thegn\n_thegn() { drift; }\n")

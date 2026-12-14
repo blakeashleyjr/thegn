@@ -345,6 +345,10 @@ reply carries:
 - `partial`: one `"section: reason"` string per source that failed or is
   approximate. A failing source never fails the call.
 
+With `workspace` set, every worktree-bound section keeps only that workspace's
+worktrees: `notifications` counts only their unread notifications, and queue
+rows bound to no worktree are left out. `calendar_today` is always global.
+
 The view is read from the database and caches only. Live state that exists
 only in the UI, such as which pane an agent has focused, is not visible, so
 activity is approximate and `partial` always says `activity: daemon-only view`.
@@ -410,6 +414,12 @@ fallback. `--profile` is also refused outright inside a pipeline stage
 (`THEGN_STAGE_LAUNCH` is set) or for an `agent:` caller. A worker has no Lead
 token, so it cannot get the profile's secrets through thegn. The daemon logs
 the profile name only, never a value.
+
+The daemon checks each request against the config as it is now, not as it was
+when the daemon started. After you change `[lead] mcp_profile`,
+`[mcp_proxy.profiles]` or `[mcp_servers]`, the next request uses the new
+values; no daemon restart is needed. If the config no longer loads, the daemon
+refuses the request instead of answering from the old values.
 
 The Lead's token expires. `[lead] token_ttl_secs` (default 43200, 12 hours;
 300 to 604800) sets its lifetime from the moment the tab starts. While the

@@ -117,6 +117,47 @@ Mutating git operations SHALL be performed via the git CLI to match git's exact 
 - **WHEN** a write operation (e.g. commit, branch creation) is invoked
 - **THEN** it is executed through the git CLI
 
+### Requirement: Rebase operations validate revisions and staged state
+
+Rebase operands SHALL be validated as revision operands before invoking Git.
+Reword SHALL resolve its target to a commit and compare the full resolved
+object id with HEAD to decide whether to amend in place. Staged-state probes
+SHALL treat Git exit status 0 as clean, 1 as staged, and every other status as
+an error.
+
+#### Scenario: Rebase operand begins with an option marker
+
+- **WHEN** a rebase target, marked base, or branch begins with `-`
+- **THEN** the service rejects the operand before invoking Git
+
+#### Scenario: Reword uses a symbolic name for HEAD
+
+- **WHEN** the reword target resolves to the current HEAD commit, including
+  through a symbolic or abbreviated revision
+- **THEN** the service amends that commit in place
+
+#### Scenario: Git cannot inspect the staged state
+
+- **WHEN** the staged-state probe exits with a status other than 0 or 1
+- **THEN** amend and reword return an error instead of treating the index as clean
+
+### Requirement: Unstaged stash reports whether its push saved changes
+
+The unstaged-only stash operation SHALL determine whether its own `git stash
+push` saved changes from that command's result, not from the shared
+`refs/stash` value. It SHALL restore the original index even when the push
+saves nothing or fails.
+
+#### Scenario: No unstaged changes remain when the push runs
+
+- **WHEN** `git stash push -u` reports that there are no local changes to save
+- **THEN** the operation reports that nothing was saved and still restores the index
+
+#### Scenario: A successful push does not change the stash object id
+
+- **WHEN** Git successfully saves changes but reuses the existing stash object id
+- **THEN** the operation reports success based on the push result
+
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
 Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept
@@ -300,3 +341,54 @@ patch.
 
 - **WHEN** a caller selects only one line of a submodule pointer change
 - **THEN** selection validation rejects it before invoking Git
+
+### Requirement: Commit detail reads suppress signature verification
+
+The commit detail read SHALL pass `--no-show-signature`, even when the
+repository enables `log.showSignature`, so opening a commit detail does not
+execute the configured `gpg.program` or display verifier text.
+
+#### Scenario: Opening a signed commit detail does not invoke the signer
+
+- **WHEN** a repository has `log.showSignature=true` and a commit with a
+  signature is opened in the detail view
+- **THEN** the detail read returns commit metadata without invoking the
+  repository's configured signer or including verifier output
+
+### Requirement: Custom-patch rewrites never drop the selected lines
+
+Removing, splitting or moving a custom patch around an `edit` rebase stop
+SHALL keep the selected lines somewhere recoverable. A patch that covers the
+commit's whole diff SHALL drop the commit on remove and leave the commit
+unchanged on split, rather than failing an empty amend. A whole root commit
+SHALL be dropped when removed, including when it is the repository's only
+commit; splitting a whole root commit SHALL leave it unchanged. A whole-commit
+probe SHALL compare the complete index tree, including gitlinks, with the
+parent tree (or the empty tree for a root commit). When moving a patch to the
+index stops on a later conflict, the patch SHALL be parked inside the rebase's
+sequencer state and re-applied to the index when thegn's continue or skip
+completes the rebase; an abort discards it with the sequencer state, leaving
+the original commit intact. The stopped-operation message SHALL say that a
+patch has not yet moved to the index and direct users continuing Git outside
+thegn to recover it with `z`.
+
+#### Scenario: Move to index survives a replay conflict
+
+- **WHEN** moving a patch to the index stops because a later commit conflicts
+- **AND** the user resolves the conflict and continues in thegn
+- **THEN** the rebase completes and the selected lines are staged in the index
+
+#### Scenario: Whole-commit removal drops the commit
+
+- **WHEN** every changed line of a commit is selected and removed
+- **THEN** the commit is dropped and later commits replay on its parent
+
+#### Scenario: Whole-root removal drops the root
+
+- **WHEN** every changed line in a root commit is selected and removed
+- **THEN** the root commit is dropped, including when it is the only commit
+
+#### Scenario: Mixed text and gitlink commit is not mistaken for whole text
+
+- **WHEN** selected text is removed from a commit that also updates a gitlink
+- **THEN** the gitlink remains in the rewritten commit and no change remains staged

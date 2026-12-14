@@ -13,8 +13,8 @@ the sprite.
 
 #### Scenario: Foreign record
 
-- **WHEN** the sprite already has a record under another controller
-- **THEN** adopt refuses and writes nothing
+- **WHEN** the sprite already has a record under another controller, account or provider
+- **THEN** adopt refuses before typed confirmation and writes nothing
 
 ### Requirement: Opt-in reaper
 

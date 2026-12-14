@@ -346,7 +346,6 @@ crates/thegn-svc/src/git/mod.rs
 crates/thegn-svc/src/git/undo.rs
 crates/thegn-svc/src/host/cloud.rs
 crates/thegn-svc/src/host/deliver.rs
-crates/thegn-svc/src/host_discovery/mod.rs
 crates/thegn-svc/src/host/mod.rs
 crates/thegn-svc/src/host/retry.rs
 crates/thegn-svc/src/ipc.rs
@@ -381,7 +380,6 @@ crates/thegn-svc/tests/vps_mock.rs
 # pulses, and thread joins during teardown. The sanctioned class verbatim: a
 # failed send must never take the loop down.
 crates/thegn-host/src/automation_events.rs
-crates/thegn-host/src/automation_executor.rs
 crates/thegn-host/src/automation_runtime.rs
 crates/thegn-host/src/notification_delivery.rs
 crates/thegn-host/src/panel/media.rs

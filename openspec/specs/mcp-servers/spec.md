@@ -77,7 +77,8 @@ available for direct `mcp emit` consumption. Every key MUST be documented in
 ### Requirement: Server env and args support worktree-context placeholders
 
 Declared server `env` values and `args` SHALL support `{workspace}`,
-`{worktree}`, `{repo_root}`, and `{branch}` placeholders, expanded from the
+`{worktree}`, `{repo_root}`, `{worktree_root}` (the connecting worktree's
+absolute toplevel), and `{branch}` placeholders, expanded from the
 consuming connection's worktree context when the server is proxy-scoped.
 Expansion MUST be a pure core function; a placeholder that cannot be resolved
 for a given context MUST cause the server to be withheld from that context

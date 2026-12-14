@@ -2125,6 +2125,20 @@
       "changes": [
         "the-3348-snapshot-store"
       ]
+    },
+    {
+      "issue": "THE-3426",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "fix-host-daemon-hunt-followups"
+      ]
+    },
+    {
+      "issue": "THE-3430",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "fix-git-svc-hunt-followups"
+      ]
     }
   ]
 }

@@ -61,6 +61,10 @@ snapshot/fs_tests.rs
 # asserts the live backend there is sandbox-exec; the shared live isolation tests
 # run on every platform. Production backend selection is in plugin/sandbox.rs.
 plugin/sandbox_tests.rs
+
+# TEST-ONLY cfg, not per-OS production code (cint-4 integration): unix-only process/path fixtures (THE-3432, THE-3435)
+git/patch.rs
+host/mod.rs
 # plugin/proc_tests.rs: two TEST-ONLY `#[cfg(unix)]` runner fault tests (THE-3341)
 # that run `sh`; no production cfg.
 plugin/proc_tests.rs

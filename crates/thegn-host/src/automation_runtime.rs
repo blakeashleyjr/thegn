@@ -14,6 +14,14 @@ static PENDING: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
 /// Serialises the budget check with admission across concurrently processed
 /// events (see `process_event`).
 static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Serialize budget checks and durable spawn claims across event admission and
+/// approved-proposal starts.
+pub(crate) fn budget_admission_guard() -> std::sync::MutexGuard<'static, ()> {
+    BUDGET_ADMISSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 static SESSION_ORIGINS: OnceLock<
     Mutex<BTreeMap<String, thegn_core::automation::AutomationOrigin>>,
 > = OnceLock::new();
@@ -143,21 +151,41 @@ fn try_submit(
     event: AutomationEvent,
 ) -> Option<std::thread::JoinHandle<anyhow::Result<()>>> {
     pending_add();
-    if let Err(error) = tx.try_send(event) {
-        let event = error.into_inner();
-        tracing::warn!(
-            target: "thegn::automation",
-            outcome = "dropped",
-            "automation event queue full or closed"
-        );
-        let audit = audit_dropped(event);
-        if audit.is_none() {
-            pending_done();
+    let (event, reason) = match tx.try_send(event) {
+        Ok(()) => return None,
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            tracing::warn!(
+                target: "thegn::automation",
+                outcome = "dropped",
+                skip_reason = QUEUE_OVERFLOW,
+                "automation event queue full"
+            );
+            (event, QUEUE_OVERFLOW)
         }
-        return audit;
+        // The runtime thread has exited: no `queue_capacity` would help, so
+        // audit it distinctly and say so loudly.
+        Err(mpsc::error::TrySendError::Closed(event)) => {
+            tracing::error!(
+                target: "thegn::automation",
+                outcome = "dropped",
+                skip_reason = RUNTIME_CLOSED,
+                "automation runtime has exited; event dropped"
+            );
+            (event, RUNTIME_CLOSED)
+        }
+    };
+    let audit = audit_dropped(event, reason);
+    if audit.is_none() {
+        pending_done();
     }
-    None
+    audit
 }
+
+/// Skip reason of an event dropped because the bounded queue was full.
+const QUEUE_OVERFLOW: &str = "queue_overflow";
+/// Skip reason of an event dropped because the runtime's queue was closed
+/// (the automation runtime thread has exited).
+const RUNTIME_CLOSED: &str = "runtime_closed";
 
 /// Bounded transient-producer handoff. A one-shot CLI calls this after it has
 /// emitted, so successful exit means every accepted event reached a terminal
@@ -185,7 +213,10 @@ fn pending_done() {
     }
 }
 
-fn audit_dropped(event: AutomationEvent) -> Option<std::thread::JoinHandle<anyhow::Result<()>>> {
+fn audit_dropped(
+    event: AutomationEvent,
+    reason: &'static str,
+) -> Option<std::thread::JoinHandle<anyhow::Result<()>>> {
     thegn_core::thread_name::try_spawn_named("thegn-auto-drop", move || -> anyhow::Result<()> {
         let result = (|| -> anyhow::Result<()> {
             let db = thegn_core::db::Db::open()?;
@@ -201,7 +232,7 @@ fn audit_dropped(event: AutomationEvent) -> Option<std::thread::JoinHandle<anyho
                 started_at: now,
                 autonomy: None,
             })?;
-            db.finish_automation_run(id, "dropped", Some("queue_overflow"), None, now)?;
+            db.finish_automation_run(id, "dropped", Some(reason), None, now)?;
             Ok(())
         })();
         if let Err(error) = &result {
@@ -209,7 +240,8 @@ fn audit_dropped(event: AutomationEvent) -> Option<std::thread::JoinHandle<anyho
                 target: "thegn::automation",
                 %error,
                 outcome = "dropped",
-                "failed to persist queue-overflow audit"
+                skip_reason = reason,
+                "failed to persist dropped-event audit"
             );
         }
         pending_done();
@@ -266,9 +298,7 @@ async fn process_event(
         // lock held through admission: admission writes each planned run's
         // `started` row, which the next event's usage read counts, so two
         // events processed concurrently cannot both see the same free slot.
-        let _admission = BUDGET_ADMISSION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _admission = budget_admission_guard();
         let rules = refuse_over_budget(&db, rules, &event, now, &|kind, pending| {
             crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
         })?;
@@ -277,136 +307,230 @@ async fn process_event(
     })
     .await??;
 
+    let sink = LiveAdmissionSink {
+        cfg,
+        settings,
+        event,
+    };
+    run_admissions(admissions, &sink).await;
+    Ok(())
+}
+
+/// The per-admission effects of the `process_event` loop, injected so the
+/// loop's failure handling is testable without a database or an executor.
+trait AdmissionSink: Send + Sync {
+    /// Run the action; always yields a terminal outcome (never `started`).
+    fn execute(
+        &self,
+        action: thegn_core::automation::PlannedAction,
+        run_id: i64,
+    ) -> BoxFuture<'_, (&'static str, Option<String>)>;
+    /// Write the run's terminal audit row.
+    fn finish(
+        &self,
+        run_id: i64,
+        outcome: &'static str,
+        error: Option<String>,
+    ) -> BoxFuture<'_, anyhow::Result<()>>;
+    /// Publish the terminal audit result to the Lead feed after persistence.
+    fn publish(&self, rule_id: &str, run_id: i64, outcome: &'static str);
+    /// File the run's inbox notification (`automation` / `automation_failed`).
+    fn notify(
+        &self,
+        action: thegn_core::automation::PlannedAction,
+        run_id: i64,
+        outcome: &'static str,
+        error: Option<String>,
+    ) -> BoxFuture<'_, anyhow::Result<()>>;
+}
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Execute and finish every planned admission of one event. Each admission's
+/// `started` row was written at admission, so a persistence failure on one
+/// (database busy, say) is logged and the loop continues: returning early
+/// would leave every later admission `started`, read as in flight for the
+/// crash window (`skipped_live`).
+async fn run_admissions(admissions: Vec<AutomationAdmission>, sink: &dyn AdmissionSink) {
     for admission in admissions {
-        match admission {
-            AutomationAdmission::Skipped { .. } => {}
-            AutomationAdmission::Planned { action, run_id } => {
-                let action = *action;
-                tracing::info!(
+        let AutomationAdmission::Planned { action, run_id } = admission else {
+            continue;
+        };
+        let action = *action;
+        tracing::info!(
+            target: "thegn::automation",
+            rule = %action.rule_id,
+            event_key = %action.event_key.0,
+            cap = %action.cap,
+            run_id,
+            outcome = "fired",
+            "automation action dispatched"
+        );
+        let (outcome, error) = sink.execute(action.clone(), run_id).await;
+        let persisted = match sink.finish(run_id, outcome, error.clone()).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
                     target: "thegn::automation",
                     rule = %action.rule_id,
-                    event_key = %action.event_key.0,
-                    cap = %action.cap,
-                    run_id,
-                    outcome = "fired",
-                    "automation action dispatched"
-                );
-                let result = tokio::time::timeout(
-                    Duration::from_secs(settings.action_timeout_secs.saturating_add(5)),
-                    crate::automation_executor::execute(
-                        Arc::clone(&cfg),
-                        event.clone(),
-                        action.clone(),
-                        run_id,
-                        settings.action_timeout_secs,
-                    ),
-                )
-                .await;
-                let (outcome, error) = match result {
-                    Ok(Ok(())) => ("succeeded", None),
-                    Ok(Err(error))
-                        if error
-                            .downcast_ref::<crate::automation_executor::ActionTimedOut>()
-                            .is_some() =>
-                    {
-                        ("timed_out", Some(bounded(&format!("{error:#}"))))
-                    }
-                    Ok(Err(error)) => ("failed", Some(bounded(&format!("{error:#}")))),
-                    Err(_) => (
-                        "timed_out",
-                        Some(format!("deadline {}s", settings.action_timeout_secs)),
-                    ),
-                };
-                let error_for_store = error.clone();
-                let retention = settings.audit_retention_per_rule;
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let db = thegn_core::db::Db::open()?;
-                    db.finish_automation_run(
-                        run_id,
-                        outcome,
-                        None,
-                        error_for_store.as_deref(),
-                        thegn_core::util::now(),
-                    )?;
-                    let _ = db.prune_automation_runs(retention);
-                    Ok(())
-                })
-                .await??;
-                crate::daemon::lead_caps::feed::automation_run(&action.rule_id, run_id, outcome);
-                tracing::info!(
-                    target: "thegn::automation",
-                    rule = %action.rule_id,
-                    event_key = %action.event_key.0,
-                    cap = %action.cap,
                     run_id,
                     outcome,
-                    "automation action completed"
+                    error = %format!("{error:#}"),
+                    "failed to persist the automation run outcome"
                 );
-                if outcome != "succeeded" {
-                    let message = format!(
-                        "{}: {}",
-                        action.rule_id,
-                        error.unwrap_or_else(|| outcome.into())
-                    );
-                    let worktree = event.worktree.clone().unwrap_or_default();
-                    let root_event_id = event
-                        .origin
-                        .as_ref()
-                        .map_or_else(|| event.id.clone(), |o| o.root_event_id.clone());
-                    let rule_id = action.rule_id.clone();
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                        let db = thegn_core::db::Db::open()?;
-                        crate::automation_events::emit_with_facts(
-                            &db,
-                            "automation_failed",
-                            &format!("automation:{rule_id}"),
-                            &bounded(&message),
-                            &worktree,
-                            crate::automation_events::EventFacts {
-                                origin: Some(thegn_core::automation::AutomationOrigin {
-                                    root_event_id,
-                                    rule_id,
-                                    run_id: run_id.to_string(),
-                                }),
-                                ..Default::default()
-                            },
-                        )?;
-                        Ok(())
-                    })
-                    .await??;
-                } else if action.cap != "notify.push" {
-                    let worktree = event.worktree.clone().unwrap_or_default();
-                    let root_event_id = event
-                        .origin
-                        .as_ref()
-                        .map_or_else(|| event.id.clone(), |o| o.root_event_id.clone());
-                    let rule_id = action.rule_id.clone();
-                    let cap = action.cap.clone();
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                        let db = thegn_core::db::Db::open()?;
-                        crate::automation_events::emit_with_facts(
-                            &db,
-                            "automation",
-                            &format!("automation:{rule_id}"),
-                            &format!("{rule_id}: {cap} succeeded"),
-                            &worktree,
-                            crate::automation_events::EventFacts {
-                                origin: Some(thegn_core::automation::AutomationOrigin {
-                                    root_event_id,
-                                    rule_id,
-                                    run_id: run_id.to_string(),
-                                }),
-                                ..Default::default()
-                            },
-                        )?;
-                        Ok(())
-                    })
-                    .await??;
-                }
+                false
             }
+        };
+        if persisted {
+            sink.publish(&action.rule_id, run_id, outcome);
+        }
+        tracing::info!(
+            target: "thegn::automation",
+            rule = %action.rule_id,
+            event_key = %action.event_key.0,
+            cap = %action.cap,
+            run_id,
+            outcome,
+            "automation action completed"
+        );
+        if outcome == "succeeded" && action.cap == "notify.push" {
+            continue;
+        }
+        let rule = action.rule_id.clone();
+        if let Err(error) = sink.notify(action, run_id, outcome, error).await {
+            tracing::warn!(
+                target: "thegn::automation",
+                rule = %rule,
+                run_id,
+                outcome,
+                error = %format!("{error:#}"),
+                "failed to file the automation run notification"
+            );
         }
     }
-    Ok(())
+}
+
+struct LiveAdmissionSink {
+    cfg: Arc<Config>,
+    settings: thegn_core::config_automations::AutomationsConfig,
+    event: AutomationEvent,
+}
+
+impl AdmissionSink for LiveAdmissionSink {
+    fn execute(
+        &self,
+        action: thegn_core::automation::PlannedAction,
+        run_id: i64,
+    ) -> BoxFuture<'_, (&'static str, Option<String>)> {
+        Box::pin(async move {
+            use futures::FutureExt as _;
+            let timeout_secs = self.settings.action_timeout_secs;
+            let result = std::panic::AssertUnwindSafe(tokio::time::timeout(
+                Duration::from_secs(timeout_secs.saturating_add(5)),
+                crate::automation_executor::execute(
+                    Arc::clone(&self.cfg),
+                    self.event.clone(),
+                    action,
+                    run_id,
+                    timeout_secs,
+                ),
+            ))
+            .catch_unwind()
+            .await;
+            match result {
+                Ok(Ok(Ok(()))) => ("succeeded", None),
+                Ok(Ok(Err(error)))
+                    if error
+                        .downcast_ref::<crate::automation_executor::ActionTimedOut>()
+                        .is_some() =>
+                {
+                    ("timed_out", Some(bounded(&format!("{error:#}"))))
+                }
+                Ok(Ok(Err(error))) => ("failed", Some(bounded(&format!("{error:#}")))),
+                Ok(Err(_)) => ("timed_out", Some(format!("deadline {timeout_secs}s"))),
+                // The action could not run to an outcome: finish its row
+                // `failed` rather than leave it `started`.
+                Err(_) => ("failed", Some("action panicked".into())),
+            }
+        })
+    }
+
+    fn finish(
+        &self,
+        run_id: i64,
+        outcome: &'static str,
+        error: Option<String>,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        let retention = self.settings.audit_retention_per_rule;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let db = thegn_core::db::Db::open()?;
+                db.finish_automation_run(
+                    run_id,
+                    outcome,
+                    None,
+                    error.as_deref(),
+                    thegn_core::util::now(),
+                )?;
+                let _ = db.prune_automation_runs(retention);
+                Ok(())
+            })
+            .await?
+        })
+    }
+
+    fn notify(
+        &self,
+        action: thegn_core::automation::PlannedAction,
+        run_id: i64,
+        outcome: &'static str,
+        error: Option<String>,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        let worktree = self.event.worktree.clone().unwrap_or_default();
+        let root_event_id = self
+            .event
+            .origin
+            .as_ref()
+            .map_or_else(|| self.event.id.clone(), |o| o.root_event_id.clone());
+        Box::pin(async move {
+            let rule_id = action.rule_id;
+            let (kind, message) = if outcome == "succeeded" {
+                ("automation", format!("{rule_id}: {} succeeded", action.cap))
+            } else {
+                (
+                    "automation_failed",
+                    bounded(&format!(
+                        "{rule_id}: {}",
+                        error.unwrap_or_else(|| outcome.into())
+                    )),
+                )
+            };
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let db = thegn_core::db::Db::open()?;
+                crate::automation_events::emit_with_facts(
+                    &db,
+                    kind,
+                    &format!("automation:{rule_id}"),
+                    &message,
+                    &worktree,
+                    crate::automation_events::EventFacts {
+                        origin: Some(thegn_core::automation::AutomationOrigin {
+                            root_event_id,
+                            rule_id,
+                            run_id: run_id.to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await?
+        })
+    }
+
+    fn publish(&self, rule_id: &str, run_id: i64, outcome: &'static str) {
+        crate::daemon::lead_caps::feed::automation_run(rule_id, run_id, outcome);
+    }
 }
 
 /// Build the repo's `[autopilot]` policy as the same `issue_matched` rule
@@ -579,7 +703,7 @@ pub(crate) fn refuse_over_budget(
     Ok(kept)
 }
 
-/// The injected budget policy of [`refuse_over_budget`]: one spawn of a kind
+/// The injected budget policy of `refuse_over_budget`: one spawn of a kind
 /// on top of the usage this event's kept rules already add.
 pub(crate) type BudgetAdmit<'a> = dyn Fn(
         thegn_core::automation_budget::SpawnKind,
@@ -796,11 +920,151 @@ fn spawn_exit_pull_back(boot: &Arc<Config>, worktree: &str, other_live_sessions:
     });
 }
 
+/// Lifecycle state used to reconcile a lagged event feed. Recent exits carry
+/// authoritative facts from the daemon graveyard; an id in neither set may
+/// still be in the launch window and must keep its automation origin.
+#[derive(Clone, Debug, Default)]
+pub struct SessionLifecycle {
+    /// Sessions still present in the daemon's live table.
+    pub live: std::collections::BTreeSet<String>,
+    /// Recent exits retained in the daemon graveyard.
+    pub exited: BTreeMap<String, SessionExitFacts>,
+}
+
+/// Authoritative facts retained for one recently exited session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionExitFacts {
+    /// The PTY child's exit code, if available.
+    pub code: Option<i32>,
+    /// The worktree associated with the session at launch.
+    pub worktree: Option<String>,
+}
+
+/// Asynchronous source of the daemon's session lifecycle state.
+pub type LiveSessions = Arc<dyn Fn() -> BoxFuture<'static, SessionLifecycle> + Send + Sync>;
+
+/// The subscriber's view of one session: worktree, error flag, last state.
+type SessionView = (Option<String>, bool, String);
+
+/// How long to wait before retrying lifecycle reads after a lag. Origins are
+/// registered before PTY open, and exits are tombstoned before live-table
+/// removal, so this separates a slow launch from a completed teardown.
+const ORPHAN_ORIGIN_GRACE: Duration = Duration::from_secs(30);
+
+/// How many frames after a lag reconcile a late `SessionExit` for a session
+/// it already exited is still recognised (and ignored, not exited twice).
+/// The actor emits the exit frame before leaving the session table, so that
+/// frame may still sit in the broadcast when the live list is read; it is
+/// delivered within the broadcast's capacity (1024) or lost to a new lag.
+const RECONCILED_EXIT_HORIZON: u64 = 4096;
+
+/// Recent exits and sessions whose lifecycle needs another read after the
+/// orphan grace period.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LagReconcile {
+    exited: Vec<(String, SessionExitFacts)>,
+    recheck_sessions: std::collections::BTreeSet<String>,
+}
+
+fn reconcile_lagged(
+    sessions: &BTreeMap<String, SessionView>,
+    origins: &std::collections::BTreeSet<String>,
+    lifecycle: &SessionLifecycle,
+) -> LagReconcile {
+    LagReconcile {
+        exited: lifecycle
+            .exited
+            .iter()
+            .map(|(session, facts)| (session.clone(), facts.clone()))
+            .collect(),
+        recheck_sessions: sessions
+            .keys()
+            .chain(origins.iter())
+            .filter(|session| !lifecycle.exited.contains_key(*session))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// One session exit, from its frame or authoritative daemon exit record.
+fn on_session_exit(
+    boot: &Arc<Config>,
+    sessions: &mut BTreeMap<String, SessionView>,
+    session: &str,
+    code: Option<i32>,
+    fallback_worktree: Option<String>,
+) {
+    let (mut worktree, error_was_active, final_state) =
+        sessions
+            .remove(session)
+            .unwrap_or((None, false, String::new()));
+    if worktree.is_none() {
+        worktree = fallback_worktree;
+    }
+    if let Some(wt) = worktree.as_deref() {
+        let others = sessions
+            .values()
+            .filter(|(other, _, _)| other.as_deref() == Some(wt))
+            .count();
+        spawn_exit_pull_back(boot, wt, others);
+    }
+    let origin = take_session_origin(session);
+    let order = session_exit_fact_order(code, &final_state, error_was_active);
+    if let Some(kind) = order.first() {
+        crate::automation_events::submit_fact(
+            *kind,
+            format!("session:{session}:exit"),
+            worktree.clone(),
+            Some(format!(
+                "session exited ({})",
+                code.map_or_else(|| "unknown".into(), |c| c.to_string())
+            )),
+            crate::automation_events::EventFacts {
+                session_id: Some(session.to_string()),
+                origin: origin.clone(),
+                ..Default::default()
+            },
+        );
+    }
+    // Every exit, whatever the role or final state.
+    submit(thegn_core::automation::session_exited_event(
+        session,
+        worktree,
+        code,
+        origin,
+        thegn_core::util::now(),
+    ));
+}
+
+fn session_exit_fact_order(
+    code: Option<i32>,
+    final_state: &str,
+    error_was_active: bool,
+) -> Vec<thegn_core::automation::AutomationEventKind> {
+    use thegn_core::automation::AutomationEventKind;
+    let succeeded = code.unwrap_or(1) == 0;
+    let mut order = Vec::with_capacity(2);
+    if !((succeeded && final_state == "done") || (!succeeded && error_was_active)) {
+        order.push(if succeeded {
+            AutomationEventKind::AgentFinished
+        } else {
+            AutomationEventKind::AgentFailed
+        });
+    }
+    order.push(AutomationEventKind::SessionExited);
+    order
+}
+
 /// Subscribe once at the daemon service edge. Activity transitions are already
-/// coalesced by `SessionActor`; this adapter never inspects PTY text.
+/// coalesced by `SessionActor`; this adapter never inspects PTY text. When the
+/// bounded broadcast overruns (`Lagged`), the skipped frames may include
+/// session exits, so the subscriber reconciles tracked sessions and recent
+/// daemon exit records, then rechecks sessions whose exit may still be in
+/// progress (THE-3415).
 pub fn subscribe_daemon_events(
     mut rx: tokio::sync::broadcast::Receiver<Arc<thegn_core::control_wire::EventFrame>>,
     cfg: &Config,
+    live_sessions: LiveSessions,
 ) {
     use thegn_core::automation::AutomationEventKind;
     use thegn_core::control_wire::EventFrame;
@@ -816,7 +1080,7 @@ pub fn subscribe_daemon_events(
         .collect();
     let boot = Arc::new(cfg.clone());
     tokio::spawn(async move {
-        let mut sessions = BTreeMap::<String, (Option<String>, bool, String)>::new();
+        let mut sessions = BTreeMap::<String, SessionView>::new();
         let mut idle_deadlines = BTreeMap::<
             (String, String),
             (
@@ -824,18 +1088,66 @@ pub fn subscribe_daemon_events(
                 Option<thegn_core::automation::AutomationOrigin>,
             ),
         >::new();
+        // Frames seen or skipped so far, and the sessions a lag reconcile
+        // exited (with the position it did so at).
+        let mut position: u64 = 0;
+        let mut reconciled = BTreeMap::<String, u64>::new();
+        let mut orphan_check: Option<(tokio::time::Instant, std::collections::BTreeSet<String>)> =
+            None;
         loop {
-            let next_idle = idle_deadlines.values().map(|(deadline, _)| *deadline).min();
+            let next_deadline = idle_deadlines
+                .values()
+                .map(|(deadline, _)| *deadline)
+                .chain(orphan_check.as_ref().map(|(deadline, _)| *deadline))
+                .min();
             tokio::select! {
                 frame = rx.recv() => {
                     let frame = match frame {
                         Ok(frame) => frame,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            position = position.saturating_add(missed);
+                            // Origins first: one registered after this read
+                            // cannot be mistaken for an orphan.
+                            let origins = origin_session_ids();
+                            let lifecycle = live_sessions().await;
+                            let lag = reconcile_lagged(&sessions, &origins, &lifecycle);
+                            tracing::warn!(
+                                target: "thegn::automation",
+                                missed,
+                                exited = lag.exited.len(),
+                                recheck_sessions = lag.recheck_sessions.len(),
+                                "daemon event feed lagged; reconciling sessions from the live list"
+                            );
+                            for (session, facts) in lag.exited {
+                                if reconciled.contains_key(&session) {
+                                    continue;
+                                }
+                                on_session_exit(
+                                    &boot,
+                                    &mut sessions,
+                                    &session,
+                                    facts.code,
+                                    facts.worktree,
+                                );
+                                reconciled.insert(session, position);
+                            }
+                            if !lag.recheck_sessions.is_empty() {
+                                let deadline = tokio::time::Instant::now() + ORPHAN_ORIGIN_GRACE;
+                                let (_, pending) = orphan_check.get_or_insert_with(|| (deadline, Default::default()));
+                                pending.extend(lag.recheck_sessions);
+                            }
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+                    position = position.saturating_add(1);
+                    reconciled.retain(|_, at| position.saturating_sub(*at) <= RECONCILED_EXIT_HORIZON);
                     match frame.as_ref() {
                         EventFrame::Activity { json } => {
                             let Ok(activity) = serde_json::from_str::<SessionActivityEvent>(json) else { continue };
+                            if reconciled.contains_key(&activity.session) {
+                                continue;
+                            }
                             let previous_error = sessions.get(&activity.session).is_some_and(|(_, error, _)| *error);
                             let origin = session_origin(&activity.session);
                             sessions.insert(activity.session.clone(), (activity.worktree.clone(), activity.error_active, activity.state.clone()));
@@ -864,40 +1176,51 @@ pub fn subscribe_daemon_events(
                             }
                         }
                         EventFrame::SessionExit { session, code } => {
-                            let (worktree, error_was_active, final_state) = sessions
-                                .remove(session)
-                                .unwrap_or((None, false, String::new()));
-                            if let Some(wt) = worktree.as_deref() {
-                                let others = sessions.values().filter(|(other, _, _)| other.as_deref() == Some(wt)).count();
-                                spawn_exit_pull_back(&boot, wt, others);
+                            // Already exited by a lag reconcile: the frame
+                            // was still in the broadcast when it ran.
+                            if reconciled.contains_key(session) {
+                                continue;
                             }
-                            let origin = take_session_origin(session);
-                            let succeeded = code.unwrap_or(1) == 0;
-                            if !((succeeded && final_state == "done") || (!succeeded && error_was_active)) {
-                                crate::automation_events::submit_fact(
-                                    if succeeded { AutomationEventKind::AgentFinished } else { AutomationEventKind::AgentFailed },
-                                    format!("session:{session}:exit"),
-                                    worktree.clone(),
-                                    Some(format!("session exited ({})", code.map_or_else(|| "unknown".into(), |c| c.to_string()))),
-                                    crate::automation_events::EventFacts { session_id: Some(session.clone()), origin: origin.clone(), ..Default::default() },
-                                );
+                            if let Some((_, pending)) = orphan_check.as_mut() {
+                                pending.remove(session);
                             }
-                            // Every exit, whatever the role or final state.
-                            submit(thegn_core::automation::session_exited_event(
-                                session,
-                                worktree,
-                                *code,
-                                origin,
-                                thegn_core::util::now(),
-                            ));
+                            on_session_exit(&boot, &mut sessions, session, *code, None);
+                            reconciled.insert(session.clone(), position);
                         }
                         _ => {}
                     }
                 }
                 _ = async {
-                    if let Some(deadline) = next_idle { tokio::time::sleep_until(deadline).await } else { std::future::pending::<()>().await }
+                    if let Some(deadline) = next_deadline { tokio::time::sleep_until(deadline).await } else { std::future::pending::<()>().await }
                 } => {
                     let now = tokio::time::Instant::now();
+                    if let Some((_, pending)) = orphan_check.take_if(|(deadline, _)| *deadline <= now) {
+                        let lifecycle = live_sessions().await;
+                        let mut still_unresolved = std::collections::BTreeSet::new();
+                        for session in pending {
+                            if let Some(facts) = lifecycle.exited.get(&session) {
+                                on_session_exit(
+                                    &boot,
+                                    &mut sessions,
+                                    &session,
+                                    facts.code,
+                                    facts.worktree.clone(),
+                                );
+                                reconciled.insert(session, position);
+                            } else if lifecycle.live.contains(&session)
+                                || sessions.contains_key(&session)
+                                || session_origin(&session).is_some()
+                            {
+                                still_unresolved.insert(session);
+                            }
+                        }
+                        if !still_unresolved.is_empty() {
+                            orphan_check = Some((
+                                now + ORPHAN_ORIGIN_GRACE,
+                                still_unresolved,
+                            ));
+                        }
+                    }
                     let due: Vec<(String, String)> = idle_deadlines.iter().filter(|(_, (deadline, _))| *deadline <= now).map(|(key, _)| key.clone()).collect();
                     for (worktree, rule_id) in due {
                         let origin = idle_deadlines.remove(&(worktree.clone(), rule_id.clone())).and_then(|(_, origin)| origin);
@@ -936,6 +1259,8 @@ pub fn subscribe_daemon_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ORIGIN_TEST_LOCK: Mutex<()> = Mutex::new(());
     use thegn_core::store::{AutomationStore, AutopilotStore, NotificationStore, WorkspaceStore};
 
     fn autopilot_fixture() -> AutomationEvent {
@@ -1624,6 +1949,7 @@ mod tests {
 
     #[test]
     fn live_session_tracking_is_per_rule() {
+        let _origin_guard = ORIGIN_TEST_LOCK.lock().unwrap();
         let origin = |rule: &str| thegn_core::automation::AutomationOrigin {
             root_event_id: "root".into(),
             rule_id: rule.into(),
@@ -1634,6 +1960,344 @@ mod tests {
         assert!(!rule_has_live_session("live-test-other-rule"));
         clear_session_origin("live-test-session");
         assert!(!rule_has_live_session("live-test-rule"));
+    }
+
+    fn test_origin(rule: &str) -> thegn_core::automation::AutomationOrigin {
+        thegn_core::automation::AutomationOrigin {
+            root_event_id: "root".into(),
+            rule_id: rule.into(),
+            run_id: "1".into(),
+        }
+    }
+
+    fn ids(values: &[&str]) -> std::collections::BTreeSet<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn lag_reconcile_recovers_tombstone_facts_and_untracked_exits() {
+        let sessions: BTreeMap<String, SessionView> = [
+            (
+                "gone",
+                (Some("/wt/a".to_string()), false, "busy".to_string()),
+            ),
+            ("live", (None, false, "idle".to_string())),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let lifecycle = SessionLifecycle {
+            live: ids(&["live", "unseen-live"]),
+            exited: [
+                (
+                    "gone".into(),
+                    SessionExitFacts {
+                        code: Some(7),
+                        worktree: Some("/wt/a".into()),
+                    },
+                ),
+                (
+                    "untracked-exit".into(),
+                    SessionExitFacts {
+                        code: None,
+                        worktree: Some("/wt/untracked".into()),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let lag = reconcile_lagged(
+            &sessions,
+            &ids(&["gone", "live", "unseen-gone", "unseen-live"]),
+            &lifecycle,
+        );
+        assert_eq!(lag.exited[0].0, "gone");
+        assert_eq!(lag.exited[0].1.code, Some(7));
+        assert_eq!(lag.exited[0].1.worktree.as_deref(), Some("/wt/a"));
+        assert_eq!(lag.exited[1].0, "untracked-exit");
+        assert_eq!(
+            session_exit_fact_order(Some(0), "busy", false),
+            vec![
+                thegn_core::automation::AutomationEventKind::AgentFinished,
+                thegn_core::automation::AutomationEventKind::SessionExited,
+            ],
+            "retained exits publish the agent result before session_exited"
+        );
+        assert_eq!(
+            session_exit_fact_order(Some(9), "busy", false),
+            vec![
+                thegn_core::automation::AutomationEventKind::AgentFailed,
+                thegn_core::automation::AutomationEventKind::SessionExited,
+            ],
+            "a lost failure exit retains its code and failure fact order"
+        );
+        assert_eq!(
+            lag.recheck_sessions,
+            ids(&["live", "unseen-gone", "unseen-live"])
+        );
+    }
+
+    /// THE-3415: a burst that overruns the daemon event broadcast must not
+    /// leave the origin of a session whose `SessionExit` was skipped, or that
+    /// rule's schedule is `skipped_live` until restart. A session that is
+    /// still spawning (origin registered, not yet in the live list) keeps it.
+    #[tokio::test(start_paused = true)]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the std lock only serializes tests sharing the origin registry"
+    )]
+    async fn lagged_event_feed_drops_origins_of_exited_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::control_wire::EventFrame;
+        let _origin_guard = ORIGIN_TEST_LOCK.lock().unwrap();
+        register_session_origin("lag-exited", test_origin("lag-exited-rule"));
+        register_session_origin("lag-live", test_origin("lag-live-rule"));
+        register_session_origin("lag-spawning", test_origin("lag-spawning-rule"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live: LiveSessions = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        SessionLifecycle {
+                            live: ids(&["lag-live"]),
+                            exited: [(
+                                "lag-exited".into(),
+                                SessionExitFacts {
+                                    code: Some(0),
+                                    worktree: Some("/wt/lag".into()),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                        }
+                    } else {
+                        SessionLifecycle {
+                            live: ids(&["lag-live", "lag-spawning"]),
+                            exited: [(
+                                "lag-exited".into(),
+                                SessionExitFacts {
+                                    code: Some(0),
+                                    worktree: Some("/wt/lag".into()),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                        }
+                    }
+                })
+            })
+        };
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        tx.send(Arc::new(EventFrame::SessionExit {
+            session: "lag-exited".into(),
+            code: Some(0),
+        }))
+        .unwrap();
+        for _ in 0..3 {
+            tx.send(Arc::new(EventFrame::Sessions)).unwrap();
+        }
+        subscribe_daemon_events(rx, &Config::default(), live);
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while rule_has_live_session("lag-exited-rule") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the lost exit's origin is dropped after a lag");
+        assert!(rule_has_live_session("lag-live-rule"));
+        assert!(rule_has_live_session("lag-spawning-rule"));
+        // The grace re-check is scheduled after the lag pass; wait for it on
+        // the paused clock rather than racing the first read.
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the grace re-check read the live list");
+        assert!(rule_has_live_session("lag-spawning-rule"));
+        drop(tx);
+        clear_session_origin("lag-live");
+        clear_session_origin("lag-spawning");
+    }
+
+    /// A lost exit can be reconciled while the actor still occupies the live
+    /// table. Its tombstone appears only after teardown, so the scheduled
+    /// lifecycle re-check must recover it without requiring another lag.
+    #[tokio::test(start_paused = true)]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the std lock only serializes tests sharing the origin registry"
+    )]
+    async fn lag_rechecks_a_live_session_after_teardown_without_another_lag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::control_wire::EventFrame;
+        let _origin_guard = ORIGIN_TEST_LOCK.lock().unwrap();
+        register_session_origin("lag-teardown", test_origin("lag-teardown-rule"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live: LiveSessions = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        SessionLifecycle {
+                            live: ids(&["lag-teardown"]),
+                            exited: BTreeMap::new(),
+                        }
+                    } else {
+                        SessionLifecycle {
+                            live: Default::default(),
+                            exited: [(
+                                "lag-teardown".into(),
+                                SessionExitFacts {
+                                    code: Some(0),
+                                    worktree: Some("/wt/teardown".into()),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                        }
+                    }
+                })
+            })
+        };
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        for _ in 0..3 {
+            tx.send(Arc::new(EventFrame::Sessions)).unwrap();
+        }
+        subscribe_daemon_events(rx, &Config::default(), live);
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while rule_has_live_session("lag-teardown-rule") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the post-teardown check clears the origin without another lag");
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        drop(tx);
+    }
+
+    #[derive(Default)]
+    struct FlakySink {
+        executed: Mutex<Vec<i64>>,
+        finished: Mutex<Vec<(i64, &'static str)>>,
+        notified: Mutex<Vec<i64>>,
+        published: Mutex<Vec<(i64, &'static str)>>,
+    }
+
+    impl AdmissionSink for FlakySink {
+        fn execute(
+            &self,
+            _action: thegn_core::automation::PlannedAction,
+            run_id: i64,
+        ) -> BoxFuture<'_, (&'static str, Option<String>)> {
+            self.executed.lock().unwrap().push(run_id);
+            Box::pin(async { ("failed", Some("boom".into())) })
+        }
+        fn finish(
+            &self,
+            run_id: i64,
+            outcome: &'static str,
+            _error: Option<String>,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            self.finished.lock().unwrap().push((run_id, outcome));
+            Box::pin(async move {
+                anyhow::ensure!(run_id != 1, "database is locked");
+                Ok(())
+            })
+        }
+        fn notify(
+            &self,
+            _action: thegn_core::automation::PlannedAction,
+            run_id: i64,
+            _outcome: &'static str,
+            _error: Option<String>,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            self.notified.lock().unwrap().push(run_id);
+            Box::pin(async move {
+                anyhow::ensure!(run_id != 2, "database is locked");
+                Ok(())
+            })
+        }
+
+        fn publish(&self, _rule_id: &str, run_id: i64, outcome: &'static str) {
+            self.published.lock().unwrap().push((run_id, outcome));
+        }
+    }
+
+    /// THE-3415: one admission's failed audit or notification write must not
+    /// abandon the event's later admissions (left `started`, read as in
+    /// flight for the crash window).
+    #[tokio::test]
+    async fn persistence_failure_on_one_admission_runs_the_rest() {
+        let planned = |run_id: i64| AutomationAdmission::Planned {
+            action: Box::new(thegn_core::automation::PlannedAction {
+                rule_id: format!("rule-{run_id}"),
+                event_id: "event".into(),
+                event_key: thegn_core::automation::EventKey("key".into()),
+                cap: "notify.push".into(),
+                params: BTreeMap::new(),
+                transition: thegn_core::automation::StateTransition {
+                    rule_id: format!("rule-{run_id}"),
+                    state: Default::default(),
+                },
+                autonomy: Default::default(),
+            }),
+            run_id,
+        };
+        let sink = FlakySink::default();
+        run_admissions(
+            vec![
+                planned(1),
+                AutomationAdmission::Skipped { run_id: 9 },
+                planned(2),
+                planned(3),
+            ],
+            &sink,
+        )
+        .await;
+        assert_eq!(*sink.executed.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            *sink.finished.lock().unwrap(),
+            vec![(1, "failed"), (2, "failed"), (3, "failed")]
+        );
+        assert_eq!(*sink.notified.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            *sink.published.lock().unwrap(),
+            vec![(2, "failed"), (3, "failed")],
+            "failed terminal writes are not announced as persisted outcomes"
+        );
+    }
+
+    /// THE-3415: an event refused because the runtime has exited is audited
+    /// `runtime_closed`, not `queue_overflow`.
+    #[test]
+    fn closed_queue_is_audited_as_runtime_closed() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        let mut event = autopilot_fixture();
+        event.id = "closed-event".into();
+        try_submit(&tx, event)
+            .expect("closed queue starts durable audit")
+            .join()
+            .expect("audit thread")
+            .unwrap();
+        let rows = thegn_core::db::Db::open()
+            .and_then(|db| db.automation_runs(Some("__queue__"), 10))
+            .unwrap();
+        assert!(
+            rows.iter().any(|row| {
+                row.event_id == "closed-event"
+                    && row.outcome == "dropped"
+                    && row.skip_reason.as_deref() == Some("runtime_closed")
+            }),
+            "{rows:?}"
+        );
     }
 
     #[test]

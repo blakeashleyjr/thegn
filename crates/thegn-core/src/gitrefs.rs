@@ -517,7 +517,7 @@ pub fn parse_bisect(
 }
 
 /// Scan bisect command stdout for the culprit line, anchored to the start of a
-/// line with a 40-hex sha (so a commit subject quoting the phrase mid-line can't
+/// line with a full 40- or 64-hex sha (so a commit subject quoting the phrase mid-line can't
 /// fool it). git prints `"<full-sha> is the first <term> commit"`, where older
 /// git used the bare term (`bad`) and git >= 2.55 quotes it (`'bad'`); custom
 /// bisect terms flow through the same way (`'broken'`). We accept a single
@@ -525,8 +525,10 @@ pub fn parse_bisect(
 /// matches every form without being fooled by a subject that keeps going.
 pub fn find_culprit(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|line| {
-        let (sha, rest) = line.split_at_checked(40)?;
-        if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // SHA-1 repos print 40 hex digits, `objectFormat=sha256` repos 64.
+        let hex_len = line.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let (sha, rest) = line.split_at(hex_len);
+        if !valid_oid(sha) {
             return None;
         }
         let term = rest
@@ -1084,6 +1086,38 @@ mod tests {
             find_culprit(&format!("{sha} is the first really bad commit")),
             None
         );
+    }
+
+    #[test]
+    fn culprit_found_in_sha256_repository() {
+        // `extensions.objectFormat=sha256` repos print a 64-hex culprit sha.
+        let sha = "0123456789abcdef".repeat(4);
+        let out =
+            format!("Bisecting: 0 revisions left\n{sha} is the first bad commit\ncommit {sha}\n");
+        assert_eq!(find_culprit(&out).as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            find_culprit(&format!("{sha} is the first 'broken' commit")).as_deref(),
+            Some(sha.as_str())
+        );
+        // Neither a 63/65-digit run nor a 41-digit run is a full object id.
+        for len in [41, 63, 65] {
+            assert_eq!(
+                find_culprit(&format!("{} is the first bad commit", "a".repeat(len))),
+                None,
+                "{len}-digit sha accepted"
+            );
+        }
+        // parse_bisect already accepts 64-hex refs and HEAD; pin it.
+        let good = "1".repeat(64);
+        let st = parse_bisect(
+            &format!("bad{US}{sha}\ngood-{good}{US}{good}\n"),
+            None,
+            &sha,
+        )
+        .unwrap();
+        assert_eq!(st.bad.as_deref(), Some(sha.as_str()));
+        assert_eq!(st.good, vec![good]);
+        assert_eq!(st.current, sha);
     }
 
     // --- version ---

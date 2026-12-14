@@ -81,10 +81,14 @@ pub fn remote_dir_expr(dir: &str) -> String {
 
 /// The one-shot remote shell script fed to `GitLoc::sh_command` with the PNG
 /// bytes on stdin. It:
-/// 1. creates the confined drop dir (`mkdir -p` + `chmod 700`),
+/// 1. creates the confined drop dir (`mkdir -p` + `chmod 700`) and resolves it
+///    to an absolute physical path (`CDPATH= cd -P` + `pwd -P`), so a
+///    relative `remote_dir` uses the remote command's working directory and
+///    symlink/`..` traversal matches `mkdir` and `chmod`,
 /// 2. sweeps stale `img-*.png` files older than `keep_hours` (delete confined to
 ///    the dir, `maxdepth 1`, regular files only),
-/// 3. writes stdin to the generated-name file under `umask 077` (⇒ 0600), and
+/// 3. only after setup and path resolution succeed, writes stdin to the
+///    generated-name file under `umask 077` (⇒ 0600), and
 /// 4. prints the resolved absolute path on stdout (so the host learns the exact
 ///    remote path to paste, without a second round-trip to resolve `$HOME`).
 ///
@@ -96,8 +100,9 @@ pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64) -> String {
     let mins = keep_minutes(keep_hours);
     // `d=<expr>` resolves once; every later use is the quoted `"$d"`.
     format!(
-        "d={dir_expr}; mkdir -p \"$d\" && chmod 700 \"$d\" && \
-         find \"$d\" -maxdepth 1 -type f -name {glob_q} -mmin +{mins} -delete 2>/dev/null; \
+        "d={dir_expr} && mkdir -p \"$d\" && chmod 700 \"$d\" && \
+         d=$(CDPATH= cd -P -- \"$d\" && pwd -P) && \
+         {{ find \"$d\" -maxdepth 1 -type f -name {glob_q} -mmin +{mins} -delete 2>/dev/null || :; }} && \
          umask 077 && cat > \"$d\"/{name_q} && printf '%s\\n' \"$d\"/{name_q}"
     )
 }
@@ -181,6 +186,97 @@ mod tests {
         // No literal `~` survives into the remote command (it would not expand
         // inside the quoted `$d`).
         assert!(!s.contains('~'));
+    }
+
+    /// THE-3406: physical traversal must match the `mkdir` and `chmod` path.
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_resolves_relative_dir_from_worktree_with_physical_cd() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        use std::process::{Command, Stdio};
+
+        let login_dir = tempfile::tempdir().unwrap();
+        let worktree = login_dir.path().join("repo");
+        let physical = login_dir.path().join("physical");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::create_dir_all(login_dir.path().join("paste")).unwrap();
+        symlink(&physical, worktree.join("link")).unwrap();
+        let script = remote_drop_script("link/../paste", "img-1-ab.png", 24);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&worktree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"png").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let printed = String::from_utf8(out.stdout).unwrap();
+        let printed = std::path::Path::new(printed.trim_end());
+        assert!(printed.is_absolute(), "{printed:?}");
+        let expected = login_dir.path().canonicalize().unwrap().join("paste/img-1-ab.png");
+        assert_eq!(printed, expected);
+        assert_eq!(std::fs::read(printed).unwrap(), b"png");
+    }
+
+    /// A relative directory uses the remote worktree, even when CDPATH points
+    /// at a similarly named directory under the login directory.
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_disables_cdpath_for_relative_dir() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let login_dir = tempfile::tempdir().unwrap();
+        let worktree = login_dir.path().join("repo");
+        std::fs::create_dir_all(worktree.join("paste")).unwrap();
+        std::fs::create_dir_all(login_dir.path().join("paste")).unwrap();
+        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let command = format!(
+            "CDPATH={}; export CDPATH; {script}",
+            util::sh_quote(login_dir.path().to_str().unwrap())
+        );
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&worktree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"png").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let printed = String::from_utf8(out.stdout).unwrap();
+        let expected = worktree.canonicalize().unwrap().join("paste/img-1-ab.png");
+        assert_eq!(std::path::Path::new(printed.trim_end()), expected);
+    }
+
+    /// A failed directory resolution must stop before `cat`.
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_aborts_when_directory_resolution_fails() {
+        use std::process::{Command, Stdio};
+
+        let worktree = tempfile::tempdir().unwrap();
+        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let command = format!("cd() {{ return 1; }}; {script}");
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(worktree.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(!worktree.path().join("paste/img-1-ab.png").exists());
     }
 
     #[test]

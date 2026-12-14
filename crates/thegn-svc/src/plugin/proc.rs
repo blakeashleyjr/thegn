@@ -598,10 +598,11 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     if let Some(d) = cwd {
         // Never fall back to thegn's own cwd: a relative program such as
         // `./fetch.sh` would then resolve against whatever directory the host
-        // process happens to be in, which may be an untrusted checkout.
+        // process happens to be in, which may be an untrusted checkout
+        // (THE-3436).
         if !d.is_dir() {
             return Err(PluginError::Spawn(format!(
-                "working directory {} does not exist",
+                "cwd not found: working directory {} does not exist",
                 d.display()
             )));
         }

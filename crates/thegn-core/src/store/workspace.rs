@@ -407,6 +407,10 @@ pub trait WorkspaceStore {
     /// Delete a persisted UI-state value (e.g. unpinning). No-op if absent.
     fn del_ui_state(&self, scope: &str, key: &str) -> Result<()>;
 
+    /// Delete persisted UI state only when its current value still matches the
+    /// caller's snapshot. The comparison and delete happen in one operation.
+    fn del_ui_state_if(&self, scope: &str, key: &str, expected: &str) -> Result<bool>;
+
     /// Delete every persisted UI-state key in `scope` starting with `prefix` —
     /// the orphan-pruning hook for entity removal (a deleted workspace/worktree/
     /// folder takes its `collapse:`/`pin:` keys with it). No-op if none match.

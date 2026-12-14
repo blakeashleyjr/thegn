@@ -43,7 +43,7 @@ pub enum Action {
         #[arg(long)]
         adapter: Option<AdapterId>,
     },
-    /// Debug a program under BugStalker: `bs <program> [args…]`. Run inside a
+    /// Debug a program under BugStalker: `bs <program> [-- args…]`. Run inside a
     /// thegn pane to debug within that pane's sandbox/placement.
     Run {
         /// Adapter ID to use (defaults to `bugstalker`).
@@ -60,7 +60,8 @@ pub enum Action {
         /// Adapter ID to use (defaults to `bugstalker`).
         #[arg(long)]
         adapter: Option<AdapterId>,
-        /// PID of the process to attach to.
+        /// PID of the process to attach to (a positive process id).
+        #[arg(value_parser = clap::value_parser!(i64).range(1..=i64::from(i32::MAX)))]
         pid: i64,
     },
 }
@@ -88,6 +89,15 @@ fn run_with_exec(
             args,
         } => {
             let selected = select_adapter(adapter)?;
+            // Refuse an option-looking program before resolving or installing.
+            if debug::program_refusal(&program).is_some() {
+                return Err(crate::public_refusal(
+                    concat!(
+                        "program names beginning with '-' are parsed as BugStalker options; ",
+                        "prefix a file path with './' to launch it"
+                    ),
+                ));
+            }
             let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
             debug_assert_eq!(adapter.kind(), selected);
@@ -95,6 +105,11 @@ fn run_with_exec(
         }
         Action::Attach { adapter, pid } => {
             let selected = select_adapter(adapter)?;
+            // Parsing already range-checks the pid; refuse again here so no
+            // caller can reach resolution or installation with a bad pid.
+            if let Some(reason) = debug::pid_refusal(pid) {
+                bail!("{reason}");
+            }
             let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
             debug_assert_eq!(adapter.kind(), selected);
@@ -190,8 +205,55 @@ fn exec_replace(_argv: Vec<String>) -> Result<()> {
     bail!("debug sessions require a Unix host")
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
+    use super::Action;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    #[test]
+    fn attach_refuses_non_positive_pids_at_parse_time() {
+        for pid in ["0", "-1", "2147483648"] {
+            assert!(
+                Cli::try_parse_from(["debug", "attach", pid]).is_err(),
+                "pid {pid} was accepted"
+            );
+        }
+        let parsed = Cli::try_parse_from(["debug", "attach", "4242"]).expect("valid pid parses");
+        assert!(matches!(parsed.action, Action::Attach { pid: 4242, .. }));
+    }
+
+    #[test]
+    fn run_keeps_an_option_looking_program_for_the_refusal() {
+        // `thegn debug run -- --version` parses `--version` as the program;
+        // `run` then refuses it before resolving BugStalker.
+        let parsed = Cli::try_parse_from(["debug", "run", "--", "--version"]).expect("run parses");
+        let Action::Run { program, .. } = parsed.action else {
+            panic!("expected run");
+        };
+        assert!(thegn_core::debug::program_refusal(&program).is_some());
+    }
+
+    #[test]
+    fn dispatched_run_renders_the_option_looking_program_refusal() {
+        let parsed = Cli::try_parse_from(["debug", "run", "--", "--version"])
+            .expect("run parses");
+        let error = super::run(&thegn_core::config::Config::default(), parsed.action)
+            .expect_err("option-looking program is refused before tool resolution");
+
+        let rendered = crate::user_error_message(&error);
+        assert!(rendered.contains("prefix a file path with './'"), "{rendered}");
+        assert!(!rendered.contains("Check the command options"), "{rendered}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod override_tests {
     use super::*;
     use thegn_core::managed_tool::ToolOverride;
 
@@ -227,6 +289,7 @@ mod tests {
                 "--theme".to_string(),
                 "none".to_string(),
                 "program".to_string(),
+                "--".to_string(),
                 "--verbose".to_string(),
             ]
         );

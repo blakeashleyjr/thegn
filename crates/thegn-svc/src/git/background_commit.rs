@@ -164,6 +164,26 @@ pub(crate) fn run_with_timeout(
     stdin: &[u8],
     timeout: Duration,
 ) -> Result<String> {
+    let timeout = timeout.min(MAX_BACKGROUND_COMMIT_TIMEOUT);
+    // One deadline covers the mutation-lock wait and the process together, so
+    // a lock held for most of `timeout` cannot double the caller's wait.
+    // `checked_add` avoids overflowing even if called with `Duration::MAX`.
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(timeout)
+        .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
+        .unwrap_or(now);
+    run_with_deadline(loc, envs, args, stdin, timeout, deadline)
+}
+
+fn run_with_deadline(
+    loc: &GitLoc,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    stdin: &[u8],
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<String> {
     super::require_remote_mutation_transaction(loc, args)?;
     if stdin.len() > MAX_BACKGROUND_COMMIT_MESSAGE_BYTES {
         return Err(BackgroundCommitFailure::MessageTooLarge {
@@ -172,21 +192,27 @@ pub(crate) fn run_with_timeout(
         }
         .into());
     }
-    let timeout = timeout.min(MAX_BACKGROUND_COMMIT_TIMEOUT);
     let _lock = if loc.is_remote() {
         None
     } else {
         let worktree = std::path::Path::new(&loc.path()).to_path_buf();
         let lock_path = thegn_core::util::git_common_dir(&worktree).join("thegn-git.lock");
         Some(
-            thegn_core::util::try_lock_git_mutations_within(&worktree, timeout).map_err(
-                |error| BackgroundCommitFailure::LockUnavailable {
-                    lock_path: lock_path.display().to_string(),
-                    error: error.to_string(),
-                },
-            )?,
+            thegn_core::util::try_lock_git_mutations_within(
+                &worktree,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|error| BackgroundCommitFailure::LockUnavailable {
+                lock_path: lock_path.display().to_string(),
+                error: error.to_string(),
+            })?,
         )
     };
+    // The lock helper tries acquisition before checking its own deadline. A
+    // delayed wake can therefore return a guard after this caller's budget.
+    if Instant::now() >= deadline {
+        return Err(timeout_error(args, timeout));
+    }
     let mut env: Vec<(&str, &str)> = vec![
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ASKPASS", ""),
@@ -196,13 +222,6 @@ pub(crate) fn run_with_timeout(
         ("WAYLAND_DISPLAY", ""),
     ];
     env.extend_from_slice(envs);
-    // Compute before spawning anything. `checked_add` avoids overflowing even
-    // if this function is called with `Duration::MAX`.
-    let now = Instant::now();
-    let deadline = now
-        .checked_add(timeout)
-        .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
-        .unwrap_or(now);
     let mut cmd = loc.git_command_env(&env, args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -238,7 +257,10 @@ pub(crate) fn run_with_timeout(
             Err(_) => {
                 kill_process_tree(pid);
                 kill_and_reap(&mut child);
-                join_worker(input_h, "stdin writer");
+                // Detach the writer like the capture readers: a descendant that
+                // escaped the process group (setsid) may still hold the pipe's
+                // read end without reading, so `write_all` may never return.
+                drop(input_h);
                 collect_captures_best_effort(stdout_rx, stderr_rx);
                 return Err(timeout_error(args, timeout));
             }
@@ -414,12 +436,6 @@ fn collect_capture(
     }
 }
 
-fn join_worker<T>(handle: std::thread::JoinHandle<T>, name: &str) {
-    if handle.join().is_err() {
-        tracing::debug!(target: "thegn::git", worker = name, "background git worker panicked during cleanup");
-    }
-}
-
 fn collect_captures_best_effort(
     stdout_rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
     stderr_rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
@@ -500,7 +516,7 @@ mod unix_tests {
     use super::{
         BackgroundCommitFailure, BackgroundCommitTimeout, MAX_BACKGROUND_COMMIT_MESSAGE_BYTES,
         MAX_BACKGROUND_COMMIT_TIMEOUT, collect_capture, parse_background_commit_timeout,
-        run_with_timeout,
+        run_with_deadline, run_with_timeout,
     };
     use crate::git::testutil::{TestRepo, git_in};
     use std::os::unix::fs::PermissionsExt;
@@ -656,6 +672,32 @@ mod unix_tests {
     }
 
     #[test]
+    fn expired_deadline_after_lock_acquisition_never_starts_git() {
+        let repo = TestRepo::new("plumb-expired-deadline-before-spawn");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let expired = std::time::Instant::now();
+
+        // The lock helper attempts acquisition before checking its wait budget,
+        // so a free lock can still produce a guard for an already expired deadline.
+        let error = run_with_deadline(
+            &loc,
+            &[],
+            &["--version"],
+            b"",
+            std::time::Duration::from_millis(1),
+            expired,
+        )
+        .expect_err("an expired shared deadline must stop before Git starts");
+
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "expired budget must remain a typed timeout: {error:#}"
+        );
+    }
+
+    #[test]
     fn held_lock_bounds_background_commit_by_its_timeout() {
         let repo = TestRepo::new("plumb-lock-timeout");
         ident(&repo.dir);
@@ -750,6 +792,175 @@ mod unix_tests {
             dead
         });
         assert!(gone, "timed-out signer descendant {signer_pid} survived");
+    }
+
+    #[test]
+    fn lock_wait_and_hanging_signer_share_one_deadline() {
+        let repo = TestRepo::new("plumb-lock-then-sign-timeout");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let head = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let signer = repo.dir.join("hung-signer.sh");
+        let signer_started = repo.dir.join("signer-started");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\n: > \"$THEGN_TEST_SIGNER_STARTED\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_in(
+            &repo.dir,
+            &["config", "gpg.program", signer.to_str().unwrap()],
+        );
+        git_in(&repo.dir, &["config", "gpg.format", "openpgp"]);
+        let timeout = std::time::Duration::from_millis(1500);
+        // Hold the mutation lock for most of the timeout, then release it so
+        // the commit starts and its signer hangs.
+        let held = thegn_core::util::try_lock_git_mutations(&repo.dir).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            drop(held);
+        });
+
+        let started = std::time::Instant::now();
+        let error = run_with_timeout(
+            &loc,
+            &[(
+                "THEGN_TEST_SIGNER_STARTED",
+                signer_started.to_str().unwrap(),
+            )],
+            &["commit-tree", &tree, "-p", &head, "-S"],
+            b"signed fold\n",
+            timeout,
+        )
+        .expect_err("the hanging signer must hit the background deadline");
+        let elapsed = started.elapsed();
+        releaser.join().unwrap();
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "the signer, not the lock, must time out: {error:#}"
+        );
+        assert!(
+            signer_started.exists(),
+            "the fake signer must start before the timeout is reported"
+        );
+        // One shared deadline ends near 1.5s; a fresh process deadline after
+        // the lock would end near 2.6s.
+        assert!(
+            elapsed < std::time::Duration::from_millis(2200),
+            "lock wait plus process wait took {elapsed:?} for a {timeout:?} timeout"
+        );
+        assert_eq!(repo.head(), head);
+    }
+
+    #[test]
+    fn stdin_deadline_returns_while_escaped_descendant_holds_the_pipe() {
+        let repo = TestRepo::new("plumb-stdin-escaped-holder");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let ready_file = repo.dir.join("escaped-holder-ready");
+        let cleanup_file = repo.dir.join("escaped-holder-cleanup");
+        let exited_file = repo.dir.join("escaped-holder-exited");
+        let executable = std::env::current_exe().unwrap();
+        let executable = executable.to_str().unwrap().to_owned();
+        // The fixture calls setsid itself and reports readiness only after the
+        // syscall succeeds. Environment variables keep temp paths out of shell
+        // syntax, including paths containing apostrophes.
+        let alias = concat!(
+            "alias.hold=!exec 3<&0; \"$THEGN_TEST_STDIN_HOLDER_EXE\" --exact ",
+            "git::background_commit::unix_tests::stdin_holder_process_fixture ",
+            "--nocapture >/dev/null 2>&1"
+        );
+        let fixture_env = [
+            ("THEGN_TEST_STDIN_HOLDER_EXE", executable),
+            (
+                "THEGN_TEST_STDIN_HOLDER_READY",
+                ready_file.to_str().unwrap().to_owned(),
+            ),
+            (
+                "THEGN_TEST_STDIN_HOLDER_CLEANUP",
+                cleanup_file.to_str().unwrap().to_owned(),
+            ),
+            (
+                "THEGN_TEST_STDIN_HOLDER_EXITED",
+                exited_file.to_str().unwrap().to_owned(),
+            ),
+        ];
+        let message = vec![b'm'; 512 * 1024];
+        assert!(message.len() <= MAX_BACKGROUND_COMMIT_MESSAGE_BYTES);
+        let worker_loc = loc.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let fixture_env = fixture_env.each_ref().map(|(key, value)| (*key, value.as_str()));
+            let result = run_with_timeout(
+                &worker_loc,
+                &fixture_env,
+                &["-c", alias, "hold"],
+                &message,
+                std::time::Duration::from_secs(2),
+            );
+            if sender.send(result).is_err() {}
+        });
+
+        let received = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let holder_pid: Option<i32> = std::fs::read_to_string(&ready_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok());
+        let error = received
+            .expect("the stdin deadline must return despite the escaped pipe holder")
+            .expect_err("the write cannot finish before the deadline");
+        let holder_pid = holder_pid.expect("fixture reports readiness after entering its session");
+        assert!(holder_pid > 0, "fixture reports its own positive pid");
+        assert_eq!(
+            unsafe { libc::getsid(holder_pid) },
+            holder_pid,
+            "fixture is still in the separate session it reported"
+        );
+        assert_eq!(
+            unsafe { libc::kill(holder_pid, 0) },
+            0,
+            "verified fixture still holds stdin when the runner returns"
+        );
+        let holder_pid_text = holder_pid.to_string();
+        std::fs::write(&cleanup_file, &holder_pid_text).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !exited_file.exists() && std::time::Instant::now() < cleanup_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        worker.join().unwrap();
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "stdin deadline is a typed timeout: {error:#}"
+        );
+        let exited_pid = std::fs::read_to_string(&exited_file)
+            .expect("fixture exits after its owner requests cleanup");
+        assert_eq!(exited_pid.trim(), holder_pid_text);
+    }
+
+    #[test]
+    fn stdin_holder_process_fixture() {
+        let (Ok(ready), Ok(cleanup), Ok(exited)) = (
+            std::env::var("THEGN_TEST_STDIN_HOLDER_READY"),
+            std::env::var("THEGN_TEST_STDIN_HOLDER_CLEANUP"),
+            std::env::var("THEGN_TEST_STDIN_HOLDER_EXITED"),
+        ) else {
+            return;
+        };
+        assert_eq!(unsafe { libc::setsid() }, std::process::id() as i32);
+        let pid = std::process::id().to_string();
+        std::fs::write(ready, &pid).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < cleanup_deadline {
+            if std::fs::read_to_string(&cleanup).is_ok_and(|value| value == pid) {
+                std::fs::write(exited, pid).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("stdin holder fixture timed out waiting for its owner cleanup");
     }
 
     #[test]

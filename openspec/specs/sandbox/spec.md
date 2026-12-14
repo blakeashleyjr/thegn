@@ -157,6 +157,15 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `ssh`, and the harness runs its remote commands through that environment's
   configured SSH target without treating it as a provider-ledger sandbox
 
+#### Scenario: Remote live readiness reports unknown bindings when worktrees cannot be read
+
+- **WHEN** a provider env has a nonempty sandbox ledger and `thegn doctor`
+  cannot read the worktree table
+- **THEN** its `remote_live` row has `unbound: []` and
+  `unbound_error: "could not read worktrees"`
+- **AND** the text report classifies unbound sandboxes as unknown with the
+  reason `could not read worktrees`
+
 ### Requirement: TUI parity probe reports skipped runs consistently
 
 The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell
@@ -816,6 +825,10 @@ IPv4 via the Fly GraphQL API, and make the machine reachable over the managed
 ssh keypair (public IPv4 + guest sshd) so the provisioning pipeline runs over
 the ssh exec/files transport that satisfies the provider `files` capability. No
 Fly CLI (`flyctl`) is required; secrets MUST NOT appear on any command line.
+A 409 or 422 from app creation SHALL require a confirming app GET before
+provisioning proceeds. A confirmed 404 permits local intent and custody
+retirement; an inconclusive GET SHALL preserve both records for reconciliation
+and stop before IPv4 allocation.
 
 #### Scenario: Provisioning a Fly env yields an interactive pane over ssh
 
@@ -831,6 +844,13 @@ Fly CLI (`flyctl`) is required; secrets MUST NOT appear on any command line.
   image
 - **THEN** the created Machine boots from that image (toolchain + sshd already
   present) instead of building the toolchain on the cold start
+
+#### Scenario: An inconclusive app conflict confirmation preserves ownership
+
+- **WHEN** Fly app creation returns 409 or 422 and the confirming app GET fails
+  without confirming absence or presence
+- **THEN** provisioning stops before IPv4 allocation and keeps the intent and
+  managed SSH custody records for reconciliation
 
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
@@ -1183,6 +1203,13 @@ of the same name.
   DB-added host
 - **THEN** the config definition wins and `thegn host add`/`rm` refuse to
   override it
+
+#### Scenario: Dumbpipe failure keeps its diagnostic safe to report
+
+- **WHEN** provisioning with an Iroh ticket fails before dumbpipe opens its
+  local listener
+- **THEN** the reported error preserves dumbpipe's stderr explanation, omits
+  the resolved ticket, and contains no terminal control characters
 
 ### Requirement: Repo toolchains materialize automatically on hosts
 
@@ -1797,6 +1824,13 @@ TUI picker is additive follow-up scope and is not required here.
 - **WHEN** `tailscale` is not on PATH (or tailscaled is not running)
 - **THEN** discovery fails with a classified error naming what is missing
   (`NotInstalled` / `Transient`), with no panic and no partial candidate list
+
+#### Scenario: Discovery respects its deadline when a helper holds output open
+
+- **WHEN** the local discovery client exits or times out while a descendant
+  keeps its output pipe open
+- **THEN** discovery returns within the configured client deadline and stops
+  retaining output after that deadline
 
 ### Requirement: Discovered hosts connect credential-free over Tailscale SSH
 

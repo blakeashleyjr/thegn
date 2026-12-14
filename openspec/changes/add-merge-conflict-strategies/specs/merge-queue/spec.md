@@ -26,6 +26,21 @@ unresolved.
 - **WHEN** an array entry has no configured identity key
 - **THEN** the strategy returns an error and does not produce a resolution
 
+#### Scenario: Both sides add a different array outside the selected registry
+
+- **WHEN** an `array_path` is selected and both sides add the same new member
+  holding different arrays elsewhere in the document, including an empty
+  array on one side
+- **THEN** the strategy returns an error rather than treating the empty array
+  as unchanged; identical additions still merge
+
+#### Scenario: A dotted object key does not match a nested registry path
+
+- **WHEN** `array_path` selects `registry.entries` and the document also has a
+  literal top-level key named `registry.entries`
+- **THEN** only the nested `registry.entries` array is selected for union, and
+  conflicting additions to the literal key return an error
+
 #### Scenario: A JSON side is malformed
 
 - **WHEN** the base or either side is invalid JSON, or a non-array value has

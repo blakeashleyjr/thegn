@@ -1,7 +1,7 @@
 //! Host provisioning **runners**: the impure executors behind the pure
-//! [`thegn_core::host_machine`] state machine. A runner turns each
+//! `thegn_core::host_machine` state machine. A runner turns each
 //! `HostEffect` into real work over a control channel — local subprocess or
-//! ssh (multiplexed `ControlMaster` via [`Placement::control_argv`]); iroh
+//! ssh (multiplexed `ControlMaster` via `Placement::control_argv`); iroh
 //! lowers to ssh over a local forward before a runner ever sees it. All
 //! methods are BLOCKING (subprocess + deadline, the `sandbox.rs` pattern) and
 //! run inside `spawn_blocking`/CLI threads — never on the compositor loop.
@@ -29,7 +29,7 @@ pub use cloud::cloud_runner_for;
 pub use deliver::stream_archive_over_ssh;
 
 /// Everything the host-flow driver needs to execute effects against one host.
-/// Implementations own their per-step deadlines; errors are [`ClassifiedErr`]s
+/// Implementations own their per-step deadlines; errors are `ClassifiedErr`s
 /// (transient network flap vs durable refusal) so the driver's retry ladder
 /// knows what's worth another attempt before an error flows into
 /// `HostEvent::*Failed` (and from there into actionable failures).
@@ -131,49 +131,124 @@ impl Drop for IrohTunnel {
 /// to a plain ssh placement at `127.0.0.1:<port>`. `HostKeyAlias` keeps
 /// known_hosts stable across ephemeral ports.
 fn lower_iroh(i: &IrohReach) -> Result<(IrohTunnel, thegn_core::placement::SshPlacement), String> {
+    lower_iroh_with("dumbpipe", i, Duration::from_secs(30))
+}
+
+/// The last few non-empty lines dumbpipe printed, kept for the error report.
+const IROH_TAIL_LINES: usize = 8;
+
+/// `lower_iroh` with the dumbpipe binary and the listen-address deadline
+/// injectable (tests stand in a fake `dumbpipe`).
+fn lower_iroh_with(
+    bin: &str,
+    i: &IrohReach,
+    wait: Duration,
+) -> Result<(IrohTunnel, thegn_core::placement::SshPlacement), String> {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("dumbpipe")
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut command = Command::new(bin);
+    command
         .args(["connect-tcp", "--addr", "127.0.0.1:0", i.ticket.trim()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::plugin::proc::set_process_group(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("iroh: dumbpipe not runnable: {e}"))?;
 
     // dumbpipe prints its bound listen address; scrape the port off-thread
-    // with a deadline (both streams — versions differ on where it lands).
+    // with a deadline (both streams — versions differ on where it lands). The
+    // lines seen before then are kept so an early exit can say why.
+    let stdout_tail = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::<String>::new(),
+    ));
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::<String>::new(),
+    ));
+    let ticket = i.ticket.trim().to_string();
     let (tx, rx) = std::sync::mpsc::channel::<u16>();
-    let scan = |r: Box<dyn std::io::Read + Send>, tx: std::sync::mpsc::Sender<u16>| {
+    let scan = |r: Box<dyn std::io::Read + Send>,
+                tx: std::sync::mpsc::Sender<u16>,
+                tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>| {
+        let ticket = ticket.clone();
         thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
             let reader = std::io::BufReader::new(r);
             for line in reader.lines().map_while(Result::ok) {
                 if let Some(idx) = line.find("127.0.0.1:") {
-                    let tail = &line[idx + "127.0.0.1:".len()..];
-                    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    let rest = &line[idx + "127.0.0.1:".len()..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                     if let Ok(p) = digits.parse::<u16>()
                         && p != 0
                     {
-                        let _ = tx.send(p); // best-effort: waiter may have timed out
+                        if tx.send(p).is_err() {
+                            tracing::debug!(target: "thegn::host", "iroh: port found after the waiter gave up");
+                        }
                         return;
                     }
+                }
+                let clean = line
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>();
+                let clean = if ticket.is_empty() {
+                    clean
+                } else {
+                    clean.replace(ticket.as_str(), "[redacted]")
+                };
+                if !clean.trim().is_empty()
+                    && let Ok(mut kept) = tail.lock()
+                {
+                    if kept.len() == IROH_TAIL_LINES {
+                        kept.pop_front();
+                    }
+                    kept.push_back(clean.trim().to_string());
                 }
             }
         });
     };
     if let Some(out) = child.stdout.take() {
-        scan(Box::new(out), tx.clone());
+        scan(Box::new(out), tx.clone(), std::sync::Arc::clone(&stdout_tail));
     }
     if let Some(err) = child.stderr.take() {
-        scan(Box::new(err), tx);
+        scan(Box::new(err), tx, std::sync::Arc::clone(&stderr_tail));
     }
-    let port = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| {
-        let _ = child.kill(); // best-effort: teardown before the error return
-        let _ = child.wait(); // best-effort: reap-or-not is terminal here
-        "iroh: dumbpipe printed no local listen address within 30s \
-             (bad ticket, or the remote listener is down)"
-            .to_string()
-    })?;
+    let port = match rx.recv_timeout(wait) {
+        Ok(port) => port,
+        Err(RecvTimeoutError::Timeout) => {
+            kill_exec_tree(&mut child, true);
+            return Err(format!(
+                "iroh: dumbpipe printed no local listen address within {}s \
+                 (bad ticket, or the remote listener is down)",
+                wait.as_secs()
+            ));
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            // Both streams closed without a port: dumbpipe exited (or closed
+            // its output). Report its own words rather than a deadline.
+            kill_exec_tree(&mut child, true);
+            let said = stderr_tail
+                .lock()
+                .map(|kept| kept.iter().cloned().collect::<Vec<_>>().join(" | "))
+                .unwrap_or_default();
+            let said = if said.is_empty() {
+                stdout_tail
+                    .lock()
+                    .map(|kept| kept.iter().cloned().collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default()
+            } else {
+                said
+            };
+            return Err(if said.is_empty() {
+                "iroh: dumbpipe exited before printing a local listen address \
+                 (bad ticket?)"
+                    .to_string()
+            } else {
+                format!("iroh: dumbpipe exited before printing a local listen address: {said}")
+            });
+        }
+    };
     let alias = format!("thegn-iroh-{}", thegn_core::util::short_hash(&i.ticket, 8));
     let placement = thegn_core::placement::SshPlacement {
         host: format!("{}@127.0.0.1", i.user),
@@ -217,7 +292,7 @@ pub fn local_caps() -> LocalCaps {
 }
 
 /// The single-shot probe script. Emits the `KEY=VALUE` contract parsed by
-/// [`HostCaps::parse_probe`] — extend both together.
+/// `HostCaps::parse_probe` — extend both together.
 const PROBE_SCRIPT: &str = r#"
 set -u
 echo "ARCH=$(uname -m)"
@@ -347,7 +422,7 @@ impl ExecOut {
         classify_exec(self.code, false, &self.stderr)
     }
 
-    /// The message + classification as one [`ClassifiedErr`].
+    /// The message + classification as one `ClassifiedErr`.
     pub(crate) fn cerr(&self, label: &str) -> ClassifiedErr {
         ClassifiedErr {
             class: self.class(),
@@ -388,7 +463,7 @@ impl ExecFail {
         }
     }
 
-    /// The message + classification as one [`ClassifiedErr`].
+    /// The message + classification as one `ClassifiedErr`.
     pub(crate) fn cerr(&self, label: &str) -> ClassifiedErr {
         ClassifiedErr {
             class: self.class(),
@@ -397,46 +472,128 @@ impl ExecFail {
     }
 }
 
+/// How long a pipe reader may keep running once its child is gone (exited, or
+/// killed): a descendant that inherited the pipe can hold it open forever.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// A child's output pipe drained on its own thread into a shared buffer, so a
+/// caller can stop waiting at a deadline and still keep everything read so far
+/// (a descendant holding the pipe open must not block the caller).
+pub(crate) struct PipeDrain {
+    buf: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl PipeDrain {
+    pub(crate) fn spawn<R: std::io::Read + Send + 'static>(
+        name: &'static str,
+        pipe: Option<R>,
+    ) -> PipeDrain {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let sink = std::sync::Arc::clone(&buf);
+        let handle = thegn_core::thread_name::spawn_named(name, move || {
+            let Some(mut reader) = pipe else {
+                return;
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => match sink.lock() {
+                        Ok(mut kept) => {
+                            if let Some(kept) = kept.as_mut() {
+                                kept.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    // A read error just truncates the captured output.
+                    Err(_) => break,
+                }
+            }
+        });
+        PipeDrain { buf, handle }
+    }
+
+    /// Wait for the reader to hit end-of-file, but no later than `until`, and
+    /// return what it read (lossy UTF-8). At the cutoff, capture is disabled
+    /// and its buffer released even if the reader remains blocked on the pipe.
+    pub(crate) fn finish_by(self, until: Instant) -> String {
+        while !self.handle.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let captured = match self.buf.lock() {
+            Ok(mut kept) => kept.take().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        if self.handle.is_finished() && self.handle.join().is_err() {
+            tracing::debug!(target: "thegn::host", "pipe reader panicked");
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+}
+
+/// Kill an owned command process group, then reap its leader. Local commands
+/// and dumbpipe get new groups; SSH retains its inherited group for signal
+/// behavior. Interactive SSH panes do not use this runner.
+fn kill_exec_tree(child: &mut std::process::Child, owns_process_group: bool) {
+    if owns_process_group {
+        crate::plugin::proc::kill_group(child.id());
+    }
+    if let Err(error) = child.kill() {
+        tracing::debug!(target: "thegn::host", %error, "failed to kill exec child");
+    }
+    if let Err(error) = child.wait() {
+        tracing::debug!(target: "thegn::host", %error, "failed to reap exec child");
+    }
+}
+
 /// Run `argv` to completion with a hard deadline, capturing stdout + stderr
 /// and the exit code. `Err` only when the exec never completed (spawn failure,
 /// deadline kill, wait error) — a nonzero exit is an `Ok(ExecOut)` answer.
 fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
-    use std::io::Read;
+    exec_argv_with(argv, timeout, std::process::Child::try_wait)
+}
+
+/// `exec_argv` with the child-status poll injectable (tests force a wait
+/// error, which a real child cannot be made to produce on demand).
+fn exec_argv_with(
+    argv: &[String],
+    timeout: Duration,
+    mut try_wait: impl FnMut(
+        &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<ExecOut, ExecFail> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let owns_process_group = argv[0] != "ssh";
+    if owns_process_group {
+        crate::plugin::proc::set_process_group(&mut command);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| ExecFail::Spawn(format!("{}: {e}", argv[0])))?;
     // Drain stdout and stderr on their own threads *while* waiting: reading only
     // after the child exits deadlocks a child that writes more than a pipe buffer
     // (~64KB), because it blocks on the full pipe forever and never exits, so the
     // deadline kill is the only thing that ends it — losing all output.
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_h = thegn_core::thread_name::spawn_named("thegn-host-out", move || {
-        let mut s = String::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            let _ = r.read_to_string(&mut s); // best-effort: read error just truncates captured output
-        }
-        s
-    });
-    let err_h = thegn_core::thread_name::spawn_named("thegn-host-err", move || {
-        let mut s = String::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            let _ = r.read_to_string(&mut s); // best-effort: read error just truncates captured output
-        }
-        s
-    });
+    let out_h = PipeDrain::spawn("thegn-host-out", child.stdout.take());
+    let err_h = PipeDrain::spawn("thegn-host-err", child.stderr.take());
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
+        match try_wait(&mut child) {
             Ok(Some(status)) => {
-                // The pipes are closed now → the reader threads have hit EOF.
-                let out = out_h.join().unwrap_or_default();
-                let err = err_h.join().unwrap_or_default();
+                // The child's pipe ends are closed now; only a descendant that
+                // inherited them can keep a reader blocked, so bound the wait.
+                let until = Instant::now() + READER_GRACE;
+                let out = out_h.finish_by(until);
+                let err = err_h.finish_by(until);
                 return Ok(ExecOut {
                     ok: status.success(),
                     code: status.code(),
@@ -445,19 +602,44 @@ fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
                 });
             }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill(); // best-effort: child may already have exited
-                let _ = child.wait(); // best-effort: reap-or-not is terminal here
-                // Killing the child closes the pipes, unblocking the readers.
-                let _ = out_h.join(); // best-effort: join failure (thread panic) must not mask the timeout
-                let _ = err_h.join(); // best-effort: join failure (thread panic) must not mask the timeout
+                kill_exec_tree(&mut child, owns_process_group);
+                let until = Instant::now() + READER_GRACE;
+                out_h.finish_by(until);
+                err_h.finish_by(until);
                 return Err(ExecFail::Timeout {
                     secs: timeout.as_secs(),
                 });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => return Err(ExecFail::Wait(e.to_string())),
+            Err(e) => {
+                // Unobservable child: stop it rather than leak it and the
+                // reader threads.
+                kill_exec_tree(&mut child, owns_process_group);
+                let until = Instant::now() + READER_GRACE;
+                out_h.finish_by(until);
+                err_h.finish_by(until);
+                return Err(ExecFail::Wait(e.to_string()));
+            }
         }
     }
+}
+
+/// The `image_present` check: exit 0 iff the managed `tag` exists, or `target`
+/// exists AND the managed tag could be (re)applied to it — a failed repair
+/// counts as absent, so delivery runs instead of a later spawn by managed tag
+/// failing.
+fn image_present_script(
+    bin: &str,
+    tag_exists: &str,
+    target_exists: &str,
+    target: &str,
+    tag: &str,
+) -> String {
+    format!(
+        "if {tag_exists}; then exit 0; fi; \
+         if {target_exists}; then {bin} tag {target} {tag} && exit 0; fi; \
+         exit 1"
+    )
 }
 
 /// Why a local → host pipe failed. Every variant is reported only after both
@@ -489,7 +671,7 @@ impl std::fmt::Display for PipeError {
 
 impl std::error::Error for PipeError {}
 
-/// How [`copy_bounded`] stopped.
+/// How `copy_bounded` stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyEnd {
     /// The reader hit end-of-file after forwarding this many bytes.
@@ -606,7 +788,7 @@ type CopyResult = (CopyEnd, Option<std::process::ChildStdin>);
 
 /// Spawn `producer_argv` and `consumer_argv`, each leading its own process
 /// group, and copy the producer's stdout into the consumer's stdin through a
-/// counter bounded by `max_bytes`. See [`OciRunner::pipe_local_to_host_bounded`].
+/// counter bounded by `max_bytes`. See `OciRunner::pipe_local_to_host_bounded`.
 fn pipe_argv_bounded(
     producer_argv: &[String],
     consumer_argv: &[String],
@@ -984,7 +1166,7 @@ impl OciRunner {
 
     /// Run a shell command INSIDE a container on this host (the per-worktree
     /// provisioning applier's exec primitive). The runtime binary comes from
-    /// the probe; call after [`HostRunner::probe`].
+    /// the probe; call after `HostRunner::probe`.
     pub fn exec_in_container(
         &self,
         container: &str,
@@ -1019,7 +1201,7 @@ impl OciRunner {
             .map_err(|error| error.to_string())
     }
 
-    /// [`Self::pipe_local_to_host`] with a byte budget: the stream is copied
+    /// `Self::pipe_local_to_host` with a byte budget: the stream is copied
     /// through a counter, and a producer that emits more than `max_bytes`
     /// aborts the transfer before the host command sees end-of-input. Producer
     /// and host command each lead their own process group; on deadline or
@@ -1385,11 +1567,7 @@ impl HostRunner for OciRunner {
         let tag_exists = self.exists_test("image", &tag)?;
         let target_exists = self.exists_test("image", &target)?;
         match self.exec(
-            &format!(
-                "if {tag_exists}; then exit 0; fi; \
-                 if {target_exists}; then {bin} tag {target} {tag}; exit 0; fi; \
-                 exit 1"
-            ),
+            &image_present_script(bin, &tag_exists, &target_exists, &target, &tag),
             Duration::from_secs(30),
         ) {
             Ok(o) => Ok(o.ok),
@@ -1543,6 +1721,241 @@ mod tests {
         let out = exec_argv(&argv, Duration::from_secs(20)).expect("must complete, not time out");
         assert!(out.ok, "exit status: {:?}", out.code);
         assert_eq!(out.stdout.len(), n, "all output must be captured");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_drain_releases_capture_while_writer_keeps_producing() {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "while :; do printf x; done"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        crate::plugin::proc::set_process_group(&mut command);
+        let mut child = command.spawn().expect("writer starts");
+        let drain = PipeDrain::spawn("thegn-test-pipe", child.stdout.take());
+        let captured = std::sync::Arc::clone(&drain.buf);
+
+        let output = drain.finish_by(Instant::now() + Duration::from_millis(100));
+
+        assert!(!output.is_empty(), "the reader should capture before cutoff");
+        assert!(pid_alive(child.id()), "writer must continue after cutoff");
+        assert!(captured.lock().unwrap().is_none(), "capture buffer is released");
+        kill_exec_tree(&mut child, true);
+    }
+
+    /// Whether `pid` is live and not a zombie, using the portable `ps` query.
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return false;
+        };
+        let state = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !state.trim().is_empty() && !state.contains('Z')
+    }
+
+    /// Whether `pid` is still alive after up to 5 s for a just-sent kill to land.
+    fn outlives_kill(pid: u32) -> bool {
+        let started = Instant::now();
+        while pid_alive(pid) {
+            if started.elapsed() > Duration::from_secs(5) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Check and, only while still our unreaped direct child, clean up a child.
+    #[cfg(unix)]
+    fn child_was_reaped_or_reap(pid: u32) -> bool {
+        // SAFETY: pid is the direct child recorded from the still-live Child
+        // passed to exec_argv_with in this test.
+        let result = unsafe {
+            libc::waitpid(
+                pid as libc::pid_t,
+                std::ptr::null_mut(),
+                libc::WNOHANG,
+            )
+        };
+        if result == -1 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+        }
+        if result == pid as libc::pid_t {
+            return false;
+        }
+        if result == 0 {
+            // The child is still ours and unreaped, so the pid cannot have
+            // been recycled between this check and the signal.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        }
+        false
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exec_argv_timeout_kills_grandchildren_holding_the_pipes() {
+        // Regression (HUNT-svc-22): the deadline killed only the direct child,
+        // so `sh -lc "install...; long-step"` left `long-step` running — and
+        // since it inherited stdout, joining the reader blocked until it ended.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "sleep 30 & echo $! > {}; wait",
+                thegn_core::util::sh_quote(&pid_file.to_string_lossy())
+            ),
+        ];
+        let started = Instant::now();
+
+        let result = exec_argv(&argv, Duration::from_secs(1));
+
+        let grandchild = wait_pid_file(&pid_file);
+        let elapsed = started.elapsed();
+        let survived = outlives_kill(grandchild);
+        assert!(
+            matches!(result, Err(ExecFail::Timeout { secs: 1 })),
+            "{result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "deadline overrun: {elapsed:?}"
+        );
+        assert!(!survived, "the grandchild survived the deadline kill");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exec_argv_wait_error_kills_and_reaps_the_child() {
+        // Regression (HUNT-svc-22): a try_wait error returned at once, leaking
+        // the still-running child (and its reader threads).
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "echo $$ > {}; exec sleep 30",
+                thegn_core::util::sh_quote(&pid_file.to_string_lossy())
+            ),
+        ];
+        let child_pid = std::cell::Cell::new(0);
+        let started = Instant::now();
+
+        let result = exec_argv_with(&argv, Duration::from_secs(30), |child| {
+            wait_pid_file(&pid_file);
+            child_pid.set(child.id());
+            Err(std::io::Error::other("injected wait failure"))
+        });
+
+        assert!(
+            matches!(&result, Err(ExecFail::Wait(msg)) if msg.contains("injected")),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid = child_pid.get();
+        let reaped = child_was_reaped_or_reap(pid);
+        assert!(
+            reaped,
+            "waitpid must report ECHILD after exec_argv reaps the direct child"
+        );
+    }
+
+    #[test]
+    fn image_present_counts_a_failed_tag_repair_as_absent() {
+        // Regression (HUNT-svc-22): `{bin} tag …; exit 0` reported present even
+        // when the managed-tag repair failed, so the later spawn by managed
+        // tag failed instead of delivery running.
+        let run = |tag_exists: &str, target_exists: &str, bin: &str| {
+            let script = image_present_script(bin, tag_exists, target_exists, "img@sha", "tag");
+            exec_argv(
+                &["sh".to_string(), "-c".to_string(), script],
+                Duration::from_secs(10),
+            )
+            .expect("script runs")
+            .ok
+        };
+        assert!(run("true", "false", "false"), "managed tag present");
+        assert!(
+            run("false", "true", "true"),
+            "repaired tag counts as present"
+        );
+        assert!(
+            !run("false", "true", "false"),
+            "failed repair must count as absent"
+        );
+        assert!(!run("false", "false", "true"), "neither form present");
+    }
+
+    /// Write an executable fake `dumbpipe` into `dir`.
+    fn fake_dumbpipe(dir: &std::path::Path, body: &str) -> String {
+        let path = dir.join("dumbpipe");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let chmod = std::process::Command::new("chmod")
+            .arg("755")
+            .arg(&path)
+            .status()
+            .expect("chmod runs");
+        assert!(chmod.success());
+        path.to_string_lossy().into_owned()
+    }
+
+    /// `lower_iroh_with`, retrying the spawn race where another test thread's
+    /// fork still holds the freshly written script open (ETXTBSY).
+    fn lower_fake(bin: &str, wait: Duration) -> String {
+        let reach = IrohReach {
+            ticket: "not-a-ticket".into(),
+            ssh_port: 22,
+            user: "dev".into(),
+        };
+        for _ in 0..50 {
+            match lower_iroh_with(bin, &reach, wait) {
+                Ok(_) => panic!("a fake dumbpipe cannot yield a tunnel"),
+                Err(e) if e.contains("not runnable") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return e,
+            }
+        }
+        panic!("fake dumbpipe never became runnable");
+    }
+
+    #[test]
+    fn lower_iroh_reports_an_immediate_dumbpipe_exit_with_its_stderr() {
+        // Regression (HUNT-svc-22): an immediate exit (bad ticket) closed both
+        // scanners, and the Disconnected wakeup was reported as "within 30s"
+        // with none of dumbpipe's own explanation.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_dumbpipe(
+            dir.path(),
+            "printf 'Error: invalid ticket: bad base32 at 3: %s\\033[31m\\n' \"$4\" >&2; i=0; while [ $i -lt 12 ]; do echo 'stdout progress'; i=$((i + 1)); done; exit 1",
+        );
+        let started = Instant::now();
+
+        let error = lower_fake(&bin, Duration::from_secs(20));
+
+        assert!(started.elapsed() < Duration::from_secs(10), "{error}");
+        assert!(error.contains("exited"), "{error}");
+        assert!(error.contains("invalid ticket: bad base32"), "{error}");
+        assert!(!error.contains("stdout progress"), "stderr has priority: {error}");
+        assert!(!error.contains("not-a-ticket"), "ticket redacted: {error}");
+        assert!(!error.contains('\u{1b}'), "terminal controls stripped: {error}");
+        assert!(!error.contains("within"), "not a deadline: {error}");
+    }
+
+    #[test]
+    fn lower_iroh_still_reports_a_silent_dumbpipe_as_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_dumbpipe(dir.path(), "exec sleep 30");
+
+        let error = lower_fake(&bin, Duration::from_secs(1));
+
+        assert!(error.contains("within 1s"), "{error}");
     }
 
     #[test]

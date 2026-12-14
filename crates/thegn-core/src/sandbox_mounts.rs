@@ -1056,6 +1056,14 @@ pub(crate) fn parse_mount_checked(spec: &str) -> Result<Mount, MountSpecError> {
     Ok(parse_mount(spec))
 }
 
+/// Return the parsed host source and guest destination for a configured mount.
+/// Invalid mount strings return `None`.
+pub fn parse_mount_paths(spec: &str) -> Option<(PathBuf, PathBuf)> {
+    parse_mount_checked(spec)
+        .ok()
+        .map(|mount| (PathBuf::from(mount.host), PathBuf::from(mount.dest)))
+}
+
 /// How much of the host `$HOME` a resolved sandbox can see. Reported by
 /// `thegn doctor`; **confidentiality is its own property** — a read-only
 /// `$HOME` protects integrity only, every readable file is still exfiltratable.

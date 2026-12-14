@@ -228,6 +228,61 @@ fn branch_tip(dir: &Path, branch: &str) -> Result<Option<String>> {
     }
 }
 
+/// Full branch ref name (`refs/heads/main`, `refs/remotes/origin/main`) the
+/// prune target names, or `None` when it is not a branch (a commit id, a tag).
+fn target_full_ref(root: &Path, target_name: &str) -> Option<String> {
+    // Older Git echoes `--end-of-options` here, so refuse option-like names.
+    if target_name.starts_with('-') {
+        return None;
+    }
+    GitLoc::Local(root.to_path_buf())
+        .git_text(&["rev-parse", "--symbolic-full-name", target_name])
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| name.starts_with("refs/heads/") || name.starts_with("refs/remotes/"))
+}
+
+/// Whether local `branch` is the prune target: the target ref itself, the
+/// local branch tracking it as upstream, or the local branch of the same name
+/// as a remote-tracking target (`main` for `origin/main`). Errs towards
+/// keeping: a match only protects the worktree.
+fn is_target_branch(root: &Path, branch: &str, target_ref: Option<&str>) -> bool {
+    let Some(target_ref) = target_ref else {
+        return false;
+    };
+    if branch.is_empty() {
+        return false;
+    }
+    let local = format!("refs/heads/{branch}");
+    if local == target_ref {
+        return true;
+    }
+    let Some(remotes_target) = target_ref.strip_prefix("refs/remotes/") else {
+        return false;
+    };
+    let same_name_branch = GitLoc::Local(root.to_path_buf())
+        .git_text(&["remote"])
+        .ok()
+        .is_some_and(|remotes| {
+            let branch_suffix = remotes
+                .lines()
+                .filter_map(|remote| {
+                    remotes_target
+                        .strip_prefix(remote)
+                        .and_then(|suffix| suffix.strip_prefix('/'))
+                        .filter(|suffix| !suffix.is_empty())
+                })
+                .min_by_key(|suffix| suffix.len());
+            branch_suffix == Some(branch)
+        });
+    if same_name_branch {
+        return true;
+    }
+    GitLoc::Local(root.to_path_buf())
+        .git_text(&["for-each-ref", "--format=%(upstream)", &local])
+        .is_ok_and(|upstream| upstream.trim() == target_ref)
+}
+
 fn common_git_dir(dir: &Path) -> Result<std::path::PathBuf> {
     let common = GitLoc::Local(dir.to_path_buf()).git_text(&["rev-parse", "--git-common-dir"])?;
     let path = Path::new(&common);
@@ -350,12 +405,15 @@ fn gather_candidate<T>(
 }
 
 pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
+    run_at(cfg, args, super::resolve_worktree(None))
+}
+
+fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()> {
     if !args.merged && !args.missing {
         anyhow::bail!(
             "wt prune needs a mode: pass --merged or --missing (remove stale rows whose folders are gone)"
         );
     }
-    let start = super::resolve_worktree(None);
     let Some(root) = thegn_core::repo::main_worktree(&start) else {
         anyhow::bail!("not a git repo: {}", start.display());
     };
@@ -372,6 +430,9 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         Ok(oid) => oid,
         Err(error) => anyhow::bail!("could not resolve prune target {target_name}: {error}"),
     };
+    // `target` is a commit id, so branch identity is checked against the
+    // target's full ref name instead (THE-3407).
+    let target_ref = target_full_ref(&root, &target_name);
     let root_s = root.to_string_lossy().into_owned();
     let db = Db::open()?;
     let mut branches: Vec<(String, String, Option<String>)> = Vec::new();
@@ -444,6 +505,8 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 class,
             )?;
             facts.held_by_session = held_by_session;
+            facts.is_target_branch = facts.is_target_branch
+                || is_target_branch(&root, &worktree.branch, target_ref.as_deref());
             let old_dirty = args.wip
                 && args.stale_days.is_some_and(|days| {
                     worktree.created_at > 0
@@ -514,6 +577,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             &branch_of,
             cfg,
             &target,
+            target_ref.as_deref(),
             &root,
             &db,
             args.cherry,
@@ -813,6 +877,7 @@ fn apply_plan(
         branch_of,
         cfg,
         target,
+        target_full_ref(root, target).as_deref(),
         root,
         db,
         cherry_enabled,
@@ -831,6 +896,7 @@ fn apply_plan_with_options(
     branch_of: &HashMap<&str, &str>,
     cfg: &Config,
     target: &str,
+    target_ref: Option<&str>,
     root: &Path,
     db: &Db,
     cherry_enabled: bool,
@@ -962,6 +1028,8 @@ fn apply_plan_with_options(
                 continue;
             }
         };
+        fresh.is_target_branch =
+            fresh.is_target_branch || is_target_branch(root, branch, target_ref);
         if preserving_wip {
             fresh.tree_clean = true;
         }
@@ -1432,6 +1500,232 @@ mod tests {
         assert!(skipped[0].1.starts_with("broken: git "), "{}", skipped[0].1);
     }
 
+    /// THE-3407: `run` resolves `--target origin/main` to a commit id, so a
+    /// linked worktree on local `main` at the same tip read as `empty` and was
+    /// removed by `--cherry --apply`. It must be kept as the target branch.
+    #[test]
+    fn local_branch_of_a_remote_target_is_kept_as_the_target_branch() {
+        let main = repo();
+        let root = main.path();
+        git(root, &["switch", "-q", "-c", "tg/primary"]);
+        // A configured remote: same-name matching splits the ref on remote names.
+        git(root, &["remote", "add", "origin", root.to_str().unwrap()]);
+        git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let wt = root.join("wt-main");
+        git(
+            root,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        let target = GitLoc::Local(root.to_path_buf())
+            .git_text(&["rev-parse", "--verify", "origin/main^{commit}"])
+            .unwrap();
+        let target_ref = target_full_ref(root, "origin/main");
+        assert_eq!(target_ref.as_deref(), Some("refs/remotes/origin/main"));
+
+        let class = classify_branch_with_contained(&wt, "main", &target, false);
+        let mut facts = facts_for_classified(
+            wt.to_str().unwrap(),
+            "main",
+            &target,
+            root,
+            false,
+            true,
+            false,
+            class,
+        )
+        .unwrap();
+        // Comparing the branch name with the commit id never matches.
+        assert!(!facts.is_target_branch);
+        facts.is_target_branch |= is_target_branch(root, "main", target_ref.as_deref());
+        assert_eq!(
+            wt_prune::decide(&facts),
+            PruneDecision::Keep(wt_prune::KeepReason::TargetBranch)
+        );
+    }
+
+    #[test]
+    fn target_branch_matches_upstream_and_local_ref_but_not_lanes() {
+        let main = repo();
+        let root = main.path();
+        git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(
+            root,
+            &["remote", "add", "origin", "/nonexistent/origin.git"],
+        );
+        git(root, &["branch", "trunk", "main"]);
+        git(root, &["config", "branch.trunk.remote", "origin"]);
+        git(root, &["config", "branch.trunk.merge", "refs/heads/main"]);
+        git(root, &["branch", "tg/lane", "main"]);
+        git(root, &["branch", "tg/local-upstream", "main"]);
+        git(root, &["config", "branch.tg/local-upstream.remote", "."]);
+        git(
+            root,
+            &[
+                "config",
+                "branch.tg/local-upstream.merge",
+                "refs/heads/main",
+            ],
+        );
+        let remote = target_full_ref(root, "origin/main");
+        let local = target_full_ref(root, "main");
+        assert_eq!(local.as_deref(), Some("refs/heads/main"));
+
+        assert!(is_target_branch(root, "trunk", remote.as_deref()));
+        assert!(is_target_branch(root, "main", local.as_deref()));
+        assert!(!is_target_branch(root, "tg/lane", remote.as_deref()));
+        assert!(!is_target_branch(root, "tg/lane", local.as_deref()));
+        assert!(!is_target_branch(
+            root,
+            "tg/local-upstream",
+            local.as_deref()
+        ));
+        assert!(!is_target_branch(root, "trunk", local.as_deref()));
+        let oid = GitLoc::Local(root.to_path_buf())
+            .git_text(&["rev-parse", "main"])
+            .unwrap();
+        assert_eq!(target_full_ref(root, &oid), None);
+    }
+
+    #[test]
+    fn remote_name_with_slash_matches_only_the_local_branch_suffix() {
+        let main = repo();
+        let root = main.path();
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "team/upstream",
+                "/nonexistent/team-upstream.git",
+            ],
+        );
+        git(
+            root,
+            &["update-ref", "refs/remotes/team/upstream/main", "main"],
+        );
+        git(root, &["branch", "upstream/main", "main"]);
+        let target = target_full_ref(root, "team/upstream/main");
+
+        assert_eq!(target.as_deref(), Some("refs/remotes/team/upstream/main"));
+        assert!(is_target_branch(root, "main", target.as_deref()));
+        assert!(!is_target_branch(root, "upstream/main", target.as_deref()));
+    }
+
+    #[test]
+    fn upstream_added_after_planning_keeps_target_branch_during_apply() {
+        let _state = crate::testenv::IsolatedState::new();
+        let main = repo();
+        let wt = merged_lane(main.path(), "upstream-late");
+        git(
+            main.path(),
+            &["remote", "add", "origin", "/nonexistent/origin.git"],
+        );
+        git(
+            main.path(),
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
+        let target_ref = target_full_ref(main.path(), "origin/main");
+        let (plan, tips, branch) = one(main.path(), &wt, "upstream-late");
+        assert!(matches!(plan[0].1, PruneDecision::Remove { .. }));
+        git(
+            main.path(),
+            &["config", "branch.tg/upstream-late.remote", "origin"],
+        );
+        git(
+            main.path(),
+            &["config", "branch.tg/upstream-late.merge", "refs/heads/main"],
+        );
+
+        let path = wt.to_string_lossy().into_owned();
+        let branch_of = HashMap::from([(path.as_str(), branch.as_str())]);
+        let mut called = false;
+        let out = apply_plan_with_options(
+            &plan,
+            &tips,
+            &branch_of,
+            &Config::default(),
+            "origin/main",
+            target_ref.as_deref(),
+            main.path(),
+            &Db::open_memory().unwrap(),
+            true,
+            false,
+            false,
+            &HashMap::new(),
+            false,
+            &mut |_, _| {
+                called = true;
+                Ok(())
+            },
+        );
+
+        assert!(!called && out.removed == 0);
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(out.skipped[0].1, "changed since planning: holds the target branch");
+        assert!(wt.is_dir());
+    }
+
+    #[test]
+    fn run_keeps_managed_local_branch_of_remote_target() {
+        let _state = crate::testenv::IsolatedState::new();
+        let main = repo();
+        let root = main.path();
+        git(root, &["switch", "-q", "-c", "tg/primary"]);
+        git(
+            root,
+            &["remote", "add", "origin", "/nonexistent/origin.git"],
+        );
+        git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let wt = root.join(".worktrees/wt-main");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(
+            root,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+
+        let db = Db::open().unwrap();
+        let repo_path = root.to_string_lossy().into_owned();
+        let wt_path = wt.to_string_lossy().into_owned();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree("repo/main", &repo_path, &wt_path, "main", None, None)
+            .unwrap();
+        let cfg = Config {
+            worktrees_dir: root.join(".worktrees").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        run_at(
+            &cfg,
+            PruneArgs {
+                merged: true,
+                cherry: true,
+                contained: false,
+                missing: false,
+                stale_days: None,
+                wip: false,
+                delete_branch: false,
+                target: Some("origin/main".into()),
+                apply: true,
+                json: true,
+            },
+            root.to_path_buf(),
+        )
+        .unwrap();
+
+        assert!(wt.is_dir());
+        let target = GitLoc::Local(root.to_path_buf())
+            .git_text(&["rev-parse", "origin/main^{commit}"])
+            .unwrap();
+        let mut facts =
+            facts_for(wt.to_str().unwrap(), "main", &target, root, false, true).unwrap();
+        let target_ref = target_full_ref(root, "origin/main");
+        facts.is_target_branch |= is_target_branch(root, "main", target_ref.as_deref());
+        assert_eq!(
+            wt_prune::decide(&facts),
+            PruneDecision::Keep(wt_prune::KeepReason::TargetBranch)
+        );
+    }
+
     #[test]
     fn missing_target_ref_is_not_treated_as_a_matching_tip() {
         let main = repo();
@@ -1685,6 +1979,7 @@ mod tests {
             &branch_of,
             &Config::default(),
             "main",
+            None,
             main.path(),
             &Db::open_memory().unwrap(),
             false,
@@ -1827,6 +2122,7 @@ mod tests {
 
     #[test]
     fn missing_local_row_is_removed_without_touching_its_branch() {
+        let _state = crate::testenv::IsolatedState::new();
         let main = repo();
         git(main.path(), &["branch", "tg/lane"]);
         let db = Db::open_memory().unwrap();
@@ -1861,6 +2157,7 @@ mod tests {
 
     #[test]
     fn missing_row_cleanup_is_path_keyed_when_tab_names_are_shared() {
+        let _state = crate::testenv::IsolatedState::new();
         let main = repo();
         let db = Db::open_memory().unwrap();
         let repo_root = main.path().to_string_lossy().into_owned();

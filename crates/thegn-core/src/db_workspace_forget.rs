@@ -177,6 +177,10 @@ impl Db {
     }
 
     fn forget_autopilot_open(&self, repo_path: &str) -> Result<Vec<(i64, AutopilotState)>> {
+        anyhow::ensure!(
+            !repo_path.contains('\u{fffd}'),
+            "cannot inspect autopilot runs for an ambiguous repository path"
+        );
         let mut stmt = self
             .conn()
             .prepare("SELECT id, state FROM autopilot_runs WHERE repo_root=?1 ORDER BY id")?;

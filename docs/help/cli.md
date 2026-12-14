@@ -134,7 +134,10 @@ copies older than seven days. It reports backup sizes and keeps the newest
 backup of each kind. Add `--apply` to remove the listed rows and copies; `--json`
 prints the same plan or result as one document. The command takes the state
 database maintenance lock before applying changes and never removes the live
-database or its WAL/SHM files.
+database or its WAL/SHM files. A copy that cannot be rechecked or removed is
+reported with its error while the rest are still cleaned up, and the command
+then exits non-zero. After a crash leaves a write-ahead log without its `-shm`
+index, the preview reads the main database file alone.
 
 Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 `pair direct`) are stable along with `serve`, `attach`, `pair`, `session` and
@@ -410,7 +413,8 @@ worktree.
 `thegn wt disk --lanes --apply` reclaims the build output of the lanes marked
 `eligible`, re-checking each lane's identity, owner, activity and lock
 immediately before removal. A lane that started building or changed hands in the
-meantime is kept and its reason printed. Only build output is removed: a
+meantime is kept and its reason printed; `--json` reports it `held` when a
+build may own it, otherwise `unknown`. Only build output is removed: a
 checkout lane keeps its `.git`, `Cargo.toml` and sources.
 
 A bare Cargo target lane (no `Cargo.toml`, no `.git`) is removed whole only when

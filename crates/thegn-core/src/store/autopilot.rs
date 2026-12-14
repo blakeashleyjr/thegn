@@ -40,6 +40,14 @@ pub trait AutopilotStore {
 
     fn get_autopilot_run(&self, id: i64) -> Result<Option<AutopilotSummary>>;
     fn list_autopilot_runs(&self, repo_root: &str, limit: usize) -> Result<Vec<AutopilotSummary>>;
+    /// Every non-terminal run for `provider` (case-insensitive) and `account`,
+    /// across all repos and without a row cap: ownership checks must never
+    /// miss an old live run behind newer history.
+    fn list_active_autopilot_runs(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> Result<Vec<AutopilotSummary>>;
     fn transition_autopilot(
         &self,
         id: i64,

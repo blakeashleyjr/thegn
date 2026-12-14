@@ -1338,6 +1338,9 @@ impl Panes {
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            // Unique per pane: a shared id lets one pane's attach evict
+            // another's stream on the same daemon session.
+            client_id: crate::daemon::client::pane_client_id(),
         });
         let id = self.next_id;
         self.next_id += 1;

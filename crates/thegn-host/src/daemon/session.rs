@@ -48,6 +48,10 @@ use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 /// snapshot-resync.
 const SUB_CHANNEL_CAP: usize = 256;
 
+/// A slot kept free of payload frames so teardown can always enqueue its
+/// terminal `SessionExit`, even when a subscriber's payload queue is full.
+const EXIT_CHANNEL_RESERVE: usize = 1;
+
 /// History lines folded into a warm-attach snapshot (scrollback context).
 /// Shared bound for live snapshots and fork handoff context. Tombstones keep
 /// their smaller forensic tail, but a fork must receive the same context a
@@ -238,6 +242,9 @@ pub(crate) struct SessionActor {
     /// flooding actor's PTY turns.
     #[cfg(test)]
     test_fairness_observer: Option<FairnessObserver>,
+    /// Hold teardown immediately before tombstone insertion in ordering tests.
+    #[cfg(test)]
+    test_burial_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     events: broadcast::Sender<Arc<EventFrame>>,
     idle_tx: mpsc::UnboundedSender<IdleTransition>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, super::service::SessionEntry>>>,
@@ -272,6 +279,14 @@ pub(crate) struct SessionActor {
     /// task carries the generation it was spawned with and skips the write once
     /// the counter has moved past it.
     attention_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Sequence of raised hands only (never bumped by a clear), stamped in
+    /// order on the actor loop. The opt-in audit write is delete-then-insert
+    /// on `spawn_blocking`, so two signals in quick succession can run their
+    /// tasks out of order; a task whose stamp is no longer the latest skips
+    /// the audit write, or the older message would replace the newer one.
+    /// Separate from `attention_gen` because an answered hand must
+    /// still leave its audit row: the trail records the ask.
+    attention_raise_seq: Arc<std::sync::atomic::AtomicU64>,
     osc: OscAttentionScanner,
     /// Scratch for the OSC scanner, reused so a hot output path allocates
     /// nothing in the overwhelmingly common no-signal case.
@@ -361,6 +376,8 @@ impl SessionActor {
             test_output_turns: None,
             #[cfg(test)]
             test_fairness_observer: None,
+            #[cfg(test)]
+            test_burial_gate: None,
             events,
             idle_tx,
             sessions,
@@ -372,6 +389,7 @@ impl SessionActor {
             cfg,
             attention: None,
             attention_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            attention_raise_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             osc: OscAttentionScanner::new(),
             osc_signals: Vec::new(),
             last_state: PaneAgentState::Idle,
@@ -604,8 +622,6 @@ impl SessionActor {
             self.record_truncated = Some(reason.to_string());
         }
 
-        self.drain_mailbox_after_exit(&mut msg_rx);
-
         // Bury the corpse BEFORE anything observable. The ordering is the whole
         // fix for a real, reproduced bug: a `wait` woken by the exit event
         // re-queries the session table, and if the entry has already been
@@ -613,11 +629,18 @@ impl SessionActor {
         // output — are lost. Inserting the tombstone first means the id is
         // never absent from *both* maps, so no observer can look between them
         // and see nothing. This is closed by construction, not by timing.
+        #[cfg(test)]
+        if let Some((reached, release)) = self.test_burial_gate.take() {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
         let tomb = self.build_tombstone(exit_code);
         self.tombs
             .lock()
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
+
+        self.drain_mailbox_after_exit(&mut msg_rx);
 
         // Any waiter still holding a matcher will never be satisfied now; drop
         // the senders so their `wait` resolves as exited rather than hanging
@@ -630,12 +653,18 @@ impl SessionActor {
             session: self.meta.id.clone(),
             code: exit_code,
         };
-        for sub in &self.subs {
-            let _ = sub.tx.try_send(exit.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-        }
+        self.deliver_exit_to_subscribers(&exit);
         let _ = self.events.send(Arc::new(exit)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = self.events.send(Arc::new(EventFrame::Sessions)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         self.sessions.lock().await.remove(&self.meta.id);
+
+        // Only now close and drain the mailbox. A request queued while the
+        // actor tore down (reaper, reader join and the recording drain can take
+        // FINISH_TIMEOUT + 500ms) is answered or dropped here, and a dropped
+        // `WatchOutput` reply makes its waiter read the tombstone for the exit
+        // code — so the tombstone must already be buried and the live entry
+        // gone, or the waiter reports `exited` with no code (THE-3427).
+        self.drain_mailbox_after_exit(&mut msg_rx);
         // The session is gone entirely — no lease should outlive it.
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = self.idle_tx.send(IdleTransition {
@@ -666,6 +695,37 @@ impl SessionActor {
             }),
         );
         tracing::debug!(target: "thegn::daemon", session = %self.meta.id, code = ?exit_code, "session ended");
+    }
+
+    /// Send the terminal `SessionExit` frame to every subscriber.
+    ///
+    /// A subscriber whose channel is full (a lagged client still draining its
+    /// backlog) cannot take the frame now, and dropping it would end that
+    /// client's stream with no exit frame — indistinguishable from a lost
+    /// connection. Such a subscriber gets the frame on a detached close path
+    /// instead: a task that owns the sender, waits for room, and only then lets
+    /// the channel close. Payload frames leave one channel slot free, so this
+    /// path is only a defensive fallback for unexpected full-channel states.
+    fn deliver_exit_to_subscribers(&mut self, exit: &EventFrame) {
+        for sub in self.subs.drain(..) {
+            match sub.tx.try_send(exit.clone()) {
+                // Closed: the consumer went away; there is nobody to tell.
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    let session = self.meta.id.clone();
+                    let client = sub.client_id;
+                    let tx = sub.tx;
+                    tokio::spawn(async move {
+                        match tx.send(frame).await {
+                            Ok(()) => {}
+                            Err(_) => {
+                                tracing::trace!(target: "thegn::daemon", session = %session, client = %client, "lagged subscriber left before the exit frame");
+                            }
+                        }
+                    });
+                }
+            }
+        }
     }
 
     /// Fold one PTY chunk into the authoritative state and fan it out.
@@ -757,11 +817,17 @@ impl SessionActor {
         let mut pruned = false;
         self.subs.retain_mut(|sub| {
             if sub.lagged {
-                if sub.tx.capacity() >= self.sub_cap.div_ceil(2) {
+                if sub.tx.capacity().saturating_sub(EXIT_CHANNEL_RESERVE)
+                    >= self.sub_cap.div_ceil(2)
+                {
                     sub.lagged = false;
                     recovered.push(sub.client_id.clone());
                 }
                 return true; // recovered subs resync below; still-lagged drop this delta
+            }
+            if sub.tx.capacity() <= EXIT_CHANNEL_RESERVE {
+                sub.lagged = true;
+                return true;
             }
             match sub.tx.try_send(EventFrame::PaneDelta {
                 session: session.clone(),
@@ -789,7 +855,9 @@ impl SessionActor {
                 .iter()
                 .filter(|s| recovered.iter().any(|c| c == &s.client_id))
             {
-                let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                if sub.tx.capacity() > EXIT_CHANNEL_RESERVE {
+                    let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                }
             }
             #[cfg(test)]
             self.record_fairness_turn("snapshot_resync");
@@ -823,14 +891,17 @@ impl SessionActor {
         }
         // A reattach replays scrollback and a full-screen program repaints:
         // output we asked for, not agent work. And a human attaching is the ack
-        // edge — the same one focusing a tab applies in the compositor.
-        self.activity.note_solicited(unix_now_secs());
+        // edge — the same one focusing a tab applies in the compositor. An
+        // observer neither resizes nor solicits a repaint, so stamping the
+        // echo suppressor for it would make genuine agent output inside the
+        // echo window read as solicited and delay `working` (THE-3427).
         if kind == AttachKind::Interactive {
+            self.activity.note_solicited(unix_now_secs());
             self.activity.mark_read();
             self.publish_state();
         }
         let snapshot = self.snapshot_frame(history);
-        let (tx, rx) = mpsc::channel(self.sub_cap);
+        let (tx, rx) = mpsc::channel(self.sub_cap + EXIT_CHANNEL_RESERVE);
         // Replace a stale subscription from the same client (reconnect).
         self.subs.retain(|s| s.client_id != client_id);
         self.subs.push(Subscriber {
@@ -999,7 +1070,9 @@ impl SessionActor {
             return;
         }
         self.last_state = state;
-        if self.has_agent && let Ok(mut live) = self.live.lock() {
+        if self.has_agent
+            && let Ok(mut live) = self.live.lock()
+        {
             live.agent_state = Some(state);
         }
         self.last_published_error_active = self.error_state.error_active;
@@ -1066,70 +1139,33 @@ impl SessionActor {
             return;
         };
         let db = self.db.clone();
-        let source = self.meta.id.clone();
-        let inbox_row = self.cfg.notifications.agent_attention_inbox;
         // Claimed on the actor loop, checked under the DB lock: see
         // [`Self::attention_gen`].
         let gen_at_raise = self
             .attention_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        // Raise-only stamp for the opt-in audit write: see
+        // [`Self::attention_raise_seq`].
+        let raise_seq = self
+            .attention_raise_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let write = AttentionWrite {
+            session: self.meta.id.clone(),
+            worktree,
+            title,
+            body,
+            message,
+            inbox_row: self.cfg.notifications.agent_attention_inbox,
+            gen_at_raise,
+            raise_seq,
+        };
         let attention_gen = self.attention_gen.clone();
+        let attention_raise_seq = self.attention_raise_seq.clone();
         tokio::task::spawn_blocking(move || {
-            use thegn_core::store::NotificationStore;
             let db = db.lock().expect("daemon db lock");
-            let row = thegn_core::osc_attention::SessionAttention {
-                session: source.clone(),
-                worktree_path: worktree.clone(),
-                title,
-                body,
-                since: thegn_core::util::now(),
-            };
-            // Skip the state write if the hand has already come down (the user
-            // answered, or the session ended) while this task queued: raising it
-            // now would outlive the answer with nothing left to lower it. The
-            // opt-in audit row below is unaffected — the agent DID ask, and that
-            // trail is meant to record the ask, not the pending state.
-            if attention_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_at_raise
-                && let Err(e) = db.put_session_attention(&row)
-            {
-                tracing::warn!(target: "thegn::daemon", "attention state write failed: {e}");
-            }
-            // Opt-in audit trail (`[notifications] agent_attention_inbox`, off
-            // by default). Delete-then-insert per session, so the inbox holds
-            // the CURRENT hand rather than one row per agent turn. This path
-            // deliberately bypasses `notify::record`: the daemon may be a
-            // separate process with no `NotifyState` to route through.
-            if inbox_row {
-                // Retire this session's previous hand through the existing
-                // per-row `delete_notification` rather than growing the trait.
-                // It must DELETE, not mark read: the inbox lists read rows too
-                // (`get_all_notifications`), so merely marking them read would
-                // still leave one row per agent turn in the list — the very
-                // pile THE-68 is about, just greyed. For the same reason the
-                // sweep is over ALL rows, not just unread ones: a superseded row
-                // the user had already marked read (per-row `x`, or `a`) is
-                // still IN the list, so scanning only the unread set would let
-                // the pile grow one row per turn again after any clear.
-                let stale = db.get_all_notifications(usize::MAX).unwrap_or_default();
-                for n in stale.iter().filter(|n| {
-                    n.kind == thegn_core::notification::NotificationKind::AgentAttention
-                        && n.source_ref == source
-                }) {
-                    if let Err(e) = db.delete_notification(n.id) {
-                        tracing::warn!(target: "thegn::daemon", "attention row retire failed: {e}");
-                    }
-                }
-                if let Err(e) = crate::automation_events::emit(
-                    &db,
-                    "agent_attention",
-                    &source,
-                    &message,
-                    &worktree,
-                ) {
-                    tracing::warn!(target: "thegn::daemon", "attention notification failed: {e}");
-                }
-            }
+            persist_attention(&db, &write, &attention_gen, &attention_raise_seq);
         });
     }
 
@@ -1198,11 +1234,10 @@ impl SessionActor {
     /// Register an output matcher, firing at once if the pattern is already in
     /// the retained scrollback.
     fn on_watch(&mut self, re: regex::Regex, reply: oneshot::Sender<u64>) {
-        let start = self
-            .history
-            .len()
-            .saturating_sub(TOMBSTONE_HISTORY_LINES.max(SNAPSHOT_HISTORY_LINES));
-        let hit = (start..self.history.len())
+        // The whole retained ring, not a snapshot-sized tail: the contract is
+        // "retained scrollback" and the regex engine is linear-time, so a line
+        // still in the ring must match however far back it scrolled.
+        let hit = (0..self.history.len())
             .filter_map(|i| self.history.get(i))
             .any(|line| re.is_match(line));
         if hit {
@@ -1629,6 +1664,88 @@ pub(crate) fn snapshot_of(
         history_tail,
         cells,
         seq,
+    }
+}
+
+/// One raised hand's persistence job, built on the actor loop and run on a
+/// blocking thread by `persist_attention`.
+struct AttentionWrite {
+    session: String,
+    worktree: String,
+    title: String,
+    body: String,
+    /// The audit row's message (`title — body`, or the body alone).
+    message: String,
+    /// `[notifications] agent_attention_inbox`.
+    inbox_row: bool,
+    /// The session's attention generation claimed by this raise.
+    gen_at_raise: u64,
+    /// The session's raise sequence claimed by this raise.
+    raise_seq: u64,
+}
+
+/// Persist a raised hand: the `session_attention` state row, and (opt-in) the
+/// session's single current audit row. Runs under the daemon DB lock, so the
+/// stamp checks below are ordered against every other attention write.
+fn persist_attention(
+    db: &thegn_core::db::Db,
+    w: &AttentionWrite,
+    attention_gen: &std::sync::atomic::AtomicU64,
+    raise_seq: &std::sync::atomic::AtomicU64,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use thegn_core::store::NotificationStore;
+    let row = thegn_core::osc_attention::SessionAttention {
+        session: w.session.clone(),
+        worktree_path: w.worktree.clone(),
+        title: w.title.clone(),
+        body: w.body.clone(),
+        since: thegn_core::util::now(),
+    };
+    // Skip the state write if the hand has already come down (the user
+    // answered, or the session ended) while this task queued: raising it now
+    // would outlive the answer with nothing left to lower it.
+    if attention_gen.load(SeqCst) == w.gen_at_raise
+        && let Err(e) = db.put_session_attention(&row)
+    {
+        tracing::warn!(target: "thegn::daemon", "attention state write failed: {e}");
+    }
+    // Opt-in audit trail (`[notifications] agent_attention_inbox`, off by
+    // default). Delete-then-insert per session, so the inbox holds the CURRENT
+    // hand rather than one row per agent turn. This path deliberately bypasses
+    // `notify::record`: the daemon may be a separate process with no
+    // `NotifyState` to route through.
+    //
+    // An answer does not suppress it — the agent DID ask, and the trail
+    // records the ask — but a LATER raise does: if a newer signal has been
+    // stamped, its own task owns the current row, and writing this older
+    // message (perhaps after the newer task already ran) would leave the
+    // stale ask as the session's only row (THE-3427).
+    if !w.inbox_row || raise_seq.load(SeqCst) != w.raise_seq {
+        return;
+    }
+    // Retire this session's previous hand through the existing per-row
+    // `delete_notification` rather than growing the trait. It must DELETE, not
+    // mark read: the inbox lists read rows too (`get_all_notifications`), so
+    // merely marking them read would still leave one row per agent turn in
+    // the list — the very pile THE-68 is about, just greyed. For the same
+    // reason the sweep is over ALL rows, not just unread ones: a superseded
+    // row the user had already marked read (per-row `x`, or `a`) is still IN
+    // the list, so scanning only the unread set would let the pile grow one
+    // row per turn again after any clear.
+    let stale = db.get_all_notifications(usize::MAX).unwrap_or_default();
+    for n in stale.iter().filter(|n| {
+        n.kind == thegn_core::notification::NotificationKind::AgentAttention
+            && n.source_ref == w.session
+    }) {
+        if let Err(e) = db.delete_notification(n.id) {
+            tracing::warn!(target: "thegn::daemon", "attention row retire failed: {e}");
+        }
+    }
+    if let Err(e) =
+        crate::automation_events::emit(db, "agent_attention", &w.session, &w.message, &w.worktree)
+    {
+        tracing::warn!(target: "thegn::daemon", "attention notification failed: {e}");
     }
 }
 
@@ -2840,6 +2957,226 @@ mod tests {
             outcome.is_err(),
             "the sender is dropped, so the waiter sees a closed channel, not a match"
         );
+    }
+
+    /// THE-3427: a `wait --until match:` registered while the actor tears down
+    /// (queued behind the exit, so the run loop never sees it) must not be
+    /// released before the tombstone is buried — its waiter reads the exit
+    /// code from the tombstone the instant its reply channel closes.
+    ///
+    /// The test holds the graveyard lock, so the actor cannot bury the corpse
+    /// until it lets go: a waiter released while the lock is held is exactly
+    /// the waiter that would have found no tombstone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_queued_during_teardown_is_released_only_after_burial() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("exit 23", None, "sh", Config::default());
+        let (at_burial_tx, at_burial_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        actor.test_burial_gate = Some((at_burial_tx, release_rx));
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), at_burial_rx)
+            .await
+            .expect("teardown reaches tombstone insertion")
+            .expect("burial gate is signalled");
+
+        // The actor is now stopped at tombstone insertion. Queue the request
+        // after the actor has left its main loop, where only the exit drain can
+        // release it.
+        let (reply, mut waiter) = oneshot::channel();
+        harness
+            .msg_tx
+            .send(SessionMsg::WatchOutput {
+                re: Box::new(regex::Regex::new("NEVER-APPEARS").expect("valid pattern")),
+                reply,
+            })
+            .await
+            .expect("mailbox remains open until the exit drain");
+        assert!(
+            matches!(waiter.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the queued waiter stays pending while teardown is held at burial"
+        );
+
+        release_tx.send(()).expect("teardown gate is waiting");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+                .await
+                .expect("the exit drain releases the queued request")
+                .is_err(),
+            "the matcher sender closes without a match"
+        );
+        assert_eq!(
+            harness
+                .tombs
+                .lock()
+                .await
+                .get("s1", now_ms())
+                .map(|t| t.exit_code),
+            Some(Some(23)),
+            "the released waiter can read the tombstone's nonzero exit status"
+        );
+        await_session_exit(&mut harness).await;
+    }
+
+    /// THE-3427: output-match registration considers the whole retained
+    /// scrollback ring, not just a snapshot-sized tail of it.
+    #[tokio::test]
+    async fn output_match_registration_scans_the_whole_retained_ring() {
+        let BuiltActor { mut actor, .. } = build_actor_cfg("cat", None, "sh", Config::default());
+        let mut partial = Vec::new();
+        let mut stripper = AnsiStripper::default();
+        feed_bytes_to_history(
+            b"OLD-MARKER\n",
+            &mut actor.history,
+            &mut partial,
+            &mut stripper,
+        );
+        for i in 0..3_000 {
+            feed_bytes_to_history(
+                format!("filler {i}\n").as_bytes(),
+                &mut actor.history,
+                &mut partial,
+                &mut stripper,
+            );
+        }
+        assert!(
+            actor.history.len() > 3_000,
+            "the marker is still inside the retained ring"
+        );
+        let (reply, mut waiter) = oneshot::channel();
+        actor.on_watch(
+            regex::Regex::new("OLD-MARKER").expect("valid pattern"),
+            reply,
+        );
+        assert!(
+            waiter.try_recv().is_ok(),
+            "a line 3,000 lines back but still retained must satisfy the wait at registration"
+        );
+        assert!(
+            actor.matchers.is_empty(),
+            "a satisfied wait is not registered"
+        );
+    }
+
+    /// THE-3427: an observer attach (an events tail, an `attach --wait`
+    /// watcher) solicits no repaint, so it must not stamp the echo suppressor —
+    /// genuine agent output right after it is still work. An interactive
+    /// attach still does (its scrollback replay is solicited).
+    #[tokio::test]
+    async fn observer_attach_does_not_suppress_busy_detection() {
+        fn busy_after_attach(kind: AttachKind) -> bool {
+            let BuiltActor { mut actor, .. } =
+                build_actor_cfg("cat", None, "claude", Config::default());
+            // Past the spawn grace, so output can read as busy at all.
+            actor.activity = SessionActivity::new(unix_now_secs() - 3_600.0);
+            let _reply = actor
+                .on_attach("watcher".into(), kind, 24, 80, false)
+                .expect("attach succeeds");
+            let now = unix_now_secs();
+            actor.activity.note_output(now);
+            actor.activity.observe(
+                Observation {
+                    now,
+                    agent: Agentness::Present,
+                    cpu_busy: false,
+                },
+                &actor.cfg.activity,
+            );
+            actor.activity.ever_busy()
+        }
+        assert!(
+            busy_after_attach(AttachKind::Observer),
+            "output after an observer attach is agent work"
+        );
+        assert!(
+            !busy_after_attach(AttachKind::Interactive),
+            "output after an interactive attach is the solicited replay"
+        );
+    }
+
+    /// THE-3427: two raises in quick succession spawn two blocking writes that
+    /// may run out of order. The superseded raise must not replace the newer
+    /// audit row, while an answered (lowered) hand still records its ask.
+    #[test]
+    fn a_superseded_raise_does_not_replace_the_newer_audit_row() {
+        use std::sync::atomic::AtomicU64;
+        use thegn_core::store::NotificationStore;
+        let write = |body: &str, stamp: u64| AttentionWrite {
+            session: "s1".into(),
+            worktree: "/wt/a".into(),
+            title: String::new(),
+            body: body.into(),
+            message: body.into(),
+            inbox_row: true,
+            gen_at_raise: stamp,
+            raise_seq: stamp,
+        };
+        let messages = |db: &thegn_core::db::Db| {
+            db.get_all_notifications(usize::MAX)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.message)
+                .collect::<Vec<_>>()
+        };
+
+        let db = thegn_core::db::Db::open_memory().expect("in-memory db");
+        let attention_gen = AtomicU64::new(2);
+        let raise_seq = AtomicU64::new(2);
+        // The later raise's task wins the race to the lock...
+        persist_attention(&db, &write("second", 2), &attention_gen, &raise_seq);
+        // ...and the earlier one runs after it.
+        persist_attention(&db, &write("first", 1), &attention_gen, &raise_seq);
+        assert_eq!(
+            messages(&db),
+            vec!["second".to_string()],
+            "the inbox keeps the newer ask"
+        );
+
+        // A hand answered before its task ran (the generation moved on, the
+        // raise sequence did not) still leaves its audit row.
+        let db = thegn_core::db::Db::open_memory().expect("in-memory db");
+        let attention_gen = AtomicU64::new(2);
+        let raise_seq = AtomicU64::new(1);
+        persist_attention(&db, &write("answered", 1), &attention_gen, &raise_seq);
+        assert_eq!(messages(&db), vec!["answered".to_string()]);
+    }
+
+    /// THE-3427: a subscriber whose channel is full when the session dies
+    /// still receives `SessionExit` before its stream ends, so it can tell an
+    /// exit from a lost connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lagged_subscriber_still_receives_the_exit_frame() {
+        let BuiltActor {
+            mut actor, harness, ..
+        } = build_actor_cfg("cat", Some(2), "sh", Config::default());
+        let mut r = actor
+            .on_attach("slow".into(), AttachKind::Interactive, 24, 80, false)
+            .expect("attach succeeds");
+        for payload in [b"first\n".as_slice(), b"second\n".as_slice()] {
+            actor.on_output(payload);
+        }
+        assert_eq!(
+            actor.subs[0].tx.capacity(),
+            EXIT_CHANNEL_RESERVE,
+            "the payload queue is full while one terminal slot remains"
+        );
+        actor.deliver_exit_to_subscribers(&EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(7),
+        });
+        let mut last = None;
+        while let Some(frame) = r.frames.recv().await {
+            last = Some(frame);
+        }
+        assert!(
+            matches!(last, Some(EventFrame::SessionExit { ref session, code: Some(7) }) if session == "s1"),
+            "the lagged subscriber's last frame is the exit, got {last:?}"
+        );
+        drop(harness);
     }
 
     /// `OSC 9` is the agent saying "I need you" — the one signal that
