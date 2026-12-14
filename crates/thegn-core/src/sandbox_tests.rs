@@ -665,6 +665,87 @@ fn spec(backend: Backend) -> SandboxSpec {
 }
 
 #[test]
+fn mount_drift_cleanup_refuses_launch_for_each_fake_engine_outcome() {
+    use crate::sandbox::{
+        RemovalConfirmation, mount_drift_cleanup_error, remove_and_confirm_with,
+    };
+
+    let cases = [
+        (
+            "removed",
+            Some(true),
+            Some(false),
+            RemovalConfirmation::Removed,
+            "container 'thegn-repo-feat' was removed",
+        ),
+        (
+            "remove-failed",
+            Some(false),
+            None,
+            RemovalConfirmation::RemoveFailed,
+            "removal of container 'thegn-repo-feat' failed",
+        ),
+        (
+            "remove-timeout",
+            None,
+            None,
+            RemovalConfirmation::Unconfirmed,
+            "removal of container 'thegn-repo-feat' could not be confirmed",
+        ),
+        (
+            "still-present",
+            Some(true),
+            Some(true),
+            RemovalConfirmation::StillPresent,
+            "container 'thegn-repo-feat' is still present",
+        ),
+    ];
+
+    for (case, remove_result, inspect_result, expected, message) in cases {
+        let mut inspected = false;
+        let outcome = remove_and_confirm_with(
+            || remove_result,
+            || {
+                inspected = true;
+                inspect_result
+            },
+        );
+        assert_eq!(outcome, expected, "case {case}");
+        assert_eq!(inspected, remove_result == Some(true), "case {case}");
+
+        let refusal = mount_drift_cleanup_error(
+            "thegn-repo-feat",
+            "mount identity changed",
+            outcome,
+        );
+        assert!(refusal.contains("launch was refused"), "case {case}: {refusal}");
+        assert!(refusal.contains(message), "case {case}: {refusal}");
+    }
+}
+
+#[test]
+fn missing_container_confirmation_requires_a_backend_engine_response() {
+    use crate::sandbox::{Backend, inspect_reports_missing_container};
+
+    assert!(inspect_reports_missing_container(
+        Backend::Docker,
+        "Error: No such object: abc123"
+    ));
+    assert!(inspect_reports_missing_container(
+        Backend::Podman,
+        "Error: no such container abc123"
+    ));
+    assert!(!inspect_reports_missing_container(
+        Backend::Docker,
+        "kubectl exec: container not found"
+    ));
+    assert!(!inspect_reports_missing_container(
+        Backend::Docker,
+        "ssh: connection refused: no such object: abc123"
+    ));
+}
+
+#[test]
 fn memory_limit_on_macos_local_host_warns_not_refuses() {
     // Backend::None is the existing local host path; this tree has no distinct
     // Seatbelt backend yet. The unavailable availability cap is advisory.

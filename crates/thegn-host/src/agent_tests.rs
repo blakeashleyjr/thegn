@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn mount_drift_refusal_is_terminal_for_auto_backend_fallback() {
+    let drift = anyhow::Error::new(thegn_core::sandbox::Refusal {
+        class: thegn_core::sandbox::RefusalClass::MountDrift,
+        backend: "docker".into(),
+        path: Some("/worktree/src".into()),
+        message: "sandbox mount drift after create".into(),
+    });
+    let other = anyhow::Error::new(thegn_core::sandbox::Refusal {
+        class: thegn_core::sandbox::RefusalClass::ContainerOwner,
+        backend: "docker".into(),
+        path: None,
+        message: "container owner mismatch".into(),
+    });
+
+    assert!(is_mount_drift_refusal(&drift));
+    assert!(!is_mount_drift_refusal(&other));
+}
+
+#[test]
 fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
     let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)
         .expect("an SSH launch without its local client must halt");

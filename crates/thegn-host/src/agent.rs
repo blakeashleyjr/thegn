@@ -25,6 +25,14 @@ use thegn_core::{bundle, devenv, repo, sandbox};
 use thegn_svc::projection::ProjectionBackend;
 use thegn_svc::vpn::VpnProvider;
 
+fn is_mount_drift_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<thegn_core::sandbox::Refusal>()
+            .is_some_and(|refusal| refusal.class == thegn_core::sandbox::RefusalClass::MountDrift)
+    })
+}
+
 /// The literal shell sentinel — distinct from any configured agent/tool name.
 const SHELL: &str = "shell";
 
@@ -1402,6 +1410,13 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                     });
                 }
                 Err(e) => {
+                    // A post-create mount drift refusal means an unapproved
+                    // container may still be running. Do not treat it as an
+                    // ordinary candidate failure and launch through another
+                    // backend.
+                    if is_mount_drift_refusal(&e) {
+                        anyhow::bail!("{e:#} for {worktree}");
+                    }
                     if let Some(refusal) =
                         e.downcast_ref::<thegn_core::sandbox_compose::ComposeBindRefusal>()
                     {
