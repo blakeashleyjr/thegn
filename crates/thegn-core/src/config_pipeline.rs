@@ -128,6 +128,10 @@ pub struct PipelineStage {
     /// Empty = the supervisor may advance into this stage as soon as its parent
     /// row is closed.
     pub requires: Vec<String>,
+    /// Stage-level failover trigger override. Setting this replaces the role
+    /// trigger list, including explicit opt-in to `timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_triggers: Option<Vec<crate::config::AgentFailoverTrigger>>,
 }
 
 /// A precondition a stage transition must satisfy before the supervisor may
@@ -213,11 +217,23 @@ impl Default for PipelineStage {
             permissions: Vec::new(),
             validate: Vec::new(),
             requires: Vec::new(),
+            failover_triggers: None,
         }
     }
 }
 
 impl PipelineStage {
+    /// Resolve configured stage triggers over a role's defaults. An explicit
+    /// empty list disables switching for this stage.
+    pub fn effective_failover_triggers(
+        &self,
+        role: &crate::config::AgentFailoverConfig,
+    ) -> Vec<crate::config::AgentFailoverTrigger> {
+        self.failover_triggers
+            .clone()
+            .unwrap_or_else(|| role.triggers.clone())
+    }
+
     /// This stage's parsed requirements, dropping anything unrecognised.
     /// Callers that must *report* a bad value run [`Requirement::parse`] over
     /// the raw strings instead: validation names the typo, execution ignores it
@@ -986,6 +1002,8 @@ mod tests {
     fn named(name: &str) -> NamedCommand {
         NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.to_string(),
             command: format!("{name} --run"),
             hints: Vec::new(),
@@ -1023,7 +1041,7 @@ mod tests {
         }
     }
 
-    const TASK_PROMPT: &str = "Complete the configured task.";
+       const TASK_PROMPT: &str = "Complete the configured task.";
 
     #[test]
     fn defaults_are_one_worker_and_an_hour_parked() {

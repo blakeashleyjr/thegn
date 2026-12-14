@@ -1370,6 +1370,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1408,6 +1410,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1611,6 +1615,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1644,6 +1650,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],

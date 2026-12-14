@@ -147,6 +147,9 @@ fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<
     entry.provider = Some(backend.harness.clone());
     entry.harness = Some(backend.harness.clone());
     entry.model = backend.model.clone();
+    if backend.params.effort.is_some() {
+        entry.params = backend.params.clone();
+    }
     entry.env.extend(backend.env.clone());
     if let Some(account) = backend
         .account
@@ -947,6 +950,8 @@ mod tests {
     fn named(name: &str, command: &str) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: name.into(),
@@ -1203,6 +1208,8 @@ mod tests {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "worker".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -1433,12 +1440,19 @@ mod tests {
             drawer_cwd: None,
             hints: Vec::new(),
             backends: vec![thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "codex-pro".into(),
                 harness: "codex".into(),
                 model: Some("gpt-6-luna".into()),
                 env: Default::default(),
                 account: Some("/tmp/codex-home".into()),
             }],
+            failover: Default::default(),
+            params: Default::default(),
         });
         let cfg = config_with_backend(&cfg, "pipeline-coder", "codex-pro").expect("backend");
         let role = cfg
@@ -1460,6 +1474,8 @@ mod tests {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -1492,6 +1508,8 @@ mod tests {
             let mut c = cfg();
             c.agents.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 drawer_scope: Default::default(),
                 drawer_cwd: Default::default(),
                 name: "worker".into(),
@@ -1579,6 +1597,8 @@ mod tests {
         env.insert("THEGN_TEST_FORK_AGENT_ENV".into(), "fresh-context".into());
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -2335,6 +2355,8 @@ mod tests {
         c.sandbox.enabled = false;
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             provider: Some("codex".into()),
             ..named("worker", "codex")
         });

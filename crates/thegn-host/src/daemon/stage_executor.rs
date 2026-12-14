@@ -1264,7 +1264,7 @@ mod tests {
         }
     }
 
-    fn staged(enabled: bool, stages: Vec<PipelineStage>) -> Config {
+       fn staged(enabled: bool, stages: Vec<PipelineStage>) -> Config {
         let mut cfg = Config::default();
         cfg.pipeline.supervisor.enabled = enabled;
         cfg.pipeline.stages = stages;

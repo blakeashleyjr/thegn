@@ -382,6 +382,8 @@ mod tests {
     fn tool(name: &str, command: &str, scope: Option<DrawerScope>) -> NamedCommand {
         NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: Vec::new(),

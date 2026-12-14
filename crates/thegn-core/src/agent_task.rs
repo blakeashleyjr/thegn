@@ -817,6 +817,8 @@ pub struct EffectiveAgent {
     pub harness: String,
     /// The model to append via the harness's model flag, if any.
     pub model: Option<String>,
+    /// Backend launch parameters resolved for this invocation.
+    pub params: crate::config::AgentBackendParams,
     /// The env overlay, values still in their `env:`/`file:` form.
     pub env: BTreeMap<String, String>,
     /// The tool allow-list granted to this launch through the harness's
@@ -831,7 +833,11 @@ impl EffectiveAgent {
     /// The command to launch interactively: the entry's command plus the model
     /// flag when a model is set, plus the command-scoped permission grant.
     pub fn interactive_command(&self) -> Result<String, String> {
-        let cmd = with_model(&self.command, &self.harness, self.model.as_deref())?;
+        let cmd = with_effort(
+            &with_model(&self.command, &self.harness, self.model.as_deref())?,
+            &self.harness,
+            self.params.effort,
+        )?;
         Ok(format!("{cmd}{}", self.permission_args()?))
     }
 
@@ -840,11 +846,11 @@ impl EffectiveAgent {
     /// model flag and the command-scoped permission grant. Substitute with
     /// [`substitute_command`].
     pub fn headless_template(&self) -> Result<String, String> {
-        let cmd = with_model(
+        let cmd = with_effort(&with_model(
             &headless_command(&self.harness, &self.command),
             &self.harness,
             self.model.as_deref(),
-        )?;
+        )?, &self.harness, self.params.effort)?;
         // The grant is literal text in a template: escape its braces (a JSON
         // object) so substitution renders it verbatim instead of reading a
         // placeholder out of it.
@@ -928,6 +934,30 @@ pub fn with_model(command: &str, harness: &str, model: Option<&str>) -> Result<S
     ))
 }
 
+/// Append a common effort setting through the harness's native CLI form.
+/// Unsupported levels and harnesses fail clearly instead of silently changing
+/// the requested launch policy.
+pub fn with_effort(
+    command: &str,
+    harness: &str,
+    effort: Option<crate::config::AgentEffort>,
+) -> Result<String, String> {
+    let Some(effort) = effort else {
+        return Ok(command.to_string());
+    };
+    let value = effort.as_str();
+    let suffix = match harness {
+        "codex" => format!("-c model_reasoning_effort={}", util::sh_quote(value)),
+        "pi" => format!("--thinking {}", util::sh_quote(value)),
+        _ => {
+            return Err(format!(
+                "harness {harness:?} does not support effort {value:?}"
+            ));
+        }
+    };
+    Ok(format!("{command} {suffix}"))
+}
+
 /// Render `allow` for `harness` as a shell-quoted command-line suffix (see
 /// [`EffectiveAgent::permission_args`]). Empty `allow` ⇒ `""`.
 pub fn permission_suffix(harness: &str, allow: &[String]) -> Result<String, String> {
@@ -989,6 +1019,7 @@ pub fn effective_agent_with(
             command: entry.command.clone(),
             harness: provider_id(entry),
             model: entry.model.clone().filter(|m| !m.trim().is_empty()),
+            params: entry.params.clone(),
             env: entry.env.clone(),
             permissions: entry.permissions.clone(),
             route_via_proxy: entry.route_via_proxy,
@@ -1052,6 +1083,7 @@ pub fn effective_agent_with(
     // Fail here, not at spawn: a model the harness cannot take is a config
     // error the caller should see before a session exists.
     with_model(&eff.command, &eff.harness, eff.model.as_deref())?;
+    with_effort(&eff.command, &eff.harness, eff.params.effort)?;
     if !launch_permissions.is_empty() {
         permission_suffix(&eff.harness, &eff.permissions)?;
     }
@@ -1286,6 +1318,8 @@ mod tests {
     fn entry(name: &str, command: &str) -> crate::config::NamedCommand {
         crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: Vec::new(),
@@ -1333,6 +1367,22 @@ mod tests {
         assert!(err.contains("no model flag"), "{err}");
         let err = with_model("frobnicate", "frobnicate", Some("x")).unwrap_err();
         assert!(err.contains("frobnicate"), "{err}");
+    }
+
+    #[test]
+    fn effort_uses_native_codex_and_pi_flags_and_refuses_unsupported_values() {
+        assert_eq!(
+            with_effort("codex exec", "codex", Some(crate::config::AgentEffort::High))
+                .unwrap(),
+            "codex exec -c model_reasoning_effort=high"
+        );
+        assert_eq!(
+            with_effort("pi -p", "pi", Some(crate::config::AgentEffort::Medium)).unwrap(),
+            "pi -p --thinking medium"
+        );
+        assert!(with_effort("claude -p", "claude", Some(crate::config::AgentEffort::High))
+            .unwrap_err()
+            .contains("claude"));
     }
 
     #[test]
@@ -2264,6 +2314,8 @@ mod tests {
                 .iter()
                 .map(|(name, command, provider)| crate::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: (*name).to_string(),
                     command: (*command).to_string(),
                     hints: Vec::new(),
@@ -2350,6 +2402,8 @@ mod tests {
         let mut cfg = cfg_with_agents(&[]);
         cfg.tools = vec![crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "codex".into(),
             command: "codex".into(),
             hints: Vec::new(),
@@ -2385,6 +2439,8 @@ mod tests {
         Config {
             agents: vec![crate::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: name.to_string(),
                 command: command.to_string(),
                 hints: Vec::new(),
@@ -2566,6 +2622,11 @@ mod tests {
         let mut cfg = cfg_with_agents(&[("worker", "claude", None)]);
         cfg.agents[0].backends = vec![
             crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "pi".into(),
                 harness: "pi".into(),
                 model: Some("provider/model".into()),
@@ -2573,6 +2634,11 @@ mod tests {
                 account: Some("/accounts/pi".into()),
             },
             crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "pi".into(),
                 harness: "unknown".into(),
                 model: Some("x".into()),

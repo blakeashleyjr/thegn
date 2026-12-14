@@ -200,6 +200,8 @@ mod tests {
         let cfg = Config {
             agents: vec![NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "codex".into(),
                 command: "codex".into(),
                 hints: Vec::new(),

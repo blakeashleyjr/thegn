@@ -693,6 +693,8 @@ mod tests {
                 Field::value(keys::SANDBOX_BACKEND, "Backend", "podman", Source::Global).warned(),
             ],
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             overrides: Vec::new(),
             notes: Vec::new(),
         };
@@ -730,6 +732,8 @@ mod tests {
             settings_scope: "workspace".into(),
             settings: Vec::new(),
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             overrides: Vec::new(),
             notes: Vec::new(),
         };
@@ -766,6 +770,8 @@ mod tests {
             settings_scope: String::new(),
             settings: Vec::new(),
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             overrides: Vec::new(),
             notes: Vec::new(),
         };

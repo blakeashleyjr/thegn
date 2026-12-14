@@ -2364,10 +2364,11 @@ mod tests {
         // terminal panel default; explicit visibility is persisted per cwd.
         // 116 → 118 (THE-2820): `[client.scope]` Scope and
         // `[client.consent]` ClientConsent — per-host surface placement and
-        // per-capability consent policy.
+        // per-capability consent policy. 118 → 124 (THE-2834-S1): agent backend
+        // effort, headroom, cost, failover trigger, cooldown, and recovery enums.
         assert_eq!(
             defs.len(),
-            118,
+            124,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

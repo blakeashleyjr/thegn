@@ -251,6 +251,8 @@ mod tests {
     fn named(name: &str) -> NamedCommand {
         NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.to_string(),
             command: format!("{name} --run"),
             hints: Vec::new(),

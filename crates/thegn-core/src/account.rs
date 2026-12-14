@@ -886,6 +886,8 @@ mod tests {
     fn agent(name: &str, command: &str, provider: Option<&str>) -> NamedCommand {
         NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: vec![],

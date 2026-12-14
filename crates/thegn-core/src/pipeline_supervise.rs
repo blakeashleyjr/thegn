@@ -732,7 +732,7 @@ mod tests {
         }
     }
 
-    /// A two-stage chart: `code` validates and hands to `review`, which
+       /// A two-stage chart: `code` validates and hands to `review`, which
     /// requires an approval of `code`'s output. `review` is terminal.
     fn chart() -> Pipeline {
         let mut code = stage("code", Some("review"));

@@ -405,6 +405,8 @@ mod tests {
         let cfg = thegn_core::config::Config {
             agents: vec![thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "helper".into(),
                 command: "/opt/bin/my-helper --acp".into(),
                 hints: Vec::new(),

@@ -1386,10 +1386,27 @@ command = "claude"
 # A role may offer ordered harness/account/model alternatives. `agent run`
 # selects the first one with known usage headroom; `--backend <name>` pins one.
 # Credentials stay in each harness home (the account path is only a selector).
+# A backend may also set params.effort, headroom (require | unknown_ok | ignore),
+# timeout_secs, cost_class (subscription | metered), and allow_metered. Metered
+# entries require their own allow_metered = true before they can be selected.
+# The role's [agents.failover] policy defaults to disabled, with quota,
+# rate_limit, auth_expired, and model_unavailable triggers. `timeout` is opt-in.
+# Stage-level `failover_triggers` replaces this list when set.
+# [agents.failover]
+# enabled = true
+# triggers = ["quota", "rate_limit", "auth_expired", "model_unavailable"]
+# max_switches = 1
+# cooldown = "provider_reset"
+# cooldown_secs = 300
+# recover = "after_cooldown"
+# carry_context = false
+# signatures = true
 # [[agents.backends]]
 # name = "pi-local"
 # harness = "pi"
 # model = "opencode-go/sonnet"
+# headroom = "unknown_ok"   # default for untracked harness usage
+# params = { effort = "high" }
 # env = { PI_CODING_AGENT_DIR = "~/.pi" }
 # account = "~/.pi"
 # [[agents.backends]]
