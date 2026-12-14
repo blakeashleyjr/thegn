@@ -244,7 +244,27 @@ fn empty_tail() -> TailResult {
 /// The caller retains the `Workspace` lease through this return. A `Poisoned`
 /// result means a descendant may still be using the worktree and the caller
 /// must quarantine the lease rather than clean it up or reuse it.
-pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
+pub(super) fn run(command: Command, timeout: Duration) -> CaptureResult {
+    run_with_group_observer(command, timeout, |group| {
+        #[cfg(target_os = "linux")]
+        {
+            group.gate_group_is_drained()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            group.is_empty()
+        }
+    })
+}
+
+fn run_with_group_observer<F>(
+    mut command: Command,
+    timeout: Duration,
+    group_is_drained: F,
+) -> CaptureResult
+where
+    F: Fn(&crate::platform::GroupHandle) -> bool,
+{
     let deadline = if timeout.is_zero() {
         None
     } else {
@@ -338,7 +358,8 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
     }
     let reader_failed = out_ready.as_ref().is_some_and(|result| result.is_err())
         || err_ready.as_ref().is_some_and(|result| result.is_err());
-    if timed_out || cancelled || reader_failed || wait_error.is_some() {
+    let force_killed = timed_out || cancelled || reader_failed || wait_error.is_some();
+    if force_killed {
         group.terminate();
         // Keep the direct child unreaped during the grace window. That pins
         // its identity while we may still force-kill its process group.
@@ -456,9 +477,13 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
             };
         }
     };
+    let settle_deadline = force_killed.then(|| Instant::now() + TERM_GRACE);
     let mut group_deadline_expired = false;
-    while !group.is_empty() {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+    while !group_is_drained(&group) {
+        if settle_deadline
+            .or(deadline)
+            .is_some_and(|end| Instant::now() >= end)
+        {
             group_deadline_expired = true;
             break;
         }
@@ -715,14 +740,45 @@ mod tests {
 
     #[test]
     fn timeout_with_killed_orphan_zombie_is_still_timeout() {
-        let output = run(
-            shell!("trap '' TERM; (trap '' TERM; exec sleep 30) & wait"),
-            Duration::from_millis(120),
-        );
+        let command = shell!("trap '' TERM; (trap '' TERM; exec sleep 30) & wait");
+        let output = run_with_group_observer(command, Duration::from_millis(120), |_| true);
         assert!(
             matches!(output, CaptureResult::Timeout { .. }),
             "force-killed orphan zombies must not quarantine the workspace: {output:?}"
         );
+    }
+
+    #[test]
+    fn cancelled_gate_with_zombie_only_observation_is_cancelled() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let signal_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            signal.store(true, Ordering::Release);
+        });
+        let probe = Arc::clone(&cancelled);
+        let _scope = crate::fold_cancel::scope(move || probe.load(Ordering::Acquire));
+        let output = run_with_group_observer(shell!("exec sleep 30"), Duration::ZERO, |_| true);
+        assert!(
+            matches!(output, CaptureResult::Cancelled { .. }),
+            "zombie-only group after cancellation must not quarantine: {output:?}"
+        );
+        signal_thread.join().expect("cancellation signal thread");
+    }
+
+    #[test]
+    fn force_killed_group_still_active_after_settle_is_poisoned() {
+        let started = Instant::now();
+        let output = run_with_group_observer(
+            shell!("trap '' TERM; while :; do :; done"),
+            Duration::from_millis(120),
+            |_| false,
+        );
+        assert!(
+            matches!(output, CaptureResult::Poisoned { .. }),
+            "an active group after the settle window must quarantine: {output:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
