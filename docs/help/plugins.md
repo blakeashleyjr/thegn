@@ -140,10 +140,14 @@ state and views alone would exceed the limit. A new event is refused if it
 cannot fit alongside state and views, otherwise older events are evicted as
 needed. The 256-event queue also drops the oldest 64 events when full.
 
-Resident plugin messages use a bounded queue of 1024 per plugin and 8192 total.
-Repeated `update` and `invalidate` notifications for one surface, and `state.set`
-for one key, coalesce to the latest value. At the limit, notifications are
-dropped; requests get a `rate_limited` reply with `host plugin queue full`.
+Resident plugin messages use a bounded queue of 1024 messages and 8 MiB per
+plugin, and 8192 messages and 32 MiB total. Repeated `update` and `invalidate`
+notifications for one surface, and `state.set` for one key, coalesce to the
+latest value. At any of these limits, notifications are dropped; requests get a
+`rate_limited` reply with `host plugin queue full`. Pending replies for
+consecutive request ids share one entry; only a plugin with more than 1024
+separate runs of non-consecutive ids still waiting for a reply loses further
+requests without a reply.
 Saturation logs one `thegn::plugin` warning per plugin per flush. Exit is never
 dropped.
 
