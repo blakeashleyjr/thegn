@@ -109,27 +109,6 @@ fn actual_capture_contributes_unshadowed_host_and_preserves_declarative_winner()
 }
 
 #[test]
-fn checked_composition_refuses_config_and_db_authority_conflicts() {
-    let saved = ssh("saved@machine.example", 22);
-    let db = store_with(&saved);
-    let snapshot = db.host_defs_checked().unwrap();
-    let mut declared = config();
-    declared.host.insert(
-        NAME.into(),
-        HostConfig {
-            reach: HostReach::Local,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        compose_host_definitions_checked(&declared, &snapshot).unwrap_err(),
-        HostCompositionError::AuthorityConflict(NAME.into())
-    );
-    assert_eq!(declared.host[NAME].reach, HostReach::Local);
-    assert!(!declared.env.contains_key(NAME));
-}
-
-#[test]
 fn explicit_environment_and_undefined_host_fallback_keep_existing_semantics() {
     let db = store_with(&ssh("persisted@unused.invalid", 2202));
     let mut declared = config();

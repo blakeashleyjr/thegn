@@ -152,7 +152,7 @@ pub(crate) fn add_host_from_input(
     let target = parts.next().ok_or("empty input")?;
     let iroh_user = parts.next();
     let (name, hc) = thegn_core::host_config::parse_host_target(target, iroh_user)?;
-    let reserved_aliases = cfg.host.keys().cloned().collect();
+    let cfg_has_name = cfg.host.contains_key(&name);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
@@ -163,7 +163,7 @@ pub(crate) fn add_host_from_input(
         crate::run::run_pending_db::HostAddRequest {
             name,
             hc,
-            reserved_aliases,
+            cfg_has_name,
             then,
             now,
         },
@@ -177,7 +177,7 @@ pub(crate) fn store_host_def(
     db: &thegn_core::db::Db,
     derived: &str,
     hc: &thegn_core::host_config::HostConfig,
-    reserved_aliases: &[String],
+    cfg_has_name: bool,
     now: i64,
 ) -> Result<(String, Vec<(String, thegn_core::host_config::HostConfig)>), String> {
     use thegn_core::host_config::default_host_alias;
@@ -187,7 +187,7 @@ pub(crate) fn store_host_def(
         .host_defs()
         .map_err(|error| format!("state db: {error}"))?;
     let alias = default_host_alias(derived, hc, &defs, &|name| {
-        reserved_aliases.iter().any(|reserved| reserved == name)
+        name == derived && cfg_has_name && !defs.iter().any(|(stored, _)| stored == name)
     })?;
     db.put_host_def(&alias, hc, now)
         .map_err(|error| error.to_string())?;

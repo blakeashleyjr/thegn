@@ -5,7 +5,7 @@ use crate::store::HostStore;
 
 fn schema_fixture(conn: &Connection) {
     conn.execute_batch(
-        "CREATE TABLE hosts(host_id TEXT PRIMARY KEY, name TEXT, config_json TEXT, authority_json TEXT, authority_digest TEXT);",
+        "CREATE TABLE hosts(host_id TEXT PRIMARY KEY, name TEXT, config_json TEXT);",
     )
     .unwrap();
     conn.pragma_update(None, "user_version", crate::db::SCHEMA_VERSION)
@@ -19,19 +19,9 @@ fn fixture() -> Connection {
 }
 
 fn put(conn: &Connection, id: &str, name: &str, json: Option<&str>) {
-    let config = json.and_then(|raw| serde_json::from_str::<HostConfig>(raw).ok());
-    let authority = config
-        .as_ref()
-        .map(crate::host_config::CanonicalHostAuthority::from_config);
-    let authority_json = authority
-        .as_ref()
-        .and_then(|value| serde_json::to_string(value).ok());
-    let authority_digest = authority
-        .as_ref()
-        .map(crate::host_config::CanonicalHostAuthority::digest);
     conn.execute(
-        "INSERT INTO hosts(host_id,name,config_json,authority_json,authority_digest) VALUES(?1,?2,?3,?4,?5)",
-        rusqlite::params![id, name, json, authority_json, authority_digest],
+        "INSERT INTO hosts(host_id,name,config_json) VALUES(?1,?2,?3)",
+        rusqlite::params![id, name, json],
     )
     .unwrap();
 }

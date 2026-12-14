@@ -87,7 +87,7 @@ fn schema(conn: &Connection, allow_newer: bool) -> Result<i64, Error> {
         .query([MAX_HOST_SCHEMA_COLUMNS as i64 + 1])
         .map_err(sql_error)?;
     let mut names = BTreeSet::new();
-    let mut required = [false; 5];
+    let mut required = [false; 3];
     while let Some(column) = columns.next().map_err(sql_error)? {
         if names.len() >= MAX_HOST_SCHEMA_COLUMNS {
             return Err(Error::InvalidSchema);
@@ -105,8 +105,6 @@ fn schema(conn: &Connection, allow_newer: bool) -> Result<i64, Error> {
             "host_id" => Some(0),
             "name" => Some(1),
             "config_json" => Some(2),
-            "authority_json" => Some(3),
-            "authority_digest" => Some(4),
             _ => None,
         };
         if let Some(index) = required_index {
@@ -116,7 +114,7 @@ fn schema(conn: &Connection, allow_newer: bool) -> Result<i64, Error> {
             required[index] = true;
         }
     }
-    if required != [true; 5] || names.len() as i64 != ncol {
+    if required != [true; 3] || names.len() as i64 != ncol {
         return Err(Error::InvalidSchema);
     }
     Ok(version)
@@ -134,7 +132,6 @@ fn read_with_snapshot_hook(
     let version = schema(&transaction, allow_newer)?;
     after_schema()?;
     let mut copied = Vec::new();
-    let mut manifests = Vec::new();
     let mut names = BTreeSet::new();
     let mut bytes = 0;
     {
@@ -144,9 +141,7 @@ fn read_with_snapshot_hook(
             "SELECT config_json IS NULL, typeof(name), typeof(config_json),
                     length(CAST(name AS BLOB)), length(CAST(config_json AS BLOB)),
                     CASE WHEN typeof(name) = 'text' AND length(CAST(name AS BLOB)) <= ?1 THEN name END,
-                    CASE WHEN typeof(config_json) = 'text' AND length(CAST(config_json AS BLOB)) <= ?2 THEN config_json END,
-                    CASE WHEN typeof(authority_json) = 'text' AND length(CAST(authority_json AS BLOB)) <= ?2 THEN authority_json END,
-                    CASE WHEN typeof(authority_digest) = 'text' AND length(CAST(authority_digest AS BLOB)) <= 128 THEN authority_digest END
+                    CASE WHEN typeof(config_json) = 'text' AND length(CAST(config_json AS BLOB)) <= ?2 THEN config_json END
              FROM main.hosts LIMIT ?3"
         ).map_err(sql_error)?;
         let mut rows = statement
@@ -177,58 +172,22 @@ fn read_with_snapshot_hook(
             let name_len = usize::try_from(name_len).map_err(|_| Error::Bounds)?;
             let json_len = usize::try_from(json_len).map_err(|_| Error::Bounds)?;
             bytes = add_bytes(bytes, name_len, json_len)?;
-            let authority = row
-                .get::<_, Option<String>>(7)
-                .map_err(sql_error)?
-                .unwrap_or_default();
-            let digest = row
-                .get::<_, Option<String>>(8)
-                .map_err(sql_error)?
-                .unwrap_or_default();
-            bytes = add_bytes(bytes, authority.len(), digest.len())?;
             let name = text(row, 5, MAX_HOST_NAME_BYTES)?;
             let json = text(row, 6, MAX_HOST_DEFINITION_BYTES)?;
             if name.len() != name_len || json.len() != json_len {
                 return Err(Error::Bounds);
             }
             validate_name(name)?;
-            if crate::host_config::validate_host_alias(name).is_err() {
-                return Err(Error::InvalidName);
-            }
             if !names.insert(name.to_owned()) {
                 return Err(Error::DuplicateName);
             }
-            manifests.push((name.to_owned(), authority, digest));
             copied.push((name.to_owned(), json.to_owned()));
         }
     }
     transaction.commit().map_err(sql_error)?;
     // Decode captured bytes after closing the read transaction, not while
     // holding a database read lock. Later writers cannot change these bytes.
-    let snapshot = HostDefinitionsSnapshot::from_captured_rows(version, copied)?;
-    for (name, authority_json, authority_digest) in manifests {
-        let Some((_, config)) = snapshot
-            .definitions()
-            .iter()
-            .find(|(stored, _)| stored == &name)
-        else {
-            return Err(Error::InvalidDefinition);
-        };
-        let expected = crate::host_config::CanonicalHostAuthority::from_config(config);
-        if authority_json.is_empty()
-            || authority_digest.len() != 64
-            || !authority_digest.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(Error::InvalidDefinition);
-        }
-        let stored =
-            serde_json::from_str::<crate::host_config::CanonicalHostAuthority>(&authority_json)
-                .map_err(|_| Error::InvalidDefinition)?;
-        if stored != expected || authority_digest != expected.digest() {
-            return Err(Error::InvalidDefinition);
-        }
-    }
-    Ok(snapshot)
+    HostDefinitionsSnapshot::from_captured_rows(version, copied)
 }
 
 #[cfg(test)]
