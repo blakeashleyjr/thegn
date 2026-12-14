@@ -7788,9 +7788,10 @@ async fn event_loop<T: Terminal>(
     // its layout + starts its pins.
     let mut pending_template: std::collections::HashMap<u64, thegn_core::config::WorktreeTemplate> =
         std::collections::HashMap::new();
-    // Branch-from-issue: `(creation generation, issue_id)`. When the matching
-    // `CreateEvent::Done` arrives, the new worktree is linked to this issue.
-    let mut pending_issue_link: Option<(u64, String)> = None;
+    // Branch-from-issue: creation generation → issue ID. Concurrent headless
+    // presets each retain their own link until their matching terminal event.
+    let mut pending_issue_link: std::collections::HashMap<u64, String> =
+        std::collections::HashMap::new();
     let mut create_gen: u64 = 0;
     // Top-level app tabs (chat/agent) hosted as tiles above the worktree
     // IDE. A tile's ChangeHook posts its slot index here and pulses the waker,
@@ -14734,6 +14735,10 @@ async fn event_loop<T: Terminal>(
                 } => {
                     let error = crate::provision_recover::sanitize_detail(&error);
                     discard_pending_folder(&mut pending_folder, generation);
+                    crate::handlers::tracker::discard_pending_issue_link(
+                        &mut pending_issue_link,
+                        generation,
+                    );
                     // Worker cleaned up + exited; surface it, drop only THIS
                     // creation's tab. Keep a pre-submit error visible in its form.
                     if crate::handlers::creating::on_failed(

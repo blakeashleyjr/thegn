@@ -74,3 +74,22 @@ blocker connection is complete.
   page cannot be read
 - **THEN** the provider returns an error instead of presenting the issue as
   unblocked
+
+### Requirement: Tracker issue actions preserve their issue identity
+
+Branch-from-issue actions SHALL retain the issue link for each concurrent
+worktree creation and SHALL use the hydrated workspace root without running git
+on the event loop. Kaneo label removal SHALL reject an empty label name before
+calling the provider.
+
+#### Scenario: Concurrent issue branches retain both links
+
+- **WHEN** branch-from-issue starts worktree creations for two issues before
+  either creation finishes
+- **THEN** each successful worktree is linked to its own issue
+- **AND** a failed creation discards only its own pending link
+
+#### Scenario: Empty Kaneo label removal is rejected
+
+- **WHEN** the label action receives `-` or `- `
+- **THEN** it reports that the label is empty without calling the provider

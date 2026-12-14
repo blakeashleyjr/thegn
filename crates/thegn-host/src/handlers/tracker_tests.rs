@@ -516,6 +516,63 @@ fn branch_root_refuses_non_issue_rows() {
 }
 
 #[test]
+fn kaneo_label_input_rejects_empty_detach_names() {
+    assert_eq!(parse_kaneo_label_input("-"), Err("label is empty"));
+    assert_eq!(parse_kaneo_label_input("- "), Err("label is empty"));
+    assert_eq!(parse_kaneo_label_input("  "), Err("label is empty"));
+}
+
+#[test]
+fn kaneo_label_input_preserves_attach_and_detach_intent() {
+    assert_eq!(
+        parse_kaneo_label_input("urgent"),
+        Ok((false, "urgent".into()))
+    );
+    assert_eq!(
+        parse_kaneo_label_input("- urgent "),
+        Ok((true, "urgent".into()))
+    );
+}
+
+#[test]
+fn branch_from_issue_uses_the_hydrated_session_root_without_git_lookup() {
+    let session = crate::session::Session {
+        id: "/repo/main".into(),
+        ..Default::default()
+    };
+    assert_eq!(active_repo_root(&session), Some(PathBuf::from("/repo/main")));
+
+    let legacy = crate::session::Session {
+        id: "default".into(),
+        ..Default::default()
+    };
+    assert_eq!(active_repo_root(&legacy), None);
+}
+
+#[test]
+fn pending_issue_links_are_isolated_by_creation_generation() {
+    let mut pending = std::collections::HashMap::from([
+        (11, "issue-a".to_string()),
+        (12, "issue-b".to_string()),
+    ]);
+
+    assert_eq!(
+        take_pending_issue_link(&mut pending, 11),
+        Some("issue-a".into())
+    );
+    assert_eq!(pending.get(&12).map(String::as_str), Some("issue-b"));
+    discard_pending_issue_link(&mut pending, 12);
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn agent_dispatch_failures_are_alert_notifications() {
+    let (message, priority) = dispatch_failure_alert("agent dispatch: failed".into());
+    assert_eq!(message, "agent dispatch: failed");
+    assert_eq!(priority, thegn_core::notification::Priority::Alert);
+}
+
+#[test]
 fn move_on_merge_routes_a_linked_issue_to_its_stored_account() {
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let router = recording_router(&["work", "home"], &calls);
