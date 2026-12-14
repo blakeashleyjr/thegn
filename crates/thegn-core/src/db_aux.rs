@@ -1744,8 +1744,10 @@ impl WorktreeAuxStore for Db {
         retry: crate::merge_sweep::CleanupRetry,
     ) -> Result<bool> {
         use crate::merge_sweep::CleanupHold;
+        let missing_identity_repair = row.result_oid.as_deref().is_none_or(str::is_empty)
+            && matches!(retry.class_id.as_deref(), Some("identity" | "database"));
         if row.status != "landed"
-            || row.result_oid.as_deref().is_none_or(str::is_empty)
+            || (row.result_oid.as_deref().is_none_or(str::is_empty) && !missing_identity_repair)
             || CleanupHold::from_detail(row.error_detail.as_deref()).is_some()
         {
             return Ok(false);
