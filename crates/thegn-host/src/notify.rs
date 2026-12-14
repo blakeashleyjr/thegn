@@ -450,7 +450,7 @@ pub fn record(
     message: &str,
     worktree: &str,
 ) -> (RouteDecision, Option<i64>) {
-    record_with_facts(
+    record_with_facts_and_persistence(
         db,
         state,
         kind,
@@ -458,6 +458,29 @@ pub fn record(
         message,
         worktree,
         crate::automation_events::EventFacts::default(),
+        false,
+    )
+}
+
+/// Record a notification whose retry state depends on a durable inbox row.
+/// Rules that deliberately select transient channels only still emit normally.
+pub(crate) fn record_inbox_required(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) -> (RouteDecision, Option<i64>) {
+    record_with_facts_and_persistence(
+        db,
+        state,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        crate::automation_events::EventFacts::default(),
+        true,
     )
 }
 
@@ -481,6 +504,19 @@ pub(crate) fn record_with_facts(
     worktree: &str,
     facts: crate::automation_events::EventFacts,
 ) -> (RouteDecision, Option<i64>) {
+    record_with_facts_and_persistence(db, state, kind, source_ref, message, worktree, facts, false)
+}
+
+fn record_with_facts_and_persistence(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: crate::automation_events::EventFacts,
+    require_inbox: bool,
+) -> (RouteDecision, Option<i64>) {
     // Burst suppression for repeat failure alerts: a crash-respawning pane on
     // a flaky remote fires an identical process_failed every few seconds; one
     // per window is signal, the rest are inbox noise.
@@ -503,7 +539,9 @@ pub(crate) fn record_with_facts(
         tracing::debug!(target: "thegn::notify", %error, "notification cache write failed");
         None
     });
-    emit_channels(state, &decision, kind, source_ref, message, worktree);
+    if !require_inbox || !decision.record || id.is_some() {
+        emit_channels(state, &decision, kind, source_ref, message, worktree);
+    }
     (decision, id)
 }
 

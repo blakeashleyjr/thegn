@@ -29,13 +29,13 @@
 //!    connectivity holder says offline.
 //!
 //! Everything runs on the `sched` background lane, never the event loop. The
-//! fetch is non-interactive by construction (`GIT_TERMINAL_PROMPT=0`, ssh
-//! `BatchMode`/`ConnectTimeout`, http low-speed abort), so a repo needing
-//! credentials fails fast instead of wedging a pool thread on a prompt.
+//! fetch bounds its lifetime and disables Git's terminal prompts. Batch ssh
+//! options apply unless the local user's `GIT_SSH` selection takes precedence;
+//! http low-speed abort also stops stalled transfers.
 //!
 //! **The badge is the only default surface.** A fetch that moves refs refreshes
-//! the affected rows ([`refresh_badges`]) and repaints — nothing pops, nothing
-//! chimes. The inbox notice in [`notify_behind`] is strictly opt-in behind
+//! the affected rows (`refresh_badges`) and repaints — nothing pops, nothing
+//! chimes. The inbox notice in `notify_behind` is strictly opt-in behind
 //! `[git] auto_fetch_notify`, on the view that an interrupting notification for
 //! a routine upstream commit is noise; the number next to the down arrow is
 //! what the user asked to be kept current.
@@ -270,6 +270,10 @@ fn release(repo: &str, now: i64, ok: bool, interval_secs: u64) {
     }
 }
 
+fn release_fetch_result(repo: &str, now: i64, interval_secs: u64, result: &Result<(), String>) {
+    release(repo, now, result.is_ok(), interval_secs);
+}
+
 /// The repo key for a worktree, cached forever after the first resolve.
 /// `None` when the path isn't a git worktree.
 ///
@@ -347,6 +351,16 @@ fn remote_for(loc: &GitLoc) -> Result<Option<String>, thegn_core::git_run::GitTe
 /// seconds instead of parking a background-lane thread indefinitely. Returns
 /// `Ok(())` or the first stderr line.
 fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
+    run_fetch_with_timeout(loc, remote, FETCH_DEADLINE)
+}
+
+const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
+fn run_fetch_with_timeout(
+    loc: &GitLoc,
+    remote: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
     let mut args: Vec<&str> = Vec::with_capacity(6);
     if batch_ssh_override(loc) {
         args.extend(["-c", BATCH_SSH_COMMAND]);
@@ -364,12 +378,57 @@ fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
     );
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
     thegn_core::util::note_core_git_spawn_at_site();
-    #[expect(clippy::disallowed_methods)]
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let (mut child, group) = crate::platform::spawn_grouped(&mut cmd).map_err(|e| e.to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git fetch stderr pipe was unavailable".to_string())?;
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        stderr.take(1024 * 1024).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                group.terminate();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                group.kill();
+                child.wait().map_err(|e| e.to_string())?;
+                stderr_reader
+                    .join()
+                    .map_err(|_| "git fetch stderr reader panicked".to_string())?
+                    .map_err(|e| e.to_string())?;
+                return Err(format!("git fetch timed out after {}s", timeout.as_secs()));
+            }
+            Err(error) => {
+                group.kill();
+                child.wait().map_err(|wait_error| {
+                    format!("{error}; child reap failed: {wait_error}")
+                })?;
+                stderr_reader
+                    .join()
+                    .map_err(|_| "git fetch stderr reader panicked".to_string())?
+                    .map_err(|read_error| format!("{error}; stderr read failed: {read_error}"))?;
+                return Err(error.to_string());
+            }
+        }
+    };
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "git fetch stderr reader panicked".to_string())?
+        .map_err(|e| e.to_string())?;
+    if status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = String::from_utf8_lossy(&stderr);
     Err(err
         .lines()
         .map(str::trim)
@@ -498,22 +557,38 @@ fn match_session_checkouts(
         session_worktrees.iter().map(|w| (canon(w), w)).collect();
     let loc_path = loc_path.map(|p| std::path::PathBuf::from(p.trim_end_matches('/')));
     let mut seen = std::collections::HashSet::new();
-    listed
+    let mut origin_found = false;
+    let mut matches: Vec<_> = listed
         .into_iter()
         .filter_map(|(path, branch)| {
+            // Resolve the off-host checkout identity first. Its reported path
+            // may also be a real host path belonging to an unrelated row.
+            if loc_path.as_deref().is_some_and(|loc| {
+                std::path::Path::new(path.trim_end_matches('/')) == loc
+            }) {
+                origin_found = true;
+                return seen
+                    .insert(host_worktree.to_string())
+                    .then(|| (host_worktree.to_string(), branch));
+            }
+            // Other off-host rows cannot safely be mapped to host worktrees:
+            // their paths belong to the provider/remote environment.
+            if loc_path.is_some() {
+                return None;
+            }
             let wt = match session.get(&canon(&path)) {
                 Some(wt) => (*wt).clone(),
-                None if loc_path
-                    .as_deref()
-                    .is_some_and(|loc| std::path::Path::new(path.trim_end_matches('/')) == loc) =>
-                {
-                    host_worktree.to_string()
-                }
                 None => return None,
             };
             seen.insert(wt.clone()).then_some((wt, branch))
         })
-        .collect()
+        .collect();
+    if loc_path.is_some() && !origin_found {
+        // A missing exact match can mean Git resolved a configured symlink to
+        // its physical path. Evict the origin row so hydration refreshes it.
+        matches.push((host_worktree.to_string(), None));
+    }
+    matches
 }
 
 /// The default, always-on half of a successful fetch: make the **badge** honest.
@@ -623,7 +698,8 @@ fn notify_behind(
             return;
         };
         let msg = behind_message(branch, upstream, behind);
-        let (decision, id) = crate::notify::record(db, notify, KIND_UPSTREAM, upstream, &msg, wt);
+        let (decision, id) =
+            crate::notify::record_inbox_required(db, notify, KIND_UPSTREAM, upstream, &msg, wt);
         if decision.record && id.is_none() {
             // The inbox write failed: leave the count unrecorded so the next
             // round announces it again.
@@ -746,12 +822,11 @@ fn poll_one(
         Err(error) => (Err(error.to_string()), FetchOutcome::NotRun),
     };
     let (result, outcome) = result;
-    let ok = result.is_ok();
-    release(
+    release_fetch_result(
         &repo,
         thegn_core::util::now(),
-        ok,
         cfg.auto_fetch_interval_secs,
+        &result,
     );
     match result {
         Ok(()) => {
@@ -1368,6 +1443,9 @@ mod tests {
 
     #[test]
     fn provider_checkout_maps_back_to_the_host_worktree() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let fixture = tempfile::tempdir().unwrap();
         let inner = fixture.path().join("workspace");
         std::fs::create_dir_all(&inner).unwrap();
@@ -1399,25 +1477,54 @@ mod tests {
         );
         // A local loc never maps by loc path: only session paths match.
         assert!(match_session_checkouts(listed, None, "/host/wt", &session).is_empty());
-        // A remote path that equals the host path matches once, not twice.
-        let same = vec![("/srv/wt".to_string(), Some("main".to_string()))];
-        let session = vec!["/srv/wt".to_string()];
+        // A collision with another registered host worktree belongs to the
+        // provider origin, never to the unrelated host row.
+        let collision = vec![("/workspace".to_string(), Some("main".to_string()))];
         assert_eq!(
-            match_session_checkouts(same, Some("/srv/wt"), "/srv/wt", &session),
-            vec![("/srv/wt".to_string(), Some("main".to_string()))]
+            match_session_checkouts(
+                collision,
+                Some("/workspace"),
+                "/host/provider-wt",
+                &["/workspace".to_string(), "/host/provider-wt".to_string()]
+            ),
+            vec![("/host/provider-wt".to_string(), Some("main".to_string()))]
+        );
+        // Git may report the physical path behind a configured symlink. If
+        // it cannot identify the origin, invalidate that origin row.
+        assert_eq!(
+            match_session_checkouts(
+                vec![("/physical/workspace".to_string(), Some("main".to_string()))],
+                Some("/workspace"),
+                "/host/provider-wt",
+                &["/workspace".to_string(), "/host/provider-wt".to_string()]
+            ),
+            vec![("/host/provider-wt".to_string(), None)]
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn behind_notice_is_not_consumed_until_it_is_recorded() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        use thegn_core::config::NotificationRule;
+        use thegn_core::store::NotificationStore;
+
         let state = crate::testenv::IsolatedState::new();
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (toast_tx, mut toast_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut notification_config = thegn_core::config::Config::default().notifications;
+        notification_config.rules.push(NotificationRule {
+            kind: Some(KIND_UPSTREAM.into()),
+            route: Some(vec!["inbox".into(), "toast".into()]),
+            ..Default::default()
+        });
         let notify = crate::notify::NotifyState::new(
-            thegn_core::config::Config::default().notifications,
+            notification_config,
             String::new(),
-            waker,
+            waker.clone(),
         );
+        notify.set_toast_tx(toast_tx.clone());
         let wt = format!("/test/notify-behind-{}", std::process::id());
         let checkouts = vec![(wt.clone(), Some("main".to_string()))];
         let branches = vec![thegn_core::gitrefs::BranchInfo {
@@ -1433,20 +1540,73 @@ mod tests {
         }];
         let key = (wt.clone(), "main".to_string());
 
-        // A directory where the DB file belongs makes the open fail.
         let db_path = state.state_home().join("thegn/thegn.db");
         std::fs::create_dir_all(&db_path).unwrap();
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(lock().notified.get(&key), None);
+        assert!(toast_rx.try_recv().is_err());
+        std::fs::remove_dir_all(&db_path).unwrap();
+
+        let db = thegn_core::db::Db::open().unwrap();
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_behind_notice BEFORE INSERT ON notifications \
+                 WHEN NEW.kind = 'upstream_behind' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            )
+            .unwrap();
+        drop(connection);
         notify_behind(&checkouts, &branches, &notify);
         assert_eq!(
             lock().notified.get(&key),
             None,
-            "an unrecorded notice must stay pending"
+            "an inbox INSERT failure must stay pending"
         );
+        assert!(toast_rx.try_recv().is_err(), "failed persistence cannot emit a toast");
+        assert!(db.get_all_notifications(10).unwrap().is_empty());
 
-        // Once the DB opens, the same divergence is announced and consumed.
-        std::fs::remove_dir_all(&db_path).unwrap();
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_behind_notice;")
+            .unwrap();
         notify_behind(&checkouts, &branches, &notify);
         assert_eq!(lock().notified.get(&key), Some(&3));
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
+        assert!(matches!(
+            toast_rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast { .. })
+        ));
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
+        assert!(toast_rx.try_recv().is_err(), "same behind count is emitted once");
+
+        let mut transient_config = thegn_core::config::Config::default().notifications;
+        transient_config.rules.push(NotificationRule {
+            kind: Some(KIND_UPSTREAM.into()),
+            route: Some(vec!["toast".into()]),
+            ..Default::default()
+        });
+        let transient = crate::notify::NotifyState::new(
+            transient_config,
+            String::new(),
+            waker,
+        );
+        transient.set_toast_tx(toast_tx);
+        let (decision, id) = crate::notify::record_inbox_required(
+            &db,
+            &transient,
+            KIND_UPSTREAM,
+            "origin/main",
+            "main is behind",
+            &wt,
+        );
+        assert!(!decision.record);
+        assert_eq!(id, None);
+        assert!(matches!(
+            toast_rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast { .. })
+        ));
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
         lock().notified.remove(&key);
     }
 
@@ -1483,36 +1643,6 @@ mod tests {
         assert!(batch_ssh_override(&loc));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn background_fetch_runs_the_git_ssh_program() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let repo = fixture.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        git(
-            &repo,
-            &["remote", "add", "origin", "ssh://build-host-1/srv/repo.git"],
-        );
-        let marker = fixture.path().join("wrapper-ran");
-        let wrapper = fixture.path().join("ssh-wrapper");
-        std::fs::write(
-            &wrapper,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let wrapper = wrapper.to_string_lossy().into_owned();
-        let _env = crate::testenv::EnvVarGuard::set_and_unset(
-            &[("GIT_SSH", &wrapper), ("GIT_CONFIG_GLOBAL", "/dev/null")],
-            &["GIT_SSH_COMMAND"],
-        );
-
-        assert!(run_fetch(&GitLoc::Local(repo), "origin").is_err());
-        assert!(marker.exists(), "the fetch must use the GIT_SSH program");
-    }
-
     #[test]
     fn claim_is_exclusive_and_release_arms_backoff() {
         let repo = format!("/tmp/remote-poll-test-{}/.git", std::process::id());
@@ -1530,4 +1660,7 @@ mod tests {
         assert!(claim(&repo, 1_500, 60));
         release(&repo, 1_500, true, 300);
     }
+
+    #[path = "platform/remote_poll_tests.rs"]
+    mod platform_remote_poll_tests;
 }

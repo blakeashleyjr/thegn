@@ -1500,7 +1500,10 @@ mod remote_session_reaper_tests {
         let arguments = std::fs::read_to_string(log).unwrap();
         assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
         assert!(arguments.contains("/srv/work/feature"), "{arguments}");
-        assert!(arguments.contains("(dtach|mosh-server)"), "{arguments}");
+        assert!(
+            arguments.contains("THEGN_REAP_WORKTREE='/srv/work/feature' awk "),
+            "{arguments}"
+        );
         assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
         assert!(
             arguments.contains(".cache/thegn/dtach/*) rel="),
@@ -1540,11 +1543,9 @@ mod remote_session_reaper_tests {
         for path in ["/srv/work/alpha", "/srv/work/beta"] {
             assert!(arguments.contains(path), "{arguments}");
         }
-        assert_eq!(
-            arguments.matches("(dtach|mosh-server)").count(),
-            2,
-            "{arguments}"
-        );
+        assert_eq!(arguments.matches(" awk ").count(), 2, "{arguments}");
+        assert!(arguments.contains("THEGN_REAP_WORKTREE='/srv/work/alpha'"));
+        assert!(arguments.contains("THEGN_REAP_WORKTREE='/srv/work/beta'"));
         assert_eq!(arguments.matches("rm -f --").count(), 4, "{arguments}");
     }
 

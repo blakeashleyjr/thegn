@@ -8,7 +8,7 @@ use thegn_core::remote::SshTarget;
 fn reap_script(remote_path: &str) -> String {
     let quote = thegn_core::util::sh_quote;
     format!(
-        "tmpdir=$(mktemp -d \"${{TMPDIR:-/tmp}}/thegn-reap.XXXXXX\") || exit\ntrap 'rm -rf -- \"$tmpdir\"' EXIT\nps -ww -axo pid=,ppid=,command= > \"$tmpdir/processes\" 2>/dev/null || exit\n{REAP_WORKTREE_VAR}={} awk {} \"$tmpdir/processes\" > \"$tmpdir/matches\" || exit\nwhile read -r pid socket; do\n  kill -TERM \"$pid\" 2>/dev/null || :\n  case \"$socket\" in\n    \"$HOME\"/.cache/thegn/dtach/*) rel=\"${{socket#\"$HOME\"/.cache/thegn/dtach/}}\"; case \"$rel\" in ''|*/*|.|..) continue ;; esac; rm -f -- \"$socket\" ;;\n    \"${{XDG_RUNTIME_DIR:-/nonexistent}}\"/thegn/dtach/*) rel=\"${{socket#\"${{XDG_RUNTIME_DIR:-/nonexistent}}\"/thegn/dtach/}}\"; case \"$rel\" in ''|*/*|.|..) continue ;; esac; rm -f -- \"$socket\" ;;\nesac\ndone < \"$tmpdir/matches\"",
+        "tmpdir=$(mktemp -d \"${{TMPDIR:-/tmp}}/thegn-reap.XXXXXX\") || exit\ntrap 'rm -rf -- \"$tmpdir\"' EXIT\nif [ -r /proc/self/cmdline ]; then\n  ps -ww -axo pid=,ppid= > \"$tmpdir/pids\" 2>/dev/null || exit\n  while read -r pid parent; do\n    if [ -r \"/proc/$pid/cmdline\" ]; then printf '%s %s ' \"$pid\" \"$parent\"; tr '\\000' ' ' < \"/proc/$pid/cmdline\"; printf '\\n'; fi\n  done < \"$tmpdir/pids\" > \"$tmpdir/processes\"\nelse\n  ps -ww -axo pid=,ppid=,command= > \"$tmpdir/processes\" 2>/dev/null || exit\nfi\n{REAP_WORKTREE_VAR}={} awk {} \"$tmpdir/processes\" > \"$tmpdir/matches\" || exit\nwhile read -r pid socket; do\n  kill -TERM \"$pid\" 2>/dev/null || :\n  case \"$socket\" in\n    \"$HOME\"/.cache/thegn/dtach/*) rel=\"${{socket#\"$HOME\"/.cache/thegn/dtach/}}\"; case \"$rel\" in ''|*/*|.|..) continue ;; esac; rm -f -- \"$socket\" ;;\n    \"${{XDG_RUNTIME_DIR:-/nonexistent}}\"/thegn/dtach/*) rel=\"${{socket#\"${{XDG_RUNTIME_DIR:-/nonexistent}}\"/thegn/dtach/}}\"; case \"$rel\" in ''|*/*|.|..) continue ;; esac; rm -f -- \"$socket\" ;;\nesac\ndone < \"$tmpdir/matches\"",
         quote(remote_path),
         quote(REAP_AWK),
     )
@@ -19,12 +19,11 @@ fn reap_script(remote_path: &str) -> String {
 /// would never match; `ENVIRON` passes it through verbatim.
 const REAP_WORKTREE_VAR: &str = "THEGN_REAP_WORKTREE";
 
-/// Reads `ps -ww -axo pid=,ppid=,command=` and prints `pid socket` for every
-/// dtach/mosh-server ancestor of a process whose command line names the
-/// worktree. The command text is cut from the original line (never rebuilt
-/// from fields), so runs of whitespace in a path survive, and an ancestor is a
-/// session master only when its program (argv[0] basename) is dtach or
-/// mosh-server, not when its arguments merely mention one.
+/// Reads process ids from `ps` and, where procfs exists, literal argument bytes
+/// from `/proc/<pid>/cmdline`; other Unix hosts use `ps` command text. It prints
+/// `pid socket` for each dtach/mosh-server ancestor of a process whose command
+/// line names the worktree. The command text is cut from the original line,
+/// never rebuilt from fields, and a master is selected by argv[0]'s basename.
 const REAP_AWK: &str = r#"
       BEGIN { worktree=ENVIRON["THEGN_REAP_WORKTREE"] }
       { pid=$1; parent=$2; line=$0
@@ -107,7 +106,10 @@ mod tests {
         assert!(script.contains("rm -f -- \"$socket\""), "{script}");
         assert!(script.contains("sprintf(\"%c\", 39)"), "{script}");
         assert!(
-            script.contains("ps -ww -axo pid=,ppid=,command= >") && script.contains("|| exit"),
+            script.contains("ps -ww -axo pid=,ppid=,command= >")
+                && script.contains("/proc/$pid/cmdline")
+                && script.contains("tr '\\000' ' '")
+                && script.contains("|| exit"),
             "{script}"
         );
         assert!(script.contains("*/*|.|.."), "{script}");

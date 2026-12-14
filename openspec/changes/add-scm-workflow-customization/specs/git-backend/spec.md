@@ -31,6 +31,28 @@ continue unchanged; mutating operations are warned about, not blocked.
 - **THEN** the background fetch skips that repo, and setting
   `auto_fetch_colocated = true` restores it
 
+### Requirement: Background fetch respects the selected local ssh program
+
+Local background fetches MUST preserve a non-empty `GIT_SSH` program when
+neither `GIT_SSH_COMMAND` nor `core.sshCommand` selects the ssh program.
+Background fetches MUST terminate within their internal deadline,
+including when the selected `GIT_SSH` program stalls, so the repo's in-flight
+claim is released through the normal failure path.
+
+#### Scenario: GIT_SSH is the selected local program
+
+- **WHEN** local `[git] auto_fetch` runs with `GIT_SSH` set and neither
+  `GIT_SSH_COMMAND` nor `core.sshCommand` configured
+- **THEN** the fetch uses the selected `GIT_SSH` program and enforces its
+  process deadline
+
+#### Scenario: A selected ssh program stalls
+
+- **WHEN** the selected local `GIT_SSH` program does not exit before the
+  background fetch deadline
+- **THEN** the fetch process group is terminated, the fetch reports failure,
+  and the repo's in-flight claim is released
+
 ### Requirement: Git workflow keys resolve per workspace
 
 thegn SHALL support a `[workspace.<slug>.git]` overlay in the trusted user
