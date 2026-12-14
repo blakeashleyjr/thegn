@@ -21,6 +21,20 @@
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serialize tests that read or write sidebar state through `db_task`'s
+/// process-global writer. The writer's DB connection and queued jobs outlive a
+/// test's isolated state root, so the environment lock alone does not protect
+/// the complete persist/read-back sequence.
+#[cfg(test)]
+static SIDEBAR_WRITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn sidebar_writer_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    SIDEBAR_WRITER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// RAII guard that serializes on [`ENV_LOCK`], sets one or more process env
 /// vars, and restores their previous values (or unsets them) when dropped.
 ///

@@ -429,6 +429,7 @@ mod tests {
     #[test]
     fn persist_does_not_block_on_a_held_write_lock() {
         let state = crate::testenv::IsolatedState::new();
+        let _writer = crate::testenv::sidebar_writer_test_guard();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
         let db_path = state.state_home().join("thegn/thegn.db");
@@ -451,6 +452,7 @@ mod tests {
     #[test]
     fn persist_then_unpersist_keeps_order() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = crate::testenv::sidebar_writer_test_guard();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -484,6 +486,7 @@ mod tests {
     #[test]
     fn other_open_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = crate::testenv::sidebar_writer_test_guard();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -526,6 +529,7 @@ mod tests {
     #[test]
     fn more_open_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = crate::testenv::sidebar_writer_test_guard();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -565,6 +569,7 @@ mod tests {
     #[test]
     fn finished_cleared_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = crate::testenv::sidebar_writer_test_guard();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -627,6 +632,7 @@ mod tests {
     #[test]
     fn batch_open_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = crate::testenv::sidebar_writer_test_guard();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 

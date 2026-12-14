@@ -606,6 +606,9 @@ The `home` row SHALL remain anchored at the head of its workspace's loose run: i
 is never a drag source, and its slot is never a destination. A worktree drag
 SHALL NOT cross workspaces.
 
+The insertion rule SHALL stay within the row-content columns when the list
+overflows, leaving the scrollbar gutter visible throughout the drag.
+
 A drop SHALL name its destination by a stable row identity rather than a resolved
 index, and SHALL be abandoned when that row has vanished or moved to another run
 mid-drag, rather than landing the item at a guessed slot.
@@ -735,6 +738,12 @@ The menu and the keyboard MUST dispatch through the same outcome path.
 - **WHEN** the user opens a worktree row's menu
 - **THEN** entries like "Rename…" and "Move to folder…" display their key
   chips (`r`, `f`) and "Delete worktree files… (branch kept)" renders as danger
+
+#### Scenario: Sidebar hint and menu columns use terminal display width
+
+- **WHEN** a navigation chord or menu shortcut contains a wide Unicode glyph
+- **THEN** the hint labels stay aligned and the menu shortcut remains
+  right-aligned by terminal display columns
 
 #### Scenario: Folder rows have folder actions
 

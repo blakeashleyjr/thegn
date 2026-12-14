@@ -2059,6 +2059,7 @@ fn sidebar_sync_mirrors_mode_for_the_masthead_hidden_chip() {
 #[test]
 fn sidebar_e_toggles_wide_expand_and_persists() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _writer = crate::testenv::sidebar_writer_test_guard();
     // Persisting the flag opens the global DB; redirect it to a temp dir.
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
@@ -2109,6 +2110,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
 fn sidebar_i_cycles_row_detail_and_persists() {
     use thegn_core::config::FocusDetail;
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _writer = crate::testenv::sidebar_writer_test_guard();
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
@@ -2164,6 +2166,7 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     // — the sidebar rendered unpinned. Pins now live in the global
     // SIDEBAR_SCOPE: they reload regardless of the active workspace.
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _writer = crate::testenv::sidebar_writer_test_guard();
     let state_home = std::env::temp_dir().join(format!("tg-host-wspin-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
