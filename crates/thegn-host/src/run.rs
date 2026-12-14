@@ -8397,6 +8397,29 @@ async fn event_loop<T: Terminal>(
             )
         };
     }
+    // Pane navigation follows the normal tiled center even when fullscreen
+    // chrome has expanded that center across the window. Keep zone zooms, but
+    // leave the active tab's fullscreen state out of the navigation geometry.
+    macro_rules! navigation_center {
+        () => {
+            crate::handlers::pane_zoom::compute_chrome(
+                cols,
+                rows,
+                want_sidebar,
+                want_panel,
+                panel_forced,
+                panel_width,
+                sidebar_cols,
+                zoom,
+                &supervisor,
+                drawer_rows,
+                drawer_full,
+                zoom_keep_masthead,
+                zoom_keep_statusbar,
+            )
+            .center
+        };
+    }
     let mut chrome = recompute_chrome!();
     sb.rebuild(&mut model, &session);
     // Loop-owned perf tally (wakes, renders, per-source drains, render latency).
@@ -28832,7 +28855,7 @@ async fn event_loop<T: Terminal>(
                             // Grown or tiled, moves follow the tiled geometry.
                             let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                 session.active_tab(),
-                                chrome.center,
+                                navigation_center!(),
                             );
                             action = match resolve_nav(in_center, dir, &pane_layout, cur_focused) {
                                 NavMove::Focus(Move::Left) => Action::FocusLeft,
@@ -31310,7 +31333,7 @@ async fn event_loop<T: Terminal>(
                                     // tiled geometry.
                                     let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                         session.active_tab(),
-                                        chrome.center,
+                                        navigation_center!(),
                                     );
                                     let ctx = crate::focus::RouteCtx {
                                         sidebar_visible: want_sidebar && chrome.sidebar.is_some(),

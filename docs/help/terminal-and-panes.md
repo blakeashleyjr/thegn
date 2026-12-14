@@ -154,9 +154,11 @@ chrome too, keeping only the bars `[ui] fullscreen_keep_masthead` /
 - While zoomed the tab is drawn as a **stack**: the focused pane expanded, and
   every other pane collapsed to a one-row title bar above or below it, in
   order. The statusbar shows `MAX` / `ZOOM`.
-- **Click a collapsed bar** to expand that pane. `Alt-↑/↓` and `Ctrl-↑/↓` walk
-  the stack bar by bar, and past either end they carry on as usual (worktree
-  switch / bars). `←/→` keep following the split.
+- **Click a collapsed bar** to expand that pane. Arrow-key focus follows the
+  tiled split layout at every zoom level, so each direction reaches the same
+  pane it would in the unzoomed tab. Collapsed members of a real stack remain
+  reachable at their title-bar positions. At an edge, navigation carries on as
+  usual (worktree switch / bars).
 - Zoom is **per tab**: each worktree tab remembers its own zoom and pane. Leave
   a zoomed worktree and come back, and the same pane is still zoomed. Other
   worktrees keep their own layout. Moving focus to the sidebar or panel from a
