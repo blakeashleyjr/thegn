@@ -5,7 +5,7 @@ use std::time::Duration;
 use thegn_core::config::PushKind;
 use thegn_core::config_push::PushSinkConfig;
 use thegn_core::notification::Priority;
-use thegn_core::notification_render::{MarkdownFlavor, RenderedNotification, truncate_chars};
+use thegn_core::notification_render::{MarkdownFlavor, RenderedNotification, truncate_escaped};
 use thegn_core::seam::{Availability, BoxFuture, ProbeReport};
 
 use super::{
@@ -24,7 +24,12 @@ pub const DISCORD_EMBED_TITLE_LIMIT: usize = 256;
 /// by visible Unicode scalar values, including the marker.
 pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
     serde_json::json!({
-        "content": truncate_chars(&notification.message, DISCORD_MESSAGE_LIMIT, "…"),
+        "content": truncate_escaped(
+        &notification.message,
+        DISCORD_MESSAGE_LIMIT,
+        "…",
+        MarkdownFlavor::Discord,
+    ),
         // Notification text can originate from issue/forge content. Incoming
         // webhooks parse @everyone/@here and user/role mentions by default;
         // outbound alerts must never turn untrusted text into a broadcast.
@@ -218,5 +223,20 @@ mod tests {
             Err(error) => error,
         };
         assert!(!error.to_string().contains("not a URL"));
+    }
+
+    #[test]
+    fn payload_truncation_does_not_escape_the_marker() {
+        // Regression: a cut after the `\\` of `\\*` left a lone backslash
+        // that escaped the `…` marker.
+        let message = format!("{}\\*tail", "a".repeat(DISCORD_MESSAGE_LIMIT - 2));
+        let value = payload(&notification(&message));
+        let content = value["content"].as_str().unwrap();
+        assert!(content.chars().count() <= DISCORD_MESSAGE_LIMIT);
+        assert!(
+            content.ends_with("a…"),
+            "{}",
+            &content[content.len() - 10..]
+        );
     }
 }

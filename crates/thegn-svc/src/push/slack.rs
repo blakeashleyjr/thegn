@@ -5,7 +5,7 @@ use std::time::Duration;
 use thegn_core::config::PushKind;
 use thegn_core::config_push::PushSinkConfig;
 use thegn_core::notification::Priority;
-use thegn_core::notification_render::{MarkdownFlavor, RenderedNotification, truncate_chars};
+use thegn_core::notification_render::{MarkdownFlavor, RenderedNotification, truncate_escaped};
 use thegn_core::seam::{Availability, BoxFuture, ProbeReport};
 
 use super::{
@@ -23,7 +23,12 @@ pub const SLACK_TEXT_LIMIT: usize = 3_000;
 /// Build Slack's incoming-webhook envelope: text remains useful to clients
 /// that do not render blocks, while the section gives Slack mrkdwn structure.
 pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
-    let message = truncate_chars(&notification.message, SLACK_TEXT_LIMIT, "…");
+    let message = truncate_escaped(
+        &notification.message,
+        SLACK_TEXT_LIMIT,
+        "…",
+        MarkdownFlavor::Slack,
+    );
     serde_json::json!({
         "text": message,
         "blocks": [{
@@ -245,5 +250,37 @@ mod tests {
         assert_eq!(text.chars().count(), SLACK_TEXT_LIMIT);
         assert!(text.ends_with('…'));
         assert_eq!(value["text"].as_str().unwrap(), text);
+    }
+
+    #[test]
+    fn payload_truncation_does_not_split_an_entity() {
+        // Regression: the cut landed inside `&amp;`, so Slack showed `&am…`.
+        let n = RenderedNotification {
+            kind: NotificationKind::AgentFailed,
+            priority: Priority::Alert,
+            source: "s".into(),
+            worktree: "w".into(),
+            timestamp: 1,
+            title: "agent failed".into(),
+            message: format!("{}&amp;tail", "a".repeat(SLACK_TEXT_LIMIT - 3)),
+        };
+        let text = payload(&n)["text"].as_str().unwrap().to_string();
+        assert!(text.chars().count() <= SLACK_TEXT_LIMIT);
+        assert!(!text.contains('&'), "{}", &text[text.len() - 10..]);
+        assert!(text.ends_with("a…"));
+    }
+
+    #[test]
+    fn legacy_publish_body_keeps_literal_ampersand_before_truncation() {
+        let msg = PushMessage {
+            title: "long message".into(),
+            body: format!("R&D {}", "x".repeat(SLACK_TEXT_LIMIT)),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let rendered = legacy_rendered(&msg, MarkdownFlavor::Slack);
+        let text = payload(&rendered)["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("R&amp;D "), "{}", &text[..12]);
+        assert!(text.ends_with('…'));
     }
 }

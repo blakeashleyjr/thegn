@@ -343,6 +343,8 @@ pub(crate) fn legacy_rendered(msg: &PushMessage, flavor: MarkdownFlavor) -> Rend
         && matches!(flavor, MarkdownFlavor::Slack | MarkdownFlavor::Discord)
     {
         msg.title.clone()
+    } else if flavor == MarkdownFlavor::Slack {
+        thegn_core::notification_render::escape_text(&msg.body, flavor)
     } else {
         msg.body.clone()
     };

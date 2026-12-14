@@ -28,8 +28,10 @@ An "agent needs input" notification clears itself when its cause is gone: the
 agent session ends, the worktree is removed, or the pipeline lane that raised it
 finishes. On startup thegn also clears the ones left behind by sessions that are
 no longer running or by worktrees that no longer exist. Pipeline lane rows carry
-their lane, so the inbox can group them, and they count as stale after 24 hours,
-as does any informational notification.
+their lane, so the inbox can group them, and they count as stale after 24 hours.
+Other notification rows age out according to their effective priority after
+`[notifications.priority]` overrides; an Info override also ages out interactive
+agent attention.
 
 ### `agent_error_signatures`
 
@@ -99,6 +101,8 @@ pipeline batch or project into a single row with a count. `↵`/`→` expands a
 group, `←` collapses it, `x` dismisses the row or group under the cursor, `D`
 dismisses everything older than 24 hours, and `/` filters by text. Older items
 sit in a collapsed **Older (N)** group and are not counted on the chip.
+Notification staleness follows effective priority, so a promoted
+worktree-created alert remains live after 24 hours.
 
 ## Approvals
 

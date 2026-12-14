@@ -445,9 +445,12 @@ impl Window {
     }
 }
 
-/// Whether the configured DND schedule is active at `now`. No windows or no
-/// clock ⇒ inactive.
+/// Whether the configured DND schedule is active at `now`. Schedule disabled
+/// (`enabled = false`), no windows, or no clock ⇒ inactive.
 pub fn scheduled_dnd_active(dnd: &DndConfig, now: Option<NaiveDateTime>) -> bool {
+    if !dnd.enabled {
+        return false;
+    }
     let Some(now) = now else { return false };
     dnd.windows
         .iter()
@@ -1169,7 +1172,7 @@ mod tests {
         // A Friday-night window that spills into Saturday morning. The pre-end
         // (early-morning) portion is attributed to the previous day's window.
         let dnd = DndConfig {
-            enabled: false,
+            enabled: true,
             windows: vec!["fri 22:00-06:00".into()],
             allow_priority: "alert".into(),
         };
@@ -1197,7 +1200,7 @@ mod tests {
     #[test]
     fn scheduled_dnd_wraps_midnight() {
         let dnd = DndConfig {
-            enabled: false,
+            enabled: true,
             windows: vec!["22:00-08:00".into()],
             allow_priority: "alert".into(),
         };
@@ -1208,9 +1211,31 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_dnd_disabled_ignores_windows() {
+        // Regression: `enabled = false` must switch the schedule off even when
+        // windows are configured (the key used to be read by nothing).
+        let mut dnd = DndConfig {
+            enabled: false,
+            windows: vec!["00:00-24:00".into()],
+            allow_priority: "alert".into(),
+        };
+        let noon = Some(dt(2026, 6, 30, 12, 0));
+        assert!(!scheduled_dnd_active(&dnd, noon));
+        let mut cfg = base_cfg();
+        cfg.dnd = dnd.clone();
+        let c = RouteCtx {
+            now_local: noon,
+            ..Default::default()
+        };
+        assert!(decide(NotificationKind::AgentDone, "wt", "x", "/wt/app", &cfg, &c).desktop);
+        dnd.enabled = true;
+        assert!(scheduled_dnd_active(&dnd, noon));
+    }
+
+    #[test]
     fn scheduled_dnd_plain_window() {
         let dnd = DndConfig {
-            enabled: false,
+            enabled: true,
             windows: vec!["09:00-17:00".into()],
             allow_priority: "alert".into(),
         };
@@ -1244,7 +1269,7 @@ mod tests {
     fn weekday_window_only_active_on_listed_days() {
         // 2026-06-29 is a Monday; 2026-06-27 is a Saturday.
         let dnd = DndConfig {
-            enabled: false,
+            enabled: true,
             windows: vec!["sat,sun 00:00-23:59".into()],
             allow_priority: "alert".into(),
         };
