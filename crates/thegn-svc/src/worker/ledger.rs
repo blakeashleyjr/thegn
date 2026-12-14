@@ -183,16 +183,18 @@ impl WorkerLedger {
         let id = id.to_string();
         let (fresh, steps) = self
             .with(move |db| {
-                // Appending projects `state` events onto the row: log the change.
-                let before = db.cloud_worker(&id)?;
-                let fresh = db.cloud_worker_append_events(&id, &events, cursor.as_deref())?;
-                let after = db.cloud_worker(&id)?;
-                let steps = match (before, after) {
-                    (Some(before), Some(after)) if before.state != after.state => {
-                        vec![StateStep::new(&before, before.state, after.state)]
-                    }
-                    _ => Vec::new(),
-                };
+                let (fresh, transitions) = db.cloud_worker_append_events_with_transitions(
+                    &id,
+                    &events,
+                    cursor.as_deref(),
+                )?;
+                let row = db
+                    .cloud_worker(&id)?
+                    .ok_or_else(|| anyhow!("unknown cloud worker {id}"))?;
+                let steps = transitions
+                    .into_iter()
+                    .map(|(from, to)| StateStep::new(&row, from, to))
+                    .collect();
                 Ok((fresh, steps))
             })
             .await?;

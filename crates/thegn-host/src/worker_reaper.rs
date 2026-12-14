@@ -134,13 +134,6 @@ fn run_pass(envs: &[WorkerEnv], idle: u64) {
             return;
         }
     };
-    let registered = match registered_worktrees(&db) {
-        Ok(registered) => registered,
-        Err(error) => {
-            tracing::warn!(target: "thegn::worker", %error, "worker reaper skipped: worktree registry unreadable; nothing archived");
-            return;
-        }
-    };
     let ledger = WorkerLedger::new(db);
     for env in envs {
         let Some(runtime) = runtime_for(env, ledger.clone()) else {
@@ -148,7 +141,9 @@ fn run_pass(envs: &[WorkerEnv], idle: u64) {
         };
         let now = thegn_core::util::now_ms();
         let result = crate::agent::block_on_provider(|| async {
+            let registered = ledger.read(|db| registered_worktrees(db)).await?;
             let plan = runtime.reap_plan(&registered, idle, now).await?;
+            let registered = ledger.read(|db| registered_worktrees(db)).await?;
             Ok(runtime.reap_apply(&plan, &registered, idle, now).await)
         });
         match result {
@@ -223,7 +218,11 @@ pub(crate) fn run_cli(
     } else {
         None
     };
-    let db = thegn_core::db::Db::open()?;
+    let db = if apply {
+        thegn_core::db::Db::open()?
+    } else {
+        thegn_core::db::Db::open_read_only_current()?.unwrap_or(thegn_core::db::Db::open_memory()?)
+    };
     let registered = registered_worktrees(&db)?;
     let ledger = WorkerLedger::new(db);
     let mut build = |env: &WorkerEnv, ledger| runtime_for(env, ledger);
@@ -308,12 +307,13 @@ async fn reap_envs(
             .reap_plan(registered, opts.idle, opts.now_ms)
             .await?;
         if opts.unrecorded {
-            match runtime.unrecorded().await {
-                Ok(refs) => entry.unrecorded = Some(refs.into_iter().map(|r| r.0).collect()),
-                Err(error) => {
+            match tokio::time::timeout(Duration::from_secs(30), runtime.unrecorded()).await {
+                Ok(Ok(refs)) => entry.unrecorded = Some(refs.into_iter().map(|r| r.0).collect()),
+                Ok(Err(error)) => {
                     entry.unrecorded_error =
                         Some(format!("{}: {}", error.stable_code(), error.safe_summary()));
                 }
+                Err(_) => entry.unrecorded_error = Some("timeout: provider call timed out".into()),
             }
         }
         report.envs.push(entry);
@@ -349,9 +349,11 @@ async fn reap_envs(
     }
     for (entry, runtime) in report.envs.iter_mut().zip(&runtimes) {
         if let Some(runtime) = runtime {
-            entry.outcomes = runtime
-                .reap_apply(&entry.plan, registered, opts.idle, opts.now_ms)
-                .await;
+            let registered = ledger
+                .read(|db| registered_worktrees(db))
+                .await
+                .context("worktree registry unreadable; refusing worker archives")?;
+            entry.outcomes = runtime.reap_apply(&entry.plan, &registered, opts.idle, opts.now_ms).await;
         }
     }
     Ok(report)
@@ -393,7 +395,10 @@ fn render(report: &Report) -> String {
                 out.push(format!(
                     "  unrecorded ({}; never touched): {}",
                     refs.len(),
-                    refs.join(", ")
+                    refs.iter()
+                        .map(|reference| crate::merge_sweep::safe_display(reference))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
             (None, Some(error)) => out.push(format!("  unrecorded: listing failed ({error})")),
@@ -535,7 +540,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(preview.envs[0].plan.len(), 2);
-        assert_eq!(preview.envs[0].plan[0].decision, ReapDecision::Archive);
+        assert_eq!(
+            preview.envs[0]
+                .plan
+                .iter()
+                .find(|row| row.id == idle_id)
+                .unwrap()
+                .decision,
+            ReapDecision::Archive
+        );
         assert_eq!(preview.envs[0].unrecorded.as_deref(), Some(&[][..]));
         let text = render(&preview);
         assert!(text.contains("would archive"), "{text}");

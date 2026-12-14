@@ -436,6 +436,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::voice::Action,
     },
+    /// Inspect the durable worker ledger.
+    Worker {
+        #[command(subcommand)]
+        action: cmd::worker::Action,
+    },
     /// Inspect trusted automation rules or dry-run an event fixture.
     Automations {
         #[command(subcommand)]
@@ -2061,6 +2066,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     );
     let result = match command {
         Command::Voice { action } => cmd::voice::run(&cfg, action, config_path),
+        Command::Worker { action } => cmd::worker::run(&cfg, action),
         Command::Automations { action } => cmd::automations::run(&cfg, action),
         Command::Lead { action } => cmd::lead::run(&cfg, action),
         Command::Inbox { action } => cmd::inbox::run(&cfg, action),

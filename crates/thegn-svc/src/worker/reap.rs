@@ -9,6 +9,9 @@
 //! [`WorkerRuntime::archive`] re-checks collection itself before the call.
 
 use std::collections::HashSet;
+use std::time::Duration;
+
+const REAP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 
 use serde::Serialize;
 use thegn_core::db_workers::CloudWorkerRow;
@@ -208,13 +211,22 @@ impl WorkerRuntime {
             {
                 continue;
             }
-            let result = self.archive(&row.id).await;
+            let (archived, error) = match
+                tokio::time::timeout(REAP_PROVIDER_TIMEOUT, self.archive(&row.id)).await
+            {
+                Ok(result) => {
+                    let archived = result.is_ok();
+                    let error = result
+                        .err()
+                        .map(|error| format!("{}: {}", error.stable_code(), error.safe_summary()));
+                    (archived, error)
+                }
+                Err(_) => (false, Some("timeout: provider call timed out".into())),
+            };
             out.push(ReapOutcome {
                 id: row.id.clone(),
-                archived: result.is_ok(),
-                error: result
-                    .err()
-                    .map(|error| format!("{}: {}", error.stable_code(), error.safe_summary())),
+                archived,
+                error,
             });
         }
         out

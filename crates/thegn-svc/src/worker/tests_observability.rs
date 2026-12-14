@@ -389,6 +389,7 @@ fn shared_doctor_rows_table() {
             rows: &none,
             all_rows: all,
             unrecorded: Some(Ok(0)),
+            inventory_complete: Some(true),
             workers: &case.workers,
             billing: case.billing,
         });
@@ -398,6 +399,22 @@ fn shared_doctor_rows_table() {
         assert_eq!(row_of(&rows, "allow_metered").0, case.metered, "{rows:?}");
         assert_eq!(row_of(&rows, "ledger.intents").0, DoctorLevel::Ok);
     }
+}
+
+#[test]
+fn incomplete_empty_inventory_does_not_claim_no_orphans() {
+    let rows = shared_rows(&SharedInputs {
+        rows: &[],
+        all_rows: &[],
+        unrecorded: Some(Ok(0)),
+        inventory_complete: Some(false),
+        workers: &WorkersConfig::default(),
+        billing: BillingClass::Included,
+    });
+    let (level, detail) = row_of(&rows, "ledger.orphans");
+    assert_eq!(level, DoctorLevel::Warn);
+    assert!(detail.contains("inventory incomplete"));
+    assert!(detail.contains("0 known"));
 }
 
 #[test]
@@ -581,23 +598,28 @@ async fn reap_archives_only_idle_unbound_collected_workers() {
     let registered: HashSet<String> = ["/wt/bound".to_string()].into_iter().collect();
     let later = thegn_core::util::now_ms() + 120_000;
     let plan = rt.reap_plan(&registered, 60, later).await.unwrap();
-    let decisions: Vec<ReapDecision> = plan.iter().map(|row| row.decision).collect();
+    let decisions: std::collections::HashMap<_, _> =
+        plan.iter().map(|row| (row.id.as_str(), row.decision)).collect();
+    assert_eq!(decisions[ids[0].as_str()], ReapDecision::Archive);
     assert_eq!(
-        decisions,
-        [
-            ReapDecision::Archive,
-            ReapDecision::Keep(KeepReason::BoundToWorktree),
-            ReapDecision::Keep(KeepReason::UncollectedResult),
-        ]
+        decisions[ids[1].as_str()],
+        ReapDecision::Keep(KeepReason::BoundToWorktree)
+    );
+    assert_eq!(
+        decisions[ids[2].as_str()],
+        ReapDecision::Keep(KeepReason::UncollectedResult)
     );
     let outcomes = rt.reap_apply(&plan, &registered, 60, later).await;
     assert_eq!(outcomes.len(), 1);
-    assert!(outcomes[0].archived, "{outcomes:?}");
+    let outcome = outcomes.iter().find(|outcome| outcome.id == ids[0]).unwrap();
+    assert!(outcome.archived, "{outcomes:?}");
     let rows = rt.ledger().list(None).await.unwrap();
-    assert!(rows[0].archived);
-    assert!(!rows[1].archived && !rows[2].archived);
-    assert!(fake.is_archived(rows[0].provider_ref.as_deref().unwrap()));
-    assert!(!fake.is_archived(rows[2].provider_ref.as_deref().unwrap()));
+    let rows: std::collections::HashMap<_, _> =
+        rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    assert!(rows[ids[0].as_str()].archived);
+    assert!(!rows[ids[1].as_str()].archived && !rows[ids[2].as_str()].archived);
+    assert!(fake.is_archived(rows[ids[0].as_str()].provider_ref.as_deref().unwrap()));
+    assert!(!fake.is_archived(rows[ids[2].as_str()].provider_ref.as_deref().unwrap()));
 
     // A worktree registered between plan and apply is re-checked and kept.
     let id = rt
@@ -632,4 +654,18 @@ fn status_report_is_built_from_ledger_rows() {
     assert!(!keys.iter().any(|key| key.contains("ref")), "{keys:?}");
     let back: WorkerStatusReport = serde_json::from_value(json).unwrap();
     assert_eq!(back, report);
+}
+
+#[tokio::test]
+async fn status_report_loads_unresolved_intents_from_the_ledger_only() {
+    let ledger = WorkerLedger::in_memory().unwrap();
+    ledger
+        .begin("status-intent", "w", "fake-worker", "default", "/wt/status", "abc", "i")
+        .await
+        .unwrap();
+    let report = WorkerStatusReport::load(&ledger, None).await.unwrap();
+    let json = serde_json::to_value(report).unwrap();
+    assert_eq!(json["workers"][0]["id"], "status-intent");
+    assert_eq!(json["workers"][0]["unresolved_intent"], true);
+    assert!(json["workers"][0].get("provider_ref").is_none());
 }

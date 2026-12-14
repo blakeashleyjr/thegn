@@ -711,6 +711,13 @@ impl WorkerRuntime {
     /// provider lists under their id, fail intents a **complete** listing does
     /// not contain, and report (never touch) remote workers with no row.
     pub async fn reconcile(&self) -> Result<ReconcileReport, WorkerOpError> {
+        self.reconcile_after(0).await
+    }
+
+    pub(crate) async fn reconcile_after(
+        &self,
+        retries: u32,
+    ) -> Result<ReconcileReport, WorkerOpError> {
         self.require(WorkerCaps::INVENTORY, verb::INVENTORY)?;
         // Snapshot eligible intents before inventory starts. Rows created while
         // the provider call is in flight cannot be disproven by its result.
@@ -727,7 +734,7 @@ impl WorkerRuntime {
             .call(
                 observe::NO_WORKER,
                 verb::INVENTORY,
-                0,
+                retries,
                 self.provider.inventory(),
             )
             .await

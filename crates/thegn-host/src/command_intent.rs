@@ -124,6 +124,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Lead { .. }
         | Command::Inbox { .. }
         | Command::Voice { .. }
+        | Command::Worker { .. }
         | Command::Issue { .. }
         | Command::Kaneo { .. }
         | Command::Dispatch { .. }

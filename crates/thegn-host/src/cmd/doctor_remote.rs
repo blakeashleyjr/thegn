@@ -41,8 +41,9 @@ fn remote_envs(cfg: &Config) -> Vec<(&String, EnvProviderKind)> {
         .iter()
         .map(|(name, e)| (name, EnvProviderKind::of(e.provider.provider.trim())))
         .filter(|(name, kind)| {
-            cfg.env[*name].placement == thegn_core::config::PlacementMode::Ssh
-                || matches!(kind, EnvProviderKind::Sprites | EnvProviderKind::Vercel)
+            cfg.env[*name].placement != thegn_core::config::PlacementMode::AgentOnly
+                && (cfg.env[*name].placement == thegn_core::config::PlacementMode::Ssh
+                    || matches!(kind, EnvProviderKind::Sprites | EnvProviderKind::Vercel))
         })
         .collect();
     v.sort_by(|a, b| a.0.cmp(b.0));

@@ -295,6 +295,18 @@ impl Db {
         events: &[NewWorkerEvent],
         cursor: Option<&str>,
     ) -> Result<Vec<WorkerEventRow>> {
+        self.cloud_worker_append_events_with_transitions(id, events, cursor)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Append events and return every legal state transition applied by this
+    /// transaction, in order.
+    pub fn cloud_worker_append_events_with_transitions(
+        &self,
+        id: &str,
+        events: &[NewWorkerEvent],
+        cursor: Option<&str>,
+    ) -> Result<(Vec<WorkerEventRow>, Vec<(WorkerState, WorkerState)>)> {
         self.transaction_immediate(|db| {
             let Some(initial) = db.cloud_worker(id)? else {
                 bail!("unknown cloud worker {id}");
@@ -302,6 +314,7 @@ impl Db {
             let mut projected_state = initial.state;
             let mut projected_cost = None;
             let mut fresh = Vec::new();
+            let mut transitions = Vec::new();
             for event in events {
                 let inserted = db.conn().execute(
                     "INSERT INTO cloud_worker_events
@@ -345,6 +358,7 @@ impl Db {
                                         continue;
                                     }
                                     if current.can_transition_to(candidate) {
+                                        transitions.push((current, candidate));
                                         current = candidate;
                                     }
                                 }
@@ -394,7 +408,7 @@ impl Db {
                    ORDER BY seq DESC LIMIT 1 OFFSET ?2)",
                 params![id, EVENT_RETENTION as i64],
             )?;
-            Ok(fresh)
+            Ok((fresh, transitions))
         })
     }
 

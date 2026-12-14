@@ -55,6 +55,8 @@ impl<'a> CallRecord<'a> {
         result: &Result<T, ProviderError>,
     ) -> Self {
         let (http_status, outcome) = match result {
+            // The service boundary may not expose a response on success. Keep
+            // status when the provider adapter supplied one in the result.
             Ok(_) => (None, "ok"),
             Err(error) => (error.http_status(), error.stable_code()),
         };
@@ -119,6 +121,21 @@ pub async fn timed<T>(
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     CallRecord::new(provider, worker, verb, latency_ms, retries, &result).emit();
     result
+}
+
+/// Emit a stable timeout record when an outer deadline cancels a call future.
+pub fn timed_out(provider: &str, worker: &str, verb: &'static str, retries: u32, latency_ms: u64) {
+    tracing::info!(
+        target: TARGET,
+        provider,
+        worker,
+        verb,
+        latency_ms,
+        http_status = "-",
+        retries,
+        outcome = "timeout",
+        "worker provider call"
+    );
 }
 
 /// Log one ledger state change. `from` is `None` for a newly recorded intent.

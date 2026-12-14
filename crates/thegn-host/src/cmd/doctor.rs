@@ -5559,8 +5559,17 @@ fn worker_doctor(cfg: &Config) -> Vec<WorkerDoctorEnv> {
     if envs.is_empty() {
         return Vec::new();
     }
-    let ledger = match thegn_core::db::Db::open() {
-        Ok(db) => thegn_svc::worker::WorkerLedger::new(db),
+    let ledger = match thegn_core::db::Db::open_read_only_current() {
+        Ok(Some(db)) => thegn_svc::worker::WorkerLedger::new(db),
+        Ok(None) => match thegn_core::db::Db::open_memory() {
+            Ok(db) => thegn_svc::worker::WorkerLedger::new(db),
+            Err(_) => {
+                return envs
+                    .into_iter()
+                    .map(|env| (env, Err("state database unreadable".to_string())))
+                    .collect();
+            }
+        },
         Err(_) => {
             return envs
                 .into_iter()
@@ -5568,13 +5577,35 @@ fn worker_doctor(cfg: &Config) -> Vec<WorkerDoctorEnv> {
                 .collect();
         }
     };
+    let all_rows = crate::agent::block_on_provider(|| ledger.list(None)).unwrap_or_default();
     envs.into_iter()
         .map(|env| {
             let rows = match crate::worker_reaper::runtime_for(&env, ledger.clone()) {
-                None => Err(format!(
-                    "worker provider {:?} is not available on this release channel",
-                    env.provider
-                )),
+                None => {
+                    let scoped: Vec<_> = all_rows
+                        .iter()
+                        .filter(|row| {
+                            row.provider == env.provider
+                                && row.env == env.name
+                                && row.provider_account == env.account
+                        })
+                        .cloned()
+                        .collect();
+                    let mut rows = thegn_svc::worker::doctor::shared_rows(
+                        &thegn_svc::worker::doctor::SharedInputs {
+                            rows: &scoped,
+                            all_rows: &all_rows,
+                            unrecorded: None,
+                            inventory_complete: None,
+                            workers: &cfg.workers,
+                            billing: thegn_core::worker::BillingClass::Included,
+                        },
+                    );
+                    rows.extend(thegn_svc::worker::doctor::provider_rows(Err(
+                        "provider adapter unavailable".into(),
+                    )));
+                    Ok(rows)
+                }
                 Some(runtime) => crate::agent::block_on_provider(|| async {
                     Ok(runtime
                         .doctor_rows(&cfg.workers, thegn_svc::worker::doctor::DEFAULT_TIMEOUT)

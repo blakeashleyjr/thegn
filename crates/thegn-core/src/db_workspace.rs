@@ -565,7 +565,7 @@ impl WorkspaceStore for Db {
                     .unwrap_or_else(|| "repo".into()),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     /// Swap the persisted sort positions of two workspaces (by repo_path). The
@@ -882,9 +882,8 @@ impl WorkspaceStore for Db {
         // COALESCE the NOT-NULL-in-Rust columns: `set_worktree_env` can insert a
         // minimal row (only `worktree` + `env_name`) before the worktree is first
         // opened, leaving branch/agent/created_at/repo_path/tab_name NULL. Without
-        // the COALESCE, `r.get::<_, String/i64>` errors on those NULLs and the row
-        // is silently dropped by `filter_map(|r| r.ok())` — losing the env pin and
-        // any row `put_worktree` hasn't fully healed yet.
+        // the COALESCE, `r.get::<_, String/i64>` errors on those NULLs and fails
+        // the listing instead of losing the env pin or an incomplete row.
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {WORKTREE_RECORD_COLUMNS} FROM worktrees ORDER BY position, created_at, worktree"
         ))?;

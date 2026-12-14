@@ -107,6 +107,8 @@ pub struct SharedInputs<'a> {
     /// `None` when the provider cannot list workers; else the unrecorded
     /// provider workers or why the listing is unavailable.
     pub unrecorded: Option<Result<usize, String>>,
+    /// Whether the provider returned a complete inventory listing.
+    pub inventory_complete: Option<bool>,
     pub workers: &'a WorkersConfig,
     pub billing: BillingClass,
 }
@@ -149,10 +151,20 @@ pub fn shared_rows(input: &SharedInputs<'_>) -> Vec<DoctorRow> {
             DoctorLevel::Info,
             "provider cannot list workers; orphans not checked",
         ),
+        Some(Ok(0)) if input.inventory_complete == Some(false) => DoctorRow::new(
+            "ledger.orphans",
+            DoctorLevel::Warn,
+            "inventory incomplete; 0 known provider workers without a ledger row",
+        ),
         Some(Ok(0)) => DoctorRow::new(
             "ledger.orphans",
             DoctorLevel::Ok,
             "no provider workers without a ledger row",
+        ),
+        Some(Ok(n)) if input.inventory_complete == Some(false) => DoctorRow::new(
+            "ledger.orphans",
+            DoctorLevel::Warn,
+            format!("inventory incomplete; {n} known provider workers without a ledger row"),
         ),
         Some(Ok(n)) => DoctorRow::new(
             "ledger.orphans",
@@ -315,15 +327,34 @@ impl WorkerRuntime {
             if !can_list {
                 return None;
             }
-            Some(
-                match tokio::time::timeout(timeout, self.unrecorded()).await {
-                    Ok(Ok(refs)) => Ok(refs.len()),
-                    Ok(Err(error)) => Err(error.safe_summary().to_string()),
-                    Err(_) => Err(timeout_reason(timeout)),
-                },
-            )
+            let started = std::time::Instant::now();
+            Some(match tokio::time::timeout(timeout, async {
+                self.require(WorkerCaps::INVENTORY, verb::INVENTORY)?;
+                let inventory = self.call(
+                    super::observe::NO_WORKER,
+                    verb::INVENTORY,
+                    0,
+                    self.provider.inventory(),
+                ).await?;
+                let rows = self.ledger.list(Some(self.provider.provider())).await?;
+                Ok::<_, super::WorkerOpError>((self.unrecorded_in(&rows, &inventory).len(), inventory.complete))
+            }).await {
+                Ok(Ok((count, complete))) => (Ok(count), Some(complete)),
+                Ok(Err(error)) => (Err(error.safe_summary().to_string()), None),
+                Err(_) => {
+                    super::observe::timed_out(
+                        self.provider.provider(),
+                        super::observe::NO_WORKER,
+                        verb::INVENTORY,
+                        0,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    (Err(timeout_reason(timeout)), None)
+                }
+            })
         };
         let hook = async {
+            let started = std::time::Instant::now();
             match tokio::time::timeout(
                 timeout,
                 self.call(
@@ -337,10 +368,22 @@ impl WorkerRuntime {
             {
                 Ok(Ok(rows)) => Ok(rows),
                 Ok(Err(error)) => Err(error.safe_summary().to_string()),
-                Err(_) => Err(timeout_reason(timeout)),
+                Err(_) => {
+                    super::observe::timed_out(
+                        self.provider.provider(),
+                        super::observe::NO_WORKER,
+                        verb::DOCTOR,
+                        0,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    Err(timeout_reason(timeout))
+                }
             }
         };
-        let (unrecorded, hook) = tokio::join!(listing, hook);
+        let (listing, hook) = tokio::join!(listing, hook);
+        let (unrecorded, inventory_complete) = listing
+            .map(|(result, complete)| (Some(result), complete))
+            .unwrap_or((None, None));
         let all_rows = match self.ledger.list(None).await {
             Ok(rows) => rows,
             Err(_) => {
@@ -362,6 +405,7 @@ impl WorkerRuntime {
             rows: &rows,
             all_rows: &all_rows,
             unrecorded,
+            inventory_complete,
             workers,
             billing: self.provider.billing_class(),
         });

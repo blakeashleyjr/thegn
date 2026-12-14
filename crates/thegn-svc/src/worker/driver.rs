@@ -102,7 +102,7 @@ impl WorkerRuntime {
         let Some(reference) = row.provider_ref.clone().map(ProviderRef) else {
             // Intent only: try to resolve the crash window.
             if self.provider.caps().contains(WorkerCaps::INVENTORY) {
-                match self.reconcile().await {
+                match self.reconcile_after(retries).await {
                     Ok(_) => return Ok(Tick::Polled),
                     Err(super::WorkerOpError::Provider(ProviderError::RateLimited {
                         retry_after,

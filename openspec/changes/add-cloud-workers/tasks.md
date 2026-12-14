@@ -34,7 +34,6 @@
   redaction test; shared worker doctor rows plus the provider credential,
   reachability and version hook (bounded, offline-safe); the idle worker
   reaper tick and `thegn env reap --workers [--unrecorded]` with
-  `[workers] idle_archive_after_secs`; the shared `WorkerStatusReport` model.
-  `thegn worker status --json` and the `workers.status` control method do not
-  exist in this checkout yet; whichever issue adds them serializes
-  `WorkerStatusReport`.
+  `[workers] idle_archive_after_secs`; and shared `WorkerStatusReport` output.
+  The CLI status command is wired; `workers.status` and the remaining reviewed
+  archive, timeout, inventory, and doctor acceptance gaps remain open.
