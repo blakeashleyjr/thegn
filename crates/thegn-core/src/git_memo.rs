@@ -2332,7 +2332,12 @@ mod tests {
         assert_eq!(run_counted(), Some(a));
         assert_eq!(calls.get(), 1, "the second print was a cache hit");
         // Retarget the worktree at another repository; repo-a stays untouched.
-        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd_b.display())).unwrap();
+        // Replace the file (new inode): an in-place same-length rewrite inside
+        // one coarse timestamp tick keeps the whole stamp, and this test's
+        // clock is pushed 60 s ahead, so the settle margin cannot cover it.
+        let tmp_git = wt.join(".git.tmp");
+        std::fs::write(&tmp_git, format!("gitdir: {}\n", gd_b.display())).unwrap();
+        std::fs::rename(&tmp_git, wt.join(".git")).unwrap();
         let fresh = global_git_print_with(Some(&wt), &env).unwrap();
         assert_ne!(a, fresh, "the other repository's configs print differently");
         assert_eq!(run_counted(), Some(fresh), "a rewritten .git file invalidates");
