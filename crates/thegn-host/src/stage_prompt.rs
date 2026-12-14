@@ -268,6 +268,42 @@ mod tests {
     }
 
     #[test]
+    fn help_page_report_examples_use_ansi_c_quoting_for_newlines() {
+        // A single-quoted `'verdict: ...\ngate: ...'` keeps `\n` literal, so
+        // the stored report is one line and its gate evidence is lost.
+        let page = include_str!("../../../docs/help/pipeline-board.md");
+        let mut examples = 0;
+        for (i, _) in page.match_indices("--text ") {
+            let arg = &page[i + "--text ".len()..];
+            let body = if let Some(rest) = arg.strip_prefix("$'") {
+                examples += 1;
+                rest.split_once('\'').map(|(b, _)| b).unwrap_or(rest)
+            } else if let Some(rest) = arg.strip_prefix('\'') {
+                let body = rest.split_once('\'').map(|(b, _)| b).unwrap_or(rest);
+                assert!(
+                    !body.contains("\\n"),
+                    "single-quoted report keeps a literal \\n: {body:?}"
+                );
+                continue;
+            } else {
+                continue;
+            };
+            let report = body
+                .replace("...", "implemented")
+                .replace("<cmd> -- <result>", "just test -- 412 passed")
+                .replace("\\n", "\n");
+            assert!(
+                thegn_core::pipeline_report::gate_evidence(&report).is_some(),
+                "documented report example must carry a gate line: {body:?}"
+            );
+        }
+        assert!(
+            examples > 0,
+            "the help page documents a $'...' report example"
+        );
+    }
+
+    #[test]
     fn render_contract_does_not_depend_on_task_row_placeholder() {
         let rendered = render_stage("code", "Implement the task", &vars(Some("8"), "out.md"))
             .expect("renders");

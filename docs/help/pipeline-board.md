@@ -187,7 +187,9 @@ Remote stage workers should treat the worktree and committed artifact as their
 handoff. They can report the commit, summary, validation status and any
 unverified checks in the stage artifact. The host-side Lead then reads that
 artifact and records the roster report with `thegn dispatch report <row>
---text 'verdict: ...\ngate: ...'`. A provider shell must not assume host paths
+--text $'verdict: ...\ngate: <cmd> -- <result>'`. The `$'...'` quoting matters:
+inside plain single quotes `\n` stays two literal characters, the report is
+stored as one line, and its `gate:` line is never found. A provider shell must not assume host paths
 such as `$THEGN_BIN` or the host's `CODEX_HOME` are mounted there; use the
 daemon-backed report route when the worker environment provides it, otherwise
 have the Lead submit the report from the host.

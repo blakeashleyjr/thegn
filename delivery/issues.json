@@ -2225,6 +2225,13 @@
       ]
     },
     {
+      "issue": "THE-3509",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "pipeline-report-verdict-syntax"
+      ]
+    },
+    {
       "issue": "THE-3652",
       "project": "Runtime Security & Host Architecture",
       "changes": [

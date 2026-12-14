@@ -2706,6 +2706,19 @@
       "summary": "THE-2148 (WS11-P3-02) pins objects/info/alternates and http-alternates read-only under [sandbox.git] and probes the object store at launch (alternates, symlinks in objects/, an outside commondir): sealed and sealed-tunnel refuse, other profiles warn; remote build and tests remain unchecked."
     },
     {
+      "change": "pipeline-report-verdict-syntax",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-12-14",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3509",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Specify first-line dispatch report verdict tokens and require colon or dash separators after an optional verdict label."
+    },
+    {
       "change": "pipeline-stage-exec-env",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
