@@ -295,9 +295,10 @@ worktree's `.git` file, and its `commondir`, `gitdir` and `config.worktree`.
 Where the shared git directory is otherwise writable (the `full` fallback and
 remote placements), other worktrees' admin dirs (`worktrees/`) and submodule git
 dirs (`modules/`) are read-only too, with only the current worktree's admin dir
-writable, so a sandbox cannot plant config or hooks that host git later runs in
-a sibling worktree or a submodule. On systemd a repository outside `$HOME` gets a read-only git directory with only the
-write policy's carve-outs writable. For profile `standard` and above, a local
+writable. This protects the shared `<common>/worktrees` and `<common>/modules`
+trees; the current linked worktree's own `<admin>/modules/` remains writable.
+On systemd a repository outside `$HOME` gets a read-only git directory with
+only the write policy's carve-outs writable. For profile `standard` and above, a local
 worktree's existing `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
 are read-only too, because the host later runs them. `standard` is an accident
 guard, not a boundary against a hostile agent: files the sandbox creates fresh

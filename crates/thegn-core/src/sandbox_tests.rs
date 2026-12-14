@@ -8863,7 +8863,7 @@ fn remote_placement_fences_sibling_worktrees_and_submodules() {
 
 #[cfg(unix)]
 #[test]
-fn legacy_symlinked_fence_fails_closed_to_a_read_only_common_dir() {
+fn legacy_symlinked_fence_fails_closed_across_worktree_and_git_mounts() {
     let fx = git_fixture();
     pin_fixture_files(&fx);
     std::os::unix::fs::symlink(&fx.wt, fx.common.join("modules")).unwrap();
@@ -8875,6 +8875,111 @@ fn legacy_symlinked_fence_fails_closed_to_a_read_only_common_dir() {
             "{dest}: {mounts:?}"
         );
     }
+    assert_eq!(
+        bwrap_writable(&argv_for(Backend::Bwrap, &fx, mounts), &fx.wt.join("file")),
+        Some(false),
+        "an unsafe fence may alias the writable worktree"
+    );
+}
+
+#[test]
+fn remote_missing_fence_preserves_the_common_and_admin_read_only_fence() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+
+    let should_drop_fence = protect_remote_fence_failure(
+        &mut mounts,
+        common,
+        Some(&admin),
+        Some(RemoteDir::Absent),
+    );
+
+    assert!(should_drop_fence, "a missing source cannot be bound");
+    for path in [common, admin.as_path()] {
+        let dest = path.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+    }
+    assert!(
+        mounts.iter().any(|m| !m.ro && m.dest == wt.display().to_string()),
+        "an absent fence does not alias the worktree: {mounts:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn remote_fence_probe_timeout_disables_every_writable_mount() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+
+    let command = vec!["sh".into(), "-c".into(), "sleep 1".into()];
+    let outcome = super::proc::run_bounded(
+        &command,
+        std::time::Duration::from_millis(10),
+        super::proc::Capture {
+            stdout: Some(16),
+            stderr: None,
+        },
+    );
+    assert!(matches!(&outcome, super::proc::ProcOutcome::Timeout));
+    assert!(outcome.into_stdout().is_none());
+
+    let should_drop_fence = protect_remote_fence_failure(&mut mounts, common, Some(&admin), None);
+
+    assert!(should_drop_fence, "an unverified source cannot be bound");
+    for path in [wt, common, admin.as_path()] {
+        let dest = path.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+    }
+}
+
+#[test]
+fn remote_unsafe_fence_source_is_dropped_and_cannot_alias_writable_worktree() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+
+    let should_drop_fence = protect_remote_fence_failure(
+        &mut mounts,
+        common,
+        Some(&admin),
+        Some(RemoteDir::Unsafe),
+    );
+
+    assert!(should_drop_fence, "an unsafe source cannot be bound");
+    for path in [wt, common, admin.as_path()] {
+        let dest = path.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+    }
+}
+
+#[test]
+fn remote_fence_probe_uses_explicit_posix_shell_over_ssh() {
+    let loc = GitLoc::Remote {
+        ssh: crate::remote::SshTarget {
+            host: "example-host".into(),
+            port: 22,
+            forward_agent: false,
+            ssh_config: None,
+            jump_host: None,
+            identity: None,
+            extra_args: Vec::new(),
+        },
+        path: "/remote/wt".into(),
+    };
+    let script = remote_ensure_dir_script(std::path::Path::new("/remote/repo/.git/modules"));
+    let command = loc.sh_command(&remote_ensure_dir_ssh_command(&script));
+    let remote_command = command
+        .get_args()
+        .last()
+        .and_then(|arg| arg.to_str())
+        .expect("SSH command has a UTF-8 remote command");
+
+    assert!(remote_command.contains(" && sh -c "), "{remote_command}");
 }
 
 #[cfg(unix)]

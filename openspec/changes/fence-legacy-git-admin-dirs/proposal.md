@@ -20,10 +20,15 @@ read-only with only the current admin dir carved out.
   writable common dir, re-opens only the current worktree's admin dir
   (`<common>/worktrees/<name>`) read-write, then appends the control pins as
   before.
-- Locally a missing fence dir is created; a symlinked or non-directory one
-  fails closed (common dir and admin dir read-only). Remote placements create a
-  missing one over the remote exec, drop one that still cannot be created, and
-  fail closed on a symlinked one.
+- Locally a missing fence dir is created; a symlinked, non-directory or
+  uncreatable one fails closed (common dir and admin dir read-only, plus the
+  worktree read-only when the unsafe source may alias it). Remote placements
+  run the probe through an explicit POSIX shell with the bounded remote probe
+  deadline and output cap. A real directory is fenced read-only; a directory
+  that remains absent is omitted while the common and admin dirs become
+  read-only; an unsafe or unverified result is omitted and makes all writable
+  git and worktree mounts read-only. Thus a probe timeout does not remove the
+  protection.
 - systemd emits `ReadWritePaths=` for a writable mount nested under any
   read-only mount it lowers to `ReadOnlyPaths=`, so the re-opened admin dir
   wins over the `worktrees/` fence.
@@ -34,7 +39,7 @@ read-only with only the current admin dir carved out.
 - Docs: `docs/help/sandbox-backends.md` ("Git write policy").
 - Behaviour: under the legacy binds a sandbox can no longer run
   `git worktree add/prune` or update submodules of a main checkout.
-- Residual: the current linked worktree's own `<admin>/modules/` stays
-  writable (as in `commit-only`, whose residuals already require host git in a
-  sandboxed worktree to ignore submodules); a remote fence dir that cannot be
-  created is not bound.
+- Residual: these fences protect the shared `<common>/worktrees` and
+  `<common>/modules` trees. The current linked worktree's own
+  `<admin>/modules/` stays writable (as in `commit-only`, whose residuals
+  already require host git in a sandboxed worktree to ignore submodules).
