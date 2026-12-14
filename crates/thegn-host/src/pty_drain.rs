@@ -833,17 +833,17 @@ pub(crate) fn prune_output_degraded(
         return;
     }
     let spoke: Vec<u32> = degraded_at
-        .keys()
-        .copied()
-        .filter(|id| {
-            let Some(since) = degraded_at.get(id) else {
-                return false;
-            };
-            panes.table.get(id).is_some_and(|p| {
-                p.output_stamps()
-                    .0
-                    .is_some_and(|output_at| output_at >= *since)
-            })
+        .iter()
+        .filter_map(|(id, since)| {
+            panes
+                .table
+                .get(id)
+                .is_some_and(|p| {
+                    p.output_stamps()
+                        .0
+                        .is_some_and(|output_at| output_at >= *since)
+                })
+                .then_some(*id)
         })
         .collect();
     for id in spoke {
@@ -945,7 +945,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             ctx.corner_relay.feed_with_rect(b, content_size, |piece| {
                 match piece {
                     crate::kitty_relay::Piece::Emulator(t) => {
-                        p.feed(&t);
+                        feed_generation_output(p, &t, admit_generation);
                         emu_text.extend_from_slice(&t);
                     }
                     crate::kitty_relay::Piece::GfxDisplay(seq) => {
@@ -1006,7 +1006,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             // and flushes `corner_gfx`.
             ctx.dirty_panes.insert(id);
         } else {
-            p.feed(b);
+            feed_generation_output(p, b, admit_generation);
             // Answer terminal queries (DA/DSR/OSC color, kitty probes) the app
             // just sent — without a reply, programs like yazi warn or time out.
             let resp = if admit_generation {
@@ -1053,6 +1053,16 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             *ctx.need_relayout = true;
             *ctx.dirty = true;
         }
+    }
+}
+
+/// Preserve queued bytes across a lifecycle barrier without counting them as
+/// output from the pane's current session generation.
+fn feed_generation_output(pane: &mut crate::pane::PtyPane, bytes: &[u8], fresh_generation: bool) {
+    if fresh_generation {
+        pane.feed(bytes);
+    } else {
+        pane.feed_before_generation(bytes);
     }
 }
 
@@ -2080,6 +2090,45 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn queued_pre_fallback_output_stays_visible_without_counting_as_fresh_output() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(8);
+        let mut panes = Panes::new(pane_tx);
+        panes
+            .table
+            .insert(9, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));
+        let mut degraded_at = HashMap::from([(9, Instant::now())]);
+        let mut backlog = PtyBacklog::default();
+        backlog.push(9, b"old session output\n".to_vec());
+        backlog.barrier(9);
+
+        let result = drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, fresh_generation| {
+                let pane = panes.table.get_mut(&id).expect("fixture pane is live");
+                feed_generation_output(pane, bytes, fresh_generation);
+            },
+            || false,
+        );
+
+        assert_eq!(result.fed_panes, [9]);
+        assert!(
+            panes.table[&9]
+                .history_tail(1)
+                .contains("old session output"),
+            "pre-fallback bytes remain visible in history"
+        );
+        prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            degraded_at.contains_key(&9),
+            "queued old-session bytes do not count as output from the silent fresh session"
+        );
+    }
 
     #[test]
     fn hidden_pane_output_does_not_schedule_render_damage() {

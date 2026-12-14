@@ -216,8 +216,26 @@ fn clear_stale_raised_hands() {
 /// *ceiling*, a weight decides who loses when everyone wants it at once.
 const SLICE_WEIGHT: u32 = 50;
 
-fn aggregate_caps_published(published: &std::sync::OnceLock<()>) -> bool {
-    published.get().is_some()
+#[derive(Clone, Copy)]
+struct AggregateCapProbes {
+    hard_cap_available: bool,
+    inside_thegn_slice: bool,
+    physical_ncpu: usize,
+}
+
+fn read_aggregate_cap_probes() -> AggregateCapProbes {
+    use thegn_core::sandbox_cpucap as sandbox;
+    let hard_cap_available = sandbox::detect_cpu_cap() == sandbox::CpuCap::ScopeHard;
+    let inside_thegn_slice = hard_cap_available && sandbox::inside_thegn_slice();
+    AggregateCapProbes {
+        hard_cap_available,
+        inside_thegn_slice,
+        physical_ncpu: if hard_cap_available && !inside_thegn_slice {
+            sandbox::physical_ncpu()
+        } else {
+            0
+        },
+    }
 }
 
 /// Establish the aggregate ceilings for all worktree panes: set the shared
@@ -225,8 +243,9 @@ fn aggregate_caps_published(published: &std::sync::OnceLock<()>) -> bool {
 /// write off-loop. Panes join the slice in `sandbox::enter_argv` and background
 /// jobs (the merge gate, agent handoffs) via `wrap_background_argv`; this sets
 /// their common bound.
-/// Best-effort and idempotent — after publication a latch makes live config
-/// reloads return before repeating the synchronous cgroup and CPU-count reads.
+/// Best-effort and idempotent — host probes are cached even when nesting or the
+/// current config skips publication, and a published latch exits before those
+/// reads on later config reloads.
 /// An older/missing systemd or no cgroup `cpu` delegation just means the caps
 /// silently don't bite (surfaced by `thegn doctor`).
 ///
@@ -239,33 +258,82 @@ fn aggregate_caps_published(published: &std::sync::OnceLock<()>) -> bool {
 /// the ceiling ratcheted down a step per nested launch until the user had to
 /// raise it by hand with `systemctl`. So:
 ///
-/// 1. a nested instance ([`inside_thegn_slice`](thegn_core::sandbox_cpucap::inside_thegn_slice))
+/// 1. a nested instance (`inside_thegn_slice`)
 ///    never publishes — it is already inside the ceiling it would be rewriting;
 /// 2. the count comes from the hardware
-///    ([`physical_ncpu`](thegn_core::sandbox_cpucap::physical_ncpu)), not from
+///    (`physical_ncpu`), not from
 ///    `available_parallelism`, which reports the *current cgroup's* quota.
 fn set_aggregate_caps(cfg: &thegn_core::config::Config) {
     use thegn_core::sandbox_cpucap as sandbox;
     static PUBLISHED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if aggregate_caps_published(&PUBLISHED) {
+    static PROBES: std::sync::OnceLock<AggregateCapProbes> = std::sync::OnceLock::new();
+    set_aggregate_caps_with(
+        cfg,
+        &PUBLISHED,
+        &PROBES,
+        read_aggregate_cap_probes,
+        |props, summary| {
+            tokio::task::spawn_blocking(move || {
+                // off-loop: blocking child wait runs on the spawn_blocking pool.
+                #[expect(clippy::disallowed_methods)]
+                // `output`, not `status`: systemd says exactly which property it
+                // rejected, and set-property applies all properties as one transaction.
+                let status = std::process::Command::new("systemctl")
+                    .args(["--user", "set-property", "--runtime", sandbox::CPU_SLICE])
+                    .args(&props)
+                    .output();
+                match status {
+                    Ok(o) if o.status.success() => tracing::info!(
+                        target: "thegn::startup", slice = sandbox::CPU_SLICE, props = %summary,
+                        "aggregate resource caps set"
+                    ),
+                    Ok(o) => tracing::warn!(
+                        target: "thegn::startup", code = ?o.status.code(), props = %summary,
+                        reason = %String::from_utf8_lossy(&o.stderr).trim(),
+                        "systemctl set-property for aggregate resource caps failed \
+                         — NO cap is in effect (set-property is all-or-nothing)"
+                    ),
+                    Err(e) => tracing::warn!(
+                        target: "thegn::startup", error = %e,
+                        "systemctl set-property for aggregate resource caps failed"
+                    ),
+                }
+            });
+        },
+    );
+}
+
+fn set_aggregate_caps_with(
+    cfg: &thegn_core::config::Config,
+    published: &std::sync::OnceLock<()>,
+    probes: &std::sync::OnceLock<AggregateCapProbes>,
+    read_probes: impl FnOnce() -> AggregateCapProbes,
+    publish: impl FnOnce(Vec<String>, String),
+) {
+    use thegn_core::sandbox_cpucap as sandbox;
+    if published.get().is_some() {
         return;
     }
-    // Only touch systemd when a real cgroup hard cap is available.
-    if sandbox::detect_cpu_cap() != sandbox::CpuCap::ScopeHard {
+    // Cache host facts even when publication is skipped. A later config reload
+    // can enable limits without rereading procfs/sysfs on the event loop.
+    let host = *probes.get_or_init(read_probes);
+    if !host.hard_cap_available {
         return;
     }
     // A thegn launched from inside a thegn pane (or any thegn.slice scope)
     // inherits the ceiling. Republishing from there is the ratchet.
-    if sandbox::inside_thegn_slice() {
+    if host.inside_thegn_slice {
         tracing::info!(
             target: "thegn::startup", slice = sandbox::CPU_SLICE,
             "nested instance — inheriting the aggregate ceiling, not republishing it"
         );
         return;
     }
-    let ncpu = sandbox::physical_ncpu();
     let limits = &cfg.sandbox.limits;
-    let quota = sandbox::resolve_cpu_total(limits.cpu_total.as_deref().unwrap_or("auto"), ncpu);
+    let quota = sandbox::resolve_cpu_total(
+        limits.cpu_total.as_deref().unwrap_or("auto"),
+        host.physical_ncpu,
+    );
     let mem_high = limits
         .memory_total
         .as_deref()
@@ -296,38 +364,10 @@ fn set_aggregate_caps(cfg: &thegn_core::config::Config) {
     props.push(format!("CPUWeight={SLICE_WEIGHT}"));
     props.push(format!("IOWeight={SLICE_WEIGHT}"));
     let summary = props.join(" ");
-    if PUBLISHED.set(()).is_err() {
+    if published.set(()).is_err() {
         return;
     }
-    tokio::task::spawn_blocking(move || {
-        // off-loop: blocking child wait runs on the spawn_blocking pool.
-        #[expect(clippy::disallowed_methods)]
-        // `output`, not `status`: systemd says exactly which property it
-        // rejected ("Failed to parse MemoryHigh= value '56g'"), and without
-        // it the warning is a bare exit code. Since set-property applies
-        // its properties as ONE transaction, a single bad value silently
-        // voids the others — so the reason is the whole diagnostic.
-        let status = std::process::Command::new("systemctl")
-            .args(["--user", "set-property", "--runtime", sandbox::CPU_SLICE])
-            .args(&props)
-            .output();
-        match status {
-            Ok(o) if o.status.success() => tracing::info!(
-                target: "thegn::startup", slice = sandbox::CPU_SLICE, props = %summary,
-                "aggregate resource caps set"
-            ),
-            Ok(o) => tracing::warn!(
-                target: "thegn::startup", code = ?o.status.code(), props = %summary,
-                reason = %String::from_utf8_lossy(&o.stderr).trim(),
-                "systemctl set-property for aggregate resource caps failed \
-                 — NO cap is in effect (set-property is all-or-nothing)"
-            ),
-            Err(e) => tracing::warn!(
-                target: "thegn::startup", error = %e,
-                "systemctl set-property for aggregate resource caps failed"
-            ),
-        }
-    });
+    publish(props, summary);
 }
 
 /// Ensure a default `local` terminal exists so the sidebar's TERMINALS section
@@ -445,8 +485,9 @@ mod scoped_control_origin_tests {
 
 #[cfg(test)]
 mod terminal_seed_log_tests {
-    use super::warn_terminal_seed_error;
+    use super::reseed_default_terminal;
     use std::sync::{Arc, Mutex};
+    use thegn_core::db::Db;
 
     #[derive(Clone)]
     struct CapturedEvents(Arc<Mutex<Vec<String>>>);
@@ -489,10 +530,17 @@ mod terminal_seed_log_tests {
     }
 
     #[test]
-    fn terminal_seed_write_failure_emits_a_warning() {
+    fn production_seed_handler_logs_a_rejected_terminal_insert() {
+        let db = Db::open_memory().expect("owned in-memory test database");
+        db.conn_for_test()
+            .execute_batch(
+                "CREATE TRIGGER reject_terminal_seed BEFORE INSERT ON terminals
+                 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+            )
+            .expect("install terminal insert rejection");
         let events = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(CapturedEvents(events.clone()), || {
-            warn_terminal_seed_error("fixture write failure");
+            reseed_default_terminal(Some(&db));
         });
 
         let events = events.lock().unwrap();
@@ -505,14 +553,136 @@ mod terminal_seed_log_tests {
 
 #[cfg(test)]
 mod aggregate_caps_tests {
-    use super::aggregate_caps_published;
-    use std::sync::OnceLock;
+    use super::{AggregateCapProbes, set_aggregate_caps_with};
+    use std::sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[test]
-    fn aggregate_caps_reload_guard_observes_publication() {
+    fn aggregate_caps_reload_after_publication_skips_probes_and_publish() {
         let published = OnceLock::new();
-        assert!(!aggregate_caps_published(&published));
-        published.set(()).expect("test publication should be first");
-        assert!(aggregate_caps_published(&published));
+        let probes = OnceLock::new();
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let publish_count = Arc::new(AtomicUsize::new(0));
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.limits.cpu_total = Some("2".into());
+
+        for _ in 0..2 {
+            let probe_count = probe_count.clone();
+            let publish_count = publish_count.clone();
+            set_aggregate_caps_with(
+                &cfg,
+                &published,
+                &probes,
+                || {
+                    probe_count.fetch_add(1, Ordering::SeqCst);
+                    AggregateCapProbes {
+                        hard_cap_available: true,
+                        inside_thegn_slice: false,
+                        physical_ncpu: 8,
+                    }
+                },
+                move |_, _| {
+                    publish_count.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+
+        // A fresh probe cache makes the guard ordering observable: a reload
+        // that checks publication after probing would invoke this closure.
+        let reload_probes = OnceLock::new();
+        let reload_probe_count = Arc::new(AtomicUsize::new(0));
+        let reload_publish_count = Arc::new(AtomicUsize::new(0));
+        let read_count = reload_probe_count.clone();
+        let publish_count = reload_publish_count.clone();
+        set_aggregate_caps_with(
+            &cfg,
+            &published,
+            &reload_probes,
+            move || {
+                read_count.fetch_add(1, Ordering::SeqCst);
+                AggregateCapProbes {
+                    hard_cap_available: true,
+                    inside_thegn_slice: false,
+                    physical_ncpu: 8,
+                }
+            },
+            move |_, _| {
+                publish_count.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+        assert_eq!(reload_probe_count.load(Ordering::SeqCst), 0);
+        assert_eq!(reload_publish_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn skipped_aggregate_publication_caches_probes_and_later_config_can_enable_caps() {
+        let published = OnceLock::new();
+        let probes = OnceLock::new();
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let publish_count = Arc::new(AtomicUsize::new(0));
+        let mut cfg = thegn_core::config::Config::default();
+
+        for cpu_total in ["off", "2"] {
+            cfg.sandbox.limits.cpu_total = Some(cpu_total.into());
+            let probe_count = probe_count.clone();
+            let publish_count = publish_count.clone();
+            set_aggregate_caps_with(
+                &cfg,
+                &published,
+                &probes,
+                || {
+                    probe_count.fetch_add(1, Ordering::SeqCst);
+                    AggregateCapProbes {
+                        hard_cap_available: true,
+                        inside_thegn_slice: false,
+                        physical_ncpu: 8,
+                    }
+                },
+                move |_, _| {
+                    publish_count.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn nested_aggregate_cap_skip_caches_host_probe_results() {
+        let published = OnceLock::new();
+        let probes = OnceLock::new();
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let publish_count = Arc::new(AtomicUsize::new(0));
+        let cfg = thegn_core::config::Config::default();
+
+        for _ in 0..2 {
+            let probe_count = probe_count.clone();
+            let publish_count = publish_count.clone();
+            set_aggregate_caps_with(
+                &cfg,
+                &published,
+                &probes,
+                || {
+                    probe_count.fetch_add(1, Ordering::SeqCst);
+                    AggregateCapProbes {
+                        hard_cap_available: true,
+                        inside_thegn_slice: true,
+                        physical_ncpu: 8,
+                    }
+                },
+                move |_, _| {
+                    publish_count.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 0);
     }
 }

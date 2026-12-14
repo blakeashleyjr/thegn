@@ -715,7 +715,19 @@ impl PtyPane {
     /// the plain-text history ring. Drain-without-render is just this without
     /// a subsequent compose.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.last_output_at = Some(std::time::Instant::now());
+        self.feed_tagged(bytes, true);
+    }
+
+    /// Feed bytes retained across a session-generation barrier. They remain
+    /// visible in the pane, but do not count as output from the new session.
+    pub(crate) fn feed_before_generation(&mut self, bytes: &[u8]) {
+        self.feed_tagged(bytes, false);
+    }
+
+    fn feed_tagged(&mut self, bytes: &[u8], count_as_output: bool) {
+        if count_as_output {
+            self.last_output_at = Some(std::time::Instant::now());
+        }
         if self.loop_fed.load(std::sync::atomic::Ordering::Relaxed) {
             self.emulator.advance(bytes);
         }

@@ -61,6 +61,13 @@ deadline.
 - **THEN** the pane remains eligible for the watchdog swap despite the visible
   restored history
 
+#### Scenario: Degraded panes in one remote tab share the extended window
+
+- **WHEN** two degraded panes in one remote tab reach the base watchdog
+  deadline during the same event-loop tick
+- **THEN** both entries remain armed while the tab's one-time extension starts,
+  and both remain guarded through the shared doubled window
+
 ### Requirement: Connection kind drives the spawned process
 
 A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HOME`, while `ssh`/`mosh` exec the connection binary instead of `$SHELL`, degrading gracefully when the binary is unavailable.

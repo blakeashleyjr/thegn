@@ -206,7 +206,15 @@ fn tick_degraded(ctx: &mut StartupWatchdogCtx<'_>) {
     // Collect the due fires in one immutable pass (tab scan + deadline reads)
     // so the mutable fire below never overlaps them. A pane whose tab can't be
     // resolved (corner/drawer panes never degrade here, but be safe) is skipped.
-    let mut due: Vec<(u32, usize, usize, std::time::Duration, bool, bool)> = Vec::new();
+    let mut due: Vec<(
+        u32,
+        std::time::Instant,
+        usize,
+        usize,
+        std::time::Duration,
+        bool,
+        bool,
+    )> = Vec::new();
     for (pid, t0) in ctx.degraded_at.iter() {
         // Only live output since the degrade moment means the fresh shell has
         // spoken. Repainted scrollback is historical context, not shell output.
@@ -246,24 +254,25 @@ fn tick_degraded(ctx: &mut StartupWatchdogCtx<'_>) {
         let extended = ctx.shell_watchdog_extended.contains(&(gi, ti));
         let deadline = effective_watchdog_deadline(base, remote, extended);
         if t0.elapsed() > deadline {
-            due.push((*pid, gi, ti, deadline, remote, extended));
+            due.push((*pid, *t0, gi, ti, deadline, remote, extended));
         }
     }
-    for (pid, gi, ti, deadline, remote, extended) in due {
+    for (pid, _since, gi, ti, deadline, remote, extended) in due {
         // Use the pre-tick snapshot for every pane. Two panes in one tab that
         // expire together must both observe the same one-time extension state.
         if watchdog_should_extend(remote, extended) {
             // First expiry on a remote tab: extend once instead of stripping
             // the user's shell (same policy as the splash-armed set). The
             // entry STAYS — the doubled window keeps guarding the pane.
-            ctx.shell_watchdog_extended.insert((gi, ti));
-            tracing::info!(
-                target: "thegn::startup",
-                pane = pid,
-                secs = deadline.as_secs(),
-                "degraded daemon session watchdog expiry on a remote tab: extending the \
-                 deadline once before falling back (VM bring-up can run long)"
-            );
+            if ctx.shell_watchdog_extended.insert((gi, ti)) {
+                tracing::info!(
+                    target: "thegn::startup",
+                    pane = pid,
+                    secs = deadline.as_secs(),
+                    "degraded daemon session watchdog expiry on a remote tab: extending the \
+                     deadline once before falling back (VM bring-up can run long)"
+                );
+            }
             continue;
         }
         // Fire ONCE per pane: drop the entry first so no path below can refire
