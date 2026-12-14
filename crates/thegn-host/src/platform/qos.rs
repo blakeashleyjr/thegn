@@ -45,29 +45,67 @@ mod imp {
     // From <sys/qos.h>. Not in the `libc` crate's darwin bindings, so the values
     // are spelled out; they are ABI-stable (a public, versioned system header).
     const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+    pub(super) const QOS_CLASS_DEFAULT: u32 = 0x15;
     const QOS_CLASS_UTILITY: u32 = 0x11;
     const QOS_CLASS_BACKGROUND: u32 = 0x09;
+    const QOS_CLASS_UNSPECIFIED: u32 = 0x00;
 
     unsafe extern "C" {
         fn pthread_set_qos_class_self_np(
             qos_class: u32,
             relative_priority: std::os::raw::c_int,
         ) -> std::os::raw::c_int;
-        // Used to restore the class around work on reusable blocking threads.
-        fn qos_class_self() -> u32;
+        fn pthread_get_qos_class_np(
+            thread: libc::pthread_t,
+            qos_class: *mut u32,
+            relative_priority: *mut std::os::raw::c_int,
+        ) -> std::os::raw::c_int;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct State {
+        pub(super) class: u32,
+        pub(super) relative_priority: std::os::raw::c_int,
+    }
+
+    impl State {
+        pub(super) fn restorable(self) -> bool {
+            matches!(
+                self.class,
+                QOS_CLASS_USER_INTERACTIVE
+                    | QOS_CLASS_USER_INITIATED
+                    | QOS_CLASS_DEFAULT
+                    | QOS_CLASS_UTILITY
+                    | QOS_CLASS_BACKGROUND
+            )
+        }
     }
 
     /// The calling thread's current class, as one of ours. `None` for a class we
     /// never set (e.g. `QOS_CLASS_UNSPECIFIED` on a workqueue thread).
+    #[cfg(test)]
     pub(super) fn current() -> Option<Qos> {
-        // SAFETY: a libSystem call with no arguments, reading the CALLING
-        // thread's own class.
-        match unsafe { qos_class_self() } {
+        match current_state()?.class {
             QOS_CLASS_USER_INTERACTIVE => Some(Qos::Interactive),
             QOS_CLASS_UTILITY => Some(Qos::Utility),
             QOS_CLASS_BACKGROUND => Some(Qos::Background),
             _ => None,
         }
+    }
+
+    pub(super) fn current_state() -> Option<State> {
+        let mut class = QOS_CLASS_UNSPECIFIED;
+        let mut relative_priority = 0;
+        // SAFETY: pthread_self returns this live thread; both output pointers
+        // refer to initialized stack values for the duration of the call.
+        let result = unsafe {
+            pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative_priority)
+        };
+        (result == 0).then_some(State {
+            class,
+            relative_priority,
+        })
     }
 
     pub(super) fn apply(qos: Qos) {
@@ -82,6 +120,14 @@ mod imp {
         // best-effort no-op — scheduling is a hint, never a correctness input.
         unsafe {
             pthread_set_qos_class_self_np(class, 0);
+        }
+    }
+
+    pub(super) fn restore(state: State) {
+        // SAFETY: class and priority were returned by pthread_get_qos_class_np
+        // and were checked as setter-supported before this guard was created.
+        unsafe {
+            pthread_set_qos_class_self_np(state.class, state.relative_priority);
         }
     }
 }
@@ -196,24 +242,12 @@ mod imp {
             }
         }
     }
-
-    pub(super) fn current() -> Option<Qos> {
-        None
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     use super::Qos;
     pub(super) fn apply(_qos: Qos) {}
-    /// No class to read where there is no class to set.
-    ///
-    /// Kept for seam symmetry even though its only caller
-    /// (`macos_actually_applies_the_requested_class`) is macOS-only, so on this
-    /// side of the cfg it is compiled and never called.
-    pub(super) fn current() -> Option<Qos> {
-        None
-    }
 }
 
 /// Declare what the **calling** thread is for. Best-effort and idempotent; call
@@ -229,23 +263,40 @@ pub fn set_self(qos: Qos) {
     imp::apply(qos);
 }
 
-/// Set a temporary QoS class and restore the prior recognized class when this
-/// guard drops. An unrecognized macOS class falls back to interactive.
-pub(crate) fn scoped(qos: Qos) -> QosGuard {
-    let previous = imp::current();
-    set_self(qos);
-    QosGuard { previous }
+/// Set a temporary QoS class and restore the prior macOS class and relative
+/// priority when this guard drops. Threads whose state cannot be restored are
+/// left unchanged; this API is a no-op on platforms without reversible QoS.
+pub(crate) fn scoped(_qos: Qos) -> QosGuard {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(previous) = imp::current_state().filter(|state| state.restorable()) else {
+            return QosGuard { previous: None };
+        };
+        set_self(_qos);
+        QosGuard {
+            previous: Some(previous),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        QosGuard
+    }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) struct QosGuard {
-    previous: Option<Qos>,
+    previous: Option<imp::State>,
 }
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct QosGuard;
 
 impl Drop for QosGuard {
     fn drop(&mut self) {
-        // A thread with an unspecified macOS class is restored to the default
-        // interactive class; other platforms either report their class or no-op.
-        set_self(self.previous.unwrap_or(Qos::Interactive));
+        #[cfg(target_os = "macos")]
+        if let Some(previous) = self.previous {
+            imp::restore(previous);
+        }
     }
 }
 
@@ -389,6 +440,31 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_qos_is_a_noop_on_linux() {
+        std::thread::Builder::new()
+            .name("thegn-qos-scoped-test".to_owned())
+            .spawn(|| {
+                // SAFETY: gettid reads the calling thread's Linux tid.
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+                assert!(tid >= 0);
+                let before_nice = imp::priority(tid as libc::id_t).unwrap();
+                // SAFETY: ioprio_get reads this thread's I/O priority.
+                let before_ioprio = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, tid) };
+                {
+                    let _guard = scoped(Qos::Background);
+                }
+                assert_eq!(imp::priority(tid as libc::id_t), Some(before_nice));
+                // SAFETY: ioprio_get reads this thread's I/O priority.
+                let after_ioprio = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, tid) };
+                assert_eq!(after_ioprio, before_ioprio);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// Proof the FFI actually lands, not just that it doesn't crash. Without
     /// this the whole module could be a no-op on its one supported platform and
     /// every other test would still pass.
@@ -411,32 +487,40 @@ mod tests {
         .unwrap();
     }
 
-    /// Tokio reuses blocking-pool threads. A later task must set its own class
-    /// even when the same worker ran a task with a different class first.
+    /// Tokio reuses blocking-pool threads. Scoped work must restore both the
+    /// prior class and relative priority for the next job on that worker.
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_reused_blocking_thread_applies_each_task_class() {
+    fn macos_reused_blocking_thread_restores_default_class_and_relative_priority() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .build()
             .unwrap();
         runtime.block_on(async {
-            let first = tokio::task::spawn_blocking(|| {
-                set_self(Qos::Background);
-                assert_eq!(imp::current(), Some(Qos::Background));
-                std::thread::current().id()
+            let (worker, previous) = tokio::task::spawn_blocking(|| {
+                imp::restore(imp::State {
+                    class: imp::QOS_CLASS_DEFAULT,
+                    relative_priority: -3,
+                });
+                let previous = imp::current_state().expect("QoS state should be readable");
+                assert_eq!(previous.class, imp::QOS_CLASS_DEFAULT);
+                assert_eq!(previous.relative_priority, -3);
+                {
+                    let _guard = scoped(Qos::Utility);
+                    assert_eq!(imp::current(), Some(Qos::Utility));
+                }
+                assert_eq!(imp::current_state(), Some(previous));
+                (std::thread::current().id(), previous)
             })
             .await
             .unwrap();
-            let second = tokio::task::spawn_blocking(|| {
-                set_self(Qos::Utility);
-                assert_eq!(imp::current(), Some(Qos::Utility));
-                std::thread::current().id()
-            })
-            .await
-            .unwrap();
+            let (next_worker, next_state) =
+                tokio::task::spawn_blocking(|| (std::thread::current().id(), imp::current_state()))
+                    .await
+                    .unwrap();
 
-            assert_eq!(first, second, "blocking worker should be reused");
+            assert_eq!(worker, next_worker, "blocking worker should be reused");
+            assert_eq!(next_state, Some(previous));
         });
     }
 }

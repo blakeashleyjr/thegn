@@ -87,8 +87,8 @@ fn csi_u_modifier(mods: Modifiers) -> u8 {
 /// The legacy C0 byte a terminal sends for `Ctrl+<c>`, or `None` when no such
 /// byte exists for this character.
 ///
-/// The legacy mapping is defined for ASCII letters, VT220 digit conventions,
-/// and ``@ [ \ ] ^ _ ?`` (plus space, which shares NUL with `Ctrl+@`). The naive
+/// The legacy mapping is defined for ASCII letters and ``@ [ \ ] ^ _ ?``
+/// (plus space, which shares NUL with `Ctrl+@`). The naive
 /// `to_ascii_uppercase() - 0x40` arithmetic silently produces a *valid but
 /// wrong* byte for everything else: `Ctrl+1` becomes `0x11` — Ctrl-Q, i.e.
 /// XON, which can un-freeze/freeze flow control in the child. Chords with no
@@ -97,13 +97,6 @@ fn legacy_ctrl_byte(c: char) -> Option<u8> {
     match c {
         'a'..='z' | 'A'..='Z' => Some((c.to_ascii_uppercase() as u8) - 0x40),
         ' ' | '@' => Some(0x00),
-        '2' => Some(0x00),
-        '3' => Some(0x1b),
-        '4' => Some(0x1c),
-        '5' => Some(0x1d),
-        '6' => Some(0x1e),
-        '7' | '/' => Some(0x1f),
-        '8' => Some(0x7f),
         '[' => Some(0x1b),
         '\\' => Some(0x1c),
         ']' => Some(0x1d),
@@ -115,6 +108,20 @@ fn legacy_ctrl_byte(c: char) -> Option<u8> {
         // with the modifier still attached): forward it verbatim.
         c if (c as u32) < 0x20 || c == '\x7f' => Some(c as u8),
         _ => None,
+    }
+}
+
+/// Control bytes used for these chords only when forwarding to a legacy pane.
+fn legacy_pane_ctrl_byte(c: char) -> Option<u8> {
+    match c {
+        '2' => Some(0x00),
+        '3' => Some(0x1b),
+        '4' => Some(0x1c),
+        '5' => Some(0x1d),
+        '6' => Some(0x1e),
+        '7' | '/' => Some(0x1f),
+        '8' => Some(0x7f),
+        _ => legacy_ctrl_byte(c),
     }
 }
 
@@ -248,14 +255,31 @@ pub(crate) fn key_bytes_pane(
     app_cursor: bool,
     extended_keys: bool,
 ) -> Option<Vec<u8>> {
-    let needs_extended_keys = (*key == KeyCode::Enter && mods == Modifiers::SHIFT)
-        || matches!(key, KeyCode::Char(c)
-            if mods.contains(Modifiers::CTRL) && legacy_ctrl_byte(*c).is_none())
+    let legacy_alias =
+        matches!(key, KeyCode::Char('2'..='8' | '/')) && mods.contains(Modifiers::CTRL);
+    let needs_extended_keys = matches!(key, KeyCode::Char(c)
+            if mods.contains(Modifiers::CTRL)
+                && legacy_ctrl_byte(*c).is_none()
+                && legacy_pane_ctrl_byte(*c).is_none())
         || (*key == KeyCode::Tab && !(mods & !Modifiers::SHIFT).is_empty());
     if needs_extended_keys && !extended_keys {
         None
     } else if *key == KeyCode::Enter && mods == Modifiers::SHIFT {
-        Some(b"\x1b[13;2u".to_vec())
+        if extended_keys {
+            Some(b"\x1b[13;2u".to_vec())
+        } else {
+            key_bytes_mode(key, mods, app_cursor)
+        }
+    } else if legacy_alias && extended_keys {
+        let KeyCode::Char(c) = key else {
+            return None;
+        };
+        Some(format!("\x1b[{};{}u", *c as u32, csi_u_modifier(mods)).into_bytes())
+    } else if legacy_alias {
+        let KeyCode::Char(c) = key else {
+            return None;
+        };
+        legacy_pane_ctrl_byte(*c).map(|byte| vec![byte])
     } else {
         key_bytes_mode(key, mods, app_cursor)
     }
@@ -357,21 +381,46 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_vt220_digits_and_slash_use_legacy_bytes() {
+    fn ctrl_vt220_aliases_remain_extended_in_the_shared_encoder() {
         for (c, want) in [
-            ('2', &b"\x00"[..]),
-            ('3', &b"\x1b"[..]),
-            ('4', &b"\x1c"[..]),
-            ('5', &b"\x1d"[..]),
-            ('6', &b"\x1e"[..]),
-            ('7', &b"\x1f"[..]),
-            ('8', &b"\x7f"[..]),
-            ('/', &b"\x1f"[..]),
+            ('2', &b"\x1b[50;5u"[..]),
+            ('3', &b"\x1b[51;5u"[..]),
+            ('4', &b"\x1b[52;5u"[..]),
+            ('5', &b"\x1b[53;5u"[..]),
+            ('6', &b"\x1b[54;5u"[..]),
+            ('7', &b"\x1b[55;5u"[..]),
+            ('8', &b"\x1b[56;5u"[..]),
+            ('/', &b"\x1b[47;5u"[..]),
         ] {
             assert_eq!(
                 key_bytes(&KeyCode::Char(c), Modifiers::CTRL).as_deref(),
                 Some(want),
                 "Ctrl+{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_vt220_aliases_are_legacy_only_for_pane_forwarding() {
+        for (c, legacy, codepoint) in [
+            ('/', &b"\x1f"[..], 47),
+            ('2', &b"\x00"[..], 50),
+            ('3', &b"\x1b"[..], 51),
+            ('4', &b"\x1c"[..], 52),
+            ('5', &b"\x1d"[..], 53),
+            ('6', &b"\x1e"[..], 54),
+            ('7', &b"\x1f"[..], 55),
+            ('8', &b"\x7f"[..], 56),
+        ] {
+            assert_eq!(
+                key_bytes_pane(&KeyCode::Char(c), Modifiers::CTRL, false, false).as_deref(),
+                Some(legacy),
+                "legacy Ctrl+{c}"
+            );
+            assert_eq!(
+                key_bytes_pane(&KeyCode::Char(c), Modifiers::CTRL, false, true).as_deref(),
+                Some(format!("\x1b[{codepoint};5u").as_bytes()),
+                "extended Ctrl+{c}"
             );
         }
     }
