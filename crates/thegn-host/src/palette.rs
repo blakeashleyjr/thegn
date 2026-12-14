@@ -907,11 +907,74 @@ pub(crate) fn build_palette_seed(
 
 fn append_help_topics(items: &mut Vec<PaletteItem>, cfg: &thegn_core::config::Config) {
     let (registry, _) = crate::help::pages::build_registry(cfg);
-    items.extend(registry.pages().iter().map(|page| {
-        PaletteItem::new(format!("help:{}", page.meta.id), page.meta.title.clone())
-            .with_search(page.body.clone())
-            .with_source(thegn_core::palette_search::Source::Help)
-    }));
+    for page in registry.pages() {
+        if page.meta.id == thegn_core::help::config_ref::PAGE_ID {
+            let source = thegn_core::palette_search::Source::Settings;
+            let key = format!("help:{}", thegn_core::help::config_ref::PAGE_ID);
+            items.push(
+                PaletteItem::new(key.clone(), page.meta.title.clone())
+                    .with_search("configuration config reference")
+                    .with_identity("setting:config-reference")
+                    .with_source(source),
+            );
+            for (section, setting) in config_reference_settings(&page.body) {
+                items.push(
+                    PaletteItem::new(key.clone(), setting.clone())
+                        .with_search(section.clone())
+                        .with_identity(format!("setting:{section}:{setting}"))
+                        .with_source(source),
+                );
+            }
+        } else {
+            items.push(
+                PaletteItem::new(format!("help:{}", page.meta.id), page.meta.title.clone())
+                    .with_search(page.body.clone())
+                    .with_source(thegn_core::palette_search::Source::Help),
+            );
+        }
+    }
+}
+
+/// Extract only documented setting names and section names from the generated
+/// config reference. Prose stays in the help page and does not become a fuzzy
+/// alias for every setting.
+fn config_reference_settings(body: &str) -> Vec<(String, String)> {
+    let mut section = String::new();
+    let mut in_toml = false;
+    let mut settings = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(title) = line
+            .strip_prefix("## `")
+            .and_then(|line| line.strip_suffix('`'))
+        {
+            section = title.trim_matches('`').to_string();
+            continue;
+        }
+        if line.starts_with("```toml") {
+            in_toml = true;
+            continue;
+        }
+        if line.starts_with("```") {
+            in_toml = false;
+            continue;
+        }
+        if !in_toml || line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let candidate = line.strip_prefix('#').unwrap_or(line).trim();
+        if let Some((key, _)) = candidate.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            {
+                settings.push((section.clone(), key.to_string()));
+            }
+        }
+    }
+    settings
 }
 
 pub(crate) fn build_account_palette_seed(cfg: &thegn_core::config::Config) -> Vec<PaletteItem> {
@@ -1786,6 +1849,89 @@ mod tests {
             "?split resolves real help pages"
         );
         assert!(session.selected_key().unwrap().starts_with("help:"));
+    }
+
+    #[test]
+    fn generated_config_reference_is_searchable_in_settings_mode() {
+        use thegn_core::palette_search::Source;
+
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let mut palette = Palette::new(rows);
+
+        palette.set_source_query(Source::Settings, "file_max_results");
+        let selected = palette.selected_item().expect("setting key matches");
+        assert_eq!(selected.key, "help:config-reference");
+        assert_eq!(selected.label, "file_max_results");
+        assert_eq!(
+            selected.identity.as_deref(),
+            Some("setting:[palette]:file_max_results")
+        );
+
+        palette.set_source_query(Source::Settings, "palette");
+        assert!(palette.matches().iter().any(|item| {
+            item.identity
+                .as_deref()
+                .is_some_and(|identity| identity.starts_with("setting:[palette]:"))
+        }));
+        palette.set_source_query(Source::Settings, "config reference");
+        assert_eq!(
+            palette.selected_item().map(|item| item.label.as_str()),
+            Some("Config reference")
+        );
+
+        palette.set_source_query(Source::Help, "file_max_results");
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.key != format!("help:{}", thegn_core::help::config_ref::PAGE_ID))
+        );
+
+        let mut session = crate::search_everywhere::PaletteSession::new_main({
+            let mut rows = Vec::new();
+            append_help_topics(&mut rows, &thegn_core::config::Config::default());
+            rows
+        });
+        for ch in "=file_max_results".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(
+            session.mode,
+            crate::search_everywhere::PaletteMode::Settings
+        );
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("help:config-reference")
+        );
+        assert_eq!(
+            session
+                .palette
+                .selected_item()
+                .map(|item| item.label.as_str()),
+            Some("file_max_results")
+        );
+    }
+
+    #[test]
+    fn settings_search_does_not_fuzz_unrelated_reference_prose() {
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let mut palette = Palette::new(rows);
+        palette.set_query("banana astronaut");
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.source != Some(thegn_core::palette_search::Source::Settings))
+        );
+        palette.set_query("new pane");
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.source != Some(thegn_core::palette_search::Source::Settings))
+        );
     }
 
     #[test]
