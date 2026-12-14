@@ -37,14 +37,14 @@ pub enum RowKind {
     EmptyHint,
     /// A **derived** `Pipelines` folder under a workspace: one per workspace
     /// that has at least one pipeline lane, holding the lanes (see
-    /// [`crate::sidebar_pipeline`]). Collapsible; carries no `folder_id` and
+    /// `crate::sidebar_pipeline`). Collapsible; carries no `folder_id` and
     /// no `tab_target`, and is deliberately NOT a [`RowKind::Folder`]: the
     /// file/unfile/rename/reorder paths all resolve a real `folders` row,
     /// which a derived folder has not got.
     PipelineGroup,
     /// A **derived** pipeline lane folder (`THE-74`), one per issue the
     /// dispatch roster knows — rows of ANY status, so it survives a restart
-    /// (see [`crate::sidebar_pipeline`]). Collapsible; carries no `folder_id`
+    /// (see `crate::sidebar_pipeline`). Collapsible; carries no `folder_id`
     /// and no `tab_target`, and is deliberately NOT a [`RowKind::Folder`] for
     /// the same reason: there is no `folders` row behind it.
     PipelineLane,
@@ -676,7 +676,7 @@ pub struct ViewState {
     /// Persisted as `more_open:{group key}` (`"1"`) in `ui_state`.
     pub more_open: HashSet<String>,
     /// Frozen sort keys, armed while the user is navigating the bar (see
-    /// [`crate::sidebar_freeze`]). While `Some`, the computed sorts read this
+    /// `crate::sidebar_freeze`). While `Some`, the computed sorts read this
     /// snapshot instead of the live [`SidebarStatus`] maps, so rows cannot move
     /// under the cursor. `Arc` so a rebuild clones a pointer, not three maps.
     ///

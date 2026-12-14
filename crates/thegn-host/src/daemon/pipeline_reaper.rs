@@ -33,7 +33,7 @@
 //!
 //! # Cadence
 //!
-//! A slow timer, deliberately unlike [`super::HEARTBEAT_SECS`]: each pass reads
+//! A slow timer, deliberately unlike `super::HEARTBEAT_SECS`: each pass reads
 //! every active artifact-bearing row's worktree and may run four `git`
 //! commands per row (index, root, artifact diff, and status), so it
 //! runs on its own long interval and does that work inside `spawn_blocking` —

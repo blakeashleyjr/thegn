@@ -14,7 +14,7 @@
 //! # The door it reuses
 //!
 //! There is exactly ONE way a daemon-owned session becomes a pane in this
-//! codebase: [`crate::panes::Panes::spawn_daemon_backed`] with `attach =
+//! codebase: `crate::panes::Panes::spawn_daemon_backed` with `attach =
 //! Some(session)` — the warm-reattach branch `materialize_with_specs` takes for
 //! a persisted `provider = "daemon"` leaf. Adoption goes through that same call,
 //! so an adopted pane is byte-for-byte an ordinary daemon pane: same relay, same

@@ -2,7 +2,7 @@
 //! drag-to-rearrange. Both resolve a pointer plus the laid-out pane rects to an
 //! *intent*, with no I/O and no tree mutation, so they are exhaustively unit
 //! tested here; the run loop applies the resolved intent through the same
-//! [`crate::center`] mutations the keyboard uses (so every mouse op has a
+//! `crate::center` mutations the keyboard uses (so every mouse op has a
 //! keyboard equivalent). Chrome owns the pane *frame* cells; a pointer inside a
 //! pane's content rect is never a gesture here (it forwards to the pane app).
 

@@ -181,7 +181,7 @@ pub struct Seg {
     pub strike: bool,
     pub under: Under,
     /// This seg is a text field's caret: painting it also tells
-    /// [`crate::caret`] to park the real hardware cursor on the cell it lands
+    /// `crate::caret` to park the real hardware cursor on the cell it lands
     /// on. Set by [`caret()`] or [`Seg::into_caret`]; see [`caret()`] for why.
     pub caret: bool,
 }

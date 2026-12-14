@@ -529,12 +529,12 @@ pub(crate) enum RefreshKind {
     /// instance whose live checkout is on that branch syncs itself instead of
     /// showing the advance as pending "changes".
     MainRefMoved,
-    /// Background host-heal tick ([`crate::handlers::host_heal`]): the handler
+    /// Background host-heal tick (`crate::handlers::host_heal`): the handler
     /// no-ops from hydrated model state unless a Failed(retryable) host exists.
     HostHeal,
     /// Poll the remote for new upstream commits (`[git] auto_fetch`) so the
     /// sidebar's `↓behind` markers and the "updates available" notification are
-    /// honest without a manual fetch — see [`crate::remote_poll`]. `sweep` is set
+    /// honest without a manual fetch — see `crate::remote_poll`. `sweep` is set
     /// by the periodic ticker (which also rotates through the background
     /// worktrees) and clear for the event-driven triggers (startup, worktree
     /// switch), which poll only the active repo.
@@ -545,13 +545,13 @@ pub(crate) enum RefreshKind {
     /// `connectivity::should_probe`), so an online machine pays nothing. The
     /// handler spawns one bounded PR fetch whose success flips the holder online.
     ConnRecover,
-    /// A splash-scoped animation tick ([`crate::loading::ticker::SplashTicker`]):
+    /// A splash-scoped animation tick (`crate::loading::ticker::SplashTicker`):
     /// repaint the visible loading splash (spinner frame / elapsed / hints).
     /// The ticker thread exists ONLY while a splash is visible — the 0%-idle
     /// contract — and a straggler tick after the splash cleared leaves damage
     /// empty, so `render_plan` still Skips.
     SplashTick,
-    /// A spawn-progress tick ([`crate::spawn_progress::SpawnTicker`]): merge
+    /// A spawn-progress tick (`crate::spawn_progress::SpawnTicker`): merge
     /// the sampler's latest `/proc` payload into the per-pane trackers and
     /// repaint the cards while any pane waits for its first shell prompt
     /// (THE-213). The ticker thread exists ONLY while a pane is waiting —
@@ -6925,7 +6925,7 @@ pub(crate) fn toggle_merge_scope(
 /// worktree, pushes `RefreshKind::Model` and pulses the waker so the loop
 /// rehydrates the diff panel promptly. The previous watcher (if any) is dropped,
 /// which unregisters its watch. Event classification + the ref-move self-heal it
-/// drives live in [`crate::git_watch`].
+/// drives live in `crate::git_watch`.
 pub(crate) fn retarget_diff_watcher(
     session: &crate::session::Session,
     watched: &mut Option<std::path::PathBuf>,

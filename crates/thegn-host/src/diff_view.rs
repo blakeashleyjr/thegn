@@ -2,7 +2,7 @@
 //! opens it when no external `diff` tool is configured; a configured tool still
 //! wins so power users keep their delta/difftastic setup.
 //!
-//! It is a read-only slice of [`crate::pr_view`]'s Files tab: the same
+//! It is a read-only slice of `crate::pr_view`'s Files tab: the same
 //! file-list ↔ expanded-file navigation, the same `diff_line` renderer, the
 //! same async load pattern (the diff lands over `diff_view_tx` after the modal
 //! opens, so the loop never blocks on git). It shows the worktree's full delta

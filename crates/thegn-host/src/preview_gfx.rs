@@ -1,6 +1,6 @@
 //! Render-loop emission of the first-party preview image (AF 775 graphics path).
 //!
-//! The preview fetch ([`crate::preview_pane`]) rasterizes an image / Mermaid /
+//! The preview fetch (`crate::preview_pane`) rasterizes an image / Mermaid /
 //! PDF page off the loop and hands the pixels here via [`PreviewGfx::set`]. The
 //! event loop then calls [`PreviewGfx::frame`] right after the cell frame is
 //! flushed (the same spot the corner relay emits) to draw the image over the

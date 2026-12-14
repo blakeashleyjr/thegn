@@ -1,13 +1,13 @@
 //! Loop-side plugin state + drain handler.
 //!
-//! The off-loop host ([`crate::plugins`]) discovers plugins, runs their
+//! The off-loop host (`crate::plugins`) discovers plugins, runs their
 //! processes and forwards their NDJSON messages here; this module owns the
 //! per-plugin [`PluginRuntime`] state machines and applies verbs at drain
 //! time. Everything on the drain path is non-blocking: notification records
 //! are flushed off-loop by [`flush_alerts`], `host.call` dispatch happens on
 //! the [`Dispatcher`] thread (which answers the plugin directly through its
 //! [`SessionWriter`], never re-entering the loop), and respawns are scheduled
-//! through [`crate::plugins::PluginsHost::respawn`].
+//! through `crate::plugins::PluginsHost::respawn`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -848,7 +848,7 @@ pub(crate) fn palette_items(state: &PluginsState) -> Vec<crate::palette::Palette
 /// key. Dispatch follows the configured plugin mode: a live resident gets an
 /// `on_event` notification (`kind: Action`, `payload.id` = the contribution),
 /// while a one-shot plugin runs once via
-/// [`crate::plugins::PluginsHost::run_one_shot`]. A resident without a live
+/// `crate::plugins::PluginsHost::run_one_shot`. A resident without a live
 /// writer reports that it is unavailable and is never run as one-shot.
 pub(crate) fn invoke_palette_action(
     state: &PluginsState,

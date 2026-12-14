@@ -2733,7 +2733,7 @@ pub(crate) fn prune_vanished_group(
 }
 
 /// The resident-workspace pool, the parked-workspace type, and the cold-
-/// resurrect id remap live in the [`crate::workspace_pool`] sibling module
+/// resurrect id remap live in the `crate::workspace_pool` sibling module
 /// (bounded LRU eviction, pane reaping).
 pub(crate) use crate::workspace_pool::{
     ResidentWorkspace, WorkspacePool, remap_cold_workspace_ids,

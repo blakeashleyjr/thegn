@@ -3,7 +3,7 @@
 //! [`thegn_core::channel`] defines the pure registry (which features are
 //! experimental, which channels allow them); this is the host's process-global
 //! cell holding the *resolved* [`Channel`] the running binary operates in. It
-//! follows the same sanctioned pattern as [`crate::caps`] — an atomic written
+//! follows the same sanctioned pattern as `crate::caps` — an atomic written
 //! once at startup and read lock-free everywhere (masthead, palette, panel,
 //! CLI guards).
 //!

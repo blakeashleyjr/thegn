@@ -27,7 +27,7 @@ use thegn_svc::control::SessionInfo;
 pub(crate) const TITLE: &str = "thegn status";
 
 /// Requested content width. The popup clamps this to the screen (see
-/// [`super::sections`]), and every derived size reads the CLAMPED width back —
+/// `super::sections`), and every derived size reads the CLAMPED width back —
 /// feeding a sample count derived from 88 into a plot the layer shrank to 68
 /// cells would silently drop the newest samples, because `viz::braille_graph`
 /// truncates rather than resamples.

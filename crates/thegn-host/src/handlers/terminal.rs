@@ -1,5 +1,5 @@
 //! New-terminal creation glue extracted from `run.rs` (pinned by the file-size
-//! ratchet). The wizard UI lives in [`crate::terminal_wizard`]; on submit the
+//! ratchet). The wizard UI lives in `crate::terminal_wizard`; on submit the
 //! loop persists the row (tiny best-effort upsert) and stages a placeholder
 //! leaf via [`push_terminal_group`] — the actual spawn resolution (which can
 //! open SQLite, shell out to git, and probe sandbox backends) rides the

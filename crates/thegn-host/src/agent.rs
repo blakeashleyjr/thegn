@@ -538,7 +538,7 @@ impl std::error::Error for VpnAttachFailed {}
 /// the last fallback for the auto chain only.
 /// Prepare the sandbox for a worktree with an explicitly-selected execution
 /// environment name (or `None` to fall through to repo/global selection).
-/// Resolves via [`crate::handlers::repo_trust`] (honours TOFU approvals).
+/// Resolves via `crate::handlers::repo_trust` (honours TOFU approvals).
 ///
 /// `choice_is_explicit`: the wizard's *fresh* pick passes `true` (always wins
 /// over config); a relaunch passes it only when the DB value is a recorded

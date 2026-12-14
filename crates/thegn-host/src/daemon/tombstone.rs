@@ -10,7 +10,7 @@
 //! you win by keeping the corpse.
 //!
 //! So the actor buries one of these before it signals anything, and the ordering
-//! is the whole fix — see the teardown in [`super::session`]. At no instant is a
+//! is the whole fix — see the teardown in `super::session`. At no instant is a
 //! session id absent from *both* the live table and the graveyard, so no
 //! observer can look between them and see nothing.
 //!

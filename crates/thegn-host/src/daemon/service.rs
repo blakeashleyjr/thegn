@@ -1158,7 +1158,7 @@ pub(crate) fn fresh_id() -> String {
 }
 
 /// Map a folder-assignment failure onto the control taxonomy by downcasting the
-/// typed [`crate::cmd::wt::FolderAssignError`]; anything untyped is internal.
+/// typed `crate::cmd::wt::FolderAssignError`; anything untyped is internal.
 fn map_folder_assign_error(error: anyhow::Error) -> ControlError {
     use crate::cmd::wt::FolderAssignError;
     match error.downcast_ref::<FolderAssignError>() {

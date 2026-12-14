@@ -15,7 +15,7 @@
 //! # The door it reuses
 //!
 //! There is exactly ONE way a daemon session becomes a pane:
-//! [`crate::panes::Panes::spawn_daemon_backed`] with `attach = Some(session)`.
+//! `crate::panes::Panes::spawn_daemon_backed` with `attach = Some(session)`.
 //! The probe here rides the existing spec pipeline: the off-loop workers
 //! (materialize + prewarm) list the daemon's sessions beside the launch-spec
 //! resolve they already own and ship the live targets on the same
@@ -24,7 +24,7 @@
 //! attached pane is byte-for-byte an ordinary daemon pane (same relay, same
 //! reconnect ladder, same `SessionFallback` degrade). Surplus sessions (more
 //! live agents than missing leaves) graft in as splits via
-//! [`super::adopt::graft`] — the `--adopt` mechanism — capped at the per-tab
+//! `super::adopt::graft` — the `--adopt` mechanism — capped at the per-tab
 //! pane limit, with the overflow named in the status line rather than
 //! silently dropped.
 //!
@@ -216,7 +216,7 @@ pub(crate) async fn probe(
 }
 
 /// Graft the plan's surplus sessions into tab `(gi, ti)` as splits, newest
-/// first — [`super::adopt::graft`], the `--adopt` mechanism, reused so the
+/// first — `super::adopt::graft`, the `--adopt` mechanism, reused so the
 /// split is again an ordinary daemon pane. Labeled with the agent program the
 /// daemon recorded at open, not the fallback shell the graft's spec argv
 /// names. Returns how many landed.

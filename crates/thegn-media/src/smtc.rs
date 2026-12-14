@@ -18,7 +18,7 @@
 //! (`String`/`bool`/`MediaState`), so no COM object crosses an `.await`. A timed
 //! out call keeps the worker busy until the OS returns, so later calls are
 //! refused rather than stacking threads. The pure enum/tick decoding lives in
-//! [`crate::smtc_decode`] (Linux-testable).
+//! `crate::smtc_decode` (Linux-testable).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

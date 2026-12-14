@@ -13,7 +13,7 @@
 //!   ticker threads — a host with no cgroup v2 never starts it.
 //! - **Warn.** Threshold crossings and `oom_kill` increments come from the pure
 //!   state machine in [`thegn_core::pane_memwatch`]. They go through the
-//!   notification path ([`crate::notify`], kind `resource_alert`, Alert), so
+//!   notification path (`crate::notify`, kind `resource_alert`, Alert), so
 //!   they reach the inbox, the red flag and the desktop, and name the worktree.
 //!   While a pane is at or above the warn threshold its card title carries a
 //!   badge ([`badge`]), cleared once usage drops below the re-arm threshold.

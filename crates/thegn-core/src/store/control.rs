@@ -1,5 +1,5 @@
 //! Control-plane registry seam: running pane daemons, session leases, and
-//! pairing credentials (v40; see [`crate::db_control`] for the SQLite impl).
+//! pairing credentials (v40; see `crate::db_control` for the SQLite impl).
 //!
 //! git stays the source of truth for worktrees; these tables are pure
 //! cache/coordination state — a daemon registers itself so clients can discover

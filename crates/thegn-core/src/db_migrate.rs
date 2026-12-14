@@ -42,7 +42,7 @@ impl crate::db::Db {
 /// Classify the on-disk `user_version` against `current` (this build's
 /// [`crate::db::SCHEMA_VERSION`]): `Some(on_disk)` when the DB was written by a
 /// newer-schema build (a different branch sharing the file), else `None`.
-/// Pure classifier — the caller (e.g. [`crate::db::Db::init`]) is responsible
+/// Pure classifier — the caller (e.g. `crate::db::Db::init`) is responsible
 /// for emitting the once-per-process warning.
 pub(crate) fn detect_newer_schema(on_disk: i64, current: i64) -> Option<i64> {
     (on_disk > current).then_some(on_disk)

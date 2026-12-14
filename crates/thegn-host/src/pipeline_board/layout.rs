@@ -6,7 +6,7 @@
 //! `now_ms`. That is the whole point: the rules that can be wrong in ways a
 //! screenshot won't show (column precedence, the columns↔stacked boundary, edge
 //! classification, the stall predicate) live in a function with unit tests, and
-//! [`super::view`] only turns the answer into glyphs.
+//! `super::view` only turns the answer into glyphs.
 //!
 //! # Doctrine
 //!
