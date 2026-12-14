@@ -11,6 +11,13 @@ const CONSUMER: &str = "media:mpd";
 pub(crate) fn resolve_opts(
     cfg: &MediaConfig,
 ) -> Result<thegn_media::ResolveOpts, SecretResolveFailure> {
+    resolve_opts_with(cfg, resolve_ref_for_outcome)
+}
+
+fn resolve_opts_with(
+    cfg: &MediaConfig,
+    mut resolve: impl FnMut(&SecretRef, &str) -> Result<Option<String>, SecretResolveFailure>,
+) -> Result<thegn_media::ResolveOpts, SecretResolveFailure> {
     let mut opts = cfg.resolve_opts();
     if opts.backend != thegn_media::BackendKind::Mpd
         && !(opts.backend == thegn_media::BackendKind::Auto && cfg!(target_os = "linux"))
@@ -22,24 +29,25 @@ pub(crate) fn resolve_opts(
 
     let configured = cfg.mpd.password.as_ref().map(|value| value.secret_ref());
     if let Some(reference) = configured.or(embedded.as_ref()) {
-        let value = match resolve_ref_for_outcome(reference, CONSUMER) {
+        let value = match resolve(reference, CONSUMER) {
             Ok(Some(value)) => value,
-            Ok(None) if opts.backend == thegn_media::BackendKind::Auto => {
+            Ok(None) => {
                 let outcome = SecretResolveFailure::Missing;
-                tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
-                opts.mpd_socket.clear();
-                return Ok(opts);
+                if opts.backend == thegn_media::BackendKind::Auto {
+                    tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
+                    opts.mpd_socket.clear();
+                    return Ok(opts);
+                }
+                return Err(outcome);
             }
-            Ok(None) => return Err(SecretResolveFailure::Missing),
-            Err(SecretResolveFailure::Missing)
-                if opts.backend == thegn_media::BackendKind::Auto =>
-            {
-                let outcome = SecretResolveFailure::Missing;
-                tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
-                opts.mpd_socket.clear();
-                return Ok(opts);
+            Err(outcome) => {
+                if opts.backend == thegn_media::BackendKind::Auto {
+                    tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
+                    opts.mpd_socket.clear();
+                    return Ok(opts);
+                }
+                return Err(outcome);
             }
-            Err(outcome) => return Err(outcome),
         };
         opts.mpd_password = Some(thegn_media::MpdPassword::new(value));
     }
@@ -49,6 +57,15 @@ pub(crate) fn resolve_opts(
 pub(crate) enum MediaClientError {
     Credential(String),
     Unavailable(thegn_media::Unavailable),
+}
+
+async fn resolve_opts_off_worker(
+    cfg: MediaConfig,
+    resolve: impl FnOnce(&MediaConfig) -> Result<thegn_media::ResolveOpts, SecretResolveFailure>
+    + Send
+    + 'static,
+) -> Result<Result<thegn_media::ResolveOpts, SecretResolveFailure>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || resolve(&cfg)).await
 }
 
 impl std::fmt::Display for MediaClientError {
@@ -63,9 +80,15 @@ impl std::fmt::Display for MediaClientError {
 pub(crate) async fn client_for(
     cfg: &MediaConfig,
 ) -> Result<thegn_media::MediaClient, MediaClientError> {
-    let opts = match resolve_opts(cfg) {
-        Ok(opts) => opts,
-        Err(outcome) => {
+    let opts = match resolve_opts_off_worker(cfg.clone(), resolve_opts).await {
+        Err(_) => {
+            tracing::warn!(target: "thegn::media", component = CONSUMER, "MPD credential resolution worker failed");
+            return Err(MediaClientError::Credential(
+                "credential resolution worker failed".into(),
+            ));
+        }
+        Ok(Ok(opts)) => opts,
+        Ok(Err(outcome)) => {
             tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD credential resolution refused");
             return Err(MediaClientError::Credential(outcome.to_string()));
         }
@@ -195,6 +218,47 @@ mod tests {
             assert!(opts.mpd_socket.is_empty());
         }
         assert!(opts.mpd_password.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_skips_mpd_for_every_credential_resolution_failure() {
+        let mut cfg = MediaConfig::default();
+        cfg.mpd.password = Some("env:TG_MPD_SECRET_DEFINITELY_UNSET".into());
+        for outcome in [
+            SecretResolveFailure::Missing,
+            SecretResolveFailure::Unavailable,
+            SecretResolveFailure::Denied,
+            SecretResolveFailure::OutcomeUnknown,
+        ] {
+            let opts = resolve_opts_with(&cfg, |_, _| Err(outcome.clone())).unwrap();
+            assert_eq!(opts.backend, thegn_media::BackendKind::Auto);
+            assert!(opts.mpd_socket.is_empty(), "{outcome}");
+            assert!(opts.mpd_password.is_none(), "{outcome}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_skips_mpd_when_credential_resolution_returns_no_value() {
+        let mut cfg = MediaConfig::default();
+        cfg.mpd.password = Some("env:TG_MPD_SECRET_DEFINITELY_UNSET".into());
+        let opts = resolve_opts_with(&cfg, |_, _| Ok(None)).unwrap();
+        assert_eq!(opts.backend, thegn_media::BackendKind::Auto);
+        assert!(opts.mpd_socket.is_empty());
+        assert!(opts.mpd_password.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn credential_resolution_runs_on_a_blocking_worker() {
+        let runtime_thread = std::thread::current().id();
+        let result = resolve_opts_off_worker(MediaConfig::default(), move |_| {
+            assert_ne!(std::thread::current().id(), runtime_thread);
+            Err(SecretResolveFailure::Missing)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(SecretResolveFailure::Missing)));
     }
 
     #[test]
