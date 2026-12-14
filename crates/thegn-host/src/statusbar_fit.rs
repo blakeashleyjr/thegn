@@ -295,6 +295,30 @@ mod tests {
         }
     }
 
+    /// THE-3477: bars help once listed the attention `✋` chip among the
+    /// chips that are "never the ones to go", while its priority sheds it
+    /// (last). Every chip that sentence names must really be a keeper.
+    #[test]
+    fn help_never_shed_sentence_names_only_keepers() {
+        let doc = include_str!("../../../docs/help/bars.md").replace('\n', " ");
+        let end = doc
+            .find("are never the ones to go")
+            .expect("bars help documents the never-shed chips");
+        let sentence = doc[..end].rsplit(['.', '—', ';']).next().unwrap_or("");
+        for (mention, id) in [
+            ("✋", BarItemId::Badge(BarBadge::Attention)),
+            ("LOCKED", BarItemId::Badge(BarBadge::Lock)),
+            ("help", BarItemId::Help),
+            ("daemon", BarItemId::Badge(BarBadge::Persist)),
+        ] {
+            if sentence.contains(mention) {
+                assert_eq!(priority(&id), KEEP, "{mention} in {sentence:?}");
+            }
+        }
+        assert!(sentence.contains("LOCKED"), "{sentence:?}");
+        assert_ne!(priority(&BarItemId::Badge(BarBadge::Attention)), KEEP);
+    }
+
     #[test]
     fn keepers_alone_may_still_overflow_but_are_never_dropped() {
         let items = vec![

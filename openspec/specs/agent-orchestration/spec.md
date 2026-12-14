@@ -456,6 +456,20 @@ evidence for a run MUST be bounded in both line count and line length.
 - **THEN** the result is recorded as inconclusive rather than being attributed
   to the build, the tests or the linter
 
+#### Scenario: A run stopped at its time limit blames nothing
+
+- **WHEN** a validation command is stopped because it exceeded the configured
+  test time limit, having already printed a test-failure or compiler line
+- **THEN** the result is classified as an environment fact before any output
+  line is consulted, and its stored evidence ends with the reason it stopped
+
+#### Scenario: Stored evidence carries no credentials
+
+- **WHEN** a failing validation run prints a credential (a provider token, a
+  bearer header, a private key block) in a line selected as evidence
+- **THEN** the stored evidence carries a redaction marker in its place, so the
+  credential reaches neither the database nor any revision brief
+
 ### Requirement: An approval is bound to the commit it was granted against
 
 thegn SHALL record an approval of a pipeline stage's output against a specific

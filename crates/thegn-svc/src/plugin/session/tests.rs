@@ -510,6 +510,137 @@ fn resident_failed_spawn_releases_admission_and_settled_identity_restarts() {
 }
 
 #[test]
+fn resident_release_pending_reports_a_closing_identity_without_blocking() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+    assert_eq!(supervisor.release_pending("absent"), None);
+
+    let shared = Shared::new();
+    let (release, ready) = tokio::sync::oneshot::channel::<()>();
+    let handle = runtime.spawn(async move {
+        drop(ready.await);
+    });
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "closing".into(),
+        Entry {
+            shared: shared.clone(),
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: Some(handle),
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    // Running (not closing): wait_for_release refuses at once, nothing pending.
+    assert_eq!(supervisor.release_pending("closing"), None);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    shared.close(CloseReason::Requested, deadline);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        supervisor.release_pending("closing"),
+        Some(deadline.into_std()),
+        "no outcome yet"
+    );
+    shared.outcome.send_replace(Some(SessionOutcome {
+        reason: CloseReason::Requested,
+        leader_reaped: true,
+        code: Some(0),
+        pipes_settled: true,
+        tree: TreeGuarantee::Unproven,
+        termination_requested: true,
+        errors: Vec::new(),
+        stderr_tail: Vec::new(),
+        stderr_bytes: 0,
+        stderr_lines: 0,
+        stderr_dropped_lines: 0,
+        stderr_truncated_lines: 0,
+    }));
+    assert_eq!(
+        supervisor.release_pending("closing"),
+        Some(deadline.into_std()),
+        "owner task not joined yet"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "probe must not wait for the close budget"
+    );
+
+    release.send(()).unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.release_pending("closing").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("owner finished");
+    });
+    supervisor.wait_for_release("closing").unwrap();
+}
+
+#[test]
+fn nonblocking_release_admission_observes_replacement_after_probe() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+    let first = Shared::new();
+    let first_deadline = Instant::now() + Duration::from_secs(20);
+    first.close(CloseReason::Requested, first_deadline);
+    let first_handle = runtime.spawn(async {});
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "changing".into(),
+        Entry {
+            shared: first,
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: Some(first_handle),
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    assert_eq!(
+        supervisor.release_pending("changing"),
+        Some(first_deadline.into_std())
+    );
+
+    let replacement = Shared::new();
+    let replacement_deadline = Instant::now() + Duration::from_secs(30);
+    replacement.close(CloseReason::Requested, replacement_deadline);
+    let replacement_handle = runtime.spawn(async {});
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "changing".into(),
+        Entry {
+            shared: replacement,
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: Some(replacement_handle),
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    assert!(
+        matches!(
+            supervisor.try_wait_for_release("changing"),
+            Ok(Some(deadline)) if deadline == replacement_deadline.into_std()
+        ),
+        "admission must recheck the entry that currently owns the key"
+    );
+
+    supervisor.0.registry.lock().unwrap().entries.remove("changing");
+}
+
+#[test]
 fn resident_owner_abort_before_first_poll_retains_custody_for_cleanup() {
     // A current-thread runtime is deliberately not driven until after abort.
     let runtime = tokio::runtime::Builder::new_current_thread()

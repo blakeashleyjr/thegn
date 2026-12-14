@@ -10745,11 +10745,14 @@ async fn event_loop<T: Terminal>(
                 let cfg = keymap.config().clone();
                 let tx = spec_tx.clone();
                 let wk = waker.clone();
+                let request_id = crate::perf_timing::PaneRequestId::next();
+                crate::perf_timing::pane_request_phase(request_id, "prewarm_start", None);
                 // The loop runs inside `rt.block_on`, so `Handle::current()` is
                 // infallible here; the worker's `spawn_blocking` thread needs
                 // it to `block_on` the attach probe below.
                 let rt = tokio::runtime::Handle::current();
                 task::spawn_blocking(move || {
+                    crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
                     // THE-84: the primary missing leaf — captured before the
                     // resolve below moves `missing` into the batch.
                     let first_leaf = missing.first().copied();
@@ -10836,8 +10839,15 @@ async fn event_loop<T: Terminal>(
                     let remote = crate::handlers::provision::worktree_is_remote(&wt);
                     let remembered_agent =
                         crate::handlers::provision::remembered_agent_row(&cfg, &wt);
+                    crate::perf_timing::pane_request_phase(
+                        request_id,
+                        "spec_worker_complete",
+                        None,
+                    );
                     if tx
                         .send(SpecBatch {
+                            request_id,
+                            request_ids: vec![request_id],
                             group: name,
                             worktree: wt,
                             tab: ti,
@@ -11092,7 +11102,7 @@ async fn event_loop<T: Terminal>(
             } else {
                 None
             };
-            crate::handlers::materialize::maybe_materialize(
+            if let Some(request_id) = crate::handlers::materialize::maybe_materialize(
                 &mut crate::handlers::materialize::MaterializeCtx {
                     materialize_inflight: &mut materialize_inflight,
                     materialize_failed: &materialize_failed,
@@ -11102,6 +11112,7 @@ async fn event_loop<T: Terminal>(
                     loading_state: &mut loading_state,
                     spawn_pending: &mut panes.spawn_pending,
                     pending_connect_failures: &mut pending_connect_failures,
+                    leaf_request_ids: &panes.leaf_request_ids,
                     dirty: &mut dirty,
                 },
                 keymap.config(),
@@ -11120,7 +11131,11 @@ async fn event_loop<T: Terminal>(
                 is_terminal,
                 quiet,
                 sandbox_override,
-            );
+            ) {
+                panes
+                    .materialize_owners
+                    .insert((name.clone(), ti), Some(request_id));
+            }
         }
         // The accordion's width (Normal → Half → Full) drives the chrome
         // geometry. Keep this before the relayout gate so the resized center
@@ -11653,6 +11668,13 @@ async fn event_loop<T: Terminal>(
                             &session,
                         );
                         remap_cold_workspace_ids(&mut session, &mut panes);
+                        if let Some(request_id) = request.after.pane_request_id
+                            && let Some(tab) = session.active_tab()
+                        {
+                            for leaf in panes.missing_leaves(tab) {
+                                panes.leaf_request_ids.insert(leaf, request_id);
+                            }
+                        }
                         let snapshot = session.layout_snapshot(&session.id, now_secs());
                         crate::db_task::persist_critical(move |db| {
                             if let Err(error) = crate::session::Session::write_layout(db, &snapshot)
@@ -12663,6 +12685,11 @@ async fn event_loop<T: Terminal>(
                 Some((donor, group)) => (Some(donor), group),
                 None => crate::handlers::terminal::finish_restore(&done.name, restored, &mut panes),
             };
+            if let Some(tab) = group.tabs.get(group.active_tab) {
+                for leaf in panes.missing_leaves(tab) {
+                    panes.leaf_request_ids.insert(leaf, done.request_id);
+                }
+            }
             if let Some(donor) = donor {
                 crate::handlers::terminal::forget_layout(donor, done.name.clone());
             }
@@ -21910,6 +21937,7 @@ async fn event_loop<T: Terminal>(
                     }
                     crate::agent::request_force_host(&key.0);
                     materialize_inflight.remove(&key);
+                    panes.materialize_owners.insert(key.clone(), None);
                     loading_state.remove(&key);
                     loading_remote.remove(&key);
                     model.load_steps.clear();
@@ -28750,7 +28778,7 @@ async fn event_loop<T: Terminal>(
                                                 dirty = true;
                                                 continue;
                                             }
-                                            let dir = match placement {
+                                            let split_dir = match placement {
                                                 crate::keymap::PanePlacement::Down => {
                                                     crate::center::Dir::Col
                                                 }
@@ -28783,17 +28811,77 @@ async fn event_loop<T: Terminal>(
                                                         chrome.center,
                                                     )
                                                 }
-                                                None => spawn_worktree_shell_pane(
-                                                    &mut panes,
-                                                    keymap.config(),
-                                                    pane_cwd.as_deref(),
-                                                    chrome.center,
-                                                ),
+                                                None => {
+                                                    if let Some(dir) = pane_cwd
+                                                        .as_deref()
+                                                        .filter(|dir| dir.is_dir())
+                                                    {
+                                                        let spawn_root = dir.to_path_buf();
+                                                        let worktree =
+                                                            dir.to_string_lossy().into_owned();
+                                                        if let Some(halt) =
+                                                            crate::agent::env_halt_reason(
+                                                                keymap.config(),
+                                                                &worktree,
+                                                            )
+                                                        {
+                                                            active_menu =
+                                                                Some(sandbox_halt_overlay(&halt));
+                                                            model.status = format!(
+                                                                "{} unavailable: {}",
+                                                                halt.placement, halt.reason
+                                                            );
+                                                            dirty = true;
+                                                            continue;
+                                                        }
+                                                        let Some(group) = session
+                                                            .active_group()
+                                                            .map(|group| group.name.clone())
+                                                        else {
+                                                            model.status = "No active worktree".into();
+                                                            dirty = true;
+                                                            continue;
+                                                        };
+                                                        let Some(tab) = session.active_tab() else {
+                                                            model.status = "No active tab".into();
+                                                            dirty = true;
+                                                            continue;
+                                                        };
+                                                        let split_target =
+                                                            crate::handlers::launch::SplitTarget {
+                                                                group,
+                                                                tab: session
+                                                                    .active_group()
+                                                                    .map(|g| g.active_tab)
+                                                                    .unwrap_or(0),
+                                                                focused_pane: tab.focused_pane,
+                                                                dir: split_dir,
+                                                                cwd: pane_cwd,
+                                                                worktree: Some(spawn_root),
+                                                            };
+                                                        crate::handlers::launch::spawn_resolve(
+                                                            launch_tx.clone(),
+                                                            waker.clone(),
+                                                            keymap.config().clone(),
+                                                            split_target.group.clone(),
+                                                            worktree,
+                                                            crate::handlers::launch::LaunchRequest::SplitShell(split_target),
+                                                        );
+                                                        model.status = "Resolving shell pane…".into();
+                                                        dirty = true;
+                                                        continue;
+                                                    }
+                                                    panes.spawn(
+                                                        keymap.config(),
+                                                        pane_cwd.as_deref(),
+                                                        chrome.center,
+                                                    )
+                                                }
                                             };
                                             match spawned {
                                                 Ok(new) => {
                                                     if let Some(tab) = session.active_tab_mut() {
-                                                        if tab.split_focused(dir, new) {
+                                                        if tab.split_focused(split_dir, new) {
                                                             need_relayout = true;
                                                         } else {
                                                             panes.table.remove(&new);
@@ -30521,14 +30609,23 @@ async fn event_loop<T: Terminal>(
                                 // materialize opens the shell off-thread (+ surfaces
                                 // any SpecError/halt). No on-loop launch_spec.
                                 let new = panes.reserve_ids(1);
+                                let request_id = crate::perf_timing::PaneRequestId::next();
+                                crate::perf_timing::pane_request_phase(
+                                    request_id,
+                                    "gesture_split",
+                                    None,
+                                );
+                                panes.leaf_request_ids.insert(new, request_id);
                                 if let Some(tab) = session.active_tab_mut() {
                                     if tab.split_focused(dir, new) {
                                         need_relayout = true;
                                     } else {
                                         panes.table.remove(&new);
+                                        panes.leaf_request_ids.remove(&new);
                                     }
                                 } else {
                                     panes.table.remove(&new);
+                                    panes.leaf_request_ids.remove(&new);
                                 }
                             }
                             Action::ForkSession => {
@@ -30788,15 +30885,24 @@ async fn event_loop<T: Terminal>(
                                 // launch_spec) — the active-tab materialize opens the
                                 // shell off-thread + surfaces any SpecError/halt.
                                 let new = panes.reserve_ids(1);
+                                let request_id = crate::perf_timing::PaneRequestId::next();
+                                crate::perf_timing::pane_request_phase(
+                                    request_id,
+                                    "gesture_split",
+                                    None,
+                                );
+                                panes.leaf_request_ids.insert(new, request_id);
                                 if let Some(tab) = session.active_tab_mut() {
                                     if tab.split_focused(dir, new) {
                                         need_relayout = true;
                                     } else {
                                         // Target missing or pane id already owned: reap it.
                                         panes.table.remove(&new);
+                                        panes.leaf_request_ids.remove(&new);
                                     }
                                 } else {
                                     panes.table.remove(&new);
+                                    panes.leaf_request_ids.remove(&new);
                                 }
                             }
                             // Pane geometry — resize grows the focused pane
@@ -31519,6 +31625,13 @@ async fn event_loop<T: Terminal>(
                                 // materialize opens the shell off-thread (no on-loop
                                 // launch_spec, no premature bare shell).
                                 let new = panes.reserve_ids(1);
+                                let request_id = crate::perf_timing::PaneRequestId::next();
+                                crate::perf_timing::pane_request_phase(
+                                    request_id,
+                                    "gesture_new_tab",
+                                    None,
+                                );
+                                panes.leaf_request_ids.insert(new, request_id);
                                 if let Some(tab) =
                                     session.active_group_mut().and_then(|g| g.active_tab_mut())
                                 {

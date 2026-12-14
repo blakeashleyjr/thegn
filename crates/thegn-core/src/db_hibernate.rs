@@ -3,7 +3,7 @@
 //! block (via the `conn()` accessor) so `db.rs` only carries the schema DDL.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
 use crate::store::{HibernationRow, HibernationStore};
@@ -68,23 +68,19 @@ impl HibernationStore for Db {
     }
 
     fn hibernation_for(&self, worktree_path: &str) -> Result<Option<HibernationRow>> {
-        let res = self.conn().query_row(
-            &format!("SELECT {COLS} FROM worktree_hibernations WHERE worktree_path=?1"),
-            params![worktree_path],
-            row_from,
-        );
-        // best-effort read: no rows is the None case; a real DB error is
-        // surfaced but still degrades to a miss (the worktree just isn't
-        // known-hibernated).
-        let r = match res {
-            Ok(v) => Some(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => {
-                tracing::warn!(target: "thegn::db", error = %e, "hibernation_for read failed; treating as a miss");
-                None
-            }
-        };
-        Ok(r)
+        // No row is the only "not hibernated" answer. Any other failure (a
+        // busy/locked DB, an undecodable row) is returned: treating it as a
+        // miss would let a caller act on a hibernated worktree as if it were
+        // live. Callers decide how to degrade.
+        let row = self
+            .conn()
+            .query_row(
+                &format!("SELECT {COLS} FROM worktree_hibernations WHERE worktree_path=?1"),
+                params![worktree_path],
+                row_from,
+            )
+            .optional()?;
+        Ok(row)
     }
 
     fn hibernations(&self) -> Result<Vec<HibernationRow>> {
@@ -169,5 +165,22 @@ mod tests {
             db.hibernation_for("/a").unwrap().unwrap().snapshot_id,
             "00000000000000000020-beef0000"
         );
+    }
+
+    /// Regression (THE-3482): a read failure other than "no row" was logged
+    /// and returned as `Ok(None)`, so a hibernated worktree read as live.
+    #[test]
+    fn hibernation_for_returns_an_error_for_an_unreadable_row() {
+        let db = Db::open_memory().unwrap();
+        db.put_hibernation(&row("/wt")).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktree_hibernations SET state=X'FF00' WHERE worktree_path='/wt'",
+                [],
+            )
+            .unwrap();
+        assert!(db.hibernation_for("/wt").is_err());
+        // A worktree with no row is still a plain miss.
+        assert!(db.hibernation_for("/other").unwrap().is_none());
     }
 }

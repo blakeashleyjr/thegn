@@ -192,6 +192,13 @@ pub fn router(state: ControlState) -> Router {
         .fold(Router::new(), |r, route| {
             r.route(route.path, (route.build)())
         });
+    // Same-uid CLI management remains available when the public Unix control
+    // listener has local-admin disabled. This path is not part of the public
+    // capability surface and always requires authenticated Unix peer identity.
+    let router = router.route(
+        "/_local/pairings/{id}",
+        axum::routing::delete(revoke_pairing_local),
+    );
     let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
     let router = match cors {
         Some(layer) => router.layer(layer),
@@ -877,6 +884,58 @@ fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: PairingStat
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
 
+/// A stream remains authorized only while its pairing still resolves as a
+/// live approved token. Local-admin peers have no pairing row to recheck.
+async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
+    if ctx.pairing_id == "local" {
+        return true;
+    }
+    let store = state.store.clone();
+    let pairing_id = ctx.pairing_id.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        tokio::task::spawn_blocking(move || {
+            store
+                .try_lock()
+                .ok()
+                .and_then(|store| store.pairing_for_auth(&pairing_id, now_ms()).ok())
+                .is_some_and(|row| row.is_some())
+        }),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok_and(|live| live))
+}
+
+async fn close_revoked_socket(socket: &mut WebSocket) {
+    // best-effort: the peer may have disconnected before revocation was observed.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: "pairing revoked or expired".into(),
+        }))),
+    )
+    .await;
+}
+
+async fn send_stream_frame(socket: &mut WebSocket, frame: Message) -> bool {
+    tokio::time::timeout(std::time::Duration::from_millis(250), socket.send(frame))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
+    ctx.pairing_id != "local"
+        && matches!(
+            frame,
+            EventFrame::Pairing {
+                pairing_id,
+                state: PairingState::Revoked,
+                ..
+            } if pairing_id == &ctx.pairing_id
+        )
+}
+
 pub(super) async fn revoke_pairing(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -895,6 +954,31 @@ pub(super) async fn revoke_pairing(
             axum::Json(json!({ "revoked": id })).into_response()
         }
         Err(e) => ControlError::Internal(e).into_response(),
+    }
+}
+
+async fn revoke_pairing_local(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !auth::implicit_local_admin(true, state.daemon_euid, headers.peer.as_ref()) {
+        return error_json(
+            StatusCode::UNAUTHORIZED,
+            ControlErrorCode::Unauthorized,
+            "local daemon management requires a matching Unix peer",
+        );
+    }
+    let res = {
+        let store = state.store.lock().expect("control store lock");
+        store.revoke_pairing(&id, now_ms())
+    };
+    match res {
+        Ok(()) => {
+            publish_pairing_state(&state, &id, PairingState::Revoked);
+            axum::Json(json!({ "revoked": id })).into_response()
+        }
+        Err(error) => ControlError::Internal(error).into_response(),
     }
 }
 
@@ -2549,15 +2633,23 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // before the receiver exists. Hello still goes out first; any intervening
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
+    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
+    expiry_check.tick().await;
     let hello = hello_frame(&state, &ctx);
     let Some(hello) = wire_message(&hello) else {
         return;
     };
-    if socket.send(hello).await.is_err() {
+    if !send_stream_frame(&mut socket, hello).await {
         return;
     }
     loop {
         tokio::select! {
+            _ = expiry_check.tick() => {
+                if !pairing_is_live(&state, &ctx).await {
+                    close_revoked_socket(&mut socket).await;
+                    return;
+                }
+            }
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Close(_))) => {
                     // COMPLETE the handshake before dropping the socket.
@@ -2572,7 +2664,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 }
                 None | Some(Err(_)) => return,
                 Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
+                    if !send_stream_frame(&mut socket, Message::Pong(payload)).await {
                         return;
                     }
                 }
@@ -2582,9 +2674,13 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
             },
             received = rx.recv() => match received {
                 Ok(frame) => {
+                    if is_pairing_revocation(&frame, &ctx) {
+                        close_revoked_socket(&mut socket).await;
+                        return;
+                    }
                     if filter.matches(&frame)
                         && let Some(message) = wire_message(&frame)
-                        && socket.send(message).await.is_err()
+                        && !send_stream_frame(&mut socket, message).await
                     {
                         return;
                     }
@@ -2594,7 +2690,12 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     if filter.signal_lag {
                         let frame = EventFrame::Lagged { missed };
-                        if socket.send(Message::Binary(frame.encode().into())).await.is_err() {
+                        if !send_stream_frame(
+                            &mut socket,
+                            Message::Binary(frame.encode().into()),
+                        )
+                        .await
+                        {
                             return;
                         }
                     }
@@ -2653,31 +2754,52 @@ pub(super) async fn events_sse(
         )
     });
     let rx = state.api.subscribe();
-    let events = futures_util::stream::unfold((rx, filter), |(mut rx, filter)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(frame) => {
-                    if !filter.matches(&frame) {
-                        continue;
+    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
+    expiry_check.tick().await;
+    let events = futures_util::stream::unfold(
+        (rx, filter, state, ctx, expiry_check),
+        |(mut rx, filter, state, ctx, mut expiry_check)| async move {
+            loop {
+                tokio::select! {
+                    _ = expiry_check.tick() => {
+                        if !pairing_is_live(&state, &ctx).await {
+                            return None;
+                        }
                     }
-                    let ev = sse::Event::default()
-                        .event(frame.kind())
-                        .data(frame_json(&frame).to_string());
-                    return Some((Ok::<_, std::convert::Infallible>(ev), (rx, filter)));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    if filter.signal_lag {
-                        let frame = EventFrame::Lagged { missed };
-                        let ev = sse::Event::default()
-                            .event(frame.kind())
-                            .data(frame_json(&frame).to_string());
-                        return Some((Ok::<_, std::convert::Infallible>(ev), (rx, filter)));
+                    received = rx.recv() => match received {
+                        Ok(frame) => {
+                            if is_pairing_revocation(&frame, &ctx) {
+                                return None;
+                            }
+                            if !filter.matches(&frame) {
+                                continue;
+                            }
+                            let ev = sse::Event::default()
+                                .event(frame.kind())
+                                .data(frame_json(&frame).to_string());
+                            return Some((
+                                Ok::<_, std::convert::Infallible>(ev),
+                                (rx, filter, state, ctx, expiry_check),
+                            ));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            if filter.signal_lag {
+                                let frame = EventFrame::Lagged { missed };
+                                let ev = sse::Event::default()
+                                    .event(frame.kind())
+                                    .data(frame_json(&frame).to_string());
+                                return Some((
+                                    Ok::<_, std::convert::Infallible>(ev),
+                                    (rx, filter, state, ctx, expiry_check),
+                                ));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
     sse::Sse::new(initial.chain(events)).into_response()
 }
 
@@ -2957,6 +3079,10 @@ async fn pump_attach(
     session: String,
     q: AttachQuery,
 ) {
+    if !pairing_is_live(&state, &ctx).await {
+        close_revoked_socket(&mut socket).await;
+        return;
+    }
     let kind = if q.observer {
         AttachKind::Observer
     } else {
@@ -3000,13 +3126,13 @@ async fn pump_attach(
         let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
         return;
     };
-    if socket.send(hello).await.is_err() {
+    if !send_stream_frame(&mut socket, hello).await {
         let _ = state.api.detach(&q.client_id, &session).await;
         let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
         return;
     }
     let snapshot_sent = match wire_message(&reply.snapshot) {
-        Some(snapshot) => socket.send(snapshot).await.is_ok(),
+        Some(snapshot) => send_stream_frame(&mut socket, snapshot).await,
         None => false,
     };
     if !snapshot_sent {
@@ -3015,12 +3141,20 @@ async fn pump_attach(
         return;
     }
     let mut frames = reply.frames;
+    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
+    expiry_check.tick().await;
     loop {
         tokio::select! {
+            _ = expiry_check.tick() => {
+                if !pairing_is_live(&state, &ctx).await {
+                    close_revoked_socket(&mut socket).await;
+                    break;
+                }
+            }
             frame = frames.recv() => match frame {
                 Some(f) => {
                     if let Some(message) = wire_message(&f)
-                        && socket.send(message).await.is_err()
+                        && !send_stream_frame(&mut socket, message).await
                     {
                         break;
                     }
@@ -3031,6 +3165,10 @@ async fn pump_attach(
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<AttachClientMsg>(&text) {
                         Ok(AttachClientMsg::Input { b64 }) => {
+                            if !pairing_is_live(&state, &ctx).await {
+                                close_revoked_socket(&mut socket).await;
+                                break;
+                            }
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
                                 && let Err(error) = state.api.send_typed_input(&session, bytes).await
                             {
@@ -3038,6 +3176,10 @@ async fn pump_attach(
                             }
                         }
                         Ok(AttachClientMsg::Resize { rows, cols }) => {
+                            if !pairing_is_live(&state, &ctx).await {
+                                close_revoked_socket(&mut socket).await;
+                                break;
+                            }
                             let _ = state.api.resize(&session, rows, cols).await; // best-effort: session may be gone; loop exits on next frame
                         }
                         Err(_) => {} // ignore malformed client frames
@@ -3045,6 +3187,10 @@ async fn pump_attach(
                 }
                 // Raw binary from the client = stdin bytes (the CLI's path).
                 Some(Ok(Message::Binary(bytes))) => {
+                    if !pairing_is_live(&state, &ctx).await {
+                        close_revoked_socket(&mut socket).await;
+                        break;
+                    }
                     if let Err(error) = state.api.send_typed_input(&session, bytes.to_vec()).await {
                         tracing::debug!(%error, session, "attach keystroke send failed");
                     }
@@ -3106,5 +3252,21 @@ mod tests {
         assert_eq!(expiry_ms(i64::MAX, Some(i64::MAX)), i64::MAX);
         // The stamp is always strictly in the future (never already-expired).
         assert!(expiry_ms(1_000_000, Some(i64::MAX)) > 1_000_000);
+    }
+}
+
+#[cfg(test)]
+mod stream_revocation_tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_local_admin_does_not_match_pairing_revocation_frames() {
+        let frame = EventFrame::Pairing {
+            pairing_id: "local".into(),
+            label: String::new(),
+            scope: String::new(),
+            state: PairingState::Revoked,
+        };
+        assert!(!is_pairing_revocation(&frame, &AuthCtx::local_admin()));
     }
 }

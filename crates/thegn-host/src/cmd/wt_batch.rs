@@ -232,7 +232,20 @@ fn validate_names(
             })
             .map_err(|error| lane_error(lane, error))?
         } else {
-            let base = worktree::human_base(&lane.name, cfg);
+            let base = worktree::human_base_checked(&lane.name, cfg)
+                .map_err(|error| lane_error(lane, error))?;
+            // An existing branch that is a path ancestor of `base` (`thegn`
+            // for `thegn/x`) clashes with every `-N` suffix, so the dedupe
+            // loop below would never end. Refuse the lane instead. Planned
+            // lanes cannot be ancestors: slugs never contain `/`.
+            if let Some(ancestor) = taken.ancestor_taken(&base) {
+                return Err(lane_error(
+                    lane,
+                    format!(
+                        "branch '{base}' cannot be created because branch '{ancestor}' already exists"
+                    ),
+                ));
+            }
             let mut candidate = base.clone();
             let mut suffix = 0;
             while branch_taken(&candidate, &taken, &planned) {
@@ -323,6 +336,93 @@ mod tests {
         drop(state);
     }
 
+    fn ancestor_test_repo(repo: &Path) {
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "test"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(thegn_core::util::git_ok(repo, args));
+        }
+    }
+
+    /// Run `validate_names` on a worker thread so a regression that spins
+    /// forever fails the test instead of hanging the suite.
+    fn validate_with_timeout(
+        repo: &Path,
+        cfg: Config,
+        names: &[&str],
+    ) -> std::result::Result<(), String> {
+        let repo = repo.to_path_buf();
+        let lanes: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| thegn_core::wt_batch::BatchLane {
+                name: (*name).into(),
+                base: None,
+                line: index + 1,
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = validate_names(
+                &repo,
+                &cfg,
+                &lanes,
+                false,
+                &ValidationOptions {
+                    base: None,
+                    env: None,
+                    profile: None,
+                    folder: None,
+                },
+            );
+            tx.send(result.map_err(|error| error.to_string()))
+                .expect("test receiver outlives the worker");
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("validate_names did not finish: dedupe loop spun on an ancestor collision")
+    }
+
+    #[test]
+    fn batch_refuses_lane_whose_prefix_ancestor_branch_exists() {
+        let state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        ancestor_test_repo(repo.path());
+        assert!(thegn_core::util::git_ok(repo.path(), &["branch", "thegn"]));
+        let cfg = Config {
+            branch_prefix: "thegn/".into(),
+            ..Config::default()
+        };
+        let error = validate_with_timeout(repo.path(), cfg, &["lane"]).unwrap_err();
+        assert!(error.contains("branch 'thegn' already exists"), "{error}");
+        drop(state);
+    }
+
+    #[test]
+    fn batch_plans_slash_lane_after_its_parent_lane_without_spinning() {
+        // Lane names are slugified, so `a/b` plans as `a-b` and an earlier
+        // lane `a` is never its path ancestor: the batch must finish planning.
+        let state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        ancestor_test_repo(repo.path());
+        let cfg = Config {
+            branch_prefix: String::new(),
+            ..Config::default()
+        };
+        validate_with_timeout(repo.path(), cfg, &["a", "a/b"]).unwrap();
+        drop(state);
+    }
+
     #[test]
     fn invalid_batch_name_creates_no_worktree() {
         let state = crate::testenv::IsolatedState::new();
@@ -379,6 +479,45 @@ mod tests {
             )
             .is_err()
         );
+        let worktrees =
+            thegn_core::util::git_out(repo.path(), &["worktree", "list"]).unwrap_or_default();
+        assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
+        assert!(!repo.path().join("checkouts").exists());
+        drop(state);
+    }
+
+    #[test]
+    fn empty_slug_lane_is_rejected_before_any_worktree_is_created() {
+        let state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        ancestor_test_repo(repo.path());
+        let lanes = repo.path().join("lanes.txt");
+        std::fs::write(&lanes, "good\n!!!\n").unwrap();
+        let cfg = Config {
+            branch_prefix: "topic-".into(),
+            worktrees_dir: repo.path().join("checkouts").display().to_string(),
+            ..Config::default()
+        };
+
+        let error = run(
+            &cfg,
+            &lanes.display().to_string(),
+            BatchOptions {
+                repo: Some(repo.path().display().to_string()),
+                base: None,
+                env: None,
+                profile: None,
+                exact_branch: false,
+                folder: None,
+                json: false,
+            },
+            Path::new("."),
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+
+        assert!(error.contains("line 2: !!!:"), "{error}");
+        assert!(error.contains("no letters or digits"), "{error}");
         let worktrees =
             thegn_core::util::git_out(repo.path(), &["worktree", "list"]).unwrap_or_default();
         assert_eq!(worktrees.lines().count(), 1, "{worktrees}");

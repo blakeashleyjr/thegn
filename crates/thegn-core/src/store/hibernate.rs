@@ -52,7 +52,8 @@ pub trait HibernationStore {
         snapshot_id: Option<&str>,
     ) -> Result<()>;
 
-    /// The row for one worktree, or `None`.
+    /// The row for one worktree, or `None` when there is no row. Any other
+    /// read failure (a locked DB, an undecodable row) is an error, never `None`.
     fn hibernation_for(&self, worktree_path: &str) -> Result<Option<HibernationRow>>;
 
     /// Every hibernation row, any state (UI + reaper sweep).

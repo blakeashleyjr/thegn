@@ -26,17 +26,43 @@ impl IntentStore for Db {
                 "SELECT id, kind, payload, created_at FROM intents
                  WHERE kind = ?1 ORDER BY id ASC",
             )?;
+            // The id always decodes (INTEGER PRIMARY KEY); the other columns
+            // may not (e.g. a row written by a different binary). Keep the
+            // decode result per id so only rows we return are deleted.
             let mapped = stmt.query_map(params![kind], |r| {
-                Ok(IntentRow {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    payload: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
+                let id: i64 = r.get(0)?;
+                let decoded = (|| {
+                    Ok(IntentRow {
+                        id,
+                        kind: r.get(1)?,
+                        payload: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                })();
+                Ok((id, decoded))
             })?;
-            mapped.filter_map(|r| r.ok()).collect()
+            let mut rows = Vec::new();
+            for entry in mapped {
+                let (id, decoded): (i64, rusqlite::Result<IntentRow>) = entry?;
+                match decoded {
+                    Ok(row) => rows.push(row),
+                    Err(error) => tracing::warn!(
+                        target: "thegn::db",
+                        kind = kind,
+                        id = id,
+                        error = %error,
+                        "stored intent row is unreadable; leaving it in place"
+                    ),
+                }
+            }
+            rows
         };
-        tx.execute("DELETE FROM intents WHERE kind = ?1", params![kind])?;
+        {
+            let mut delete = tx.prepare("DELETE FROM intents WHERE id = ?1")?;
+            for row in &rows {
+                delete.execute(params![row.id])?;
+            }
+        }
         tx.commit()?;
         Ok(rows)
     }
@@ -74,5 +100,36 @@ mod tests {
         assert_eq!(db.take_intents("focus_workspace").unwrap().len(), 1);
         // The other kind is untouched by the take above.
         assert_eq!(db.take_intents("other_kind").unwrap().len(), 1);
+    }
+
+    /// Regression (THE-3482): an undecodable row was dropped from the result
+    /// and then deleted by the kind-wide DELETE, so the intent was lost
+    /// silently. Only the rows that were returned are deleted now.
+    #[test]
+    fn take_keeps_an_undecodable_row_instead_of_deleting_it() {
+        let db = Db::open_memory().unwrap();
+        db.put_intent("focus_workspace", r#"{"repo":"/a"}"#)
+            .unwrap();
+        let bad = db.put_intent("focus_workspace", "{}").unwrap();
+        db.put_intent("focus_workspace", r#"{"repo":"/c"}"#)
+            .unwrap();
+        // A payload stored as a BLOB (e.g. by another binary) does not decode
+        // as text.
+        db.conn()
+            .execute("UPDATE intents SET payload=X'FF00' WHERE id=?1", [bad])
+            .unwrap();
+
+        let rows = db.take_intents("focus_workspace").unwrap();
+        let payloads: Vec<&str> = rows.iter().map(|r| r.payload.as_str()).collect();
+        assert_eq!(payloads, [r#"{"repo":"/a"}"#, r#"{"repo":"/c"}"#]);
+
+        let left: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM intents WHERE id=?1", [bad], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 1, "the unreadable intent must not be deleted");
+        assert!(db.take_intents("focus_workspace").unwrap().is_empty());
     }
 }

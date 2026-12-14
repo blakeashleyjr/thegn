@@ -383,6 +383,19 @@ fn claim_repo_slug(db: &Db, repo_path: &str, base: &str) -> Result<String> {
 }
 
 impl Db {
+    /// Whether another registered worktree records the same remote location.
+    /// Shared legacy SSH paths must not be removed when one row is brought
+    /// back locally.
+    pub fn worktree_location_used_by_other(&self, wt: &str, location: &str) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree != ?1 AND location = ?2)",
+                params![wt, location],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     /// [`WorkspaceStore::slug_for_repo`] for the UI loop and startup: an
     /// existing slug is read as usual, but a claim under another process's held
     /// write lock fails at once instead of waiting out the busy timeout. Callers

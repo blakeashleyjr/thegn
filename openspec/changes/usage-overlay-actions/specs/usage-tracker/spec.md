@@ -50,6 +50,45 @@ provider and the window closest to its limit, formatted as
 - **THEN** the badge shows the provider, percentage, and window with the highest
   usage percentage, and uses the configured severity thresholds for its color
 
+### Requirement: Gathered usage labels are safe and nonempty
+
+Every gathered account label SHALL have control characters removed, be limited
+to 64 characters, and remain nonempty. A configured label SHALL take precedence
+over a parsed account identity after sanitization. If the configured label and
+the credential-home display path both sanitize to empty, the row SHALL use a
+safe placeholder.
+
+#### Scenario: Configured labels are sanitized without losing precedence
+
+- **WHEN** a configured account label contains control characters or exceeds
+  the label length limit
+- **THEN** the gathered row uses its sanitized label instead of the parsed
+  identity label
+
+#### Scenario: A path-derived label sanitizes to empty
+
+- **WHEN** no configured label or usable identity exists and the credential
+  home path consists only of control characters
+- **THEN** the gathered row uses a nonempty safe placeholder
+
+### Requirement: Usage alerts follow effective gauge thresholds
+
+When both alert levels are enabled, a critical threshold below the warn
+threshold SHALL be clamped to the warn threshold, matching the usage gauge.
+A standalone critical threshold SHALL retain its configured value, and a
+disabled critical threshold SHALL remain disabled.
+
+#### Scenario: Critical threshold is below warn
+
+- **WHEN** warn is enabled at 90 percent and critical is enabled at 80 percent
+- **THEN** usage at 85 percent does not raise a Critical alert
+- **AND** Critical begins at the effective 90 percent threshold
+
+#### Scenario: Critical threshold is configured without warn
+
+- **WHEN** warn is disabled and critical is enabled at 80 percent
+- **THEN** Critical begins at 80 percent
+
 ### Requirement: Usage refresh preserves the reading position
 
 When new account data rebuilds an open Usage overlay, the overlay SHALL retain

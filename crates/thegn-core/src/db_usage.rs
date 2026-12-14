@@ -94,19 +94,31 @@ impl UsageStore for Db {
              WHERE account_key=?1 AND window=?2 AND sampled_at>=?3 \
              ORDER BY sampled_at",
         )?;
-        let rows = stmt
-            .query_map(params![account_key, window, since], |r| {
-                Ok(UsageSample {
-                    account_key: account_key.to_string(),
-                    window: window.to_string(),
-                    used_percent: r.get::<_, f64>(0)? as f32,
-                    resets_at: r.get::<_, Option<i64>>(1)?,
-                    sampled_at: r.get::<_, i64>(2)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map(params![account_key, window, since], |r| {
+            Ok(UsageSample {
+                account_key: account_key.to_string(),
+                window: window.to_string(),
+                used_percent: r.get::<_, f64>(0)? as f32,
+                resets_at: r.get::<_, Option<i64>>(1)?,
+                sampled_at: r.get::<_, i64>(2)?,
+            })
+        })?;
+        // A pure cache: a corrupt sample is logged and skipped so the rest of
+        // the history still draws.
+        let mut samples = Vec::new();
+        for row in rows {
+            match row {
+                Ok(sample) => samples.push(sample),
+                Err(error) => tracing::warn!(
+                    target: "thegn::db",
+                    account_key = account_key,
+                    window = window,
+                    error = %error,
+                    "stored usage sample is unreadable; skipping it"
+                ),
+            }
+        }
+        Ok(samples)
     }
 
     fn prune_usage_samples(&self, before: i64) -> Result<usize> {
@@ -245,5 +257,47 @@ mod tests {
             vec![(0, 40.0), (10 * 3600, 40.0), (11 * 3600, 60.0)],
             "the last steady sample bounds the climb to the final hour"
         );
+    }
+
+    /// Regression (THE-3482): an undecodable sample was dropped with no log.
+    #[test]
+    fn usage_history_logs_and_skips_an_undecodable_sample() {
+        #[derive(Clone)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = Db::open_memory().unwrap();
+        db.put_usage_samples(&[sample("a", "5h", 10.0, 100), sample("a", "5h", 30.0, 300)])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE usage_samples SET used_percent=X'FF00' WHERE sampled_at=300",
+                [],
+            )
+            .unwrap();
+
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        let hist = tracing::subscriber::with_default(subscriber, || {
+            db.usage_history("a", "5h", 0).unwrap()
+        });
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].sampled_at, 100);
+        let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("usage sample is unreadable"), "{log}");
     }
 }

@@ -219,6 +219,12 @@ threshold.
   capabilities, so it cannot contradict what the compositor renders over
   ssh/tmux
 
+#### Scenario: Probe overrides have a bounded wait
+
+- **WHEN** `THEGN_PROBE_MS` is set above two seconds
+- **THEN** both startup and `thegn doctor` cap the terminal probe wait at two
+  seconds, even when the terminal does not answer
+
 #### Scenario: Terminal.app's truecolor gate is colour-only
 
 - **WHEN** Terminal.app reports a `TERM_PROGRAM_VERSION` at or above the

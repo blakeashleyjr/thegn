@@ -146,7 +146,7 @@ before.
 
 Each PR-agent run holds a durable per-PR lease, so the PR queue and CI autofix cannot run two agents on the same PR at once; each admitted run spends exactly one attempt. A second dispatcher is refused while the lease is live. If thegn exits mid-run, the lease lapses within five minutes; the next PR-queue or CI-autofix pass clears the stale claim, notes that the previous agent's outcome is unknown, and may dispatch again. The attempt that run consumed stays spent.
 
-While a PR agent's lease is live, other refresh passes skip that PR entirely: no merge, re-run or status change happens under a running agent.
+When pre-effect re-attestation observes a live PR-agent lease, that merge, re-run or agent dispatch is skipped without changing the row's status, and the pass reports it as `agent_running`, not `needs_human`.
 
 If thegn cannot confirm a running PR agent's lease before it expires, it stops
 the agent and reports that the next refresh re-evaluates the row.
@@ -173,7 +173,13 @@ task for each unresolved review thread. The task is derived from THE-27's
 complete cached review snapshot, carries the thread anchor and comments in a
 bounded prompt, and uses the currently configured `[pr_queue] agent` role and
 `[pr_queue.prompts].review`. A later comment changes the revision and updates
-the same thread-keyed task instead of creating a duplicate.
+the same thread-keyed task instead of creating a duplicate. The revision
+tracks the newest 64 thread comments, including their IDs, so edits and
+delete-plus-add changes near the end of a long thread are detected. A thread
+someone resolves on the forge marks its task done; un-resolving it queues the
+task again. A thread the forge no longer reports at all (deleted, or dropped
+by a force-push) also marks its task done, but only when the forge returns a
+valid complete thread list.
 
 Tasks appear under their PR with role, status, and revision. Select a queued
 task and press `h` (**handle**), or choose `pr-review-task-handle` / “PR review

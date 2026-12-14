@@ -1090,7 +1090,11 @@ with `exec = "cli"`: with `exec = "auto"` or `"api"` the `exec_command` and
 whose saved transport prefix is stale is repaired on its next launch. Fly
 provisioning installs Nix even when running as root without sudo. A plain ssh
 host with `data = "in_env"` has the repo seeded at `env up` or session open into
-`$HOME/thegn-worktrees/<repo>/<worktree>`. The provider "provisioned" marker and cached sandbox home
+`$HOME/thegn-worktrees/<repo>/<worktree>-<hash>`, where `<hash>` is a short
+hash of the local worktree path, so same-named repos or worktrees never share a
+checkout. `env down` removes a remote checkout only when it has that layout
+under the host's `$HOME`; any other recorded remote path is left in place and
+only its location is cleared. The provider "provisioned" marker and cached sandbox home
 live in the state dir, so the CLI and daemon agree, and `.thegn-provisioned` is
 excluded from git in remote checkouts. Provisioning fails clearly when Nix is
 required but did not install, and interrupted Nix builds no longer leave the

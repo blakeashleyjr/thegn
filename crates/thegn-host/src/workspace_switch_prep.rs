@@ -8,6 +8,8 @@ type ConnectRegistry = (Vec<WorktreeRegistryRow>, Vec<String>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AfterSwitch {
+    /// Pane request that initiated a sidebar activation leading to this result.
+    pub(crate) pane_request_id: Option<crate::perf_timing::PaneRequestId>,
     pub(crate) focus_center: bool,
     pub(crate) landed_status: Option<String>,
     /// The DB-shaped sidebar entry `(slug, name, kind, repo_path)` of a project
@@ -1077,6 +1079,7 @@ mod tests {
             focus_active_row: true,
             region_bookmark: Some((true, Some("terminal".into()))),
             open_merge_queue: true,
+            pane_request_id: None,
         };
         let session = Session {
             id: "/repo".into(),

@@ -4,6 +4,18 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
+    assert_eq!(
+        parse_review_issue_id("pr:ghe@example-host|acme/widget#22"),
+        Some(("ghe", Some("example-host"), "acme/widget", 22))
+    );
+    assert_eq!(
+        parse_review_issue_id("pr:ghe:acme/widget#22"),
+        Some(("ghe", None, "acme/widget", 22))
+    );
+}
+
+#[test]
 fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     let ancestor_repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(ancestor_repo.path().join(".git")).unwrap();

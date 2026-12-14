@@ -855,9 +855,10 @@ fn claude_usage_at_with(
         if let Some(label) = home
             .label
             .as_deref()
-            .filter(|label| !label.trim().is_empty())
+            .map(thegn_core::usage::sanitize_usage_label)
+            .filter(|label| !label.is_empty())
         {
-            row.account_label = label.to_string();
+            row.account_label = label;
         }
         return row;
     }
@@ -881,8 +882,13 @@ fn claude_usage_at_with(
         // A configured label is the user's own name for this account and beats
         // the identity-derived one; `with_identity` still supplies the key and
         // the email/org/tier fields.
-        if let Some(l) = home.label.as_deref().filter(|l| !l.trim().is_empty()) {
-            u.account_label = l.to_string();
+        if let Some(label) = home
+            .label
+            .as_deref()
+            .map(thegn_core::usage::sanitize_usage_label)
+            .filter(|label| !label.is_empty())
+        {
+            u.account_label = label;
         }
         u
     };
@@ -1117,6 +1123,51 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn claude_consent_off_sanitizes_configured_label_without_statusline_snapshot() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("/fixture/claude-home"),
+            origin: HomeOrigin::Configured,
+            label: Some("work\rZAP".into()),
+        };
+        let cfg = UsageConfig {
+            allow_network: false,
+            ..hermetic(&["claude"])
+        };
+        let row = claude_usage_with(&cfg, None, &home, |_| None, |_| None);
+
+        assert_eq!(row.account_label, "workZAP");
+        assert_eq!(row.reason, thegn_core::usage::UsageReason::ConsentOff);
+        assert!(!row.account_label.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn claude_legacy_fetch_sanitizes_configured_label() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("/fixture/claude-home"),
+            origin: HomeOrigin::Configured,
+            label: Some(format!("work\rZAP{}", "x".repeat(80))),
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["claude"])
+        };
+        let row = claude_usage_at_with(&cfg, None, &home, "http://127.0.0.1:1/usage", |_| {
+            Some(thegn_core::usage::ClaudeCreds {
+                token: "fixture-token".into(),
+                plan: None,
+                rate_limit_tier: None,
+                expires_at: None,
+            })
+        });
+
+        assert_eq!(row.account_label, format!("workZAP{}", "x".repeat(57)));
+        assert!(!row.account_label.chars().any(char::is_control));
+        assert!(row.account_label.chars().count() <= 64);
     }
 
     #[test]

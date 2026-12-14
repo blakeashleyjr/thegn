@@ -224,7 +224,7 @@ impl ControlStore for Db {
             "SELECT {DAEMON_COLS} FROM daemons \
              WHERE scope = ?1 AND heartbeat_at >= ?2 ORDER BY started_at"
         ))?;
-        let rows = stmt.query_map(params![scope, now_ms - ttl_ms], daemon_row)?;
+        let rows = stmt.query_map(params![scope, now_ms.saturating_sub(ttl_ms)], daemon_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -242,7 +242,7 @@ impl ControlStore for Db {
                      WHERE scope = ?1 AND heartbeat_at >= ?2 \
                      ORDER BY heartbeat_at DESC, started_at DESC, daemon_id DESC LIMIT 1"
                 ),
-                params![scope, now_ms - ttl_ms],
+                params![scope, now_ms.saturating_sub(ttl_ms)],
                 daemon_row,
             )
             .optional()?)
@@ -919,6 +919,35 @@ mod tests {
             db.freshest_live_daemon("/state/a", 10_000, 6_000)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// Regression (THE-3482): `now_ms - ttl_ms` overflowed for an extreme TTL
+    /// (a panic in debug, a wrapped cutoff in release that flipped the
+    /// liveness filter). The cutoff now saturates.
+    #[test]
+    fn extreme_ttl_saturates_the_liveness_cutoff() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&daemon("d", "/state/a", 9_000)).unwrap();
+
+        // A huge negative TTL saturates the cutoff at i64::MAX: nothing is live.
+        assert!(
+            db.live_daemons("/state/a", 10_000, i64::MIN)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.freshest_live_daemon("/state/a", 10_000, i64::MIN)
+                .unwrap()
+                .is_none()
+        );
+
+        // A huge TTL from a negative clock saturates at i64::MIN: everything is live.
+        assert_eq!(db.live_daemons("/state/a", -10, i64::MAX).unwrap().len(), 1);
+        assert!(
+            db.freshest_live_daemon("/state/a", -10, i64::MAX)
+                .unwrap()
+                .is_some()
         );
     }
 }

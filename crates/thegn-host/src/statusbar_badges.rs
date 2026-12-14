@@ -263,6 +263,7 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         .filter(|account| {
             !cfg.hidden.iter().any(|hidden| {
                 hidden == &account.account_label
+                    || thegn_core::usage::sanitize_usage_label(hidden) == account.account_label
                     || account.home.as_ref().is_some_and(|home| {
                         thegn_core::util::expand_tilde(hidden) == home.display().to_string()
                     })
@@ -693,8 +694,8 @@ mod tests {
         assert_eq!(text.trim(), "claude 13% · 5h");
 
         let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
-        model.usage[1].account_label = "Test".into();
-        model.usage_cfg.hidden = vec!["Test".into()];
+        model.usage[1].account_label = "Work".into();
+        model.usage_cfg.hidden = vec!["Work ".into()];
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");

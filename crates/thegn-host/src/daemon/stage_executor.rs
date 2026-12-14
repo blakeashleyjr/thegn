@@ -558,9 +558,12 @@ enum SandboxedRun {
     Refused(String),
     /// Cancelled by pause/halt: record nothing.
     Cancelled,
-    /// The command ran to an end (a timeout reads as exit 124).
+    /// The command ran to an end (a timeout reads as exit 124, with
+    /// `timed_out` set so the classifier never reads its partial output as a
+    /// verdict about the code).
     Done {
         exit_code: Option<i32>,
+        timed_out: bool,
         text: String,
     },
 }
@@ -695,11 +698,22 @@ fn sandboxed_end(
         ValidationEnd::Exited(Some(125)) => {
             SandboxedRun::Refused("the validation sandbox refused to start (exit 125)".to_owned())
         }
-        ValidationEnd::Exited(exit_code) => SandboxedRun::Done { exit_code, text },
+        ValidationEnd::Exited(exit_code) => SandboxedRun::Done {
+            exit_code,
+            timed_out: false,
+            text,
+        },
+        // The note goes LAST: a timed-out run classifies as an environment
+        // error, whose digest is the output's tail, so the reason it stopped
+        // must be in that tail rather than buried above the partial output.
+        // Redact the captured prefix before appending structured text: an
+        // interrupted PEM block would otherwise consume the timeout reason.
         ValidationEnd::TimedOut => SandboxedRun::Done {
             exit_code: Some(124),
+            timed_out: true,
             text: format!(
-                "validation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped\n{text}"
+                "{}\nvalidation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped",
+                thegn_core::ci_log::redact(&text)
             ),
         },
         ValidationEnd::Cancelled => SandboxedRun::Cancelled,
@@ -771,16 +785,24 @@ async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_s
                     }
                 };
                 match run {
-                    SandboxedRun::Refused(why) => (ValidationClass::EnvironmentError, None, why),
+                    SandboxedRun::Refused(why) => {
+                        let digest = validation_evidence(&why, Some(&matcher));
+                        (ValidationClass::EnvironmentError, None, digest)
+                    }
                     SandboxedRun::Cancelled => {
                         // Cancelled (pause/halt): the run established nothing.
                         log_action(issue, row, "validate", "cancelled");
                         return Step::Stop;
                     }
-                    SandboxedRun::Done { exit_code, text } => {
-                        let class = thegn_core::pipeline_validate::classify(
+                    SandboxedRun::Done {
+                        exit_code,
+                        timed_out,
+                        text,
+                    } => {
+                        let class = thegn_core::pipeline_validate::classify_run(
                             exit_code,
                             false,
+                            timed_out,
                             Some(&matcher),
                             &text,
                         );
@@ -836,6 +858,13 @@ async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_s
         }
     }
     Step::Changed
+}
+
+/// Store refusal evidence through the same redacted, bounded digest path as a
+/// completed validation run. Scope setup diagnostics can include tool output
+/// and credentials, so they must never be persisted verbatim.
+fn validation_evidence(reason: &str, matcher: Option<&str>) -> String {
+    thegn_core::pipeline_validate::digest(reason, ValidationClass::EnvironmentError, matcher)
 }
 
 // --- advance ----------------------------------------------------------------
@@ -1311,6 +1340,7 @@ mod tests {
             sandboxed_end(ValidationEnd::Exited(Some(0)), 60, "ok".into()),
             SandboxedRun::Done {
                 exit_code: Some(0),
+                timed_out: false,
                 text: "ok".into()
             }
         );
@@ -1318,10 +1348,34 @@ mod tests {
             sandboxed_end(ValidationEnd::Exited(Some(125)), 60, String::new()),
             SandboxedRun::Refused(_)
         ));
+        // THE-3511: the timeout is flagged (so the classifier treats it as an
+        // environment error) and its note ends the text (so the tail digest
+        // says why the run stopped). The note used to lead the text.
         match sandboxed_end(ValidationEnd::TimedOut, 60, "out".into()) {
-            SandboxedRun::Done { exit_code, text } => {
+            SandboxedRun::Done {
+                exit_code,
+                timed_out,
+                text,
+            } => {
                 assert_eq!(exit_code, Some(124));
-                assert!(text.contains("60s") && text.ends_with("out"));
+                assert!(timed_out, "a timeout must be flagged as one");
+                assert!(text.starts_with("out") && text.ends_with("and was stopped"));
+                let partial =
+                    format!("        FAIL [  59.9s] thegn-core slow::under_contention\n{text}");
+                let class = thegn_core::pipeline_validate::classify_run(
+                    exit_code,
+                    false,
+                    timed_out,
+                    Some("nextest"),
+                    &partial,
+                );
+                assert_eq!(class, ValidationClass::EnvironmentError);
+                let digest =
+                    thegn_core::pipeline_validate::digest(&partial, class, Some("nextest"));
+                assert!(
+                    digest.contains("exceeded 60s"),
+                    "digest lost the cause: {digest}"
+                );
             }
             other => panic!("a timeout is a failed run, got {other:?}"),
         }
@@ -1394,6 +1448,64 @@ mod tests {
                 "\nFailed to start transient scope unit: Access denied\n",
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn refusal_evidence_is_redacted_and_obeys_digest_limits() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let refusal = format!(
+            "systemd scope could not start validation: Failed to start scope: {token}\n{}",
+            "diagnostic detail ".repeat(100)
+        );
+        let stored = validation_evidence(&refusal, Some("nextest"));
+        assert!(
+            !stored.contains(token),
+            "credential stored in refusal: {stored}"
+        );
+        assert!(
+            stored.lines().count() <= thegn_core::pipeline_validate::DIGEST_MAX_LINES,
+            "refusal evidence has too many lines"
+        );
+        assert!(
+            stored
+                .lines()
+                .all(|line| line.chars().count()
+                    <= thegn_core::pipeline_validate::DIGEST_MAX_LINE_CHARS),
+            "refusal evidence has an overlong line"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_pem_does_not_redact_the_structured_timeout_reason() {
+        use crate::platform::bounded_validation::ValidationEnd;
+        let run = sandboxed_end(
+            ValidationEnd::TimedOut,
+            60,
+            "-----BEGIN PRIVATE KEY-----\nsecret prefix".into(),
+        );
+        let SandboxedRun::Done { text, .. } = run else {
+            panic!("timeout must preserve a validation result")
+        };
+        let digest = thegn_core::pipeline_validate::digest(
+            &text,
+            ValidationClass::EnvironmentError,
+            Some("nextest"),
+        );
+        assert!(
+            digest.contains("exceeded 60s"),
+            "timeout reason lost: {digest}"
+        );
+        assert!(
+            digest.lines().count() <= thegn_core::pipeline_validate::DIGEST_MAX_LINES,
+            "timeout digest has too many lines"
+        );
+        assert!(
+            digest
+                .lines()
+                .all(|line| line.chars().count()
+                    <= thegn_core::pipeline_validate::DIGEST_MAX_LINE_CHARS),
+            "timeout digest has an overlong line"
         );
     }
 

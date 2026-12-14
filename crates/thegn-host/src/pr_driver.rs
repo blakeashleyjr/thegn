@@ -500,24 +500,13 @@ pub(crate) fn drive_queue(
                     step(PrqStatus::NeedsHuman.as_str(), &detail, &mut progress);
                     continue;
                 }
-                if let Err(reason) = reattest(db, forge, &loc, &item, &fetched) {
-                    let detail = effect_detail(reason, "merge");
-                    let moved = detail.contains("head moved before merge");
-                    let status = if moved {
-                        PrqStatus::Watching
-                    } else {
-                        PrqStatus::NeedsHuman
-                    };
-                    if let Err(error) =
-                        db.update_pr_status(&item.key, status.as_str(), None, Some(&detail), None)
-                    {
-                        tracing::debug!(target: "thegn::prq", %error, "could not persist pre-merge attestation hold");
-                    }
+                if let Err(refusal) = reattest(db, forge, &loc, &item, &fetched) {
+                    let (status, detail, needs_human) = reattest_hold(db, &item, &refusal, "merge");
                     out.warnings.push(format!("PR #{}: {detail}", item.number));
-                    if moved {
-                        out.blocked.push(item.number);
-                    } else {
+                    if needs_human {
                         out.needs_human.push(item.number);
+                    } else {
+                        out.blocked.push(item.number);
                     }
                     step(status.as_str(), &detail, &mut progress);
                     continue;
@@ -734,28 +723,14 @@ pub(crate) fn drive_queue(
                 // lot of red CI is a flake, and a re-run costs nothing but a
                 // little wall-clock.
                 if kind == TaskKind::PrCiFailure && attempts == 0 {
-                    if let Err(reason) = reattest(db, forge, &loc, &item, &fetched) {
-                        let detail = effect_detail(reason, "CI rerun");
-                        let moved = detail.contains("head moved before CI rerun");
-                        let status = if moved {
-                            PrqStatus::Watching
-                        } else {
-                            PrqStatus::NeedsHuman
-                        };
-                        if let Err(error) = db.update_pr_status(
-                            &item.key,
-                            status.as_str(),
-                            None,
-                            Some(&detail),
-                            None,
-                        ) {
-                            tracing::debug!(target: "thegn::prq", %error, "could not persist pre-rerun attestation hold");
-                        }
+                    if let Err(refusal) = reattest(db, forge, &loc, &item, &fetched) {
+                        let (status, detail, needs_human) =
+                            reattest_hold(db, &item, &refusal, "CI rerun");
                         out.warnings.push(format!("PR #{}: {detail}", item.number));
-                        if moved {
-                            out.blocked.push(item.number);
-                        } else {
+                        if needs_human {
                             out.needs_human.push(item.number);
+                        } else {
+                            out.blocked.push(item.number);
                         }
                         step(status.as_str(), &detail, &mut progress);
                         continue;
@@ -933,24 +908,14 @@ pub(crate) fn drive_queue(
                     step(PrqStatus::NeedsHuman.as_str(), &reason, &mut progress);
                     continue;
                 }
-                if let Err(reason) = reattest(db, forge, &loc, &item, &fetched) {
-                    let detail = effect_detail(reason, "agent dispatch");
-                    let moved = detail.contains("head moved before agent dispatch");
-                    let status = if moved {
-                        PrqStatus::Watching
-                    } else {
-                        PrqStatus::NeedsHuman
-                    };
-                    if let Err(error) =
-                        db.update_pr_status(&item.key, status.as_str(), None, Some(&detail), None)
-                    {
-                        tracing::debug!(target: "thegn::prq", %error, "could not persist pre-dispatch attestation hold");
-                    }
+                if let Err(refusal) = reattest(db, forge, &loc, &item, &fetched) {
+                    let (status, detail, needs_human) =
+                        reattest_hold(db, &item, &refusal, "agent dispatch");
                     out.warnings.push(format!("PR #{}: {detail}", item.number));
-                    if moved {
-                        out.blocked.push(item.number);
-                    } else {
+                    if needs_human {
                         out.needs_human.push(item.number);
+                    } else {
+                        out.blocked.push(item.number);
                     }
                     step(status.as_str(), &detail, &mut progress);
                     continue;
@@ -980,8 +945,13 @@ pub(crate) fn drive_queue(
                         continue;
                     }
                     Err(error) => {
-                        out.warnings.push(format!("PR #{}: could not record the agent dispatch ({error}); agent not started", item.number));
+                        let text = format!(
+                            "PR #{}: could not record the agent dispatch ({error}); agent not started",
+                            item.number
+                        );
+                        out.warnings.push(text.clone());
                         out.blocked.push(item.number);
+                        step(&current_status(db, &item.key), &text, &mut progress);
                         continue;
                     }
                 };
@@ -1200,7 +1170,7 @@ pub(crate) fn reattest(
     loc: &GitLoc,
     item: &PrItem,
     expected: &FetchedPr,
-) -> Result<(), String> {
+) -> Result<(), ReattestRefusal> {
     let fresh = forge
         .pr_status(loc, PrRef::Number(item.number))
         .map_err(|error| format!("could not re-attest PR before effect: {}", describe(&error)))?;
@@ -1213,7 +1183,7 @@ pub(crate) fn reattest(
     if fresh.head_ref_oid != expected.pr.head_ref_oid
         || fresh.head_ref_name != expected.pr.head_ref_name
     {
-        return Err("head moved before effect; refreshing".to_owned());
+        return Err(ReattestRefusal::HeadMoved);
     }
     if let Some(worktree) = item.worktree.as_deref() {
         let hint = format!("run `thegn pr queue rebind --pr {}`", item.number);
@@ -1222,34 +1192,33 @@ pub(crate) fn reattest(
             CheckoutRead::Missing => {
                 return Err(format!(
                     "queued checkout is missing or no longer a Git worktree; {hint}"
-                ));
+                )
+                .into());
             }
             CheckoutRead::Unreadable(why) => {
-                return Err(format!("queued checkout could not be read ({why}); {hint}"));
+                return Err(format!("queued checkout could not be read ({why}); {hint}").into());
             }
         };
         if !checkout_root_matches(loc, &actual_root, worktree)
             .ok_or_else(|| format!("queued checkout identity could not be verified; {hint}"))?
         {
-            return Err(format!(
-                "queued checkout now resolves to another repository; {hint}"
-            ));
+            return Err(
+                format!("queued checkout now resolves to another repository; {hint}").into(),
+            );
         }
         let branch = match read_checkout(loc, &["rev-parse", "--abbrev-ref", "HEAD"]) {
             CheckoutRead::Value(branch) => branch,
             CheckoutRead::Missing => {
-                return Err(format!(
-                    "queued checkout branch could not be verified; {hint}"
-                ));
+                return Err(format!("queued checkout branch could not be verified; {hint}").into());
             }
             CheckoutRead::Unreadable(why) => {
-                return Err(format!(
-                    "queued checkout branch could not be read ({why}); {hint}"
-                ));
+                return Err(
+                    format!("queued checkout branch could not be read ({why}); {hint}").into(),
+                );
             }
         };
         if !checkout_matches(Some(&branch), &expected.pr.head_ref_name) {
-            return Err(format!("queued checkout branch changed; {hint}"));
+            return Err(format!("queued checkout branch changed; {hint}").into());
         }
     }
     let current = db
@@ -1273,12 +1242,43 @@ pub(crate) fn reattest(
     if let Some(view) = lease.as_ref()
         && pr_queue::pr_agent_lease_live(Some(view), thegn_core::util::now_ms())
     {
-        return Err(format!(
-            "a PR agent is running (lease generation {}); not applying the effect",
-            view.generation
-        ));
+        return Err(ReattestRefusal::LeaseLive {
+            generation: view.generation,
+        });
     }
     Ok(())
+}
+
+/// Why `reattest` refused an effect. Callers branch on the variant, never on
+/// the wording: a moved head is a refresh, a live lease belongs to the running
+/// agent, and everything else needs a human.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReattestRefusal {
+    /// The forge head or head branch changed since this pass fetched the PR.
+    HeadMoved,
+    /// A PR agent admitted after this pass started holds the row's lease.
+    LeaseLive { generation: i64 },
+    /// Identity, checkout or queue-row attestation failed.
+    Other(String),
+}
+
+impl ReattestRefusal {
+    /// The human detail for this refusal, naming the blocked effect.
+    pub(crate) fn detail(&self, effect: &str) -> String {
+        match self {
+            Self::HeadMoved => format!("head moved before {effect}; refreshing"),
+            Self::LeaseLive { generation } => format!(
+                "a PR agent is running (lease generation {generation}); not applying the {effect}"
+            ),
+            Self::Other(reason) => reason.replace("before effect", &format!("before {effect}")),
+        }
+    }
+}
+
+impl From<String> for ReattestRefusal {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
 }
 
 fn checkout_root_matches(loc: &GitLoc, actual_root: &str, worktree: &str) -> Option<bool> {
@@ -1300,8 +1300,29 @@ fn checkout_root_matches(loc: &GitLoc, actual_root: &str, worktree: &str) -> Opt
     Some(actual_root.trim() == worktree)
 }
 
-fn effect_detail(reason: String, effect: &str) -> String {
-    reason.replace("before effect", &format!("before {effect}"))
+/// Map a pre-effect `reattest` refusal to the row's hold. A moved head goes
+/// back to watching; a live lease is the running agent's row, so nothing is
+/// written and the step reports `agent_running`; anything else needs a human.
+/// Returns the status to step, the detail, and whether the row needs a human.
+fn reattest_hold(
+    db: &Db,
+    item: &PrItem,
+    refusal: &ReattestRefusal,
+    effect: &str,
+) -> (PrqStatus, String, bool) {
+    let detail = refusal.detail(effect);
+    let (status, needs_human) = match refusal {
+        ReattestRefusal::HeadMoved => (PrqStatus::Watching, false),
+        ReattestRefusal::LeaseLive { .. } => (PrqStatus::AgentRunning, false),
+        ReattestRefusal::Other(_) => (PrqStatus::NeedsHuman, true),
+    };
+    if !matches!(refusal, ReattestRefusal::LeaseLive { .. })
+        && let Err(error) =
+            db.update_pr_status(&item.key, status.as_str(), None, Some(&detail), None)
+    {
+        tracing::debug!(target: "thegn::prq", %error, effect, "could not persist pre-effect attestation hold");
+    }
+    (status, detail, needs_human)
 }
 
 /// Reconcile the complete THE-27 review snapshot for one explicitly watched
@@ -1331,10 +1352,15 @@ fn refresh_review_tasks(
     let repo_ref = RepoRef { owner, repo };
     // The repo root is only a read-only forge/cache location for by-number
     // rows. It is never an executable identity and must not enter the task.
-    let query_worktree = item
-        .worktree
-        .as_deref()
-        .unwrap_or_else(|| repo_root.to_str().unwrap_or_default());
+    // Never fall back to an empty location: that would query the forge from
+    // the process cwd, which can belong to another repository's PR #N.
+    let Some(query_worktree) = item.worktree.as_deref().or_else(|| repo_root.to_str()) else {
+        out.warnings.push(format!(
+            "PR #{} review is stale: the repository root is not valid UTF-8 and the row has no worktree",
+            item.number
+        ));
+        return ReviewRefresh::Stale;
+    };
     let execution_worktree = item.worktree.as_deref().unwrap_or_default();
     let loc = GitLoc::from_db(query_worktree, None);
     let conversation = match forge.conversation(&loc, &repo_ref, item.number) {
@@ -1423,7 +1449,41 @@ fn refresh_review_tasks(
             )),
         }
     }
-    for upsert in plan.upserts {
+    let mut missed_pending_clear = false;
+    for clear in plan.pending_clears {
+        match db.clear_review_task_pending(&clear) {
+            Ok(true) => {}
+            Ok(false) => missed_pending_clear = true,
+            Err(error) => out.warnings.push(format!(
+                "PR #{} stale review revision could not be cleared: {error}",
+                item.number
+            )),
+        }
+    }
+    let mut upserts = plan.upserts;
+    if missed_pending_clear {
+        // The handoff may have promoted the stale pending snapshot just before
+        // our conditional clear. Reconcile once against the now-current roster
+        // so that revision is replaced by the snapshot in this refresh.
+        match db.list_review_tasks() {
+            Ok(rows) => {
+                let current: Vec<ExistingReviewTask> =
+                    rows.iter().map(ExistingReviewTask::from).collect();
+                match reconcile_review_tasks(&snapshot, context, &current) {
+                    Ok(retry) => upserts.extend(retry.upserts),
+                    Err(error) => out.warnings.push(format!(
+                        "PR #{} stale review revision could not be reconciled: {error}",
+                        item.number
+                    )),
+                }
+            }
+            Err(error) => out.warnings.push(format!(
+                "PR #{} stale review revision could not be rechecked: {error}",
+                item.number
+            )),
+        }
+    }
+    for upsert in upserts {
         let revised = upsert.existing_id.is_some();
         match db.upsert_review_task(&upsert) {
             Ok(_) => {
@@ -1446,7 +1506,7 @@ fn refresh_review_tasks(
         }
     }
 
-    let issue_id = format!("pr:{}:{}#{}", item.forge, repository, item.number);
+    let issue_id = thegn_core::pr_review_tasks::review_issue_id(&context, item.number);
     let has_task = db.list_review_tasks().is_ok_and(|rows| {
         rows.into_iter()
             .any(|row| row.issue_id == issue_id && row.status != AgentDispatchStatus::Done)
@@ -2315,6 +2375,7 @@ mod tests {
         queue_on_merge: std::sync::atomic::AtomicBool,
         confirm_direct: std::sync::atomic::AtomicBool,
         expected_head_cap: std::sync::atomic::AtomicBool,
+        on_first_status: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
     impl FakeForge {
         fn new(pr: Option<PrStatus>) -> Self {
@@ -2330,7 +2391,14 @@ mod tests {
                 queue_on_merge: std::sync::atomic::AtomicBool::new(false),
                 confirm_direct: std::sync::atomic::AtomicBool::new(true),
                 expected_head_cap: std::sync::atomic::AtomicBool::new(true),
+                on_first_status: Default::default(),
             }
+        }
+        /// Run `hook` on the first `pr_status` call, i.e. after the pass's
+        /// top-of-loop lease check, to model a concurrent writer.
+        fn on_first_status(self, hook: impl FnOnce() + Send + 'static) -> Self {
+            *self.on_first_status.lock().unwrap() = Some(Box::new(hook));
+            self
         }
         fn with_conversation(self, conversation: thegn_core::forge::model::PrConversation) -> Self {
             *self.conversation.lock().unwrap() = Some(conversation);
@@ -2410,6 +2478,10 @@ mod tests {
         }
         fn pr_status(&self, _: &GitLoc, pr: PrRef) -> Result<PrStatus, ForgeError> {
             self.record(format!("pr_status {pr:?}"));
+            let hook = self.on_first_status.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             let status = {
                 let mut sequence = self.status_sequence.lock().unwrap();
                 (!sequence.is_empty()).then(|| sequence.remove(0))
@@ -4718,7 +4790,7 @@ mod tests {
             &expected,
         );
 
-        assert!(matches!(result, Err(ref error) if error.contains("a PR agent is running")));
+        assert!(matches!(result, Err(ReattestRefusal::LeaseLive { .. })));
     }
 
     #[test]
@@ -4852,5 +4924,194 @@ mod tests {
         assert!(out.warnings.iter().any(|warning| {
             warning.contains("agent did not start:") && warning.contains("no attempt spent")
         }));
+    }
+
+    fn admit_concurrent_lease(db_path: &Path, key: &str, checkout_gen: i64) {
+        let other = Db::open_at(db_path).unwrap();
+        let request = pr_queue::PrAgentAdmit {
+            key,
+            expected_attempts: 0,
+            expected_checkout_gen: checkout_gen,
+            max_attempts: 3,
+            head: "abc",
+            blocker: "ci",
+            detail: "concurrent CI autofix",
+            lease_until_ms: crate::pr_agent_lease::lease_until_ms(),
+            owner_hint: Some("ci autofix"),
+            ci_candidate: None,
+        };
+        assert!(matches!(
+            other.admit_pr_agent(&request).unwrap(),
+            pr_queue::PrAgentAdmission::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn reattest_head_moved_refusal_is_typed_not_matched_on_wording() {
+        let (_dir, db) = temp_db("prq-reattest-typed");
+        db.enqueue_bound_pr(
+            "/repo",
+            7,
+            None,
+            "feat",
+            "main",
+            "github",
+            "https://github.com/me/repo/pull/7",
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let item = PrItem::from(&row);
+        let forge = FakeForge::new(Some(green_pr()));
+        let mut moved = fetched(vec![]);
+        moved.pr.head_ref_oid = "older".into();
+
+        let result = reattest(&db, &forge, &GitLoc::from_db("/repo", None), &item, &moved);
+
+        assert_eq!(result, Err(ReattestRefusal::HeadMoved));
+        assert_eq!(
+            ReattestRefusal::HeadMoved.detail("merge"),
+            "head moved before merge; refreshing"
+        );
+    }
+
+    /// THE-3499: a PR agent admitted (e.g. by CI autofix) after the
+    /// top-of-loop lease check but before the pre-merge re-attestation is the
+    /// running agent's row, not a needs-human hold.
+    #[test]
+    fn concurrent_lease_before_merge_reports_agent_running_not_needs_human() {
+        let (dir, db) = temp_db("prq-merge-concurrent-lease");
+        let row = enqueue_merge_test_row(&dir, &db);
+        let db_path = dir.path().join("prq-merge-concurrent-lease.db");
+        let (key, checkout_gen) = (row.key.clone(), row.checkout_gen);
+        let forge = FakeForge::new(Some(green_pr()))
+            .on_first_status(move || admit_concurrent_lease(&db_path, &key, checkout_gen));
+        let mut config = cfg();
+        config.merge_mode = thegn_core::config::PrMergeMode::Thegn;
+        let mut steps = Vec::new();
+
+        let out = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            Path::new("/repo"),
+            &db,
+            vec![PrItem::from(&row)],
+            |step| steps.push((step.status.to_owned(), step.detail.to_owned())),
+        );
+
+        assert!(out.needs_human.is_empty(), "{out:?}");
+        assert_eq!(out.blocked, vec![7], "{out:?}");
+        let (status, detail) = steps.last().unwrap();
+        assert_eq!(status, PrqStatus::AgentRunning.as_str());
+        assert!(detail.contains("a PR agent is running"), "{detail}");
+        assert!(!forge.calls().iter().any(|call| call.starts_with("merge")));
+        let held = db.list_pr_queue().unwrap().remove(0);
+        assert_ne!(held.status, PrqStatus::NeedsHuman.as_str());
+    }
+
+    /// THE-3499: a by-number row with a non-UTF-8 repo root must not query
+    /// the forge from an empty location (the process cwd).
+    #[test]
+    fn review_refresh_with_non_utf8_root_and_no_worktree_is_stale() {
+        let (_dir, db) = temp_db("prq-review-non-utf8");
+        let forge = FakeForge::new(Some(requested_pr()))
+            .with_conversation(review_conversation("rename this"));
+        let mut number_only = item();
+        number_only.worktree = None;
+        let Ok(root) = crate::platform::path_from_git_bytes(b"/repo-\xff") else {
+            return;
+        };
+        let mut out = PrOutcome::default();
+
+        let refresh = refresh_review_tasks(
+            &cfg(),
+            &forge,
+            &root,
+            &db,
+            &number_only,
+            &fetched(vec![]),
+            &mut out,
+        );
+
+        assert!(matches!(refresh, ReviewRefresh::Stale));
+        assert!(forge.calls().is_empty(), "{:?}", forge.calls());
+        assert!(
+            out.warnings
+                .iter()
+                .any(|warning| warning.contains("review is stale") && warning.contains("UTF-8")),
+            "{out:?}"
+        );
+    }
+
+    /// THE-3499: a DB error from agent admission still reports a step, so the
+    /// TUI row does not keep its previous status for the pass.
+    #[test]
+    fn agent_admission_db_error_steps_the_progress_callback() {
+        if crate::agent_run::headless_unsupported().is_some() {
+            return;
+        }
+
+        use crate::pr_authorship::tests::Fixture;
+
+        let fixture = Fixture::new();
+        let path = fixture.dir.path().to_str().unwrap();
+        let db = &fixture.db;
+        db.enqueue_bound_pr(
+            path,
+            7,
+            Some(path),
+            "fixture",
+            "main",
+            "github",
+            &fixture.pr.url,
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        db.update_pr_status(
+            &row.key,
+            PrqStatus::BlockedCi.as_str(),
+            None,
+            None,
+            Some(&fixture.pr.head_ref_oid),
+        )
+        .unwrap();
+        db.set_pr_agent_attempts(&row.key, 1).unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let sentinel = fixture.dir.path().join("agent-must-not-run");
+        let mut config = cfg();
+        config.watch = vec![PrWatchKind::Ci];
+        config.agent_command = format!("touch {} {{prompt}}", sentinel.display());
+        let mut forge = fixture.forge(vec![fixture.proof.clone(), fixture.proof.clone()]);
+        forge.pr.status_check_rollup = vec![
+            serde_json::from_value(serde_json::json!({"name":"test", "conclusion":"FAILURE"}))
+                .unwrap(),
+        ];
+        rusqlite::Connection::open(fixture.dir.path().join("fixture.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_admission BEFORE UPDATE OF agent_attempts ON pr_queue BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+            )
+            .unwrap();
+        let mut steps = Vec::new();
+
+        let out = drive_queue(
+            &config,
+            &uncontained_config(),
+            &forge,
+            fixture.dir.path(),
+            db,
+            vec![PrItem::from(&row)],
+            |step| steps.push((step.status.to_owned(), step.detail.to_owned())),
+        );
+
+        assert!(!sentinel.exists());
+        assert_eq!(out.blocked, vec![7], "{out:?}");
+        let (status, detail) = steps.last().unwrap();
+        assert!(
+            detail.contains("could not record the agent dispatch"),
+            "{steps:?}"
+        );
+        let current = db.list_pr_queue().unwrap().remove(0).status;
+        assert_eq!(status, &current);
     }
 }

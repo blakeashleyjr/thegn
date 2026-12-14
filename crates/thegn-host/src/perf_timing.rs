@@ -5,6 +5,68 @@
 use crate::perf::Histo;
 use std::time::{Duration, Instant};
 
+/// Opaque correlation token for one pane-opening gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PaneRequestId(u64);
+
+static NEXT_PANE_REQUEST_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static PANE_REQUEST_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn pane_request_nonce() -> u64 {
+    *PANE_REQUEST_NONCE.get_or_init(|| {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        time ^ (u64::from(std::process::id()) << 32)
+    })
+}
+
+impl PaneRequestId {
+    /// Allocate an opaque ID with a per-process nonce and sequence number.
+    pub(crate) fn next() -> Self {
+        let sequence = NEXT_PANE_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(pane_request_nonce().wrapping_add(sequence))
+    }
+
+    pub(crate) const fn value(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn from_value(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+/// Emit a redacted pane-request event. Its schema intentionally contains only
+/// the opaque ID, phase, and elapsed time.
+pub(crate) fn pane_request_phase(
+    request_id: PaneRequestId,
+    phase: &'static str,
+    elapsed_us: Option<u64>,
+) {
+    if !crate::perf::enabled() {
+        return;
+    }
+    if let Some(elapsed_us) = elapsed_us {
+        tracing::info!(
+            target: "thegn::perf",
+            request_id = request_id.value(),
+            phase,
+            elapsed_us,
+            "pane request phase"
+        );
+    } else {
+        tracing::info!(
+            target: "thegn::perf",
+            request_id = request_id.value(),
+            phase,
+            "pane request phase"
+        );
+    }
+}
+
 static EARLY_STARTUP_PHASES: std::sync::OnceLock<std::sync::Mutex<Vec<(&'static str, u64)>>> =
     std::sync::OnceLock::new();
 
@@ -92,6 +154,7 @@ pub(crate) fn flush_early_startup_phases() {
 pub(crate) struct LaunchPhase {
     name: &'static str,
     started: Option<Instant>,
+    request_id: Option<PaneRequestId>,
 }
 
 impl LaunchPhase {
@@ -99,6 +162,15 @@ impl LaunchPhase {
         Self {
             name,
             started: crate::perf::enabled().then(Instant::now),
+            request_id: None,
+        }
+    }
+
+    pub(crate) fn start_for(request_id: PaneRequestId, name: &'static str) -> Self {
+        Self {
+            name,
+            started: crate::perf::enabled().then(Instant::now),
+            request_id: Some(request_id),
         }
     }
 
@@ -108,12 +180,23 @@ impl LaunchPhase {
 
     fn record(&mut self) {
         if let Some(started) = self.started.take() {
-            tracing::info!(
-                target: "thegn::perf",
-                phase = self.name,
-                duration_us = started.elapsed().as_micros() as u64,
-                "pane launch phase"
-            );
+            let duration_us = started.elapsed().as_micros() as u64;
+            if let Some(request_id) = self.request_id {
+                tracing::info!(
+                    target: "thegn::perf",
+                    request_id = request_id.value(),
+                    phase = self.name,
+                    duration_us,
+                    "pane launch phase"
+                );
+            } else {
+                tracing::info!(
+                    target: "thegn::perf",
+                    phase = self.name,
+                    duration_us,
+                    "pane launch phase"
+                );
+            }
         }
     }
 }
@@ -242,6 +325,74 @@ impl WriterMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_request_trace_captures_interleaved_phases_and_redacts_launch_data() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let previous_enabled = crate::perf::enabled();
+        crate::perf::set_enabled(true);
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let first = PaneRequestId::next();
+        let second = PaneRequestId::next();
+        tracing::subscriber::with_default(subscriber, || {
+            pane_request_phase(first, "spec_worker_complete", Some(17));
+            LaunchPhase::start_for(second, "pane.host_spawn_and_session_schedule").finish();
+            pane_request_phase(second, "bridge_open_start", None);
+        });
+        crate::perf::set_enabled(previous_enabled);
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_ne!(first, second);
+        assert!(log.contains(&format!("request_id={}", first.value())), "{log}");
+        assert!(log.contains(&format!("request_id={}", second.value())), "{log}");
+        assert!(log.contains("spec_worker_complete"), "{log}");
+        assert!(log.contains("pane.host_spawn_and_session_schedule"), "{log}");
+        assert!(log.contains("bridge_open_start"), "{log}");
+        assert!(log.contains("elapsed_us=17"), "{log}");
+        assert!(log.contains("duration_us="), "{log}");
+        assert!(log.contains("pane request phase"), "{log}");
+        assert!(log.contains("pane launch phase"), "{log}");
+        for forbidden in [
+            "argv=",
+            "env=",
+            "credential_id=",
+            "--request-secret-argv",
+            "SECRET_ENV_VALUE",
+            "credential-sentinel",
+        ] {
+            assert!(!log.contains(forbidden), "trace leaked {forbidden}: {log}");
+        }
+    }
 
     #[test]
     fn dispatch_and_early_continue_are_active_but_poll_wait_is_not() {

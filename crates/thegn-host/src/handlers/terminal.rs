@@ -187,6 +187,7 @@ pub(crate) fn fresh_group(name: &str, panes: &mut Panes) -> crate::session::Work
 pub(crate) struct RestoreDone {
     pub workspace: String,
     pub name: String,
+    pub request_id: crate::perf_timing::PaneRequestId,
     pub restored: Result<
         Option<(
             String,
@@ -203,6 +204,7 @@ pub(crate) struct RestoreDone {
 pub(crate) fn request_restore(
     workspace: String,
     name: String,
+    request_id: crate::perf_timing::PaneRequestId,
     tx: tokio::sync::mpsc::UnboundedSender<RestoreDone>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
@@ -213,6 +215,7 @@ pub(crate) fn request_restore(
         let _ = tx.send(RestoreDone {
             workspace,
             name,
+            request_id,
             restored,
         }); // best-effort: send: the UI may have exited
         let _ = waker.wake(); // best-effort: waker pulse: completion must wake the blocked loop

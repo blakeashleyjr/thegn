@@ -176,6 +176,11 @@ mcp_proxy/context.rs
 # TEST-ONLY cfg (cmd/session_track.rs, THE-3310): the whitespace-basename tracking
 # regression also creates a basename ending in `:`, which Windows cannot name.
 cmd/session_track.rs
+# TEST-ONLY cfg (cmd/bundle.rs, THE-3652): the archive-replacement regression
+# sets a Unix mode on the previous archive to prove it is preserved.
+cmd/bundle.rs
+# TEST-ONLY cfg (ssh_shim.rs, THE-3477): a Linux-only fake-ssh fixture test.
+ssh_shim.rs
 # TEST-ONLY cfg (dint-2 integration, THE-514-S1): a symlinked drawer worktree identity test.
 drawer_state.rs
 # hibernator.rs (dint-2 integration, THE-442): path_authority encodes raw Unix path bytes

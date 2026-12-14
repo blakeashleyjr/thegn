@@ -525,6 +525,17 @@ impl BranchSet {
             .any(|t| t.starts_with(&b_slash) || branch.starts_with(&format!("{t}/")))
     }
 
+    /// The taken name that is a path ancestor of `branch` (`thegn` for
+    /// `thegn/x`), if any. Git cannot store both refs, and no `-N` suffix on
+    /// the last component clears the clash, so [`dedupe`] would never finish;
+    /// callers must refuse such a base instead of suffixing it.
+    pub fn ancestor_taken(&self, branch: &str) -> Option<&str> {
+        self.taken
+            .iter()
+            .find(|t| branch.starts_with(&format!("{t}/")))
+            .map(String::as_str)
+    }
+
     /// Drop a name from the set — used when renaming a worktree so its own
     /// current branch doesn't count as a collision against the new name.
     pub fn remove(&mut self, branch: &str) {
@@ -554,8 +565,23 @@ pub fn candidate_name(cfg: &Config) -> String {
 }
 
 /// The branch-name base for a human-provided name: `{prefix}{slug}`.
+///
+/// A name with no alphanumerics slugifies to nothing, so the result is just
+/// the prefix (possibly empty) and is not a usable branch name on its own;
+/// [`branch_name_checked`] refuses it.
 pub fn human_base(human: &str, cfg: &Config) -> String {
     format!("{}{}", cfg.branch_prefix, util::slugify(human))
+}
+
+/// Return a human branch base, refusing names whose slug contains no letters
+/// or digits.
+pub fn human_base_checked(human: &str, cfg: &Config) -> Result<String, String> {
+    if util::slugify(human).is_empty() {
+        return Err(format!(
+            "'{human}' has no letters or digits to build a branch name from"
+        ));
+    }
+    Ok(human_base(human, cfg))
 }
 
 /// The default `[issues.start] session_name_template`: the issue key then a
@@ -633,6 +659,9 @@ pub fn issue_branch_name(template: &str, provider: &str, identifier: &str, title
 }
 
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
+///
+/// Never terminates when a taken name is a path ancestor of `base`; check
+/// [`BranchSet::ancestor_taken`] first.
 pub fn dedupe(base: &str, taken: &BranchSet) -> String {
     let mut candidate = base.to_string();
     let mut n = 0;
@@ -644,17 +673,25 @@ pub fn dedupe(base: &str, taken: &BranchSet) -> String {
 }
 
 /// Generate a collision-free branch name, refusing if Git cannot provide the
-/// branch inventory needed to prove that the name is free.
+/// branch inventory needed to prove that the name is free, if `human` has no
+/// characters a branch name can keep, or if an existing branch is a path
+/// ancestor of the name (no suffix can clear that clash).
 pub fn branch_name_checked(
     root: &Path,
     human: Option<&str>,
     cfg: &Config,
 ) -> Result<String, String> {
     let base = match human {
-        Some(name) => human_base(name, cfg),
+        Some(name) => human_base_checked(name, cfg)?,
         None => candidate_name(cfg),
     };
-    Ok(dedupe(&base, &BranchSet::load_checked(root)?))
+    let taken = BranchSet::load_checked(root)?;
+    if let Some(ancestor) = taken.ancestor_taken(&base) {
+        return Err(format!(
+            "branch '{base}' cannot be created because branch '{ancestor}' already exists"
+        ));
+    }
+    Ok(dedupe(&base, &taken))
 }
 
 /// Best effort; failures are logged at debug; use the `_checked` variant when
@@ -1162,7 +1199,20 @@ impl std::fmt::Display for DestructiveError {
 
 /// Run a destructive git command, keeping stderr so a failure carries its
 /// reason, and retry within a bound only when it lost a lock race.
-fn git_destructive(root: &Path, args: &[&str]) -> Result<(), DestructiveError> {
+///
+/// Arguments are `OsStr`-like so a non-UTF-8 worktree path reaches Git
+/// byte-for-byte. A refusal with no stderr still names the command and its
+/// exit status, so callers never report an empty reason.
+fn git_destructive<S: AsRef<std::ffi::OsStr>>(
+    root: &Path,
+    args: &[S],
+) -> Result<(), DestructiveError> {
+    let describe = || {
+        args.iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     #[cfg(test)]
     if WORKTREE_NEXT_DESTRUCTIVE_TIMEOUT.replace(false) {
         return Err(DestructiveError::Failed(
@@ -1176,18 +1226,25 @@ fn git_destructive(root: &Path, args: &[&str]) -> Result<(), DestructiveError> {
         #[cfg(test)]
         WORKTREE_DESTRUCTIVE_ATTEMPTS.set(attempt);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let outcome = crate::git_run::git_run_fenced(root, args, &destructive_policy(), &cancel);
+        let outcome = crate::git_run::git_run_fenced_os(root, args, &destructive_policy(), &cancel);
         match outcome {
             outcome if outcome.is_success() => return Ok(()),
-            crate::git_run::GitOutcome::Exit { stderr_tail, .. } => {
+            crate::git_run::GitOutcome::Exit { code, stderr_tail } => {
                 if attempt >= LOCK_RETRY_ATTEMPTS || !is_lock_contention(&stderr_tail) {
+                    if stderr_tail.trim().is_empty() {
+                        let code = code.map_or_else(|| "a signal".to_string(), |c| c.to_string());
+                        return Err(DestructiveError::Refused(format!(
+                            "git {} exited with {code}",
+                            describe()
+                        )));
+                    }
                     return Err(DestructiveError::Refused(stderr_tail));
                 }
             }
             outcome => {
                 return Err(DestructiveError::Failed(format!(
                     "git {}: {outcome}",
-                    args.join(" ")
+                    describe()
                 )));
             }
         }
@@ -1214,13 +1271,24 @@ pub fn remove_detailed(
             util::git_common_dir(root).join("thegn-git.lock").display()
         )
     })?;
-    let path_s = path.to_string_lossy();
+    let path_s = path.as_os_str();
     let mut failure = None;
     let mut removed = true;
-    if let Err(first) = git_destructive(root, &["worktree", "remove", &path_s]) {
+    if let Err(first) = git_destructive(
+        root,
+        &[std::ffi::OsStr::new("worktree"), "remove".as_ref(), path_s],
+    ) {
         match first {
             DestructiveError::Refused(first) => {
-                match git_destructive(root, &["worktree", "remove", "--force", &path_s]) {
+                match git_destructive(
+                    root,
+                    &[
+                        std::ffi::OsStr::new("worktree"),
+                        "remove".as_ref(),
+                        "--force".as_ref(),
+                        path_s,
+                    ],
+                ) {
                     Ok(()) => {}
                     Err(forced) => {
                         removed = false;
@@ -1381,12 +1449,39 @@ pub fn clean_target(path: &Path) -> std::io::Result<u64> {
     let cleaned = if has_cargo && util::have("cargo") {
         // `cargo clean` takes the build lock, so it can't corrupt a concurrent
         // build — it waits. Fall back to rm if cargo errors (e.g. no toolchain).
-        std::process::Command::new("cargo")
+        // Never inherit stdio: this runs inside the live host (monitor
+        // auto-clean, hydrate on merge) and cargo's "Removed N files" line or
+        // an error would land on the TUI's alternate screen. Keep stderr for
+        // the log instead.
+        match std::process::Command::new("cargo")
             .arg("clean")
             .current_dir(path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                tracing::debug!(
+                    target: "thegn::worktree",
+                    path = %path.display(),
+                    status = %output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                    "cargo clean failed; removing target directly"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "thegn::worktree",
+                    path = %path.display(),
+                    %error,
+                    "could not run cargo clean; removing target directly"
+                );
+                false
+            }
+        }
     } else {
         false
     };
@@ -2406,6 +2501,43 @@ mod tests {
     }
 
     #[test]
+    fn branch_name_checked_refuses_a_name_without_alphanumerics() {
+        let repo = temp_repo("empty-slug");
+        let cfg = Config::default();
+        assert_eq!(human_base("!!!", &cfg), cfg.branch_prefix);
+        let err = branch_name_checked(&repo, Some("!!!"), &cfg).unwrap_err();
+        assert!(err.contains("no letters or digits"), "{err}");
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: test cleanup
+    }
+
+    #[test]
+    fn branch_name_checked_refuses_when_an_ancestor_branch_exists() {
+        let repo = temp_repo("ancestor-branch");
+        assert!(util::git_ok(&repo, &["branch", "thegn"]));
+        let cfg = Config {
+            branch_prefix: "thegn/".into(),
+            ..Config::default()
+        };
+        // On a worker thread: the regression is an endless dedupe loop, which
+        // must fail this test rather than hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_repo = repo.clone();
+        std::thread::spawn(move || {
+            tx.send(branch_name_checked(&worker_repo, Some("lane"), &cfg))
+                .expect("test receiver outlives the worker");
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("branch_name_checked spun on an ancestor collision")
+            .unwrap_err();
+        assert!(err.contains("branch 'thegn' already exists"), "{err}");
+        let taken = BranchSet::from_names(["thegn".to_string()]);
+        assert_eq!(taken.ancestor_taken("thegn/lane"), Some("thegn"));
+        assert_eq!(taken.ancestor_taken("thegn-lane"), None);
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: test cleanup
+    }
+
+    #[test]
     fn human_base_slugifies() {
         let cfg = Config::default();
         assert_eq!(
@@ -2603,6 +2735,52 @@ mod tests {
     }
 
     #[test]
+    fn destructive_refusal_with_empty_stderr_names_the_command() {
+        let repo = temp_repo("empty-stderr");
+        // `git config --get` of a missing key exits 1 with empty stderr, the
+        // shape a silent destructive failure has.
+        let err = git_destructive(&repo, &["config", "--get", "thegn.missing"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "git config --get thegn.missing exited with 1",
+        );
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: test cleanup
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_detailed_handles_a_non_utf8_worktree_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        temp_repo_in(&repo);
+        let name = std::ffi::OsStr::from_bytes(b"lane-\xff");
+        let checkout = scratch.path().join(name);
+        match std::fs::create_dir(&checkout) {
+            Ok(()) => std::fs::remove_dir(&checkout).unwrap(),
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                tracing::warn!(%error, "skipping: filesystem rejects non-UTF-8 names");
+                let _ = std::fs::remove_dir_all(&repo);
+                return;
+            }
+            Err(error) => panic!("unexpected scratch collision: {error}"),
+        }
+        assert!(
+            util::git_cmd(&repo)
+                .args(["worktree", "add", "-q", "-b", "odd"])
+                .arg(&checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(checkout.is_dir());
+        remove_detailed(&repo, &checkout, "odd", true).unwrap();
+        assert!(!checkout.exists(), "the exact path must be removed");
+        assert!(!branch_exists(&repo, "odd"));
+    }
+
+    #[test]
     fn non_contention_failure_is_not_retried_and_carries_git_reason() {
         let repo = temp_repo("no-retry");
         WORKTREE_DESTRUCTIVE_ATTEMPTS.set(0);
@@ -2738,6 +2916,77 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_does_not_let_cargo_write_to_the_terminal() {
+        const CHILD_ENV: &str = "THEGN_CLEAN_TARGET_STDIO_CHILD";
+        const PROJECT_ENV: &str = "THEGN_CLEAN_TARGET_STDIO_PROJECT";
+        const STDERR_MARKER: &str = "CARGO_CLEAN_STDERR_SENTINEL";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let project = PathBuf::from(std::env::var_os(PROJECT_ENV).unwrap());
+            clean_target(&project).unwrap();
+            return;
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join("bin");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
+        std::fs::write(project.join("target/debug/bin"), vec![0u8; 16]).unwrap();
+        let mark = scratch.path().join("stdio");
+        let cargo = bin.join("cargo");
+        std::fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\n\
+                 if [ /dev/stdout -ef /dev/null ]; then out=null; else out=inherited; fi\n\
+                 if [ /dev/stdin -ef /dev/null ]; then in=null; else in=inherited; fi\n\
+                 printf '%s %s\\n' \"$out\" \"$in\" > '{}'\n\
+                 echo '     Removed 3 files'\n\
+                 echo '{}' >&2\n",
+                mark.display(),
+                STDERR_MARKER
+            ),
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&cargo).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::clean_target_does_not_let_cargo_write_to_the_terminal",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(PROJECT_ENV, project.as_os_str())
+            .env("PATH", bin.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output
+                .stderr
+                .windows(STDERR_MARKER.len())
+                .any(|window| window == STDERR_MARKER.as_bytes()),
+            "cargo stderr reached the child's parent stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap().trim(),
+            "null null",
+            "cargo clean must not inherit the host's stdout/stdin"
+        );
     }
 
     #[test]

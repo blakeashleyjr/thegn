@@ -1063,6 +1063,15 @@
           "description": "The caller already CPU-capped `argv`.\n\nThe compositor does: it wraps via `sandbox::enter_argv` before building\nthis spec, so the daemon must not wrap a second time. Everyone else\nleaves this `false` and gets the cap applied for them.",
           "default": false
         },
+        "pane_request_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Optional compositor correlation token for pane launch telemetry only."
+        },
         "automation_origin": {
           "anyOf": [
             {

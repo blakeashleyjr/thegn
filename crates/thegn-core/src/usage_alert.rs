@@ -281,13 +281,21 @@ impl UsageAlertState {
 }
 
 /// The threshold for `level`, or `None` when that level is disabled (`0`).
+///
+/// With both levels enabled, a critical line set below the warn line is
+/// raised to the warn line — the same clamp `usage::tone_at` applies to the
+/// gauges — so a Critical alert never fires while every bar still renders
+/// below its warn colour.
 fn threshold(rule: &AlertRule, level: AlertLevel) -> Option<f32> {
-    let v = match level {
-        AlertLevel::Warn => rule.warn,
-        AlertLevel::Critical => rule.critical,
-        AlertLevel::Ok => return None,
-    };
-    (v > 0.0 && v.is_finite()).then_some(v)
+    let enabled = |v: f32| (v > 0.0 && v.is_finite()).then_some(v);
+    match level {
+        AlertLevel::Warn => enabled(rule.warn),
+        AlertLevel::Critical => {
+            let crit = enabled(rule.critical)?;
+            Some(enabled(rule.warn).map_or(crit, |warn| crit.max(warn)))
+        }
+        AlertLevel::Ok => None,
+    }
 }
 
 /// Whether `v` is at or past `level`'s threshold. Usage is always an
@@ -341,6 +349,37 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].level, AlertLevel::Critical);
         assert_eq!(ev[0].threshold, 90.0);
+    }
+
+    #[test]
+    fn critical_below_warn_is_clamped_to_the_warn_line() {
+        // `tone_at` renders 85% green under warn=90/crit=80; the alert must
+        // not call it Critical.
+        let c = UsageAlertsConfig {
+            used: AlertRule {
+                warn: 90.0,
+                critical: 80.0,
+            },
+            ..cfg()
+        };
+        let mut s = UsageAlertState::new();
+        assert!(s.observe(&[account("a", 85.0)], &c, 0).is_empty());
+        let ev = s.observe(&[account("a", 92.0)], &c, 1000);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].level, AlertLevel::Critical);
+        assert_eq!(ev[0].threshold, 90.0);
+        // Critical alone (warn disabled) keeps its raw line.
+        let solo = UsageAlertsConfig {
+            used: AlertRule {
+                warn: 0.0,
+                critical: 80.0,
+            },
+            ..cfg()
+        };
+        let ev = UsageAlertState::new().observe(&[account("a", 85.0)], &solo, 0);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].level, AlertLevel::Critical);
+        assert_eq!(ev[0].threshold, 80.0);
     }
 
     #[test]

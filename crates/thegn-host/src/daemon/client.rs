@@ -527,6 +527,35 @@ pub(crate) async fn connect_daemon(dcfg: &DaemonConfig) -> Option<ControlClient>
     None
 }
 
+/// Find a verified daemon for operator revocation. A database fallback is
+/// safe only when every configured and discovered endpoint was conclusively
+/// absent; any live foreign endpoint or incomplete probe is an error.
+pub(crate) async fn connect_daemon_for_pairing_revoke(
+    dcfg: &DaemonConfig,
+) -> Result<Option<ControlClient>> {
+    let scan = startup_scan(dcfg).await;
+    report_startup_scan(&scan);
+    if let Some(client) = scan.found {
+        start_error_state_bridge(&client);
+        return Ok(Some(client));
+    }
+    ensure_confirmed_daemon_absence(&scan)?;
+    Ok(None)
+}
+
+fn ensure_confirmed_daemon_absence(scan: &CandidateScan) -> Result<()> {
+    if scan.discovery == DiscoveryStatus::Incomplete
+        || !scan.unassessed.is_empty()
+        || !scan.unverified.is_empty()
+        || !scan.foreign.is_empty()
+    {
+        anyhow::bail!(
+            "pane daemon presence could not be ruled out; refusing offline pairing revocation"
+        );
+    }
+    Ok(())
+}
+
 fn report_startup_scan(scan: &CandidateScan) {
     for (socket, actual) in &scan.foreign {
         tracing::warn!(
@@ -783,6 +812,7 @@ pub(crate) struct DaemonSource {
     pub client: ControlClient,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
+    pub pane_request_id: Option<u64>,
     /// Shared with the [`LazyDaemonSource`] that built this (see [`HistoryOnce`]).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
@@ -931,6 +961,7 @@ impl DaemonSource {
                 rows: spec.rows,
                 cols: spec.cols,
                 worktree: self.worktree.clone(),
+                pane_request_id: self.pane_request_id,
                 // The compositor composed this argv through
                 // `sandbox::enter_argv`, which already applied the pane CPU
                 // cap. Without this the daemon would wrap it a second time.
@@ -1233,6 +1264,10 @@ pub(crate) struct LazyDaemonSource {
     pub control_addr: Option<ControlAddr>,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
+    pub pane_request_id: Option<u64>,
+    /// Owning worktree root used to hold cleanup admission through fresh
+    /// session creation, including an attach or reconnect fallback.
+    pub admission_root: Option<std::path::PathBuf>,
     /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
@@ -1275,6 +1310,7 @@ impl LazyDaemonSource {
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
+            pane_request_id: self.pane_request_id,
             // Cloned, not fresh: `source()` runs per open/attach, so a
             // per-`DaemonSource` cell would read as "first attach" every time
             // and replay the tail on every reconnect.
@@ -1297,6 +1333,7 @@ impl LazyDaemonSource {
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
+            pane_request_id: self.pane_request_id,
             attached_once: self.attached_once.clone(),
             gap_tracker: GapTracker::new(
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
@@ -1310,8 +1347,23 @@ impl LazyDaemonSource {
 impl ExecSource for LazyDaemonSource {
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>> {
         Box::pin(async move {
-            let phase =
-                crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open");
+            let _admission = crate::worktree_admission::admit_pane_open(
+                self.admission_root.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
+            let phase = self.pane_request_id.map_or_else(
+                || {
+                    crate::perf_timing::LaunchPhase::start(
+                        "pane.daemon_discovery_and_session_open",
+                    )
+                },
+                |value| {
+                    crate::perf_timing::LaunchPhase::start_for(
+                        crate::perf_timing::PaneRequestId::from_value(value),
+                        "pane.daemon_discovery_and_session_open",
+                    )
+                },
+            );
             let result = self.source().await?.open_and_attach(spec).await;
             phase.finish();
             result
@@ -1348,6 +1400,50 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
+
+    #[tokio::test]
+    async fn scheduled_fresh_daemon_open_refuses_lock_on_an_absent_worktree() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path().to_path_buf();
+        let source = std::sync::Arc::new(LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: None,
+            worktree: None,
+            admission_root: Some(root.clone()),
+            pane_request_id: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: Default::default(),
+            client_id: pane_client_id(),
+        });
+        let spec = ExecSpec {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            cwd: None,
+        };
+        // Match the relay race: the attach has been scheduled, but its
+        // fallback `open` has not run yet. Removal acquires its lock and
+        // unlinks the directory before that async open is polled.
+        let open_source = std::sync::Arc::clone(&source);
+        let open = tokio::spawn(async move { open_source.open(&spec).await });
+        let _destroy = crate::worktree_admission::DestroyLock::try_acquire(&[&root]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let error = match open.await.unwrap() {
+            Ok(_) => panic!("destroy lock refuses the scheduled fresh open"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert!(
+            source.last_client.lock().unwrap().is_none(),
+            "admission is checked before daemon discovery or session creation"
+        );
+    }
 
     fn gap_tracker(window: Duration) -> GapTracker {
         GapTracker::new(window, Default::default())
@@ -2054,6 +2150,27 @@ mod tests {
         assert!(startup_refusal(&other_foreign, "/configured.sock").is_none());
     }
 
+    #[tokio::test]
+    async fn pairing_revoke_fallback_requires_confirmed_listener_absence() {
+        let missing_listener = scan_startup_candidates(
+            Some(ControlAddr::Unix("/missing.sock".into())),
+            Vec::new(),
+            Duration::from_secs(1),
+            |_| Box::pin(async { StopProbe::NotRunning }),
+        )
+        .await;
+        assert!(ensure_confirmed_daemon_absence(&missing_listener).is_ok());
+
+        let inconclusive_listener = CandidateScan {
+            found: None,
+            foreign: Vec::new(),
+            unassessed: Vec::new(),
+            unverified: vec![("/candidate.sock".into(), "health timeout".into())],
+            discovery: DiscoveryStatus::Complete,
+        };
+        assert!(ensure_confirmed_daemon_absence(&inconclusive_listener).is_err());
+    }
+
     #[test]
     fn listener_absence_needs_a_missing_or_refused_socket() {
         let missing = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
@@ -2425,6 +2542,8 @@ mod tests {
                 cfg: DaemonConfig::default(),
                 control_addr: None,
                 worktree: None,
+                pane_request_id: None,
+                admission_root: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
@@ -2444,6 +2563,8 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
+            pane_request_id: None,
+            admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2498,6 +2619,8 @@ mod tests {
                 token: "fixture-scoped-token".into(),
             }),
             worktree: None,
+            pane_request_id: None,
+            admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2547,6 +2670,8 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
+            pane_request_id: None,
+            admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: std::sync::Mutex::new(Some(ControlClient::new(ControlAddr::HttpOrigin {

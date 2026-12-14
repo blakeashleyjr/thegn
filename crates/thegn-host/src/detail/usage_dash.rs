@@ -361,6 +361,7 @@ fn usage_sections(
         .filter(|account| {
             !cfg.hidden.iter().any(|hidden| {
                 hidden == &account.account_label
+                    || thegn_core::usage::sanitize_usage_label(hidden) == account.account_label
                     || account.home.as_ref().is_some_and(|home| {
                         thegn_core::util::expand_tilde(hidden) == home.display().to_string()
                     })
@@ -664,7 +665,7 @@ mod tests {
         ];
         let cfg = UsageConfig {
             enabled: true,
-            hidden: vec!["Test".into()],
+            hidden: vec!["Test".into(), "Work ".into()],
             ..UsageConfig::default()
         };
         let labels = |show_hidden| {

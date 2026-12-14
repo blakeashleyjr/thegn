@@ -2556,6 +2556,13 @@ impl DaemonService {
                     },
                 );
             }
+            if let Some(value) = spec.pane_request_id {
+                crate::perf_timing::pane_request_phase(
+                    crate::perf_timing::PaneRequestId::from_value(value),
+                    "daemon_spawn_start",
+                    None,
+                );
+            }
             let info = super::fork::spawn_session(
                 self,
                 super::fork::SpawnRequest {
@@ -2574,6 +2581,15 @@ impl DaemonService {
                 },
             )
             .await
+            .inspect(|_| {
+                if let Some(value) = spec.pane_request_id {
+                    crate::perf_timing::pane_request_phase(
+                        crate::perf_timing::PaneRequestId::from_value(value),
+                        "daemon_spawn_complete",
+                        None,
+                    );
+                }
+            })
             .inspect_err(|_| {
                 crate::automation_runtime::clear_session_origin(&id);
                 self.native_ids

@@ -187,6 +187,9 @@ fn test_failure_markers(matcher: Option<&str>) -> &'static [&'static str] {
         "go-test" => &["--- FAIL:", "FAIL\t", "\nFAIL"],
         "pytest" => &["FAILED ", "=== FAILURES ===", " failed,", " failed in "],
         "jest" | "vitest" | "javascript" => &["✕ ", "●  ", " failed,"],
+        // `Failures:\n` / `\nFailures:` straddle a line boundary, which the
+        // per-line [`digest`] can never select. `rspec ./` is only a digest
+        // selector: recipes may echo the command before a later step fails.
         "rspec" | "ruby" => &["Failures:\n", "\nFailures:"],
         "junit" | "gradle" | "maven" => &[
             "FAILURES!",
@@ -220,6 +223,8 @@ const GENERIC_TEST_MARKERS: &[&str] = &[
     "test failed",
     "panicked at",
 ];
+
+const RSPEC_DIGEST_MARKERS: &[&str] = &["Failures:\n", "\nFailures:", "rspec ./"];
 
 /// Lines that mean "a linter objected". Checked only after compile and test
 /// markers, so a build warning printed alongside a genuine error never
@@ -286,12 +291,36 @@ const LINT_MARKERS: &[&str] = &[
 /// The order of the tests is the contract, not an implementation detail:
 /// environment → success → compile → test → lint → unknown. A failing build
 /// also prints test-runner and linter noise, so any other order misattributes.
+///
+/// A run the caller stopped at its time limit must go through
+/// [`classify_run`] with `timed_out` set instead.
 pub fn classify(
     exit: Option<i32>,
     spawn_failed: bool,
     matcher: Option<&str>,
     output: &str,
 ) -> ValidationClass {
+    classify_run(exit, spawn_failed, false, matcher, output)
+}
+
+/// [`classify`], plus whether the caller killed the run at its time limit.
+///
+/// A timed-out run is [`ValidationClass::EnvironmentError`] **before** any
+/// output marker is consulted: the output is a partial prefix of a run that
+/// never finished, and a `FAIL [` line printed before the kill is exactly the
+/// contention-induced red run this module must not report as a verdict about
+/// the code. The exit code a caller synthesises for a timeout (124) is not
+/// otherwise distinguishable from a command that chose to exit 124.
+pub fn classify_run(
+    exit: Option<i32>,
+    spawn_failed: bool,
+    timed_out: bool,
+    matcher: Option<&str>,
+    output: &str,
+) -> ValidationClass {
+    if timed_out {
+        return ValidationClass::EnvironmentError;
+    }
     // 1. Could it run at all? `gate` owns this question for the merge gate and
     //    owns it here too, so the two surfaces cannot drift apart.
     match classify_exit(exit, spawn_failed) {
@@ -351,10 +380,19 @@ pub const DIGEST_MAX_LINE_CHARS: usize = 180;
 /// verdict (nextest's `FAIL [`, say) selects matcher-specific lines. Passing a
 /// different matcher here would silently fall back to the tail and bury the
 /// findings under progress output.
+///
+/// The output is passed through [`crate::ci_log::redact`] before any line is
+/// picked, truncated or de-duplicated: the digest is stored in the DB and
+/// pasted into revision briefs, and a failing assertion diff can print a
+/// credential verbatim. Redacting the whole text (not each picked line) keeps
+/// a multi-line PEM block redacted, and redacting before truncation means a
+/// token cut at the character cap cannot slip past the token patterns.
 pub fn digest(output: &str, class: ValidationClass, matcher: Option<&str>) -> String {
     if class == ValidationClass::Green {
         return String::new();
     }
+    let redacted = crate::ci_log::redact(output);
+    let output = redacted.as_str();
     let markers: &[&str] = match class {
         ValidationClass::CompileError => COMPILE_MARKERS,
         ValidationClass::TestFailure => test_failure_markers(matcher),
@@ -364,6 +402,12 @@ pub fn digest(output: &str, class: ValidationClass, matcher: Option<&str>) -> St
         ValidationClass::Inconclusive | ValidationClass::EnvironmentError => &[],
         ValidationClass::Green => unreachable!("handled above"),
     };
+    let markers =
+        if class == ValidationClass::TestFailure && matches!(matcher, Some("rspec" | "ruby")) {
+            RSPEC_DIGEST_MARKERS
+        } else {
+            markers
+        };
 
     let mut picked: Vec<&str> = Vec::new();
     if markers.is_empty() {
@@ -866,6 +910,100 @@ warning: unused import
             None,
         );
         assert!(!d.is_empty());
+    }
+
+    #[test]
+    fn a_timed_out_run_is_an_environment_error_whatever_it_printed() {
+        // THE-3511: a run killed at `[limits] test_timeout_secs` reaches the
+        // classifier as exit 124 with partial output. A `FAIL [` line printed
+        // before the kill must not turn a contention-induced stop into a
+        // verdict about the code.
+        let out = "\
+validation exceeded 60s ([limits] test_timeout_secs) and was stopped
+        FAIL [  59.900s] thegn-core slow::under_contention
+error[E0308]: mismatched types";
+        let class = classify_run(Some(124), false, true, Some("nextest"), out);
+        assert_eq!(class, ValidationClass::EnvironmentError);
+        assert!(!class.blames_code());
+        assert!(class.is_retryable());
+        // The same bytes from a run that ended on its own keep their verdict.
+        assert_eq!(
+            classify_run(Some(124), false, false, Some("nextest"), out),
+            ValidationClass::CompileError
+        );
+        assert_eq!(
+            classify(
+                Some(124),
+                false,
+                Some("nextest"),
+                "        FAIL [ 1.0s] a::b"
+            ),
+            ValidationClass::TestFailure,
+            "plain classify keeps its non-timeout behaviour"
+        );
+    }
+
+    #[test]
+    fn an_rspec_digest_keeps_the_failed_examples_not_the_tail() {
+        // THE-3511: every rspec marker spanned a newline, so the per-line
+        // digest never selected one and fell back to the tail.
+        let mut out = String::from("\nFailures:\n\n  1) Widget renders\n");
+        for i in 0..30 {
+            writeln!(out, "     # ./spec/support/noise_{i}.rb:{i}").expect("write to String");
+        }
+        out.push_str("\nFinished in 0.4 seconds\n2 examples, 1 failure\n\nFailed examples:\n\n");
+        out.push_str("rspec ./spec/widget_spec.rb:12 # Widget renders\n");
+        out.push_str("Randomized with seed 1234\n");
+        for i in 0..20 {
+            writeln!(out, "trailer chatter {i}").expect("write to String");
+        }
+        assert_eq!(
+            classify(Some(1), false, Some("rspec"), &out),
+            ValidationClass::TestFailure
+        );
+        let d = digest(&out, ValidationClass::TestFailure, Some("rspec"));
+        assert!(
+            d.contains("rspec ./spec/widget_spec.rb:12"),
+            "lost the failed example: {d}"
+        );
+        assert!(
+            !d.contains("trailer chatter"),
+            "fell back to the tail instead of the marker lines: {d}"
+        );
+    }
+
+    #[test]
+    fn an_rspec_command_echo_does_not_classify_a_later_step_failure_as_a_test_failure() {
+        let out = "bundle exec rspec ./spec\n2 examples, 0 failures\nrecipe step failed";
+        assert_eq!(
+            classify_run(Some(1), false, false, Some("rspec"), out),
+            ValidationClass::Inconclusive
+        );
+    }
+
+    #[test]
+    fn a_digest_never_stores_a_credential_the_output_printed() {
+        // THE-3511: the digest is stored in the DB and pasted into revision
+        // briefs; a failing assertion diff over a config with a token must
+        // not carry the token there.
+        let token = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let out = format!(
+            "        FAIL [   0.011s] thegn-core config::token_roundtrip\n\
+             thread 'config::token_roundtrip' panicked at src/config.rs:9: FAIL [diff] left: {token}\n\
+             -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let d = digest(&out, ValidationClass::TestFailure, Some("nextest"));
+        assert!(d.contains("token_roundtrip"), "lost the finding: {d}");
+        assert!(!d.contains(&token), "token stored verbatim: {d}");
+        assert!(!d.contains("ghp_"), "token prefix survived: {d}");
+        // The tail digest (environment errors) is redacted too, including a
+        // PEM body line that carries no marker of its own.
+        let tail = digest(&out, ValidationClass::EnvironmentError, Some("nextest"));
+        assert!(!tail.contains(&token), "token in the tail digest: {tail}");
+        assert!(
+            !tail.contains("b3BlbnNzaC1rZXktdjEAAAAA"),
+            "PEM body in the tail digest: {tail}"
+        );
     }
 
     #[test]

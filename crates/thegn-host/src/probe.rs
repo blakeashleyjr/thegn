@@ -99,15 +99,31 @@ mod unix {
     /// overridable via `THEGN_PROBE_MS` (0 disables the probe entirely).
     const PROBE_BUDGET: Duration = Duration::from_millis(80);
 
+    /// Ceiling on a `THEGN_PROBE_MS` override: a terminal that never answers
+    /// must not stall startup for longer than this, however large the value.
+    const PROBE_BUDGET_MAX: Duration = Duration::from_secs(2);
+
     fn budget() -> Option<Duration> {
-        match std::env::var("THEGN_PROBE_MS") {
-            Ok(v) => match v.trim().parse::<u64>() {
-                Ok(0) => None, // explicitly disabled
-                Ok(ms) => Some(Duration::from_millis(ms)),
-                Err(_) => Some(PROBE_BUDGET),
-            },
-            Err(_) => Some(PROBE_BUDGET),
+        budget_from(std::env::var("THEGN_PROBE_MS").ok().as_deref())
+    }
+
+    /// Parse a `THEGN_PROBE_MS` value: `0` disables the probe, a number is
+    /// clamped to [`PROBE_BUDGET_MAX`], and anything else falls back to the
+    /// default budget.
+    fn budget_from(value: Option<&str>) -> Option<Duration> {
+        match value.map(|v| v.trim().parse::<u64>()) {
+            Some(Ok(0)) => None, // explicitly disabled
+            Some(Ok(ms)) => Some(Duration::from_millis(ms).min(PROBE_BUDGET_MAX)),
+            Some(Err(_)) | None => Some(PROBE_BUDGET),
         }
+    }
+
+    /// Deadline `budget` after `now`, falling back to the default budget when
+    /// the sum would overflow the platform's `Instant`.
+    fn deadline_after(now: Instant, budget: Duration) -> Instant {
+        now.checked_add(budget)
+            .or_else(|| now.checked_add(PROBE_BUDGET))
+            .unwrap_or(now)
     }
 
     /// Query the outer terminal and interpret its reply. Returns `None` when the
@@ -142,7 +158,7 @@ mod unix {
         out.write_all(b"\x1b[>q\x1b[c").ok()?;
         out.flush().ok()?;
 
-        let deadline = Instant::now() + deadline_budget;
+        let deadline = deadline_after(Instant::now(), deadline_budget);
         let mut buf = Vec::with_capacity(64);
         let mut chunk = [0u8; 64];
         let mut handle = stdin.lock();
@@ -187,5 +203,32 @@ mod unix {
         // SAFETY: single valid pollfd, count 1.
         let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
         rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn probe_budget_override_is_clamped() {
+            assert_eq!(budget_from(None), Some(PROBE_BUDGET));
+            assert_eq!(budget_from(Some("0")), None);
+            assert_eq!(budget_from(Some("nope")), Some(PROBE_BUDGET));
+            assert_eq!(budget_from(Some(" 150 ")), Some(Duration::from_millis(150)));
+            assert_eq!(budget_from(Some("999999999")), Some(PROBE_BUDGET_MAX));
+            assert_eq!(
+                budget_from(Some(&u64::MAX.to_string())),
+                Some(PROBE_BUDGET_MAX)
+            );
+        }
+
+        #[test]
+        fn probe_deadline_does_not_panic_on_overflow() {
+            let now = Instant::now();
+            assert_eq!(deadline_after(now, PROBE_BUDGET), now + PROBE_BUDGET);
+            // `Instant + Duration::MAX` panics; the deadline must not.
+            let deadline = deadline_after(now, Duration::MAX);
+            assert_eq!(deadline, now + PROBE_BUDGET);
+        }
     }
 }

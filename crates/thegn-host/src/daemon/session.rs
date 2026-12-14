@@ -47,6 +47,9 @@ use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 /// bounds a slow client to ~2 MB of queued output before it degrades to
 /// snapshot-resync.
 const SUB_CHANNEL_CAP: usize = 256;
+/// How often a lagged subscriber's drained capacity is checked while the
+/// session has no output to drive the normal recovery path.
+const SUB_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A slot kept free of payload frames so teardown can always enqueue its
 /// terminal `SessionExit`, even when a subscriber's payload queue is full.
@@ -464,6 +467,7 @@ impl SessionActor {
         // agent arms no timer at all and a fleet of idle sessions costs nothing
         // until one of them speaks again.
         let mut next_tick = self.activity_deadline();
+        let mut next_sub_recovery = None;
 
         let (exit_code, child_exited): (Option<i32>, bool) = loop {
             let recording_wake = self
@@ -479,6 +483,10 @@ impl SessionActor {
                     None => break (None, true), // reader gone ⇒ child already EOF'd
                 },
                 () = sleep_until_opt(next_tick) => self.observe_activity(),
+                () = sleep_until_opt(next_sub_recovery) => {
+                    self.recover_lagged_subscribers();
+                    next_sub_recovery = None;
+                }
                 () = notified_opt(recording_wake.as_deref()) => {},
                 finished = recording_done_rx.recv() => {
                     if let Some(finished) = finished {
@@ -547,6 +555,12 @@ impl SessionActor {
             }
             self.finalize_done_recording();
             next_tick = self.activity_deadline();
+            if self.subs.iter().any(|sub| sub.lagged) {
+                next_sub_recovery
+                    .get_or_insert_with(|| tokio::time::Instant::now() + SUB_RECOVERY_INTERVAL);
+            } else {
+                next_sub_recovery = None;
+            }
         };
 
         // Teardown while the child may still be alive (Kill / mailbox closed):
@@ -810,19 +824,11 @@ impl SessionActor {
 
         let session = self.meta.id.clone();
         let seq = self.seq;
-        // Deliver to live subscribers; note lagged ones that have drained
-        // enough to recover (they get a fresh snapshot instead of this delta —
-        // the snapshot already folds it, since the emulator advanced above).
-        let mut recovered: Vec<String> = Vec::new();
+        // Deliver to live subscribers. Lagged subscribers drop deltas until
+        // their queue drains; recovery sends a snapshot that folds this chunk.
         let mut pruned = false;
         self.subs.retain_mut(|sub| {
             if sub.lagged {
-                if sub.tx.capacity().saturating_sub(EXIT_CHANNEL_RESERVE)
-                    >= self.sub_cap.div_ceil(2)
-                {
-                    sub.lagged = false;
-                    recovered.push(sub.client_id.clone());
-                }
                 return true; // recovered subs resync below; still-lagged drop this delta
             }
             if sub.tx.capacity() <= EXIT_CHANNEL_RESERVE {
@@ -845,26 +851,54 @@ impl SessionActor {
                 }
             }
         });
-        if !recovered.is_empty() {
-            // Resync is a repaint of an emulator that already holds the
-            // scrollback — omit the history tail or it duplicates on every
-            // lag recovery.
-            let frame = self.snapshot_frame(false);
-            for sub in self
-                .subs
-                .iter()
-                .filter(|s| recovered.iter().any(|c| c == &s.client_id))
-            {
-                if sub.tx.capacity() > EXIT_CHANNEL_RESERVE {
-                    let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                }
-            }
-            #[cfg(test)]
-            self.record_fairness_turn("snapshot_resync");
-        }
         if pruned {
             self.after_sub_change();
         }
+        self.recover_lagged_subscribers();
+    }
+
+    /// Send a screen-only snapshot to lagged subscribers whose queues have
+    /// drained below the recovery threshold. The actor is the sole sender, so
+    /// capacity cannot decrease between the check and the nonblocking send.
+    fn recover_lagged_subscribers(&mut self) {
+        let mut recovered = Vec::new();
+        let mut pruned = false;
+        self.subs.retain_mut(|sub| {
+            if !sub.lagged {
+                return true;
+            }
+            if sub.tx.is_closed() {
+                pruned = true;
+                return false;
+            }
+            if sub.tx.capacity().saturating_sub(EXIT_CHANNEL_RESERVE) >= self.sub_cap.div_ceil(2) {
+                sub.lagged = false;
+                recovered.push(sub.client_id.clone());
+            }
+            true
+        });
+        if pruned {
+            self.after_sub_change();
+        }
+        if recovered.is_empty() {
+            return;
+        }
+
+        // Resync is a repaint of an emulator that already holds the
+        // scrollback — omit the history tail or it duplicates on every
+        // lag recovery.
+        let frame = self.snapshot_frame(false);
+        for sub in self
+            .subs
+            .iter()
+            .filter(|sub| recovered.iter().any(|client| client == &sub.client_id))
+        {
+            if sub.tx.capacity() > EXIT_CHANNEL_RESERVE {
+                let _ = sub.tx.try_send(frame.clone()); // best-effort: consumer may have gone away
+            }
+        }
+        #[cfg(test)]
+        self.record_fairness_turn("snapshot_resync");
     }
 
     #[cfg(test)]
@@ -995,7 +1029,7 @@ impl SessionActor {
         self.snapshot_frame_with(history_lines)
     }
 
-    /// [`Self::snapshot_frame`] with an explicit scrollback budget — the
+    /// `snapshot_frame` with an explicit scrollback budget — the
     /// tombstone keeps a smaller tail than a live warm attach.
     fn snapshot_frame_with(&self, history_lines: usize) -> EventFrame {
         let snap = snapshot_of(
@@ -2469,6 +2503,55 @@ mod tests {
         );
     }
 
+    /// A drained lagged queue recovers on the actor timer even when the PTY
+    /// stops producing output after the burst.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lagged_quiet_subscriber_gets_snapshot_resync() {
+        let h = spawn_actor("cat", Some(2));
+        let mut attached = attach(&h, "quiet-slow", AttachKind::Observer, 24, 80).await;
+        for bytes in [b"first".as_slice(), b"second", b"final"] {
+            h.pane_tx
+                .send(PaneEvent::Output(0, bytes.to_vec()))
+                .await
+                .expect("quiet session accepts queued PTY output");
+        }
+
+        // A one-shot actor request provides a barrier until all three output
+        // chunks have been folded, without producing more PTY output.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let (reply, response) = oneshot::channel();
+                h.msg_tx
+                    .send(SessionMsg::Snapshot { reply })
+                    .await
+                    .expect("actor accepts a snapshot request");
+                let frame = response.await.expect("actor replies to snapshot request");
+                if matches!(frame, EventFrame::PaneSnapshot { seq: 3, .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("actor folds all queued output before the setup barrier");
+
+        for _ in 0..2 {
+            assert!(matches!(
+                attached.frames.recv().await,
+                Some(EventFrame::PaneDelta { .. })
+            ));
+        }
+        let recovered =
+            tokio::time::timeout(std::time::Duration::from_secs(1), attached.frames.recv())
+                .await
+                .expect("quiet lagged subscriber recovers within the timer bound");
+        assert!(matches!(
+            recovered,
+            Some(EventFrame::PaneSnapshot { seq: 3, .. })
+        ));
+
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
+    }
+
     /// A PTY flood in one session must not hold another session's actor away
     /// from interactive input or its lagged-subscriber snapshot resync. Each
     /// consumed flood chunk is one session-loop turn; sampling the flooder's
@@ -2573,25 +2656,29 @@ mod tests {
         let mut saw_resync = false;
         let mut saw_interactive_echo = false;
         let mut quiet_output = Vec::new();
-        while !saw_resync || !saw_interactive_echo {
-            match quiet_frames
-                .recv()
-                .await
-                .expect("quiet subscriber remains attached")
-            {
-                EventFrame::PaneSnapshot { seq, bytes, .. } => {
-                    saw_resync |= seq >= 4;
-                    quiet_output.extend_from_slice(&bytes);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !saw_resync || !saw_interactive_echo {
+                match quiet_frames
+                    .recv()
+                    .await
+                    .expect("quiet subscriber remains attached")
+                {
+                    EventFrame::PaneSnapshot { seq, bytes, .. } => {
+                        saw_resync |= seq >= 3;
+                        quiet_output.extend_from_slice(&bytes);
+                    }
+                    EventFrame::PaneDelta { bytes, .. } => {
+                        quiet_output.extend_from_slice(&bytes);
+                    }
+                    _ => {}
                 }
-                EventFrame::PaneDelta { bytes, .. } => {
-                    quiet_output.extend_from_slice(&bytes);
-                }
-                _ => {}
+                saw_interactive_echo |= quiet_output
+                    .windows(INPUT_TEXT.len())
+                    .any(|window| window == INPUT_TEXT);
             }
-            saw_interactive_echo |= quiet_output
-                .windows(INPUT_TEXT.len())
-                .any(|window| window == INPUT_TEXT);
-        }
+        })
+        .await
+        .expect("quiet session recovers and echoes input within the bound");
         assert!(
             saw_resync,
             "lagged quiet subscriber receives a fresh snapshot"

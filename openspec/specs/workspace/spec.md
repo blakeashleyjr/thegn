@@ -362,9 +362,17 @@ conversion cannot alias a trusted block. A registry path containing the Unicode
 replacement character SHALL be refused because it may be a lossy rendering of
 different filesystem bytes. An explicit path binding remains subject to the
 configured path matching rules when the path is representable without loss.
-When both the binding and checkout root exist, path matching SHALL compare
-their canonical paths; if either cannot be canonicalized, matching SHALL fall
-back to the lexical or repository-aware comparison.
+Pure core admission SHALL expand `~` using the generation's captured HOME and
+store one normalized absolute binding. The host startup or reload capture
+worker SHALL resolve that normalized path to a canonical identity before it
+publishes the generation. The event-loop selector SHALL compare the normalized
+binding lexically with the caller root. When a canonical identity was captured,
+the caller's repository-aware comparison MAY also match, but it SHALL receive
+that captured identity rather than the mutable configured spelling. If
+canonicalization failed at capture, only an exact lexical match may select the
+binding. For tab-slug lookups, repository-aware identity SHALL include both
+the working-tree root identity and the live main checkout's `.git` directory
+identity, so distinct roots sharing one Git directory remain distinct.
 
 #### Scenario: Non-UTF-8 basename cannot select an ASCII overlay
 
@@ -384,8 +392,7 @@ A trusted `[workspace.<key>]` block without an explicit `repo_path` binding
 SHALL NOT grant root-scoped policy. Root-based consumers SHALL refuse such a
 legacy block visibly and apply none of its trusted policy. Key-only display
 consumers may continue to read legacy presentation settings. An explicit path
-binding is a migration bridge; canonical path-plus-origin identity and shared
-config-generation admission remain outstanding.
+binding is a migration bridge; repository-origin identity remains outstanding.
 
 #### Scenario: Two same-named checkouts cannot share a legacy policy block
 
@@ -404,7 +411,51 @@ config-generation admission remain outstanding.
 #### Scenario: Explicit path binding follows a symlink to the checkout
 
 - **WHEN** a trusted block's `repo_path` reaches a checkout through a symlink
-- **THEN** the checkout selects the block by canonical path identity
+- **THEN** the checkout selects the block by the canonical identity captured
+  for that config generation
+
+#### Scenario: Retargeting a configured symlink cannot change the binding
+
+- **WHEN** a configured symlink is retargeted after the generation captures its
+  canonical identity
+- **THEN** the new target does not select the block until a later config
+  generation captures that target
+
+#### Scenario: A checkout root alias with another basename selects its binding
+
+- **WHEN** a registered tab path reaches the bound checkout through a root
+  alias whose basename differs from the configured path
+- **THEN** the caller comparison selects the block using the captured binding
+  identity and the root-side live checkout identity
+
+#### Scenario: Sharing a Git directory does not merge checkout roots
+
+- **WHEN** two different checkout roots reference the same `.git` directory
+- **THEN** the tab-slug selector treats them as distinct and refuses the block
+  for the unbound root
+
+#### Scenario: Root lookup does no filesystem I/O
+
+- **WHEN** a repo-scoped consumer on the interactive event loop selects the
+  trusted block for a repository root
+- **THEN** the selector compares against identities captured by the host before
+  publication and never stats the configured path itself, so binding capture
+  remains outside the interactive event loop
+
+#### Scenario: Caller identity is limited to the captured binding
+
+- **WHEN** the captured canonical binding and a root have different lexical
+  paths, and the caller's comparison says those identities are the same
+  checkout
+- **THEN** the checkout selects the block using the captured identity, while a
+  later symlink target cannot widen the binding
+
+#### Scenario: Bound block with a slugless key is refused at lookup
+
+- **WHEN** a trusted block whose key has no slug (`""`, `"___"`) is bound to a
+  checkout by `repo_path`
+- **THEN** a root lookup for that checkout refuses the block, independent of
+  admission validation
 
 ### Requirement: One-repository workspace presentation uses project vocabulary
 
