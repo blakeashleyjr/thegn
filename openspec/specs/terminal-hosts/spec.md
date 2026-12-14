@@ -46,6 +46,12 @@ terminal with no live and no persisted session spawns a new one.
   falling back to repainting the persisted scrollback tail when the session is
   gone
 
+#### Scenario: Reactivate a parked terminal after a tab exits
+
+- **WHEN** a parked terminal loses one tab and is later reactivated
+- **THEN** the surviving active tab remains selected and ordinal tab titles are
+  renumbered to match the remaining tabs
+
 ### Requirement: Connection kind drives the spawned process
 
 A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HOME`, while `ssh`/`mosh` exec the connection binary instead of `$SHELL`, degrading gracefully when the binary is unavailable.

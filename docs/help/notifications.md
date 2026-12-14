@@ -84,7 +84,10 @@ after rules and do-not-disturb have been evaluated.
 
 Delivery is best-effort and off-loop: queue overflow, provider rate limits, and
 bounded retry failures are dropped or dead-lettered without affecting the
-durable inbox row. Notification text can include branch names, issue titles,
+durable inbox row. Each sink has its own bounded queue and worker, so a slow or
+rate-limited sink never delays another. A sink whose `env:`/`file:` secret
+cannot be resolved is logged by name (never by URL) and its messages count as
+dead letters. Notification text can include branch names, issue titles,
 and log fragments, so route chat sinks with care. `thegn doctor` performs an
 offline configuration/request-shape probe and never posts a test message.
 

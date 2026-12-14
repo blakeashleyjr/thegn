@@ -50,13 +50,14 @@ pub struct NotifyState {
     /// startup ([`Self::set_toast_tx`]). `None` before wiring (or in headless tests),
     /// so an emit is a silent no-op rather than a panic.
     toast_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>>>,
-    /// Bounded sender to the push-to-phone publisher worker, installed with
-    /// the matching notification config only when `[notifications.push]` is
-    /// configured. `None` ⇒ push is unconfigured and every emit is a silent
-    /// no-op. Bounded so a stalled server can never grow this without limit;
-    /// overflow drops (best-effort delivery — the inbox row is the durable
-    /// record) and increments [`Self::push_dropped`].
-    push_tx: Mutex<Option<std::sync::mpsc::SyncSender<crate::push_notify::PushJob>>>,
+    /// Per-sink bounded senders to the push-to-phone publisher workers,
+    /// installed with the matching notification config only when
+    /// `[notifications.push]` is configured. `None` ⇒ push is unconfigured and
+    /// every emit is a silent no-op. Each sink has its own bounded queue so a
+    /// stalled server can never grow memory or stall another sink; overflow
+    /// drops (best-effort delivery — the inbox row is the durable record) and
+    /// increments [`Self::push_dropped`].
+    push_tx: Mutex<Option<crate::push_notify::PushRouter>>,
     /// Count of push jobs dropped because the worker's queue was full.
     push_dropped: std::sync::atomic::AtomicU64,
     /// Per-sink delivery counters shared with the loop-owned Monitor model.
@@ -153,7 +154,7 @@ impl NotifyState {
     pub(crate) fn replace_cfg_and_push(
         &self,
         cfg: NotificationsConfig,
-        tx: Option<std::sync::mpsc::SyncSender<crate::push_notify::PushJob>>,
+        tx: Option<crate::push_notify::PushRouter>,
     ) {
         self.sound_runtime.reload(cfg.sound.clone());
         {
@@ -231,10 +232,14 @@ impl NotifyState {
                 )),
             };
             match tx.try_send(job) {
-                Ok(()) => self
+                crate::push_notify::RouteOutcome::Queued => self
                     .delivery
                     .event(sink, crate::notification_delivery::DeliveryEvent::Queued),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                crate::push_notify::RouteOutcome::DeadLetter => self.delivery.event(
+                    sink,
+                    crate::notification_delivery::DeliveryEvent::DeadLetter,
+                ),
+                crate::push_notify::RouteOutcome::Full => {
                     self.delivery
                         .event(sink, crate::notification_delivery::DeliveryEvent::QueueDrop);
                     // best-effort delivery: the inbox row is the durable record. Surface
@@ -242,7 +247,7 @@ impl NotifyState {
                     let total = self.push_dropped.fetch_add(1, Ordering::Relaxed) + 1;
                     tracing::warn!(target: "thegn::push", sink = %sink, dropped_total = total, "push queue full — dropped a notification");
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                crate::push_notify::RouteOutcome::Unknown => {}
             }
         }
     }

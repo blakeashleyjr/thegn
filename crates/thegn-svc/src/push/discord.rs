@@ -47,6 +47,8 @@ pub fn priority_color(priority: Priority) -> u32 {
 pub struct DiscordPublisher {
     url: String,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl DiscordPublisher {
@@ -54,6 +56,7 @@ impl DiscordPublisher {
         Ok(Self {
             url: resolve_endpoint(&cfg.url)?,
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -66,6 +69,7 @@ impl DiscordPublisher {
         Ok(Self {
             url: url.into(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -92,6 +96,10 @@ impl DiscordPublisher {
     async fn publish_inner(&self, notification: &RenderedNotification) -> Result<(), PushError> {
         let mut last = PushError::Other("no attempt made".into());
         for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                self.retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match self.post_once(notification).await {
                 Ok(()) => return Ok(()),
                 Err(error @ PushError::Transient(_)) => {
@@ -116,6 +124,10 @@ impl DiscordPublisher {
 impl PushProvider for DiscordPublisher {
     fn kind(&self) -> PushKind {
         PushKind::Discord
+    }
+
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {

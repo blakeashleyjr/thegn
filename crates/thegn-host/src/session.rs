@@ -489,7 +489,7 @@ impl WorktreeGroup {
     }
 
     /// Re-title ordinal-style tabs after a removal so chips read "1 2 3".
-    fn renumber(&mut self) {
+    pub(crate) fn renumber(&mut self) {
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if t.title.chars().all(|c| c.is_ascii_digit()) {
                 t.title = (i + 1).to_string();

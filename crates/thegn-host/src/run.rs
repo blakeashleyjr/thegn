@@ -280,20 +280,15 @@ fn keybind_conflict_summary(actions: &[thegn_core::keymap::Resolved]) -> Option<
 /// Rebuild the bounded push worker set from the effective notification config.
 /// Provider construction happens before the route sender is swapped, so a
 /// reload never leaves a half-built map visible to an emitting producer.
-fn install_push_workers(
+pub(crate) fn install_push_workers(
     notify_state: &crate::notify::NotifyState,
     notifications: thegn_core::config::NotificationsConfig,
 ) {
     let snapshot = notify_state.delivery_snapshot();
     let (providers, rows) = crate::push_notify::providers_for(&notifications.push);
+    let router = crate::push_notify::spawn_workers(providers, &rows, &snapshot);
     snapshot.configure(rows);
-    if providers.is_empty() {
-        notify_state.replace_cfg_and_push(notifications, None);
-        return;
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel(crate::push_notify::QUEUE_DEPTH);
-    notify_state.replace_cfg_and_push(notifications, Some(tx));
-    crate::push_notify::spawn(rx, providers, snapshot);
+    notify_state.replace_cfg_and_push(notifications, router);
 }
 
 /// Resolve `[theme] undercurl` to a capability: "on"/"off" are explicit, and
