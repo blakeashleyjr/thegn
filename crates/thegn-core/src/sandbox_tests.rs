@@ -8732,6 +8732,306 @@ fn legacy_symlinked_hooks_fail_closed_to_a_read_only_common_dir() {
     );
 }
 
+/// Whether `path` ends up writable under `argv`'s bwrap binds: the LAST
+/// `--bind`/`--ro-bind` whose destination contains it wins (bwrap applies
+/// binds in argument order).
+fn bwrap_writable(argv: &[String], path: &std::path::Path) -> Option<bool> {
+    argv.windows(3)
+        .filter(|t| (t[0] == "--bind" || t[0] == "--ro-bind") && t[1] == t[2])
+        .rfind(|t| path.starts_with(&t[2]))
+        .map(|t| t[0] == "--bind")
+}
+
+/// A sibling linked worktree's admin dir and a submodule git dir beside `fx`.
+fn sibling_and_submodule(fx: &GitFixture) -> (std::path::PathBuf, std::path::PathBuf) {
+    let sibling = fx.common.join("worktrees/sibling");
+    let module = fx.common.join("modules/sub");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(module.join("hooks")).unwrap();
+    std::fs::write(sibling.join("commondir"), "../..\n").unwrap();
+    std::fs::write(module.join("config"), "[core]\n").unwrap();
+    (sibling, module)
+}
+
+#[test]
+fn legacy_mounts_fence_sibling_worktrees_and_submodules() {
+    // THE-3653: the legacy binds leave `<common>` read-write; a sibling
+    // worktree's `commondir` or a submodule's `config`/`hooks` must still be
+    // read-only, while the current admin dir (HEAD, index) stays writable.
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    let (sibling, module) = sibling_and_submodule(&fx);
+    let mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+    let argv = argv_for(Backend::Bwrap, &fx, mounts.clone());
+    for path in [
+        sibling.join("commondir"),
+        sibling.join("config.worktree"),
+        module.join("config"),
+        module.join("hooks/post-checkout"),
+        fx.common.join("worktrees/planted"),
+        fx.common.join("modules/planted"),
+    ] {
+        assert_eq!(
+            bwrap_writable(&argv, &path),
+            Some(false),
+            "{}: {argv:?}",
+            path.display()
+        );
+    }
+    for path in [
+        fx.admin.join("HEAD"),
+        fx.admin.join("index"),
+        fx.common.join("objects/ab"),
+        fx.common.join("refs/heads/main"),
+    ] {
+        assert_eq!(
+            bwrap_writable(&argv, &path),
+            Some(true),
+            "{}: {argv:?}",
+            path.display()
+        );
+    }
+    // The current worktree's own control files stay pinned over the re-open.
+    for pin in seven_pins(&fx) {
+        assert_eq!(
+            bwrap_writable(&argv, &pin),
+            Some(false),
+            "{}",
+            pin.display()
+        );
+    }
+    // systemd: the fences are `ReadOnlyPaths=` and the current admin dir a
+    // more specific `ReadWritePaths=`.
+    let mut s = spec(Backend::Systemd);
+    s.worktree = fx.wt.clone();
+    s.mounts = mounts.clone();
+    let props = systemd_mount_props(&s).unwrap();
+    for (prop, path) in [
+        ("ReadOnlyPaths", fx.common.join("worktrees")),
+        ("ReadOnlyPaths", fx.common.join("modules")),
+        ("ReadWritePaths", fx.admin.clone()),
+        ("ReadOnlyPaths", fx.admin.join("commondir")),
+    ] {
+        let want = format!("{prop}={}", path.display());
+        assert!(props.contains(&want), "{want}: {props:?}");
+    }
+    // OCI: the fences are `:ro` volumes, the admin dir a writable one.
+    let mut s = spec(Backend::Podman);
+    s.worktree = fx.wt.clone();
+    s.mounts = mounts;
+    let oci = oci_create_opts(&s).expect("oci opts");
+    let vol = |p: &std::path::Path, suffix: &str| format!("{0}:{0}{suffix}", p.display());
+    for fence in [fx.common.join("worktrees"), fx.common.join("modules")] {
+        assert!(oci.contains(&vol(&fence, ":ro")), "{oci:?}");
+    }
+    assert!(oci.contains(&vol(&fx.admin, "")), "{oci:?}");
+}
+
+#[test]
+fn legacy_mounts_create_missing_fences() {
+    // Without `modules/` the sandbox could plant `modules/<sub>` that a later
+    // host `git submodule update --init` reuses: create and fence it.
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    let modules = fx.common.join("modules");
+    assert!(!modules.exists());
+    let mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+    assert!(modules.is_dir());
+    let dest = modules.display().to_string();
+    assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+}
+
+#[test]
+fn legacy_main_checkout_fences_every_worktree_admin_dir() {
+    // A main checkout (structural `full` fallback) has no admin dir of its
+    // own under `worktrees/`: nothing below the fences is re-opened.
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    let (sibling, module) = sibling_and_submodule(&fx);
+    let mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), None, true);
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    for path in [
+        fx.admin.join("HEAD"),
+        sibling.join("commondir"),
+        module.join("config"),
+    ] {
+        assert_eq!(
+            bwrap_writable(&argv, &path),
+            Some(false),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(bwrap_writable(&argv, &fx.common.join("index")), Some(true));
+}
+
+#[test]
+fn remote_placement_fences_sibling_worktrees_and_submodules() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+    let at = |dest: &std::path::Path, ro: bool| {
+        let dest = dest.display().to_string();
+        mounts
+            .iter()
+            .position(|m| m.ro == ro && m.dest == dest)
+            .unwrap_or_else(|| panic!("{dest} ro={ro}: {mounts:?}"))
+    };
+    let worktrees = at(&common.join("worktrees"), true);
+    at(&common.join("modules"), true);
+    let reopened = at(&admin, false);
+    let commondir = at(&admin.join("commondir"), true);
+    assert!(worktrees < reopened && reopened < commondir, "{mounts:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_symlinked_fence_fails_closed_across_worktree_and_git_mounts() {
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    std::os::unix::fs::symlink(&fx.wt, fx.common.join("modules")).unwrap();
+    let mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+    for dir in [&fx.common, &fx.admin] {
+        let dest = dir.display().to_string();
+        assert!(
+            mounts.iter().filter(|m| m.dest == dest).all(|m| m.ro),
+            "{dest}: {mounts:?}"
+        );
+    }
+    assert_eq!(
+        bwrap_writable(&argv_for(Backend::Bwrap, &fx, mounts), &fx.wt.join("file")),
+        Some(false),
+        "an unsafe fence may alias the writable worktree"
+    );
+}
+
+#[test]
+fn remote_missing_fence_preserves_the_common_and_admin_read_only_fence() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+
+    let should_drop_fence = protect_remote_fence_failure(
+        &mut mounts,
+        common,
+        Some(&admin),
+        Some(RemoteDir::Absent),
+    );
+
+    assert!(should_drop_fence, "a missing source cannot be bound");
+    for path in [common, admin.as_path()] {
+        let dest = path.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+    }
+    assert!(
+        mounts.iter().any(|m| !m.ro && m.dest == wt.display().to_string()),
+        "an absent fence does not alias the worktree: {mounts:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn remote_fence_probe_timeout_disables_every_writable_mount() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+
+    let command = vec!["sh".into(), "-c".into(), "sleep 1".into()];
+    let outcome = super::proc::run_bounded(
+        &command,
+        std::time::Duration::from_millis(10),
+        super::proc::Capture {
+            stdout: Some(16),
+            stderr: None,
+        },
+    );
+    assert!(matches!(&outcome, super::proc::ProcOutcome::Timeout));
+    assert!(outcome.into_stdout().is_none());
+
+    let should_drop_fence = protect_remote_fence_failure(&mut mounts, common, Some(&admin), None);
+
+    assert!(should_drop_fence, "an unverified source cannot be bound");
+    for path in [wt, common, admin.as_path()] {
+        let dest = path.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+    }
+}
+
+#[test]
+fn remote_unsafe_fence_source_is_dropped_and_cannot_alias_writable_worktree() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+
+    let should_drop_fence = protect_remote_fence_failure(
+        &mut mounts,
+        common,
+        Some(&admin),
+        Some(RemoteDir::Unsafe),
+    );
+
+    assert!(should_drop_fence, "an unsafe source cannot be bound");
+    for path in [wt, common, admin.as_path()] {
+        let dest = path.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
+    }
+}
+
+#[test]
+fn remote_fence_probe_uses_explicit_posix_shell_over_ssh() {
+    let loc = GitLoc::Remote {
+        ssh: crate::remote::SshTarget {
+            host: "example-host".into(),
+            port: 22,
+            forward_agent: false,
+            ssh_config: None,
+            jump_host: None,
+            identity: None,
+            extra_args: Vec::new(),
+        },
+        path: "/remote/wt".into(),
+    };
+    let script = remote_ensure_dir_script(std::path::Path::new("/remote/repo/.git/modules"));
+    let command = loc.sh_command(&remote_ensure_dir_ssh_command(&script));
+    let remote_command = command
+        .get_args()
+        .last()
+        .and_then(|arg| arg.to_str())
+        .expect("SSH command has a UTF-8 remote command");
+
+    assert!(remote_command.contains(" && sh -c "), "{remote_command}");
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_ensure_dir_script_creates_and_refuses_symlinks() {
+    let td = tempfile::tempdir().unwrap();
+    let run = |p: &std::path::Path| {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(super::remote_ensure_dir_script(p))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let missing = td.path().join("modules");
+    assert_eq!(run(&missing), "D");
+    assert!(missing.is_dir());
+    assert_eq!(run(&missing), "D");
+    let link = td.path().join("worktrees");
+    std::os::unix::fs::symlink(td.path(), &link).unwrap();
+    assert_eq!(run(&link), "U");
+    let file = td.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(run(&file), "U");
+    assert_eq!(run(&td.path().join("no/parent")), "A");
+}
+
 #[test]
 fn background_entry_never_requests_a_tty() {
     let mut oci: Vec<String> = [
