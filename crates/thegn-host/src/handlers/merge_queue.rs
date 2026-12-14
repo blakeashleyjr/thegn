@@ -62,6 +62,37 @@ pub(crate) enum DriveMsg {
     Failed(String),
 }
 
+/// Ensures an off-loop land or drain releases the shared inflight flag even
+/// when its worker unwinds before reporting a terminal result.
+struct DriveTerminalGuard<'a> {
+    send: &'a mut dyn FnMut(DriveMsg),
+    terminal_sent: bool,
+}
+
+impl<'a> DriveTerminalGuard<'a> {
+    fn new(send: &'a mut dyn FnMut(DriveMsg)) -> Self {
+        Self {
+            send,
+            terminal_sent: false,
+        }
+    }
+
+    fn send(&mut self, message: DriveMsg) {
+        if matches!(&message, DriveMsg::Done(_) | DriveMsg::Failed(_)) {
+            self.terminal_sent = true;
+        }
+        (self.send)(message);
+    }
+}
+
+impl Drop for DriveTerminalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.terminal_sent {
+            (self.send)(DriveMsg::Failed("worker ended unexpectedly".into()));
+        }
+    }
+}
+
 /// The loop locals the channel drains mutate, borrowed for one drain pass.
 pub(crate) struct DrainCtx<'a> {
     pub model: &'a mut crate::chrome::FrameModel,
@@ -126,18 +157,31 @@ pub(crate) fn spawn_drive(
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
         crate::fold_cancel::run_app_worker(|| {
-            drive_blocking(&cfg, &any_path, |m: DriveMsg| {
+            let mut send = |m: DriveMsg| {
                 if tx.send(m).is_ok() {
                     let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 }
+            };
+            with_drive_terminal(&mut send, |send| {
+                drive_blocking(&cfg, &any_path, |m: DriveMsg| send(m));
             });
         });
     });
 }
 
+/// Run a drive body with the same terminal-failure guard used by the worker.
+fn with_drive_terminal(
+    send: &mut dyn FnMut(DriveMsg),
+    drive: impl FnOnce(&mut dyn FnMut(DriveMsg)),
+) {
+    let mut terminal = DriveTerminalGuard::new(send);
+    let mut guarded_send = |message| terminal.send(message);
+    drive(&mut guarded_send);
+}
+
 /// The blocking body of [`spawn_drive`], separated so the entry gates are
 /// testable without a runtime.
-fn drive_blocking(cfg: &Config, any_path: &std::path::Path, send: impl Fn(DriveMsg)) {
+fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut(DriveMsg)) {
     {
         let Some(root) = integrate::main_checkout(any_path) else {
             send(DriveMsg::Failed("not inside a git repository".into()));
@@ -979,14 +1023,9 @@ fn clear_gate(
     guard: &mut crate::panel::confirm::TwoPress,
     key: &str,
     now: Instant,
-    may_sweep: bool,
 ) -> Result<(), String> {
     let count = rows.iter().filter(|row| row.status == "landed").count();
-    let what = if may_sweep {
-        format!("clear {count} landed row(s) and may sweep their worktrees")
-    } else {
-        format!("clear {count} landed row(s)")
-    };
+    let what = format!("clear {count} landed row(s); repo policy controls worktree sweeping");
     if guard.confirm(key, now) {
         Ok(())
     } else {
@@ -1068,7 +1107,11 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             ctx.toasts
                 .success("Landing…".to_string(), std::time::Instant::now());
             tokio::task::spawn_blocking(move || {
-                crate::fold_cancel::run_app_worker(|| note.send_msg(land_ready(&cfg, &wt)));
+                crate::fold_cancel::run_app_worker(|| {
+                    let mut send = |message| note.send_msg(message);
+                    let mut terminal = DriveTerminalGuard::new(&mut send);
+                    terminal.send(land_ready(&cfg, &wt));
+                });
             });
         }
         MqAction::Retry => {
@@ -1119,8 +1162,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 return true;
             }
             let key = format!("mq-clear:{}", ctx.active_wt.display());
-            let may_sweep = ctx.cfg.merge_queue.on_landed == thegn_core::config::OnLanded::Expire;
-            if let Err(prompt) = clear_gate(&landed, ctx.guard, &key, ctx.now, may_sweep) {
+            if let Err(prompt) = clear_gate(&landed, ctx.guard, &key, ctx.now) {
                 ctx.model.status = prompt;
                 return true;
             }
@@ -1312,7 +1354,11 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
             ctx.toasts
                 .success("Landing…".to_string(), std::time::Instant::now());
             tokio::task::spawn_blocking(move || {
-                crate::fold_cancel::run_app_worker(|| note.send_msg(land_ready(&cfg, &wt_s)));
+                crate::fold_cancel::run_app_worker(|| {
+                    let mut send = |message| note.send_msg(message);
+                    let mut terminal = DriveTerminalGuard::new(&mut send);
+                    terminal.send(land_ready(&cfg, &wt_s));
+                });
             });
         }
         SidebarMq::Clear => {
@@ -2218,19 +2264,103 @@ mod tests {
         let rows = vec![row("/wt/a", "landed"), row("/wt/b", "landed")];
         let t0 = Instant::now();
         let mut guard = crate::panel::confirm::TwoPress::default();
-        let prompt = clear_gate(&rows, &mut guard, "repo", t0, true).unwrap_err();
+        let prompt = clear_gate(&rows, &mut guard, "repo", t0).unwrap_err();
         assert!(prompt.contains("2 landed row(s)"));
-        assert!(prompt.contains("sweep their worktrees"));
+        assert!(prompt.contains("repo policy controls worktree sweeping"));
         assert!(
             clear_gate(
                 &rows,
                 &mut guard,
                 "repo",
-                t0 + std::time::Duration::from_secs(1),
-                true
+                t0 + std::time::Duration::from_secs(1)
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn drive_terminal_guard_reports_unexpected_worker_unwind() {
+        let mut messages = Vec::new();
+        let result = {
+            let mut send = |message: DriveMsg| messages.push(message);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _terminal = DriveTerminalGuard::new(&mut send);
+                panic!("worker panic");
+            }))
+        };
+
+        assert!(result.is_err());
+        assert!(matches!(
+            messages.as_slice(),
+            [DriveMsg::Failed(message)] if message == "worker ended unexpectedly"
+        ));
+    }
+
+    #[test]
+    fn drive_terminal_guard_does_not_report_failure_after_terminal_message() {
+        let mut messages = Vec::new();
+        {
+            let mut send = |message: DriveMsg| messages.push(message);
+            let mut terminal = DriveTerminalGuard::new(&mut send);
+            terminal.send(DriveMsg::Failed("expected failure".into()));
+        }
+
+        assert!(matches!(
+            messages.as_slice(),
+            [DriveMsg::Failed(message)] if message == "expected failure"
+        ));
+    }
+
+    #[test]
+    fn drive_worker_panic_clears_inflight_through_channel_drain() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let cfg = Config::default();
+        let notify = crate::notify::NotifyState::new(
+            cfg.notifications.clone(),
+            String::new(),
+            waker.clone(),
+        );
+        let event_bus = thegn_core::event_bus::EventBus::new();
+        let session = crate::session::Session::default();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut toasts = Toasts::default();
+        let mut fold_inflight = true;
+        let mut want_model_refresh = false;
+        let mut dirty = false;
+        let mut loop_perf = crate::perf::LoopPerf::new();
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let result = {
+            let mut send = |message| {
+                tx.send(message).unwrap();
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_drive_terminal(&mut send, |_| panic!("worker panic"));
+            }))
+        };
+
+        assert!(result.is_err());
+        assert!(!drain_drive_msgs(
+            &mut rx,
+            &mut DrainCtx {
+                model: &mut model,
+                toasts: &mut toasts,
+                notify_state: &notify,
+                event_bus: &event_bus,
+                fold_inflight: &mut fold_inflight,
+                want_model_refresh: &mut want_model_refresh,
+                dirty: &mut dirty,
+                loop_perf: &mut loop_perf,
+                session: &session,
+                waker: &waker,
+            },
+            &mut fresh_budget(),
+            &mut 0usize,
+        ));
+        assert!(!fold_inflight);
+        assert_eq!(model.status, "Merge queue: worker ended unexpectedly");
     }
 
     #[test]
