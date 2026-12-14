@@ -594,10 +594,13 @@ impl ThermalModel {
         {
             self.cores = cores;
         }
+        let sampled_core_source = if self.core_source_hwmon {
+            sampled_hwmon
+        } else {
+            sampled_amd_smu
+        };
         for (index, temp) in self.cores.iter().enumerate() {
-            if !(sampled_hwmon || sampled_amd_smu)
-                || (temp.is_none() && self.core_history_len[index] == 0)
-            {
+            if !sampled_core_source || (temp.is_none() && self.core_history_len[index] == 0) {
                 continue;
             }
             self.core_history[index][self.core_history_next[index]] = temp.unwrap_or(f32::NAN);
@@ -606,16 +609,20 @@ impl ThermalModel {
                 .saturating_add(1)
                 .min(HISTORY_CAP);
         }
-        let gpu_temp = self.edge_c.or(self.gfx_c).or_else(|| {
+        let smu_gpu_temp = self.edge_c.or(self.gfx_c);
+        let gpu_temp = smu_gpu_temp.or_else(|| {
             self.sensors
                 .iter()
                 .filter(|row| row.group == ChipGroup::Gpu)
                 .filter_map(|row| row.temp_c)
                 .max_by(f32::total_cmp)
         });
-        if (sampled_hwmon || sampled_amd_smu)
-            && (gpu_temp.is_some() || self.gpu_history_len > 0)
-        {
+        let sampled_gpu_source = if smu_gpu_temp.is_some() {
+            sampled_amd_smu
+        } else {
+            sampled_hwmon
+        };
+        if sampled_gpu_source && (gpu_temp.is_some() || self.gpu_history_len > 0) {
             self.gpu_history[self.gpu_history_next] = gpu_temp.unwrap_or(f32::NAN);
             self.gpu_history_next = (self.gpu_history_next + 1) % HISTORY_CAP;
             self.gpu_history_len = self.gpu_history_len.saturating_add(1).min(HISTORY_CAP);

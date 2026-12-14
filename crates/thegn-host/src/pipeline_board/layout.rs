@@ -21,7 +21,7 @@ use thegn_core::config::Config;
 use thegn_core::config_pipeline::PipelineStage;
 use thegn_core::issue::AgentDispatchStatus;
 
-use crate::monitor_pipeline::{PipelineRow, UNSTAGED, stage_sequence};
+use crate::monitor_pipeline::{PipelineRow, StageKey, UNSTAGED, stage_sequence};
 
 /// Narrowest a stage column may be before the board gives up on side-by-side.
 ///
@@ -170,6 +170,13 @@ pub(crate) fn stalled(row: &PipelineRow, timeout_secs: u64, now_ms: i64) -> bool
     now_ms.saturating_sub(row.dispatched_at_ms) > budget_ms
 }
 
+fn stage_name(key: &StageKey) -> Option<&str> {
+    match key {
+        StageKey::Named(name) => Some(name),
+        StageKey::Null => None,
+    }
+}
+
 /// Lay the folded roster rows out as stage columns.
 ///
 /// `rows` must be [`crate::monitor_pipeline::ordered_rows`]' output (it carries
@@ -190,21 +197,21 @@ pub(crate) fn board(
         .filter_map(|s| s.stage_name())
         .map(str::to_string)
         .collect();
-    let present: BTreeSet<String> = rows.iter().map(|r| r.stage.clone()).collect();
+    let present: BTreeSet<StageKey> = rows.iter().map(|r| r.stage_key.clone()).collect();
     // `keep_empty`: a configured stage with no rows is still a column.
     let order = stage_sequence(&present, &configured, true);
 
     // stage name -> column index, and row id -> column index. Both are needed
     // before any edge can be classified, so this is a two-pass fold.
-    let col_of: BTreeMap<&str, usize> = order
+    let col_of: BTreeMap<StageKey, usize> = order
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
+        .map(|(i, key)| (key.clone(), i))
         .collect();
     let row_of_id: BTreeMap<i64, &PipelineRow> = rows.iter().map(|r| (r.id, r)).collect();
     let col_of_id: BTreeMap<i64, usize> = rows
         .iter()
-        .filter_map(|r| col_of.get(r.stage.as_str()).map(|&c| (r.id, c)))
+        .filter_map(|r| col_of.get(&r.stage_key).map(|&c| (r.id, c)))
         .collect();
 
     // Which rows are somebody's inbound parent, and which are the LAST child of
@@ -217,12 +224,13 @@ pub(crate) fn board(
         };
         let parent_row = row_of_id.get(&parent);
         if parent_row.is_some_and(|p| {
-            p.stage != r.stage
-                && cfg
-                    .pipeline
-                    .stage(&p.stage)
-                    .and_then(PipelineStage::next_name)
-                    == Some(r.stage.as_str())
+            p.stage_key != r.stage_key
+                && stage_name(&r.stage_key).is_some_and(|next_name| {
+                    stage_name(&p.stage_key)
+                        .and_then(|name| cfg.pipeline.stage(name))
+                        .and_then(PipelineStage::next_name)
+                        == Some(next_name)
+                })
         }) {
             outbound.insert(parent);
         }
@@ -238,12 +246,16 @@ pub(crate) fn board(
     let mut columns: Vec<Column> = order
         .iter()
         .map(|name| {
-            let stage = stages
+            let display_name = rows
                 .iter()
-                .find(|s| s.stage_name() == Some(name.as_str()));
+                .find(|row| row.stage_key == *name)
+                .map(|row| row.stage.as_str())
+                .unwrap_or_else(|| stage_name(name).unwrap_or(UNSTAGED));
+            let stage = stage_name(name)
+                .and_then(|name| stages.iter().find(|s| s.stage_name() == Some(name)));
             Column {
                 head: StageHead {
-                    name: name.clone(),
+                    name: display_name.to_string(),
                     agent: stage
                         .map(|s| s.agent.trim().to_string())
                         .unwrap_or_default(),
@@ -254,7 +266,7 @@ pub(crate) fn board(
                     next: stage.and_then(|s| s.next_name()).map(str::to_string),
                     configured: stage.is_some(),
                     model: stage.map_or(EffectiveModel::Unspecified, |stage| {
-                        effective_model(cfg, &stage.agent, Some(name))
+                        effective_model(cfg, &stage.agent, stage_name(name))
                     }),
                 },
                 rows: Vec::new(),
@@ -263,7 +275,7 @@ pub(crate) fn board(
         .collect();
 
     for r in rows {
-        let Some(&ci) = col_of.get(r.stage.as_str()) else {
+        let Some(&ci) = col_of.get(&r.stage_key) else {
             continue;
         };
         let head = &mut columns[ci].head;
@@ -277,12 +289,13 @@ pub(crate) fn board(
         let edge = match r.parent_id {
             Some(p) => match (row_of_id.get(&p), col_of_id.get(&p)) {
                 (Some(parent), Some(_))
-                    if parent.stage != r.stage
-                        && cfg
-                            .pipeline
-                            .stage(&parent.stage)
-                            .and_then(PipelineStage::next_name)
-                            == Some(r.stage.as_str()) =>
+                    if parent.stage_key != r.stage_key
+                        && stage_name(&r.stage_key).is_some_and(|next_name| {
+                            stage_name(&parent.stage_key)
+                                .and_then(|name| cfg.pipeline.stage(name))
+                                .and_then(PipelineStage::next_name)
+                                == Some(next_name)
+                        }) =>
                 {
                     Edge::Inbound
                 }
@@ -306,7 +319,7 @@ pub(crate) fn board(
             inbound_from,
             outbound: outbound.contains(&r.id),
             stalled: stalled(r, timeout, now_ms),
-            model: effective_model(cfg, &r.agent_name, Some(&r.stage)),
+            model: effective_model(cfg, &r.agent_name, stage_name(&r.stage_key)),
             row: r.clone(),
         });
     }
@@ -452,6 +465,32 @@ mod tests {
         );
         let b = board(&rows, &config(&stages), 200, 0, false);
         assert_eq!(names(&b), vec!["architect", "code", "zeta", UNSTAGED]);
+    }
+
+    #[test]
+    fn literal_unstaged_labels_and_null_stage_keep_distinct_columns() {
+        let rows = fold(
+            &[
+                d(1, Some("unstaged (named stage)"), None, 10),
+                d(2, Some(UNSTAGED), None, 20),
+                d(3, None, None, 30),
+            ],
+            &[],
+            0,
+        );
+        let b = board(&rows, &config(&[]), MIN_COL_W * 3, 0, false);
+
+        assert_eq!(
+            names(&b),
+            vec![
+                "unstaged (named stage: unstaged)",
+                "unstaged (named stage)",
+                UNSTAGED
+            ]
+        );
+        assert_eq!(b.columns[0].rows[0].row.id, 2);
+        assert_eq!(b.columns[1].rows[0].row.id, 1);
+        assert_eq!(b.columns[2].rows[0].row.id, 3);
     }
 
     #[test]

@@ -160,6 +160,25 @@ show a misleading minus sign.
   available display width
 - **THEN** it displays zero without overflow marks or a negative sign
 
+### Requirement: Thermal histories follow their selected collector
+
+The Thermal tab SHALL advance each sensor and aggregate history only when the
+collector supplying that reading was sampled in the frame. CPU package history
+SHALL keep its fallback CPU sensor while that sensor remains present, even if a
+different CPU sensor becomes hotter.
+
+#### Scenario: An unrelated collector publishes a frame
+
+- **WHEN** a frame samples a collector other than the one supplying a Thermal
+  tab reading
+- **THEN** that reading's history does not gain a duplicate cached sample
+
+#### Scenario: The hottest CPU fallback changes
+
+- **WHEN** the selected fallback CPU sensor remains present but another CPU
+  sensor becomes hotter
+- **THEN** package history continues under the previously selected sensor
+
 ### Requirement: Linux monitor collectors preserve partial readings
 
 Linux PSI sampling SHALL keep successfully read resources when another

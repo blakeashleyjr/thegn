@@ -23,18 +23,45 @@ pub fn spawn_dispatch_sample(
     stage_order: Vec<String>,
     generation: u64,
 ) {
-    let tx = refresh_tx.clone();
     let waker = waker.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-        // A failed open/read is a typed failure, never an empty roster: the
-        // loop keeps the last known-good rows and marks them stale.
-        let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    spawn_dispatch_sample_with(
+        refresh_tx,
+        stage_order,
+        generation,
+        || {
+            // A failed open/read is a typed failure, never an empty roster: the
+            // loop keeps the last known-good rows and marks them stale.
             thegn_core::db::Db::open()
                 .map_err(|e| format!("open: {e}"))
                 .and_then(|db| read_roster(&db))
-        }))
-        .unwrap_or_else(|panic| Err(format!("sample panicked: {}", panic_message(&*panic))));
+        },
+        move || {
+            if let Err(e) = waker.wake() {
+                // Best-effort by nature — a lost pulse only means the board
+                // repaints on the loop's next wake — but logged rather than
+                // dropped on the floor, so a waker that has stopped working is
+                // discoverable instead of reading as "the roster never moves".
+                tracing::debug!(target: "thegn::pipeline", "board sample waker pulse failed: {e}");
+            }
+        },
+    );
+}
+
+fn spawn_dispatch_sample_with<R, W>(
+    refresh_tx: &tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    stage_order: Vec<String>,
+    generation: u64,
+    sample_roster: R,
+    wake: W,
+) where
+    R: FnOnce() -> Result<(Vec<thegn_core::issue::AgentDispatch>, bool), String> + Send + 'static,
+    W: FnOnce() + Send + 'static,
+{
+    let tx = refresh_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sample_roster))
+            .unwrap_or_else(|panic| Err(format!("sample panicked: {}", panic_message(&*panic))));
         let at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -53,13 +80,8 @@ pub fn spawn_dispatch_sample(
         if tx
             .send(crate::hydrate::RefreshKind::Dispatches(Box::new(sample)))
             .is_ok()
-            && let Err(e) = waker.wake()
         {
-            // Best-effort by nature — a lost pulse only means the board
-            // repaints on the loop's next wake — but logged rather than
-            // dropped on the floor, so a waker that has stopped working is
-            // discoverable instead of reading as "the roster never moves".
-            tracing::debug!(target: "thegn::pipeline", "board sample waker pulse failed: {e}");
+            wake();
         }
     });
 }
@@ -331,10 +353,34 @@ mod tests {
         assert_eq!(rows.len(), thegn_core::db::Db::ROSTER_HISTORY_LIMIT);
     }
 
-    #[test]
-    fn panic_payloads_are_preserved_as_sample_errors() {
-        let panic = std::panic::catch_unwind(|| panic!("roster read failed"))
-            .expect_err("fixture panics");
-        assert_eq!(panic_message(&*panic), "roster read failed");
+    #[tokio::test]
+    async fn roster_read_panic_is_delivered_and_releases_the_fence() {
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut fence = crate::monitor_pipeline::RosterFence::default();
+        let generation = fence.request(false).expect("request starts a sample");
+        spawn_dispatch_sample_with(
+            &refresh_tx,
+            Vec::new(),
+            generation,
+            || panic!("roster read failed"),
+            || {},
+        );
+
+        let refresh = tokio::time::timeout(std::time::Duration::from_secs(1), refresh_rx.recv())
+            .await
+            .expect("sampler delivers a refresh")
+            .expect("sampler keeps the refresh channel open");
+        let crate::hydrate::RefreshKind::Dispatches(sample) = refresh else {
+            panic!("sampler sends a dispatch refresh");
+        };
+        assert_eq!(sample.generation, generation);
+        assert_eq!(
+            sample.result.as_ref().unwrap_err(),
+            "sample panicked: roster read failed"
+        );
+
+        let mut roster = crate::monitor_pipeline::DispatchRoster::default();
+        fence.accept(&mut roster, *sample);
+        assert!(fence.request(false).is_some());
     }
 }

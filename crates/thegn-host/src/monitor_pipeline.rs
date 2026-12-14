@@ -20,7 +20,13 @@ use thegn_core::issue::{AgentDispatch, AgentDispatchStatus};
 /// stage: a dispatch made outside a pipeline (the `D` key, a hand-run agent) is
 /// still worth seeing, but it is not part of the org chart.
 pub(crate) const UNSTAGED: &str = "unstaged";
-const NAMED_UNSTAGED: &str = "unstaged (named stage)";
+const NAMED_UNSTAGED_LABEL: &str = "unstaged (named stage: unstaged)";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StageKey {
+    Named(String),
+    Null,
+}
 
 /// One drawable board row.
 ///
@@ -31,8 +37,10 @@ const NAMED_UNSTAGED: &str = "unstaged (named stage)";
 pub(crate) struct PipelineRow {
     /// Roster row id — the board's identity for a row (never its index).
     pub id: i64,
-    /// The stage this row is filed under; `UNSTAGED` for a `NULL` stage.
+    /// Display label for the stage this row is filed under.
     pub stage: String,
+    /// Stable group identity, distinct from the display label for NULL stages.
+    pub stage_key: StageKey,
     /// True on the first row of a stage group — the builder draws a group
     /// heading above it.
     pub group_head: bool,
@@ -227,36 +235,37 @@ pub(crate) fn stage_order(cfg: &thegn_core::config::Config) -> Vec<String> {
 ///    blank names and duplicates.
 /// 2. Stages `present` on the roster but absent from the config, by name — a
 ///    stage renamed in config must not make its live rows vanish.
-/// 3. `UNSTAGED` last, when present.
+/// 3. NULL-stage rows last, when present.
 ///
 /// `keep_empty` is the one difference between the two callers: the row fold
 /// skips a configured stage with no rows (there is nothing to list), while the
 /// board keeps it (a configured-but-empty stage must still be a visible column
 /// — that is the org chart, and an invisible one reads as misconfiguration).
 pub(crate) fn stage_sequence(
-    present: &std::collections::BTreeSet<String>,
+    present: &std::collections::BTreeSet<StageKey>,
     stage_order: &[String],
     keep_empty: bool,
-) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
+) -> Vec<StageKey> {
+    let mut order: Vec<StageKey> = Vec::new();
     for name in stage_order {
         let name = name.trim();
         if name.is_empty() || name == UNSTAGED {
             continue;
         }
-        if (keep_empty || present.contains(name)) && !order.iter().any(|o| o == name) {
-            order.push(name.to_string());
+        let key = StageKey::Named(name.to_string());
+        if (keep_empty || present.contains(&key)) && !order.contains(&key) {
+            order.push(key);
         }
     }
     // BTreeSet order — alphabetical, so an unconfigured stage lands somewhere
     // stable rather than wherever the roster happened to list it.
-    for name in present {
-        if name != UNSTAGED && !order.iter().any(|o| o == name) {
-            order.push(name.clone());
+    for key in present {
+        if matches!(key, StageKey::Named(_)) && !order.contains(key) {
+            order.push(key.clone());
         }
     }
-    if present.contains(UNSTAGED) {
-        order.push(UNSTAGED.to_string());
+    if present.contains(&StageKey::Null) {
+        order.push(StageKey::Null);
     }
     order
 }
@@ -268,7 +277,7 @@ pub(crate) fn stage_sequence(
 /// 1. Stages named in `stage_order`, in that order (the org chart).
 /// 2. Stages present on the roster but absent from the config, by name — a
 ///    stage renamed in config must not make its live rows vanish.
-/// 3. `NULL`-stage rows last, under `UNSTAGED`.
+/// 3. `NULL`-stage rows last, displayed as `UNSTAGED`.
 ///
 /// Within a stage: root rows oldest-first by `dispatched_at_ms` (the order they
 /// were dispatched reads as the order work started), each followed immediately
@@ -280,25 +289,24 @@ pub(crate) fn ordered_rows(
     stage_order: &[String],
     now_ms: i64,
 ) -> Vec<PipelineRow> {
-    // Group ids by stage label, preserving nothing about input order (the
+    // Group ids by stable stage key, preserving nothing about input order (the
     // per-group sort below is the only ordering that matters).
-    let mut groups: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    let mut groups: std::collections::BTreeMap<StageKey, Vec<usize>> = Default::default();
     for (ix, d) in dispatches.iter().enumerate() {
-        let stage = d
+        let stage_key = d
             .stage
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| if s == UNSTAGED { NAMED_UNSTAGED } else { s })
-            .unwrap_or(UNSTAGED)
-            .to_string();
-        groups.entry(stage).or_default().push(ix);
+            .map(|stage| StageKey::Named(stage.to_string()))
+            .unwrap_or(StageKey::Null);
+        groups.entry(stage_key).or_default().push(ix);
     }
 
     // Configured stages first (in config order, skipping ones with no rows),
     // then the rest alphabetically, then UNSTAGED — one shared helper with the
     // board's column order, so a row group and its column can never disagree.
-    let present: std::collections::BTreeSet<String> = groups.keys().cloned().collect();
+    let present: std::collections::BTreeSet<StageKey> = groups.keys().cloned().collect();
     let order = stage_sequence(&present, stage_order, false);
 
     let mut out: Vec<PipelineRow> = Vec::new();
@@ -343,7 +351,12 @@ pub(crate) fn ordered_rows(
                 if !seen.insert(d.id) {
                     continue;
                 }
-                out.push(row(d, &stage, depth.min(MAX_DEPTH), now_ms));
+                let label = match &stage {
+                    StageKey::Null => UNSTAGED,
+                    StageKey::Named(name) if name == UNSTAGED => NAMED_UNSTAGED_LABEL,
+                    StageKey::Named(name) => name.as_str(),
+                };
+                out.push(row(d, &stage, label, depth.min(MAX_DEPTH), now_ms));
                 if let Some(kids) = children.get(&d.id) {
                     for &k in kids.iter().rev() {
                         stack.push((k, depth.saturating_add(1)));
@@ -375,10 +388,17 @@ pub(crate) fn ordered_rows(
     out
 }
 
-fn row(d: &AgentDispatch, stage: &str, depth: u8, now_ms: i64) -> PipelineRow {
+fn row(
+    d: &AgentDispatch,
+    stage_key: &StageKey,
+    stage_label: &str,
+    depth: u8,
+    now_ms: i64,
+) -> PipelineRow {
     PipelineRow {
         id: d.id,
-        stage: stage.to_string(),
+        stage: stage_label.to_string(),
+        stage_key: stage_key.clone(),
         group_head: false,
         depth,
         parent_id: d.parent_id,
@@ -735,33 +755,48 @@ mod tests {
             0,
         );
         assert_eq!(ids(&rows), vec![1, 2]);
-        assert_eq!(rows[0].stage, NAMED_UNSTAGED);
+        assert_eq!(rows[0].stage, NAMED_UNSTAGED_LABEL);
+        assert_eq!(rows[0].stage_key, StageKey::Named(UNSTAGED.to_string()));
         assert_eq!(rows[1].stage, UNSTAGED);
+        assert_eq!(rows[1].stage_key, StageKey::Null);
         assert!(rows[0].group_head && rows[1].group_head);
     }
 
     #[test]
     fn stage_sequence_keeps_empty_configured_stages_only_for_the_board() {
-        let present: std::collections::BTreeSet<String> =
-            ["review".into(), "zeta".into(), UNSTAGED.into()]
-                .into_iter()
-                .collect();
+        let present: std::collections::BTreeSet<StageKey> = ["review", "zeta"]
+            .into_iter()
+            .map(|name| StageKey::Named(name.into()))
+            .chain([StageKey::Null])
+            .collect();
         let cfg = ["architect".into(), "code".into(), "review".into()];
         // The row fold drops the two configured stages with no rows…
         assert_eq!(
             stage_sequence(&present, &cfg, false),
-            vec!["review", "zeta", UNSTAGED]
+            vec![
+                StageKey::Named("review".into()),
+                StageKey::Named("zeta".into()),
+                StageKey::Null
+            ]
         );
         // …the board keeps them, in declaration order, ahead of the unknown one.
         assert_eq!(
             stage_sequence(&present, &cfg, true),
-            vec!["architect", "code", "review", "zeta", UNSTAGED]
+            vec![
+                StageKey::Named("architect".into()),
+                StageKey::Named("code".into()),
+                StageKey::Named("review".into()),
+                StageKey::Named(UNSTAGED.into()),
+                StageKey::Named("zeta".into()),
+                StageKey::Null
+            ]
         );
     }
 
     #[test]
     fn stage_sequence_ignores_blanks_duplicates_and_a_configured_unstaged() {
-        let present: std::collections::BTreeSet<String> = ["code".into()].into_iter().collect();
+        let present: std::collections::BTreeSet<StageKey> =
+            [StageKey::Named("code".into())].into_iter().collect();
         let cfg = [
             "  ".into(),
             "code".into(),
@@ -769,7 +804,10 @@ mod tests {
             UNSTAGED.into(),
             String::new(),
         ];
-        assert_eq!(stage_sequence(&present, &cfg, true), vec!["code"]);
+        assert_eq!(
+            stage_sequence(&present, &cfg, true),
+            vec![StageKey::Named("code".into())]
+        );
     }
 
     #[test]

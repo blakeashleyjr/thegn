@@ -801,21 +801,75 @@ fn sensor_history_follows_stable_identity_and_stays_bounded() {
 #[test]
 fn unsampled_hwmon_frames_do_not_advance_thermal_histories() {
     let mut model = ThermalModel::default();
-    let sampled = fixture_with_fan();
+    let mut sampled = fixture_with_fan();
+    let fan_index = sampled
+        .parts
+        .hwmon
+        .layout
+        .as_ref()
+        .and_then(|layout| {
+            layout
+                .sensors
+                .iter()
+                .position(|sensor| sensor.key == "fan-stable-key")
+        })
+        .expect("fan input sensor");
+    sampled.parts.hwmon.values[fan_index].value = Some(2_400.0);
     model.absorb_frame(&sampled);
     let sensor_len = model.sensors[0].history_len;
-    let fan_len = model.fans[0].history_len;
+    let fan = model
+        .fans
+        .iter()
+        .find(|fan| fan.key == "fan-stable-key")
+        .expect("fan row");
+    let fan_len = fan.history_len;
+    assert_eq!(fan_len, 1, "fixture contributes a real RPM sample");
     let package_len = model.package_history_len;
     let core_len = model.core_history_len[0];
     let gpu_len = model.gpu_history_len;
+    let pair_samples = model.pair_samples;
     let mut external = sampled.clone();
     external.sampled = CollectorSet::empty();
+    external.sampled.insert(CollectorId::AmdSmu);
     model.absorb_frame(&external);
     assert_eq!(model.sensors[0].history_len, sensor_len);
-    assert_eq!(model.fans[0].history_len, fan_len);
+    let fan = model
+        .fans
+        .iter()
+        .find(|fan| fan.key == "fan-stable-key")
+        .expect("fan row remains present");
+    assert_eq!(fan.history_len, fan_len);
+    assert_eq!(fan.history[0], 2_400.0);
     assert_eq!(model.package_history_len, package_len);
     assert_eq!(model.core_history_len[0], core_len);
     assert_eq!(model.gpu_history_len, gpu_len);
+    assert_eq!(model.pair_samples, pair_samples);
+}
+
+#[test]
+fn core_and_gpu_histories_advance_only_with_their_selected_collector() {
+    let mut smu_sampled = fixture();
+    let mut model = ThermalModel::default();
+    model.absorb_frame(&smu_sampled);
+    let core_len = model.core_history_len[0];
+    let gpu_len = model.gpu_history_len;
+
+    smu_sampled.sampled = CollectorSet::empty();
+    smu_sampled.sampled.insert(CollectorId::AmdSmu);
+    model.absorb_frame(&smu_sampled);
+    assert_eq!(model.core_history_len[0], core_len);
+    assert_eq!(model.gpu_history_len, gpu_len + 1);
+
+    let mut hwmon_sampled = fixture();
+    let mut hwmon_model = ThermalModel::default();
+    hwmon_model.absorb_frame(&hwmon_sampled);
+    let core_len = hwmon_model.core_history_len[0];
+    let gpu_len = hwmon_model.gpu_history_len;
+    hwmon_sampled.sampled = CollectorSet::empty();
+    hwmon_sampled.sampled.insert(CollectorId::Hwmon);
+    hwmon_model.absorb_frame(&hwmon_sampled);
+    assert_eq!(hwmon_model.core_history_len[0], core_len + 1);
+    assert_eq!(hwmon_model.gpu_history_len, gpu_len);
 }
 
 #[test]
@@ -837,7 +891,10 @@ fn fallback_package_sensor_stays_selected_while_present() {
     frame.parts.hwmon.values[11].value = Some(55.0);
     frame.parts.hwmon.values[12].value = Some(90.0);
     model.absorb_frame(&frame);
-    assert_eq!(model.package_history_key.as_deref(), Some(selected.as_str()));
+    assert_eq!(
+        model.package_history_key.as_deref(),
+        Some(selected.as_str())
+    );
     assert_eq!(model.package_history_len, 2);
 }
 
