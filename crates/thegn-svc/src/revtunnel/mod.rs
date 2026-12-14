@@ -2270,11 +2270,18 @@ mod tests {
 
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        let control = tokio::time::timeout(Duration::from_secs(2), control_rx.recv())
-            .await
-            .expect("canceling host pump did not close the exec transport")
-            .expect("exec control channel closed without a Close message");
-        assert!(matches!(control, ExecControl::Close));
+        // Stdin chunks the sink queued before it stalled may precede the Close.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(control) = control_rx.recv().await {
+                if matches!(control, ExecControl::Close) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("canceling host pump did not close the exec transport");
+        assert!(closed, "exec control channel closed without a Close message");
     }
 
     /// Full end-to-end mock: a client connects to the sandbox's loopback port; the

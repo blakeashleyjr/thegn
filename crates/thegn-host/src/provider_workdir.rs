@@ -201,8 +201,25 @@ pub fn clear_provisioned(id: &str) {
     let _ = std::fs::remove_file(legacy_provisioned_dir().join(id)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     let _ = thegn_core::fsperm::open_private_dir(&cache_dir()).and_then(|dir| dir.remove_file(id));
-    let _ = thegn_core::fsperm::open_private_dir(&legacy_cache_dir())
-        .and_then(|dir| dir.remove_file(id)); // best-effort: cleanup: no-follow pinned legacy cache dir
+    let _ = open_legacy_cache_dir().and_then(|dir| dir.remove_file(id)); // best-effort: cleanup: no-follow pinned legacy cache dir
+}
+
+/// Pin the legacy cache dir no-follow. A pre-THE-2040 dir was created with
+/// default permissions, which `open_private_dir` refuses; tighten a real
+/// directory (never a symlink) to owner-only first so its stale home can
+/// still be invalidated.
+fn open_legacy_cache_dir() -> std::io::Result<thegn_core::fsperm::PrivateDir> {
+    let dir = legacy_cache_dir();
+    match thegn_core::fsperm::open_private_dir(&dir) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            thegn_core::fsperm::restrict_dir_to_owner(&dir)?;
+            thegn_core::fsperm::open_private_dir(&dir)
+        }
+        other => other,
+    }
 }
 
 /// The sandbox login's real `$HOME` (absolute), via one cheap exec. Falls back to
@@ -555,10 +572,9 @@ mod tests {
             "legacy marker promoted"
         );
         assert_eq!(cached_home(id).as_deref(), Some("/home/nix"));
-        assert_eq!(
-            std::fs::read_to_string(super::cache_file(id)).unwrap(),
-            "/home/nix",
-            "legacy home promoted"
+        assert!(
+            !super::cache_file(id).exists(),
+            "legacy home lookup does not promote"
         );
         // A poisoned legacy home is neither returned nor promoted.
         let bad = "thegn-tg-legacy-poisoned";

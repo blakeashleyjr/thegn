@@ -256,7 +256,10 @@ mod tests {
     fn short_cell_grid_does_not_panic() {
         let mut s = blank_snapshot(2, 4);
         s.cells = vec![];
-        assert_eq!(ansi(&s), "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[?25h\x1b[0m");
+        assert_eq!(
+            ansi(&s),
+            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[1;1H\x1b[?25h\x1b[0m"
+        );
     }
 
     #[test]
@@ -266,7 +269,10 @@ mod tests {
         s.cursor = (u16::MAX, u16::MAX);
         assert_eq!(
             ansi(&s),
-            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mA\x1b[0m\x1b[65536;65536H\x1b[?25h\x1b[0m"
+            concat!(
+                "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mA\x1b[0m\x1b[>4;0m",
+                "\x1b[65536;65536H\x1b[?25h\x1b[0m"
+            )
         );
     }
 

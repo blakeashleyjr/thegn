@@ -3839,7 +3839,6 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
         "/v1/workers/send",
         "/v1/workers/interrupt",
         "/v1/workers/cancel",
-        "/v1/workers/collect",
     ] {
         assert_eq!(
             post_json(&r, path, &lead, id.clone()).await.0,
@@ -3847,6 +3846,15 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
             "{path} for the Lead"
         );
     }
+    // Collect is allowed to the Lead only for an owned worker and its
+    // registered target worktree; a bare id names neither.
+    assert_eq!(
+        post_json(&r, "/v1/workers/collect", &lead, id.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "/v1/workers/collect for the Lead without an owned target"
+    );
     for path in ["/v1/workers/approve"] {
         let (status, body) = post_json(&r, path, &lead, id.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");

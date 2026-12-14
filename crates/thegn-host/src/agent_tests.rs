@@ -2455,11 +2455,10 @@ workdir = "/srv/code"
         )
         .unwrap();
         let argv = spec.argv.join(" ");
-        assert!(argv.starts_with("cd '/srv/code' 2>/dev/null;"), "{argv}");
-        assert!(
-            argv.find("cd '/srv/code'").unwrap() < argv.find("${SHELL").unwrap(),
-            "{argv}"
-        );
+        // The provider exec wraps the pane command; the workdir cd still runs
+        // before the login-shell selection.
+        let cd = argv.find("cd /srv/code 2>/dev/null;").expect(&argv);
+        assert!(cd < argv.find("sel=").expect(&argv), "{argv}");
         assert!(!argv.contains("/root/workspace"), "{argv}");
     });
 }

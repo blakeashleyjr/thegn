@@ -1036,7 +1036,8 @@ mod tests {
         let mut parser = QueryParser::default();
         parser.track_modes(b"\x1b[>4;2m");
         let mut oversized = b"\x1b[".to_vec();
-        oversized.extend(std::iter::repeat_n(b'x', MAX_QUERY_CONTROL + 1));
+        // Parameter bytes only: `x` is a CSI final byte and would end it.
+        oversized.extend(std::iter::repeat_n(b'1', MAX_QUERY_CONTROL + 1));
         parser.track_modes(&oversized);
         assert!(matches!(parser.state, StreamState::DiscardCsi));
         parser.track_modes(b"\x1b");

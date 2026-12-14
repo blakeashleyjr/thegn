@@ -437,7 +437,7 @@ pub fn verdict_of(report: Option<&str>) -> Verdict {
         }
         _ => line,
     };
-    let rest = rest.trim_start_matches(EMPHASIS);
+    let rest = rest.trim_start_matches(EMPHASIS).trim_start();
     let token: String = rest
         .chars()
         .take_while(|c| c.is_alphabetic())

@@ -292,7 +292,7 @@ async fn collect_reports_a_non_local_bundle_without_landing() {
         collected["landed_note"]
             .as_str()
             .unwrap()
-            .contains("not a local file")
+            .contains("not a regular local file")
     );
     assert_eq!(head(wt.path()), before);
 }

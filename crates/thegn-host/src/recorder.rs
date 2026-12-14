@@ -356,8 +356,12 @@ mod tests {
 
     impl Write for FailingWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.writes += 1;
-            if self.writes == 1 {
+            // `writeln!` may split one line over several writes: accept the
+            // whole header line, then fail the first frame write.
+            if self.writes == 0 {
+                if buf.contains(&b'\n') {
+                    self.writes = 1;
+                }
                 Ok(buf.len())
             } else {
                 Err(io::Error::other("injected frame write failure"))

@@ -888,10 +888,10 @@ pub fn required_scope(verb: Verb) -> Scope {
         // THE-2197: restarting automations is the operator's call alone.
         | Verb::AutomationsResume
         // b155 (6f): killing sessions is the operator's kill switch.
-        | Verb::AutomationsHalt
-        // Operator authorization is checked at the approval boundary; this is
-        // a write capability and remains unavailable to MCP.
-        | Verb::WorkersApprove => Scope::Write,
+        | Verb::AutomationsHalt => Scope::Admin,
+        // THE-2878: operator authorization is checked at the approval
+        // boundary; this is a write capability and remains unavailable to MCP.
+        Verb::WorkersApprove => Scope::Write,
     }
 }
 

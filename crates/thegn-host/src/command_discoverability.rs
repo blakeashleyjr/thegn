@@ -61,6 +61,7 @@ const ROOT_COVERAGE: &[(&str, &str)] = &[
     ("skills", "THE-2525"),
     ("doctor", "THE-2536"),
     ("usage", "THE-2525"),
+    ("worker", "THE-2878"),
     ("db", "internal: state maintenance"),
     ("setup", "THE-2512 / THE-2525"),
     ("completions", "shell integration: completion setup"),

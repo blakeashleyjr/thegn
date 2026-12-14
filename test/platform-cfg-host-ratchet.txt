@@ -121,6 +121,14 @@ probe.rs
 # TEST-ONLY cfg: the ssh pull-back / worktree-removal regressions run a fake `ssh`
 # POSIX shell script on PATH. The provider-git production code is platform-free.
 provider_git.rs
+# provider_workdir.rs: TEST-ONLY `#[cfg(unix)]` cache-permission and
+# symlink regressions (PermissionsExt, os::unix::fs::symlink).
+provider_workdir.rs
+# rasterize.rs: one TEST-ONLY `#[cfg(unix)]` symlink regression for the
+# renderer's home binds.
+rasterize.rs
+# recorder.rs: TEST-ONLY `#[cfg(windows)]` recordings-dir fallback tests.
+recorder.rs
 # TEST-ONLY cfg: the remote enqueue credential installer regression executes a
 # real POSIX shell and inspects Unix permission bits to prove the streamed
 # secret never lands in argv and is published owner-only. Production credential

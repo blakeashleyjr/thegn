@@ -1724,7 +1724,10 @@ mod tests {
 
         assert!(binds.contains(&bin.canonicalize().unwrap()));
         assert!(binds.contains(&share.join("poppler").canonicalize().unwrap()));
-        assert!(!binds.iter().any(|bind| bind == &share || bind.starts_with(&share)));
+        // The `lib` symlink must not widen into binding the whole share
+        // tree; only its poppler subtree (asserted above) is bound.
+        let canonical_share = share.canonicalize().unwrap();
+        assert!(!binds.iter().any(|bind| bind == &share || bind == &canonical_share));
     }
 
     #[test]

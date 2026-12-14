@@ -389,7 +389,8 @@ fn run_fetch_with_timeout(
         .stderr
         .take()
         .ok_or_else(|| "git fetch stderr pipe was unavailable".to_string())?;
-    let stderr_reader = std::thread::spawn(move || {
+    let stderr_reader = thegn_core::thread_name::spawn_named("thegn-rpoll-err", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         use std::io::Read;
         let mut bytes = Vec::new();
         stderr.take(1024 * 1024).read_to_end(&mut bytes).map(|_| bytes)

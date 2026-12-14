@@ -888,7 +888,8 @@ fn transcript_bounds_provider_event_and_line_bytes() {
     transcript.apply(&ev(
         1,
         "output",
-        &"x".repeat(super::transcript::PROVIDER_EVENT_BYTES * 4),
+        // Spaced, so the event cut has a word boundary to stop at.
+        &"x ".repeat(super::transcript::PROVIDER_EVENT_BYTES * 2),
     ));
     let line = transcript.lines().last().expect("bounded output line");
     assert!(line.text.len() <= super::transcript::TRANSCRIPT_LINE_BYTES);

@@ -641,6 +641,7 @@ fn doctor_json_schema() {
             "vercel",
             "voice",
             "warm_pool",
+            "workers",
             "worktree_identity",
             "worktree_sandbox_pins",
         ]

@@ -173,7 +173,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/sessions/{s}/wait` | `sessions.wait` | `read` | `stable` | `http grpc cli mcp plugin` | `WaitBody` | `WaitOutcome` | Block until a session reaches a state (idle, exit, pattern) |
 | `GET /v1/skills` | `skills.list` | `read` | `stable` | `http cli` | — | `SkillsList` | List embedded and configured skill metadata |
 | `POST /v1/tools/run` | `tools.run` | `exec` | `stable` | `http grpc cli mcp plugin` | `ToolRunRequest` | `SessionInfo` | Run one trusted configured tool by name in a worktree |
-| `POST /v1/workers/approve` | `workers.approve` | `admin` | `stable` | `http cli` | `{id, request_id, allow}` | `{approved}` | Answer a cloud worker's pending approval request (operator only) |
+| `POST /v1/workers/approve` | `workers.approve` | `write` | `stable` | `http cli` | `{id, request_id, allow}` | `{approved}` | Answer a cloud worker's pending approval request (operator only) |
 | `POST /v1/workers/cancel` | `workers.cancel` | `write` | `stable` | `http cli mcp` | `{id}` | `{cancelled, worker: WorkerView}` | Cancel a cloud worker (idempotent) |
 | `POST /v1/workers/collect` | `workers.collect` | `git` | `stable` | `http cli mcp` | `{id}` | `{id, artifacts, bundle, landed, landed_note}` | Collect a finished cloud worker's result (artifacts are untrusted data) |
 | `POST /v1/workers/interrupt` | `workers.interrupt` | `write` | `stable` | `http cli mcp` | `{id}` | `{interrupted}` | Interrupt a running cloud worker's current turn |

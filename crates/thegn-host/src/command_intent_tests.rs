@@ -7,6 +7,22 @@ fn parse(args: &[&str]) -> crate::Cli {
         .unwrap_or_else(|error| panic!("argv {args:?}: {error}"))
 }
 
+/// Run a parser fixture on a larger stack: a debug build keeps every parsed
+/// `Cli` and `Config` of a long fixture in one frame, which outgrows the
+/// default 2 MiB test-thread stack.
+fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name("command-intent-fixture".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+            f()
+        })
+        .expect("spawn fixture thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
 #[test]
 fn worktree_isolation_args_do_not_consume_the_global_config_profile() {
     let cli = parse(&["sandbox", "profile", "set", "sealed"]);
@@ -38,106 +54,108 @@ fn instance_commands_are_static_and_exec_preserves_literal_argv() {
 
 #[test]
 fn every_configured_top_level_variant_parses_without_static_authority() {
-    macro_rules! case {
-        ($pattern:pat, [$($arg:literal),*]) => {{
-            let cli = parse(&[$($arg),*]);
-            assert!(matches!(cli.command.as_ref(), Some($pattern)));
-            assert_eq!(classify(cli.command.as_ref()), CommandIntent::Configured);
-        }};
-    }
-    case!(Command::Pr { .. }, ["pr", "status"]);
-    case!(Command::Voice { .. }, ["voice", "status"]);
-    case!(Command::Worker { .. }, ["worker", "status", "--json"]);
-    case!(Command::Issue { .. }, ["issue", "list"]);
-    case!(Command::Kaneo { .. }, ["kaneo", "status"]);
-    case!(Command::Dispatch { .. }, ["dispatch", "list"]);
-    case!(Command::Autopilot { .. }, ["autopilot", "status"]);
-    case!(Command::Ci { .. }, ["ci", "runs"]);
-    case!(Command::Search(..), ["search", "fixture"]);
-    case!(Command::Theme { .. }, ["theme", "list"]);
-    case!(Command::Share { .. }, ["share", "list"]);
-    case!(Command::Forward { .. }, ["forward", "list"]);
-    assert_eq!(
-        classify(parse(&["wt", "list"]).command.as_ref()),
-        CommandIntent::StateReadOnly
-    );
-    case!(Command::Repo { .. }, ["repo", "list"]);
-    case!(
-        Command::Open {
-            no_launch: true,
-            ..
-        },
-        ["open", "fixture", "--no-launch"]
-    );
-    case!(Command::Diff { .. }, ["diff"]);
-    assert_eq!(
-        classify(parse(&["list"]).command.as_ref()),
-        CommandIntent::StateReadOnly
-    );
-    case!(Command::Map { .. }, ["map"]);
-    case!(
-        Command::Integrate {
-            args: cmd::integrate::IntegrateArgs { dry_run: true, .. }
-        },
-        ["integrate", "--dry-run"]
-    );
-    case!(Command::Land { .. }, ["land"]);
-    case!(Command::Merge { .. }, ["merge", "list"]);
-    case!(Command::Disk { .. }, ["disk"]);
-    case!(Command::Db { .. }, ["db", "vacuum", "--dry-run"]);
-    case!(Command::Clean { .. }, ["clean"]);
-    case!(Command::Repos { .. }, ["repos"]);
-    case!(Command::Recent { .. }, ["recent"]);
-    case!(Command::RepoTrust { .. }, ["repo-trust"]);
-    case!(Command::Secret { .. }, ["secret", "list"]);
-    case!(Command::Proxy { .. }, ["proxy", "status"]);
-    case!(Command::Env { .. }, ["env", "list"]);
-    case!(Command::Zone { .. }, ["zone", "list"]);
-    case!(Command::Project { .. }, ["program", "list"]);
-    case!(Command::Placement { .. }, ["placement", "list"]);
-    case!(Command::Fleet { .. }, ["fleet", "list"]);
-    case!(Command::Job { .. }, ["job", "run", "cargo-build"]);
-    assert_eq!(
-        classify(parse(&["info"]).command.as_ref()),
-        CommandIntent::StateReadOnly
-    );
-    case!(Command::Mcp { .. }, ["mcp", "list"]);
-    assert_eq!(
-        classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
-        CommandIntent::Configured,
-        "without configuration, the flag alone cannot establish the effective ceiling"
-    );
-    assert_eq!(
-        classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
-        CommandIntent::Configured
-    );
-    case!(Command::Agent { .. }, ["agent", "list"]);
-    case!(Command::Skills { .. }, ["skills", "list"]);
-    case!(Command::Plugin { .. }, ["plugin", "list"]);
-    case!(Command::SandboxArgv { .. }, ["sandbox-argv"]);
-    case!(Command::Sandbox { .. }, ["sandbox", "gc"]);
-    case!(Command::Keys { .. }, ["keys", "list"]);
-    case!(Command::Setup, ["setup"]);
-    case!(Command::Serve { .. }, ["serve"]);
-    case!(Command::Session { .. }, ["session", "list"]);
-    case!(Command::Events { .. }, ["events", "tail"]);
-    case!(Command::Attach { .. }, ["attach"]);
-    case!(Command::Pair { .. }, ["pair", "list"]);
-    case!(Command::Daemon { .. }, ["daemon"]);
-    case!(Command::Host { .. }, ["host", "status", "fixture"]);
-    // `debug` installs a toolchain and execs a managed binary: executing, so
-    // it must be admitted like any other launch.
-    case!(Command::Debug { .. }, ["debug", "path"]);
-    case!(Command::SpriteProxy { .. }, ["sprite-proxy"]);
-    case!(Command::VpsSsh { .. }, ["vps-ssh", "fixture"]);
-    case!(Command::Machine0Ssh { .. }, ["machine0-ssh", "fixture"]);
-    case!(Command::SpriteExec { .. }, ["sprite-exec", "fixture"]);
-    case!(Command::VercelExec { .. }, ["vercel-exec", "fixture"]);
-    case!(Command::Project { .. }, ["project", "list"]);
-    assert_eq!(
-        classify(parse(&[]).command.as_ref()),
-        CommandIntent::Configured
-    );
+    on_big_stack(|| {
+        macro_rules! case {
+            ($pattern:pat, [$($arg:literal),*]) => {{
+                let cli = parse(&[$($arg),*]);
+                assert!(matches!(cli.command.as_ref(), Some($pattern)));
+                assert_eq!(classify(cli.command.as_ref()), CommandIntent::Configured);
+            }};
+        }
+        case!(Command::Pr { .. }, ["pr", "status"]);
+        case!(Command::Voice { .. }, ["voice", "status"]);
+        case!(Command::Worker { .. }, ["worker", "status", "--json", "fixture"]);
+        case!(Command::Issue { .. }, ["issue", "list"]);
+        case!(Command::Kaneo { .. }, ["kaneo", "status"]);
+        case!(Command::Dispatch { .. }, ["dispatch", "list"]);
+        case!(Command::Autopilot { .. }, ["autopilot", "status"]);
+        case!(Command::Ci { .. }, ["ci", "runs"]);
+        case!(Command::Search(..), ["search", "fixture"]);
+        case!(Command::Theme { .. }, ["theme", "list"]);
+        case!(Command::Share { .. }, ["share", "list"]);
+        case!(Command::Forward { .. }, ["forward", "list"]);
+        assert_eq!(
+            classify(parse(&["wt", "list"]).command.as_ref()),
+            CommandIntent::StateReadOnly
+        );
+        case!(Command::Repo { .. }, ["repo", "list"]);
+        case!(
+            Command::Open {
+                no_launch: true,
+                ..
+            },
+            ["open", "fixture", "--no-launch"]
+        );
+        case!(Command::Diff { .. }, ["diff"]);
+        assert_eq!(
+            classify(parse(&["list"]).command.as_ref()),
+            CommandIntent::StateReadOnly
+        );
+        case!(Command::Map { .. }, ["map"]);
+        case!(
+            Command::Integrate {
+                args: cmd::integrate::IntegrateArgs { dry_run: true, .. }
+            },
+            ["integrate", "--dry-run"]
+        );
+        case!(Command::Land { .. }, ["land"]);
+        case!(Command::Merge { .. }, ["merge", "list"]);
+        case!(Command::Disk { .. }, ["disk"]);
+        case!(Command::Db { .. }, ["db", "vacuum", "--dry-run"]);
+        case!(Command::Clean { .. }, ["clean"]);
+        case!(Command::Repos { .. }, ["repos"]);
+        case!(Command::Recent { .. }, ["recent"]);
+        case!(Command::RepoTrust { .. }, ["repo-trust"]);
+        case!(Command::Secret { .. }, ["secret", "list"]);
+        case!(Command::Proxy { .. }, ["proxy", "status"]);
+        case!(Command::Env { .. }, ["env", "list"]);
+        case!(Command::Zone { .. }, ["zone", "list"]);
+        case!(Command::Project { .. }, ["program", "list"]);
+        case!(Command::Placement { .. }, ["placement", "list"]);
+        case!(Command::Fleet { .. }, ["fleet", "list"]);
+        case!(Command::Job { .. }, ["job", "run", "cargo-build"]);
+        assert_eq!(
+            classify(parse(&["info"]).command.as_ref()),
+            CommandIntent::StateReadOnly
+        );
+        case!(Command::Mcp { .. }, ["mcp", "list"]);
+        assert_eq!(
+            classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
+            CommandIntent::Configured,
+            "without configuration, the flag alone cannot establish the effective ceiling"
+        );
+        assert_eq!(
+            classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
+            CommandIntent::Configured
+        );
+        case!(Command::Agent { .. }, ["agent", "list"]);
+        case!(Command::Skills { .. }, ["skills", "list"]);
+        case!(Command::Plugin { .. }, ["plugin", "list"]);
+        case!(Command::SandboxArgv { .. }, ["sandbox-argv"]);
+        case!(Command::Sandbox { .. }, ["sandbox", "gc"]);
+        case!(Command::Keys { .. }, ["keys", "list"]);
+        case!(Command::Setup, ["setup"]);
+        case!(Command::Serve { .. }, ["serve"]);
+        case!(Command::Session { .. }, ["session", "list"]);
+        case!(Command::Events { .. }, ["events", "tail"]);
+        case!(Command::Attach { .. }, ["attach"]);
+        case!(Command::Pair { .. }, ["pair", "list"]);
+        case!(Command::Daemon { .. }, ["daemon"]);
+        case!(Command::Host { .. }, ["host", "status", "fixture"]);
+        // `debug` installs a toolchain and execs a managed binary: executing, so
+        // it must be admitted like any other launch.
+        case!(Command::Debug { .. }, ["debug", "path"]);
+        case!(Command::SpriteProxy { .. }, ["sprite-proxy"]);
+        case!(Command::VpsSsh { .. }, ["vps-ssh", "fixture"]);
+        case!(Command::Machine0Ssh { .. }, ["machine0-ssh", "fixture"]);
+        case!(Command::SpriteExec { .. }, ["sprite-exec", "fixture"]);
+        case!(Command::VercelExec { .. }, ["vercel-exec", "fixture"]);
+        case!(Command::Project { .. }, ["project", "list"]);
+        assert_eq!(
+            classify(parse(&[]).command.as_ref()),
+            CommandIntent::Configured
+        );
+    });
 }
 
 #[test]
@@ -151,29 +169,31 @@ fn mcp_serve_default_scope_is_read_only() {
 
 #[test]
 fn mcp_serve_scope_respects_global_ceiling() {
-    let mut read_ceiling = thegn_core::config::Config::default();
-    read_ceiling.mcp.serve.scopes = Some(vec!["read".to_string()]);
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref(),
-            &read_ceiling,
-            "default",
-        ),
-        CommandIntent::StateReadOnly
-    );
-    let cfg = thegn_core::config::Config::default();
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref(),
-            &cfg,
-            "default",
-        ),
-        CommandIntent::Configured
-    );
+    on_big_stack(|| {
+        let mut read_ceiling = thegn_core::config::Config::default();
+        read_ceiling.mcp.serve.scopes = Some(vec!["read".to_string()]);
+        assert_eq!(
+            classify_with_config(
+                parse(&["mcp", "serve", "--scopes", "read,write"])
+                    .command
+                    .as_ref(),
+                &read_ceiling,
+                "default",
+            ),
+            CommandIntent::StateReadOnly
+        );
+        let cfg = thegn_core::config::Config::default();
+        assert_eq!(
+            classify_with_config(
+                parse(&["mcp", "serve", "--scopes", "read,write"])
+                    .command
+                    .as_ref(),
+                &cfg,
+                "default",
+            ),
+            CommandIntent::Configured
+        );
+    });
 }
 
 #[test]

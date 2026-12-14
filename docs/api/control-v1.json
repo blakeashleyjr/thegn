@@ -976,6 +976,13 @@
             "type": "string"
           },
           "description": "Security-relevant `OpenSpec` fields the daemon applied to this session's\nspawn (the open reply only). Empty, and so never serialised, until a\nfield's owner fills it; see [`open_fields`]."
+        },
+        "provider_sandbox": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Command sandbox policy actually applied by daemon-side launch\ncomposition. Present on the open reply only."
         }
       },
       "required": [

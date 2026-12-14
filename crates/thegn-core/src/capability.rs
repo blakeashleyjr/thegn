@@ -1798,7 +1798,7 @@ mod tests {
     #[test]
     fn workers_approve_never_reaches_mcp_or_plugin() {
         if let Some(approval) = lookup("workers.approve") {
-            assert_eq!(scope_of(approval), Scope::Admin);
+            assert_eq!(scope_of(approval), Scope::Write);
             for surface in approval.surfaces.iter() {
                 assert!(
                     matches!(surface, Surface::Http | Surface::Grpc | Surface::Cli),

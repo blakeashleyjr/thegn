@@ -102,7 +102,7 @@ impl Db {
         for (stored_sha, _) in &existing {
             if stored_sha.trim() == commit_sha && stored_sha != commit_sha {
                 tx.execute(
-                    "DELETE FROM pipeline_validations \\
+                    "DELETE FROM pipeline_validations \
                      WHERE dispatch_id=?1 AND task=?2 AND commit_sha=?3",
                     rusqlite::params![dispatch_id, task, stored_sha],
                 )?;

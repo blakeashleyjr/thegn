@@ -512,8 +512,14 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let start = rest.iter().position(|&b| b != 0)?;
     let rest = &rest[start..];
 
-    let argv: Vec<String> = rest
-        .split(|&b| b == 0)
+    let mut parts: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
+    // When the blob ends before argc arguments, the piece after its final NUL
+    // is the unterminated remainder: empty means there is no further argument.
+    if parts.len() <= argc && rest.last() == Some(&0) {
+        parts.pop();
+    }
+    let argv: Vec<String> = parts
+        .into_iter()
         .take(argc)
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();

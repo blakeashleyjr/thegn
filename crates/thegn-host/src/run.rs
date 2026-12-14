@@ -2456,22 +2456,6 @@ fn reconcile_tunnels_before_bridge_return(
     bridge_was_connected
 }
 
-#[cfg(test)]
-mod bridge_tunnel_reconcile_tests {
-    use super::reconcile_tunnels_before_bridge_return;
-
-    #[test]
-    fn connected_bridge_is_kept_after_tunnel_reconciliation() {
-        let mut reconciled = false;
-        let should_return = reconcile_tunnels_before_bridge_return(true, || {
-            reconciled = true;
-        });
-
-        assert!(reconciled, "tunnels reconcile before the connected-bridge return");
-        assert!(should_return, "the resident bridge stays connected");
-    }
-}
-
 fn connect_worktree_bridge(
     sup: &crate::bridge_sup::BridgeSupervisor,
     rsup: &crate::revtunnel::ReverseTunnelSupervisor,
@@ -33286,3 +33270,19 @@ mod db_loop_tests;
 #[cfg(test)]
 #[path = "run_terminal_tests.rs"]
 mod terminal_tests;
+
+#[cfg(test)]
+mod bridge_tunnel_reconcile_tests {
+    use super::reconcile_tunnels_before_bridge_return;
+
+    #[test]
+    fn connected_bridge_is_kept_after_tunnel_reconciliation() {
+        let mut reconciled = false;
+        let should_return = reconcile_tunnels_before_bridge_return(true, || {
+            reconciled = true;
+        });
+
+        assert!(reconciled, "tunnels reconcile before the connected-bridge return");
+        assert!(should_return, "the resident bridge stays connected");
+    }
+}

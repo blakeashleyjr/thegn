@@ -55,13 +55,26 @@ pub struct PaneCmd {
 
 impl PaneCmd {
     /// A shell-ready command line for the overlay + relaunch. Each argv
-    /// element is POSIX shell-quoted, and the executable word is always quoted
-    /// so shell reserved words replay as command names.
+    /// element is POSIX shell-quoted, and an executable word that is a shell
+    /// reserved word (or assignment-shaped) is quoted so it replays as a command.
     pub fn display(&self) -> String {
         let Some((program, args)) = self.argv.split_first() else {
             return String::new();
         };
-        let program = format!("'{}'", program.replace('\'', "'\\''"));
+        // A bare reserved word or assignment-shaped first word would not run
+        // as the executable, so quote those; other safe words stay readable.
+        const RESERVED: &[&str] = &[
+            "!", "{", "}", "[[", "]]", "case", "coproc", "do", "done", "elif", "else", "esac",
+            "fi", "for", "function", "if", "in", "select", "then", "time", "until", "while",
+        ];
+        let quoted = thegn_core::util::sh_quote(program);
+        let program = if quoted == *program
+            && (RESERVED.contains(&program.as_str()) || program.contains('='))
+        {
+            format!("'{program}'")
+        } else {
+            quoted
+        };
         let args = thegn_core::util::sh_join(args);
         if args.is_empty() {
             program

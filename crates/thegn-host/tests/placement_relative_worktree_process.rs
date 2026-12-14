@@ -36,7 +36,7 @@ fn placement_plan_and_explain_resolve_relative_worktree_from_a_subdirectory() {
     let config = temp.path().join("config.toml");
     std::fs::write(
         &config,
-        "[env.machine0]\nhost = \"build-host-1\"\n",
+        "[host.build-host-1]\nreach = \"local\"\n\n[env.machine0]\nhost = \"build-host-1\"\n",
     )
     .unwrap();
 

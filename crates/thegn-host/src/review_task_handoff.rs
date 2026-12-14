@@ -964,6 +964,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("decision.db")).unwrap();
         let task = task(&db);
+        // Parking only moves a task this invocation is running.
+        db.update_review_task_status(task.id, AgentDispatchStatus::Running)
+            .unwrap();
         let decision = HandleContext {
             thread_id: "review_decision".into(),
             ..context(&task)
@@ -986,6 +989,8 @@ mod tests {
         assert_eq!(parked.next_forge_action_at_ms, None);
 
         // An ordinary thread task still goes through the provider recheck.
+        db.update_review_task_status(task.id, AgentDispatchStatus::Running)
+            .unwrap();
         let message = recheck_thread(
             &db,
             &FakeForge,
