@@ -456,9 +456,12 @@ fn team_scope_and_assignee_me_join_as_arguments() {
         limit: 5,
         ..Default::default()
     };
-    let q = build_list_query(&filter, Some("team-uuid"));
+    let q = build_list_query(&filter, Some("00000000-0000-0000-0000-000000000001"));
     assert!(q.contains(r#"assignee: { isMe: { eq: true } }"#), "{q}");
-    assert!(q.contains(r#"team: { id: { eq: "team-uuid" } }"#), "{q}");
+    assert!(
+        q.contains(r#"team: { id: { eq: "00000000-0000-0000-0000-000000000001" } }"#),
+        "{q}"
+    );
     assert!(!q.contains("(,") && !q.contains(", ,"), "{q}");
     assert!(braces_balanced(&q), "{q}");
 }
