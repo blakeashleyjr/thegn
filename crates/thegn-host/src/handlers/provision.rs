@@ -1495,12 +1495,15 @@ mod tests {
                 attach: Vec::new(),
                 remote: false,
                 remembered_agent: None,
+                request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
             })
             .unwrap();
         drain_specs(
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -3123,6 +3126,8 @@ mod tests {
                     attach: Vec::new(),
                     remote: false,
                     remembered_agent: None,
+                    request_id: crate::perf_timing::PaneRequestId::next(),
+                    request_ids: Vec::new(),
                 })
                 .unwrap();
 

@@ -595,7 +595,7 @@ mod aggregate_caps_tests {
         let reload_probe_count = Arc::new(AtomicUsize::new(0));
         let reload_publish_count = Arc::new(AtomicUsize::new(0));
         let read_count = reload_probe_count.clone();
-        let publish_count = reload_publish_count.clone();
+        let reload_publish = reload_publish_count.clone();
         set_aggregate_caps_with(
             &cfg,
             &published,
@@ -609,7 +609,7 @@ mod aggregate_caps_tests {
                 }
             },
             move |_, _| {
-                publish_count.fetch_add(1, Ordering::SeqCst);
+                reload_publish.fetch_add(1, Ordering::SeqCst);
             },
         );
 

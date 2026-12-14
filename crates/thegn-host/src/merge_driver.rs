@@ -911,8 +911,8 @@ fn drive_queue_with(
     repo_root: &Path,
     db: &Db,
     items: Vec<QueueItem>,
-    mut progress: impl FnMut(&DriveStep),
-    mut actions: DriveActions<
+    progress: impl FnMut(&DriveStep),
+    actions: DriveActions<
         impl FnMut(&str, &thegn_core::remote::GitLoc, bool) -> anyhow::Result<AttemptOutcome>,
         impl FnMut(&str) -> crate::agent_run::AgentDispatch,
         impl FnMut(

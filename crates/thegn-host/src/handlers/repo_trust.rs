@@ -553,8 +553,8 @@ fn local_env_admitted(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_zone, devcontainer_overlay, environment_from_reads,
-        local_env_admitted, subst_ctx, surface,
+        apply_zone, devcontainer_overlay, environment_from_reads, local_env_admitted,
+        resolve_env_trusted, subst_ctx, surface,
     };
     use thegn_core::config::SandboxConfig;
     use thegn_core::config_resolve::Approvals;

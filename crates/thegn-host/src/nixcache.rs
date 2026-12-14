@@ -592,7 +592,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(admitted.0.file_name().unwrap(), format!("{hash}-Cargo.lock"));
+        assert_eq!(
+            admitted.0.file_name().unwrap().to_str().unwrap(),
+            format!("{hash}-Cargo.lock")
+        );
         assert_eq!(admitted.1, "narinfo");
     }
 

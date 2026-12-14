@@ -708,9 +708,9 @@ fn submodule_loc(
 mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
-        apply_entity_editor_result, conflict_path_at, display_index, files_filter_live,
+        conflict_path_at, display_index, entity_target_at, files_filter_live,
         follow_change_cursor_target, preview_completion_is_current, preview_job_key, preview_key,
-        selected_preview_target, source_index,
+        resolve_change_hit, selected_preview_target, source_index,
     };
 
     #[test]

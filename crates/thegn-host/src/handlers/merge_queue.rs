@@ -2123,6 +2123,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        use thegn_core::store::NotificationStore as _;
         let unread = db.get_unread_notifications().unwrap();
         assert_eq!(unread.len(), 2);
         db.mark_notification_read(unread[0].id).unwrap();

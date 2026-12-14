@@ -1334,7 +1334,7 @@ fn should_probe_doctor(loc: &GitLoc, state: &str, binary_available: bool) -> boo
     !loc.is_remote() && !matches!(state, "off" | "remote") && binary_available
 }
 
-fn refresh_remote_cache(resolve: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn refresh_remote_cache<T>(resolve: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     resolve()
 }
 

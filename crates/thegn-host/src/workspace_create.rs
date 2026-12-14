@@ -1991,6 +1991,21 @@ pub(crate) fn handle_picker_outcome(
     model: &mut FrameModel,
     cfg: &thegn_core::config::Config,
 ) {
+    // Opening an existing repo needs the loop waker for its switch request;
+    // every other outcome goes through the testable worker path below.
+    if let crate::workspace_picker::PickerOutcome::OpenRepo(path) = outcome {
+        next_clone_generation();
+        *picker = None;
+        crate::workspace_switch_prep::request_workspace_create(
+            &path,
+            pending_switch,
+            switch_tx,
+            waker,
+            cfg,
+            &mut model.status,
+        );
+        return;
+    }
     let wake = waker.clone();
     handle_picker_outcome_with(
         outcome,
@@ -2025,18 +2040,8 @@ fn handle_picker_outcome_with(
             *picker = None;
             model.status = "project creation cancelled".into();
         }
-        PickerOutcome::OpenRepo(path) => {
-            next_clone_generation();
-            *picker = None;
-            crate::workspace_switch_prep::request_workspace_create(
-                &path,
-                pending_switch,
-                switch_tx,
-                waker,
-                cfg,
-                &mut model.status,
-            );
-        }
+        // Handled by `handle_picker_outcome`, which owns the loop waker.
+        PickerOutcome::OpenRepo(_) => {}
         PickerOutcome::Manual(input) => {
             let generation = next_clone_generation();
             if let Some(p) = picker.as_mut() {

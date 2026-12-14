@@ -153,7 +153,8 @@ pub(crate) enum SwitchResult {
         session_id: String,
         root: Option<std::path::PathBuf>,
         cwd: Option<std::path::PathBuf>,
-        group_paths: Vec<String>,
+        /// `(canonical path, original registry key)` per open group.
+        group_paths: Vec<(String, String)>,
         result: anyhow::Result<ConnectRegistry>,
     },
 }

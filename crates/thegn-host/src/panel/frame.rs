@@ -1165,7 +1165,7 @@ mod tests {
 
         ui.width = crate::layout::PanelWidth::Full;
         ui.git.focus = super::super::gitui::GitView::Files;
-        let git_frame = super::gitfull::build_git_full(&model, &ui, 120, 40, true);
+        let git_frame = crate::panel::gitfull::build_git_full(&model, &ui, 120, 40, true);
         let git_hits: Vec<_> = git_frame
             .rows
             .iter()
