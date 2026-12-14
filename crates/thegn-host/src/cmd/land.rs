@@ -1625,11 +1625,10 @@ mod worktree_key_tests {
             selector.push(component.as_os_str());
         }
         let resolved = crate::cmd::resolve_worktree(Some(selector.to_string_lossy().into_owned()));
-        assert_eq!(
-            resolved, selector,
-            "resolve_worktree preserves the relative selector"
-        );
-        assert!(resolved.is_relative());
+        // The trial's resolve_worktree makes a relative selector absolute (and
+        // canonical); land must still map it back to the registry's alias key.
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved.canonicalize().unwrap(), wt.canonicalize().unwrap());
         let alias_key = alias.to_string_lossy().into_owned();
         let root_key = repo.to_string_lossy().into_owned();
         let db = Db::open_memory().unwrap();
