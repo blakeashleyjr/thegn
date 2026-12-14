@@ -42,6 +42,14 @@ fn status_hue(s: IssueStatus) -> crate::seg::Tok {
     }
 }
 
+fn status_segment(issue: &Issue) -> Seg {
+    if issue.blocked_by.is_empty() {
+        seg(status_hue(issue.status), issue.status.glyph().to_string())
+    } else {
+        seg(hue(Hue::Red), "⊘")
+    }
+}
+
 fn priority_hue(p: IssuePriority) -> crate::seg::Tok {
     match p {
         IssuePriority::Urgent => hue(Hue::Red),
@@ -285,12 +293,6 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         let selected = i == cursor;
 
         // Compact: `● ABC-123 Title…` (⊘ when blocked)
-        let blocked = !issue.blocked_by.is_empty();
-        let glyph_str: String = if blocked {
-            "⊘".into()
-        } else {
-            issue.status.glyph().to_string()
-        };
         let link_mark = if linked { "◈ " } else { "" };
         // Budget: 1 glyph + 1 space + number + 1 space + title
         let number_part = display_cell(&issue.number);
@@ -314,14 +316,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         let title = display_clip(&issue.title, budget);
 
         let row = PanelRow::plain(Line::segs(vec![
-            seg(
-                if blocked {
-                    hue(thegn_core::theme::Hue::Red)
-                } else {
-                    status_hue(issue.status)
-                },
-                glyph_str,
-            ),
+            status_segment(issue),
             seg(g(), " "),
             seg(g2(), link_mark.to_string()),
             seg(d(), number_part.clone()),
@@ -597,7 +592,6 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         .enumerate()
         .map(|(i, issue)| {
             let linked = data.tracker_links.contains(&issue.id);
-            let blocked = !issue.blocked_by.is_empty();
             let sel_mark = if i == cursor { "▶ " } else { "  " };
             let link_mark = if linked { "◈" } else { " " };
             let number = display_clip(&issue.number, 10);
@@ -609,18 +603,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             (
                 vec![
                     seg(if i == cursor { t() } else { g() }, sel_mark.to_string()),
-                    seg(
-                        if blocked {
-                            hue(Hue::Red)
-                        } else {
-                            status_hue(issue.status)
-                        },
-                        if blocked {
-                            "⊘".to_string()
-                        } else {
-                            issue.status.glyph().to_string()
-                        },
-                    ),
+                    status_segment(issue),
                     seg(g(), " "),
                     seg(d(), number),
                     seg(g2(), account_tag),
@@ -1183,21 +1166,16 @@ mod tests {
             cols: 150,
             rows: 24,
         });
-        let left = rows
+        let row = rows
             .iter()
-            .find_map(|row| match &row.line {
-                Line::Split { l, .. } | Line::SplitMinLeft { l, .. }
-                    if l.iter().any(|segment| segment.text == "ABC-1") =>
-                {
-                    Some(l)
-                }
-                _ => None,
-            })
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Issues, 0)))
             .expect("full list contains the issue row");
-        assert!(left.iter().any(|segment| {
-            segment.text == "⊘"
-                && segment.fg == crate::seg::Tok::Hue(thegn_core::theme::Hue::Red)
-        }));
+        let Line::Segs(segs) = &row.line else {
+            panic!("full issue list row is a segmented line");
+        };
+        let status = segs.get(1).expect("list row has a status segment");
+        assert_eq!(status.text, "⊘");
+        assert_eq!(status.fg, crate::seg::Tok::Hue(thegn_core::theme::Hue::Red));
     }
 
     #[test]

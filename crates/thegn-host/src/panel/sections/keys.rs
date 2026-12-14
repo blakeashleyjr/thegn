@@ -449,15 +449,15 @@ mod tests {
     #[test]
     fn panel_jump_keys_match_the_active_tab_section_count() {
         let mut ui = test_ui();
-        ui.order.clear();
+        ui.order = vec![Section::Keys];
+        ui.tab = Section::Help.tab();
         let empty = panel_group(&ui);
         assert!(!empty
             .rows
             .iter()
             .any(|row| row.label == "jump to section (this tab)"));
 
-        ui.tab = Section::Logs.tab();
-        ui.order = vec![Section::Logs];
+        ui.tab = Section::Keys.tab();
         let single = panel_group(&ui);
         assert_eq!(
             single
