@@ -797,6 +797,8 @@ pub enum RefusalClass {
     /// The backend has no verified way to express the requested network mode
     /// (Apple `container`, which has no `host` or `none` network keyword).
     NetworkUnexpressible,
+    /// An environment override or blocked environment name cannot be rendered safely.
+    InvalidEnvironment,
 }
 
 impl RefusalClass {
@@ -819,6 +821,7 @@ impl RefusalClass {
             Self::StrictUnsupported => "strict-unsupported",
             Self::ContainerOwner => "container-owner",
             Self::NetworkUnexpressible => "network-unexpressible",
+            Self::InvalidEnvironment => "invalid-environment",
         }
     }
 
@@ -873,6 +876,9 @@ impl RefusalClass {
             }
             Self::NetworkUnexpressible => {
                 "apple `container` has no host network and cannot honour `network = \"none\"` (its internal network still reaches Mac services): use podman or docker for offline or sealed worktrees, or set `network = \"nat\"`"
+            }
+            Self::InvalidEnvironment => {
+                "use environment variable names matching [A-Za-z_][A-Za-z0-9_]* and values without NUL bytes"
             }
         }
     }
@@ -4479,6 +4485,7 @@ fn enter_argv_guarded_role(
     inner: &str,
     background: bool,
 ) -> Result<EnterArgv, EnterError> {
+    validate_env_exports(spec)?;
     let spec = &*launchable(spec)?;
     let script = wrap_script(spec, inner);
     // A compose-backed spec with a named service attaches through
@@ -4543,14 +4550,7 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         writeln!(s, "unset {key}").expect("writing to String cannot fail");
     }
     // Inject per-agent env overrides (e.g. scoped virtual API key from the proxy).
-    // Sort for determinism in tests.
-    let mut overrides: Vec<(&String, &String)> = spec.env_overrides.iter().collect();
-    overrides.sort_by_key(|(k, _)| k.as_str());
-    for (key, val) in overrides {
-        // Single-quote the value to be safe with special characters.
-        let safe = val.replace('\'', "'\\''");
-        writeln!(s, "export {key}='{safe}'").expect("writing to String cannot fail");
-    }
+    s.push_str(&render_override_exports(&spec.env_overrides));
     if let Some(init) = &spec.init_script {
         s.push_str(init);
         s.push('\n');
@@ -4585,6 +4585,46 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         write!(s, "exec {bare}").expect("writing to String cannot fail");
     }
     s
+}
+
+/// Validate names before using them as shell syntax, and reject NUL values
+/// before they can be lost or changed at a process boundary.
+fn validate_env_exports(spec: &SandboxSpec) -> Result<(), EnterError> {
+    let valid_name = |name: &str| {
+        let mut bytes = name.bytes();
+        matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    if spec.env_block.iter().any(|name| !valid_name(name))
+        || spec
+            .env_overrides
+            .iter()
+            .any(|(name, value)| !valid_name(name) || value.contains('\0'))
+    {
+        return Err(refusal(
+            spec,
+            RefusalClass::InvalidEnvironment,
+            None,
+            "sandbox environment refused: invalid name or NUL value".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Render sorted, shell-quoted override exports for use by sandbox entry
+/// scripts and protected environment carriers.
+fn render_override_exports(overrides: &std::collections::HashMap<String, String>) -> String {
+    let mut sorted: Vec<(&str, &str)> = overrides
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    sorted.sort_by_key(|(key, _)| *key);
+    let mut exports = String::new();
+    for (key, value) in sorted {
+        let safe = value.replace('\'', "'\\''");
+        writeln!(exports, "export {key}='{safe}'").expect("writing to String cannot fail");
+    }
+    exports
 }
 
 /// The extra read-only bind a bwrap sandbox needs so `/etc/resolv.conf`
