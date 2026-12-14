@@ -52,6 +52,21 @@ being advertised. The rehearsal record MUST name artifact identity, exact
 install/launch commands, terminal/font/config diagnostics, and recovery or
 uninstall behavior.
 
+The shared packaging consumer SHALL verify the release-manifest attestation for
+the pinned repository and release workflow, bind the manifest to the requested
+tag and source commit, verify the selected target archive against the signed
+manifest, and stage the binary with its release identity and SHA-256 metadata.
+It MUST NOT expose a binary when attestation, release identity, target archive,
+archive size, or archive digest verification fails.
+
+#### Scenario: A packaging consumer stages only the verified target binary
+
+- **WHEN** a consumer requests a target using a pinned repository, workflow,
+  tag, and source commit
+- **THEN** it verifies the manifest attestation and signed target archive before
+  staging the binary and writing release identity and binary digest metadata
+- **AND** it leaves no staged binary when any identity or archive check fails
+
 #### Scenario: A rendered artifact is not yet supported
 
 - **WHEN** an artifact builds but has no recorded clean-host rehearsal

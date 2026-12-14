@@ -2309,5 +2309,220 @@ class ReleaseAssetUploadPlanTests(unittest.TestCase):
             release.plan_release_asset_uploads(duplicate, [requested])
 
 
+class VerifiedBinaryConsumerTests(unittest.TestCase):
+    TAG = "v1.2.3"
+    REPOSITORY = "o/r"
+    SOURCE = "e45b37fb590f7aac8d3580ab22be6cd2b450c43f"
+    RUN_ID = "12345"
+    TARGET = "x86_64-unknown-linux-gnu"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.assets = self.root / "assets"
+        self.assets.mkdir()
+        self.output = self.root / "staged"
+        self.packaging = release.load_manifest()
+        self.archive_name, _ = release._asset_names(
+            self.packaging, self.TAG, self.TARGET
+        )
+        self.archive = self.assets / self.archive_name
+        with tarfile.open(self.archive, "w:gz") as output:
+            for name in release._archive_required_files(self.packaging, self.TARGET):
+                content = f"verified fixture: {name}\n".encode()
+                member = tarfile.TarInfo(name)
+                member.size = len(content)
+                member.mode = 0o755 if name in ("thegn", release.BRIDGE_NAME) else 0o644
+                member.mtime = 0
+                output.addfile(member, io.BytesIO(content))
+        self.archive_digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.manifest = self.root / f"thegn-{self.TAG}-manifest.json"
+        self.write_manifest(target=self.TARGET)
+
+    def write_manifest(self, *, target: str, commit: str | None = None) -> None:
+        archive_name, _ = release._asset_names(self.packaging, self.TAG, target)
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tag": self.TAG,
+                    "commit": commit or self.SOURCE,
+                    "tag_object": "b" * 40,
+                    "workflow_sha": self.SOURCE,
+                    "run_id": self.RUN_ID,
+                    "assets": [
+                        {
+                            "name": archive_name,
+                            "sha256": self.archive_digest,
+                            "size": self.archive.stat().st_size,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def attestation(self, *, source: str | None = None):
+        return [
+            {
+                "verificationResult": {
+                    "signature": {
+                        "certificate": {
+                            "sourceRepositoryURI": "https://github.com/o/r",
+                            "buildSignerURI": (
+                                "https://github.com/o/r/.github/workflows/release.yml"
+                                "@refs/tags/v1.2.3"
+                            ),
+                            "sourceRepositoryDigest": source or self.SOURCE,
+                            "runnerEnvironment": "github-hosted",
+                            "runInvocationURI": (
+                                "https://github.com/o/r/actions/runs/12345/attempts/1"
+                            ),
+                        }
+                    },
+                    "statement": {
+                        "subject": [
+                            {
+                                "name": self.manifest.name,
+                                "digest": {
+                                    "sha256": hashlib.sha256(
+                                        self.manifest.read_bytes()
+                                    ).hexdigest()
+                                },
+                            }
+                        ]
+                    },
+                }
+            }
+        ]
+
+    def gh_response(self, *, verification=None):
+        def run(command, **_kwargs):
+            if command[:3] == ["gh", "attestation", "verify"]:
+                if verification is None:
+                    return type(
+                        "Result",
+                        (),
+                        {"returncode": 1, "stdout": "", "stderr": "no attestation"},
+                    )()
+                value = verification
+            elif command[1:3] == [
+                "api",
+                f"repos/{self.REPOSITORY}/actions/runs/{self.RUN_ID}",
+            ]:
+                value = {
+                    "id": int(self.RUN_ID),
+                    "run_attempt": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "path": ".github/workflows/release.yml",
+                    "head_repository": {"full_name": self.REPOSITORY},
+                    "head_sha": self.SOURCE,
+                }
+            elif command[1:3] == [
+                "api",
+                f"repos/{self.REPOSITORY}/git/ref/tags/{self.TAG}",
+            ]:
+                value = {"object": {"type": "tag", "sha": "b" * 40}}
+            elif command[1:3] == [
+                "api",
+                f"repos/{self.REPOSITORY}/git/tags/{'b' * 40}",
+            ]:
+                value = {"object": {"type": "commit", "sha": self.SOURCE}}
+            else:
+                raise AssertionError(f"unexpected gh command: {command!r}")
+            return type(
+                "Result",
+                (),
+                {"returncode": 0, "stdout": json.dumps(value), "stderr": ""},
+            )()
+
+        return run
+
+    def verify(self):
+        return release.verify_and_stage_binary(
+            release_manifest=self.manifest,
+            assets_dir=self.assets,
+            tag=self.TAG,
+            repository=self.REPOSITORY,
+            release_workflow=".github/workflows/release.yml",
+            source_digest=self.SOURCE,
+            target=self.TARGET,
+            output_dir=self.output,
+        )
+
+    def test_verified_manifest_attestation_stages_binary_and_digest_metadata(self) -> None:
+        verification = self.attestation()
+        with mock.patch.object(
+            release.subprocess,
+            "run",
+            side_effect=self.gh_response(verification=verification),
+        ) as run:
+            metadata = self.verify()
+        self.assertEqual(
+            ["gh", "attestation", "verify"], run.call_args_list[0].args[0][:3]
+        )
+        self.assertEqual(self.SOURCE, metadata["release"]["source_commit"])
+        self.assertEqual(self.archive_digest, metadata["archive"]["sha256"])
+        self.assertEqual(
+            hashlib.sha256((self.output / "thegn").read_bytes()).hexdigest(),
+            metadata["binary"]["sha256"],
+        )
+        self.assertEqual(
+            metadata,
+            json.loads((self.output / "release-identity.json").read_text()),
+        )
+
+    def test_missing_attestation_does_not_stage_binary(self) -> None:
+        with mock.patch.object(
+            release.subprocess, "run", side_effect=self.gh_response()
+        ):
+            with self.assertRaisesRegex(release.ReleaseError, "attestation did not verify"):
+                self.verify()
+        self.assertFalse(self.output.exists())
+
+    def test_wrong_attestation_source_does_not_stage_binary(self) -> None:
+        with mock.patch.object(
+            release.subprocess,
+            "run",
+            side_effect=self.gh_response(verification=self.attestation(source="0" * 40)),
+        ):
+            with self.assertRaisesRegex(release.ReleaseError, "wrong source commit"):
+                self.verify()
+        self.assertFalse(self.output.exists())
+
+    def test_source_or_target_mismatch_does_not_stage_binary(self) -> None:
+        self.write_manifest(target=self.TARGET, commit="0" * 40)
+        with self.assertRaisesRegex(release.ReleaseError, "source commit"):
+            self.verify()
+        self.assertFalse(self.output.exists())
+
+        self.write_manifest(target="aarch64-apple-darwin")
+        with mock.patch.object(
+            release.subprocess,
+            "run",
+            side_effect=self.gh_response(verification=self.attestation()),
+        ):
+            with self.assertRaisesRegex(release.ReleaseError, "does not contain target archive"):
+                self.verify()
+        self.assertFalse(self.output.exists())
+
+    def test_same_size_tampered_archive_does_not_stage_binary(self) -> None:
+        original = self.archive.read_bytes()
+        self.archive.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        self.assertEqual(len(original), self.archive.stat().st_size)
+        with mock.patch.object(
+            release.subprocess,
+            "run",
+            side_effect=self.gh_response(verification=self.attestation()),
+        ):
+            with self.assertRaisesRegex(
+                release.ReleaseError, "does not match the release manifest"
+            ):
+                self.verify()
+        self.assertFalse(self.output.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
