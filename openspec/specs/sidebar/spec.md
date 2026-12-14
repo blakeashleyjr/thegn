@@ -989,13 +989,15 @@ every surface that renders it.
 
 ### Requirement: Detail branch fallback respects the configured list
 
-The sidebar SHALL show the branch as the default detail only when
+When the detail line is visible and the row title does not already show the
+branch, the sidebar SHALL show the branch as the default detail only when
 `sidebar_detail_fields` is empty. If the list names fields that are all
 disabled by their legacy gates, the sidebar SHALL render no detail line.
 
-#### Scenario: An empty detail list uses the branch fallback
+#### Scenario: An empty detail list uses the branch fallback when visible
 
-- **WHEN** `sidebar_detail_fields = []`
+- **WHEN** `sidebar_detail_fields = []`, detail visibility is enabled, and the
+  row title does not already show the branch
 - **THEN** a worktree shows its branch as the default detail line
 
 #### Scenario: Gated fields do not trigger the branch fallback
