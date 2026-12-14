@@ -93,7 +93,7 @@ fn list_and_delete_refuse_symlinked_snapshot_directories() {
     prefix_store.put_manifest(&k, &committed).unwrap();
     let prefix = prefix_store.root.join(k.prefix());
     std::os::unix::fs::symlink(
-        &outside.join(k.prefix()).join(&outside_manifest.id),
+        outside.join(k.prefix()).join(&outside_manifest.id),
         prefix.join("linked-generation"),
     )
     .unwrap();
