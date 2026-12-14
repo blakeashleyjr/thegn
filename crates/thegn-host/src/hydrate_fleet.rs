@@ -48,7 +48,11 @@ impl LastRead {
         Self {
             at_ms: snap.generated_ms,
             // Metered AI burning in the trailing hour keeps the cadence live.
-            running: running_rows(&snap.view) + usize::from(snap.ai.burn_hourly > 0.0),
+            running: running_rows(&snap.view)
+                + usize::from(snap.ai.burn_hourly > 0.0)
+                // A partial read does not establish that the fleet is idle.
+                // Keep the fast cadence until a complete read confirms it.
+                + usize::from(!snap.view.partial.is_empty()),
         }
     }
 }
@@ -246,6 +250,8 @@ mod tests {
         assert_eq!(snap.view.partial.len(), 1);
         assert!(snap.view.partial[0].reason.contains("no runtime"));
         assert!(snap.cost.total_hourly.abs() < 1e-9);
-        assert_eq!(LastRead::of(&snap).running, 0);
+        let last = LastRead::of(&snap);
+        assert_eq!(last.running, 1);
+        assert!(should_poll(Some(last), NOW + 60_000, false));
     }
 }

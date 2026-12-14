@@ -74,6 +74,18 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
 
+### Requirement: Month request fences are bounded
+
+Calendar month request tracking SHALL retain only a bounded set of recent
+request fences. A request payload MAY update the calendar only while its
+request remains the latest one for that month; evicting an older fence MUST
+make its payload stale rather than allow it to overwrite newer data.
+
+#### Scenario: The user visits many months
+
+- **WHEN** the user navigates through more months than the request-fence limit
+- **THEN** tracking remains bounded and the latest request remains current
+
 ### Requirement: World clocks are configurable and timezone-accurate
 
 thegn SHALL show a configurable list of world clocks, always including the

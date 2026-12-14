@@ -259,6 +259,17 @@ their count; `fleet list --all` SHALL show them.
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
 
+### Requirement: Partial fleet reads do not imply an idle fleet
+
+The fleet badge SHALL keep its active polling cadence after a read that reports
+unreadable environments. Only a complete read with no running rows MAY use the
+long idle cadence.
+
+#### Scenario: A provider read fails while the fleet may still be running
+
+- **WHEN** the fleet snapshot contains unreadable environments and no rows
+- **THEN** the next fleet poll remains on the active cadence
+
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
 thegn SHALL admit user-owned (`[host.*]` ssh/iroh/local) machines to the
