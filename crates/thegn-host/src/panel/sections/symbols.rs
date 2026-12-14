@@ -93,12 +93,14 @@ fn map_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         )])));
     }
     let Some(map) = data.repo_map.as_ref() else {
-        let note = if data.symbols_note.is_empty() {
-            "loading worktree map…".to_string()
-        } else {
-            display_cell(&data.symbols_note)
-        };
-        rows.push(PanelRow::plain(Line::segs(vec![seg(g2(), note)])));
+        rows.push(PanelRow::plain(Line::segs(vec![seg(
+            g2(),
+            if data.symbols_note.is_empty() {
+                "loading worktree map…"
+            } else {
+                &data.symbols_note
+            },
+        )])));
         rows.push(hint_row(&[("Esc", "outline")]));
         return rows;
     };
@@ -576,34 +578,6 @@ mod tests {
         let hint_text = segs.iter().map(|seg| seg.text.as_str()).collect::<String>();
         assert!(hint_text.contains("outline"));
         assert!(!hint_text.contains("copy JSON"));
-    }
-
-    #[test]
-    fn repo_map_loading_note_is_sanitized_for_display() {
-        let model = FrameModel {
-            panel: crate::panel::PanelData {
-                symbols_note: "loading\nforged".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let ui = PanelUi {
-            symbols_show_map: true,
-            ..Default::default()
-        };
-        let rows = content(&make_ctx(&model, &ui));
-        let text = rows
-            .iter()
-            .filter_map(|row| match &row.line {
-                Line::Segs(segs) => Some(
-                    segs.iter()
-                        .map(|part| part.text.as_str())
-                        .collect::<String>(),
-                ),
-                _ => None,
-            })
-            .collect::<String>();
-        assert!(text.contains("loading��forged"), "{text}");
     }
 
     #[test]

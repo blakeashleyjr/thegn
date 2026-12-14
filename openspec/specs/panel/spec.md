@@ -12,10 +12,11 @@ event loop so it never costs idle CPU.
 
 ### Requirement: Telemetry distinguishes missing CPU readings
 
-The Telemetry panel SHALL render an absent mark for CPU when `cpu_pct` has no
-sample, including Half and Full views, and SHALL keep loop and focused remote
-sandbox health rows visible while local system statistics are being sampled.
-Disk mount labels SHALL be sanitized before their display width is measured.
+When memory or network data is present and `cpu_pct` has no sample, the
+Telemetry panel SHALL render an absent mark for CPU in Half and Full views.
+Telemetry SHALL keep loop and focused remote sandbox health rows visible while
+local system statistics are being sampled. Disk mount labels SHALL be
+sanitized before their display width is measured.
 
 #### Scenario: CPU has not been sampled
 

@@ -570,12 +570,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             )
         })
         .collect();
-    if items.first().is_some_and(|n| is_approval(n)) {
-        let header = approvals_header();
-        if let Line::Segs(segs) = header.line {
-            list_rows.insert(0, (segs, None));
-        }
-    }
+    let has_approvals = items.first().is_some_and(|n| is_approval(n));
 
     // Right column: detail for cursor item
     let detail_rows: Vec<Vec<Seg>> = if let Some(n) = items.get(cursor) {
@@ -588,14 +583,18 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         vec![vec![seg(f(), "select a notification")]]
     };
 
-    rows.extend(list_detail(
+    let mut list = list_detail(
         Section::Notifications,
         &list_rows,
         &detail_rows,
         cursor,
         list_w,
-        ctx.rows.saturating_sub(rows.len() + 2),
-    ));
+        ctx.rows.saturating_sub(rows.len() + 2 + if has_approvals { 1 } else { 0 }),
+    );
+    if has_approvals {
+        list.insert(0, approvals_header());
+    }
+    rows.extend(list);
 
     rows.push(rule());
     let mut hints = vec![
@@ -1017,9 +1016,18 @@ mod tests {
         });
         let text = rendered_text(&rows);
         assert!(text.contains("Approvals  y approve · n reject"), "{text}");
-        assert!(text.contains("y approve") && text.contains("n reject"), "{text}");
         assert!(text.contains("trusted description"), "{text}");
         assert!(!text.contains("untrusted message"), "{text}");
+        let footer = rows.last().expect("footer hint row");
+        let Line::Segs(footer_segs) = &footer.line else {
+            panic!("footer hint row should contain segments");
+        };
+        let footer_text = footer_segs
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<String>();
+        assert!(footer_text.contains("y approve"), "{footer_text}");
+        assert!(footer_text.contains("n reject"), "{footer_text}");
         let header = rows
             .iter()
             .find(|row| match &row.line {
@@ -1028,5 +1036,38 @@ mod tests {
             })
             .expect("approvals group header");
         assert!(header.hit.is_none());
+    }
+
+    #[test]
+    fn full_view_keeps_approval_heading_when_list_scrolls() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.notifications = (1..=30)
+            .map(|id| approval_row(id, &format!("{id:064x}"), "approval"))
+            .collect();
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            notifications_cursor: 20,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let header_index = rows
+            .iter()
+            .position(|row| match &row.line {
+                Line::Segs(segs) => segs.iter().any(|part| part.text.contains("Approvals")),
+                _ => false,
+            })
+            .expect("Approvals heading remains visible");
+        let selected_index = rows
+            .iter()
+            .position(|row| matches!(row.hit, Some(PanelHit::Row(Section::Notifications, 20))))
+            .expect("selected approval remains visible with its hit index");
+        assert!(header_index < selected_index, "{rows:?}");
+        assert!(rows[header_index].hit.is_none());
     }
 }

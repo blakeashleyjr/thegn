@@ -906,11 +906,11 @@ mod tests {
             },
             8,
         );
-        let Line::Segs(segs) = &rows[1].line else {
-            panic!("disk row should contain segments");
+        let Line::Split { l, .. } = &rows[1].line else {
+            panic!("disk row should be split into left and right clusters");
         };
-        assert_eq!(UnicodeWidthStr::width(segs[1].text.as_str()), 11);
-        assert!(segs[1].text.contains('\u{fffd}'));
+        assert_eq!(UnicodeWidthStr::width(l[1].text.as_str()), 11);
+        assert!(l[1].text.contains('\u{fffd}'));
     }
 
     #[test]

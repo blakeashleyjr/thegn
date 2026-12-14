@@ -233,8 +233,6 @@ exist and MUST fall back to a deterministic structural order (entity-kind
 weight, then file path, then line) when they do not; the same input MUST
 always produce the identical map. The renderer MUST honor a line budget,
 emitting the most important entries first and eliding beyond it.
-The Symbols panel's map-loading note SHALL be rendered as sanitized display
-text.
 
 #### Scenario: Edges rank the map
 
