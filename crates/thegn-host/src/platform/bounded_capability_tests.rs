@@ -160,6 +160,59 @@ mod unix {
         assert_eq!(COUNTER.load(Ordering::Acquire), 0);
     }
 
+    #[test]
+    fn capability_probes_allow_overlapping_bounded_lookups() {
+        let sleep = fixture_tool("sleep");
+        let workers = (0..4)
+            .map(|_| {
+                let sleep = sleep.clone();
+                std::thread::spawn(move || {
+                    let mut command = std::process::Command::new(sleep);
+                    command.arg("0.1");
+                    crate::bounded_git_probe::capture_capability(
+                        command,
+                        Duration::from_secs(1),
+                        1024 * 1024,
+                    )
+                    .unwrap()
+                    .status
+                    .success()
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(workers.into_iter().all(|worker| worker.join().unwrap()));
+    }
+
+    #[test]
+    fn nix_signing_generation_and_conversion_enforce_the_child_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_millis(100);
+        let mut generate = private_shell(dir.path(), "sleep 10");
+        let error = crate::nix_signing::generate_key_with_deadline(generate, deadline).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::bounded_git_probe::ProbeError>()
+                .unwrap()
+                .kind(),
+            crate::bounded_git_probe::ProbeErrorKind::Timeout
+        );
+
+        let mut convert = private_shell(dir.path(), "sleep 10");
+        let error = crate::nix_signing::convert_secret_to_public_with_deadline(
+            convert,
+            "thegn-test-1:c2VjcmV0",
+            deadline,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::bounded_git_probe::ProbeError>()
+                .unwrap()
+                .kind(),
+            crate::bounded_git_probe::ProbeErrorKind::Timeout
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_out_capability_child_is_killed_and_reaped() {

@@ -63,6 +63,10 @@ pub(crate) fn symlink_dir_for_test(
     std::os::unix::fs::symlink(target, link)
 }
 
+#[cfg(all(test, unix))]
+#[path = "nav_tests.rs"]
+mod nav_tests;
+
 #[cfg(all(test, windows))]
 pub(crate) fn symlink_dir_for_test(
     target: &std::path::Path,

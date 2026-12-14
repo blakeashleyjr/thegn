@@ -33,6 +33,7 @@ pub(crate) enum ProbeErrorKind {
     Timeout,
     /// The child's output exceeded the capture's byte bound.
     OutputLimit,
+    Capacity,
     Other,
 }
 
@@ -97,7 +98,7 @@ pub(crate) fn capture_capability_with_input(
     timeout: std::time::Duration,
     byte_limit: usize,
 ) -> Result<std::process::Output, ProbeError> {
-    if timeout > std::time::Duration::from_secs(5) || byte_limit > 16 * 1024 {
+    if timeout > std::time::Duration::from_secs(5) || byte_limit > 1024 * 1024 {
         return Err(probe_error(
             "capability capture exceeds its fixed safety policy",
         ));
@@ -128,7 +129,7 @@ fn budget_for(
 ) -> Result<Arc<GitBudget>, ProbeError> {
     let slots = match lane {
         CaptureLane::Git => 2,
-        CaptureLane::Capability => 1,
+        CaptureLane::Capability => 8,
     };
     counter
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -136,14 +137,18 @@ fn budget_for(
         })
         .map(|_| Arc::new(GitBudget(counter)))
         .map_err(|_| {
-            probe_error(match lane {
+            let message = match lane {
                 CaptureLane::Git => {
                     "cleanup Git capacity held by unfinished child/pipe; retry later"
                 }
                 CaptureLane::Capability => {
                     "capability capacity held by unfinished child/pipe; retry later"
                 }
-            })
+            };
+            ProbeError {
+                message: message.to_string(),
+                kind: ProbeErrorKind::Capacity,
+            }
         })
 }
 

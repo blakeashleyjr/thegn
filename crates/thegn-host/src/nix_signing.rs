@@ -315,6 +315,16 @@ fn load_pair(secret: &Path, public: &Path) -> anyhow::Result<InstallKey> {
 }
 
 fn generate_key() -> anyhow::Result<(String, String)> {
+    generate_key_with_deadline(
+        Command::new("nix"),
+        std::time::Duration::from_secs(5),
+    )
+}
+
+pub(crate) fn generate_key_with_deadline(
+    mut command: Command,
+    deadline: std::time::Duration,
+) -> anyhow::Result<(String, String)> {
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random).context("generate Nix signing key name")?;
     let suffix = random
@@ -322,7 +332,6 @@ fn generate_key() -> anyhow::Result<(String, String)> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let name = format!("thegn-{suffix}-1");
-    let mut command = Command::new("nix");
     command.args([
         "--extra-experimental-features",
         "nix-command",
@@ -331,12 +340,8 @@ fn generate_key() -> anyhow::Result<(String, String)> {
         "--key-name",
         &name,
     ]);
-    let output = crate::bounded_git_probe::capture_capability(
-        command,
-        std::time::Duration::from_secs(5),
-        16 * 1024,
-    )
-    .context("run nix key generate-secret")?;
+    let output = crate::bounded_git_probe::capture_capability(command, deadline, 16 * 1024)
+        .context("run nix key generate-secret")?;
     if !output.status.success() {
         return Err(anyhow!(
             "nix key generate-secret failed: {}",
@@ -344,12 +349,27 @@ fn generate_key() -> anyhow::Result<(String, String)> {
         ));
     }
     let secret = String::from_utf8(output.stdout).context("Nix secret key output is not UTF-8")?;
-    let public = convert_secret_to_public(&secret)?;
+    let public = convert_secret_to_public_with_deadline(
+        Command::new("nix"),
+        &secret,
+        deadline,
+    )?;
     Ok((secret.trim().to_string(), public.trim().to_string()))
 }
 
 fn convert_secret_to_public(secret: &str) -> anyhow::Result<String> {
-    let mut command = Command::new("nix");
+    convert_secret_to_public_with_deadline(
+        Command::new("nix"),
+        secret,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+pub(crate) fn convert_secret_to_public_with_deadline(
+    mut command: Command,
+    secret: &str,
+    deadline: std::time::Duration,
+) -> anyhow::Result<String> {
     command.args([
         "--extra-experimental-features",
         "nix-command",
@@ -359,7 +379,7 @@ fn convert_secret_to_public(secret: &str) -> anyhow::Result<String> {
     let output = crate::bounded_git_probe::capture_capability_with_input(
         command,
         Some(secret.to_string()),
-        std::time::Duration::from_secs(5),
+        deadline,
         16 * 1024,
     )
     .context("run nix key convert-secret-to-public")?;

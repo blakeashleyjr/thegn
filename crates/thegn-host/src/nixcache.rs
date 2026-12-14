@@ -34,7 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures::Stream;
 use tokio::process::{Child, Command};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::io::ReaderStream;
 
 const STORE_DIR: &str = "/nix/store";
@@ -49,7 +49,13 @@ static NAR_SEM: Semaphore = Semaphore::const_new(8);
 
 #[derive(Default)]
 struct CacheTrust {
-    install_key_name: OnceCell<String>,
+    install_key_name: Mutex<CacheTrustState>,
+}
+
+#[derive(Default)]
+struct CacheTrustState {
+    install_key_name: Option<String>,
+    retry_after: Option<tokio::time::Instant>,
 }
 
 impl CacheTrust {
@@ -70,9 +76,6 @@ impl CacheTrust {
                     Err(())
                 }
             };
-            if result.is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
             result
         })
         .await
@@ -83,11 +86,26 @@ impl CacheTrust {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<String, ()>>,
     {
-        self.install_key_name
-            .get_or_try_init(initialize)
-            .await
-            .ok()
-            .cloned()
+        let mut state = self.install_key_name.lock().await;
+        if let Some(name) = &state.install_key_name {
+            return Some(name.clone());
+        }
+        if state.retry_after.is_some_and(|until| tokio::time::Instant::now() < until) {
+            return None;
+        }
+        match initialize().await {
+            Ok(name) => {
+                state.install_key_name = Some(name.clone());
+                state.retry_after = None;
+                Some(name)
+            }
+            Err(()) => {
+                state.retry_after = Some(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(250),
+                );
+                None
+            }
+        }
     }
 }
 
@@ -176,19 +194,41 @@ fn hash_candidates_in(store_dir: &std::path::Path, hash: &str) -> Option<Vec<Pat
 
 /// Scan off the async runtime, then ask Nix to validate every matching name.
 /// Store siblings such as `.lock` can share a hash prefix with a real path.
-async fn admitted_path(hash: &str, key_name: &str) -> Option<(PathBuf, String)> {
-    let hash_owned = hash.to_string();
-    let candidates = tokio::task::spawn_blocking(move || {
-        hash_candidates_in(std::path::Path::new(STORE_DIR), &hash_owned)
+async fn admitted_path(hash: &str, key_name: &str) -> anyhow::Result<Option<(PathBuf, String)>> {
+    let (_, candidates) = scan_candidates(PathBuf::from(STORE_DIR), hash.to_string()).await?;
+    admitted_candidate(candidates, |path| async move {
+        narinfo_text(hash, &path, key_name).await.map(|text| text.map(|text| (path, text)))
     })
     .await
-    .ok()??;
+}
+
+async fn scan_candidates(
+    store_dir: PathBuf,
+    hash: String,
+) -> anyhow::Result<(std::thread::ThreadId, Vec<PathBuf>)> {
+    tokio::task::spawn_blocking(move || {
+        let thread = std::thread::current().id();
+        hash_candidates_in(&store_dir, &hash).map(|paths| (thread, paths))
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("store scan worker failed: {error}"))?
+    .ok_or_else(|| anyhow::anyhow!("store directory scan failed"))
+}
+
+async fn admitted_candidate<F, Fut>(
+    candidates: Vec<PathBuf>,
+    mut probe: F,
+) -> anyhow::Result<Option<(PathBuf, String)>>
+where
+    F: FnMut(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<(PathBuf, String)>>>,
+{
     for path in candidates {
-        if let Ok(text) = narinfo_text(hash, &path, key_name).await {
-            return Some((path, text));
+        if let Some(admission) = probe(path).await? {
+            return Ok(Some(admission));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Root dispatch: `GET /nix-cache-info` or `GET /{hash}.narinfo`.
@@ -208,9 +248,15 @@ async fn root_file(
     let Some(key_name) = trust.install_key_name().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((_, text)) = admitted_path(hash, &key_name).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let admission = match admitted_path(hash, &key_name).await {
+        Ok(Some(admission)) => admission,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::warn!(target: "thegn::nixcache", %error, "store-path admission probe failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
+    let (_, text) = admission;
     ([(header::CONTENT_TYPE, "text/x-nix-narinfo")], text).into_response()
 }
 
@@ -220,7 +266,7 @@ async fn narinfo_text(
     hash: &str,
     path: &std::path::Path,
     key_name: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Option<String>> {
     let path = path.to_path_buf();
     let probe_path = path.clone();
     let out = tokio::time::timeout(
@@ -235,16 +281,20 @@ async fn narinfo_text(
             crate::bounded_git_probe::capture_capability(
                 command,
                 std::time::Duration::from_secs(5),
-                16 * 1024,
+                1024 * 1024,
             )
         }),
     )
     .await
     .map_err(|_| anyhow::anyhow!("nix path-info probe queue timed out"))?
     .map_err(anyhow::Error::from)??;
-    anyhow::ensure!(out.status.success(), "nix path-info exited nonzero");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    narinfo_for(&path, hash, &v, key_name).map_err(anyhow::Error::msg)
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Ok(None);
+    };
+    Ok(narinfo_for(&path, hash, &v, key_name).ok())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -342,8 +392,13 @@ async fn nar(
     let Some(key_name) = trust.install_key_name().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((path, _)) = admitted_path(hash, &key_name).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (path, _) = match admitted_path(hash, &key_name).await {
+        Ok(Some(admission)) => admission,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::warn!(target: "thegn::nixcache", %error, "store-path admission probe failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     // Bound concurrent dumps; the permit lives as long as the stream.
     let Ok(permit) = NAR_SEM.acquire().await else {
@@ -475,6 +530,17 @@ mod tests {
     }
 
     #[test]
+    fn narinfo_accepts_signed_records_with_large_reference_lists() {
+        let mut record = signed_record();
+        record["references"] = serde_json::json!((0..600).map(|i| {
+            format!("/nix/store/{i:032x}-reference-name-that-adds-bytes")
+        }).collect::<Vec<_>>());
+        let input = serde_json::to_vec(&record).unwrap();
+        assert!(input.len() > 16 * 1024);
+        assert!(narinfo(record).unwrap().contains("References:"));
+    }
+
+    #[test]
     fn narinfo_refuses_malformed_records() {
         let missing_hash =
             serde_json::json!({"narSize": 42, "signatures": ["thegn-0123456789abcdef-1:BBBB"]});
@@ -505,29 +571,83 @@ mod tests {
         assert!(!valid_hash(&"a".repeat(33)));
     }
 
-    #[test]
-    fn hash_candidates_keep_valid_store_names_while_exposing_prefix_siblings() {
+    #[tokio::test]
+    async fn hash_candidates_keep_valid_store_names_while_exposing_prefix_siblings() {
         let dir = tempfile::tempdir().unwrap();
-        let hash = "0123456789abcdef0123456789abcdef";
+        let hash = "0i6vphsl4f9i9zjy9p0gp2bgrza8b8gz";
         for name in [format!("{hash}-Cargo.lock"), format!("{hash}-package.lock")] {
             std::fs::write(dir.path().join(name), b"").unwrap();
         }
         let candidates = hash_candidates_in(dir.path(), hash).unwrap();
         assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().any(|path| path.ends_with("Cargo.lock")));
-        assert!(candidates.iter().any(|path| path.ends_with("package.lock")));
+        let accepted = dir.path().join(format!("{hash}-Cargo.lock"));
+        let rejected = dir.path().join(format!("{hash}-package.lock"));
+        let admitted = admitted_candidate(vec![rejected.clone(), accepted.clone()], |path| async move {
+            if path == accepted {
+                Ok(Some((path, "narinfo".to_string())))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(admitted.0.file_name().unwrap(), format!("{hash}-Cargo.lock"));
+        assert_eq!(admitted.1, "narinfo");
+    }
+
+    #[tokio::test]
+    async fn store_candidate_scan_runs_on_blocking_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "0i6vphsl4f9i9zjy9p0gp2bgrza8b8gz";
+        let path = dir.path().join(format!("{hash}-package"));
+        std::fs::write(&path, b"").unwrap();
+        let caller = std::thread::current().id();
+        let (worker, candidates) = scan_candidates(dir.path().to_path_buf(), hash.to_string())
+            .await
+            .unwrap();
+        assert_ne!(worker, caller);
+        assert_eq!(candidates, vec![path]);
     }
 
     #[tokio::test]
     async fn cache_trust_retries_after_a_failed_key_load() {
-        let trust = CacheTrust::default();
+        let trust = std::sync::Arc::new(CacheTrust::default());
+        let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut callers = Vec::new();
+        for _ in 0..8 {
+            let trust = std::sync::Arc::clone(&trust);
+            let loads = std::sync::Arc::clone(&loads);
+            callers.push(tokio::spawn(async move {
+                trust
+                    .install_key_name_with(|| async move {
+                        loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Err(())
+                    })
+                    .await
+            }));
+        }
+        for caller in callers {
+            assert_eq!(caller.await.unwrap(), None);
+        }
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
-            trust.install_key_name_with(|| async { Err(()) }).await,
-            None
+            trust.install_key_name_with(|| async { Ok("unused".to_string()) }).await,
+            None,
+            "cooldown rejects a retry promptly"
         );
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
         assert_eq!(
             trust
                 .install_key_name_with(|| async { Ok("thegn-test-1".to_string()) })
+                .await
+                .as_deref(),
+            Some("thegn-test-1")
+        );
+        assert_eq!(
+            trust
+                .install_key_name_with(|| async { Ok("unexpected-key".to_string()) })
                 .await
                 .as_deref(),
             Some("thegn-test-1")
