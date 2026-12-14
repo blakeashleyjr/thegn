@@ -1939,6 +1939,6 @@ mod tests {
     #[test]
     fn image_ids_must_fit_the_kitty_u32_protocol() {
         assert_eq!(relayed("Ga=d,i=4294967296;", (8, 5)), [Piece::Rejected]);
-        assert_eq!(relayed("Ga=d,i=4294967295;", (8, 5)), [Piece::Rejected]);
+        assert_eq!(relayed("Ga=d,i=4294967295;", (8, 5)), [Piece::GfxNoop]);
     }
 }

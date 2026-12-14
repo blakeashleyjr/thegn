@@ -958,14 +958,11 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
                     crate::kitty_relay::Piece::GfxAnswer(ans) => {
                         // Must-deliver kitty graphics answer; warn on a rare
                         // Full drop (see the query-reply sites below).
-                        if let Some(ans) = generation_admitted_graphics_answer(admit_generation, ans)
-                        {
-                            if let Err(e) = p.write_reply(&ans) {
-                                tracing::warn!(
-                                    target: "thegn::pane",
-                                    "dropped a kitty graphics reply ({e}); an inner program may hang"
-                                );
-                            }
+                        if let Err(e) = p.write_reply(&ans) {
+                            tracing::warn!(
+                                target: "thegn::pane",
+                                "dropped a kitty graphics reply ({e}); an inner program may hang"
+                            );
                         }
                     }
                     crate::kitty_relay::Piece::GfxNoop => {}
@@ -1054,13 +1051,6 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             *ctx.dirty = true;
         }
     }
-}
-
-fn generation_admitted_graphics_answer(
-    admit_generation: bool,
-    answer: Vec<u8>,
-) -> Option<Vec<u8>> {
-    admit_generation.then_some(answer)
 }
 
 /// Record output damage only for panes in the current render projection.
@@ -2087,13 +2077,6 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
-
-    #[test]
-    fn stale_generation_drops_corner_kitty_graphics_answer() {
-        let answer = b"\x1b_G;OK\x1b\\".to_vec();
-        assert_eq!(generation_admitted_graphics_answer(false, answer.clone()), None);
-        assert_eq!(generation_admitted_graphics_answer(true, answer.clone()), Some(answer));
-    }
 
     #[test]
     fn hidden_pane_output_does_not_schedule_render_damage() {
