@@ -308,6 +308,7 @@ mod tests {
         let span = SpanEdit {
             byte_start: 0,
             byte_end: 6,
+            snapshot_len: "log(x)\n".len(),
             content_hash: h,
             replacement: "debug(x)".into(),
         };

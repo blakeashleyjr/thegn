@@ -38,9 +38,10 @@ Toggle with `Alt` chords while the surface is open:
 | `Alt-h` | include **hidden** files                                                     |
 | `Alt-i` | ignore `.gitignore` (**no-ignore**)                                          |
 
-Literal mode folds ASCII letters only when case-sensitive matching is off, and
-its whole-word boundaries use ASCII `\w` characters. Regex mode uses the
-regex engine's Unicode case folding and word boundaries.
+Literal mode folds ASCII letters only when case-sensitive matching is off.
+Literal whole-word boundaries always use ASCII `\w` characters, regardless of
+the case option. Regex mode uses the regex engine's Unicode case folding and
+word boundaries.
 
 `.git/` is always excluded, symlinks out of the worktree are never followed, and
 results are bounded by `[search] max_results` (a `truncated` marker shows when

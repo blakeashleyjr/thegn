@@ -6,6 +6,7 @@ use crate::seatbelt_sbpl::Op;
 enum Expr {
     Atom(String),
     String(String),
+    Regex(String),
     List(Vec<Expr>),
 }
 
@@ -30,7 +31,7 @@ fn validate_form(form: &Expr) -> Result<(), String> {
         return Err("form has no action".to_owned());
     };
     if head == "deny" && atom(items.get(1)) == Some("default") {
-        return match items {
+        return match items.as_slice() {
             [_, _, Expr::List(message)] if atom(message.first()) == Some("with") => {
                 validate_filter(message)
             }
@@ -55,7 +56,9 @@ fn validate_form(form: &Expr) -> Result<(), String> {
                 found_filter = true;
                 validate_filter(filter)?;
             }
-            Expr::String(_) => return Err("bare string in rule".to_owned()),
+            Expr::String(_) | Expr::Regex(_) => {
+                return Err("bare string in rule".to_owned());
+            }
         }
     }
     if !found_filter && found_outbound {
@@ -166,7 +169,7 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
             {
                 return Err(format!("unexpected atom {name:?} in filter"));
             }
-            Expr::Atom(_) | Expr::String(_) => {}
+            Expr::Atom(_) | Expr::String(_) | Expr::Regex(_) => {}
         }
     }
     if matches!(
@@ -184,7 +187,11 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
             | "extension"
     ) {
         let value = items.get(1);
-        let valid_value = matches!(value, Some(Expr::String(_)));
+        let valid_value = if head == "regex" {
+            matches!(value, Some(Expr::String(_) | Expr::Regex(_)))
+        } else {
+            matches!(value, Some(Expr::String(_)))
+        };
         if items.len() != 2 || !valid_value {
             return Err(format!("malformed {head} filter"));
         }
@@ -235,7 +242,7 @@ impl Parser<'_> {
         match self.peek() {
             Some('(') => self.list(),
             Some('"') => self.string().map(Expr::String),
-            Some('#') => self.regex_string().map(Expr::String),
+            Some('#') => self.regex_string().map(Expr::Regex),
             Some(')') => Err("unexpected closing parenthesis".to_owned()),
             Some(_) => self.atom().map(Expr::Atom),
             None => Err("unexpected end of input".to_owned()),
@@ -371,10 +378,16 @@ mod tests {
             "(deny default (with mesage \"x\"))",
             "(deny default file-write* (bogus))",
             "(deny default (with message \"x\") file-read*)",
+            "(deny default (with message #\"x\"))",
         ] {
             assert!(lint(&format!("(version 1)\n{rule}")).is_err(), "{rule}");
         }
         assert!(lint("(version 1)\n(deny default (with message \"x\"))").is_ok());
+    }
+
+    #[test]
+    fn lint_accepts_regex_literals_for_regex_filters() {
+        assert!(lint("(version 1)\n(allow file-read* (regex #\".*\\\\.txt\"))").is_ok());
     }
 
     #[test]

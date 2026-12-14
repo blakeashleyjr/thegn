@@ -38,10 +38,11 @@ invalid regex MUST surface as an inline error without starting a search, and
 a match row MUST offer an editor-seam handoff opening the file at that line.
 Surface state persists for the session only — no database write.
 
-With case-sensitive matching disabled, literal mode SHALL fold ASCII letters
-only and use ASCII `\w` characters for whole-word boundaries; regex mode SHALL
-use the regex engine's Unicode case folding and word boundaries. Glob matching
-SHALL memoize repeated suffix states so user-supplied `**` patterns do not cause
+Literal mode SHALL use ASCII `\w` characters for whole-word boundaries
+regardless of the case-sensitivity option. With case-sensitive matching
+disabled, literal mode SHALL fold ASCII letters only; regex mode SHALL use the
+regex engine's Unicode case folding and word boundaries. Glob matching SHALL
+memoize repeated suffix states so user-supplied `**` patterns do not cause
 exponential backtracking.
 
 #### Scenario: A toggled-off match is not applied
