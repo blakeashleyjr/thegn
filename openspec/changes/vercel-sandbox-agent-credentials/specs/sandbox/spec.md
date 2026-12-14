@@ -54,9 +54,23 @@ record, that pass the tag proof, and MUST refuse on a partial listing.
 ### Requirement: Unpulled marker
 
 thegn SHALL write an unpulled marker when a terminal session ends and MUST
-clear it on a successful `thegn env pull`.
+clear it on a successful `thegn env pull` or after a confirmed sandbox deletion
+through `env down`, `wt rm`, or `env reap --apply`.
 
 #### Scenario: Pull clears it
 
 - **WHEN** `thegn env pull` succeeds for a marked sandbox
 - **THEN** the marker is removed and `results not pulled` disappears
+
+#### Scenario: Deleting a sandbox clears its unpulled marker
+
+- **WHEN** `env down`, `wt rm`, or `env reap --apply` confirms a Vercel sandbox
+  is gone
+- **THEN** the sandbox's marker is removed
+
+#### Scenario: Lifetime reaper refuses mixed Vercel scopes
+
+- **WHEN** configured Vercel envs share credentials and lifetime settings but
+  differ by team or project
+- **THEN** the automatic reaper quarantines the provider kind before provider
+  access or ledger changes

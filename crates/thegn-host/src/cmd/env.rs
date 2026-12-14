@@ -1449,7 +1449,8 @@ fn down_provider(
     };
     let mut list = || crate::agent::block_on_provider(|| async { provider.inventory().await });
     let mut sleep = std::thread::sleep;
-    let mut forget = || forget_destroyed_sandbox(id, wt);
+    let is_vercel = provider_config.provider.trim() == "vercel";
+    let mut forget = || forget_destroyed_sandbox(id, wt, is_vercel);
     let result = destroy_provider_sandbox(
         env_name,
         id,
@@ -1482,8 +1483,11 @@ fn reset_deferred_journal(id: &str, worktree: &str, env_name: &str) {
 
 /// Clear local state after a verified destroy. Failures warn: the sandbox is
 /// already gone.
-fn forget_destroyed_sandbox(id: &str, wt: &str) {
+fn forget_destroyed_sandbox(id: &str, wt: &str, is_vercel: bool) {
     crate::provider_workdir::clear_provisioned(id);
+    if is_vercel {
+        crate::vercel_pull_marker::clear(id);
+    }
     if let Err(error) = thegn_core::provision_journal::clear(id) {
         tracing::debug!(target: "thegn::provider", %id, %error, "could not clear deferred provision journal");
     }
@@ -4025,6 +4029,14 @@ mod down_tests {
         for (listing, expected) in cases {
             assert_eq!(down_inventory_decision(listing, "sbx-1"), expected);
         }
+    }
+
+    #[test]
+    fn forgetting_a_destroyed_vercel_sandbox_clears_its_pull_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::vercel_pull_marker::mark("tg-down");
+        forget_destroyed_sandbox("tg-down", "/wt/down", true);
+        assert!(!crate::vercel_pull_marker::is_marked("tg-down"));
     }
 
     #[test]

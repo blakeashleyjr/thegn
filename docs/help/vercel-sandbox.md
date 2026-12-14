@@ -318,6 +318,8 @@ work before `--apply`.
 When a terminal session ends, thegn writes a marker under
 `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`. The Environments panel row and `thegn doctor` (a count) show it. Press `p` on the row (or run
 `thegn env pull <worktree>`) to pull; a successful pull clears the marker.
+Confirmed sandbox deletion through `thegn env down`, `thegn wt rm`, or
+`thegn env reap --provider vercel --apply` also clears it.
 `p` is an explicit key, so it may resume the sandbox. There is no background
 resume and no timer.
 

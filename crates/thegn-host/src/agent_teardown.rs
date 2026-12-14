@@ -211,13 +211,20 @@ pub fn destroy_provider_sandbox_with(
         return Err(error);
     }
     thegn_core::msg::info(&format!("destroyed sandbox {name} on worktree delete"));
-    // Drop the local provisioned marker so a later sandbox reusing this id isn't
-    // treated as provisioned (the attach gate would skip re-provisioning).
+    // Drop local markers so later state for a reused id doesn't inherit this
+    // sandbox's provisioned or unpulled state.
     crate::provider_workdir::clear_provisioned(&name);
+    clear_vercel_pull_marker(pc.provider.trim(), &name);
     if let Err(error) = thegn_core::provision_journal::clear(&name) {
         tracing::debug!(target: "thegn::provider", sandbox = %name, %error, "could not clear deferred provision journal");
     }
     Ok(Teardown::Destroyed { name })
+}
+
+fn clear_vercel_pull_marker(provider: &str, name: &str) {
+    if provider == "vercel" {
+        crate::vercel_pull_marker::clear(name);
+    }
 }
 
 /// Send the destroy and confirm it against a complete inventory. `None` ops =
@@ -535,6 +542,18 @@ mod tests {
             destroy_provider_sandbox_with(&cfg, "/wt/a", "not-configured"),
             Ok(Teardown::NoSandbox)
         );
+    }
+
+    #[test]
+    fn confirmed_vercel_worktree_destroy_clears_its_pull_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::vercel_pull_marker::mark("tg-a");
+        clear_vercel_pull_marker("vercel", "tg-a");
+        assert!(!crate::vercel_pull_marker::is_marked("tg-a"));
+
+        crate::vercel_pull_marker::mark("tg-b");
+        clear_vercel_pull_marker("sprites", "tg-b");
+        assert!(crate::vercel_pull_marker::is_marked("tg-b"));
     }
 
     #[test]

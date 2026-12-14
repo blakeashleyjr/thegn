@@ -377,6 +377,9 @@ fn reap(
             Ok(Some(_)) => Err("a ledger record appeared; left alone".into()),
             Err(error) => Err(format!("ledger unreadable ({error:#}); left alone")),
         };
+        if result.is_ok() {
+            crate::vercel_pull_marker::clear(&name);
+        }
         report.results.push(match result {
             Ok(()) => DeleteResult {
                 name,
@@ -2095,6 +2098,19 @@ mod tests {
         let report = reap(&envs(&fake), opts, &mut answer_yes, 0).unwrap();
         assert_eq!(fake.deletes(), ["tg-orphan"]);
         assert_eq!(report.failed(), 0);
+    }
+
+    #[test]
+    fn successful_apply_clears_the_deleted_sandbox_pull_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
+        crate::vercel_pull_marker::mark("tg-orphan");
+
+        let report = reap(&envs(&fake), APPLY_YES, &mut no_tty, 0).unwrap();
+
+        assert_eq!(fake.deletes(), ["tg-orphan"]);
+        assert_eq!(report.failed(), 0);
+        assert!(!crate::vercel_pull_marker::is_marked("tg-orphan"));
     }
 
     #[test]
