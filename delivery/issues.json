@@ -1214,6 +1214,13 @@
       ]
     },
     {
+      "issue": "THE-2734",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "slack-socket-mode-intake"
+      ]
+    },
+    {
       "issue": "THE-2736",
       "project": "Workspace Product & Observability",
       "changes": [

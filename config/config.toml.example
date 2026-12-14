@@ -535,6 +535,15 @@ timeout_secs = 10           # clamped to 3..=60
 [inbox]
 enabled = false
 poll_interval_secs = 300    # default for accounts that set 0; floored at 60
+
+# Slack Socket Mode event intake is separate from polling accounts and is off
+# by default. Store the app-level token with `thegn secret set slack-app` and
+# use the SecretRef it prints (for example, `keyring:slack-app` or `file:...`).
+#[inbox.slack_socket]
+# enabled = false
+# app_token = "keyring:slack-app"  # SecretRef only; never paste the token here
+# bot_user_id = "U123456"          # suppresses this bot's own messages
+# allowed_workspaces = ["T123456"] # author workspace ids admitted by intake
 #
 # Account kinds: command, todoist and imap. gmail, jmap, outlook and slack
 # are reserved (config validate refuses them). Credentials (token, password, env
