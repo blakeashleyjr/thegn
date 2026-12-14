@@ -38,3 +38,11 @@
   collection, pipeline-stage worker launch/wait, response schema snapshots,
   and hermetic MCP-client lifecycle coverage. Worker ownership remains in
   memory and fails closed after a daemon restart.
+
+- [ ] 11. THE-2881: structured state-change and provider-call log lines with a
+  redaction test; shared worker doctor rows plus the provider credential,
+  reachability and version hook (bounded, offline-safe); the idle worker
+  reaper tick and `thegn env reap --workers [--unrecorded]` with
+  `[workers] idle_archive_after_secs`; and shared `WorkerStatusReport` output.
+  The CLI status command is wired; `workers.status` and the remaining reviewed
+  archive, timeout, inventory, and doctor acceptance gaps remain open.

@@ -6117,6 +6117,8 @@ pub struct ConfigOverlay {
     pub pr_ttl_secs: Option<u64>,
     pub merge_queue_gate_timeout_secs: Option<u64>,
     pub merge_queue_gate_setup_timeout_secs: Option<u64>,
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub workers_idle_archive_after_secs: Option<u64>,
     #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
     pub watch_pr_interval_secs: Option<u64>,
     #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
@@ -6219,6 +6221,10 @@ impl ConfigOverlay {
         set!(
             base.merge_queue.gate_setup_timeout_secs,
             self.merge_queue_gate_setup_timeout_secs
+        );
+        set!(
+            base.workers.idle_archive_after_secs,
+            self.workers_idle_archive_after_secs
         );
         set!(base.watch.pr_interval_secs, self.watch_pr_interval_secs);
         set!(base.metrics.interval_secs, self.metrics_interval_secs);
@@ -6385,6 +6391,9 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     if let Some(v) = env.get("THEGN_MERGE_QUEUE_GATE_SETUP_TIMEOUT_SECS") {
         o.merge_queue_gate_setup_timeout_secs =
             parse_num(v, "THEGN_MERGE_QUEUE_GATE_SETUP_TIMEOUT_SECS");
+    }
+    if let Some(v) = env.get("THEGN_WORKERS_IDLE_ARCHIVE_AFTER_SECS") {
+        o.workers_idle_archive_after_secs = parse_num(v, "THEGN_WORKERS_IDLE_ARCHIVE_AFTER_SECS");
     }
     if let Some(v) = env.get("THEGN_PICKER") {
         o.picker = parse_enum_env(v.trim(), "THEGN_PICKER", Picker::from_str_validated);

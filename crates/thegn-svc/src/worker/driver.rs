@@ -44,6 +44,12 @@ pub enum Tick {
 impl WorkerRuntime {
     /// Poll one worker once: status, events, state, roster.
     pub async fn poll_once(&self, id: &str) -> Result<Tick, anyhow::Error> {
+        self.poll_once_after(id, 0).await
+    }
+
+    /// [`poll_once`](Self::poll_once) after `retries` consecutive backoffs; the
+    /// count is logged on every provider call this poll makes.
+    pub async fn poll_once_after(&self, id: &str, retries: u32) -> Result<Tick, anyhow::Error> {
         let Some(row) = self.ledger.get(id).await? else {
             return Ok(Tick::Done);
         };
@@ -62,9 +68,14 @@ impl WorkerRuntime {
         if row.cancel_pending
             && let Some(reference) = row.provider_ref.as_deref()
         {
+            let reference = ProviderRef(reference.to_string());
             match self
-                .provider
-                .cancel(&ProviderRef(reference.to_string()))
+                .call(
+                    id,
+                    super::verb::CANCEL,
+                    retries,
+                    self.provider.cancel(&reference),
+                )
                 .await
             {
                 Ok(()) | Err(ProviderError::NotFound) => {
@@ -91,7 +102,7 @@ impl WorkerRuntime {
         let Some(reference) = row.provider_ref.clone().map(ProviderRef) else {
             // Intent only: try to resolve the crash window.
             if self.provider.caps().contains(WorkerCaps::INVENTORY) {
-                match self.reconcile().await {
+                match self.reconcile_after(retries).await {
                     Ok(_) => return Ok(Tick::Polled),
                     Err(super::WorkerOpError::Provider(ProviderError::RateLimited {
                         retry_after,
@@ -110,7 +121,7 @@ impl WorkerRuntime {
             return Ok(Tick::Polled);
         };
         let caps = self.provider.caps();
-        match self.poll_remote(id, &row, &reference, caps).await {
+        match self.poll_remote(id, &row, &reference, caps, retries).await {
             Ok(()) if row.state.is_terminal() => Ok(Tick::Done),
             Ok(()) => {
                 let updated = self
@@ -151,6 +162,7 @@ impl WorkerRuntime {
         row: &thegn_core::db_workers::CloudWorkerRow,
         reference: &ProviderRef,
         caps: WorkerCaps,
+        retries: u32,
     ) -> Result<(), ProviderError> {
         let ledger_err = |e: anyhow::Error| ProviderError::Failed(format!("ledger: {e:#}"));
         let mut new_state = None;
@@ -159,12 +171,25 @@ impl WorkerRuntime {
         // reported a terminal state is fetched after it, so none is missed.
         let mut status = None;
         if caps.contains(WorkerCaps::STATUS) {
-            status = Some(self.provider.status(reference).await?);
+            status = Some(
+                self.call(
+                    id,
+                    super::verb::STATUS,
+                    retries,
+                    self.provider.status(reference),
+                )
+                .await?,
+            );
         }
         if caps.contains(WorkerCaps::EVENTS) {
             let events = self
-                .provider
-                .events(reference, row.events_cursor.as_deref())
+                .call(
+                    id,
+                    super::verb::EVENTS,
+                    retries,
+                    self.provider
+                        .events(reference, row.events_cursor.as_deref()),
+                )
                 .await?;
             let cursor = events.last().map(|e| e.id.clone());
             let encoded: Vec<_> = events.iter().map(encode).collect();
@@ -203,7 +228,7 @@ impl WorkerRuntime {
 pub async fn drive_worker(runtime: WorkerRuntime, id: String, config: DriverConfig) {
     let mut failures: u32 = 0;
     loop {
-        let wait = match runtime.poll_once(&id).await {
+        let wait = match runtime.poll_once_after(&id, failures).await {
             Ok(Tick::Done) => return,
             Ok(Tick::Polled) => {
                 failures = 0;

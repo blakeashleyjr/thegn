@@ -9,6 +9,8 @@ use thegn_core::db::Db;
 use thegn_core::db_workers::{CloudWorkerRow, NewCloudWorker, NewWorkerEvent, WorkerEventRow};
 use thegn_core::worker::WorkerState;
 
+use super::observe;
+
 #[derive(Clone)]
 pub struct WorkerLedger {
     db: Arc<Mutex<Db>>,
@@ -62,18 +64,23 @@ impl WorkerLedger {
             base_sha.to_string(),
             issue_id.to_string(),
         );
-        self.with(move |db| {
-            db.cloud_worker_begin(NewCloudWorker {
-                id: &id,
-                env: &env,
-                provider: &provider,
-                provider_account: &provider_account,
-                worktree: &worktree,
-                base_sha: &base_sha,
-                issue_id: &issue_id,
+        let (row, inserted) = self
+            .with(move |db| {
+                db.cloud_worker_begin(NewCloudWorker {
+                    id: &id,
+                    env: &env,
+                    provider: &provider,
+                    provider_account: &provider_account,
+                    worktree: &worktree,
+                    base_sha: &base_sha,
+                    issue_id: &issue_id,
+                })
             })
-        })
-        .await
+            .await?;
+        if inserted {
+            observe::state_change(&row.provider, &row.id, None, row.state);
+        }
+        Ok((row, inserted))
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<CloudWorkerRow>> {
@@ -113,10 +120,27 @@ impl WorkerLedger {
         note: Option<&str>,
     ) -> Result<bool> {
         let (id, note) = (id.to_string(), note.map(str::to_string));
-        self.with(move |db| {
-            db.cloud_worker_apply_state(&id, state, waiting_approval, cost_usd, note.as_deref())
-        })
-        .await
+        let (applied, steps) = self
+            .with(move |db| {
+                let before = db.cloud_worker(&id)?;
+                let applied = db.cloud_worker_apply_state(
+                    &id,
+                    state,
+                    waiting_approval,
+                    cost_usd,
+                    note.as_deref(),
+                )?;
+                let steps = match before {
+                    Some(row) if applied && row.state != state => {
+                        vec![StateStep::new(&row, row.state, state)]
+                    }
+                    _ => Vec::new(),
+                };
+                Ok((applied, steps))
+            })
+            .await?;
+        log_steps(&steps);
+        Ok(applied)
     }
 
     /// Like [`apply_state`](Self::apply_state), but a provider that skipped a
@@ -130,45 +154,11 @@ impl WorkerLedger {
         note: Option<&str>,
     ) -> Result<bool> {
         let (id, note) = (id.to_string(), note.map(str::to_string));
-        self.with(move |db| {
-            if db.cloud_worker_apply_state(
-                &id,
-                state,
-                waiting_approval,
-                cost_usd,
-                note.as_deref(),
-            )? {
-                return Ok(true);
-            }
-            let Some(row) = db.cloud_worker(&id)? else {
-                return Ok(false);
-            };
-            // Step through the states the provider skipped.
-            let mut current = row.state;
-            for via in [WorkerState::Starting, WorkerState::Running] {
-                if current.can_transition_to(state)
-                    || current == via
-                    || !current.can_transition_to(via)
-                {
-                    continue;
-                }
-                if via == state || !db.cloud_worker_apply_state(&id, via, false, None, None)? {
-                    break;
-                }
-                current = via;
-            }
-            if current != row.state && current.can_transition_to(state) {
-                return db.cloud_worker_apply_state(
-                    &id,
-                    state,
-                    waiting_approval,
-                    cost_usd,
-                    note.as_deref(),
-                );
-            }
-            Ok(false)
-        })
-        .await
+        let (applied, steps) = self
+            .with(move |db| walk_state(db, &id, state, waiting_approval, cost_usd, note.as_deref()))
+            .await?;
+        log_steps(&steps);
+        Ok(applied)
     }
 
     pub async fn mark_collected(&self, id: &str) -> Result<()> {
@@ -191,8 +181,25 @@ impl WorkerLedger {
         cursor: Option<String>,
     ) -> Result<Vec<WorkerEventRow>> {
         let id = id.to_string();
-        self.with(move |db| db.cloud_worker_append_events(&id, &events, cursor.as_deref()))
-            .await
+        let (fresh, steps) = self
+            .with(move |db| {
+                let (fresh, transitions) = db.cloud_worker_append_events_with_transitions(
+                    &id,
+                    &events,
+                    cursor.as_deref(),
+                )?;
+                let row = db
+                    .cloud_worker(&id)?
+                    .ok_or_else(|| anyhow!("unknown cloud worker {id}"))?;
+                let steps = transitions
+                    .into_iter()
+                    .map(|(from, to)| StateStep::new(&row, from, to))
+                    .collect();
+                Ok((fresh, steps))
+            })
+            .await?;
+        log_steps(&steps);
+        Ok(fresh)
     }
 
     pub async fn events(
@@ -219,4 +226,75 @@ impl WorkerLedger {
         self.with(move |db| db.cloud_worker_open_approvals(&id))
             .await
     }
+}
+
+/// One logged state change (provider and worker are copied out of the row so
+/// the log line is written on the caller's task, not the blocking pool).
+struct StateStep {
+    provider: String,
+    worker: String,
+    from: WorkerState,
+    to: WorkerState,
+}
+
+impl StateStep {
+    fn new(row: &CloudWorkerRow, from: WorkerState, to: WorkerState) -> Self {
+        Self {
+            provider: row.provider.clone(),
+            worker: row.id.clone(),
+            from,
+            to,
+        }
+    }
+}
+
+fn log_steps(steps: &[StateStep]) {
+    for step in steps {
+        observe::state_change(&step.provider, &step.worker, Some(step.from), step.to);
+    }
+}
+
+/// `apply_state_walk`'s SQLite half: apply `state`, stepping through
+/// `starting`/`running` when the provider skipped them. Returns whether the
+/// final state landed and every state change made on the way.
+fn walk_state(
+    db: &Db,
+    id: &str,
+    state: WorkerState,
+    waiting_approval: bool,
+    cost_usd: Option<f64>,
+    note: Option<&str>,
+) -> Result<(bool, Vec<StateStep>)> {
+    let Some(row) = db.cloud_worker(id)? else {
+        return Ok((false, Vec::new()));
+    };
+    if db.cloud_worker_apply_state(id, state, waiting_approval, cost_usd, note)? {
+        let steps = if row.state == state {
+            Vec::new()
+        } else {
+            vec![StateStep::new(&row, row.state, state)]
+        };
+        return Ok((true, steps));
+    }
+    let mut steps = Vec::new();
+    // Step through the states the provider skipped.
+    let mut current = row.state;
+    for via in [WorkerState::Starting, WorkerState::Running] {
+        if current.can_transition_to(state) || current == via || !current.can_transition_to(via) {
+            continue;
+        }
+        if via == state || !db.cloud_worker_apply_state(id, via, false, None, None)? {
+            break;
+        }
+        steps.push(StateStep::new(&row, current, via));
+        current = via;
+    }
+    if current != row.state
+        && current.can_transition_to(state)
+        && db.cloud_worker_apply_state(id, state, waiting_approval, cost_usd, note)?
+    {
+        steps.push(StateStep::new(&row, current, state));
+        return Ok((true, steps));
+    }
+    Ok((false, steps))
 }

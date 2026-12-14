@@ -39,6 +39,10 @@ pub struct WorkersConfig {
     pub default_effort: WorkerEffort,
     /// Optional per-worker budget in USD. Zero means no global budget override.
     pub default_budget_usd: f64,
+    /// Seconds a finished, unbound worker stays unchanged before the worker
+    /// reaper archives it. Zero disables idle archiving.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub idle_archive_after_secs: u64,
 }
 
 impl WorkersConfig {
@@ -69,9 +73,13 @@ impl Default for WorkersConfig {
             default_model: String::new(),
             default_effort: WorkerEffort::Medium,
             default_budget_usd: 0.0,
+            idle_archive_after_secs: DEFAULT_IDLE_ARCHIVE_AFTER_SECS,
         }
     }
 }
+
+/// One day: long enough to read a result, short enough to bound provider storage.
+pub const DEFAULT_IDLE_ARCHIVE_AFTER_SECS: u64 = 24 * 60 * 60;
 
 #[cfg(test)]
 mod tests {
@@ -83,12 +91,17 @@ mod tests {
         assert_eq!(defaults.route, WorkerRoute::Auto);
         assert!(!defaults.allow_metered);
         assert_eq!(defaults.metered_daily_usd, 0.0);
+        assert_eq!(
+            defaults.idle_archive_after_secs,
+            DEFAULT_IDLE_ARCHIVE_AFTER_SECS
+        );
         let configured: WorkersConfig = toml::from_str(
             r#"route = "included"
 allow_metered = true
 min_headroom_pct = 35
 max_active = 7
 default_effort = "high"
+idle_archive_after_secs = 0
 "#,
         )
         .unwrap();
@@ -97,6 +110,7 @@ default_effort = "high"
         assert_eq!(configured.min_headroom_pct, 35);
         assert_eq!(configured.max_active, 7);
         assert_eq!(configured.default_effort, WorkerEffort::High);
+        assert_eq!(configured.idle_archive_after_secs, 0);
     }
 
     #[test]

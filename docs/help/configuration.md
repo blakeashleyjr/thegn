@@ -941,8 +941,11 @@ and are bounded by `metered_daily_usd`; zero daily spend disables metered
 dispatch. `min_headroom_pct` must be 0–100. `max_active = 0` disables all
 dispatch, while `default_model`, `default_effort`, and `default_budget_usd`
 provide request defaults (`default_budget_usd = 0` means no global budget
-override). Worker settings do not add
-provider support or enable a provider by themselves.
+override). `idle_archive_after_secs` (default one day; `0` disables) is how
+long a finished worker bound to no registered worktree, and holding no
+uncollected result, stays idle before the worker reaper archives it
+(`thegn env reap --workers` previews or applies the same pass). Worker settings
+do not add provider support or enable a provider by themselves.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

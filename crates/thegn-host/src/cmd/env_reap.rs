@@ -1,4 +1,5 @@
-//! `thegn env reap --provider vercel|sprites [--apply] [--yes] [--json]`.
+//! `thegn env reap --provider vercel|sprites [--apply] [--yes] [--json]`, and
+//! `thegn env reap --workers [--unrecorded]` (`crate::worker_reaper`).
 //!
 //! Vercel: find sandboxes this host's controller created (tag proof) that the
 //! local ledger no longer records. Sprites: see `sprites` (ledger proof;
@@ -209,6 +210,18 @@ pub fn run(
         );
     }
     Ok(())
+}
+
+/// `thegn env reap --workers`: see `crate::worker_reaper`.
+pub fn run_workers(
+    cfg: &Config,
+    apply: bool,
+    yes: bool,
+    json: bool,
+    unrecorded: bool,
+) -> Result<()> {
+    let mut ask = |prompt: &str| tty_prompt(prompt);
+    crate::worker_reaper::run_cli(cfg, apply, yes, json, unrecorded, &mut ask)
 }
 
 /// The typed confirmation; `None` when stdin is not a terminal (piped or absent).

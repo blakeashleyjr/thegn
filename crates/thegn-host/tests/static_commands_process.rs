@@ -712,6 +712,7 @@ fn doctor_json_schema() {
         "vercel",
         "voice",
         "warm_pool",
+        "workers",
         "worktree_identity",
     ] {
         assert!(report[key].is_object(), "{key} must be an object");

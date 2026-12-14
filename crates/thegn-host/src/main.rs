@@ -376,6 +376,7 @@ mod welcome;
 mod wire;
 mod wizard;
 mod worker_failure;
+mod worker_reaper;
 mod workspace_create;
 mod workspace_identity;
 mod workspace_picker;

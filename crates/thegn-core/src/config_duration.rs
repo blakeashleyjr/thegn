@@ -147,6 +147,11 @@ pub(crate) fn retain_valid_env_durations(
         MAX_DURATION_SECS
     );
     integer!(
+        overlay.workers_idle_archive_after_secs,
+        "workers_idle_archive_after_secs",
+        MAX_DURATION_SECS
+    );
+    integer!(
         overlay.preview.fetch_timeout_ms,
         "preview.fetch_timeout_ms",
         MAX_DURATION_MILLIS
@@ -381,6 +386,7 @@ mod tests {
                 disk_generation_min_age_days: Some((MAX_DURATION_DAYS + extra) as u32),
                 loc_scan_interval_secs: Some(MAX_CADENCE_SECS + extra),
                 loc_watch_invalidate_secs: Some(MAX_DURATION_SECS + extra),
+                workers_idle_archive_after_secs: Some(MAX_DURATION_SECS + extra),
                 ..Default::default()
             };
             overlay.preview.fetch_timeout_ms = Some(MAX_DURATION_MILLIS + extra);
@@ -388,7 +394,7 @@ mod tests {
             let mut cfg = Config::default();
             overlay.apply(&mut cfg);
             let full = errors_for_config(&cfg);
-            assert_eq!(direct.len(), if invalid { 11 } else { 0 });
+            assert_eq!(direct.len(), if invalid { 12 } else { 0 });
             assert_eq!(direct.len(), full.len());
         }
         for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0] {

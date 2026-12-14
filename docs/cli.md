@@ -420,6 +420,11 @@ ledger recorded (never an unrecorded one). `thegn agent run --wait --pull` runs
 `env pull` for the worktree after the agent exits. See
 [Environments](help/environments.md).
 
+`thegn env reap --workers [--unrecorded] [--apply] [--yes] [--json]` previews
+or archives idle, completed agent-only workers that are unbound to registered
+worktrees and have no uncollected result. `--unrecorded` lists provider workers
+without a ledger row and never acts on them.
+
 `thegn env adopt <sprite> --env <S> [--yes] [--json]` registers an existing
 sprite after showing its name, status, `created_at`, this host's controller id
 and the account fingerprint; type the sprite name back on a tty, or pass

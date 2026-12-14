@@ -72,3 +72,64 @@ workers SHALL be collected before archive when results are supported.
 - **WHEN** a provider returns an error containing credential-like text
 - **THEN** the caller, logs, and ledger expose only a stable code and safe
   summary
+
+### Requirement: Worker activity is logged as structured, redacted lines
+
+The runtime SHALL write one structured log line for every ledger state change
+(provider, worker id, from, to) and one for every provider call (provider,
+worker id, verb, latency in milliseconds, the HTTP status the outcome implies,
+the retry count and the outcome's stable code). No line SHALL carry a prompt,
+a sent message, provider output, an approval summary, a transcript body, a
+credential or provider error prose.
+
+#### Scenario: A rate-limited poll after three backoffs
+
+- **WHEN** the driver's fourth consecutive poll of a worker is answered with a
+  rate limit
+- **THEN** the call line names the worker and verb, reports `http_status=429`
+  and `retries=3`, and contains no provider text
+
+#### Scenario: A worker with a secret prompt runs to completion
+
+- **WHEN** a worker spawned with a prompt, sent a message, and emitting output
+  and an approval request runs to completion
+- **THEN** state-change lines record each transition and no log line contains
+  the prompt, the message, the output or the approval summary
+
+### Requirement: Idle finished workers are archived by a bounded reaper
+
+A reaper on the hydration cadence SHALL return before any I/O when no
+agent-only environment is configured or `[workers] idle_archive_after_secs` is
+zero. Otherwise it SHALL archive a worker only when the worker is terminal,
+not archived, has no pending cancel, has a provider reference, is bound to no
+registered worktree, holds no uncollected result, and its ledger row has been
+unchanged for `idle_archive_after_secs`. Each candidate is re-read and
+re-decided immediately before its archive call. An unreadable worktree
+registry SHALL skip the pass. `thegn env reap --workers` SHALL preview the same
+pass, archive only with `--apply` and a typed confirmation or `--yes`, and with
+`--unrecorded` list provider workers that have no ledger row without acting on
+them.
+
+#### Scenario: A completed worker whose result was never collected
+
+- **WHEN** the reaper runs past `idle_archive_after_secs` for an unbound
+  completed worker that was not collected
+- **THEN** the worker is kept with reason "uncollected result" and no provider
+  call is made for it
+
+#### Scenario: A worker bound to a registered worktree
+
+- **WHEN** an idle, collected worker's worktree is still registered
+- **THEN** the worker is kept with reason "bound to a registered worktree"
+
+### Requirement: One worker status model
+
+`thegn worker status --json` and the `workers.status` control method SHALL
+serialize the same `WorkerStatusReport` type, built from ledger rows only (no
+provider call, no event or transcript body, no provider reference).
+
+#### Scenario: An unresolved create intent
+
+- **WHEN** a worker's create has not returned a provider reference
+- **THEN** its status entry reports `unresolved_intent: true` and its stable
+  state spelling
