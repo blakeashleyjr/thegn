@@ -137,6 +137,25 @@ generation, operation, or path ownership is no longer current.
 - **WHEN** panel data is refreshed
 - **THEN** the work runs off-loop and wakes the loop only when new data is ready
 
+### Requirement: Rollback confirms current change state
+
+The rollback window SHALL mark files without a `HEAD` version as deletions,
+including index-added files with subsequent worktree edits. When an accepted
+panel hydration changes a listed file's stage or deletion behavior, the
+rollback window SHALL remove that stale row and its selection before confirm.
+
+#### Scenario: Added then modified file is marked for deletion
+
+- **WHEN** a file is staged as new and then edited before opening rollback
+- **THEN** the rollback window marks it `(delete)` even though its displayed
+  status is `M`
+
+#### Scenario: File changes stage while rollback is open
+
+- **WHEN** a listed file's stage changes while the rollback window is open
+- **THEN** the stale row is removed from the window and cannot be discarded by
+  confirming that old selection
+
 ### Requirement: Content tabs with in-panel preview and auto-expand
 
 The panel SHALL expose content tabs (e.g. DIFF, FILES, PR, CHECKS, TESTS) and render file/diff previews in-panel (syntect highlighting, no pager subprocess); drilling into a diff or preview MAY auto-expand the panel and MUST retract it on exit.

@@ -13541,6 +13541,9 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
                 continue;
             }
+            if let Some(modal) = rollback.as_mut() {
+                modal.refresh_changes(&next_model.panel.changes);
+            }
             // THE-2003: tell row-field plugins which worktrees' glyphs changed.
             // Rides this Model wake; no timer, thread or deadline.
             if crate::handlers::plugins::has_scan_subscriber(&plugins_state) {

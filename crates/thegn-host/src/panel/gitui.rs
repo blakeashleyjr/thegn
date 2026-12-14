@@ -2249,6 +2249,7 @@ mod tests {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(1),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         };
         // Footer/entity rows exist only when the semantic summary is
@@ -3568,6 +3569,7 @@ mod tests {
                 deleted: 0,
                 count: thegn_svc::git::DiffCount::Exact(0),
                 submodule: None,
+                added_in_index: false,
                 incoming: false,
             }],
             ..Default::default()

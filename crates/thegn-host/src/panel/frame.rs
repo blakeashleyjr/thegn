@@ -1060,6 +1060,7 @@ mod tests {
             deleted: 2,
             count: thegn_svc::git::DiffCount::Exact(12),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }
     }
@@ -1284,12 +1285,14 @@ mod tests {
         let first = ChangeRow {
             added: u32::MAX,
             count: thegn_svc::git::DiffCount::Exact(u32::MAX),
+            added_in_index: false,
             incoming: true,
             ..change("src/large.rs", Stage::Unstaged)
         };
         let second = ChangeRow {
             added: 1,
             count: thegn_svc::git::DiffCount::Exact(1),
+            added_in_index: false,
             incoming: true,
             ..change("src/extra.rs", Stage::Unstaged)
         };

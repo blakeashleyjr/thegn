@@ -541,6 +541,9 @@ pub struct ChangeRow {
     /// Display status ("M", "A", "D", "!U", "?").
     pub status: String,
     pub stage: Stage,
+    /// True when the index records this path as a new file, even if its
+    /// worktree copy has since been modified (porcelain `AM`).
+    pub added_in_index: bool,
     /// Directory prefix (possibly shortened), "" for repo-root files.
     pub dir: String,
     /// File name (the bright part).
@@ -574,6 +577,7 @@ impl Default for ChangeRow {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(0),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }
     }
@@ -1752,6 +1756,7 @@ pub fn build_change_rows(
             ChangeRow {
                 status: status_str,
                 stage,
+                added_in_index: f.staged == 'A',
                 dir,
                 name,
                 incoming: incoming.contains(&f.path),
@@ -2249,6 +2254,20 @@ mod tests {
         let root = rows.iter().find(|r| r.name == "Cargo.toml").unwrap();
         assert_eq!(root.dir, "");
         assert!(build_change_rows(&[], &[], &std::collections::HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn change_rows_preserve_index_addition_for_added_then_modified_files() {
+        let rows = build_change_rows(
+            &[fstat('A', 'M', "new.rs")],
+            &[],
+            &std::collections::HashSet::new(),
+        );
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stage, Stage::Unstaged);
+        assert_eq!(rows[0].status, "M");
+        assert!(rows[0].added_in_index);
     }
 
     #[test]

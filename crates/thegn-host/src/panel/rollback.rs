@@ -26,9 +26,13 @@ pub struct RollbackRow {
     pub path: String,
     /// Porcelain status glyph ("M", "A", "?", …) for display.
     pub status: String,
+    pub stage: Stage,
     /// Untracked files are *deleted* on discard (`clean -f`); tracked ones are
     /// restored from HEAD (`checkout HEAD --` — index and worktree both).
     pub untracked: bool,
+    /// Discard removes this file instead of restoring a HEAD version.
+    /// Includes staged-new files whose worktree copy was subsequently edited.
+    pub deletes: bool,
 }
 
 /// What a key meant to the modal.
@@ -59,6 +63,8 @@ impl RollbackModal {
                 path: c.path.clone(),
                 status: c.status.clone(),
                 untracked: c.stage == Stage::Untracked,
+                stage: c.stage,
+                deletes: c.stage == Stage::Untracked || c.added_in_index,
             })
             .collect();
         RollbackModal {
@@ -70,6 +76,45 @@ impl RollbackModal {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Drop modal entries whose current panel state no longer matches the
+    /// snapshot the user opened. Marks and cursor follow surviving paths.
+    pub fn refresh_changes(&mut self, changes: &[ChangeRow]) {
+        let cursor_path = self.rows.get(self.cursor).map(|row| row.path.clone());
+        let marked_paths: BTreeSet<String> = self
+            .marked
+            .iter()
+            .filter_map(|index| self.rows.get(*index).map(|row| row.path.clone()))
+            .collect();
+        self.rows = self
+            .rows
+            .iter()
+            .filter_map(|old| {
+                let current = changes.iter().find(|change| change.path == old.path)?;
+                let deletes = current.stage == Stage::Untracked || current.added_in_index;
+                (current.stage == old.stage
+                    && current.stage != Stage::Conflict
+                    && (current.stage == Stage::Untracked) == old.untracked
+                    && deletes == old.deletes)
+                    .then(|| RollbackRow {
+                        path: current.path.clone(),
+                        status: current.status.clone(),
+                        stage: current.stage,
+                        untracked: current.stage == Stage::Untracked,
+                        deletes,
+                    })
+            })
+            .collect();
+        self.marked = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| marked_paths.contains(&row.path).then_some(index))
+            .collect();
+        self.cursor = cursor_path
+            .and_then(|path| self.rows.iter().position(|row| row.path == path))
+            .unwrap_or_else(|| self.cursor.min(self.rows.len().saturating_sub(1)));
     }
 
     pub fn move_up(&mut self) {
@@ -116,6 +161,21 @@ impl RollbackModal {
     /// How many untracked files the current selection would delete.
     pub fn untracked_in_selection(&self) -> usize {
         self.marked_paths().iter().filter(|(_, u)| *u).count()
+    }
+
+    /// How many selected rows will be removed rather than restored.
+    pub fn deletes_in_selection(&self) -> usize {
+        let idxs: Vec<usize> = if !self.marked.is_empty() {
+            self.marked.iter().copied().collect()
+        } else if self.rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.cursor.min(self.rows.len() - 1)]
+        };
+        idxs.into_iter()
+            .filter_map(|index| self.rows.get(index))
+            .filter(|row| row.deletes)
+            .count()
     }
 
     /// Build the cursor row's preview lines from the panel hunk cache. Untracked
@@ -199,9 +259,9 @@ impl RollbackModal {
         const COLS: usize = 76;
         let list_rows = self.rows.len().min(10);
         let preview_rows = preview.len().min(8);
-        // Surface the irreversible part: untracked files are *deleted*, not
-        // restorable from HEAD, so call out their count in the badge.
-        let deletes = self.untracked_in_selection();
+        // Surface the irreversible part: rows without a HEAD version are
+        // deleted, so call out their count in the badge.
+        let deletes = self.deletes_in_selection();
         let badge = if deletes > 0 {
             format!(" {} marked · {deletes} delete ", self.marked.len())
         } else {
@@ -231,7 +291,7 @@ impl RollbackModal {
         for (row, r) in self.rows.iter().enumerate().skip(offset).take(list_rows) {
             let checked = self.marked.contains(&row);
             let box_glyph = if checked { "☑ " } else { "☐ " };
-            let status_tok = if r.untracked {
+            let status_tok = if r.deletes {
                 Tok::Slot(S::Ghost2)
             } else {
                 Tok::Slot(S::Text)
@@ -242,7 +302,7 @@ impl RollbackModal {
                 seg(status_tok, format!("{:<2} ", r.status)),
                 seg(Tok::Slot(S::Text), r.path.clone()),
             ];
-            if r.untracked {
+            if r.deletes {
                 segs.push(seg(Tok::Slot(S::Ghost2), "  (delete)"));
             }
             let bg = if row == self.cursor {
@@ -296,6 +356,7 @@ mod tests {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(0),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }
     }
@@ -315,6 +376,38 @@ mod tests {
         assert_eq!(m.rows.len(), 3, "conflict row dropped");
         assert!(!m.rows[0].untracked);
         assert!(m.rows[2].untracked, "new.txt is untracked");
+        assert!(m.rows[2].deletes, "new.txt is deleted on discard");
+    }
+
+    #[test]
+    fn from_changes_warns_that_added_then_modified_files_will_be_deleted() {
+        let mut added_then_modified = change("new.rs", Stage::Unstaged);
+        added_then_modified.added_in_index = true;
+        let m = RollbackModal::from_changes(&[added_then_modified]);
+
+        assert!(!m.rows[0].untracked, "the file is now present in the index");
+        assert!(m.rows[0].deletes, "there is no HEAD version to restore");
+        assert_eq!(m.deletes_in_selection(), 1);
+    }
+
+    #[test]
+    fn refresh_changes_drops_rows_that_changed_stage_and_preserves_survivors() {
+        let mut m = modal();
+        m.select_all();
+        let current = [
+            change("a.rs", Stage::Staged),
+            change("b.rs", Stage::Staged),
+            change("new.txt", Stage::Staged),
+        ];
+
+        m.refresh_changes(&current);
+
+        assert_eq!(
+            m.rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+            vec!["b.rs"]
+        );
+        assert_eq!(m.marked, BTreeSet::from([0]));
+        assert_eq!(m.cursor, 0);
     }
 
     #[test]

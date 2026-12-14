@@ -281,6 +281,9 @@ TTL, which defaults to ten minutes.
 `rollback` restores a worktree to a prior snapshot when a run goes wrong
 — the undo for "the agent made a mess". It is palette-runnable and
 bindable like the sync actions.
+The confirmation window labels files with no `HEAD` version as `(delete)`,
+including a staged addition that was edited afterward. Rows whose stage or
+delete behavior changes while the window is open are removed before confirmation.
 If snapshot creation fails, thegn restores the index; if that restoration also
 fails, the error says the changes are staged. If moving a patch to the index
 stops on a conflict, the patch is kept and staged once you resolve and continue
