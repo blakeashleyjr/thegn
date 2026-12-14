@@ -33,6 +33,10 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::hydrate::RefreshKind;
 
+/// Ignore small wall-clock adjustments while rejecting timestamps left ahead
+/// by a corrected system clock.
+const MAX_FUTURE_FETCH_SKEW_SECS: i64 = 300;
+
 /// The `ui_state` scope every cached reading lives under, so the string has one
 /// home and the reader and the writer cannot drift. The key beside it is
 /// [`thegn_core::weather::cache_key`] — one row per (provider, location, units).
@@ -181,6 +185,9 @@ pub(crate) fn should_fetch(
     if !cfg.is_active() {
         return false;
     }
+    if cached_at.is_some_and(|at| at.saturating_sub(now) > MAX_FUTURE_FETCH_SKEW_SECS) {
+        return !offline;
+    }
     // A restart inside the interval costs zero requests. `refresh_secs` is
     // already floored at `MIN_REFRESH_SECS`, so a stray `0` cannot turn this
     // into "always fetch".
@@ -261,8 +268,11 @@ pub(crate) fn reload_needs_poll(
     new: &WeatherConfig,
     locale: Option<&str>,
 ) -> bool {
-    if !(old.is_active() && new.is_active()) {
+    if !new.is_active() {
         return false;
+    }
+    if !old.is_active() {
+        return true;
     }
     live_key(old, locale) != live_key(new, locale)
 }

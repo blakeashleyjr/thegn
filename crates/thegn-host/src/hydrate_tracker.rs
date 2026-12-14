@@ -1131,10 +1131,20 @@ pub(crate) fn populate_tracker(
     if let Ok(links) = db.issue_links_for_repo(repo_key, &cwd.to_string_lossy()) {
         panel.tracker_link_metadata = links;
     }
-    // Pure config check (no secrets, no network): is any issue account active
-    // (explicit `[[issue_accounts]]` or a synthesized legacy provider)? Lets the
-    // panel say "off" (unconfigured) vs "clear" (empty) honestly.
-    panel.issues_configured = !app_cfg.issues.active_accounts().is_empty();
+    // Config check (no secrets or network): honor this repo's overlay and
+    // provider contributions so the panel distinguishes "off" from "clear".
+    let issues_cfg = app_cfg.repo_issues(Some(std::path::Path::new(repo_key)));
+    panel.issues_configured = issues_configured(
+        &issues_cfg,
+        !crate::plugin_providers::issue_backends().is_empty(),
+    );
+}
+
+fn issues_configured(
+    issues_cfg: &thegn_core::config::IssuesConfig,
+    has_plugin_provider: bool,
+) -> bool {
+    has_plugin_provider || !issues_cfg.active_accounts().is_empty()
 }
 
 #[cfg(test)]
@@ -1142,11 +1152,39 @@ mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
         format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
-        overdue_notifications, partial_cache_entry, populate_tracker,
+        issues_configured, overdue_notifications, partial_cache_entry, populate_tracker,
         prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
         tracker_failures, tracker_load,
     };
     use super::{RefreshSite, RefreshSummary, should_fetch};
+
+    #[test]
+    fn repo_overlay_restricting_all_accounts_marks_issues_unconfigured() {
+        use thegn_core::store::CacheStore;
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n")
+            .unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut panel = crate::panel::PanelData::default();
+        let repo_key = repo.path().to_string_lossy().into_owned();
+        populate_tracker(
+            &db,
+            &repo_key,
+            repo.path(),
+            &crate::repo_issues::test_support::two_account_config(),
+            &mut panel,
+        );
+        assert!(!panel.issues_configured);
+    }
+
+    #[test]
+    fn plugin_only_issue_provider_marks_issues_configured() {
+        assert!(issues_configured(
+            &thegn_core::config::IssuesConfig::default(),
+            true
+        ));
+    }
 
     #[test]
     #[expect(
