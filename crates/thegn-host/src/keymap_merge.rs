@@ -251,6 +251,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn host_only_rows_include_all_default_chords() {
+        let bindings = collect(&Config::default());
+        let row = bindings
+            .iter()
+            .find(|binding| binding.id == "scroll-up")
+            .expect("scroll-up host binding listed");
+        assert_eq!(row.chords, vec!["Shift-PageUp", "PageUp"]);
+    }
+
     /// Chordless host specs are kept as palette-only rather than dropped.
     #[test]
     fn chordless_host_specs_survive_as_palette_only() {

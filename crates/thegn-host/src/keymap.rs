@@ -615,8 +615,12 @@ fn resolved_chord_for_mode_with_layers(
                     .and_then(|legacy| layer.normal.get(legacy))
             })
         {
-            chord = Some(override_chord.clone());
-            overridden = true;
+            if !override_chord.chars().any(char::is_control)
+                && parse_chord(override_chord).is_ok()
+            {
+                chord = Some(override_chord.clone());
+                overridden = true;
+            }
         }
         let mode_table = match mode {
             Mode::Normal => None,
@@ -629,8 +633,12 @@ fn resolved_chord_for_mode_with_layers(
                 .or_else(|| legacy_action_id(canonical).and_then(|legacy| t.get(legacy)))
                 .or_else(|| legacy_summon.as_deref().and_then(|legacy| t.get(legacy)))
         }) {
-            chord = Some(override_chord.clone());
-            overridden = true;
+            if !override_chord.chars().any(char::is_control)
+                && parse_chord(override_chord).is_ok()
+            {
+                chord = Some(override_chord.clone());
+                overridden = true;
+            }
         }
     }
     (chord.map(|c| c.replace(' ', "-")), overridden)
@@ -2918,6 +2926,41 @@ mod tests {
         assert_eq!(
             chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
             vec!["Alt-Left"]
+        );
+    }
+
+    #[test]
+    fn invalid_host_only_overrides_keep_the_last_valid_chord_or_defaults() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Ctrl bogus".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Shift-PageUp", "PageUp"]
+        );
+
+        let mut profile = thegn_core::config::KeybindConfig::default();
+        profile.insert("scroll-up".into(), "Alt p".into());
+        cfg.profiles.insert(
+            "mine".into(),
+            thegn_core::config::ProfileConfig {
+                keybinds: profile,
+                ..Default::default()
+            },
+        );
+        cfg.profile = "mine".into();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
+        );
+
+        cfg.keybinds
+            .insert("scroll-up".into(), "\u{1b}[31m".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
         );
     }
 
