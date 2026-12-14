@@ -298,12 +298,57 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
         b'\'' => return None,
         _ => {
-            let character = std::str::from_utf8(&bytes[index..]).ok()?.chars().next()?;
-            index += character.len_utf8();
+            // Decode just the one char: validating `bytes[index..]` would
+            // rescan the rest of the file at every quote.
+            let tail = &bytes[index..bytes.len().min(index + 4)];
+            let valid = match std::str::from_utf8(tail) {
+                Ok(text) => text,
+                Err(error) => std::str::from_utf8(&tail[..error.valid_up_to()]).ok()?,
+            };
+            index += valid.chars().next()?.len_utf8();
         }
     }
 
     (bytes.get(index) == Some(&b'\'')).then_some(index + 1)
+}
+
+/// Replace the text of every string, byte-string, raw-string and char literal
+/// with spaces, keeping line breaks so byte offsets and line numbers match the
+/// input. `code` is expected to have passed through [`code_only`]; predicates
+/// that look for code shapes run on this so literal text cannot match them.
+pub(crate) fn blank_literals(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let end = raw_string_end(bytes, index)
+            .or_else(|| char_literal_end(bytes, index))
+            .or_else(|| {
+                (bytes[index] == b'b')
+                    .then(|| char_literal_end(bytes, index + 1))
+                    .flatten()
+            })
+            .or_else(|| match (bytes[index], bytes.get(index + 1)) {
+                (b'"', _) => Some(quoted_string_end(bytes, index)),
+                (b'b', Some(b'"')) => Some(quoted_string_end(bytes, index + 1)),
+                _ => None,
+            });
+        match end {
+            Some(end) => {
+                let end = end.min(bytes.len());
+                output.extend(bytes[index..end].iter().map(|&byte| match byte {
+                    b'\n' | b'\r' => byte,
+                    _ => b' ',
+                }));
+                index = end;
+            }
+            None => {
+                output.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(output).expect("blanking whole literals keeps UTF-8 boundaries")
 }
 
 /// Strip comments while respecting ordinary, escaped, byte, and raw strings.
@@ -880,6 +925,35 @@ let newline = '\n'; let unicode = '\u{1f600}'; let byte_quote = b'"';
         );
         assert_eq!(code_only(source), expected);
         assert!(!has_platform_cfg(source));
+    }
+
+    #[test]
+    fn char_literal_end_decodes_only_the_literal_char() {
+        // The scan must look at the one char inside the quotes, not validate
+        // the remainder of the file (quadratic over lifetime-heavy sources).
+        // Trailing bytes that are not UTF-8 prove only the literal is read.
+        assert_eq!(char_literal_end(b"'a'\xff\xfe", 0), Some(3));
+        assert_eq!(char_literal_end("'\u{e9}'".as_bytes(), 0), Some(4));
+        let mut emoji = "'\u{1f600}'".as_bytes().to_vec();
+        emoji.push(0xff);
+        assert_eq!(char_literal_end(&emoji, 0), Some(6));
+        assert_eq!(char_literal_end(b"'\xc3", 0), None);
+        assert_eq!(char_literal_end(b"'\xff'", 0), None);
+        assert_eq!(char_literal_end(b"'static str", 0), None);
+        assert_eq!(char_literal_end(b"'a", 0), None);
+    }
+
+    #[test]
+    fn literal_text_is_blanked_without_moving_offsets() {
+        let source =
+            "let s = \"thread::spawn(\u{e9}\"; let r = r#\"x\ny\"#; let c = '\"'; b'x'; &'a str";
+        let blanked = blank_literals(source);
+        assert_eq!(blanked.len(), source.len());
+        assert!(!blanked.contains("thread::spawn"));
+        assert!(!blanked.contains('"'));
+        assert!(blanked.contains("let r ="));
+        assert!(blanked.contains("&'a str"));
+        assert_eq!(blanked.matches('\n').count(), 1);
     }
 
     #[test]

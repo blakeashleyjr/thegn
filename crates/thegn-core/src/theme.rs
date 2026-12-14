@@ -962,9 +962,11 @@ pub fn resolve_agent_glyph_style(
 /// A handful of tools carry a compact symbol mark under [`AgentGlyphStyle::Symbol`];
 /// every mark has a universal letter form under [`AgentGlyphStyle::Letter`] so it
 /// never degrades to a missing-glyph box. Unknown names fall back to their first
-/// letter, uppercased.
+/// letter, uppercased; a name whose first char is a control char or is not
+/// exactly one cell wide falls back to the empty-name glyph.
 pub fn agent_glyph(name: &str, style: AgentGlyphStyle) -> String {
     let symbol = matches!(style, AgentGlyphStyle::Symbol);
+    let fallback = || String::from(if symbol { "•" } else { "?" });
     match name.to_ascii_lowercase().as_str() {
         "claude" => "C".into(),
         "codex" => "Cx".into(),
@@ -978,8 +980,9 @@ pub fn agent_glyph(name: &str, style: AgentGlyphStyle) -> String {
         other => other
             .chars()
             .next()
+            .filter(|c| !c.is_control() && unicode_width::UnicodeWidthChar::width(*c) == Some(1))
             .map(|c| c.to_ascii_uppercase().to_string())
-            .unwrap_or_else(|| (if symbol { "•" } else { "?" }).into()),
+            .unwrap_or_else(fallback),
     }
 }
 
@@ -1430,6 +1433,23 @@ mod tests {
         assert_eq!(agent_glyph("", Symbol), "•");
         // Named letter-only tools are identical in both styles.
         assert_eq!(agent_glyph("claude", Symbol), "C");
+    }
+
+    #[test]
+    fn agent_glyph_unknown_name_never_emits_a_control_or_zero_width_lead() {
+        use AgentGlyphStyle::{Letter, Symbol};
+        for (name, letter, symbol) in [
+            ("\u{1b}[31mevil", "?", "•"),
+            ("\u{7f}agent", "?", "•"),
+            ("\u{200b}agent", "?", "•"),
+            ("\u{301}agent", "?", "•"),
+            ("\u{4e00}agent", "?", "•"),
+            ("goose", "G", "G"),
+            ("\u{e9}clair", "\u{e9}", "\u{e9}"),
+        ] {
+            assert_eq!(agent_glyph(name, Letter), letter, "{name:?}");
+            assert_eq!(agent_glyph(name, Symbol), symbol, "{name:?}");
+        }
     }
 
     #[test]
