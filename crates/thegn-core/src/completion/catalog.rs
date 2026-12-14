@@ -1230,6 +1230,60 @@ pub const CATALOG: &[Slot] = &[
         "id",
         SourceKind::Reserved(Reserved::WorkerRow),
     ),
+    slot("release cut", "bump", SourceKind::Structural),
+    slot(
+        "release cut",
+        "from",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release cut",
+        "merges",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release cut",
+        "branch",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release cut",
+        "date",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("release cut", "notes", SourceKind::Structural),
+    slot("release train", "bump", SourceKind::Structural),
+    slot(
+        "release train",
+        "resume",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "release train",
+        "from",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release train",
+        "merges",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot("release train", "notes", SourceKind::Structural),
+    slot(
+        "release train",
+        "date",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "release train",
+        "tag_pattern",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "release status",
+        "tag",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
 ];
 
 /// The row for `(command_path, arg_id)`, if any.

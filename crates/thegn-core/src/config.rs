@@ -4004,6 +4004,47 @@ pub struct UpdateConfig {
     pub check: Option<bool>,
 }
 
+/// `[release]` — defaults for the resumable release train. Publication stays
+/// opt-in; the local cut stages can run without a configured publisher.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ReleaseConfig {
+    /// Repository path used by release automation; empty uses the current Git repository.
+    pub repo: String,
+    /// Workflow name used by remote release automation.
+    pub workflow: String,
+    /// Homebrew tap repository used by the later tap stage.
+    pub tap_repo: String,
+    /// Named build host for the operator gate.
+    pub gate: String,
+    /// Ordered stage names requested from the configured gate.
+    pub gate_command: Vec<String>,
+    /// Optional Git hooks directory for release pushes.
+    pub push_hooks_path: String,
+    /// Regular expression accepted for release tags.
+    pub tag_pattern: String,
+    /// Approval environment used by build admission.
+    pub admission_environment: String,
+    /// Whether publication stages are enabled by default.
+    pub publish: bool,
+}
+
+impl Default for ReleaseConfig {
+    fn default() -> Self {
+        Self {
+            repo: String::new(),
+            workflow: "release.yml".into(),
+            tap_repo: String::new(),
+            gate: "mac".into(),
+            gate_command: Vec::new(),
+            push_hooks_path: String::new(),
+            tag_pattern: crate::release_train::DEFAULT_TAG_PATTERN.into(),
+            admission_environment: "release-admission".into(),
+            publish: false,
+        }
+    }
+}
+
 impl UpdateConfig {
     /// Whether the release check runs on this channel.
     pub fn check_enabled(&self, dev_channel: bool) -> bool {
@@ -5728,6 +5769,8 @@ pub struct Config {
     pub diagnostics: DiagnosticsConfig,
     /// `[update]` release availability checks.
     pub update: UpdateConfig,
+    /// `[release]` defaults for the resumable release train.
+    pub release: ReleaseConfig,
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
     /// `[client]` — client identity, consent and surface placement policy.
@@ -5990,6 +6033,7 @@ impl Default for Config {
             log: LogConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
             update: UpdateConfig::default(),
+            release: ReleaseConfig::default(),
             database: DatabaseConfig::default(),
             client: ClientConfig::default(),
             sandbox: SandboxConfig::default(),
@@ -6139,6 +6183,7 @@ pub struct ConfigOverlay {
     pub diagnostics_crash_retention: Option<usize>,
     pub diagnostics_ring_size: Option<usize>,
     pub update_check: Option<bool>,
+    pub release_publish: Option<bool>,
     pub database_migration_authority: Option<MigrationAuthority>,
     pub database_migration_executable: Option<String>,
     pub serve_browser_bundle_dir: Option<String>,
@@ -6251,6 +6296,7 @@ impl ConfigOverlay {
         if let Some(v) = self.update_check {
             base.update.check = Some(v);
         }
+        set!(base.release.publish, self.release_publish);
         set!(
             base.database.migration_authority,
             self.database_migration_authority
@@ -6543,6 +6589,10 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     // [update] — explicit opt-out for the release availability request.
     if let Some(v) = env.get("THEGN_UPDATE_CHECK") {
         o.update_check = parse_bool(&v, "THEGN_UPDATE_CHECK");
+    }
+
+    if let Some(v) = env.get("THEGN_RELEASE_PUBLISH") {
+        o.release_publish = parse_bool(&v, "THEGN_RELEASE_PUBLISH");
     }
 
     // [database] — startup-only schema ownership. The executable pin is an
@@ -8450,6 +8500,56 @@ mod usage_default_tests {
             round_trip.usage.hidden,
             vec!["Test".to_string(), "/tmp/claude".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod release_config_tests {
+    use super::*;
+
+    #[test]
+    fn release_config_defaults_and_explicit_values_are_loaded() {
+        let defaults: Config = toml::from_str("[update]\ncheck = false\n")
+            .expect("config without a release table parses");
+        assert_eq!(defaults.release.workflow, "release.yml");
+        assert_eq!(defaults.release.gate, "mac");
+        assert_eq!(defaults.release.admission_environment, "release-admission");
+        assert!(!defaults.release.publish);
+
+        let configured: Config = toml::from_str(
+            r#"[release]
+repo = "/tmp/repo"
+workflow = "ship.yml"
+tap_repo = "owner/homebrew-tap"
+gate = "build-host-1"
+gate_command = ["quick", "test"]
+push_hooks_path = "/hooks"
+tag_pattern = "^vcustom$"
+admission_environment = "approval"
+publish = true
+"#,
+        )
+        .expect("explicit release values parse");
+        assert_eq!(configured.release.repo, "/tmp/repo");
+        assert_eq!(configured.release.workflow, "ship.yml");
+        assert_eq!(configured.release.tap_repo, "owner/homebrew-tap");
+        assert_eq!(configured.release.gate, "build-host-1");
+        assert_eq!(configured.release.gate_command, ["quick", "test"]);
+        assert_eq!(configured.release.push_hooks_path, "/hooks");
+        assert_eq!(configured.release.tag_pattern, "^vcustom$");
+        assert_eq!(configured.release.admission_environment, "approval");
+        assert!(configured.release.publish);
+    }
+
+    #[test]
+    fn release_publish_environment_overlay_is_applied() {
+        let env = MapEnv(std::collections::BTreeMap::from([(
+            "THEGN_RELEASE_PUBLISH".to_string(),
+            "true".to_string(),
+        )]));
+        let mut config = Config::default();
+        env_overlay(&env).apply(&mut config);
+        assert!(config.release.publish);
     }
 }
 

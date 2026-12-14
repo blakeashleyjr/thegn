@@ -837,6 +837,18 @@
       "summary": "Nine experimental programme release-channel features; stubs landed in W0, each filled by its owning item."
     },
     {
+      "change": "add-release-train",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2968",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "S1 records pinned cut, bump and changelog candidate stages, resumes from saved inputs, and exposes CLI status; the train stops at gate with target and remote untouched. Shared control/MCP status and later gate, land, push, tag, publish and tap stages remain pending."
+    },
+    {
       "change": "add-remote-provision-hooks",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",

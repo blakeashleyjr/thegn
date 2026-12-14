@@ -149,3 +149,33 @@ commit, tag or push; review the diff and commit it yourself.
   partial bump.
 
 Running it twice refuses: the changelog already has the new version's heading.
+
+## The release train
+
+`thegn release cut --bump alpha [--from main] [--merge REF]... [--notes FILE]`
+builds the integration branch (`tg/release-<version>` unless `--branch`) from
+`--from`, merges each `--merge` line in order, applies the same rewrites as
+`release prepare`, splices `--notes` into the new changelog section when it has
+no entries, and commits `chore(release): <version>`. It never tags or pushes
+and does not create train state, so it cannot be resumed with `--resume`. A
+merge conflict aborts the merge and removes the half-cut branch.
+
+`thegn release train --bump alpha [--from main] [--merge REF]... [--notes FILE]
+[--dry-run]` records and runs the local cut, bump and changelog candidate
+stages, then stops at gate. Progress and pinned source/merge commits, date,
+notes and repository identity are saved per tag. `thegn release train --resume
+[TAG]` reopens that plan and refuses if invoked from another repository. The
+first unavailable stage is shown as the next action; this slice leaves the
+target branch and remote untouched.
+
+- The candidate records its exact base, merge commits, Git tree, branch commit
+  and changelog result before reporting the gate boundary.
+- `--dry-run` lists the planned or saved stages without writing repository,
+  release-state or CLI startup files. Dry-run resume reads existing state.
+- `[release]` sets workflow, gate, tag pattern and related release defaults;
+  `publish` defaults to `false`.
+
+`thegn release status [TAG] [--json]` reads saved state and prints the last
+finished stage and next action (the newest train if no tag is supplied). JSON
+uses the stable stage projection. The shared read-only `release.status`
+control and MCP surfaces will be delivered in a later slice.

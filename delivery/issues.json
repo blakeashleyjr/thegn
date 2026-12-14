@@ -1547,6 +1547,13 @@
       ]
     },
     {
+      "issue": "THE-2968",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "add-release-train"
+      ]
+    },
+    {
       "issue": "THE-2970",
       "project": "Agent & Workflow Platform",
       "changes": [
