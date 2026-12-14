@@ -57,6 +57,33 @@ async fn fake_caps_and_billing_are_configurable_and_dev_only() {
 }
 
 #[tokio::test]
+async fn fake_provider_raises_budget_for_a_worker_paused_at_its_limit() {
+    let fake = FakeWorkerProvider::new();
+    let rt = runtime(&fake);
+    let mut request = spec();
+    request.budget_usd = Some(5.0);
+    let id = rt
+        .spawn("build-host-1", request, "wt/budget", "abc", "worker:budget")
+        .await
+        .unwrap();
+    let row = rt.ledger().get(&id).await.unwrap().unwrap();
+    let reference = row.provider_ref.unwrap();
+    rt.ledger()
+        .apply_state(
+            &id,
+            WorkerState::Running,
+            false,
+            None,
+            Some("budget_exceeded: The worker request exceeds its configured budget."),
+        )
+        .await
+        .unwrap();
+    rt.raise_budget(&id, 10.0).await.unwrap();
+    assert_eq!(fake.budget_of(&reference), Some(10.0));
+    assert_eq!(rt.ledger().get(&id).await.unwrap().unwrap().note, None);
+}
+
+#[tokio::test]
 async fn provider_failure_diagnostics_and_ledger_note_are_redacted() {
     let fake = FakeWorkerProvider::new();
     fake.fail_next("spawn", ProviderError::Failed("sentinel-secret".into()));
@@ -427,7 +454,7 @@ async fn dedupe_property_holds_for_random_overlapping_replays() {
                 kind: if n % 7 == 3 {
                     EventKind::ApprovalRequested {
                         request_id: format!("a{n}"),
-                        summary: String::new(),
+                        command: String::new(),
                     }
                 } else {
                     EventKind::Output(format!("line {n}"))

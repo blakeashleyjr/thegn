@@ -183,9 +183,13 @@
         {
           "issue": "THE-2877",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2880",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free worker contract, routing and placement with THE-2876 security boundaries; THE-2877 adds the runtime ledger, event log, roster, production driver and startup reattach. Production recovery and event-retention acceptance remains open."
+      "summary": "Worker contract and runtime ledger, event log, roster and driver are specified; THE-2880 adds bounded/redacted UI building blocks, exact approval commands and provider budget raises. Live sidebar/fleet/inbox/keymap wiring, durable display metadata and end-to-end host snapshots remain open."
     },
     {
       "change": "add-command-authority",

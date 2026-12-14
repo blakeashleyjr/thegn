@@ -6,28 +6,49 @@ use unicode_width::UnicodeWidthStr;
 
 /// Display width of `text` in terminal cells.
 pub(crate) fn width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
+    UnicodeWidthStr::width(display_text(text).as_str())
 }
 
-/// Truncate `text` to at most `max` cells, ending in `…` when cut.
+/// Escape terminal controls before a provider value is measured or painted.
+/// Visible escapes keep tabs and line breaks understandable without letting
+/// untrusted text move the cursor or alter the pane layout.
+pub(crate) fn display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Truncate `text` to at most `max` cells, ending in the active ellipsis when cut.
 pub(crate) fn truncate(text: &str, max: usize) -> String {
-    if width(text) <= max {
-        return text.to_string();
+    let text = display_text(text);
+    if UnicodeWidthStr::width(text.as_str()) <= max {
+        return text;
     }
     if max == 0 {
         return String::new();
     }
     let mut out = String::new();
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let ellipsis_width = UnicodeWidthStr::width(ellipsis);
+    if max < ellipsis_width {
+        return ellipsis.chars().take(max).collect();
+    }
     let mut used = 0;
     for ch in text.chars() {
         let w = ch.width().unwrap_or(0);
-        if used + w > max - 1 {
+        if used + w > max.saturating_sub(ellipsis_width) {
             break;
         }
         out.push(ch);
         used += w;
     }
-    out.push('…');
+    out.push_str(ellipsis);
     out
 }
 
@@ -42,30 +63,30 @@ pub(crate) fn fit(text: &str, cols: usize) -> String {
 /// `left` and `right` on one row of exactly `cols` cells. The right part wins
 /// when space is short; the left part is truncated first.
 pub(crate) fn spread(left: &str, right: &str, cols: usize) -> String {
-    let right_w = width(right);
+    let left = display_text(left);
+    let right = display_text(right);
+    let right_w = UnicodeWidthStr::width(right.as_str());
     if right_w + 1 > cols {
-        return fit(right, cols);
+        return fit(&right, cols);
     }
-    let left = truncate(left, cols - right_w - 1);
+    let left = truncate(&left, cols - right_w - 1);
     let gap = cols - width(&left) - right_w;
     let mut out = left;
     out.extend(std::iter::repeat_n(' ', gap));
-    out.push_str(right);
+    out.push_str(&right);
     out
 }
 
-/// Hard-wrap one logical line into rows of at most `cols` cells. Control
-/// characters are dropped so provider text cannot move the cursor.
+/// Hard-wrap one logical line into rows of at most `cols` cells. Controls are
+/// escaped so provider text cannot move the cursor.
 pub(crate) fn wrap(text: &str, cols: usize) -> Vec<String> {
     let cols = cols.max(1);
     let mut rows = Vec::new();
     let mut cur = String::new();
     let mut used = 0;
-    for ch in text.chars() {
-        let ch = if ch == '\t' { ' ' } else { ch };
-        if ch.is_control() {
-            continue;
-        }
+    for ch in display_text(text).chars() {
+        let w = ch.width().unwrap_or(0);
+        let ch = if w > cols { '?' } else { ch };
         let w = ch.width().unwrap_or(0);
         if used + w > cols {
             rows.push(std::mem::take(&mut cur));
@@ -76,6 +97,34 @@ pub(crate) fn wrap(text: &str, cols: usize) -> Vec<String> {
     }
     rows.push(cur);
     rows
+}
+
+/// Wrap a line while retaining only its newest `limit` visual rows.
+pub(crate) fn wrap_tail(text: &str, cols: usize, limit: usize) -> Vec<String> {
+    let cols = cols.max(1);
+    let limit = limit.max(1);
+    let mut rows = std::collections::VecDeque::with_capacity(limit.min(32));
+    let mut cur = String::new();
+    let mut used = 0;
+    for ch in display_text(text).chars() {
+        let width = ch.width().unwrap_or(0);
+        let ch = if width > cols { '?' } else { ch };
+        let width = ch.width().unwrap_or(0);
+        if used + width > cols {
+            if rows.len() == limit {
+                drop(rows.pop_front());
+            }
+            rows.push_back(std::mem::take(&mut cur));
+            used = 0;
+        }
+        cur.push(ch);
+        used += width;
+    }
+    if rows.len() == limit {
+        drop(rows.pop_front());
+    }
+    rows.push_back(cur);
+    rows.into_iter().collect()
 }
 
 /// Format a dollar amount for a row.

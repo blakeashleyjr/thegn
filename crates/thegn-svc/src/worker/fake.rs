@@ -29,12 +29,14 @@ pub fn all_caps() -> WorkerCaps {
         .union(WorkerCaps::APPROVE)
         .union(WorkerCaps::INVENTORY)
         .union(WorkerCaps::ARCHIVE)
+        .union(WorkerCaps::RAISE_BUDGET)
 }
 
 struct FakeWorker {
     token: Option<String>,
     state: WorkerState,
     cost: f64,
+    budget_usd: Option<f64>,
     log: Vec<ProviderEvent>,
     pending: VecDeque<EventKind>,
     archived: bool,
@@ -148,6 +150,10 @@ impl FakeWorkerProvider {
         self.lock().workers.len()
     }
 
+    pub fn budget_of(&self, worker: &str) -> Option<f64> {
+        self.lock().workers.get(worker).and_then(|w| w.budget_usd)
+    }
+
     fn take_failure(inner: &mut Inner, which: &'static str) -> Option<ProviderError> {
         let at = inner.failures.iter().position(|(v, _)| *v == which)?;
         inner.failures.remove(at).map(|(_, e)| e)
@@ -179,7 +185,7 @@ impl FakeWorkerProvider {
         Self::push_event(&mut inner, worker, kind);
     }
 
-    fn create(inner: &mut Inner, token: Option<String>) -> String {
+    fn create(inner: &mut Inner, token: Option<String>, budget_usd: Option<f64>) -> String {
         let reference = format!("fake-{:04}", inner.next_ref);
         inner.next_ref += 1;
         let pending = inner.timeline.iter().cloned().collect();
@@ -189,6 +195,7 @@ impl FakeWorkerProvider {
                 token,
                 state: WorkerState::Queued,
                 cost: 0.0,
+                budget_usd,
                 log: Vec::new(),
                 pending,
                 archived: false,
@@ -236,11 +243,19 @@ impl WorkerProvider for FakeWorkerProvider {
         }
         if let Some(created) = inner.lose_next_spawn.take() {
             if created {
-                Self::create(&mut inner, Some(request.worker_id.clone()));
+                Self::create(
+                    &mut inner,
+                    Some(request.worker_id.clone()),
+                    request.spec.budget_usd,
+                );
             }
             return ready(Err(ProviderError::Transient("connection reset".into())));
         }
-        let reference = Self::create(&mut inner, Some(request.worker_id.clone()));
+        let reference = Self::create(
+            &mut inner,
+            Some(request.worker_id.clone()),
+            request.spec.budget_usd,
+        );
         ready(Ok(ProviderRef(reference)))
     }
 
@@ -390,6 +405,23 @@ impl WorkerProvider for FakeWorkerProvider {
         }))
     }
 
+    fn raise_budget<'a>(&'a self, worker: &'a ProviderRef, budget_usd: f64) -> PFuture<'a, ()> {
+        let mut inner = self.lock();
+        if let Some(error) = Self::take_failure(&mut inner, verb::RAISE_BUDGET) {
+            return ready(Err(error));
+        }
+        let Some(w) = inner.workers.get_mut(&worker.0) else {
+            return ready(Err(ProviderError::NotFound));
+        };
+        if w.budget_usd.is_some_and(|current| budget_usd <= current) {
+            return ready(Err(ProviderError::Refused(
+                "raised budget must exceed the current budget".into(),
+            )));
+        }
+        w.budget_usd = Some(budget_usd);
+        ready(Ok(()))
+    }
+
     fn inventory(&self) -> PFuture<'_, Inventory> {
         let mut inner = self.lock();
         if let Some(error) = Self::take_failure(&mut inner, verb::INVENTORY) {
@@ -431,7 +463,7 @@ impl Subject for FakeWorkerProvider {
 
     fn plant_unrecorded(&self) -> ProviderRef {
         let mut inner = self.lock();
-        ProviderRef(Self::create(&mut inner, None))
+        ProviderRef(Self::create(&mut inner, None, None))
     }
 
     fn lose_next_spawn_response(&self, created: bool) {
@@ -447,7 +479,7 @@ impl Subject for FakeWorkerProvider {
             &worker.0,
             EventKind::ApprovalRequested {
                 request_id: request_id.into(),
-                summary: "run a command".into(),
+                command: "run a command".into(),
             },
         );
     }

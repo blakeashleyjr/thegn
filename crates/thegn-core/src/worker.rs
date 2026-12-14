@@ -28,6 +28,8 @@ impl WorkerCaps {
     pub const ARCHIVE: Self = Self(1 << 11);
     /// Provider can enforce a worker network egress policy.
     pub const EGRESS_CONTROL: Self = Self(1 << 12);
+    /// Provider can raise the spend limit on a live worker.
+    pub const RAISE_BUDGET: Self = Self(1 << 13);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

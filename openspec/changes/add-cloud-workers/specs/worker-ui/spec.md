@@ -40,8 +40,9 @@ The input line SHALL send a message only when the provider advertises
 `SEND_MESSAGE` and the worker is live; Esc SHALL interrupt only when the
 provider advertises `INTERRUPT`. A disabled verb SHALL show why. Rows SHALL
 offer collect, cancel, raise budget and, when the provider has a web URL,
-open on provider. Approval requests SHALL appear as inbox items with the exact
-requested command, and Allow and Deny SHALL both resolve through
+open on provider. Approval requests SHALL appear as inbox items with the
+canonical requested command, preserved apart from secret redaction. Ambiguous
+control characters SHALL be visibly escaped. Allow and Deny SHALL both resolve through
 `workers.approve`.
 
 #### Scenario: The provider cannot accept messages

@@ -55,6 +55,7 @@ pub mod verb {
     pub const COLLECT: &str = "collect";
     pub const INVENTORY: &str = "inventory";
     pub const ARCHIVE: &str = "archive";
+    pub const RAISE_BUDGET: &str = "raise_budget";
 }
 
 /// What a provider call can fail with. Only [`Transient`](Self::Transient) and
@@ -217,6 +218,9 @@ pub trait WorkerProvider: Send + Sync {
     fn collect<'a>(&'a self, _worker: &'a ProviderRef) -> PFuture<'a, CollectResult> {
         Box::pin(async { Err(ProviderError::Unsupported(verb::COLLECT)) })
     }
+    fn raise_budget<'a>(&'a self, _worker: &'a ProviderRef, _budget_usd: f64) -> PFuture<'a, ()> {
+        Box::pin(async { Err(ProviderError::Unsupported(verb::RAISE_BUDGET)) })
+    }
     fn inventory(&self) -> PFuture<'_, Inventory> {
         Box::pin(async { Err(ProviderError::Unsupported(verb::INVENTORY)) })
     }
@@ -234,6 +238,8 @@ pub enum WorkerOpError {
     Unrecorded(String),
     /// A completed worker must be collected before it is archived.
     CollectFirst(String),
+    /// The selected approval request is no longer open for this worker.
+    ApprovalNotPending { worker: String, request_id: String },
     /// The worker is not in a state this verb accepts.
     WrongState {
         id: String,
@@ -252,6 +258,9 @@ impl std::fmt::Display for WorkerOpError {
             Self::Unsupported(v) => write!(f, "worker provider does not support `{v}`"),
             Self::Unrecorded(id) => write!(f, "{id} is not in the worker ledger; refusing"),
             Self::CollectFirst(id) => write!(f, "worker {id} must be collected before archive"),
+            Self::ApprovalNotPending { worker, request_id } => {
+                write!(f, "approval {request_id} is not pending for worker {worker}")
+            }
             Self::WrongState { id, state, verb } => {
                 write!(f, "worker {id} is {}; cannot {verb}", state.as_str())
             }
@@ -270,7 +279,9 @@ impl WorkerOpError {
         match self {
             Self::Unsupported(_) => E::UnsupportedCapability.code(),
             Self::Unrecorded(_) | Self::NoProviderRef(_) => E::InvalidRequest.code(),
-            Self::CollectFirst(_) | Self::WrongState { .. } => E::InvalidTransition.code(),
+            Self::CollectFirst(_) | Self::ApprovalNotPending { .. } | Self::WrongState { .. } => {
+                E::InvalidTransition.code()
+            }
             Self::Provider(error) => error.stable_code(),
             Self::Ledger(_) => E::Failed.code(),
         }
@@ -281,7 +292,9 @@ impl WorkerOpError {
         match self {
             Self::Unsupported(_) => E::UnsupportedCapability.message(),
             Self::Unrecorded(_) | Self::NoProviderRef(_) => E::InvalidRequest.message(),
-            Self::CollectFirst(_) | Self::WrongState { .. } => E::InvalidTransition.message(),
+            Self::CollectFirst(_) | Self::ApprovalNotPending { .. } | Self::WrongState { .. } => {
+                E::InvalidTransition.message()
+            }
             Self::Provider(error) => error.safe_summary(),
             Self::Ledger(_) => E::Failed.message(),
         }
@@ -601,6 +614,36 @@ impl WorkerRuntime {
         Ok(self.provider.interrupt(&reference).await?)
     }
 
+    /// Raise a live worker's provider-side spend limit.
+    pub async fn raise_budget(&self, id: &str, budget_usd: f64) -> Result<(), WorkerOpError> {
+        self.require(WorkerCaps::RAISE_BUDGET, verb::RAISE_BUDGET)?;
+        if !budget_usd.is_finite() || budget_usd <= 0.0 {
+            return Err(WorkerOpError::Provider(ProviderError::Refused(
+                "worker budget must be finite and positive".into(),
+            )));
+        }
+        let (row, reference) = self.recorded_ref(id).await?;
+        let paused_at_budget = row
+            .note
+            .as_deref()
+            .and_then(|note| note.split_once(':'))
+            .is_some_and(|(code, _)| {
+                code.trim() == thegn_core::worker::WorkerError::BudgetExceeded.code()
+            });
+        if row.state.is_terminal() {
+            return Err(WorkerOpError::WrongState {
+                id: id.to_string(),
+                state: row.state,
+                verb: verb::RAISE_BUDGET,
+            });
+        }
+        self.provider.raise_budget(&reference, budget_usd).await?;
+        if paused_at_budget {
+            self.ledger.clear_note(id).await?;
+        }
+        Ok(())
+    }
+
     pub async fn approve(
         &self,
         id: &str,
@@ -609,6 +652,18 @@ impl WorkerRuntime {
     ) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::APPROVE, verb::APPROVE)?;
         let (_, reference) = self.recorded_ref(id).await?;
+        if !self
+            .ledger
+            .open_approvals(id)
+            .await?
+            .iter()
+            .any(|(pending_id, _)| pending_id == request_id)
+        {
+            return Err(WorkerOpError::ApprovalNotPending {
+                worker: id.to_string(),
+                request_id: request_id.to_string(),
+            });
+        }
         Ok(self.provider.approve(&reference, request_id, allow).await?)
     }
 

@@ -80,8 +80,8 @@ impl WorkerRowView {
         };
         Self {
             id: row.id.clone(),
-            provider: row.provider.clone(),
-            model: extras.model,
+            provider: text::redact(&row.provider),
+            model: extras.model.as_deref().map(text::redact),
             chip: facts.chip(),
             spend_usd: row.cost_usd,
             budget_usd: extras.budget_usd,
@@ -122,14 +122,33 @@ impl WorkerRowView {
     /// One fleet-view row of exactly `cols` cells, in the fleet column order:
     /// id, provider, model, state, spend, result.
     pub(crate) fn fleet_line(&self, cols: usize) -> String {
+        let badge = self.badge.map_or("", ResultBadge::label);
+        let badge_width = text::width(badge);
+        let fixed = FLEET_STATE + FLEET_SPEND + badge_width + 5;
+        let mut id_width = FLEET_ID;
+        let mut provider_width = FLEET_PROVIDER;
+        let mut model_width = FLEET_MODEL;
+        let mut excess = id_width + provider_width + model_width + fixed;
+        while excess > cols && model_width > 8 {
+            model_width -= 1;
+            excess -= 1;
+        }
+        while excess > cols && provider_width > 8 {
+            provider_width -= 1;
+            excess -= 1;
+        }
+        while excess > cols && id_width > 6 {
+            id_width -= 1;
+            excess -= 1;
+        }
         let row = format!(
             "{} {} {} {} {} {}",
-            text::fit(&self.id, FLEET_ID),
-            text::fit(&self.provider, FLEET_PROVIDER),
-            text::fit(self.model.as_deref().unwrap_or("-"), FLEET_MODEL),
+            text::fit(&self.id, id_width),
+            text::fit(&self.provider, provider_width),
+            text::fit(self.model.as_deref().unwrap_or("-"), model_width),
             text::fit(self.chip.label(), FLEET_STATE),
             text::fit(&self.spend(), FLEET_SPEND),
-            self.badge.map_or("", ResultBadge::label),
+            badge,
         );
         text::fit(row.trim_end(), cols)
     }

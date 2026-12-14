@@ -60,7 +60,8 @@ impl WorkerVerb {
             Self::Approve => Some(WorkerCaps::APPROVE),
             Self::Collect => Some(WorkerCaps::RESULTS),
             Self::Cancel => Some(WorkerCaps::CANCEL),
-            Self::RaiseBudget | Self::OpenOnProvider => None,
+            Self::RaiseBudget => Some(WorkerCaps::RAISE_BUDGET),
+            Self::OpenOnProvider => None,
         }
     }
 }
@@ -90,6 +91,7 @@ pub(crate) fn availability(verb: WorkerVerb, row: &WorkerRowView) -> Availabilit
             WorkerVerb::Interrupt => "provider cannot interrupt a worker",
             WorkerVerb::Approve => "provider has no approvals",
             WorkerVerb::Collect => "provider returns no results",
+            WorkerVerb::RaiseBudget => "provider cannot raise a worker budget",
             _ => "provider cannot cancel a worker",
         });
     }

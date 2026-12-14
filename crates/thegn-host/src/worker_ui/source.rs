@@ -22,7 +22,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// Rows fetched per read; a full batch is followed by another read at once.
-pub(crate) const BATCH: usize = 200;
+pub(crate) const BATCH: usize = 16;
+/// Bound queued event batches while allowing a small amount of read-ahead.
+pub(crate) const CHANNEL_CAPACITY: usize = 2;
 
 /// Where a worker pane's events come from.
 pub(crate) trait WorkerEventSource: Send + Sync {
@@ -70,26 +72,43 @@ pub(crate) fn spawn_relay(
     worker: String,
     after_seq: i64,
     config: RelayConfig,
-    tx: mpsc::UnboundedSender<WorkerPaneEvent>,
+    tx: mpsc::Sender<WorkerPaneEvent>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut cursor = after_seq;
         loop {
-            let full = match source.events_after(&worker, cursor, BATCH).await {
+            let read = tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tx.closed() => return,
+                read = source.events_after(&worker, cursor, BATCH) => read,
+            };
+            let full = match read {
                 Ok(rows) => {
                     let full = rows.len() >= BATCH;
                     if let Some(last) = rows.last() {
                         cursor = cursor.max(last.seq);
-                        if tx.send(WorkerPaneEvent::Events(rows)).is_err() {
-                            return;
+                        for chunk in rows.chunks(BATCH) {
+                            if tokio::select! {
+                                () = cancel.cancelled() => return,
+                                () = tx.closed() => return,
+                            result = tx.send(WorkerPaneEvent::Events(
+                                chunk.iter().map(bounded_event).collect(),
+                            )) => result.is_err(),
+                            } {
+                                return;
+                            }
                         }
                     }
                     full
                 }
                 Err(error) => {
                     tracing::debug!(worker = %worker, %error, "worker event read failed");
-                    if tx.send(WorkerPaneEvent::ReadFailed).is_err() {
+                    if tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tx.closed() => return,
+                        result = tx.send(WorkerPaneEvent::ReadFailed) => result.is_err(),
+                    } {
                         return;
                     }
                     false
@@ -100,9 +119,33 @@ pub(crate) fn spawn_relay(
             }
             tokio::select! {
                 () = cancel.cancelled() => return,
+                () = tx.closed() => return,
                 () = config.wake.notified() => {}
                 () = tokio::time::sleep(config.fallback) => {}
             }
         }
     })
+}
+
+fn bounded_event(row: &WorkerEventRow) -> WorkerEventRow {
+    fn bounded(value: &str) -> String {
+        let original_len = value.len();
+        let mut end = original_len.min(super::transcript::PROVIDER_EVENT_BYTES);
+        while !value.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        if end < value.len() {
+            end = value[..end].rfind(char::is_whitespace).unwrap_or(0);
+        }
+        let mut value = value[..end].to_string();
+        if end < original_len {
+            value.push_str(" [event truncated]");
+        }
+        super::text::redact(&value)
+    }
+    WorkerEventRow {
+        detail: bounded(&row.detail),
+        approval_summary: row.approval_summary.as_deref().map(bounded),
+        ..row.clone()
+    }
 }

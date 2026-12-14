@@ -28,8 +28,7 @@ pub(crate) struct WorkerPane {
     pub transcript: WorkerTranscript,
     input: String,
     scroll: usize,
-    /// One-shot status text (a disabled verb's reason); cleared by the next
-    /// accepted key.
+    /// Status text for the most recent key or runtime response.
     status: Option<String>,
 }
 
@@ -80,10 +79,8 @@ impl WorkerPane {
                 if message.is_empty() {
                     return None;
                 }
-                self.input.clear();
                 self.status = None;
                 self.scroll = 0;
-                self.transcript.push_sent(&message);
                 Some(WorkerCommand::Send {
                     worker: self.row.id.clone(),
                     message,
@@ -91,7 +88,7 @@ impl WorkerPane {
             }
             PaneKey::Esc => match row_action(WorkerVerb::Interrupt, &self.row) {
                 Ok(command) => {
-                    self.status = Some("interrupt sent".into());
+                    self.status = Some("interrupt pending".into());
                     Some(command)
                 }
                 Err(reason) => self.refuse(WorkerVerb::Interrupt, reason),
@@ -111,6 +108,31 @@ impl WorkerPane {
         }
     }
 
+    /// Apply an asynchronous runtime response. Draft text and sent echoes are
+    /// updated only after the provider accepts the operation.
+    pub(crate) fn command_result(
+        &mut self,
+        command: &WorkerCommand,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => match command {
+                WorkerCommand::Send { message, .. } => {
+                    if self.input.as_str() == message {
+                        self.input.clear();
+                    }
+                    self.transcript.push_sent(message);
+                    self.status = Some("message sent".into());
+                }
+                WorkerCommand::Interrupt { .. } => {
+                    self.status = Some("interrupt accepted".into());
+                }
+                _ => self.status = Some(format!("{} complete", command_name(command))),
+            },
+            Err(reason) => self.status = Some(format!("{} failed: {reason}", command_name(command))),
+        }
+    }
+
     fn hints(&self) -> String {
         let mut hints = Vec::new();
         for (verb, key) in [
@@ -122,7 +144,7 @@ impl WorkerPane {
                 hints.push(key);
             }
         }
-        hints.join(" · ")
+        hints.join(&format!(" {} ", crate::caps::active_glyphs().middot))
     }
 
     /// The pane as `rows` rows of exactly `cols` cells.
@@ -132,14 +154,15 @@ impl WorkerPane {
             right.push(' ');
             right.push_str(badge.label());
         }
+        let glyphs = crate::caps::active_glyphs();
         let mut out = vec![
             text::spread(&format!("{} {}", self.row.id, self.row.who()), &right, cols),
-            "─".repeat(cols),
+            glyphs.box_h.repeat(cols),
         ];
         let body = rows.saturating_sub(CHROME_ROWS);
         out.extend(self.transcript.render(cols, body, self.scroll));
         let status = self.status.clone().unwrap_or_else(|| self.hints());
-        out.push(text::fit(&format!("─ {status}"), cols));
+        out.push(text::fit(&format!("{} {status}", glyphs.box_h), cols));
         let input = match availability(WorkerVerb::Send, &self.row) {
             Availability::Enabled => format!("> {}", self.input),
             Availability::Disabled(reason) => format!("(send disabled: {reason})"),
@@ -147,5 +170,17 @@ impl WorkerPane {
         out.push(text::fit(&input, cols));
         out.truncate(rows);
         out
+    }
+}
+
+fn command_name(command: &WorkerCommand) -> &'static str {
+    match command {
+        WorkerCommand::Send { .. } => "send",
+        WorkerCommand::Interrupt { .. } => "interrupt",
+        WorkerCommand::Approve { .. } => "approval",
+        WorkerCommand::Collect { .. } => "collect",
+        WorkerCommand::Cancel { .. } => "cancel",
+        WorkerCommand::RaiseBudget { .. } => "raise budget",
+        WorkerCommand::OpenUrl { .. } => "open on provider",
     }
 }

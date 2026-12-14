@@ -33,9 +33,9 @@ impl ApprovalItem {
         open.iter()
             .map(|(request_id, summary)| ApprovalItem {
                 worker: worker.to_string(),
-                provider: provider.to_string(),
+                provider: text::redact(provider),
                 request_id: request_id.clone(),
-                command: text::redact(summary).trim().to_string(),
+                command: text::redact(summary),
             })
             .collect()
     }
@@ -71,7 +71,7 @@ impl ApprovalItem {
             &format!("{} wants to run ({})", self.provider, self.worker),
             cols,
         )];
-        for line in self.command.lines() {
+        for line in self.command.split('\n') {
             for row in text::wrap(&format!("  $ {line}"), cols) {
                 out.push(text::fit(&row, cols));
             }

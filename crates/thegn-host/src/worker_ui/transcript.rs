@@ -17,6 +17,12 @@ use super::text;
 pub(crate) const TRANSCRIPT_LINES: usize = 2000;
 /// Output lines kept under a compact tool-call line.
 pub(crate) const TOOL_TAIL_LINES: usize = 3;
+/// Upper bound for provider text retained from one event.
+pub(crate) const PROVIDER_EVENT_BYTES: usize = 64 * 1024;
+/// Upper bound for a single retained transcript line.
+pub(crate) const TRANSCRIPT_LINE_BYTES: usize = 4 * 1024;
+/// Upper bound for rows expanded from one provider event.
+const EVENT_LINE_LIMIT: usize = 256;
 /// Provider event ids remembered for dedupe (the ledger retains fewer).
 const SEEN_IDS: usize = 4 * thegn_core::db_workers::EVENT_RETENTION;
 
@@ -96,8 +102,9 @@ impl WorkerTranscript {
         self.lines.iter()
     }
 
-    /// Apply one log row. Returns `false` (and changes nothing) for a row
-    /// already applied.
+    /// Apply one log row. Returns `false` and adds no lines for a duplicate.
+    /// A duplicate provider id at a newer sequence still advances the durable
+    /// cursor so reconnect reads do not repeat it.
     pub(crate) fn apply(&mut self, row: &WorkerEventRow) -> bool {
         if row.seq <= self.last_seq || self.seen.contains(&row.provider_event_id) {
             self.last_seq = self.last_seq.max(row.seq);
@@ -118,10 +125,10 @@ impl WorkerTranscript {
 
     /// Echo a message the operator sent (it is not a provider event).
     pub(crate) fn push_sent(&mut self, message: &str) {
-        for line in text::redact(message).lines() {
+        for line in bounded_redact(message).lines().take(EVENT_LINE_LIMIT) {
             self.push(TranscriptLine {
                 kind: LineKind::Sent,
-                text: format!("> {line}"),
+                text: bounded_line(format!("> {line}")),
             });
         }
     }
@@ -138,7 +145,10 @@ impl WorkerTranscript {
     }
 
     fn push(&mut self, line: TranscriptLine) {
-        self.lines.push_back(line);
+        self.lines.push_back(TranscriptLine {
+            kind: line.kind,
+            text: bounded_line(line.text),
+        });
         while self.lines.len() > self.cap {
             self.lines.pop_front();
             self.dropped += 1;
@@ -148,32 +158,38 @@ impl WorkerTranscript {
     /// The visible window: `rows` rows of exactly `cols` cells, `scroll` rows
     /// up from the newest. Only the lines that reach the window are wrapped.
     pub(crate) fn render(&self, cols: usize, rows: usize, scroll: usize) -> Vec<String> {
-        let want = rows + scroll;
+        let want = rows.saturating_add(scroll.min(4096));
         let mut wrapped: Vec<String> = Vec::new();
         let mut reached_top = true;
+        let vertical = crate::caps::active_glyphs().box_v;
         for line in self.lines.iter().rev() {
             if wrapped.len() >= want {
                 reached_top = false;
                 break;
             }
             let indent = match line.kind {
-                LineKind::ToolOutput => "  │ ",
-                _ => "",
+                LineKind::ToolOutput => format!("  {vertical} "),
+                _ => String::new(),
             };
-            let body_cols = cols.saturating_sub(text::width(indent)).max(1);
-            let mut parts = text::wrap(&line.text, body_cols);
+            let body_cols = cols.saturating_sub(text::width(&indent)).max(1);
+            let remaining = want.saturating_sub(wrapped.len()).max(1);
+            let mut parts = text::wrap_tail(&line.text, body_cols, remaining);
             for (i, part) in parts.iter_mut().enumerate() {
                 let lead = if i == 0 || indent.is_empty() {
-                    indent
+                    indent.clone()
                 } else {
-                    "  │ "
+                    format!("  {vertical} ")
                 };
                 *part = format!("{lead}{part}");
             }
             wrapped.extend(parts.into_iter().rev());
         }
         if reached_top && self.dropped > 0 && wrapped.len() < want {
-            wrapped.push(format!("… {} earlier lines dropped", self.dropped));
+            wrapped.push(format!(
+                "{} {} earlier lines dropped",
+                crate::caps::active_glyphs().ellipsis,
+                self.dropped
+            ));
         }
         wrapped.reverse();
         // `wrapped` now ends at the newest row; cut the window `scroll` up.
@@ -194,58 +210,105 @@ impl WorkerTranscript {
 /// before it is stored anywhere in the UI.
 pub(crate) fn lines_for(row: &WorkerEventRow) -> Vec<TranscriptLine> {
     let line = |kind, text: String| TranscriptLine { kind, text };
+    let glyphs = crate::caps::active_glyphs();
     match row.kind.as_str() {
-        "state" => vec![line(LineKind::State, format!("· {}", row.detail))],
-        "output" => output_lines(&text::redact(&row.detail)),
+        "state" => vec![line(
+            LineKind::State,
+            format!("{} {}", glyphs.middot, bounded_redact(&row.detail)),
+        )],
+        "output" => output_lines(&bounded_redact(&row.detail)),
         "approval_requested" => {
-            let summary = text::redact(row.approval_summary.as_deref().unwrap_or(""));
+            let summary = bounded_redact(row.approval_summary.as_deref().unwrap_or(""));
             vec![line(
                 LineKind::Approval,
-                format!("? approval needed: {}", summary.trim()),
+                format!("? approval needed: {}", summary),
             )]
         }
-        "approval_resolved" => vec![line(LineKind::Approval, "✓ approval resolved".into())],
+        "approval_resolved" => vec![line(
+            LineKind::Approval,
+            format!("{} approval resolved", glyphs.check),
+        )],
         "artifact" => {
             let mut parts = row.detail.split('\n');
-            let name = text::redact(parts.next().unwrap_or(""));
-            let media = parts.next().unwrap_or("");
+            let name = bounded_redact(parts.next().unwrap_or(""));
+            let media = bounded_redact(parts.next().unwrap_or(""));
+            let _uri = bounded_redact(parts.next().unwrap_or(""));
             vec![line(
                 LineKind::Artifact,
-                format!("◆ result: {} ({media})", name.trim()),
+                format!("{} result: {} ({media})", glyphs.diamond_filled, name.trim()),
             )]
         }
         // Cost moves the row's spend; it is not transcript text.
         "cost" => Vec::new(),
-        other => vec![line(LineKind::State, format!("· {other}"))],
+        other => vec![line(
+            LineKind::State,
+            format!("{} {}", glyphs.middot, bounded_redact(other)),
+        )],
     }
 }
 
 fn output_lines(text: &str) -> Vec<TranscriptLine> {
+    let glyph = crate::caps::active_glyphs().arrow_right;
     let Some(rest) = text.strip_prefix(TOOL_PREFIX) else {
         return text
             .lines()
+            .take(EVENT_LINE_LIMIT)
             .map(|l| TranscriptLine {
                 kind: LineKind::Text,
-                text: l.to_string(),
+                text: bounded_line(l.to_string()),
             })
             .collect();
     };
     let mut lines = rest.lines();
-    let call = lines.next().unwrap_or("").trim().to_string();
-    let output: Vec<&str> = lines.filter(|l| !l.trim().is_empty()).collect();
-    let header = if output.is_empty() {
-        format!("▸ {call}")
+    let call = bounded_line(lines.next().unwrap_or("").trim().to_string());
+    let output_count = lines.clone().filter(|l| !l.trim().is_empty()).count();
+    let header = if output_count == 0 {
+        format!("{glyph} {call}")
     } else {
-        format!("▸ {call} ({} lines)", output.len())
+        format!("{glyph} {call} ({output_count} lines)")
     };
     let mut out = vec![TranscriptLine {
         kind: LineKind::Tool,
         text: header,
     }];
-    let skip = output.len().saturating_sub(TOOL_TAIL_LINES);
-    out.extend(output[skip..].iter().map(|l| TranscriptLine {
+    let mut tail = VecDeque::with_capacity(TOOL_TAIL_LINES);
+    for output in rest.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+        if tail.len() == TOOL_TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(output);
+    }
+    out.extend(tail.into_iter().map(|l| TranscriptLine {
         kind: LineKind::ToolOutput,
-        text: (*l).to_string(),
+        text: bounded_line(l.to_string()),
     }));
     out
+}
+
+fn bounded_redact(value: &str) -> String {
+    let mut end = value.len().min(PROVIDER_EVENT_BYTES);
+    while !value.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    if end < value.len() {
+        // Avoid retaining the tail of a credential cut at the byte limit.
+        end = value[..end].rfind(char::is_whitespace).unwrap_or(0);
+    }
+    let mut safe = text::redact(&value[..end]);
+    if end < value.len() {
+        safe.push_str(" [event truncated]");
+    }
+    bounded_line(safe)
+}
+
+fn bounded_line(value: String) -> String {
+    if value.len() <= TRANSCRIPT_LINE_BYTES {
+        return value;
+    }
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let mut end = TRANSCRIPT_LINE_BYTES.saturating_sub(ellipsis.len());
+    while !value.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    format!("{}{ellipsis}", &value[..end])
 }

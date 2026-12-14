@@ -30,11 +30,11 @@
   and descriptions, enforce provider egress and doctor warnings, and authorize
   any registered operator approval route. These routes and adapters are absent
   from this checkout.
-- [ ] 11. THE-2880: worker UI. Done: host `worker_ui` module with state chips,
-  sidebar/fleet row renderers, the event-backed bounded/redacted transcript and
-  its off-loop pane source, capability-gated send/interrupt/row actions with
-  reasons, approval inbox items resolving through `workers.approve`, and
-  transition notifications, with 80x24/120x40 snapshots against the fake
-  provider. Open: wiring these into the live sidebar, fleet view, inbox panel,
-  notification producers and keymap, which needs a host-owned worker runtime
-  registry that does not exist yet.
+- [ ] 11. THE-2880: worker UI. The host contains pure row/pane/approval/notice
+  models, a bounded event relay, provider-text redaction/display escaping,
+  runtime approval validation, and a provider-neutral budget-raise operation
+  with fake-provider coverage. The 80x24/120x40 tests still inject ledger rows
+  and events directly; they have not been run in this no-build lane. Open:
+  live sidebar/fleet/inbox/keymap/notification wiring, persisted production
+  model/budget/provider-URL/retry data, and end-to-end snapshots driven through
+  the attached host surface and fake provider.

@@ -223,9 +223,10 @@ fn chip_derivation_prefers_operator_actions_and_terminal_outcomes() {
 
 #[test]
 fn budget_note_and_unbound_intent_map_to_their_chips() {
-    let mut row = ledger_row(WorkerState::Failed);
+    let mut row = ledger_row(WorkerState::Running);
     row.note = Some("budget_exceeded: The worker request exceeds its configured budget.".into());
     assert_eq!(view(&row, all_caps()).chip, WorkerChip::PausedBudget);
+    row.state = WorkerState::Failed;
     row.note = Some("failed: budget_exceeded mentioned in prose".into());
     assert_eq!(view(&row, all_caps()).chip, WorkerChip::Failed);
 
@@ -243,10 +244,14 @@ fn sidebar_and_fleet_rows_show_provider_model_chip_spend_and_badge() {
         "fake-worker/model-x  result waiting $0.42 [result]"
     );
     assert_eq!(super::text::width(&ready.sidebar_line(50)), 50);
+    assert!(ready.fleet_line(80).ends_with("[result]"));
     // Narrow rows shrink the identity first and keep chip, spend and badge.
     assert_eq!(
         ready.sidebar_line(40),
-        "fake-work… result waiting $0.42 [result]"
+        format!(
+            "fake-work{} result waiting $0.42 [result]",
+            crate::caps::active_glyphs().ellipsis
+        )
     );
     row.collected = true;
     let collected = view(&row, all_caps());
@@ -262,7 +267,10 @@ fn transcript_compacts_tool_calls_and_redacts_secrets() {
     let mut transcript = WorkerTranscript::default();
     transcript.apply_all(&timeline());
     let text: Vec<_> = transcript.lines().map(|l| l.text.clone()).collect();
-    assert!(text.contains(&"▸ bash cargo test -p thegn-core (5 lines)".to_string()));
+    assert!(text.contains(&format!(
+        "{} bash cargo test -p thegn-core (5 lines)",
+        crate::caps::active_glyphs().arrow_right
+    )));
     // Only the tail of the tool output is kept.
     assert!(!text.iter().any(|l| l.contains("compiling thegn-core")));
     assert!(text.contains(&"test result: ok. 12 passed".to_string()));
@@ -283,7 +291,10 @@ fn transcript_history_is_bounded_and_marks_dropped_lines() {
     assert_eq!(transcript.len(), 5);
     assert_eq!(transcript.dropped(), 3);
     let top = transcript.render(30, 4, 10);
-    assert_eq!(top[0].trim_end(), "… 3 earlier lines dropped");
+    assert_eq!(
+        top[0].trim_end(),
+        format!("{} 3 earlier lines dropped", crate::caps::active_glyphs().ellipsis)
+    );
     assert_eq!(top[1].trim_end(), "line 4");
     let bottom = transcript.render(30, 2, 0);
     assert_eq!(snapshot(&bottom), "line 7\nline 8");
@@ -316,6 +327,7 @@ fn reconnect_replay_does_not_duplicate_lines() {
 #[test]
 fn input_line_sends_and_esc_interrupts_when_allowed() {
     let mut pane = pane_at(WorkerState::Running, false);
+    let transcript_len = pane.transcript.len();
     for ch in "run the tests".chars() {
         assert_eq!(pane.handle_key(PaneKey::Char(ch)), None);
     }
@@ -326,7 +338,26 @@ fn input_line_sends_and_esc_interrupts_when_allowed() {
             message: "run the tests".into()
         })
     );
+    assert_eq!(pane.input(), "run the tests");
+    assert_eq!(pane.transcript.len(), transcript_len);
+    pane.command_result(
+        &WorkerCommand::Send {
+            worker: "wk-0001".into(),
+            message: "run the tests".into(),
+        },
+        Err("provider unavailable".into()),
+    );
+    assert_eq!(pane.input(), "run the tests");
+    assert_eq!(pane.transcript.len(), transcript_len);
+    pane.command_result(
+        &WorkerCommand::Send {
+            worker: "wk-0001".into(),
+            message: "run the tests".into(),
+        },
+        Ok(()),
+    );
     assert_eq!(pane.input(), "");
+    assert_eq!(pane.transcript.len(), transcript_len + 1);
     assert_eq!(
         pane.transcript.lines().last().map(|l| l.text.as_str()),
         Some("> run the tests")
@@ -379,6 +410,10 @@ fn disabled_verbs_say_why_from_worker_caps() {
         availability(WorkerVerb::Collect, &row),
         Availability::Disabled("provider returns no results")
     );
+    assert_eq!(
+        availability(WorkerVerb::RaiseBudget, &row),
+        Availability::Disabled("provider cannot raise a worker budget")
+    );
     row.state = None;
     assert_eq!(
         availability(WorkerVerb::Cancel, &row),
@@ -417,7 +452,7 @@ fn row_actions_collect_cancel_and_raise_budget() {
             budget_usd: 10.0
         })
     );
-    let mut paused = ledger_row(WorkerState::Failed);
+    let mut paused = ledger_row(WorkerState::Running);
     paused.note = Some("budget_exceeded: over budget".into());
     paused.cost_usd = 7.5;
     let paused = view(&paused, all_caps());
@@ -506,7 +541,7 @@ async fn approval_round_trip_against_the_fake_provider() {
         at_ms: 1,
         kind: EventKind::ApprovalRequested {
             request_id: "req-9".into(),
-            summary: "rm -rf target".into(),
+            command: "rm -rf target".into(),
         },
     });
     ledger
@@ -528,6 +563,12 @@ async fn approval_round_trip_against_the_fake_provider() {
         .approve(&worker, &request_id, allow)
         .await
         .expect("workers.approve reaches the provider");
+    runtime.poll_once(&id).await.expect("provider resolution is recorded");
+    assert!(ledger.open_approvals(&id).await.expect("resolved inbox").is_empty());
+    assert!(matches!(
+        runtime.approve(&worker, &request_id, false).await,
+        Err(thegn_svc::worker::WorkerOpError::ApprovalNotPending { .. })
+    ));
     assert!(!reference.is_empty());
 }
 
@@ -544,7 +585,7 @@ fn notifications_fire_once_on_transitions_and_not_after_reconnect() {
         Some(WorkerNotice::ApprovalNeeded)
     );
     assert_eq!(tracker.observe(&waiting), None, "held condition repeats");
-    let mut budget_row = ledger_row(WorkerState::Failed);
+    let mut budget_row = ledger_row(WorkerState::Running);
     budget_row.note = Some("budget_exceeded: over".into());
     let budget = view(&budget_row, all_caps());
     assert_eq!(tracker.observe(&budget), Some(WorkerNotice::BudgetPaused));
@@ -571,29 +612,31 @@ fn pane_snapshot_80x24() {
     let pane = pane_at(WorkerState::Running, true);
     let rows = pane.render(80, 24);
     assert_exact_size(&rows, 80, 24);
+    let glyphs = crate::caps::active_glyphs();
+    let line = glyphs.box_h;
+    let vertical = glyphs.box_v;
     let mut expected = vec![
         format!(
             "wk-0001 fake-worker/model-x{}waiting for approval $0.42/$5.00",
             " ".repeat(21)
         ),
-        "─".repeat(80),
+        line.repeat(80),
     ];
     expected.extend(std::iter::repeat_n(String::new(), 11));
     expected.extend(
         [
-            "· starting",
-            "· running",
-            "Reading the repository layout.",
-            "▸ bash cargo test -p thegn-core (5 lines)",
-            "  │ test a ... ok",
-            "  │ test b ... ok",
-            "  │ test result: ok. 12 passed",
-            "Using token ***redacted*** to push.",
-            "? approval needed: git push origin thegn/worker/branch",
-            "─ Enter send · Esc interrupt · ^O open on provider",
-            ">",
-        ]
-        .map(String::from),
+            format!("{} starting", glyphs.middot),
+            format!("{} running", glyphs.middot),
+            "Reading the repository layout.".to_string(),
+            format!("{} bash cargo test -p thegn-core (5 lines)", glyphs.arrow_right),
+            format!("  {vertical} test a ... ok"),
+            format!("  {vertical} test b ... ok"),
+            format!("  {vertical} test result: ok. 12 passed"),
+            "Using token ***redacted*** to push.".to_string(),
+            "? approval needed: git push origin thegn/worker/branch".to_string(),
+            format!("{line} Enter send {middot} Esc interrupt {middot} ^O open on provider", middot = glyphs.middot),
+            ">".to_string(),
+        ],
     );
     assert_eq!(snapshot(&rows), expected.join("\n"));
 }
@@ -616,32 +659,34 @@ fn pane_snapshot_120x40() {
     ]);
     let rows = pane.render(120, 40);
     assert_exact_size(&rows, 120, 40);
+    let glyphs = crate::caps::active_glyphs();
+    let line = glyphs.box_h;
+    let vertical = glyphs.box_v;
     let mut expected: Vec<String> = vec![
         format!(
             "wk-0001 fake-worker/model-x{}result waiting $0.42/$5.00 [result]",
             " ".repeat(58)
         ),
-        "─".repeat(120),
+        line.repeat(120),
     ];
     expected.extend(std::iter::repeat_n(String::new(), 24));
     expected.extend(
         [
-            "· starting",
-            "· running",
-            "Reading the repository layout.",
-            "▸ bash cargo test -p thegn-core (5 lines)",
-            "  │ test a ... ok",
-            "  │ test b ... ok",
-            "  │ test result: ok. 12 passed",
-            "Using token ***redacted*** to push.",
-            "? approval needed: git push origin thegn/worker/branch",
-            "✓ approval resolved",
-            "◆ result: patch.diff (text/x-diff)",
-            "· completed",
-            "─ ^O open on provider",
-            "(send disabled: provider does not accept messages)",
-        ]
-        .map(String::from),
+            format!("{} starting", glyphs.middot),
+            format!("{} running", glyphs.middot),
+            "Reading the repository layout.".to_string(),
+            format!("{} bash cargo test -p thegn-core (5 lines)", glyphs.arrow_right),
+            format!("  {vertical} test a ... ok"),
+            format!("  {vertical} test b ... ok"),
+            format!("  {vertical} test result: ok. 12 passed"),
+            "Using token ***redacted*** to push.".to_string(),
+            "? approval needed: git push origin thegn/worker/branch".to_string(),
+            format!("{} approval resolved", glyphs.check),
+            format!("{} result: patch.diff (text/x-diff)", glyphs.diamond_filled),
+            format!("{} completed", glyphs.middot),
+            format!("{line} ^O open on provider"),
+            "(send disabled: provider does not accept messages)".to_string(),
+        ],
     );
     assert_eq!(snapshot(&rows), expected.join("\n"));
 }
@@ -686,7 +731,7 @@ async fn relay_streams_new_rows_and_resumes_from_the_cursor() {
         fallback: Duration::from_secs(3600),
     };
     let mut transcript = WorkerTranscript::default();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::source::CHANNEL_CAPACITY);
     let cancel = tokio_util::sync::CancellationToken::new();
     let source: Arc<dyn super::source::WorkerEventSource> = Arc::new(ledger.clone());
     let relay = spawn_relay(
@@ -707,7 +752,7 @@ async fn relay_streams_new_rows_and_resumes_from_the_cursor() {
     cancel.cancel();
     relay.await.expect("relay stopped");
     append(&["b", "c"]).await.expect("append overlap");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::source::CHANNEL_CAPACITY);
     let cancel = tokio_util::sync::CancellationToken::new();
     let relay = spawn_relay(
         source,
@@ -728,6 +773,75 @@ async fn relay_streams_new_rows_and_resumes_from_the_cursor() {
     relay.await.expect("relay stopped");
 }
 
+#[tokio::test]
+async fn relay_backpressures_slow_consumers_and_exits_when_receiver_drops() {
+    use super::source::{RelayConfig, WorkerPaneEvent, spawn_relay};
+    use thegn_svc::worker::{EventKind, ProviderEvent, WorkerLedger};
+
+    let ledger = WorkerLedger::in_memory().expect("ledger");
+    ledger
+        .begin(
+            "wk-0001",
+            "cloud",
+            "fake-worker",
+            "default",
+            "/work/build-host-1/thegn",
+            "abc",
+            "THE-1",
+        )
+        .await
+        .expect("begin");
+    let events = (0..80)
+        .map(|n| {
+            thegn_svc::worker::events::encode(&ProviderEvent {
+                id: format!("slow-{n}"),
+                at_ms: n,
+                kind: EventKind::Output(if n == 0 {
+                    "x".repeat(super::transcript::PROVIDER_EVENT_BYTES * 4)
+                } else {
+                    "small event".into()
+                }),
+            })
+        })
+        .collect();
+    ledger
+        .append_events("wk-0001", events, None)
+        .await
+        .expect("large events appended");
+
+    let (tx, rx) = tokio::sync::mpsc::channel(super::source::CHANNEL_CAPACITY);
+    let source: Arc<dyn super::source::WorkerEventSource> = Arc::new(ledger);
+    let relay = spawn_relay(
+        source,
+        "wk-0001".into(),
+        0,
+        RelayConfig {
+            wake: Arc::new(tokio::sync::Notify::new()),
+            fallback: Duration::from_secs(3600),
+        },
+        tx,
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mut relay = relay;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while rx.len() < super::source::CHANNEL_CAPACITY {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("relay fills only the bounded channel while the pane is slow");
+    assert_eq!(rx.len(), super::source::CHANNEL_CAPACITY);
+    let Some(WorkerPaneEvent::Events(rows)) = rx.try_recv().ok() else {
+        panic!("bounded relay batch");
+    };
+    assert!(rows.iter().all(|row| row.detail.len() <= super::transcript::PROVIDER_EVENT_BYTES + 32));
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(1), &mut relay)
+        .await
+        .expect("dropped receiver closes relay")
+        .expect("relay task completes");
+}
+
 #[test]
 fn display_redaction_masks_bare_tokens_and_keeps_prose() {
     let out = super::text::redact(
@@ -741,4 +855,60 @@ fn display_redaction_masks_bare_tokens_and_keeps_prose() {
         super::text::redact("line one\n  line two"),
         "line one\n  line two"
     );
+}
+
+#[test]
+fn artifact_metadata_is_redacted_and_hostile_display_text_is_escaped() {
+    let row = ev(
+        1,
+        "artifact",
+        "output.diff\nmedia=ghp_abcdefghijklmnopqrstuvwxyz0123456789\nbundle://fake/result",
+    );
+    let mut transcript = WorkerTranscript::default();
+    transcript.apply(&row);
+    let artifact = transcript.lines().last().expect("artifact line");
+    assert!(!artifact.text.contains("ghp_"));
+    assert!(artifact.text.contains("***redacted***"));
+
+    let hostile = format!("row\tvalue\n{}", '\u{1b}');
+    let fitted = super::text::fit(&hostile, 40);
+    assert!(fitted.chars().all(|ch| !ch.is_control()));
+    assert!(fitted.contains("\\u{9}"));
+    assert!(fitted.contains("\\u{a}"));
+    assert!(fitted.contains("\\u{1b}"));
+    assert_eq!(super::text::width(&fitted), 40);
+    let spread = super::text::spread(&hostile, "right", 40);
+    assert!(spread.chars().all(|ch| !ch.is_control()));
+    assert_eq!(super::text::width(&spread), 40);
+}
+
+#[test]
+fn transcript_bounds_provider_event_and_line_bytes() {
+    let mut transcript = WorkerTranscript::default();
+    transcript.apply(&ev(
+        1,
+        "output",
+        &"x".repeat(super::transcript::PROVIDER_EVENT_BYTES * 4),
+    ));
+    let line = transcript.lines().last().expect("bounded output line");
+    assert!(line.text.len() <= super::transcript::TRANSCRIPT_LINE_BYTES);
+    assert!(line.text.ends_with(crate::caps::active_glyphs().ellipsis));
+}
+
+#[test]
+fn approval_command_keeps_spacing_and_escapes_ambiguous_controls() {
+    let command = "git\tpush\n\nsecret token=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let item = ApprovalItem::from_open(
+        "wk-0001",
+        "fake-worker",
+        &[("req-1".into(), command.into())],
+    )
+    .remove(0);
+    assert_eq!(
+        item.command,
+        "git\tpush\n\nsecret token=***redacted***"
+    );
+    let rendered = item.render(80).join("\n");
+    assert!(rendered.contains("git\\u{9}push"));
+    assert!(rendered.contains("secret token=***redacted***"));
 }
