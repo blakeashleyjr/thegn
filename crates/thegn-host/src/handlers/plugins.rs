@@ -739,7 +739,11 @@ fn changed_scans<'a>(old: &FrameModel, new: &'a FrameModel) -> Vec<ScannedWorktr
     changed_scan_paths(&old.sidebar_status.git, &new.sidebar_status.git)
         .into_iter()
         .map(|path| {
-            let branch = new.sidebar_status.branches.get(path).map(String::as_str);
+            let branch = new
+                .sidebar_status
+                .verified_branches
+                .get(path)
+                .map(String::as_str);
             (path, branch)
         })
         .collect()

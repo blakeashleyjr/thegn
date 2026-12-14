@@ -6,6 +6,22 @@ How thegn _runs_ plugins: discovery (`[[plugins]]` + `plugins/*/plugin.toml`), v
 
 ## Requirements
 
+### Requirement: Sidebar row-field branch keys identify checked-out branches
+
+The host SHALL resolve a `WorktreeField` value keyed by an absolute worktree
+path to that row, and SHALL resolve a branch-name key only when that branch is
+verified as checked out by that worktree. A detached or unavailable branch
+observation SHALL NOT use a display fallback or the detached `HEAD` marker as
+a branch key. The `until_scan` invalidation path SHALL use the same verified
+path and branch keys as sidebar projection.
+
+#### Scenario: A detached row has a stale creation-time label
+
+- **WHEN** a detached row displays a creation-time branch label also checked
+  out by another worktree
+- **THEN** the detached row does not display or evict a value keyed by that
+  branch, while a value keyed by its absolute path still applies
+
 ### Requirement: Plugins load from config and plugin directories
 
 The host SHALL discover plugins from `[[plugins]]` config entries and from `<config_dir>/plugins/<dir>/plugin.toml` files (directory plugins defaulting `cwd` to their own directory), skip disabled entries, and validate each spec against the host contract (`HostContract::negotiate`): api compatibility, command presence, and contribution acceptance. `thegn plugin list` SHALL print the discovered set with mode/enabled/negotiation status, and `thegn plugin check` SHALL exit non-zero when any enabled spec fails validation, naming the problems.

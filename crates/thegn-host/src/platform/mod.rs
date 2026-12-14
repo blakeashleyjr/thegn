@@ -120,10 +120,9 @@ pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result
 /// stream), resolving when the event arrives.
 pub(crate) type ShutdownEvent = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Wait for the first of `events` that registered. Each registration is
-/// independent: a failure is logged and skipped, so one unavailable event
-/// never disables the others. Returns `false` at once, without waiting, when
-/// nothing registered at all (also logged), and `true` once an event fired.
+/// Wait for the first registered event. Returns `false` at once when all
+/// registrations failed; the caller leaves graceful signal shutdown
+/// unavailable in that case.
 pub(crate) async fn first_shutdown_event(
     events: Vec<(&'static str, std::io::Result<ShutdownEvent>)>,
 ) -> bool {
@@ -138,10 +137,24 @@ pub(crate) async fn first_shutdown_event(
         })
         .collect();
     if live.is_empty() {
-        tracing::warn!("no shutdown event registered; only an in-app quit stops thegn");
+        tracing::warn!("no shutdown event registered; graceful signal shutdown is unavailable");
         return false;
     }
     futures::future::select_all(live).await;
+    true
+}
+
+/// Production compositor path shared with the Windows registration seam.
+/// Keeps the shutdown flag clear when Tokio's process-wide console handler
+/// registration fails.
+pub(crate) async fn compositor_shutdown_event(
+    flag: &std::sync::atomic::AtomicBool,
+    events: Vec<(&'static str, std::io::Result<ShutdownEvent>)>,
+) -> bool {
+    if !first_shutdown_event(events).await {
+        return false;
+    }
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
     true
 }
 
@@ -1463,21 +1476,13 @@ mod state_file_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
     }
 
-    fn ready() -> std::io::Result<super::ShutdownEvent> {
-        Ok(Box::pin(async {}))
-    }
-
-    fn pending() -> std::io::Result<super::ShutdownEvent> {
-        Ok(Box::pin(std::future::pending::<()>()))
-    }
-
     fn failed() -> std::io::Result<super::ShutdownEvent> {
         Err(std::io::Error::other("registration refused"))
     }
 
     fn run_logged(
         events: Vec<(&'static str, std::io::Result<super::ShutdownEvent>)>,
-    ) -> (bool, String) {
+    ) -> (bool, bool, String) {
         let capture = Capture::default();
         let writer = capture.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -1486,38 +1491,34 @@ mod state_file_tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        let flag = std::sync::atomic::AtomicBool::new(false);
         let fired = tracing::subscriber::with_default(subscriber, || {
             tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(super::first_shutdown_event(events))
+                .block_on(super::compositor_shutdown_event(&flag, events))
         });
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        (fired, log)
+        (fired, flag.load(std::sync::atomic::Ordering::Relaxed), log)
     }
 
     #[test]
-    fn shutdown_listener_keeps_events_that_registered_when_another_fails() {
-        // THE-3496: one failed console-control registration used to make the
-        // Windows listener return silently, so Ctrl+C never shut down.
-        let (fired, log) = run_logged(vec![
+    fn compositor_registration_failure_logs_diagnostic_and_leaves_flag_clear() {
+        // Tokio 1.54.1 registers one process-wide console handler and caches
+        // its result for all subscriptions, so per-event mixed outcomes do
+        // not reproduce. A shared registration failure makes all fail.
+        let (fired, flag, log) = run_logged(vec![
             ("ctrl_c", failed()),
-            ("ctrl_close", pending()),
-            ("ctrl_shutdown", ready()),
+            ("ctrl_close", failed()),
+            ("ctrl_shutdown", failed()),
         ]);
-        assert!(fired);
+        assert!(!fired);
+        assert!(!flag);
         assert!(log.contains("could not register shutdown event"));
         assert!(log.contains("ctrl_c"));
         assert!(log.contains("registration refused"));
-        assert!(!log.contains("ctrl_close"));
-    }
-
-    #[test]
-    fn shutdown_listener_logs_every_failure_and_reports_none_registered() {
-        let (fired, log) = run_logged(vec![("ctrl_c", failed()), ("ctrl_close", failed())]);
-        assert!(!fired);
-        assert!(log.contains("ctrl_c"));
         assert!(log.contains("ctrl_close"));
-        assert!(log.contains("no shutdown event registered"));
+        assert!(log.contains("ctrl_shutdown"));
+        assert!(log.contains("graceful signal shutdown is unavailable"));
     }
 }

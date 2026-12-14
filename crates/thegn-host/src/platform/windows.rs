@@ -1489,10 +1489,9 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
                 }),
             ),
         ];
-        if !super::first_shutdown_event(events).await {
+        if !super::compositor_shutdown_event(&flag, events).await {
             return;
         }
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
 }

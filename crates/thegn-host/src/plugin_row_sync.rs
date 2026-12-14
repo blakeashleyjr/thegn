@@ -19,12 +19,15 @@ use crate::sidebar::{PluginFieldValue, SidebarRow};
 pub(crate) type FieldSlots = BTreeMap<(String, String), RowFieldSlot>;
 
 /// The row-store keys a worktree's values may be stored under, in lookup
-/// order: its absolute path first, then its branch name (absent for a
-/// detached HEAD or an empty name). Shared by the sidebar projection and the
-/// `until_scan` drop so the two cannot disagree about which values belong to
-/// a worktree.
+/// order: its absolute path first, then its verified branch name (absent for
+/// a detached HEAD, an unavailable observation, or an empty name). Shared by
+/// the sidebar projection and the `until_scan` drop so the two cannot
+/// disagree about which values belong to a worktree.
 pub(crate) fn row_store_keys<'a>(path: &'a str, branch: Option<&'a str>) -> [Option<&'a str>; 2] {
-    [Some(path), branch.filter(|branch| !branch.is_empty())]
+    [
+        Some(path),
+        branch.filter(|branch| !branch.is_empty() && *branch != "HEAD"),
+    ]
 }
 
 /// Resolve every worktree row's plugin values, write them onto
@@ -35,12 +38,12 @@ pub(crate) fn row_store_keys<'a>(path: &'a str, branch: Option<&'a str>) -> [Opt
 /// no worktree path receive nothing. Value order follows the snapshot's
 /// `(plugin, field)` order, so repeated calls produce identical vectors.
 ///
-/// `branches` is the scan's live path-to-branch map
-/// (`SidebarStatus::branches`). A worktree absent from it (a detached HEAD)
-/// is looked up by path only: `SidebarRow::branch` falls back to the tab
-/// label for display, and a stale label must not claim a value keyed by a
-/// branch another worktree has checked out. The `until_scan` drop builds its
-/// keys from the same map, so projection and drop agree.
+/// `branches` is the path-to-verified-branch map (`SidebarStatus::branches`);
+/// it omits detached and unavailable observations, and `HEAD` is filtered as
+/// a detached marker. A worktree absent from it is looked up by path only:
+/// display fallbacks must not claim values keyed by a branch another
+/// worktree has checked out. The `until_scan` drop builds its keys from the
+/// same verified input.
 pub(crate) fn project_plugin_fields(
     rows: &mut [SidebarRow],
     snapshot: &RowFieldSnapshot,
@@ -224,6 +227,7 @@ mod tests {
         );
         assert_eq!(row_store_keys("/wt/a", Some("")), [Some("/wt/a"), None]);
         assert_eq!(row_store_keys("/wt/a", None), [Some("/wt/a"), None]);
+        assert_eq!(row_store_keys("/wt/a", Some("HEAD")), [Some("/wt/a"), None]);
     }
 
     #[test]
@@ -336,5 +340,50 @@ mod tests {
         let projected = project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
 
         assert_eq!(texts(&projected["/wt/detached"]), ["passing"]);
+    }
+
+    #[test]
+    fn hydrated_detached_input_ignores_head_and_creation_branch_but_keeps_path() {
+        // Hydration may see Git's detached marker and may have a registry
+        // creation branch available only as a display fallback. Neither can
+        // claim a branch-keyed value; an absolute path remains valid.
+        let mut detached = SidebarRow::base(RowKind::Worktree, 1, "feat/old", "app");
+        detached.worktree_path = Some("/wt/detached".into());
+        detached.branch = Some("feat/old".into());
+        let mut unavailable = SidebarRow::base(RowKind::Worktree, 2, "feat/old", "app");
+        unavailable.worktree_path = Some("/wt/unavailable".into());
+        unavailable.branch = Some("feat/old".into());
+        let mut head_only = SidebarRow::base(RowKind::Worktree, 3, "detached", "app");
+        head_only.worktree_path = Some("/wt/head-only".into());
+        head_only.branch = Some("HEAD".into());
+        let mut rows = vec![detached, unavailable, head_only];
+        // Hydration retains display fallbacks in `branches`, but plugin lookup
+        // receives only `verified_branches`: detached HEAD can appear there as
+        // `HEAD`, while unavailable observations have no entry.
+        let display_branches = BTreeMap::from([
+            ("/wt/detached".to_string(), "HEAD".to_string()),
+            ("/wt/unavailable".to_string(), "feat/old".to_string()),
+            ("/wt/head-only".to_string(), "HEAD".to_string()),
+        ]);
+        assert_eq!(display_branches["/wt/unavailable"], "feat/old");
+        let hydrated_branches = BTreeMap::from([
+            ("/wt/detached".to_string(), "HEAD".to_string()),
+            ("/wt/head-only".to_string(), "HEAD".to_string()),
+        ]);
+        let snap = snapshot(&[
+            ("ci", "status", "HEAD", "detached-marker"),
+            ("ci", "status", "feat/old", "stale-creation-branch"),
+            ("ci", "status", "/wt/detached", "path-value"),
+        ]);
+        let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
+
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &hydrated_branches);
+
+        assert_eq!(texts(&projected["/wt/detached"]), ["path-value"]);
+        assert_eq!(texts(&rows[0].plugin_fields), ["path-value"]);
+        assert!(!projected.contains_key("/wt/unavailable"));
+        assert!(rows[1].plugin_fields.is_empty());
+        assert!(!projected.contains_key("/wt/head-only"));
+        assert!(rows[2].plugin_fields.is_empty());
     }
 }

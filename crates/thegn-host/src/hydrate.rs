@@ -1804,6 +1804,18 @@ pub(crate) fn ambiguous_registry_tabs(
 /// Gather per-worktree git/agent/activity status for every tab in the session.
 /// Runs on the hydration thread (git can be slow); the event loop merges this
 /// into the tree at render time. Also advances the activity FSM in-process.
+fn record_verified_branch(
+    status: &mut crate::sidebar::SidebarStatus,
+    path: &str,
+    branch: Option<&str>,
+) {
+    if let Some(branch) = branch.filter(|branch| !branch.is_empty() && *branch != "HEAD") {
+        status
+            .verified_branches
+            .insert(path.to_string(), branch.to_string());
+    }
+}
+
 fn collect_sidebar_status(
     session: &crate::session::Session,
     db: &thegn_core::db::Db,
@@ -2430,6 +2442,7 @@ fn collect_sidebar_status(
         if let Some(branch) = &branch {
             status.branches.insert(path.clone(), branch.clone());
         }
+        record_verified_branch(&mut status, &path, branch.as_deref());
         // PR badge: open PRs for this worktree's current branch, joined from the
         // repo-wide `pr_branch_cache` (keyed by repo root, so every worktree of
         // the repo — not just the active one — resolves its branch's count).
@@ -2467,8 +2480,8 @@ fn collect_sidebar_status(
     );
     // Rows the glyph scan / cache did not cover (dormant, gated, never
     // scanned) fall back to the spawn-free observation; a fresher glyph branch
-    // is never overwritten. Only an `Unavailable` observation may use the
-    // creation-time value, and only as a last-resort display fallback.
+    // is never overwritten. Creation-time labels are retained in `branches`
+    // for display only; verified plugin lookup uses `verified_branches`.
     for wt in &db_worktrees {
         match branch_observations.get(&wt.worktree) {
             Some(crate::worktree_snapshot::BranchObservation::Branch(branch)) => {
@@ -2476,6 +2489,7 @@ fn collect_sidebar_status(
                     .branches
                     .entry(wt.worktree.clone())
                     .or_insert_with(|| branch.clone());
+                record_verified_branch(&mut status, &wt.worktree, Some(branch));
             }
             Some(crate::worktree_snapshot::BranchObservation::Detached)
             | Some(crate::worktree_snapshot::BranchObservation::Unborn) => {}

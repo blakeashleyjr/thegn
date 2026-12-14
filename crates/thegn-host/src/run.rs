@@ -1961,7 +1961,7 @@ fn sync_plugin_fields(model: &mut FrameModel, plugins: &crate::handlers::plugins
         &mut model.sidebar_rows,
         &snapshot,
         &slots,
-        &model.sidebar_status.branches,
+        &model.sidebar_status.verified_branches,
     );
 }
 

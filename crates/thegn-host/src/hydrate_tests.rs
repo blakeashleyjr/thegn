@@ -4,6 +4,27 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn verified_plugin_branches_exclude_detached_and_creation_time_fallbacks() {
+    let mut status = crate::sidebar::SidebarStatus::default();
+    status
+        .branches
+        .insert("/wt/detached".into(), "HEAD".into());
+    status
+        .branches
+        .insert("/wt/unavailable".into(), "feat/old".into());
+
+    record_verified_branch(&mut status, "/wt/detached", Some("HEAD"));
+    record_verified_branch(&mut status, "/wt/unavailable", None);
+    record_verified_branch(&mut status, "/wt/checked-out", Some("feat/new"));
+
+    assert_eq!(status.branches["/wt/unavailable"], "feat/old");
+    assert_eq!(
+        status.verified_branches,
+        std::collections::BTreeMap::from([("/wt/checked-out".into(), "feat/new".into())])
+    );
+}
+
+#[test]
 fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     let ancestor_repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(ancestor_repo.path().join(".git")).unwrap();
