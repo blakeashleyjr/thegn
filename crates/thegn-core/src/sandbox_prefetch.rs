@@ -43,7 +43,7 @@ fn image_exists_subcmd(backend: Backend) -> &'static str {
     }
 }
 
-/// The pull verb for `backend`, appended to [`crate::sandbox::oci_prefix`] ahead
+/// The pull verb for `backend`, appended to `crate::sandbox::oci_prefix` ahead
 /// of the image ref.
 ///
 /// podman/docker take a top-level `pull`; Apple's `container` puts every image
@@ -121,6 +121,11 @@ pub fn prefetch_image(spec: &SandboxSpec) -> anyhow::Result<()> {
 /// Subprocess seam (cov_ignore); the parsing it drives is unit-tested in
 /// [`crate::pull_progress`].
 fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
+    let rootful = argv.starts_with(&["sudo".into(), "-n".into(), "podman".into()]);
+    pull_streaming_with_cancellation(argv, timeout, rootful)
+}
+
+fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful: bool) -> bool {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     #[cfg(unix)]
@@ -131,8 +136,9 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Own the pull's process group so timeout cleanup reaches the runtime and
-    // any helper it starts, including sudo's podman child.
+    // Own ordinary pulls' process groups so timeout cleanup reaches the
+    // runtime and helpers. Rootful pulls use sudo's monitor for privileged
+    // cleanup when its front end receives SIGTERM.
     #[cfg(unix)]
     command.process_group(0);
     let Ok(mut child) = command.spawn() else {
@@ -165,56 +171,69 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
             },
         ));
     }
+    drop(tx);
     let deadline = Instant::now() + timeout;
     let mut parser = PullParser::new();
-    let drain = |parser: &mut PullParser| {
+    let drain = |parser: &mut PullParser| -> bool {
         while let Ok(line) = rx.try_recv() {
             if let Some(snap) = parser.feed_line(&line) {
                 progress::emit(SandboxPhase::PullProgress(snap));
             }
         }
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
     };
     let ok = loop {
-        drain(&mut parser);
+        let pipes_closed = drain(&mut parser);
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Child exited: the readers hit EOF right away — join them,
-                // then drain the tail so a fast pull's lines aren't lost.
-                for r in readers.drain(..) {
-                    let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
+                if pipes_closed {
+                    break status.success();
                 }
-                drain(&mut parser);
-                break status.success();
+                if Instant::now() >= deadline {
+                    cancel_pull(&mut child, rootful);
+                    break false;
+                }
             }
             Ok(None) if Instant::now() >= deadline => {
-                kill_pull_process_tree(&mut child);
-                let _ = child.wait(); // best-effort: probe teardown: force-kill the child at the deadline
+                cancel_pull(&mut child, rootful);
                 break false;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {}
             Err(_) => {
-                kill_pull_process_tree(&mut child);
-                let _ = child.wait();
+                cancel_pull(&mut child, rootful);
                 break false;
             }
         }
+        std::thread::sleep(Duration::from_millis(10));
     };
-    // Reap any remaining reader threads (timeout/error paths; EOF follows the
-    // kill immediately).
-    for r in readers {
-        let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
-    }
+    // Reader threads are deliberately detached: a descendant can retain a
+    // pipe after the command exits, so joining them would defeat the deadline.
+    drop(readers);
     ok
 }
 
-fn kill_pull_process_tree(child: &mut std::process::Child) {
+fn cancel_pull(child: &mut std::process::Child, rootful: bool) {
     #[cfg(unix)]
-    {
+    if rootful {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        // Killing sudo's front end invokes its monitor cleanup for the
+        // privileged command; waiting for the front end to exit waits for that
+        // cleanup to finish.
+        let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM);
+        let _ = child.wait(); // best-effort: sudo monitor teardown
+    } else {
         use nix::sys::signal::{Signal, killpg};
         use nix::unistd::Pid;
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        let _ = child.wait(); // best-effort: reap the terminated process group leader
     }
-    let _ = child.kill(); // best-effort: the leader may have exited already
+    #[cfg(not(unix))]
+    {
+        let _ = rootful;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[cfg(test)]
@@ -304,11 +323,64 @@ mod tests {
     #[test]
     fn pull_streaming_timeout_kills_descendants() {
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("descendant-ready");
         let marker = dir.path().join("descendant-finished");
-        let script = format!("sleep 0.3 & wait; touch '{}'", marker.to_string_lossy());
+        let script = format!(
+            "sh -c 'touch \"{}\"; sleep 0.3; touch \"{}\"' & wait",
+            ready.to_string_lossy(),
+            marker.to_string_lossy()
+        );
         let argv = vec!["sh".to_string(), "-c".to_string(), script];
         assert!(!pull_streaming(&argv, Duration::from_millis(50)));
+        assert!(ready.exists(), "the descendant started before cancellation");
         std::thread::sleep(Duration::from_millis(400));
         assert!(!marker.exists(), "a pull descendant survived the deadline");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_streaming_exit_with_descendant_pipe_respects_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("descendant-ready");
+        let marker = dir.path().join("descendant-finished");
+        let script = format!(
+            "sh -c 'touch \"{}\"; sleep 0.4; touch \"{}\"' & exit 0",
+            ready.to_string_lossy(),
+            marker.to_string_lossy()
+        );
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        let started = Instant::now();
+        assert!(!pull_streaming(&argv, Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(ready.exists(), "the descendant started before the wrapper exited");
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(!marker.exists(), "the pipe-holding descendant survived the deadline");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rootful_timeout_cleans_separate_session_descendant_and_returns_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("descendant-ready");
+        let marker = dir.path().join("descendant-finished");
+        let script = format!(
+            "setsid sh -c 'touch \"{}\"; sleep 0.5; touch \"{}\"' & child=$!; trap 'kill -KILL -- -$child 2>/dev/null; wait $child 2>/dev/null; exit' TERM; wait $child",
+            ready.to_string_lossy(),
+            marker.to_string_lossy()
+        );
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        let started = Instant::now();
+        assert!(!pull_streaming_with_cancellation(
+            &argv,
+            Duration::from_millis(100),
+            true
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(ready.exists(), "the separate-session descendant started");
+        std::thread::sleep(Duration::from_millis(550));
+        assert!(
+            !marker.exists(),
+            "the rootful monitor stand-in left its child running"
+        );
     }
 }

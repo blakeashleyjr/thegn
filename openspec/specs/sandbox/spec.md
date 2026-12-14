@@ -1440,15 +1440,16 @@ Every runtime `Backend` SHALL have a `BackendProfile` (label, binary, family, ro
 
 ### Requirement: OCI pull deadlines stop the runtime process tree
 
-When an OCI image prefetch exceeds its deadline, thegn SHALL terminate and
-reap the pull process and its descendants before returning failure, including
-when rootful Podman is invoked through sudo.
+When an OCI image prefetch exceeds its deadline, thegn SHALL signal the pull's
+process group and wait for the direct child to exit before returning failure.
+For rootful Podman invoked through sudo, thegn SHALL signal the sudo front end
+and wait for it to exit so sudo's monitor can clean up the privileged command.
 
 #### Scenario: A rootful pull exceeds its deadline
 
 - **WHEN** `sudo -n podman pull` exceeds the prefetch deadline
-- **THEN** the pull process and its descendants are terminated before the
-  prefetch returns
+- **THEN** the sudo front end exits after its monitor cleans up the privileged
+  pull, before the prefetch returns
 
 ### Requirement: Containment is derived from the executed argv
 

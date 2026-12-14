@@ -1453,11 +1453,16 @@ fn resolve_lenient(p: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut cur = p;
     while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
+        if let Some(component) = cur.components().next_back() {
+            match component {
+                std::path::Component::Normal(name) => tail.push(name.to_os_string()),
+                std::path::Component::ParentDir => tail.push("..".into()),
+                _ => {}
+            }
         }
         if let Ok(c) = parent.canonicalize() {
-            return tail.iter().rev().fold(c, |acc, n| acc.join(n));
+            let resolved = tail.iter().rev().fold(c, |acc, n| acc.join(n));
+            return normalize_path_lexically(&resolved);
         }
         cur = parent;
     }
@@ -1501,7 +1506,6 @@ pub(crate) fn path_reaches_protected(path: &Path, protected: &[PathBuf]) -> bool
     let path = path.to_string_lossy();
     let source_spellings = spellings(&path);
     source_spellings.iter().any(|spelling| {
-        let spelling = normalize_path_lexically(spelling);
         protected.iter().any(|entry| {
             let entry_canonical = resolve_lenient(entry);
             let entry_spellings = [
@@ -2836,6 +2840,25 @@ mod tests {
     fn sealed_deny_normalizes_missing_destination_parent_components() {
         let home = private_tempdir();
         let destination = home.path().join("missing/../.ssh");
+        let mount = Mount {
+            host: "/srv/x".into(),
+            dest: destination.to_string_lossy().into_owned(),
+            ro: true,
+            cache: false,
+        };
+        assert!(sealed_denies_mount(&mount, home.path()));
+        assert!(!sealed_mount_still_ok(&mount, home.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_deny_resolves_symlinked_missing_destination_parent_components() {
+        use std::os::unix::fs::symlink;
+
+        let home = private_tempdir();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        symlink(home.path(), home.path().join("alias")).unwrap();
+        let destination = home.path().join("alias/missing/../.ssh");
         let mount = Mount {
             host: "/srv/x".into(),
             dest: destination.to_string_lossy().into_owned(),
