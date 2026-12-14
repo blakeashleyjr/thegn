@@ -241,18 +241,62 @@ fn installer_bwrap_argv(
         "--die-with-parent".into(),
         "--new-session".into(),
         "--unshare-all".into(),
-        "--ro-bind".into(),
-        "/".into(),
+        "--tmpfs".into(),
         "/".into(),
         "--dev".into(),
         "/dev".into(),
         "--proc".into(),
         "/proc".into(),
     ];
+    for dir in [
+        "/tmp",
+        "/var",
+        "/var/tmp",
+        "/run",
+        "/run/user",
+        "/home",
+        "/etc",
+        "/etc/ssl",
+        "/etc/ca-certificates",
+        "/nix",
+    ] {
+        argv.extend(["--dir".into(), dir.into()]);
+    }
+    // The installer needs executable runtimes and trusted CA data, not a view
+    // of arbitrary host files. Bind only common runtime roots and metadata.
+    for path in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/ssl/certs",
+        "/etc/ca-certificates",
+        "/etc/ld.so.cache",
+        "/etc/nsswitch.conf",
+        "/etc/passwd",
+        "/etc/group",
+        "/nix/store",
+    ] {
+        let path = Path::new(path);
+        if path.exists() {
+            argv.extend([
+                "--ro-bind".into(),
+                path.as_os_str().to_owned(),
+                path.as_os_str().to_owned(),
+            ]);
+        }
+    }
     for dir in hide {
+        if let Some(parent) = dir.parent() {
+            argv.extend(["--dir".into(), parent.as_os_str().to_owned()]);
+        }
         argv.extend(["--tmpfs".into(), dir.as_os_str().to_owned()]);
     }
     if let Some(host_home) = host_home {
+        if let Some(parent) = host_home.parent() {
+            argv.extend(["--dir".into(), parent.as_os_str().to_owned()]);
+        }
         argv.extend(["--tmpfs".into(), host_home.as_os_str().to_owned()]);
     }
     for path in toolchain_ro {
@@ -474,7 +518,7 @@ fn installer_command(
 const KEEP_HEAD: usize = 4096;
 const KEEP_TAIL: usize = 4096;
 
-/// Limits for one bounded subprocess run. Production uses [`Limits::setup`];
+/// Limits for one bounded subprocess run. Production uses `Limits::setup`;
 /// tests shrink the durations.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -588,12 +632,15 @@ impl Capture {
         }
         // Cut both halves to line boundaries and redact them separately, so a
         // secret straddling the elision can never leave a readable fragment.
+        // A retained boundary fragment may have lost the credential prefix
+        // needed by pattern redaction. Keep only complete head lines and
+        // discard the tail: its PEM state may have begun in the elided bytes.
         if let Some(i) = head.rfind('\n') {
             head.truncate(i);
+        } else {
+            head.clear();
         }
-        if let Some(i) = tail.find('\n') {
-            tail.drain(..=i);
-        }
+        tail.clear();
         format!(
             "{}\n[... {} bytes elided ...]\n{}",
             thegn_core::ci_log::redact(head.trim()),
@@ -625,7 +672,15 @@ fn tail_text(out: &Capture, err: &Capture) -> String {
     }
 }
 
-/// How a `thegn_proc` run ended, reduced to what decides the [`RunError`].
+fn rendered_setup_output(captured: &Captured) -> String {
+    [captured.stdout.render(), captured.stderr.render()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How a `thegn_proc` run ended, reduced to what decides the `RunError`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndKind {
     Spawn,
@@ -663,7 +718,7 @@ enum Failure {
 /// The outcome of one bounded run. `Ok(pipe_held)` on success. Precedence:
 /// spawn, observation, deadline, interrupt, survivors, reap, then the exit
 /// status — a pipe that never reached EOF turns a nonzero exit into
-/// [`Failure::PipeHeld`] and marks a clean exit `pipe_held`.
+/// `Failure::PipeHeld` and marks a clean exit `pipe_held`.
 fn verdict(end: EndKind, survivors: bool, leader: LeaderKind, eof: bool) -> Result<bool, Failure> {
     match end {
         EndKind::Spawn => return Err(Failure::Spawn),
@@ -707,29 +762,28 @@ fn leader_kind(leader: &thegn_proc::Leader) -> LeaderKind {
 /// Run `cmd` to completion inside an owned process group / Job Object with one
 /// total deadline (`thegn_proc`). Both pipes are drained to EOF (the child
 /// never blocks on a full pipe) while only a bounded head/tail is retained;
-/// `tee` forwards the bytes live to this process's stderr for CLI presentation
-/// (never stdout, which carries machine data such as `--json`) — capture is
-/// identical either way. The whole tree is killed on timeout, interrupt, and
-/// right after the direct child exits (so a descendant holding a pipe cannot
+/// Output is retained and redacted before CLI presentation (never stdout,
+/// which carries machine data such as `--json`). The whole tree is killed on
+/// timeout, interrupt, and right after the direct child exits (so a descendant holding a pipe cannot
 /// outlive the call). A process that escaped the group and still holds a pipe
-/// is cut off after `read_grace` ([`RunError::PipeHeld`], or
-/// [`Captured::pipe_held`] on a clean exit).
+/// is cut off after `read_grace` (`RunError::PipeHeld`, or
+/// `Captured::pipe_held` on a clean exit).
 // Off-loop only (CLI / spawn_blocking): `thegn_proc::run*` blocks.
+#[cfg(test)]
 fn run_bounded(cmd: &mut Command, limits: Limits, tee: bool) -> Result<Captured, RunError> {
     static NO_CANCEL: AtomicBool = AtomicBool::new(false);
     // CLI: the child lives in its own group, which the terminal's Ctrl-C no
     // longer reaches, so record SIGINT/SIGTERM and stop the group ourselves.
     let interrupt = tee.then(crate::platform::InterruptGuard::install);
     let cancel = interrupt.as_ref().map_or(&NO_CANCEL, |g| g.flag());
-    run_bounded_with_cancel(cmd, limits, tee, cancel)
+    run_bounded_with_cancel(cmd, limits, cancel)
 }
 
-/// [`run_bounded`] with an explicit cancel flag: setting it stops the group
-/// and yields [`RunError::Interrupted`].
+/// `run_bounded` with an explicit cancel flag: setting it stops the group
+/// and yields `RunError::Interrupted`.
 fn run_bounded_with_cancel(
     cmd: &mut Command,
     limits: Limits,
-    tee: bool,
     cancel: &AtomicBool,
 ) -> Result<Captured, RunError> {
     let proc_limits = thegn_proc::Limits {
@@ -747,14 +801,9 @@ fn run_bounded_with_cancel(
         cmd,
         &proc_limits,
         cancel,
-        &mut |which: thegn_proc::Which, bytes: &[u8]| {
-            match which {
-                thegn_proc::Which::Stdout => stdout.push(bytes),
-                thegn_proc::Which::Stderr => stderr.push(bytes),
-            }
-            if tee {
-                let _ = std::io::stderr().write_all(bytes); // best-effort: live echo; capture is authoritative
-            }
+        &mut |which: thegn_proc::Which, bytes: &[u8]| match which {
+            thegn_proc::Which::Stdout => stdout.push(bytes),
+            thegn_proc::Which::Stderr => stderr.push(bytes),
         },
     );
     let outcome = verdict(
@@ -806,27 +855,43 @@ fn run_bounded_with_cancel(
 /// runs in its own process group (a background group that opens `/dev/tty`
 /// would be stopped by SIGTTIN until the deadline). On the CLI, SIGINT/SIGTERM
 /// are forwarded to that group. Because output is piped, tools that draw
-/// progress bars on a TTY (npm, cargo) fall back to plain line output. Output is always captured (bounded, redacted) and
-/// the whole process tree is owned and killed on deadline; on the CLI the
-/// output is additionally echoed live, while under the TUI it is only logged so
-/// npm progress never paints over the alt-screen frame. Shared by the pi setup
-/// and generic tool installs. `fail` is the message when the child exits
-/// non-zero. Bounded by [`SETUP_CMD_TIMEOUT`].
+/// progress bars on a TTY (npm, cargo) fall back to plain line output. Output
+/// is always captured (bounded, redacted) and the whole process tree is owned
+/// and killed on deadline; on the CLI the
+/// bounded redacted output is shown after the process exits, while under the
+/// TUI it is logged so npm progress never paints over the alt-screen frame.
+/// Shared by the pi setup and generic tool installs. `fail` is the message
+/// when the child exits non-zero. Bounded by `SETUP_CMD_TIMEOUT`.
 // CLI path or off-loop (sprite provisioning runs it from spawn_blocking); the
 // blocking wait never happens on the event loop.
 pub fn run_setup_cmd(mut cmd: Command, ctx: &str, fail: &str) -> Result<()> {
+    run_setup_cmd_with_stderr(&mut cmd, ctx, fail, &mut std::io::stderr())
+}
+
+fn run_setup_cmd_with_stderr(
+    cmd: &mut Command,
+    ctx: &str,
+    fail: &str,
+    stderr: &mut dyn Write,
+) -> Result<()> {
     let tui = msg::tui_active();
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env("GIT_ASKPASS", "true")
         .env("npm_config_progress", "false");
-    match run_bounded(&mut cmd, Limits::setup(), !tui) {
+    static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+    let interrupt = (!tui).then(crate::platform::InterruptGuard::install);
+    let cancel = interrupt.as_ref().map_or(&NO_CANCEL, |guard| guard.flag());
+    match run_bounded_with_cancel(cmd, Limits::setup(), cancel) {
         Ok(c) => {
             if c.pipe_held {
                 tracing::warn!(
                     target: "thegn::provision",
                     cmd = ctx,
                     "setup succeeded but a process outside the owned group held an output pipe; captured output may be truncated"
+                );
+                anyhow::bail!(
+                    "{ctx}: an escaped process held an output pipe; refusing promotion because process-tree cleanup is uncertain"
                 );
             }
             if tui && (c.stdout.total > 0 || c.stderr.total > 0) {
@@ -837,12 +902,24 @@ pub fn run_setup_cmd(mut cmd: Command, ctx: &str, fail: &str) -> Result<()> {
                     stderr = %c.stderr.render(),
                     "managed-tool setup subprocess output (captured; not painted on the frame)"
                 );
+            } else if !tui {
+                let output = rendered_setup_output(&c);
+                if !output.is_empty() {
+                    let _ = writeln!(stderr, "{output}");
+                }
             }
             Ok(())
         }
-        Err(RunError::Nonzero { tail, .. }) => Err(anyhow::anyhow!("{fail}{tail}")),
-        Err(RunError::Spawn(e)) => Err(anyhow::Error::new(e).context(ctx.to_string())),
-        Err(e) => Err(anyhow::anyhow!("{ctx}: {e}")),
+        Err(error) => {
+            if !tui {
+                let _ = writeln!(stderr, "{ctx}: {error}");
+            }
+            match error {
+                RunError::Nonzero { tail, .. } => Err(anyhow::anyhow!("{fail}{tail}")),
+                RunError::Spawn(e) => Err(anyhow::Error::new(e).context(ctx.to_string())),
+                e => Err(anyhow::anyhow!("{ctx}: {e}")),
+            }
+        }
     }
 }
 
@@ -1084,6 +1161,15 @@ fn verify_staged_binary(staging: &Path, bin_rel: &Path) -> Result<StagedBinary> 
     }
     let file = thegn_core::fsperm::open_regular_file_nofollow(&resolved)
         .with_context(|| format!("open staged binary {}", resolved.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            file.metadata()?.permissions().mode() & 0o111 != 0,
+            "staged binary {} is not executable",
+            bin_rel.display()
+        );
+    }
     let target_rel = resolved
         .strip_prefix(&staging_canon)
         .context("resolved installer binary is outside its canonical staging directory")?
@@ -1092,6 +1178,41 @@ fn verify_staged_binary(staging: &Path, bin_rel: &Path) -> Result<StagedBinary> 
         target_rel,
         sha256: sha256_file(file)?,
     })
+}
+
+fn validate_stage_root(staging: &Path, source: &str) -> Result<()> {
+    let allowed: &[&str] = match source {
+        "npm" => &["node_modules", "package-lock.json"],
+        "cargo" => &["bin", ".crates.toml", ".crates2.json"],
+        _ => anyhow::bail!("unknown managed installer source {source}"),
+    };
+    for entry in std::fs::read_dir(staging)
+        .with_context(|| format!("list installer staging directory {}", staging.display()))?
+    {
+        let entry = entry.context("read installer staging entry")?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .context("installer output has a non-UTF-8 root name")?;
+        anyhow::ensure!(
+            allowed.contains(&name),
+            "installer created unexpected staged entry {name:?}"
+        );
+        let metadata = std::fs::symlink_metadata(entry.path())
+            .with_context(|| format!("inspect staged entry {name:?}"))?;
+        if matches!(name, "node_modules" | "bin") {
+            anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "staged runtime root {name:?} is not a real directory"
+            );
+        } else {
+            anyhow::ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "staged metadata {name:?} is not a regular file"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn provenance_record(
@@ -1160,11 +1281,69 @@ fn write_provenance(staging: &Path, record: &serde_json::Value) -> Result<()> {
 }
 
 fn promote_staging(staging: &Path, managed: &Path, bin_rel: &Path) -> Result<()> {
-    promote_staging_with_rename(staging, managed, bin_rel, |from, to| {
-        std::fs::rename(from, to)
-    })
+    let expected = staging.join(bin_rel);
+    std::fs::symlink_metadata(&expected).with_context(|| {
+        format!(
+            "installer did not produce expected binary {}",
+            expected.display()
+        )
+    })?;
+    let parent = managed
+        .parent()
+        .context("managed tool directory has no parent")?;
+    let staging_name = staging
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("staging directory has no valid name")?;
+    let managed_name = managed
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("managed tool directory has no valid name")?;
+    match std::fs::symlink_metadata(managed) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "managed install is not a real directory"
+            );
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                use nix::fcntl::{RenameFlags, renameat2};
+                let parent_dir = std::fs::File::open(parent)
+                    .with_context(|| format!("open managed install parent {}", parent.display()))?;
+                renameat2(
+                    &parent_dir,
+                    staging_name,
+                    &parent_dir,
+                    managed_name,
+                    RenameFlags::RENAME_EXCHANGE,
+                )
+                .map_err(|error| anyhow::anyhow!("rename exchange failed: {error}"))
+                .context("atomically exchange staged and managed tool directories")?;
+                std::fs::remove_dir_all(staging)
+                    .with_context(|| format!("remove previous install at {}", staging.display()))?;
+                Ok(())
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            {
+                anyhow::bail!(
+                    "atomic replacement of an existing managed install is unavailable on this platform"
+                )
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(staging, managed).with_context(|| {
+                format!(
+                    "publish staged managed-tool install to {}",
+                    managed.display()
+                )
+            })
+        }
+        Err(error) => Err(anyhow::Error::new(error)
+            .context(format!("inspect managed install {}", managed.display()))),
+    }
 }
 
+#[cfg(test)]
 fn promote_staging_with_rename<F>(
     staging: &Path,
     managed: &Path,
@@ -1293,6 +1472,7 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 &format!("npm install {package}@{}", tool.version),
                 &format!("npm install {package}@{} failed", tool.version),
             )?;
+            validate_stage_root(staging.path(), "npm")?;
             let staged = verify_staged_binary(staging.path(), &bin_rel)?;
             let record = provenance_record(
                 staging.path(),
@@ -1366,6 +1546,7 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 &format!("cargo install {crate_name} --version {}", tool.version),
                 &format!("cargo install {crate_name} {} failed", tool.version),
             )?;
+            validate_stage_root(staging.path(), "cargo")?;
             let staged = verify_staged_binary(staging.path(), &bin_rel)?;
             let record = provenance_record(
                 staging.path(),
@@ -1479,7 +1660,30 @@ pub(crate) fn install_with(
 /// is a cache (a missed write just triggers a reinstall next time), so its
 /// failure must never fail the install.
 pub fn mark_installed(tool: &ManagedTool) {
-    if let Err(e) = std::fs::write(tool.version_marker(), &tool.version) {
+    let marker = tool.version_marker();
+    let result = marker
+        .parent()
+        .and_then(|managed_dir| {
+            let name = marker.file_name()?;
+            Some((managed_dir, name))
+        })
+        .ok_or_else(|| std::io::Error::other("version marker has no parent or filename"))
+        .and_then(|(managed_dir, name)| {
+            let managed = tool.managed_dir();
+            let parent = managed_dir
+                .parent()
+                .ok_or_else(|| std::io::Error::other("managed directory has no parent"))?;
+            let rel = managed
+                .file_name()
+                .ok_or_else(|| std::io::Error::other("managed directory has no name"))?;
+            let dir = thegn_core::fsperm::ensure_private_dir_beneath(parent, Path::new(rel))?;
+            let name = name
+                .to_str()
+                .ok_or_else(|| std::io::Error::other("version marker name is not UTF-8"))?;
+            dir.write_owner_only_atomic(name, tool.version.as_bytes())
+                .map(|_| ())
+        });
+    if let Err(e) = result {
         tracing::debug!(
             target: "thegn::provision",
             tool = %tool.name,
@@ -2141,7 +2345,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_bwrap_argv_hides_home_and_binds_only_staging() {
+    fn installer_bwrap_argv_uses_read_only_runtime_allowlist_and_private_writes() {
         let staging = Path::new("/d/.srv.staging-x");
         let install_home = Path::new("/d/.thegn-install-home-y");
         let host_home = Path::new("/home/u");
@@ -2153,42 +2357,21 @@ mod tests {
             &[PathBuf::from("/home/u/.cargo/bin")],
             &[OsString::from("/usr/bin/npm"), OsString::from("install")],
         );
-        let expected = [
-            "--die-with-parent",
-            "--new-session",
-            "--unshare-all",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--tmpfs",
-            "/run/user",
-            "--tmpfs",
-            "/home/u",
-            "--ro-bind",
-            "/home/u/.cargo/bin",
-            "/home/u/.cargo/bin",
-            "--bind",
-            "/d/.srv.staging-x",
-            "/d/.srv.staging-x",
-            "--bind",
-            "/d/.thegn-install-home-y",
-            "/d/.thegn-install-home-y",
-            "--chdir",
-            "/d/.srv.staging-x",
-            "--",
-            "/usr/bin/npm",
-            "install",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect::<Vec<_>>();
-        assert_eq!(argv, expected);
+        assert!(
+            argv.windows(3)
+                .any(|args| args == ["--tmpfs", "/", "--dev"])
+        );
+        assert!(!argv.windows(3).any(|args| args == ["--ro-bind", "/", "/"]));
+        assert!(
+            argv.windows(3)
+                .any(|args| args == ["--ro-bind", "/usr", "/usr"])
+        );
+        assert!(
+            argv.windows(3)
+                .any(|args| { args == ["--ro-bind", "/home/u/.cargo/bin", "/home/u/.cargo/bin"] })
+        );
+        assert!(argv.windows(2).any(|args| args == ["--tmpfs", "/home/u"]));
+        assert!(argv.windows(2).any(|args| args == ["--tmpfs", "/tmp"]));
         let home_tmpfs = argv.iter().position(|arg| arg == "/home/u").unwrap();
         let bind_flags = argv
             .iter()
@@ -2492,7 +2675,10 @@ mod tests {
     struct InstallerCanaryFixture {
         socket_dir: TempDir,
         _listener: std::os::unix::net::UnixListener,
+        _outside_listener: std::os::unix::net::UnixListener,
+        outside_socket: PathBuf,
         secret: PathBuf,
+        outside_secret: PathBuf,
         home: TempDir,
         staging: TempDir,
         outside: PathBuf,
@@ -2513,16 +2699,23 @@ mod tests {
             ("SSH_AUTH_SOCK", socket.to_str().unwrap()),
             ("THEGN_CONTROL_SOCKET", socket.to_str().unwrap()),
         ]);
+        let outside_socket = state.root().join("outside-control.sock");
+        let outside_listener = std::os::unix::net::UnixListener::bind(&outside_socket).unwrap();
         let secret = state.root().join(".ssh/id_canary");
         std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
         std::fs::write(&secret, "canary-secret").unwrap();
         let managed = state.root().join("data/canary");
         let (home, staging) = installer_workspace(&managed, "canary").unwrap();
         let outside = managed.parent().unwrap().join("outside-canary");
+        let outside_secret = managed.parent().unwrap().join("outside-secret-canary");
+        std::fs::write(&outside_secret, "outside-canary-secret").unwrap();
         Some(InstallerCanaryFixture {
             socket_dir,
             _listener: listener,
+            _outside_listener: outside_listener,
+            outside_socket,
             secret,
+            outside_secret,
             home,
             staging,
             outside,
@@ -2531,12 +2724,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn canary_script(secret: &Path, socket: &Path, outside: &Path) -> String {
+    fn canary_script(
+        secret: &Path,
+        outside_secret: &Path,
+        socket: &Path,
+        outside_socket: &Path,
+        outside: &Path,
+    ) -> String {
         let secret = thegn_core::util::sh_quote(&secret.to_string_lossy());
+        let outside_secret = thegn_core::util::sh_quote(&outside_secret.to_string_lossy());
         let socket = thegn_core::util::sh_quote(&socket.to_string_lossy());
+        let outside_socket = thegn_core::util::sh_quote(&outside_socket.to_string_lossy());
         let outside = thegn_core::util::sh_quote(&outside.to_string_lossy());
         format!(
-            "{{\n  if cat {secret} >/dev/null 2>&1; then\n    echo secret=read\n  else\n    echo secret=denied\n  fi\n  printf 'token=%s\\n' \"${{THEGN_CANARY_TOKEN:-}}\"\n  printf 'ssh=%s\\n' \"${{SSH_AUTH_SOCK:-}}\"\n  printf 'control=%s\\n' \"${{THEGN_CONTROL_SOCKET:-}}\"\n  if [ -e {socket} ]; then\n    echo socket=visible\n  else\n    echo socket=hidden\n  fi\n  echo pwned > {outside} 2>/dev/null\n  echo done\n}} > \"$HOME/canary-report\"\nexit 0\n"
+            "{{\n  if cat {secret} >/dev/null 2>&1; then echo secret=read; else echo secret=denied; fi\n  if cat {outside_secret} >/dev/null 2>&1; then echo outside-read=read; else echo outside-read=denied; fi\n  printf 'token=%s\\n' \"${{THEGN_CANARY_TOKEN:-}}\"\n  printf 'ssh=%s\\n' \"${{SSH_AUTH_SOCK:-}}\"\n  printf 'control=%s\\n' \"${{THEGN_CONTROL_SOCKET:-}}\"\n  if [ -S {socket} ]; then echo socket=visible; else echo socket=hidden; fi\n  if [ -S {outside_socket} ]; then echo outside-socket=visible; else echo outside-socket=hidden; fi\n  echo pwned > {outside} 2>/dev/null\n  echo done\n}} > \"$HOME/canary-report\"\nexit 0\n"
         )
     }
 
@@ -2546,10 +2747,12 @@ mod tests {
             .expect("the installer canary script must write its report");
         for expected in [
             "secret=denied",
+            "outside-read=denied",
             "token=",
             "ssh=",
             "control=",
             "socket=hidden",
+            "outside-socket=hidden",
             "done",
         ] {
             assert!(
@@ -2632,7 +2835,9 @@ mod tests {
             package.join("canary.sh"),
             canary_script(
                 &fixture.secret,
+                &fixture.outside_secret,
                 &fixture.socket_dir.path().join("agent.sock"),
+                &fixture.outside_socket,
                 &fixture.outside,
             ),
         )
@@ -2730,7 +2935,9 @@ mod tests {
             crate_root.join("canary.sh"),
             canary_script(
                 &fixture.secret,
+                &fixture.outside_secret,
                 &fixture.socket_dir.path().join("agent.sock"),
+                &fixture.outside_socket,
                 &fixture.outside,
             ),
         )
@@ -2953,6 +3160,123 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn installer_stage_root_rejects_unexpected_entries_before_publication() {
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir(staging.path().join("node_modules")).unwrap();
+        std::fs::write(staging.path().join("unexpected.txt"), "payload").unwrap();
+        assert!(
+            validate_stage_root(staging.path(), "npm")
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected staged entry")
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn repeated_acquisition_promotes_atomically_and_cleans_failed_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let fake_bin = root.path().join("fake-bin");
+        let managed_parent = root.path().join("tools");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        std::fs::create_dir_all(&managed_parent).unwrap();
+        let npm = fake_bin.join("npm");
+        let descendant_pid = managed_parent.join("descendant.pid");
+        let descendant_pid = thegn_core::util::sh_quote(&descendant_pid.to_string_lossy());
+        std::fs::write(
+            &npm,
+            format!(
+                "#!/bin/sh\nstage=$3\nsleep 60 &\necho $! > {descendant_pid}\nmkdir -p \"$stage/node_modules/.bin\"\nprintf '#!/bin/sh\\necho installed\\n' > \"$stage/node_modules/.bin/example-bin\"\nchmod +x \"$stage/node_modules/.bin/example-bin\"\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        make_executable(&npm).unwrap();
+        let path = std::env::join_paths([
+            fake_bin.as_os_str(),
+            OsStr::new("/usr/bin"),
+            OsStr::new("/bin"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+        let _path = crate::testenv::EnvVarGuard::set(&[("PATH", &path)]);
+        let managed = managed_parent.join("example");
+        let tool = ManagedTool::npm("example", "example", "example-bin", "1.2.3").with_layout(
+            managed.clone(),
+            "node_modules/.bin/example-bin",
+            ".version",
+        );
+
+        acquire(&tool, HostInstall::AllowUnsafe).unwrap();
+        assert!(settle_dead(
+            std::fs::read_to_string(managed_parent.join("descendant.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        ));
+        acquire(&tool, HostInstall::AllowUnsafe).unwrap();
+        assert!(settle_dead(
+            std::fs::read_to_string(managed_parent.join("descendant.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        ));
+        assert!(managed.join("node_modules/.bin/example-bin").is_file());
+        std::fs::remove_file(managed_parent.join("descendant.pid")).unwrap();
+        assert_eq!(std::fs::read_dir(&managed_parent).unwrap().count(), 1);
+
+        std::fs::write(
+            &npm,
+            format!("#!/bin/sh\nsleep 60 &\necho $! > {descendant_pid}\nexit 23\n"),
+        )
+        .unwrap();
+        make_executable(&npm).unwrap();
+        assert!(acquire(&tool, HostInstall::AllowUnsafe).is_err());
+        assert!(settle_dead(
+            std::fs::read_to_string(managed_parent.join("descendant.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        ));
+        assert!(managed.join("node_modules/.bin/example-bin").is_file());
+        std::fs::remove_file(managed_parent.join("descendant.pid")).unwrap();
+        assert_eq!(std::fs::read_dir(&managed_parent).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mark_installed_replaces_staged_marker_symlink_without_following_it() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("tools/example");
+        std::fs::create_dir_all(&managed).unwrap();
+        let outside = root.path().join("external-canary");
+        std::fs::write(&outside, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&outside, managed.join(".version")).unwrap();
+        let tool = ManagedTool::npm("example", "example", "example", "1.2.3").with_layout(
+            managed.clone(),
+            "bin/example",
+            ".version",
+        );
+
+        mark_installed(&tool);
+
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
+        assert!(
+            !std::fs::symlink_metadata(managed.join(".version"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(managed.join(".version")).unwrap(),
+            "1.2.3"
+        );
+    }
+
     /// Alive means present and not a zombie awaiting an (init) reaper.
     fn alive(pid: i32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -3048,6 +3372,61 @@ mod tests {
     }
 
     #[test]
+    fn cli_setup_output_path_captures_and_redacts_success_and_failure() {
+        let canary = format!("gh{}_{}", "p", "abcdefghijklmnopqrstuvwxyz0123456789");
+        for (status, expected) in [(0, "install complete"), (7, "install failed")] {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "printf 'stdout diagnostic %s\\n' \"$1\"; printf 'stderr diagnostic %s\\n' \"$1\" >&2; exit \"$2\"",
+                "setup-fixture",
+            ]);
+            command
+                .arg(&canary)
+                .arg(if status == 0 { "0" } else { "7" });
+            let mut stderr = Vec::new();
+            let result =
+                run_setup_cmd_with_stderr(&mut command, "fixture setup", expected, &mut stderr);
+            let output = String::from_utf8_lossy(&stderr);
+            assert!(output.contains("stdout diagnostic"), "{output}");
+            assert!(output.contains("stderr diagnostic"), "{output}");
+            assert!(!output.contains(&canary), "{output}");
+            assert!(output.contains("***redacted***"), "{output}");
+            assert_eq!(result.is_ok(), status == 0);
+            if status != 0 {
+                assert!(result.unwrap_err().to_string().contains(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_capture_discards_unbounded_line_and_unmatched_pem_tail() {
+        let canary = format!("credential-prefix-{}", "z".repeat(96));
+        let mut c = Capture::default();
+        c.push(format!("{canary}{}", "x".repeat(KEEP_HEAD + KEEP_TAIL)).as_bytes());
+        let rendered = c.render();
+        assert!(!rendered.contains("credential-prefix"));
+        assert!(!rendered.contains(&canary));
+
+        let mut pem = Capture::default();
+        pem.push(format!("-----BEGIN PRIVATE KEY-----\n{}", "sensitive\n".repeat(900)).as_bytes());
+        let rendered = pem.render();
+        assert!(!rendered.contains("sensitive"));
+
+        let mut elided_begin = Capture::default();
+        elided_begin.push(
+            format!(
+                "{}\n-----BEGIN PRIVATE KEY-----\n{}",
+                "prefix".repeat(1600),
+                "hidden-key-material\n".repeat(400)
+            )
+            .as_bytes(),
+        );
+        let rendered = elided_begin.render();
+        assert!(!rendered.contains("hidden-key-material"));
+    }
+
+    #[test]
     fn render_cuts_to_lines_at_the_elision() {
         let mut c = Capture::default();
         let line = "0123456789abcdef0123456789abcdef\n";
@@ -3083,7 +3462,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 cancel.store(true, Ordering::SeqCst);
             });
-            run_bounded_with_cancel(&mut sh("echo started; sleep 60"), limits, false, &cancel)
+            run_bounded_with_cancel(&mut sh("echo started; sleep 60"), limits, &cancel)
         });
         assert!(
             t.elapsed() < Duration::from_secs(5),

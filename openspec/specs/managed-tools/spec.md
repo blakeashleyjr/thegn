@@ -6,19 +6,30 @@ An acquire-and-pin resolver that provisions and version-pins managed developer t
 
 ## Requirements
 
-### Requirement: npm and Cargo installers run without host credentials or network
+### Requirement: npm and Cargo installers run inside a private install boundary
 
 Managed npm and Cargo installers SHALL run with a synthetic home and a
-credential-minimal environment. The contained profile SHALL isolate its
-network namespace and SHALL NOT inherit proxy settings or user package-manager
+credential-minimal environment. The contained profile SHALL expose only an
+explicit read-only runtime and toolchain allowlist, isolate its network
+namespace, and SHALL NOT inherit proxy settings or user package-manager
 configuration. Until a registry broker can restrict authentication and
 destinations, contained installs may use only already-available local cache
 data. Today each install gets a fresh synthetic home with empty Cargo and npm
 caches, and thegn does not seed those caches from the host. Therefore a
 registry-backed contained install cannot fetch or reuse registry packages and
-fails until a broker or cache-seeding mechanism exists. When containment is
-unavailable, installation SHALL fail before installer code runs unless the
-user explicitly selects the interactive unsafe host-install option.
+fails until a broker or cache-seeding mechanism exists. Installer-created output
+SHALL be checked before publication, and version markers SHALL be written
+through a held private directory handle. On platforms that support atomic
+directory exchange, an existing managed install SHALL remain available until the
+replacement is ready. When containment is unavailable, installation SHALL fail
+before installer code runs unless the user explicitly selects the interactive
+unsafe host-install option.
+
+Package lifecycle scripts and Cargo build scripts MAY run only inside the same
+containment profile. The unsafe host-install option remains an explicit
+interactive exception and MUST warn that those scripts receive host authority.
+An install whose process-tree cleanup is uncertain SHALL fail before
+promotion.
 
 #### Scenario: Contained installer has no ambient network
 
@@ -45,6 +56,41 @@ user explicitly selects the interactive unsafe host-install option.
   terminal
 - **THEN** the installer runs without bubblewrap and the CLI warns that it has
   host access
+
+#### Scenario: Installer output is redacted before presentation
+
+- **WHEN** a managed npm or Cargo installer writes output
+- **THEN** the CLI and diagnostic logs expose only bounded, redacted output
+
+#### Scenario: Truncated output does not expose boundary fragments
+
+- **WHEN** bounded capture truncates an incomplete line or a PEM block whose
+  framing may be outside the retained window
+- **THEN** the ambiguous retained fragment is discarded before presentation
+
+#### Scenario: Installer output cannot follow a staged marker link
+
+- **WHEN** an installer creates a version-marker symlink to a file outside the
+  managed install
+- **THEN** publishing the marker replaces the link atomically and leaves the
+  external file unchanged
+
+#### Scenario: Installer residue is rejected before publication
+
+- **WHEN** an installer leaves unexpected root entries or a non-executable
+  expected binary in staging
+- **THEN** the replacement is refused and the previous install remains intact
+
+#### Scenario: Registry broker scopes authenticated acquisition
+
+- **WHEN** a managed installer needs a registry artifact
+- **THEN** a broker supplies only the declared registry credential, verifies
+  each destination after DNS resolution and redirect handling, and records the
+  resolved artifact identity and digest without exposing credentials to scripts
+
+This broker scenario remains an open implementation requirement. Current
+contained acquisition remains offline-only until the broker and its fixture
+coverage are delivered.
 
 ### Requirement: A managed tool is described by a declarative spec
 

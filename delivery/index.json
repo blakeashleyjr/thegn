@@ -1629,6 +1629,18 @@
       "summary": "SQLite quarantine and identity constraints are implemented; Mac bridge validation and the broader canonical-scope and live-name retention work remain."
     },
     {
+      "change": "contain-managed-tool-installers",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-361",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Installer output and filesystem boundaries are hardened; authenticated registry brokering, artifact provenance, and contained acquisition acceptance remain open."
+    },
+    {
       "change": "decide-plugin-ui-extension-surfaces",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
