@@ -173,15 +173,15 @@ fn run_claude_with_path(
     } else {
         "exec claude \"$@\""
     };
-    let mut child = Command::new(shell);
+    let mut child = Command::new(&shell);
     if shell_name == "fish" {
         child.args(["-l", "-c", program]).args(args);
     } else {
         child.args(["-l", "-c", program, "claude-cloud"]).args(args);
     }
     child
-        .current_dir(opts.cwd)
-        .env("CLAUDE_CONFIG_DIR", opts.claude_config_dir)
+        .current_dir(&opts.cwd)
+        .env("CLAUDE_CONFIG_DIR", &opts.claude_config_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
