@@ -894,25 +894,8 @@ fn inbox_facts(
 }
 
 fn producer_facts(cfg: &Config, db: Option<&thegn_core::db::Db>) -> ProducerFacts {
-    let mut rules = cfg
-        .effective_automations()
-        .compiled_rules()
-        .unwrap_or_default();
-    if let Some(db) = db {
-        rules = crate::automation_runtime::with_lead_rules(db, rules);
-    }
-    let push = &cfg.notifications.push;
-    let inputs = thegn_core::producer_arm::ArmInputs {
-        daemon_enabled: cfg.daemon.enabled,
-        headless: cfg.daemon.headless_producers,
-        rules: &rules,
-        autopilot_any: cfg.autopilot.enabled,
-        pr_queue_enabled: cfg.pr_queue.enabled,
-        github_mentions: cfg.notifications.github_mentions,
-        push_configured: !push.topic.trim().is_empty(),
-        inbox_any: thegn_core::producer_arm::inbox_armable(cfg),
-    };
-    let armed = thegn_core::producer_arm::armed_kinds(&inputs);
+    // The daemon's own arming, so doctor never disagrees with what it runs.
+    let armed = crate::daemon::producers::armed_kinds_for(cfg, db);
     let leases = db
         .and_then(|d| d.producer_leases().ok())
         .unwrap_or_default();
@@ -984,6 +967,64 @@ mod tests {
         let c = check_channel(true);
         assert_eq!(c.level, Level::Fail);
         assert!(c.fix.unwrap().contains("preview on stable"));
+    }
+
+    #[test]
+    fn producer_arming_counts_every_push_sink_like_the_daemon() {
+        // A webhook sink with no ntfy topic: the daemon arms mentions.
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.notifications.github_mentions = true;
+        cfg.notifications.push.sinks = vec![thegn_core::config_push::PushSinkConfig {
+            name: "hook".into(),
+            kind: thegn_core::config_push::PushKind::Webhook,
+            url: "env:THEGN_TEST_HOOK".into(),
+            ..Default::default()
+        }];
+        let daemon = crate::daemon::producers::armed_kinds_for(&cfg, None);
+        assert!(daemon.contains(&thegn_core::producer_lease::ProducerKind::Mentions));
+        let facts = producer_facts(&cfg, None);
+        let mentions = facts
+            .kinds
+            .iter()
+            .find(|(kind, _, _)| kind == "mentions")
+            .expect("mentions kind reported");
+        assert!(mentions.1, "doctor must agree with the daemon's arming");
+    }
+
+    #[test]
+    fn doctor_reports_tracker_armed_for_repo_only_autopilot() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_at(&dir.path().join("doctor.db")).unwrap();
+        db.put_workspace(&root, "example", "repo").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.workspace.insert(
+            "example".into(),
+            thegn_core::config::WorkspaceConfig {
+                repo_path: Some(root),
+                autopilot: thegn_core::config::AutopilotOverlay {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(!cfg.autopilot.enabled);
+
+        let facts = producer_facts(&cfg, Some(&db));
+        let tracker = facts
+            .kinds
+            .iter()
+            .find(|(kind, _, _)| kind == "tracker")
+            .expect("tracker kind reported");
+        assert!(tracker.1, "doctor must include registered repo autopilot");
     }
 
     #[test]
