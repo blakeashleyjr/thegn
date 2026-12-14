@@ -89,7 +89,6 @@ sha2 = "0.11"
 unicode-width = "0.2"
 unicode-segmentation.workspace = true
 unicode-normalization = "0.1"
-url.workspace = true
 # Typed bounded Git execution (git_run.rs, THE-368): process-group supervision,
 # deadlines and capped capture. Owner-approved core -> per-OS leaf edge.
 thegn-proc.workspace = true
