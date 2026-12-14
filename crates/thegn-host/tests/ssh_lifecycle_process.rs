@@ -34,7 +34,10 @@ unset XDG_RUNTIME_DIR
 # Model an SSH host without container runtimes or live processes.
 case "$remote" in
     *'__TG_MISS__'*) printf '%s' __TG_MISS__; exit 0 ;;
-    'ps -ww -axo pid='*) exit 0 ;;
+    *'tmpdir=$(mktemp -d'*'ps -ww -axo pid=,ppid=,command='*)
+        cat "$root/process-table.txt" > "$root/reaper-process-table.log"
+        exit 0
+        ;;
 esac
 # Model the remote /tmp under the fixture and bypass the test host's login profiles.
 remote=$(printf '%s' "$remote" | sed "s|/tmp/tg-parity-|$root/tg-parity-|g")
@@ -58,13 +61,27 @@ socket=$2
 log=${0%/bin/*}/dtach.log
 # Leave a stand-in for the remote socket when the test client disconnects.
 if [ -f "$socket" ]; then
+    live="$socket.live"
+    [ -f "$live" ] || { printf 'stale socket\t%s\n' "$socket" >&2; exit 66; }
+    pid=$(cat "$live")
+    kill -0 "$pid" 2>/dev/null || { printf 'dead session\t%s\n' "$socket" >&2; exit 67; }
     printf 'existing\t%s\n' "$socket" >> "$log"
+    : > "$socket.attached"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
     exit 0
 fi
 touch "$socket"
 printf 'created\t%s\n' "$socket" >> "$log"
 shift 8
-exec /bin/sh -c "$@"
+live="$socket.live"
+attached="$socket.attached"
+(
+    while [ ! -f "$attached" ]; do sleep 0.02; done
+    /bin/sh -c "$@"
+    rm -f "$live"
+) </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$live"
+exit 0
 "#;
 
 struct Fixture {
@@ -95,6 +112,8 @@ impl Fixture {
             write_executable(&bin.join(name), TRANSPORT_SHIM);
         }
         write_executable(&bin.join("dtach"), DTACH_SHIM);
+        fs::write(root.join("process-table.txt"), "424242 1 /usr/bin/sleep 1\n")
+            .expect("write modeled remote process table");
         let agent = bin.join("lifecycle-agent");
         write_executable(
             &agent,
@@ -158,19 +177,15 @@ impl Fixture {
             .current_dir(&self.repo);
         command
     }
-
     fn cli(&self) -> Command {
         self.command(env!("CARGO_BIN_EXE_thegn"))
     }
-
     fn run(&self, args: &[&str]) -> Output {
         checked(self.cli().args(args))
     }
-
     fn git(&self, cwd: &Path, args: &[&str]) -> Output {
         checked(self.command("git").current_dir(cwd).args(args))
     }
-
     fn seeded_worktree(&self) -> (PathBuf, PathBuf) {
         let output = self.run(&[
             "wt",
@@ -194,7 +209,6 @@ impl Fixture {
         );
         (worktree, remote)
     }
-
     fn start_daemon(&self) -> Daemon {
         let child = self
             .cli()
@@ -236,14 +250,12 @@ impl Fixture {
         let exit_code = outcome["exit_code"].as_i64();
         assert_eq!(exit_code, Some(0), "session {id}: {outcome}");
     }
-
     fn log(&self, name: &str) -> String {
         fs::read_to_string(self.root.path().join(name))
             .unwrap_or_else(|e| panic!("read {name}: {e}"))
     }
-
     fn remove(&self, local: &Path, remote: &Path) -> String {
-        self.run(&["wt", "rm", local.to_str().unwrap(), "--force"]);
+        self.run(&["wt", "rm", local.to_str().unwrap(), "--yes"]);
         assert!(!local.exists(), "local worktree remains after wt rm");
         assert!(!remote.exists(), "remote checkout remains after wt rm");
         let log = self.log("transport.log");
@@ -316,6 +328,10 @@ fn ssh_lifecycle_happy_path() {
         fixture.git(&remote, &["rev-parse", "HEAD"]).stdout,
     );
     let log = fixture.remove(&local, &remote);
+    assert_eq!(
+        fixture.log("reaper-process-table.log"),
+        "424242 1 /usr/bin/sleep 1\n",
+    );
     let calls: Vec<Vec<_>> = log
         .split_terminator('\x1e')
         .map(|record| record.split('\x1f').collect())

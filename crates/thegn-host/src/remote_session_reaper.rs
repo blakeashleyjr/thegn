@@ -58,7 +58,11 @@ pub(super) fn ssh_command_with_program(
     program: &str,
 ) -> Command {
     let mut command = Command::new(program);
-    command.args(target.ssh_base(true));
+    let mut ssh_args = target.ssh_base(true);
+    if !ssh_args.is_empty() {
+        ssh_args.remove(0);
+    }
+    command.args(ssh_args);
     command.arg(&target.host);
     command.arg(reap_script(remote_path));
     command
