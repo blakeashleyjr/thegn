@@ -1064,9 +1064,8 @@ impl PtyPane {
                     .as_ref()
                     .is_some_and(|capture| capture.ignore_prompt);
                 if continuation {
-                    match self.command_capture.as_mut() {
-                        Some(capture) => capture.ignore_prompt = false,
-                        None => {}
+                    if let Some(capture) = self.command_capture.as_mut() {
+                        capture.ignore_prompt = false;
                     }
                 } else {
                     self.command_capture = Some(CommandCapture {
@@ -3700,14 +3699,15 @@ mod tests {
                 .unwrap(),
             Some(PaneEvent::SessionFallback(8))
         ));
-        let opened = source.opened_specs.lock().unwrap();
-        assert_eq!(opened.len(), 1);
-        assert_eq!(opened[0].argv, resolved.argv);
-        assert_eq!(opened[0].tty, resolved.tty);
-        assert_eq!(opened[0].env, resolved.env);
-        assert_eq!(opened[0].cwd, resolved.cwd);
-        assert_eq!((opened[0].cols, opened[0].rows), (101, 37));
-        drop(opened);
+        {
+            let opened = source.opened_specs.lock().unwrap();
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0].argv, resolved.argv);
+            assert_eq!(opened[0].tty, resolved.tty);
+            assert_eq!(opened[0].env, resolved.env);
+            assert_eq!(opened[0].cwd, resolved.cwd);
+            assert_eq!((opened[0].cols, opened[0].rows), (101, 37));
+        }
         assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(controls);
         tokio::time::timeout(std::time::Duration::from_secs(1), relay)
