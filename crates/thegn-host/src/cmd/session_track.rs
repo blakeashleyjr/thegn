@@ -763,8 +763,11 @@ mod tests {
         .expect("a whitespace basename ending in a colon must still be trackable");
         let rows = db.list_dispatches().expect("roster list");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].issue_id, "local:fix-login-");
-        assert_eq!(rows[1].status, AgentDispatchStatus::Failed);
+        let colon_row = rows
+            .iter()
+            .find(|row| row.issue_id == "local:fix-login-")
+            .expect("the colon basename gets its own issue id");
+        assert_eq!(colon_row.status, AgentDispatchStatus::Failed);
     }
 
     #[test]
