@@ -149,6 +149,11 @@ readiness probe. If stopping the prior daemon fails, the supervisor SHALL keep
 the prior applied configuration. If the replacement fails after shutdown, it
 SHALL attempt to restore the prior configuration and keep retrying the desired
 generation. Reload failures SHALL be logged with a useful reason.
+The configured `listen` value SHALL parse as a `SocketAddr`; invalid values
+MUST be reported by start, opted-in agent routing and doctor, and MUST NOT
+silently select the loopback default. A child that remains alive but fails its
+authenticated readiness window SHALL be terminated through its owned process
+handle and reaped before the next spawn attempt.
 
 #### Scenario: A replacement fails after the old daemon stops
 
@@ -163,6 +168,18 @@ generation. Reload failures SHALL be logged with a useful reason.
 - **WHEN** the stop operation fails or the recorded process is still listening
 - **THEN** the supervisor does not start or mark the replacement configuration
   as applied
+
+#### Scenario: Invalid listen configuration is surfaced
+
+- **WHEN** `[model_proxy] listen` is not a socket address
+- **THEN** start and opted-in routing report the configuration error, doctor
+  reports it with reachability, and no probe uses the default address
+
+#### Scenario: An unready child does not block future starts
+
+- **WHEN** a spawned child remains alive through the readiness window without
+  serving the authenticated identity endpoint
+- **THEN** the host terminates and reaps that owned child before a later spawn
 
 ### Requirement: Providers form a declarative registry with seam semantics
 
@@ -244,6 +261,10 @@ configured key reference with a non-empty operand. Resolved key material SHALL e
 only in the proxy process's memory: it MUST NOT be written to the state DB,
 logs, status output, or debug formatting, and the host MUST pass providers to
 the daemon by reference, resolving SecretRefs inside the proxy process.
+The host-owned attribution secret SHALL be read only after validating its owner,
+permissions, link count and bounded size with the shared secret-file policy.
+An existing file that fails that policy SHALL be refused; the host MUST NOT use
+or silently replace it.
 
 #### Scenario: A raw key is refused
 

@@ -91,9 +91,9 @@ fn secret_for_path(path: &std::path::Path) -> Result<Vec<u8>> {
 const ATTRIBUTION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn read_host_secret(path: &std::path::Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read_to_string(path)
+    let raw = thegn_core::fsperm::read_owner_only_secret_file(path, 64)
         .with_context(|| format!("read proxy secret {}", path.display()))?;
-    thegn_core::proxy::attribution::parse_secret_hex(raw.trim())
+    thegn_core::proxy::attribution::parse_secret_hex(&raw)
         .with_context(|| format!("invalid model-proxy secret file {}", path.display()))
 }
 
@@ -261,11 +261,11 @@ pub fn tgproxy_status_line(found: Option<&std::path::Path>) -> String {
     )
 }
 
-/// Parses the configured listen address (loopback default on parse failure).
-pub fn listen_addr(cfg: &ModelProxyConfig) -> SocketAddr {
+/// Parses the configured listen address, preserving invalid values as config errors.
+pub fn listen_addr(cfg: &ModelProxyConfig) -> Result<SocketAddr> {
     cfg.listen
         .parse()
-        .unwrap_or_else(|_| "127.0.0.1:8383".parse().unwrap())
+        .with_context(|| format!("invalid [model_proxy] listen address {:?}", cfg.listen))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +310,10 @@ fn probe(cfg: &ModelProxyConfig) -> ProbeState {
         Ok(secret) => secret,
         Err(error) => return ProbeState::LocalError(error.to_string()),
     };
-    probe_with(listen_addr(cfg), &secret)
+    match listen_addr(cfg) {
+        Ok(addr) => probe_with(addr, &secret),
+        Err(error) => ProbeState::LocalError(error.to_string()),
+    }
 }
 
 fn probe_with(addr: SocketAddr, secret: &[u8]) -> ProbeState {
@@ -368,8 +371,11 @@ fn probe_with(addr: SocketAddr, secret: &[u8]) -> ProbeState {
 }
 
 /// Whether the configured listener proves this daemon's authenticated identity.
-pub fn probe_up(cfg: &ModelProxyConfig) -> bool {
-    matches!(probe(cfg), ProbeState::Owned)
+pub fn probe_up(cfg: &ModelProxyConfig) -> Result<bool> {
+    let addr = listen_addr(cfg)?;
+    let secret = host_secret()
+        .with_context(|| format!("cannot load model-proxy secret {}", secret_path().display()))?;
+    Ok(matches!(probe_with(addr, &secret), ProbeState::Owned))
 }
 
 /// Writes the resolved (keys-by-reference) config to the runtime file, returning
@@ -446,13 +452,15 @@ pub fn serve_foreground(cfg: &ModelProxyConfig) -> Result<i32> {
 /// Ensures the proxy is running: a quick probe, then a spawn + short poll if it
 /// is down. Returns `true` when the proxy is up afterwards.
 pub fn ensure_running(cfg: &ModelProxyConfig) -> Result<bool> {
+    listen_addr(cfg)?;
     let secret = host_secret()
         .with_context(|| format!("cannot load model-proxy secret {}", secret_path().display()))?;
     ensure_running_with_secret(cfg, &secret)
 }
 
 fn ensure_running_with_secret(cfg: &ModelProxyConfig, secret: &[u8]) -> Result<bool> {
-    let probe = || probe_with(listen_addr(cfg), secret);
+    let addr = listen_addr(cfg)?;
+    let probe = || probe_with(addr, secret);
     match probe() {
         ProbeState::Owned => return Ok(true),
         ProbeState::Down => {}
@@ -489,6 +497,7 @@ fn ensure_running_with_secret(cfg: &ModelProxyConfig, secret: &[u8]) -> Result<b
             ),
         }
     }
+    terminate_unready_spawned_child()?;
     match probe() {
         ProbeState::Owned => Ok(true),
         ProbeState::Down => Ok(false),
@@ -550,6 +559,9 @@ pub fn agent_proxy_env(cfg: &Config, choice: &str, worktree: &str) -> ProxyEnvDe
     if !mp.enabled {
         return ProxyEnvDecision::Skipped("[model_proxy] disabled".to_string());
     }
+    if let Err(error) = listen_addr(mp) {
+        return ProxyEnvDecision::Skipped(error.to_string());
+    }
     let secret = match host_secret() {
         Ok(secret) => secret,
         Err(error) => {
@@ -576,7 +588,11 @@ fn agent_proxy_env_with_secret_scopes(
     scopes: impl FnOnce(&str) -> (Option<String>, Option<String>),
 ) -> ProxyEnvDecision {
     let mp = &cfg.model_proxy;
-    match probe_with(listen_addr(mp), secret) {
+    let addr = match listen_addr(mp) {
+        Ok(addr) => addr,
+        Err(error) => return ProxyEnvDecision::Skipped(error.to_string()),
+    };
+    match probe_with(addr, secret) {
         ProbeState::Owned => {}
         ProbeState::Down => {
             return ProxyEnvDecision::Skipped(format!("proxy unreachable at {}", mp.listen));
@@ -605,7 +621,7 @@ fn agent_proxy_env_with_secret_scopes(
         zone.as_deref(),
         secret,
     );
-    let base = format!("http://{}", listen_addr(mp));
+    let base = format!("http://{addr}");
     ProxyEnvDecision::Inject(vec![
         ("ANTHROPIC_BASE_URL".to_string(), base.clone()),
         ("ANTHROPIC_API_KEY".to_string(), key.clone()),
@@ -827,6 +843,25 @@ fn ensure_spawn_slot() -> Result<()> {
     }
 }
 
+/// Kill and reap only the child held by our `Child` handle after its readiness
+/// window expired. The handle remains bound to the process we spawned.
+fn terminate_unready_spawned_child() -> Result<()> {
+    let mut spawned = SPAWNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(child) = spawned.as_mut() else {
+        return Ok(());
+    };
+    if let Some(_status) = child.try_wait().context("check unready tgproxy child")? {
+        *spawned = None;
+        return Ok(());
+    }
+    child.kill().context("terminate unready tgproxy child")?;
+    child.wait().context("reap unready tgproxy child")?;
+    *spawned = None;
+    Ok(())
+}
+
 fn wait_for_proxy_exit(old_cfg: &ModelProxyConfig) -> bool {
     for _ in 0..50 {
         if reap_spawned_child() || matches!(probe(old_cfg), ProbeState::Down) {
@@ -854,8 +889,19 @@ fn restart_preflight(
     desired: &ModelProxyConfig,
     probe_new: impl FnOnce(SocketAddr) -> ProbeState,
 ) -> RestartPreflight {
-    let new_addr = listen_addr(desired);
-    if new_addr == listen_addr(old) {
+    let Ok(new_addr) = listen_addr(desired) else {
+        return RestartPreflight::KeepOld(format!(
+            "invalid [model_proxy] listen address {:?}",
+            desired.listen
+        ));
+    };
+    let Ok(old_addr) = listen_addr(old) else {
+        return RestartPreflight::KeepOld(format!(
+            "invalid previous [model_proxy] listen address {:?}",
+            old.listen
+        ));
+    };
+    if new_addr == old_addr {
         return RestartPreflight::Proceed;
     }
     match probe_new(new_addr) {
@@ -876,7 +922,19 @@ fn restart_preflight(
 
 /// The live wrapper: reads the host secret only when the listen address changed.
 fn restart_preflight_live(old: &ModelProxyConfig, desired: &ModelProxyConfig) -> RestartPreflight {
-    if listen_addr(old) == listen_addr(desired) {
+    let Ok(old_addr) = listen_addr(old) else {
+        return RestartPreflight::KeepOld(format!(
+            "invalid previous [model_proxy] listen address {:?}",
+            old.listen
+        ));
+    };
+    let Ok(desired_addr) = listen_addr(desired) else {
+        return RestartPreflight::KeepOld(format!(
+            "invalid [model_proxy] listen address {:?}",
+            desired.listen
+        ));
+    };
+    if old_addr == desired_addr {
         return RestartPreflight::Proceed;
     }
     match host_secret() {
@@ -1320,6 +1378,91 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn host_secret_refuses_a_world_readable_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("secret");
+        std::fs::write(
+            &path,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let error = read_host_secret(&path).unwrap_err();
+        assert!(error.to_string().contains("world-accessible"));
+    }
+
+    #[test]
+    fn malformed_listen_is_reported_and_never_uses_the_default_address() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            listen: "localhost:8383".into(),
+            ..Default::default()
+        };
+
+        let error = listen_addr(&cfg).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("invalid [model_proxy] listen address"));
+        assert!(ensure_running_with_secret(&cfg, b"secret")
+            .unwrap_err()
+            .to_string()
+            .contains("invalid [model_proxy] listen address"));
+
+        let app_cfg = Config {
+            model_proxy: cfg,
+            agents: vec![thegn_core::config::NamedCommand {
+                backends: Vec::new(),
+                name: "test-agent".into(),
+                command: "unused".into(),
+                hints: vec![],
+                provider: None,
+                harness: None,
+                model: None,
+                env: Default::default(),
+                permissions: vec![],
+                resume: false,
+                route_via_proxy: true,
+                drawer_scope: None,
+                drawer_cwd: None,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            agent_proxy_env(&app_cfg, "test-agent", "/tmp/wt"),
+            ProxyEnvDecision::Skipped(reason)
+                if reason.contains("invalid [model_proxy] listen address")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readiness_timeout_cleanup_kills_and_reaps_the_owned_child() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        *SPAWNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+
+        terminate_unready_spawned_child().unwrap();
+
+        assert!(SPAWNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none());
+    }
+
     fn make_tgproxy(directory: &std::path::Path, mode: u32) -> PathBuf {
         let path = directory.join("tgproxy");
         std::fs::write(&path, b"fixture").unwrap();
@@ -1685,8 +1828,8 @@ mod tests {
         });
 
         assert_eq!(result, RestartPreflight::Proceed);
-        assert_eq!(seen, Some(listen_addr(&desired)));
-        assert_ne!(seen, Some(listen_addr(&old)));
+        assert_eq!(seen, Some(listen_addr(&desired).unwrap()));
+        assert_ne!(seen, Some(listen_addr(&old).unwrap()));
     }
 
     #[test]
