@@ -78,7 +78,11 @@ permissions:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-# Runner selection. Self-hosted runners are selected only for a dispatch of the
+# Runner selection. This expression constrains this workflow only. GitHub
+# runner-group access must also limit who can target registered runners. The
+# setup script currently refuses registration because that server-side policy
+# is not verifiable here; keep CI_RUNNER_ISOLATION_READY unset. Self-hosted
+# runners are selected only for a dispatch of the
 # canonical workflow on this repository's `main`, with matching workflow/run
 # SHAs, an explicitly approved actor, and the isolation-ready toggle. Every
 # other context uses GitHub-hosted `ubuntu-latest`. Re-runs must be initiated by
