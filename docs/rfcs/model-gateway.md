@@ -161,6 +161,47 @@ The registry stores a provider account/lane, concrete model/version, operation a
 
 Resolve explicit model pin or named alias, then existing model classes and deterministic auto-routing, respecting current precedence. Record requested alias, resolved revision and actual provider model separately. Exact pins reject replacements. A mid-session preview checks model-bound state, feature loss, context, new maximum cost and cache affinity. A switch affects subsequent admissions. Local models can have zero provider invoice cost while still having a separately attributed compute estimate. Default v0 BYOK qualification covers Anthropic, OpenAI, OpenRouter and configured Ollama, with an operation matrix per lane. An OpenAI-compatible local server can serve Chat without claiming Responses. Later, qualify AI Studio, Vertex, Bedrock, Azure OpenAI, DeepSeek, Mistral, xAI, Groq, Cerebras, Together and Fireworks by operation. Verify local vLLM, llama.cpp, LM Studio and MLX or explicitly authorized iroh hosts through opt-in discovery. Avoid scanning networks or starting paid probes by default.
 
+**THE-2292 qualification ledger, schema `provider-capabilities/1`.** Each
+candidate has a capability revision and explicit endpoint/model scope. Statuses
+apply only to the named fixture and gateway adapter revision. `supported` means
+the fixture passed; `unavailable` means this gateway build has no operation
+handler; `unverified` means no provider-specific evidence has been recorded.
+Shared wire compatibility does not qualify an operation. This ledger is a
+qualification record; runtime capability advertisement and operation-specific
+admission are still pending implementation.
+
+| Candidate | Endpoint / model scope | Capability revision / API revision | Chat Completions | Responses | Embeddings | Additional evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| Anthropic | configured `/v1/messages` endpoint and model | `gateway-chat-1` / `2023-06-01` | unverified (translated Chat) | unavailable | unavailable | Native Messages adapter; no Chat-translation fixture recorded |
+| OpenAI | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider-specific qualification fixture recorded |
+| OpenRouter | configured `/api/v1` endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Custom context is configurable; ultimate provider, region and retention unverified |
+| AI Studio | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Vertex | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Reserved adapter; no provider fixture |
+| Bedrock | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Reserved adapter; no provider fixture |
+| Azure OpenAI | `/openai/deployments/fixture-deployment` | `gateway-chat-1` / Azure REST API `2024-10-21` | supported ([fixture](../../crates/thegn-proxy/tests/fixtures/azure-openai-chat-2024-10-21.json)) | unavailable | unavailable | Request/response shape only; no account or regional qualification |
+| DeepSeek | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Mistral | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| xAI | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Groq | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Cerebras | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Together | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Fireworks | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Ollama | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Explicit configuration only; no local fixture |
+| vLLM | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| llama.cpp | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| LM Studio | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| MLX | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| Approved iroh host | enrolled host endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No enrolled-host qualification fixture |
+
+The owning delivery change must add runtime capability advertisement and
+operation admission, fixtures for embeddings dimensions/encoding/index order/
+usage/input bounds/malformed results, and approved-endpoint discovery. Until
+explicit OpenRouter constraints and pre-dispatch admission exist, no OpenRouter
+lane may satisfy a policy that requires an enforced ultimate provider, region,
+or retention term. Caller-supplied values cannot establish those constraints.
+Optional balance alerts are advisory signals only and cannot establish a hard
+budget or justify fallback.
+
 | Signal                         | Routing decision                                                                                                                                                                                                | What the caller sees                                                                                 |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Quota or 429                   | Honor documented retry/reset headers, deadline and per-key request/token buckets. Wait or choose an eligible alternative. Bound missing/malformed time hints.                                                   | A cancellable queue position or typed exhaustion result.                                             |

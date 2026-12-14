@@ -369,6 +369,46 @@ mod tests {
     }
 
     #[test]
+    fn custom_context_limits_are_preserved_per_lane() {
+        let mut c = base_cfg();
+        c.providers.extend([
+            ProviderEntry {
+                name: "small-context".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                context_limit: 4096,
+                subscription: true,
+                ..Default::default()
+            },
+            ProviderEntry {
+                name: "large-context".into(),
+                base_url: "http://127.0.0.1:11435/v1".into(),
+                context_limit: 32768,
+                subscription: true,
+                ..Default::default()
+            },
+        ]);
+        c.routes.push(RouteEntry {
+            name: "mixed".into(),
+            backends: vec![
+                RouteBackend {
+                    provider: "small-context".into(),
+                    model: "small-model".into(),
+                },
+                RouteBackend {
+                    provider: "large-context".into(),
+                    model: "large-model".into(),
+                },
+            ],
+            ..Default::default()
+        });
+
+        let config = build(&c).unwrap();
+        let lanes = &config.routes[0].priority;
+        assert_eq!(lanes[0].context_limit, 4096);
+        assert_eq!(lanes[1].context_limit, 32768);
+    }
+
+    #[test]
     fn build_rejects_nan_rate_before_constructing_runtime_config() {
         let mut c = base_cfg();
         c.providers.push(ProviderEntry {

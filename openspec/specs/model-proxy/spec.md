@@ -219,6 +219,26 @@ shaping MUST live only inside the adapter implementation files.
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
 
+### Requirement: Configured context limits apply independently to every route lane
+
+A configured non-zero provider context limit SHALL be checked against the
+gateway's estimated request size before dispatch on both buffered and streaming
+routes. A lane that exceeds its own limit SHALL be skipped without upstream I/O,
+while later lanes remain eligible under their own limits. A zero limit means
+unknown and SHALL retain the existing unbounded behavior.
+
+#### Scenario: Context limit skips only the smaller lane
+
+- **WHEN** an estimated request exceeds the first lane's configured context
+  limit but fits a later lane's limit
+- **THEN** buffered and streaming routing skip the first lane without a request
+  and dispatch to the later lane
+
+#### Scenario: Context limit permits a fitting first lane
+
+- **WHEN** an estimated request fits the first lane's configured context limit
+- **THEN** the first lane is selected and later lanes receive no request
+
 ### Requirement: Cost receipts preserve versioned provider accounting
 
 The model proxy's core accounting SHALL represent usage as integer
