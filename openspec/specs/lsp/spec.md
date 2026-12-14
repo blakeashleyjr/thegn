@@ -6,6 +6,19 @@ TBD - created by archiving change add-generic-lsp-registry. Update Purpose after
 
 ## Requirements
 
+### Requirement: Cancellation callbacks are scoped to their waiter
+
+`CancelToken::on_cancel` SHALL return a registration handle that unregisters its
+callback when dropped. Waiters SHALL retain that handle only while they are
+waiting, so completed, timed-out, or admitted work does not accumulate callbacks
+on a reused token.
+
+#### Scenario: A completed admission releases its cancellation callback
+
+- **WHEN** a queued admission returns after cancellation or timeout
+- **THEN** its cancellation callback is removed from the token while callbacks
+  for active waiters remain available for cancellation
+
 ### Requirement: Arbitrary language servers are declared in one registry
 
 thegn SHALL treat `[[lsp.servers]]` as a full server registry, not an

@@ -1864,6 +1864,20 @@ The control plane MUST remain ssh (mosh cannot pipe non-interactive commands).
 - **THEN** it attaches over mosh if the VM has `mosh-server` (and the host has
   `mosh`), otherwise it transparently falls back to ssh — never failing the pane
 
+#### Scenario: A non-zero mosh session exit does not replay its command
+
+- **WHEN** the mosh client starts and later exits non-zero, including after a
+  startup or UDP diagnostic
+- **THEN** the bridge preserves mosh's failure without running the command again
+  over ssh or marking mosh unavailable for the VM, because client output cannot
+  prove that the remote command never started
+
+#### Scenario: The mosh client cannot be spawned
+
+- **WHEN** the local system cannot spawn the mosh client process
+- **THEN** the bridge may mark mosh unavailable for the VM and retry the command
+  over ssh because no mosh client could have sent it
+
 ### Requirement: SSH-placement mosh panes fall back to ssh when mosh cannot start
 
 thegn SHALL wrap an ssh-placement interactive pane whose transport is mosh in a

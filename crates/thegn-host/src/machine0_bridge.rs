@@ -318,33 +318,20 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
 
     if try_mosh {
         let margv = mosh_argv(&shim, cmd)?;
-        // SPAWN (not exec) so we survive a mosh failure and can fall back to ssh
-        // in this same live pane. mosh owns our stdio/TTY while it runs; this
-        // bridge is an off-loop CLI process, so a blocking child wait is fine.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "off-loop CLI bridge: block on the mosh child so a UDP-blocked \
-                      timeout falls back to ssh instead of killing the pane"
-        )]
-        let status = std::process::Command::new(&margv[0])
-            .args(&margv[1..])
-            .status();
-        match status {
-            // Clean mosh session (incl. a normal logout) → mosh works here; drop
-            // any stale marker and close the pane as usual.
-            Ok(s) if s.success() => {
-                clear_nomosh(name);
-                return Ok(());
-            }
-            // Non-zero exit (the UDP-blocked "Timed out waiting for server" case
-            // exits non-zero after ~18s) or a spawn error → remember mosh is bad
-            // for this VM, reset the terminal mosh may have dirtied, and fall
-            // through to the plain-ssh exec below.
-            _ => {
+        // A client diagnostic cannot prove the remote command did not start:
+        // UDP loss can hide the server's state after it releases the command.
+        // Only a local spawn failure is unambiguous evidence that mosh never
+        // ran, so only that case may retry the command over ssh.
+        return run_mosh_attempt(
+            &margv,
+            || {
                 note_nomosh(name);
                 reset_terminal();
-            }
-        }
+                let argv = ssh_argv(&shim, cmd, true)?;
+                exec_ssh(&argv)
+            },
+            || clear_nomosh(name),
+        );
     }
 
     // Plain ssh: chosen up front (non-mosh transport, mosh-less image, or a
@@ -352,6 +339,32 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
     let argv = ssh_argv(&shim, cmd, interactive)?;
     // CLI bridge process: hand the PTY/stdio to ssh from here.
     exec_ssh(&argv)
+}
+
+fn run_mosh_attempt(
+    margv: &[String],
+    on_spawn_failure: impl FnOnce() -> Result<()>,
+    on_success: impl FnOnce(),
+) -> Result<()> {
+    let mut child = match std::process::Command::new(&margv[0])
+        .args(&margv[1..])
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return on_spawn_failure(),
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "off-loop CLI bridge: wait for mosh to finish"
+    )]
+    let status = child.wait().context("machine0-ssh: wait for mosh")?;
+    if status.success() {
+        on_success();
+        Ok(())
+    } else {
+        Err(anyhow!("machine0-ssh: mosh session exited with {status}"))
+    }
 }
 
 /// Replace this process with ssh (Unix: `exec` — ssh owns the PTY/stdio and we
@@ -394,6 +407,57 @@ mod tests {
         // unlike the down-marker's freshness window.
         assert!(should_skip_mosh(true), "marker present ⇒ skip mosh");
         assert!(!should_skip_mosh(false), "no marker ⇒ attempt mosh");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mosh_nonzero_exit_with_ambiguous_diagnostic_does_not_replay_command() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ssh_invocations = AtomicUsize::new(0);
+        let marker_written = AtomicBool::new(false);
+        let margv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf '%s\\n' 'mosh: Did not find mosh server startup message.' >&2; exit 1"
+                .to_string(),
+        ];
+        let result = run_mosh_attempt(
+            &margv,
+            || {
+                marker_written.store(true, Ordering::SeqCst);
+                ssh_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(result.is_err());
+        assert_eq!(ssh_invocations.load(Ordering::SeqCst), 0);
+        assert!(!marker_written.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mosh_spawn_failure_falls_back_to_ssh_and_marks_unavailable() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ssh_invocations = AtomicUsize::new(0);
+        let marker_written = AtomicBool::new(false);
+        let margv = ["/missing/machine0-mosh-client".to_string()];
+        let result = run_mosh_attempt(
+            &margv,
+            || {
+                marker_written.store(true, Ordering::SeqCst);
+                ssh_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(ssh_invocations.load(Ordering::SeqCst), 1);
+        assert!(marker_written.load(Ordering::SeqCst));
     }
 
     #[test]
