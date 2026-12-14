@@ -30,7 +30,13 @@ fn validate_form(form: &Expr) -> Result<(), String> {
         return Err("form has no action".to_owned());
     };
     if head == "deny" && atom(items.get(1)) == Some("default") {
-        return Ok(());
+        return match items {
+            [_, _, Expr::List(message)] if atom(message.first()) == Some("with") => {
+                validate_filter(message)
+            }
+            [_, _] => Ok(()),
+            _ => Err("malformed deny default rule".to_owned()),
+        };
     }
     if !matches!(head, "allow" | "deny") || items.len() < 2 {
         return Err("expected allow or deny rule".to_owned());
@@ -357,6 +363,18 @@ mod tests {
         ] {
             assert!(lint(&format!("(version 1)\n{rule}")).is_err(), "{rule}");
         }
+    }
+
+    #[test]
+    fn lint_rejects_trailing_items_after_deny_default() {
+        for rule in [
+            "(deny default (with mesage \"x\"))",
+            "(deny default file-write* (bogus))",
+            "(deny default (with message \"x\") file-read*)",
+        ] {
+            assert!(lint(&format!("(version 1)\n{rule}")).is_err(), "{rule}");
+        }
+        assert!(lint("(version 1)\n(deny default (with message \"x\"))").is_ok());
     }
 
     #[test]

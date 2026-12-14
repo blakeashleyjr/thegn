@@ -900,6 +900,7 @@ mod tests {
             path: "a.rs".into(),
             applied: 1,
             skipped_drift: 0,
+            skipped_invalid: 0,
             error: None,
         });
         let _ = o.apply_tx.send(r); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away

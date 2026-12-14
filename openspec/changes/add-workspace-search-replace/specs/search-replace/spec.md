@@ -38,6 +38,12 @@ invalid regex MUST surface as an inline error without starting a search, and
 a match row MUST offer an editor-seam handoff opening the file at that line.
 Surface state persists for the session only — no database write.
 
+With case-sensitive matching disabled, literal mode SHALL fold ASCII letters
+only and use ASCII `\w` characters for whole-word boundaries; regex mode SHALL
+use the regex engine's Unicode case folding and word boundaries. Glob matching
+SHALL memoize repeated suffix states so user-supplied `**` patterns do not cause
+exponential backtracking.
+
 #### Scenario: A toggled-off match is not applied
 
 - **WHEN** the user deselects one match in a file and applies
@@ -50,6 +56,18 @@ Surface state persists for the session only — no database write.
 - **THEN** each match's preview shows the captured name substituted before
   any apply happens
 
+#### Scenario: Literal and regex modes have explicit case semantics
+
+- **WHEN** the user searches for `é` with case sensitivity disabled
+- **THEN** literal mode does not match `É`, while regex mode may match it under
+  Unicode case folding
+
+#### Scenario: Repeated double-star globs stay bounded
+
+- **WHEN** a long path is checked against a glob with several `**` groups and
+  repeated literal suffixes
+- **THEN** the matcher evaluates each pattern and path offset state at most once
+
 ### Requirement: Replacements apply through one guarded write path
 
 All replacement writes — from the surface, the CLI, and the structural tier —
@@ -59,15 +77,23 @@ snapshot still holds (a drifted match MUST be skipped and reported, never
 applied against changed content), applies edits bottom-up, and writes
 atomically (temp-then-rename in place, permissions preserved). The path MUST
 confine writes to the worktree root (no symlink escape) and MUST always
-exclude `.git/`. One file's failure (read-only, permission denied) MUST be
-reported per-file without aborting the batch, and the apply summary MUST be
-surfaced — never silently swallowed.
+exclude `.git/`. Invalid or overlapping spans MUST be counted separately from
+matches skipped because the source changed. One file's failure (read-only,
+permission denied) MUST be reported per-file without aborting the batch, and
+the apply summary MUST be surfaced — never silently swallowed.
 
 #### Scenario: A file changed since the scan is skipped
 
 - **WHEN** a matched line was modified between search and apply
 - **THEN** that match is skipped, the report names the file as drifted, and
   the other files' replacements still apply
+
+#### Scenario: An invalid edit span is not reported as drift
+
+- **WHEN** an edit span is out of range or overlaps another accepted span on an
+  unchanged line
+- **THEN** the apply summary counts it as invalid and leaves the drift count at
+  zero
 
 #### Scenario: A read-only worktree reports instead of aborting
 
