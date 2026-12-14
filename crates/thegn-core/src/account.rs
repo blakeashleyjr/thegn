@@ -1645,6 +1645,13 @@ mod tests {
         assert_eq!(db.slug_for_repo(&real, "foo").unwrap(), "foo-2");
         let mut cfg = foo_config();
         cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real);
+        // THE-3504: a symlinked spelling matches only through the identity
+        // captured at config admission, so capture it as admission would.
+        crate::workspace_overlay::normalize_repo_paths(
+            &mut cfg.workspace,
+            &crate::config::PathExpansionContext::from_home(dir.real_path().to_path_buf()),
+        );
+        crate::workspace_overlay::capture_repo_identities(&mut cfg.workspace);
         for slug in ["foo", "foo-2"] {
             assert_eq!(
                 active_name(&cfg, &db, "/wt", Some(slug), "codex").as_deref(),
