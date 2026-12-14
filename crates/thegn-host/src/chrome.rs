@@ -3075,18 +3075,22 @@ pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, R
     let rl = seg_width(&r);
     // `Line::Split` right-aligns the right cluster: it begins at `cols - rl`.
     let base = (rect.x + rect.cols).saturating_sub(rl);
+    let end = rect.x.saturating_add(rect.cols);
     spans
         .into_iter()
-        .map(|(id, off, w)| {
-            (
+        .filter_map(|(id, off, w)| {
+            let x = base.saturating_add(off);
+            let start = x.max(rect.x);
+            let stop = x.saturating_add(w).min(end);
+            (stop > start).then_some((
                 id,
                 Rect {
-                    x: base + off,
+                    x: start,
                     y: rect.y,
-                    cols: w,
+                    cols: stop - start,
                     rows: 1,
                 },
-            )
+            ))
         })
         .collect()
 }

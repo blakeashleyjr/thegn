@@ -53,6 +53,13 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
   the left and right clusters never overlap, and clipping keeps wide glyphs
   whole without leaving padding before an ellipsis
 
+#### Scenario: Mandatory statusbar chips fit the physical row
+
+- **WHEN** the remaining width cannot hold both the key-lock label and the
+  persistent daemon chip
+- **THEN** the lock label yields to the daemon glyph, and hit spans cover only
+  cells painted within the row
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position

@@ -176,7 +176,8 @@ clipped first, then items are shed in this order: the `loc`, `tests`, `pr`
 and `disk` widgets, `status`, other widgets, then the quieter badges (media,
 ingress, disk warning, network, usage, notifications, PR queue, merge queue,
 CI, zoom, maximized, sync, attention) — the `✋`, `LOCKED`, help and daemon
-chips are never the ones to go.
+chips are last to go. At the narrowest widths, the lock label yields to the
+daemon glyph so the right cluster stays within the row.
 Clipped status text ends at a whole glyph, with the ellipsis taking the place
 of a trailing pad cell.
 

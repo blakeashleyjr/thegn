@@ -5740,7 +5740,7 @@ fn statusbar_overflow_sheds_widgets_first_and_spans_match_paint() {
         },
         ..Default::default()
     };
-    for cols in [60usize, 80, 100] {
+    for cols in 10usize..=100 {
         let rect = Rect {
             x: 0,
             y: 0,
@@ -5753,14 +5753,18 @@ fn statusbar_overflow_sheds_widgets_first_and_spans_match_paint() {
             ids.contains(&BarItemId::Badge(BarBadge::Persist)),
             "daemon chip dropped at cols={cols}: {ids:?}"
         );
-        assert!(
-            ids.contains(&BarItemId::Badge(BarBadge::Lock)),
-            "LOCKED dropped at cols={cols}: {ids:?}"
-        );
-        assert!(
-            ids.contains(&BarItemId::Badge(BarBadge::Attention)),
-            "✋ dropped at cols={cols}: {ids:?}"
-        );
+        if cols >= 30 {
+            assert!(
+                ids.contains(&BarItemId::Badge(BarBadge::Lock)),
+                "LOCKED dropped at cols={cols}: {ids:?}"
+            );
+        }
+        if cols >= 60 {
+            assert!(
+                ids.contains(&BarItemId::Badge(BarBadge::Attention)),
+                "✋ dropped at cols={cols}: {ids:?}"
+            );
+        }
         let mut s = Surface::new(cols, 1);
         draw_statusbar(&mut s, rect, &model);
         let text = s.screen_chars_to_string();
@@ -5804,6 +5808,7 @@ fn statusbar_never_overlaps() {
         },
         loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
         status: "workspace 界 status text with enough padding to clip ".into(),
+        key_locked: true,
         keyhints: vec![("Alt-x".into(), "close pane".into())],
         ..Default::default()
     };
@@ -5850,60 +5855,64 @@ fn statusbar_never_overlaps() {
 
 #[test]
 fn statusbar_badge_golden_set() {
-    use unicode_width::UnicodeWidthStr;
-
-    let mut model = FrameModel::default();
-    model.sidebar_status.attention.insert(
-        "/wt/blocked".into(),
-        thegn_core::attention::AttentionScore {
-            tier: thegn_core::attention::AttentionTier::Blocked,
-            sub: 0,
-            reason: thegn_core::attention::AttentionReason::AgentNeedsInput,
-            since: None,
-            episode: 0,
-        },
-    );
-    let glyphs = crate::caps::active_glyphs();
-    for cols in [30usize, 80, 200] {
-        let items = crate::chrome::statusbar_items_fitted(&model, cols);
-        let badges: Vec<_> = items
-            .iter()
-            .filter_map(|(id, segs)| match id {
-                BarItemId::Badge(badge) => Some((
-                    *badge,
-                    segs.iter().map(|seg| seg.text.as_str()).collect::<String>(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            badges,
-            vec![
-                (
-                    BarBadge::Attention,
-                    format!(" {} 1 ", glyphs.attention)
-                ),
-                (BarBadge::Persist, format!(" {} ", glyphs.dot_hollow)),
-            ],
-            "badge frame at width {cols}"
-        );
-        let expected = format!("  {} 1   {}  ", glyphs.attention, glyphs.dot_hollow);
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            cols,
-            rows: 1,
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        let model = FrameModel {
+            bars: thegn_core::config::BarsConfig {
+                bottom_left: vec!["help".into(), "keyhints".into()],
+                bottom_right: vec!["loc".into()],
+                ..Default::default()
+            },
+            loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+            key_locked: true,
+            keyhints: vec![("Alt-x".into(), "close pane".into())],
+            ..Default::default()
         };
-        let mut surface = Surface::new(cols, 1);
-        draw_statusbar(&mut surface, rect, &model);
-        let row = surface.screen_chars_to_string();
-        let row = row.lines().next().unwrap_or_default();
-        assert!(
-            row.ends_with(expected.as_str()),
-            "badge frame at width {cols}: {row:?}"
+        let glyph = crate::caps::active_glyphs().dot_hollow;
+        let lock = format!(
+            " \u{2301} {} ",
+            crate::i18n_surface::status(crate::i18n_surface::StatusText::Locked)
         );
-        assert_eq!(UnicodeWidthStr::width(row), cols);
-    }
+        let daemon = format!(" {glyph} ");
+        let loc_count = thegn_core::loc::LocReport::total_only(12_345).compact_total();
+        let loc = crate::i18n_surface::loc(&loc_count);
+        let right_narrow = format!(" {lock} {daemon} ");
+        let right_wide = format!("{loc} {lock} {daemon} ");
+        let left_short = "  ?  ";
+        let left_full = "  ?  Alt-x close pane";
+        for (cols, expected_left, expected_right, loc_survives) in [
+            (30usize, left_short, right_narrow.as_str(), false),
+            (40, left_short, right_wide.as_str(), true),
+            (80, left_full, right_wide.as_str(), true),
+            (200, left_full, right_wide.as_str(), true),
+        ] {
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
+            };
+            let items = crate::chrome::statusbar_items_fitted(&model, cols);
+            assert_eq!(
+                items.iter().any(|(id, _)| *id == BarItemId::Widget("loc".into())),
+                loc_survives,
+                "LOC survivor at {cols}"
+            );
+            assert!(items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock)));
+            assert!(items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist)));
+            let mut surface = Surface::new(cols, 1);
+            draw_statusbar(&mut surface, rect, &model);
+            let row = surface.screen_chars_to_string();
+            let row = row.lines().next().unwrap_or_default();
+            let expected = format!(
+                "{expected_left}{}{expected_right}",
+                " ".repeat(
+                    cols - unicode_width::UnicodeWidthStr::width(expected_left)
+                        - unicode_width::UnicodeWidthStr::width(expected_right.as_str())
+                )
+            );
+            assert_eq!(row, expected, "full statusbar frame at {cols}");
+        }
+    });
 }
 
 /// Regression: with the *shipped* `top_right` (nine stats, five of which the
