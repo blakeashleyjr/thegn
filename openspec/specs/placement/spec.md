@@ -64,6 +64,13 @@ axis; a sum above `u64::MAX` is ineligible. These arithmetic guarantees
 describe the in-memory check. The SQLite reservation statement is a separate
 numeric boundary and is not covered by this in-memory guarantee.
 
+#### Scenario: Saturated SQLite ceiling permits a representable request
+
+- **WHEN** a host spec or computed ceiling exceeds SQLite's signed integer
+  range and is persisted as a saturated ceiling of `i64::MAX`
+- **THEN** the reservation guard treats that ceiling as `i64::MAX` and admits
+  a normal request whose floor fits, while refusing memory floors that exceed
+  the representable range
 ### Requirement: Hosts with unknown specs never pack
 
 thegn SHALL treat a host without an authoritative resource spec as
