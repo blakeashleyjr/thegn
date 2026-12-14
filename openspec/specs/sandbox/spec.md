@@ -2039,6 +2039,36 @@ leave the worktree unbound so the caller can provision a fresh sandbox.
 - **THEN** the spare is quarantined, the claim is not published, and the caller
   falls back to fresh provisioning
 
+### Requirement: Provider panes enter the resolved provider workdir
+
+A managed provider pane SHALL change into the resolved env's explicit provider
+`workdir` before shell setup runs. When no explicit workdir is configured, it
+SHALL use the cached sandbox home workspace or the remote home fallback.
+
+#### Scenario: Explicit provider workdir differs from the cached home
+
+- **WHEN** the selected provider env configures `/srv/code` and the sandbox home
+  cache resolves to `/root`
+- **THEN** the pane changes into `/srv/code` before running shell setup
+
+### Requirement: Deferred attach refusals provide safe retry guidance
+
+A refusal while an agent's provider setup is pending SHALL sanitize displayed
+choice, worktree and setup-step text. It SHALL provide a shell-quoted retry
+command when the worktree path can be shown intact within the display cap; for
+lossy paths, it SHALL direct the user to run `thegn env up` from the worktree.
+
+#### Scenario: Retry path contains shell metacharacters
+
+- **WHEN** the pending worktree path contains a semicolon but is otherwise
+  displayable intact
+- **THEN** the retry command quotes the original path as one shell argument
+
+#### Scenario: Retry path cannot be displayed intact
+
+- **WHEN** the worktree path contains control bytes or exceeds the display cap
+- **THEN** the refusal directs the user to run `thegn env up` from the worktree
+
 ### Requirement: Workspace env selection preserves an explicitly configured local main env
 
 Environment selection precedence SHALL be worktree > workspace > repo `.thegn.toml` > configured default. When `sandbox.main_env` names a local env and the main checkout has no worktree env selection, `thegn env set <remote> --workspace` SHALL record `main_env` for the main checkout while linked worktrees inherit the workspace env. The command SHALL report the count of registered existing worktrees without their own env selection and require confirmation when that count is nonzero; `--yes` SHALL allow non-interactive confirmation.

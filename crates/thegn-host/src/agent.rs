@@ -1654,7 +1654,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         is_remote: env_is_remote,
         cwd_override,
         location,
-        provider_workdir: provider_workdir.clone(),
+        provider_workdir,
         degraded_from_provider,
         route_ssh_target,
         admission,

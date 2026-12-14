@@ -33,8 +33,7 @@ fn cache_dir() -> PathBuf {
     state_root().join("sandbox-home")
 }
 
-/// The pre-THE-2040 location under `thegn_dir()` (`$HOME`-relative). Read-only:
-/// a hit is promoted into [`cache_dir`].
+/// The pre-THE-2040 location under `thegn_dir()` (`$HOME`-relative).
 fn legacy_cache_dir() -> PathBuf {
     thegn_core::util::thegn_dir().join("sandbox-home")
 }
@@ -82,8 +81,9 @@ pub fn cache_home(id: &str, home: &str) {
 /// previously-poisoned value (interior whitespace) so a bad cache written by an
 /// older build self-heals to the bare default until the next provision re-probes.
 ///
-/// Falls back to the legacy `thegn_dir()` location; a valid legacy value is
-/// promoted into the shared state dir (best-effort) and returned.
+/// Falls back to the legacy `thegn_dir()` location. Lookups deliberately do not
+/// promote legacy values: doing so can race cache invalidation and restore a
+/// stale home after teardown.
 pub fn cached_home(id: &str) -> Option<String> {
     let read = |path: PathBuf| {
         std::fs::read_to_string(path)
@@ -94,9 +94,7 @@ pub fn cached_home(id: &str) -> Option<String> {
     if let Some(home) = read(cache_file(id)) {
         return Some(home);
     }
-    let home = read(legacy_cache_dir().join(id))?;
-    cache_home(id, &home);
-    Some(home)
+    read(legacy_cache_dir().join(id))
 }
 
 /// The default workspace dir under a sandbox `$HOME` (the repo clone root).
@@ -203,7 +201,8 @@ pub fn clear_provisioned(id: &str) {
     let _ = std::fs::remove_file(legacy_provisioned_dir().join(id)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     let _ = thegn_core::fsperm::open_private_dir(&cache_dir()).and_then(|dir| dir.remove_file(id));
-    let _ = std::fs::remove_file(legacy_cache_dir().join(id)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    let _ = thegn_core::fsperm::open_private_dir(&legacy_cache_dir())
+        .and_then(|dir| dir.remove_file(id)); // best-effort: cleanup: no-follow pinned legacy cache dir
 }
 
 /// The sandbox login's real `$HOME` (absolute), via one cheap exec. Falls back to
@@ -346,6 +345,48 @@ mod tests {
     fn explicit_workdir_wins_over_cache() {
         // No cache lookup at all when the env pins a workdir.
         assert_eq!(resolve(&pc("machine0", "/srv/code"), "id-1"), "/srv/code");
+    }
+
+    #[test]
+    fn legacy_home_lookup_does_not_restore_cache_after_invalidation() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "tg-legacy-home";
+        std::fs::create_dir_all(legacy_cache_dir()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(legacy_cache_dir(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(legacy_cache_dir().join(id), "/home/ubuntu").unwrap();
+
+        assert_eq!(cached_home(id).as_deref(), Some("/home/ubuntu"));
+        assert!(!cache_file(id).exists(), "legacy lookup must not promote");
+        clear_provisioned(id);
+        assert_eq!(cached_home(id), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_home_invalidation_does_not_follow_cache_directory_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("tg-legacy-symlink");
+        std::fs::write(&outside_file, "/home/ubuntu").unwrap();
+        let legacy = legacy_cache_dir();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        if legacy.exists() {
+            std::fs::remove_dir_all(&legacy).unwrap();
+        }
+        symlink(outside.path(), &legacy).unwrap();
+
+        clear_provisioned("tg-legacy-symlink");
+        assert!(
+            outside_file.exists(),
+            "unlink must stay anchored to cache dir"
+        );
     }
 
     #[test]
