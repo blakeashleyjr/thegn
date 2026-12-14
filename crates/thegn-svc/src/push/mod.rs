@@ -329,7 +329,7 @@ pub(crate) fn transport_error(error: &reqwest::Error) -> PushError {
     }
 }
 
-pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> RenderedNotification {
+pub(crate) fn legacy_rendered(msg: &PushMessage, flavor: MarkdownFlavor) -> RenderedNotification {
     RenderedNotification {
         kind: thegn_core::notification::NotificationKind::Assigned,
         priority: msg.priority,
@@ -337,7 +337,11 @@ pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> Ren
         worktree: String::new(),
         timestamp: 0,
         title: msg.title.clone(),
-        message: msg.body.clone(),
+        message: if flavor == MarkdownFlavor::Slack {
+            thegn_core::notification_render::escape_text(&msg.body, flavor)
+        } else {
+            msg.body.clone()
+        },
     }
 }
 

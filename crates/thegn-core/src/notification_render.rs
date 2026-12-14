@@ -254,10 +254,18 @@ pub fn truncate_escaped(
         // Every `&` in Slack output opens an entity; an `&` with no closing
         // `;` after it in the kept prefix is a split entity.
         MarkdownFlavor::Slack => {
-            if let Some(amp) = prefix.rfind('&')
-                && !prefix[amp..].contains(';')
-            {
-                prefix.truncate(amp);
+            // Only back off for an actual partial Slack entity. Legacy
+            // PushMessage bodies are raw text, so an ordinary `R&D` must not
+            // be mistaken for the start of an escape sequence.
+            const ENTITIES: [&str; 3] = ["&amp;", "&lt;", "&gt;"];
+            if let Some(amp) = prefix.rfind('&') {
+                let suffix = &prefix[amp..];
+                if ENTITIES
+                    .iter()
+                    .any(|entity| entity.starts_with(suffix) && suffix != *entity)
+                {
+                    prefix.truncate(amp);
+                }
             }
         }
         // Escapes are `\x` pairs, so an odd trailing run of backslashes ends
@@ -282,6 +290,11 @@ fn sanitize(value: &str) -> String {
             c => Some(c),
         })
         .collect()
+}
+
+/// Sanitize and escape raw text for a provider's markup dialect.
+pub fn escape_text(value: &str, flavor: MarkdownFlavor) -> String {
+    escape(&sanitize(value), flavor)
 }
 
 fn escape(value: &str, flavor: MarkdownFlavor) -> String {

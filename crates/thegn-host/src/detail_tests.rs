@@ -2729,6 +2729,32 @@ fn slash_filters_rows_and_escape_clears_before_closing() {
 }
 
 #[test]
+fn promoted_worktree_notification_stays_live_in_overlay_and_chip() {
+    // The age-only host predicates put this promoted Info-default kind in
+    // Older and omit it from the chip despite the hydrated Alert override.
+    let now = thegn_core::util::now();
+    let mut model = FrameModel::default();
+    model.panel.notifications.push(thegn_core::notification::Notification {
+        id: 7,
+        kind: thegn_core::notification::NotificationKind::WorktreeCreated,
+        source_ref: "worktree".into(),
+        message: "promoted ready worktree".into(),
+        created_at_ms: now - 90_000,
+        read: false,
+        worktree_path: String::new(),
+    });
+    model.panel.notification_priority.insert(
+        "worktree_created",
+        thegn_core::notification::Priority::Alert,
+    );
+
+    assert_eq!(crate::handlers::attention::rollup(&model).count(), 1);
+    let texts = list_texts(&open_notifications(&model));
+    assert!(texts.iter().any(|text| text.contains("promoted ready worktree")));
+    assert!(!texts.iter().any(|text| text.starts_with("Older")), "{texts:?}");
+}
+
+#[test]
 fn grouped_overlay_renders_counts_groups_older_and_key_footer() {
     let mut model = FrameModel::default();
     for i in 0..3 {

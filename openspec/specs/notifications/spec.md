@@ -15,7 +15,8 @@ older than 24 hours SHALL be stale; a kind promoted above Info SHALL not age out
 as Info, and a kind demoted to Info SHALL. `agent_attention`
 notifications older than 24 hours SHALL be stale only when a non-interactive
 pipeline lane raised them (source `escalation:{row}@…`); interactive agent
-attention SHALL not age out by time alone.
+attention SHALL not age out by time alone unless its effective priority is
+Info, in which case the Info age rule wins even for interactive attention.
 
 #### Scenario: Old informational notification
 
@@ -107,7 +108,8 @@ toggle forces it on; the runtime toggle MUST override the schedule. With
 
 #### Scenario: Quiet hours hold a normal notification
 
-- **WHEN** the current time is inside a configured quiet window and a
+- **WHEN** `[notifications.dnd] enabled = true`, the current time is inside a
+  configured quiet window, and a
   below-`allow_priority` notification arrives
 - **THEN** it is recorded in the inbox but no toast, desktop, or sound fires
 
@@ -233,7 +235,7 @@ its hydrated inbox or badge data empty while preserving the diagnostic.
 
 ### Requirement: One statusbar attention chip
 
-The statusbar SHALL carry a single attention chip: `✋ N` where N is the number of needs-you worktrees plus unread Alert notifications not attributed to one of those worktrees (red when anything is blocked/failing or an alert is unread, amber otherwise); when N is zero and unread Notice rows exist, a quiet `✉ N` inbox count instead; nothing when only Info rows are unread. The chip's count MUST equal the number of live (non-stale) items in the unified surface's grouped list; an item first raised more than 24 hours ago is stale and MUST NOT be counted.
+The statusbar SHALL carry a single attention chip: `✋ N` where N is the number of needs-you worktrees plus unread Alert notifications not attributed to one of those worktrees (red when anything is blocked/failing or an alert is unread, amber otherwise); when N is zero and unread Notice rows exist, a quiet `✉ N` inbox count instead; nothing when only Info rows are unread. The chip's count MUST equal the number of live (non-stale) items in the unified surface's grouped list; unread notification rows are stale according to their effective priority and the notification age classification, and MUST NOT be counted when stale.
 
 #### Scenario: A failed pane lights one chip, not two
 
@@ -370,6 +372,11 @@ priority mapped (Alert→high, Notice→default, Info→low) — with `telegram`
 and off the event loop (bounded worker, bounded retries, drop-on-overflow;
 a push failure never blocks or fails the notification), and the auth token
 MUST be a SecretRef (`env:`/`file:`) — never a raw token in config.
+
+Debounce cleanup SHALL keep enough headroom after a near-cap scan that steady
+key turnover does not trigger a full-map scan on each emission. At the hard cap,
+evicting young keys may allow an evicted repeat through again within the debounce
+window.
 
 #### Scenario: An alert reaches the phone
 

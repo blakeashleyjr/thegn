@@ -2651,7 +2651,7 @@ fn unified_detail(model: &FrameModel, screen: Rect) -> Option<DetailOverlay> {
             kind: notif_kind(n.kind, prio),
             source,
             ts: Some(n.created_at_ms),
-            stale: is_stale(Some(n.created_at_ms), now),
+            stale: n.is_stale(now, prio),
             row,
             id: (n.id != 0).then_some(n.id),
             ack: None,

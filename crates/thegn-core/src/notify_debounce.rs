@@ -64,7 +64,9 @@ impl NotifyDebounce {
         let w = self.window_secs;
         self.last
             .retain(|_, t| now.saturating_sub(*t) < w.saturating_mul(4));
-        if self.last.len() > HARD_CAP {
+        // If expiry freed just one slot at the cap, keep enough headroom that
+        // the next cleanup is separated by roughly half a map of insertions.
+        if self.last.len() >= HARD_CAP {
             let mut ages: Vec<i64> = self.last.values().copied().collect();
             let excess = self.last.len() - HARD_CAP / 2;
             let (_, &mut cutoff, _) = ages.select_nth_unstable(excess - 1);
@@ -154,5 +156,30 @@ mod tests {
         let newest = format!("/wt/{}", HARD_CAP * 3 - 1);
         assert!(!d.allow(&newest, "process_failed", 1000 + 122));
         assert!(d.allow("/wt/0", "process_failed", 1000 + 122));
+    }
+
+    #[test]
+    fn near_cap_cleanup_leaves_headroom_for_steady_turnover() {
+        // Before the fix, one expired slot at the cap left len == cleanup_at,
+        // so the next insertion scanned all entries again.
+        let mut d = NotifyDebounce::new(3_600);
+        for i in 0..(HARD_CAP - 1) {
+            d.last.insert((format!("/wt/{i}"), "kind".into()), 1000);
+        }
+        d.last.insert(("/wt/expired".into(), "kind".into()), -20_000);
+        d.cleanup_at = HARD_CAP;
+
+        assert!(d.allow("/wt/first", "kind", 1000));
+        assert_eq!(d.last.len(), HARD_CAP / 2, "cleanup should leave headroom");
+        for i in 0..(HARD_CAP / 2) {
+            assert!(d.allow(&format!("/wt/turnover/{i}"), "kind", 1001 + i as i64));
+        }
+        assert_eq!(d.last.len(), HARD_CAP, "no repeated scan during turnover");
+        assert!(d.allow(
+            "/wt/next-cleanup",
+            "kind",
+            1001 + (HARD_CAP / 2) as i64
+        ));
+        assert_eq!(d.last.len(), HARD_CAP / 2);
     }
 }

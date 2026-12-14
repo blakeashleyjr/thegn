@@ -170,10 +170,11 @@ pub(crate) fn rollup(model: &FrameModel) -> AttentionRollup<'_> {
         if n.source_ref == "log:thegn" {
             continue; // self-diagnostics: the Logs group, never the chip
         }
-        if is_stale(Some(n.created_at_ms), now) {
+        let priority = model.panel.priority_of(n.kind);
+        if n.is_stale(now, priority) {
             continue;
         }
-        match model.panel.priority_of(n.kind) {
+        match priority {
             Priority::Alert => {
                 if n.worktree_path.is_empty() || !covered.contains(n.worktree_path.as_str()) {
                     alerts.push(n);

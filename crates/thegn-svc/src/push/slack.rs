@@ -212,4 +212,18 @@ mod tests {
         assert!(!text.contains('&'), "{}", &text[text.len() - 10..]);
         assert!(text.ends_with("a…"));
     }
+
+    #[test]
+    fn legacy_publish_body_keeps_literal_ampersand_before_truncation() {
+        let msg = PushMessage {
+            title: "long message".into(),
+            body: format!("R&D {}", "x".repeat(SLACK_TEXT_LIMIT)),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let rendered = legacy_rendered(&msg, MarkdownFlavor::Slack);
+        let text = payload(&rendered)["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("R&amp;D "), "{}", &text[..12]);
+        assert!(text.ends_with('…'));
+    }
 }
