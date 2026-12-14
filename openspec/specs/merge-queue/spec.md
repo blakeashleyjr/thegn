@@ -289,6 +289,10 @@ thegn performs the land itself, so the object-DB coherence guarantee and the
 merge guard hold. Each agent invocation SHALL be bounded by
 `agent_timeout_secs`.
 
+Cancellation of the owning drain SHALL be forwarded to an active fixer so the
+fixer's process group is stopped and reaped without waiting for the agent
+timeout.
+
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
@@ -329,6 +333,13 @@ merge guard hold. Each agent invocation SHALL be bounded by
 
 - **WHEN** the agent fails to make the branch landable within `agent_max_attempts`
 - **THEN** the branch is marked `needs_human` and the target is left unchanged
+
+#### Scenario: Drain cancellation stops an active fixer
+
+- **WHEN** shutdown or user cancellation reaches a drain while its fixer is
+  running
+- **THEN** the fixer is interrupted and reaped without waiting for
+  `agent_timeout_secs`
 
 #### Scenario: Agent handoff disabled defers instead
 

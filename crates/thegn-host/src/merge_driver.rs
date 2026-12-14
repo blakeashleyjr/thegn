@@ -244,6 +244,20 @@ fn classify_oid(
     }
 }
 
+fn expected_branch_oid(
+    repo_root: &Path,
+    ref_name: &str,
+    verified_tip: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(tip) = verified_tip {
+        return Ok(Some(tip.to_owned()));
+    }
+    classify_oid(local_git_text(
+        repo_root,
+        &["rev-parse", "--verify", "-q", ref_name],
+    ))
+}
+
 fn unreadable_detail(reason: &str) -> String {
     format!(
         "candidate unreadable: {reason}; held without spending an attempt, retry the row once Git is readable"
@@ -534,7 +548,7 @@ pub(crate) fn drive_queue(
                         verified_tip = verified_land_pin(Some(candidate), live_tip.as_deref());
                     }
                     let ref_name = format!("refs/heads/{branch}");
-                    match classify_oid(local_git_text(repo_root, &["rev-parse", &ref_name])) {
+                    match expected_branch_oid(repo_root, &ref_name, verified_tip.as_deref()) {
                         Ok(Some(oid)) => {
                             expected_oids.borrow_mut().insert(key, oid);
                         }
@@ -860,7 +874,7 @@ pub(crate) fn target_stamp_action(
 
 fn expired_recoverable(view: &thegn_core::store::MergeClaimView, now_ms: i64) -> bool {
     matches!(view.phase.as_str(), "claimed_no_child" | "settled")
-        && view.lease_until_ms.is_some_and(|until| until < now_ms)
+        && view.lease_until_ms.is_some_and(|until| until <= now_ms)
 }
 
 /// Recovery uses a claimable status because core validates this field before
@@ -1879,15 +1893,32 @@ fn run_agent(
             "could not compose the fixer prompt".into(),
         );
     };
-    crate::agent_run::run_outcome(&crate::agent_run::AgentTaskRun {
-        kind,
-        worktree,
-        prompt: &prompt,
-        command_template,
-        vars: &vars,
-        timeout_secs: cfg.agent_timeout_secs,
-        sandbox,
-        credential_free: true,
+    run_with_drain_cancellation(|cancel| {
+        crate::agent_run::run_outcome_cancellable(&crate::agent_run::AgentTaskRun {
+            kind,
+            worktree,
+            prompt: &prompt,
+            command_template,
+            vars: &vars,
+            timeout_secs: cfg.agent_timeout_secs,
+            sandbox,
+            credential_free: true,
+        }, cancel)
+    })
+}
+
+fn run_with_drain_cancellation<T: Send>(run: impl FnOnce(&AtomicBool) -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let cancel = AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let worker = scope.spawn(move || run(cancel_ref));
+        while !worker.is_finished() {
+            if crate::fold_cancel::requested() {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        worker.join().unwrap_or_else(std::panic::resume_unwind)
     })
 }
 
@@ -4250,8 +4281,8 @@ mod typed_read_tests {
 
     use super::{
         CandidateUnreadable, Config, DriveActions, Failure, MergeCandidate, MergeQueueConfig,
-        QueueItem, classify_oid, drive_queue, drive_queue_with, local_git_text, unreadable_detail,
-        verified_land_pin,
+        QueueItem, classify_oid, drive_queue, drive_queue_with, expected_branch_oid,
+        local_git_text, run_with_drain_cancellation, unreadable_detail, verified_land_pin,
     };
     use thegn_core::git_run::{GitOutcome, GitTextError};
 
@@ -4323,6 +4354,18 @@ mod typed_read_tests {
     }
 
     #[test]
+    fn fixer_runner_observes_drain_thread_cancellation() {
+        let _scope = crate::fold_cancel::scope(|| true);
+        let observed = run_with_drain_cancellation(|cancel| {
+            while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            cancel.load(std::sync::atomic::Ordering::Acquire)
+        });
+        assert!(observed);
+    }
+
+    #[test]
     fn queued_tip_read_in_a_non_repository_is_a_failure_not_absence() {
         // This fixture relies on /tmp being outside the checked-out repository so
         // Git's upward repository discovery cannot find the outer worktree.
@@ -4370,16 +4413,10 @@ mod typed_read_tests {
             ],
         );
 
-        let present = classify_oid(local_git_text(
-            dir.path(),
-            &["rev-parse", "--verify", "-q", "refs/heads/main"],
-        ));
+        let present = expected_branch_oid(dir.path(), "refs/heads/main", None);
         assert!(matches!(present, Ok(Some(oid)) if oid.len() == 40 || oid.len() == 64));
         assert!(matches!(
-            classify_oid(local_git_text(
-                dir.path(),
-                &["rev-parse", "--verify", "-q", "refs/heads/nope"],
-            )),
+            expected_branch_oid(dir.path(), "refs/heads/nope", None),
             Ok(None)
         ));
     }
