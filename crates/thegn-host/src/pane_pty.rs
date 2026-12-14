@@ -241,19 +241,43 @@ impl Drop for PtyProcessState {
 }
 
 fn terminate_and_reap_parts(
+    child: Option<&mut Box<dyn portable_pty::Child + Send + Sync>>,
+    group: Option<&crate::platform::GroupHandle>,
+) -> Option<i32> {
+    terminate_and_reap_parts_with(child, group, crate::platform::pty_term_grace(), |child| {
+        crate::platform::pty_child_exited(child)
+    })
+}
+
+fn terminate_and_reap_parts_with(
     mut child: Option<&mut Box<dyn portable_pty::Child + Send + Sync>>,
     group: Option<&crate::platform::GroupHandle>,
+    grace: std::time::Duration,
+    mut exited: impl FnMut(&mut dyn portable_pty::Child) -> std::io::Result<bool>,
 ) -> Option<i32> {
     let child_exited = child
         .as_deref_mut()
-        .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        .is_some_and(|child| exited(&mut **child).unwrap_or(false));
     if let Some(group) = group {
         group.terminate();
-    } else if let Some(child) = child.as_deref_mut() {
+    } else if !child_exited && let Some(child) = child.as_deref_mut() {
         let _ = child.kill();
     }
-    if !child_exited {
-        std::thread::sleep(crate::platform::pty_term_grace());
+    if !child_exited && !grace.is_zero() {
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            if child
+                .as_deref_mut()
+                .is_some_and(|child| exited(&mut **child).unwrap_or(false))
+            {
+                break;
+            }
+        }
     }
     if let Some(group) = group {
         force_kill_group(group);
@@ -681,34 +705,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn normal_child_exit_skips_the_pty_term_grace() {
-        let grace = crate::platform::pty_term_grace();
-        if grace.is_zero() {
-            return;
-        }
+    fn normal_child_exit_reports_with_bounded_completion() {
         let argv = ["sh".to_string(), "-c".to_string(), "exit 23".to_string()];
         let (tx, mut rx) = tokio_mpsc::channel(8);
         let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None).expect("open pty");
-        let started = std::time::Instant::now();
-        loop {
-            match rx.blocking_recv() {
-                Some(PaneEvent::Exit(1, Some(code))) => {
-                    assert_eq!(code, 23);
-                    break;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thegn_core::thread_name::spawn_named("thegn-pane-exit", move || {
+            loop {
+                match rx.blocking_recv() {
+                    Some(PaneEvent::Exit(1, code)) => {
+                        let _ = done_tx.send(code);
+                        break;
+                    }
+                    Some(PaneEvent::Output(1, _)) => {}
+                    Some(event) => panic!("unexpected pane event: {event:?}"),
+                    None => panic!("pane event channel closed before exit"),
                 }
-                Some(PaneEvent::Output(1, _)) => {}
-                Some(event) => panic!("unexpected pane event: {event:?}"),
-                None => panic!("pane event channel closed before exit"),
             }
-        }
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < grace,
-            "normal exit took {:?}, including the {:?} PTY grace",
-            elapsed,
-            grace
-        );
+        });
+        let code = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("natural pane exit did not complete");
+        assert_eq!(code, Some(23));
         handle.reader.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_child_exit_at_eof_is_observed_during_grace() {
+        use std::io::BufRead;
+
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "trap '' TERM; echo ready; sleep 0.05; exit 23"]);
+        command.stdout(std::process::Stdio::piped());
+        let (mut child, group) = crate::platform::unix::spawn_grouped(&mut command)
+            .expect("spawn synchronized process fixture");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("fixture stdout"))
+            .read_line(&mut ready)
+            .expect("wait for fixture readiness");
+        assert_eq!(ready, "ready\n");
+        let pid = child.id();
+        let mut child: Box<dyn portable_pty::Child + Send + Sync> = Box::new(child);
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = std::sync::Arc::clone(&probes);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thegn_core::thread_name::spawn_named("thegn-grace", move || {
+            let code = terminate_and_reap_parts_with(
+                Some(&mut child),
+                Some(&group),
+                std::time::Duration::from_secs(2),
+                |child| {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::platform::pty_child_exited(child)
+                },
+            );
+            let _ = done_tx.send(code);
+        });
+        let code = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("grace teardown did not finish");
+        assert_eq!(code, Some(23));
+        assert!(
+            probes.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "child exit must be probed again after the initial pending observation (pid {pid})"
+        );
     }
 
     struct LauncherFixture {

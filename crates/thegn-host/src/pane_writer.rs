@@ -169,14 +169,12 @@ pub(crate) fn neutralize_paste_markers(text: &str) -> std::borrow::Cow<'_, str> 
         .iter()
         .any(|marker| text.contains(marker))
     {
-        let mut safe = text.to_owned();
-        loop {
-            let before = safe.len();
-            for marker in ["\x1b[201~", "\x1b[200~", "\u{9b}201~", "\u{9b}200~"] {
-                safe = safe.replace(marker, "");
-            }
-            if safe.len() == before {
-                break;
+        let markers = ["\x1b[201~", "\x1b[200~", "\u{9b}201~", "\u{9b}200~"];
+        let mut safe = String::with_capacity(text.len());
+        for ch in text.chars() {
+            safe.push(ch);
+            while let Some(marker) = markers.iter().find(|marker| safe.ends_with(**marker)) {
+                safe.truncate(safe.len() - marker.len());
             }
         }
         std::borrow::Cow::Owned(safe)
@@ -431,6 +429,12 @@ mod tests {
         assert_eq!(neutralize_paste_markers(with_c1), "beforemiddleafter");
         let marker_revealed_by_removal = "\x1b[20\x1b[200~1~";
         assert_eq!(neutralize_paste_markers(marker_revealed_by_removal), "");
+        let deeply_nested = format!(
+            "{}\x1b[200~{}",
+            "\x1b[20".repeat(10_000),
+            "1~".repeat(10_000)
+        );
+        assert_eq!(neutralize_paste_markers(&deeply_nested), "");
 
         // Clean text is passed through by reference (no allocation, no change).
         let clean = "plain text\nline two";

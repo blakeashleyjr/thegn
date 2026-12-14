@@ -423,13 +423,22 @@ it is drawn.
 
 When a PTY child has already exited, the host SHALL report its exit without
 waiting for the configured termination grace, while still terminating any
-surviving members of the owned process group.
+surviving members of the owned process group. If the child exits during the
+grace, the host SHALL detect that exit promptly. Unix teardown SHALL keep the
+leader waitable until after the final process-group signal.
 
 #### Scenario: PTY child exits naturally
 
 - **WHEN** a PTY child exits and its output stream reaches EOF
 - **THEN** the host reports the child's exit without the termination grace delay
 - **AND** any surviving process group members are still killed
+
+#### Scenario: Child exits while teardown grace is pending
+
+- **WHEN** a PTY reaches EOF while its child is still running and the child
+  exits during the termination grace
+- **THEN** the host detects the exit during that grace and reports it without
+  waiting for the full grace interval
 
 ### Requirement: Tabs reorder and panes move between tabs
 
@@ -505,6 +514,8 @@ above the pinned Lead footer, listing split, swap, resize, zoom, lock and the
 tab / pane move chords as read from the live keymap. The block MUST drop its
 lowest-priority rows and truncate text when space is short, MUST never cover
 panel content, and MUST NOT take rows from the Lead footer.
+Truncation SHALL follow grapheme display widths, and label width SHALL account
+for the chord capsule padding and gap painted by the renderer.
 
 #### Scenario: A rebind shows
 

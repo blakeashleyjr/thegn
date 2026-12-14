@@ -3441,10 +3441,9 @@ fn draw_panel_hints(surface: &mut Surface, rect: Rect, title: &str, pairs: &[(St
         if y >= max_y {
             break;
         }
-        let inner = rect.cols.saturating_sub(1);
         let chord_w = unicode_width::UnicodeWidthStr::width(chord.as_str());
-        let cap_w = chord_w.saturating_add(2).min(inner);
-        let action_w = inner.saturating_sub(cap_w + 1);
+        let action_w = crate::panel::layout_hints::label_budget(rect.cols, chord_w);
+        let cap_w = crate::panel::layout_hints::capsule_width(rect.cols, chord_w);
         let cap_x = rect.x + rect.cols.saturating_sub(cap_w);
         let cap = format!(" {chord} ");
         if action_w > 0 {

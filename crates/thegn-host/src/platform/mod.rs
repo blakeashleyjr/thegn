@@ -451,6 +451,21 @@ pub(crate) fn pty_group(_child: &dyn portable_pty::Child) -> Option<GroupHandle>
     None
 }
 
+#[cfg(unix)]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    unix::pty_child_exited(child)
+}
+
+#[cfg(windows)]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
 /// The account (passwd) home directory, independent of `$HOME` (which agent
 /// shells repoint at a profile dir). `None` where unavailable.
 #[cfg(unix)]

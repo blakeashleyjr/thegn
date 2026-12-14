@@ -1142,6 +1142,67 @@ pub struct GroupHandle {
     pgid: i32,
 }
 
+/// Observe a PTY child's exit without reaping it, keeping its pid pinned until
+/// process-group teardown has sent its final signal.
+pub(crate) fn pty_process_exited(pid: u32) -> io::Result<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid initializes siginfo on success. WNOWAIT deliberately
+    // leaves the child waitable, preventing pid reuse while its group is owned.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful waitid initialized the siginfo structure.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> io::Result<bool> {
+    child
+        .process_id()
+        .map_or(Ok(false), pty_process_exited)
+}
+
+#[cfg(test)]
+mod pty_exit_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn exited_pty_leader_stays_waitable_through_final_group_signal() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & exit 23"]);
+        let (mut leader, group) = spawn_grouped(&mut command).expect("spawn grouped fixture");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pty_process_exited(leader.id()).expect("probe leader exit") {
+            assert!(Instant::now() < deadline, "leader did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(!group.is_empty(), "background group member should survive leader exit");
+        group.terminate();
+        group.kill();
+        assert!(pty_process_exited(leader.id()).expect("leader remains waitable"));
+        let status = leader.wait().expect("reap leader after group teardown");
+        assert_eq!(status.code(), Some(23));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !group.is_empty() {
+            assert!(Instant::now() < deadline, "surviving group member was not stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl GroupHandle {
     /// A handle over an already-known pid/pgid — for tests and callers that
     /// track pids themselves (the PTY pane's `Drop` reap, which only ever has
