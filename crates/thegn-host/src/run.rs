@@ -8375,6 +8375,9 @@ async fn event_loop<T: Terminal>(
     // grid selection). Drags highlight within ONE pane only and auto-copy
     // (OSC 52) on release, zellij-style.
     let mut mouse_left_down = false;
+    // A forwarded mouse-reporting pane owns drag/release until the button is
+    // released, even when the pointer crosses another pane or chrome.
+    let mut forwarded_pane_capture: Option<(u32, Rect)> = None;
     // Pane mouse selection remains armed from press, but the styled grid is
     // frozen only after motion turns that press into a drag.
     let mut mouse_press: Option<(u32, usize, usize, usize, usize, std::time::Instant)> = None;
@@ -19009,6 +19012,7 @@ async fn event_loop<T: Terminal>(
                 // stays captured nor later inserts a path.
                 if left && !mouse_left_down {
                     file_drag = None;
+                    forwarded_pane_capture = None;
                 }
                 let host_drag_active = mouse_selecting;
                 let host_drag_selection = mouse_sel;
@@ -19034,6 +19038,7 @@ async fn event_loop<T: Terminal>(
                     &model,
                     &mut app_host,
                     drawer,
+                    &mut forwarded_pane_capture,
                     &mut panes,
                     &mut focus,
                     &mut session,
@@ -19979,8 +19984,10 @@ async fn event_loop<T: Terminal>(
                             sb.marked.clear();
                             sb.sync(&mut model);
                         }
-                        focus.zone = crate::focus::Zone::Center;
-                        if let Some(tab) = session.active_tab_mut() {
+                        focus.zone = crate::handlers::overlay::pane_focus_zone(id, drawer);
+                        if drawer != Some(id)
+                            && let Some(tab) = session.active_tab_mut()
+                        {
                             let op = crate::session::SessionOp::FocusPane { pane: id };
                             let _ = tab.apply_op(&op);
                         }
@@ -20461,6 +20468,17 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Some(crate::panel::PanelHit::Row(sec, i)) => {
+                                let source_i = i;
+                                let row_i = if sec == crate::panel::Section::Changes {
+                                    crate::handlers::panel_changes::display_index(
+                                        &panel_ui,
+                                        &model,
+                                        source_i,
+                                    )
+                                    .unwrap_or(source_i)
+                                } else {
+                                    i
+                                };
                                 if gitui::GitUi::is_drill(panel_ui.git.focus)
                                     && let Some(view) = sec.home_view()
                                 {
@@ -20489,14 +20507,14 @@ async fn event_loop<T: Terminal>(
                                     );
                                 }
                                 panel_ui.row_mode = true;
-                                panel_ui.cursor = i;
+                                panel_ui.cursor = row_i;
                                 // Mirror into the per-section cursors so the
                                 // action keys hit the row that was clicked —
                                 // without this, click + `d` deleted a DIFFERENT
                                 // branch/commit/stash than the highlighted one.
                                 panel_ui.sync_section_cursors();
                                 if sec == crate::panel::Section::Media {
-                                    if let Some(lease) = panel_ui.media.queue_lease_at(i) {
+                                    if let Some(lease) = panel_ui.media.queue_lease_at(row_i) {
                                         if current_config.media.enabled {
                                             spawn_media_op(
                                                 media_effective_cfg(
@@ -20512,7 +20530,7 @@ async fn event_loop<T: Terminal>(
                                             model.status =
                                                 "Media is off ([media] enabled = false)".into();
                                         }
-                                    } else if let Some(source) = panel_ui.media.source_at(i) {
+                                    } else if let Some(source) = panel_ui.media.source_at(row_i) {
                                         media_player_override = Some(source.to_string());
                                         restart_media_watch(
                                             &mut media_watch,
@@ -20527,14 +20545,21 @@ async fn event_loop<T: Terminal>(
                                     }
                                 } else if sec == crate::panel::Section::Changes {
                                     let deep = panel_ui.width != crate::layout::PanelWidth::Normal;
-                                    let visible =
-                                        crate::panel::visible_change_files(&model.panel, deep);
-                                    if i > visible {
+                                    let filtering = panel_ui.git.filter.as_ref().is_some_and(|f| {
+                                        f.view == crate::panel::gitui::GitView::Files
+                                            && !f.query.is_empty()
+                                    });
+                                    let visible = if filtering {
+                                        model.panel.changes.len()
+                                    } else {
+                                        crate::panel::visible_change_files(&model.panel, deep)
+                                    };
+                                    if source_i > visible {
                                         // Click on an expanded-breakdown entity
                                         // row → drill into its definition, same
                                         // as keyboard Enter.
                                         crate::handlers::panel_changes::open_entity_at(
-                                            i,
+                                            source_i,
                                             visible,
                                             crate::handlers::panel_changes::EntityOpenCtx {
                                                 session: &mut session,
@@ -20551,11 +20576,11 @@ async fn event_loop<T: Terminal>(
                                         let submodule = model
                                             .panel
                                             .changes
-                                            .get(i)
+                                            .get(source_i)
                                             .is_some_and(|row| row.submodule.is_some());
-                                        if i == visible || submodule {
+                                        if source_i == visible || submodule {
                                             crate::handlers::panel_changes::toggle_change_selection(
-                                                i,
+                                                source_i,
                                                 visible,
                                                 &mut panel_ui,
                                                 &model,
@@ -20568,7 +20593,7 @@ async fn event_loop<T: Terminal>(
                                                 hydration_gen,
                                             );
                                         } else {
-                                            panel_ui.cursor = i;
+                                            panel_ui.cursor = row_i;
                                             panel_ui.row_mode = true;
                                             panel_ui.sync_section_cursors();
                                             let wires = GitWires {
@@ -20635,7 +20660,7 @@ async fn event_loop<T: Terminal>(
                                         &model,
                                         &panel_ui.files_collapsed,
                                         &panel_ui.files_filter,
-                                        i,
+                                        row_i,
                                     )
                                     && !entry.is_dir
                                 {
@@ -23001,10 +23026,15 @@ async fn event_loop<T: Terminal>(
                             }
                             // The one-time wiring offer for an existing user.
                             if let menu::MenuChoice::Confirm { tag, arg } = &choice
-                                && let Some(status) =
+                                && let Some(kinds) =
                                     crate::handlers::onboarding::apply_wire_offer(tag, arg)
                             {
-                                model.status = status;
+                                model.status = "Wiring agents for thegn…".into();
+                                crate::handlers::onboarding::spawn_wire_offer(
+                                    kinds,
+                                    refresh_tx.clone(),
+                                    waker.clone(),
+                                );
                                 dirty = true;
                                 continue;
                             }

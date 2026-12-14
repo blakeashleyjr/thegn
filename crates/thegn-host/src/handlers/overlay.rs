@@ -25,7 +25,7 @@ fn contains(r: Rect, x: usize, y: usize) -> bool {
     x >= r.x && x < r.x + r.cols && y >= r.y && y < r.y + r.rows
 }
 
-/// Outcome of the mouse arm's front-matter ([`pre_dispatch`]).
+/// Outcome of the mouse arm's front-matter (`pre_dispatch`).
 pub(crate) enum MousePre {
     /// The event was fully handled — the caller should `continue`.
     Consumed,
@@ -44,8 +44,8 @@ pub(crate) enum MousePre {
 ///  2. resolve the pane (or bottom drawer) under the cursor;
 ///  3. forward the event into a mouse-reporting pane app (htop/lazygit).
 ///
-/// Returns [`MousePre::Consumed`] when the caller should `continue`, else
-/// [`MousePre::Fall`] carrying `hit_pane` for the wheel/press dispatch.
+/// Returns `MousePre::Consumed` when the caller should `continue`, else
+/// `MousePre::Fall` carrying `hit_pane` for the wheel/press dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pre_dispatch(
     dismiss_on_click_outside: bool,
@@ -63,6 +63,7 @@ pub(crate) fn pre_dispatch(
     model: &crate::chrome::FrameModel,
     app_host: &mut crate::apps::AppHost,
     drawer: Option<u32>,
+    forwarded_pane_capture: &mut Option<(u32, Rect)>,
     panes: &mut crate::panes::Panes,
     focus: &mut crate::focus::FocusState,
     session: &mut crate::session::Session,
@@ -274,9 +275,15 @@ pub(crate) fn pre_dispatch(
             .find(|(_, _, c)| contains(*c, mx, my))
             .map(|(id, _, c)| (*id, *c))
     };
+    let forwarding_hit = captured_forwarding_hit(
+        *forwarded_pane_capture,
+        *mouse_left_down,
+        m.mouse_buttons.contains(MouseButtons::VERT_WHEEL),
+        hit_pane,
+    );
     // 3. Forward into a mouse-reporting pane app; consumes when one is hit.
     if forward_pane_mouse(
-        hit_pane,
+        forwarding_hit,
         m,
         mx,
         my,
@@ -289,10 +296,35 @@ pub(crate) fn pre_dispatch(
         mouse_sel,
         dirty,
         sidebar_drag_active,
+        drawer,
+        forwarded_pane_capture,
     ) {
         return MousePre::Consumed;
     }
+    if !left && *mouse_left_down {
+        *forwarded_pane_capture = None;
+    }
     MousePre::Fall(hit_pane, frames)
+}
+
+fn captured_forwarding_hit(
+    capture: Option<(u32, Rect)>,
+    mouse_left_down: bool,
+    wheel: bool,
+    hit: Option<(u32, Rect)>,
+) -> Option<(u32, Rect)> {
+    if !mouse_left_down || wheel {
+        return hit;
+    }
+    capture.or(hit)
+}
+
+pub(crate) fn pane_focus_zone(id: u32, drawer: Option<u32>) -> crate::focus::Zone {
+    if drawer == Some(id) {
+        crate::focus::Zone::Drawer
+    } else {
+        crate::focus::Zone::Center
+    }
 }
 
 /// Whether a mouse event over a pane belongs to the pane's app.
@@ -334,23 +366,38 @@ pub(crate) fn forward_pane_mouse(
     mouse_sel: &mut Option<(u32, crate::copymode::Selection)>,
     dirty: &mut bool,
     sidebar_drag_active: bool,
+    drawer: Option<u32>,
+    forwarded_pane_capture: &mut Option<(u32, Rect)>,
 ) -> bool {
     let Some((id, content)) = hit_pane else {
         return false;
     };
+    let capture_active = forwarded_pane_capture
+        .as_ref()
+        .is_some_and(|(captured, _)| *captured == id && *mouse_left_down);
     let Some((mode, sgr)) = panes.table.get(&id).map(|p| p.emulator().mouse_mode()) else {
+        if capture_active {
+            if !left {
+                *forwarded_pane_capture = None;
+            }
+            *mouse_left_down = left;
+            *mouse_selecting = false;
+            return true;
+        }
         return false;
     };
-    if !should_forward_to_pane(
-        mode != crate::emulator::MouseMode::None,
-        m.modifiers.contains(Modifiers::SHIFT),
-        sidebar_drag_active,
-    ) {
+    if !capture_active
+        && !should_forward_to_pane(
+            mode != crate::emulator::MouseMode::None,
+            m.modifiers.contains(Modifiers::SHIFT),
+            sidebar_drag_active,
+        )
+    {
         return false;
     }
     use crate::input::{PaneMouse, encode_mouse};
-    let col = (mx - content.x) as u16;
-    let row = (my - content.y) as u16;
+    let col = mx.saturating_sub(content.x).min(content.cols.saturating_sub(1)) as u16;
+    let row = my.saturating_sub(content.y).min(content.rows.saturating_sub(1)) as u16;
     let ev = if m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
         if m.mouse_buttons.contains(MouseButtons::WHEEL_POSITIVE) {
             Some(PaneMouse::WheelUp)
@@ -359,16 +406,20 @@ pub(crate) fn forward_pane_mouse(
         }
     } else if left && !*mouse_left_down {
         // A press also focuses the pane.
-        focus.zone = crate::focus::Zone::Center;
-        if let Some(tab) = session.active_tab_mut() {
-            tab.focus_pane(id);
+        focus.zone = pane_focus_zone(id, drawer);
+        if drawer != Some(id) {
+            if let Some(tab) = session.active_tab_mut() {
+                tab.focus_pane(id);
+            }
         }
+        *forwarded_pane_capture = Some((id, content));
         *mouse_sel = None;
         *dirty = true;
         Some(PaneMouse::Press(0))
     } else if left && *mouse_left_down {
         Some(PaneMouse::Drag(0))
     } else if !left && *mouse_left_down {
+        *forwarded_pane_capture = None;
         Some(PaneMouse::Release(0))
     } else {
         Some(PaneMouse::Move)

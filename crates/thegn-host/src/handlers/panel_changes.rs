@@ -45,7 +45,7 @@ pub(crate) fn open_entity_at(i: usize, visible_files: usize, ctx: EntityOpenCtx<
         return false;
     };
     let cwd = crate::run::active_cwd(ctx.session);
-    if crate::panel_util::open_editor(
+    let opened = crate::panel_util::open_editor(
         ctx.session,
         ctx.panes,
         ctx.cfg,
@@ -54,12 +54,18 @@ pub(crate) fn open_entity_at(i: usize, visible_files: usize, ctx: EntityOpenCtx<
         cwd.as_deref(),
         ctx.center,
         None,
-    ) {
-        ctx.focus.zone = Zone::Center;
-    }
+    );
+    let opened = apply_entity_editor_result(opened, ctx.focus);
     crate::run::refresh_tab_model(ctx.model, ctx.session, ctx.sb);
     *ctx.need_relayout = true;
-    true
+    opened
+}
+
+fn apply_entity_editor_result(opened: bool, focus: &mut FocusState) -> bool {
+    if opened {
+        focus.zone = Zone::Center;
+    }
+    opened
 }
 
 /// Everything the Changes-section Enter/activation path touches, bundled so the
@@ -110,6 +116,26 @@ fn source_index(
         .copied()
     } else {
         Some(cursor)
+    }
+}
+
+/// Map a clicked SOURCE index into the cursor's display space. Filtered Changes
+/// rows preserve source hit indices while the keyboard cursor counts matches.
+pub(crate) fn display_index(
+    panel_ui: &crate::panel::PanelUi,
+    model: &FrameModel,
+    source: usize,
+) -> Option<usize> {
+    if files_filter_live(panel_ui) {
+        crate::panel::gitui::display_map(
+            &panel_ui.git,
+            crate::panel::gitui::GitView::Files,
+            &model.panel,
+        )
+        .iter()
+        .position(|&index| index == source)
+    } else {
+        Some(source)
     }
 }
 
@@ -432,7 +458,7 @@ pub(crate) fn start_selected_preview(
     }
 }
 
-/// Monotonic counters for one [`PreviewOwners`] table (THE-390 item 8).
+/// Monotonic counters for one `PreviewOwners` table (THE-390 item 8).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreviewStats {
     pub started: u64,
@@ -668,9 +694,9 @@ fn submodule_loc(
 mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
-        conflict_path_at, files_filter_live, follow_change_cursor_target,
-        preview_completion_is_current, preview_job_key, preview_key, selected_preview_target,
-        source_index,
+        apply_entity_editor_result, conflict_path_at, display_index, files_filter_live,
+        follow_change_cursor_target, preview_completion_is_current, preview_job_key, preview_key,
+        selected_preview_target, source_index,
     };
 
     #[test]
@@ -1027,9 +1053,30 @@ mod tests {
         ui.cursor = pos;
         assert_eq!(follow_change_cursor_target(&ui, &model), Some(Some(2)));
         assert_eq!(source_index(&ui, &model, pos), Some(2));
+        assert_eq!(display_index(&ui, &model, 2), Some(pos));
         // Already selected on the source index: no re-toggle.
         ui.chg_sel = Some(2);
         assert_eq!(follow_change_cursor_target(&ui, &model), None);
+    }
+
+    #[test]
+    fn clicked_filtered_row_maps_source_hit_to_display_cursor() {
+        let (ui, model) = filter_fixture(
+            "main",
+            &["src/lib.rs", "src/main.rs", "docs/main.md"],
+        );
+        assert_eq!(display_index(&ui, &model, 2), Some(1));
+        assert_eq!(display_index(&ui, &model, 0), None);
+    }
+
+    #[test]
+    fn entity_open_failure_is_not_reported_as_success() {
+        let mut focus = crate::focus::FocusState {
+            zone: crate::focus::Zone::Panel,
+            locked: false,
+        };
+        assert!(!apply_entity_editor_result(false, &mut focus));
+        assert_eq!(focus.zone, crate::focus::Zone::Panel);
     }
 
     #[test]

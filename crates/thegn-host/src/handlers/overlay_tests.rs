@@ -126,6 +126,7 @@ impl Fixture {
             &self.model,
             &mut self.app,
             self.drawer,
+            &mut None,
             &mut self.panes,
             &mut self.focus,
             &mut self.session,
@@ -694,6 +695,37 @@ fn tab_drag_capture_owns_pane_release_and_ends_before_the_next_click() {
     // is armed; once the release clears the gesture, its next click is normal.
     assert!(!should_forward_to_pane(true, false, true));
     assert!(should_forward_to_pane(true, false, false));
+}
+
+#[test]
+fn forwarded_pane_capture_keeps_drag_and_release_with_the_pressed_pane() {
+    let first = crate::compositor::Rect {
+        x: 2,
+        y: 3,
+        cols: 8,
+        rows: 5,
+    };
+    let second = crate::compositor::Rect {
+        x: 12,
+        y: 3,
+        cols: 8,
+        rows: 5,
+    };
+    assert_eq!(
+        captured_forwarding_hit(Some((1, first)), true, false, Some((2, second))),
+        Some((1, first))
+    );
+    assert_eq!(
+        captured_forwarding_hit(Some((1, first)), true, true, Some((2, second))),
+        Some((2, second)),
+        "wheel events remain attached to the pane under the pointer"
+    );
+}
+
+#[test]
+fn clicking_drawer_pane_focuses_drawer_zone() {
+    assert_eq!(pane_focus_zone(99, Some(99)), Zone::Drawer);
+    assert_eq!(pane_focus_zone(1, Some(99)), Zone::Center);
 }
 
 #[test]

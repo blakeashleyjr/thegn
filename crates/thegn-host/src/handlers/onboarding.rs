@@ -1,10 +1,10 @@
 //! Onboarding-wizard glue extracted from `run.rs` (pinned by the file-size
 //! ratchet): startup arming (first-run detection + the legacy keymap picker),
 //! outcome application (config writes, probe spawns, login/agent panes), and
-//! probe delivery. The wizard state machine itself is [`crate::onboarding`]
-//! and stays pure; everything with I/O lives here. Probes run on
-//! `spawn_blocking` and come back on the refresh channel
-//! (`RefreshKind::Onboarding`) + a waker pulse — never on the loop.
+//! probe delivery. The wizard state machine itself is `crate::onboarding`
+//! and stays pure; everything with I/O lives here. Probes and config/keychain
+//! writes run on `spawn_blocking` and report through the refresh channel plus a
+//! waker pulse — never on the event loop.
 
 use termwiz::input::{KeyCode, Modifiers};
 use termwiz::terminal::TerminalWaker;
@@ -186,20 +186,43 @@ fn wire_offer_menu(kinds: &[String]) -> Option<crate::menu::MenuOverlay> {
     ))
 }
 
-/// Run a confirmed wiring offer; `None` when `tag` is not the offer's.
-pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<String> {
+/// Extract the kinds from a confirmed wiring offer; `None` for other tags.
+pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<Vec<String>> {
     if tag != WIRE_OFFER_TAG {
         return None;
     }
-    let kinds: Vec<String> = arg
-        .split(',')
-        .filter(|k| !k.is_empty())
-        .map(String::from)
-        .collect();
-    Some(match crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds) {
-        Ok(lines) => format!("agents wired for thegn ({} writes)", lines.len()),
-        Err(e) => format!("agent wiring failed: {e}"),
-    })
+    Some(
+        arg
+            .split(',')
+            .filter(|k| !k.is_empty())
+            .map(String::from)
+            .collect(),
+    )
+}
+
+pub(crate) fn spawn_wire_offer(
+    kinds: Vec<String>,
+    refresh_tx: UnboundedSender<RefreshKind>,
+    waker: TerminalWaker,
+) {
+    tokio::task::spawn_blocking(move || {
+        let (message, priority) = match crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds) {
+            Ok(lines) => (
+                format!("agents wired for thegn ({} writes)", lines.len()),
+                thegn_core::notification::Priority::Notice,
+            ),
+            Err(error) => (
+                format!("agent wiring failed: {error}"),
+                thegn_core::notification::Priority::Alert,
+            ),
+        };
+        if refresh_tx
+            .send(RefreshKind::Toast { message, priority })
+            .is_ok()
+        {
+            let _ = waker.wake(); // best-effort: waker pulse: a closed loop is harmless
+        }
+    });
 }
 
 /// Read startup markers from the already-open handle. A missing DB or a failed
@@ -216,10 +239,10 @@ fn startup_db_state(db: Option<&thegn_core::db::Db>) -> (bool, Option<String>) {
     (first_run, remembered_preset)
 }
 
-/// Feed one key to the wizard and apply its [`Outcome`] on the event loop:
+/// Feed one key to the wizard and apply its `Outcome` on the event loop:
 /// run the effects (config writes, probe spawn, login/agent pane), dismiss +
-/// persist the first-run marker on close. Config writes are the same small
-/// in-place `toml_edit` files the env wizard writes on the loop.
+/// persist the first-run marker on close. Config writes use the same small
+/// in-place `toml_edit` files as the env wizard, on a blocking worker.
 #[allow(clippy::too_many_arguments)] // one call site; a ctx struct would cost more run.rs lines
 pub(crate) fn handle_key_event(
     key: &KeyCode,
@@ -503,7 +526,7 @@ fn done_marker(completed: bool) -> &'static str {
 }
 
 /// Write that marker into an open handle: the exact shape the DB task closes
-/// over, so a test can round-trip it against [`startup_db_state`].
+/// over, so a test can round-trip it against `startup_db_state`.
 fn mark_done(db: &thegn_core::db::Db, completed: bool) -> anyhow::Result<()> {
     db.set_ui_state("", crate::onboarding::UI_STATE_KEY, done_marker(completed))?;
     // The tour and wizard own the keymap step but write a preset only when it
@@ -531,79 +554,12 @@ fn run_effects(
     waker: &TerminalWaker,
     applied: &mut Applied,
 ) {
-    let path = Config::path();
-    let mut wrote = 0usize;
-    let mut errs: Vec<String> = Vec::new();
-    for op in effects.writes {
-        let r = match op {
-            WriteOp::Set { key, value } => thegn_core::config_write::set_key(&path, &key, &value),
-            WriteOp::SetArray { key, items } => {
-                thegn_core::config_write::set_string_array(&path, &key, &items)
-            }
-            WriteOp::Host { name, ssh } => {
-                thegn_core::config_write::upsert_host(&path, &name, &ssh)
-            }
-            WriteOp::KeymapPreset(preset) => {
-                model.status = super::apply_keymap_preset(&preset, cfg);
-                applied.keymap_changed = true;
-                Ok(())
-            }
-            WriteOp::UpsertIssueAccount {
-                name,
-                provider,
-                token,
-                token_is_ref,
-                team_id,
-                workspace_slug,
-                base_url,
-                email,
-                project_key,
-            } => resolve_token(&format!("issues-{name}"), &token, token_is_ref).and_then(|tref| {
-                thegn_core::config_write::upsert_issue_account(
-                    &path,
-                    &name,
-                    &provider,
-                    &tref,
-                    &team_id,
-                    &workspace_slug,
-                    &base_url,
-                    &email,
-                    &project_key,
-                )
-            }),
-            WriteOp::UpsertForge {
-                name,
-                kind,
-                host,
-                token,
-                token_is_ref,
-            } => resolve_token(&format!("forge-{name}"), &token, token_is_ref).and_then(|tref| {
-                thegn_core::config_write::upsert_forge(&path, &name, &kind, &host, &tref)
-            }),
-            WriteOp::PromoteAgent {
-                name,
-                command,
-                keep,
-            } => thegn_core::config_write::promote_agent(&path, &name, &command, &keep),
-            WriteOp::WireAgents { kinds } => {
-                crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds).map(|_| ())
-            }
-        };
-        match r {
-            Ok(()) => wrote += 1,
-            Err(e) => errs.push(e.to_string()),
-        }
+    let (presets, writes) = split_wizard_writes(effects.writes);
+    for preset in presets {
+        model.status = super::apply_keymap_preset(&preset, cfg);
+        applied.keymap_changed = true;
     }
-    // Never swallow a failed write — saving config IS the wizard's primary path.
-    if !errs.is_empty() {
-        model.status = format!("setup: save failed — {}", errs.join("; "));
-    } else if wrote > 0 && !applied.keymap_changed {
-        model.status = format!(
-            "setup: saved {wrote} setting{} to {}",
-            if wrote == 1 { "" } else { "s" },
-            path.display()
-        );
-    }
+    spawn_wizard_writes(writes, refresh_tx.clone(), waker.clone());
     // Live theme preview: apply the previewed preset to the runtime palette
     // (colors land on the next repaint; the caller sets `dirty`). Not persisted
     // — the actual `theme.preset` write rides `leave_writes` on step advance,
@@ -625,6 +581,112 @@ fn run_effects(
             center,
             applied,
         );
+    }
+}
+
+fn split_wizard_writes(writes: Vec<WriteOp>) -> (Vec<String>, Vec<WriteOp>) {
+    let mut presets = Vec::new();
+    let mut blocking = Vec::new();
+    for op in writes {
+        match op {
+            WriteOp::KeymapPreset(preset) => presets.push(preset),
+            other => blocking.push(other),
+        }
+    }
+    (presets, blocking)
+}
+
+fn spawn_wizard_writes(
+    writes: Vec<WriteOp>,
+    refresh_tx: UnboundedSender<RefreshKind>,
+    waker: TerminalWaker,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let path = Config::path();
+        let n = writes.len();
+        let mut errs = Vec::new();
+        for op in writes {
+            if let Err(error) = apply_wizard_write(&path, op) {
+                errs.push(error.to_string());
+            }
+        }
+        let (message, priority) = if errs.is_empty() {
+            (
+                format!(
+                    "setup: saved {n} setting{} to {}",
+                    if n == 1 { "" } else { "s" },
+                    path.display()
+                ),
+                thegn_core::notification::Priority::Notice,
+            )
+        } else {
+            (
+                format!("setup: save failed — {}", errs.join("; ")),
+                thegn_core::notification::Priority::Alert,
+            )
+        };
+        if refresh_tx
+            .send(RefreshKind::Toast { message, priority })
+            .is_ok()
+        {
+            let _ = waker.wake(); // best-effort: waker pulse: a closed loop is harmless
+        }
+    });
+}
+
+fn apply_wizard_write(path: &std::path::Path, op: WriteOp) -> anyhow::Result<()> {
+    match op {
+        WriteOp::Set { key, value } => thegn_core::config_write::set_key(path, &key, &value),
+        WriteOp::SetArray { key, items } => {
+            thegn_core::config_write::set_string_array(path, &key, &items)
+        }
+        WriteOp::Host { name, ssh } => thegn_core::config_write::upsert_host(path, &name, &ssh),
+        WriteOp::UpsertIssueAccount {
+            name,
+            provider,
+            token,
+            token_is_ref,
+            team_id,
+            workspace_slug,
+            base_url,
+            email,
+            project_key,
+        } => resolve_token(&format!("issues-{name}"), &token, token_is_ref).and_then(|tref| {
+            thegn_core::config_write::upsert_issue_account(
+                path,
+                &name,
+                &provider,
+                &tref,
+                &team_id,
+                &workspace_slug,
+                &base_url,
+                &email,
+                &project_key,
+            )
+        }),
+        WriteOp::UpsertForge {
+            name,
+            kind,
+            host,
+            token,
+            token_is_ref,
+        } => resolve_token(&format!("forge-{name}"), &token, token_is_ref).and_then(|tref| {
+            thegn_core::config_write::upsert_forge(path, &name, &kind, &host, &tref)
+        }),
+        WriteOp::PromoteAgent {
+            name,
+            command,
+            keep,
+        } => thegn_core::config_write::promote_agent(path, &name, &command, &keep),
+        WriteOp::WireAgents { kinds } => {
+            crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds).map(|_| ())
+        }
+        WriteOp::KeymapPreset(_) => Err(anyhow::anyhow!(
+            "keymap presets are applied on the event loop"
+        )),
     }
 }
 
@@ -815,6 +877,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wizard_keymap_is_loop_local_and_io_writes_are_deferred_as_a_batch() {
+        let (presets, writes) = split_wizard_writes(vec![
+            WriteOp::KeymapPreset("vim".into()),
+            WriteOp::UpsertForge {
+                name: "github".into(),
+                kind: "github".into(),
+                host: "github.com".into(),
+                token: "ref:forge-token".into(),
+                token_is_ref: true,
+            },
+            WriteOp::WireAgents {
+                kinds: vec!["codex".into()],
+            },
+        ]);
+
+        assert_eq!(presets, vec!["vim"]);
+        assert!(matches!(
+            writes.as_slice(),
+            [WriteOp::UpsertForge { .. }, WriteOp::WireAgents { .. }]
+        ));
+    }
+
+    #[test]
     fn dismissed_onboarding_restores_a_loaded_user_theme() {
         let mut cfg = Config::default();
         cfg.theme.preset = "local-paper".into();
@@ -851,6 +936,10 @@ mod tests {
                 if arg == "claude,codex"
         ));
         assert_eq!(apply_wire_offer("other", "claude"), None);
+        assert_eq!(
+            apply_wire_offer(WIRE_OFFER_TAG, "claude,codex"),
+            Some(vec!["claude".to_string(), "codex".to_string()])
+        );
         // Already offered, or no DB: never offered again.
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.set_ui_state("", WIRE_OFFER_KEY, "1").unwrap();

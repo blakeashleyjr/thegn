@@ -338,3 +338,17 @@ width and persisting nothing; Esc never half-applies.
 - **WHEN** the user presses `Esc` after dragging the separator to a new width
 - **THEN** the panel returns to the width it had at the press and nothing is
   persisted
+
+### Requirement: Filtered Changes clicks preserve display cursor space
+
+When the Files filter is live, Changes row hit indices SHALL remain source
+indices for row-specific actions, while the panel cursor SHALL be stored as the
+row's position in the filtered display map. Submodule and footer decisions
+SHALL use the source row identity.
+
+#### Scenario: Click a filtered source row after an earlier source row
+
+- **WHEN** the user clicks a matching Changes row whose source index differs
+  from its filtered display position
+- **THEN** the cursor selects that display position and activation targets the
+  clicked source row
