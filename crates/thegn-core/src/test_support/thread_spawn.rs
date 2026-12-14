@@ -9,10 +9,7 @@ use regex::Regex;
 /// such a module is not scanned. A direct `use std::thread::spawn; spawn(..)`
 /// import is also outside this lexical check.
 pub fn spawns_unnamed_thread(code: &str) -> bool {
-    let mut code = crate::test_support::ratchet::code_only(code);
-    if let Some(test_module) = inline_test_module_start(&code) {
-        code.truncate(test_module);
-    }
+    let code = production_code_without_literals(code);
 
     Regex::new(r"(?:^|[^A-Za-z0-9_])thread::spawn\s*\(")
         .expect("thread spawn predicate regex is valid")
@@ -25,10 +22,7 @@ pub fn spawns_unnamed_thread(code: &str) -> bool {
 /// `try_spawn_named`; a direct Builder is debt because those helpers are the
 /// naming chokepoint (and `thread_name.rs` is excluded from this ratchet).
 pub fn builds_thread_directly(code: &str) -> bool {
-    let mut code = crate::test_support::ratchet::code_only(code);
-    if let Some(test_module) = inline_test_module_start(&code) {
-        code.truncate(test_module);
-    }
+    let code = production_code_without_literals(code);
 
     Regex::new(r"(?:^|[^A-Za-z0-9_])thread::Builder::new\s*\(")
         .expect("thread builder predicate regex is valid")
@@ -48,7 +42,10 @@ pub fn is_test_module_file(key: &str) -> bool {
 /// unchecked because a lexical scan cannot evaluate them.
 pub fn bad_thread_name_literals(code: &str) -> Vec<String> {
     let mut code = crate::test_support::ratchet::code_only(code);
-    if let Some(test_module) = inline_test_module_start(&code) {
+    let blanked = crate::test_support::ratchet::blank_literals(&code);
+    // Blanking preserves byte offsets, so the header found in the blanked
+    // text truncates the literal-bearing text at the same place.
+    if let Some(test_module) = inline_test_module_start(&blanked) {
         code.truncate(test_module);
     }
 
@@ -69,6 +66,18 @@ pub fn bad_thread_name_literals(code: &str) -> Vec<String> {
     })
     .map(str::to_owned)
     .collect()
+}
+
+/// Comment-free, literal-blanked production code: everything before the first
+/// inline test module. Literal text can neither match a predicate nor fake a
+/// test-module header that would hide later production code.
+fn production_code_without_literals(code: &str) -> String {
+    let code = crate::test_support::ratchet::code_only(code);
+    let mut code = crate::test_support::ratchet::blank_literals(&code);
+    if let Some(test_module) = inline_test_module_start(&code) {
+        code.truncate(test_module);
+    }
+    code
 }
 
 fn inline_test_module_start(code: &str) -> Option<usize> {
@@ -107,6 +116,11 @@ mod tests {
             ("// thread::Builder::new()", false),
             ("spawn_named(\"thegn-worker\", f);", false),
             ("tokio::runtime::Builder::new_multi_thread();", false),
+            ("let s = \"thread::Builder::new()\";", false),
+            (
+                "let s = \"\n#[cfg(test)]\nmod x {\";\nstd::thread::Builder::new();",
+                true,
+            ),
         ];
 
         for (source, expected) in cases {
@@ -149,6 +163,13 @@ mod tests {
             ("#[cfg(not(test))] mod real { thread::spawn(|| {}); }", true),
             ("#[cfg(test)] mod tests;\nthread::spawn(|| {});", true),
             ("// thread::spawn(|| {});", false),
+            ("let s = \"thread::spawn(\";", false),
+            ("let s = r#\"thread::spawn(\"#;", false),
+            ("let c = '\"'; let s = \"thread::spawn(\";", false),
+            (
+                "let s = \"\n#[cfg(test)]\nmod x {\";\nthread::spawn(|| {});",
+                true,
+            ),
         ];
 
         for (source, expected) in cases {
@@ -158,7 +179,7 @@ mod tests {
 
     #[test]
     fn bad_thread_name_literals_cover_builder_and_spawn_named_shapes() {
-        let cases: [(&str, &[&str]); 14] = [
+        let cases: [(&str, &[&str]); 15] = [
             (
                 r#"std::thread::Builder::new().name("thegn-plugin-once".into()).spawn(f);"#,
                 &["thegn-plugin-once"],
@@ -203,6 +224,10 @@ mod tests {
                 r##"#[cfg(test)]
 mod tests { fn t() { std::thread::Builder::new().name("private-late-resource"); } }"##,
                 &[],
+            ),
+            (
+                "let s = \"\n#[cfg(test)]\nmod x {\";\nspawn_named(\"late-name\", f);",
+                &["late-name"],
             ),
         ];
 
