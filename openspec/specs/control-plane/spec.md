@@ -710,6 +710,12 @@ The compositor SHALL surface the persistent lifecycle: a statusbar chip MUST ind
 - **WHEN** the user invokes "Quit and kill sessions"
 - **THEN** all daemon-backed sessions belonging to the UI session are killed best-effort and the compositor exits
 
+#### Scenario: A different quit kind gets its own confirmation
+
+- **WHEN** quit confirmation is enabled, a detach confirmation is open, and the confirmation
+  handler receives a quit-and-kill request
+- **THEN** the kill confirmation is shown before any sessions are killed
+
 #### Scenario: Exit reports kept sessions
 
 - **WHEN** the compositor exits leaving N > 0 detached daemon sessions
