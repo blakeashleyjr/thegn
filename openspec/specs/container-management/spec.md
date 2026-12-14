@@ -85,6 +85,11 @@ failures rather than swallowing them.
 - **WHEN** no container engine is detected on the machine
 - **THEN** the Containers tab does not appear
 
+#### Scenario: A paused container is shown as paused
+
+- **WHEN** a container runtime reports an `Up` status containing `(Paused)`
+- **THEN** the Containers tab labels it `paused` and does not report it as running
+
 ### Requirement: Expensive container sampling is gated on visibility
 
 The ambient refresh SHALL keep only the cheap container listing (names,

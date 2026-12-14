@@ -83,6 +83,20 @@ fn parse_owned_images_drops_foreign_references() {
 }
 
 #[test]
+fn parse_owned_images_deduplicates_docker_tags_by_id() {
+    let docker = concat!(
+        r#"{"ID":"aaa","Repository":"localhost/thegn/base","Tag":"a","Size":"120MB"}"#,
+        "\n",
+        r#"{"ID":"aaa","Repository":"localhost/thegn/base","Tag":"b","Size":"120MB"}"#,
+    );
+    let owned = parse_owned_images(docker);
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].reference, "localhost/thegn/base:a");
+    assert_eq!(owned[0].remove_ref(), "aaa");
+    assert_eq!(owned[0].size_bytes, Some(120_000_000));
+}
+
+#[test]
 fn is_owned_image_matches_only_the_managed_repo() {
     assert!(is_owned_image("localhost/thegn/base:deadbeef"));
     assert!(is_owned_image("localhost/thegn/base"));
@@ -260,6 +274,8 @@ fn logs_and_exec_argv() {
 fn health_from_status() {
     assert!(container_running("Up 3 minutes"));
     assert!(container_running("running"));
+    assert!(!container_running("Up 2 hours (Paused)"));
+    assert!(!container_running("Up 2 hours (pAuSeD)"));
     assert!(!container_running("Exited (0) 2 hours ago"));
     assert!(!container_running("Created"));
 
@@ -274,8 +290,45 @@ fn health_from_status() {
     );
     assert_eq!(container_health("Up 5 minutes"), Health::None);
     assert_eq!(container_health("Exited (137) 1 hour ago"), Health::Stopped);
+    assert_eq!(container_health("Up 2 hours (Paused)"), Health::Paused);
+    assert_eq!(container_health("Up 2 hours (pAuSeD)"), Health::Paused);
+    assert_eq!(Health::Paused.label(), "paused");
     assert_eq!(Health::Healthy.label(), "healthy");
     assert_eq!(Health::Stopped.label(), "stopped");
+}
+
+#[test]
+fn disk_usage_addition_and_footprint_total_saturate() {
+    let mut usage = DiskUsage {
+        images: (u64::MAX, u64::MAX),
+        containers: (u64::MAX, u64::MAX),
+        volumes: (u64::MAX, u64::MAX),
+    };
+    usage.saturating_add(DiskUsage {
+        images: (1, 1),
+        containers: (1, 1),
+        volumes: (1, 1),
+    });
+    assert_eq!(
+        usage,
+        DiskUsage {
+            images: (u64::MAX, u64::MAX),
+            containers: (u64::MAX, u64::MAX),
+            volumes: (u64::MAX, u64::MAX),
+        }
+    );
+    assert_eq!(
+        ContainerFootprint {
+            disk: DiskUsage {
+                images: (0, u64::MAX),
+                containers: (0, 1),
+                volumes: (0, 1),
+            },
+            ..ContainerFootprint::default()
+        }
+        .total_bytes(),
+        u64::MAX
+    );
 }
 
 // --- size parsing / formatting ----------------------------------------------

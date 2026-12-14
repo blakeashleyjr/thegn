@@ -3367,12 +3367,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         match m::mgmt_df_argv(backend).and_then(|argv| run(&prefix, &argv)) {
             Some(out) => {
                 let du = m::parse_system_df(&out);
-                fp.disk.images.0 += du.images.0;
-                fp.disk.images.1 += du.images.1;
-                fp.disk.containers.0 += du.containers.0;
-                fp.disk.containers.1 += du.containers.1;
-                fp.disk.volumes.0 += du.volumes.0;
-                fp.disk.volumes.1 += du.volumes.1;
+                fp.disk.saturating_add(du);
             }
             None => fp.partial = true,
         }

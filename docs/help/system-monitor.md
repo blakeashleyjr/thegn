@@ -435,6 +435,9 @@ otherwise with how many are running. The tab appears while any container is
 listed and, until the first listing arrives, keeps a tab you left open; an
 empty listing hides it.
 
+A runtime status containing `(Paused)` is shown as `paused`; its `Up` prefix
+does not mean its processes are running.
+
 Sampling those per-container numbers (and the disk total) is the one expensive
 reading here, so — like Processes — it runs only while this tab is open and the
 monitor is not paused, or while the panel's Sandbox section is open; close both

@@ -48,6 +48,7 @@ pub(in crate::monitor) fn containers(cx: &Ctx, sel: usize) -> TabBuild {
                 Health::Healthy => ("healthy", Tok::Hue(Hue::Green)),
                 Health::Unhealthy => ("unhealthy", Tok::Hue(Hue::Red)),
                 Health::Starting => ("starting", Tok::Hue(Hue::Amber)),
+                Health::Paused => ("paused", Tok::Hue(Hue::Amber)),
                 Health::None => ("up", Tok::Slot(S::Text)),
                 Health::Stopped => ("stopped", Tok::Slot(S::Dim)),
             };
