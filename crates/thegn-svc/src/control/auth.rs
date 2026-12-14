@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(stored.device_kind.as_deref(), Some("phone"));
         assert_eq!(stored.device_policy, code.row.device_policy);
         assert_eq!(stored.bound_peer.as_deref(), Some("authenticated-endpoint"));
-        assert_eq!(stored.approved_at, Some(2_000));
+        assert_eq!(stored.approved_at, None);
     }
 
     #[test]
@@ -818,28 +818,40 @@ mod tests {
     #[test]
     fn redeem_ordinary_code_is_unchanged() {
         for require_approval in [false, true] {
-            let db = Db::open_memory().unwrap();
-            let code = mint(
-                TokenKind::PairingCode,
-                ScopeSet::parse("read,git"),
-                "ordinary code",
+            for peer in [
                 None,
-                Some(60_000),
-                1_000,
-            );
-            db.put_pairing(&code.row).unwrap();
+                Some(PeerIdentity::IrohEndpointId("ordinary-peer".into())),
+            ] {
+                let db = Db::open_memory().unwrap();
+                let code = mint(
+                    TokenKind::PairingCode,
+                    ScopeSet::parse("read,git"),
+                    "ordinary code",
+                    None,
+                    Some(60_000),
+                    1_000,
+                );
+                db.put_pairing(&code.row).unwrap();
 
-            let minted = redeem(&db, &code.token, "browser", require_approval, None, 2_000)
+                let minted = redeem(
+                    &db,
+                    &code.token,
+                    "browser",
+                    require_approval,
+                    peer.as_ref(),
+                    2_000,
+                )
                 .unwrap()
                 .expect("ordinary redemption remains peer independent");
-            let stored = db
-                .pairing_by_id(&minted.row.pairing_id)
-                .unwrap()
-                .expect("minted row is persisted");
-            assert_eq!(stored.approved_at.is_some(), !require_approval);
-            assert_eq!(stored.device_kind, None);
-            assert_eq!(stored.device_policy, None);
-            assert_eq!(stored.bound_peer, None);
+                let stored = db
+                    .pairing_by_id(&minted.row.pairing_id)
+                    .unwrap()
+                    .expect("minted row is persisted");
+                assert_eq!(stored.approved_at.is_some(), !require_approval);
+                assert_eq!(stored.device_kind, None);
+                assert_eq!(stored.device_policy, None);
+                assert_eq!(stored.bound_peer, None);
+            }
         }
     }
 

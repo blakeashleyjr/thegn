@@ -263,7 +263,7 @@ remain discoverable through the catalog or generated schemas.
 
 `thegn serve` SHALL advertise a pairing URL that desktop, web, or mobile thin clients use to pair and attach over the control API, where each pairing issues a scoped token stored hashed in the `pairings` table, and the pairing/approval prompt MUST render as a chrome overlay (resolving to a `Full` frame) without adding any polling timeout to the event loop.
 
-#### Scenario: Thin client pairs and attaches
+#### Scenario: Ordinary pairing code redeems and attaches
 
 - **WHEN** a thin client redeems a valid, unexpired pairing URL
 - **THEN** it receives a scoped token and attaches to the session over the control API
@@ -276,10 +276,13 @@ Until the listener supplies that identity to redemption, phone codes fail
 closed without being consumed. Ordinary pairing codes retain their configured
 approval behavior and do not require an Iroh identity.
 
-#### Scenario: Phone code waits for an authenticated peer and approval
+#### Scenario: Phone code without an authenticated peer remains usable
 
 - **WHEN** a phone pairing code is redeemed without an authenticated Iroh endpoint identity
 - **THEN** redemption is refused and the code remains usable
+
+#### Scenario: Phone code redeemed by an authenticated peer waits for approval
+
 - **WHEN** a phone pairing code is redeemed by an authenticated Iroh endpoint
 - **THEN** the resulting token carries the stored device policy, is bound to that endpoint, and remains pending approval
 
