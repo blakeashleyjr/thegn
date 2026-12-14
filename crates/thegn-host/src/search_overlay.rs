@@ -465,8 +465,6 @@ impl SearchReplaceOverlay {
             }
             if batch.done {
                 self.skipped_errors = batch.skipped_errors;
-            }
-            if batch.done {
                 self.searching = false;
                 dirty = true;
             }
@@ -656,21 +654,22 @@ impl SearchReplaceOverlay {
 
         // Footer.
         let fy = inner.y + inner.rows - 1;
-        let mut foot = format!(
+        let totals = format!(
             "{} match(es) in {} file(s) · {} selected",
             self.total_matches,
             self.files.len(),
             self.selected_count()
         );
+        let mut summary = totals;
         if self.truncated {
-            foot.push_str(" · truncated");
+            summary.push_str(" · truncated");
         }
-        if self.skipped_errors > 0 {
-            foot.push_str(&format!(" · {} unreadable/error entries skipped", self.skipped_errors));
-        }
-        if let Some(st) = &self.status {
-            foot = st.clone();
-        }
+        let foot = match (&self.status, self.skipped_errors) {
+            (Some(st), n) if n > 0 => format!("{n} errors skipped · {st}"),
+            (Some(st), _) => st.clone(),
+            (None, n) if n > 0 => format!("{n} errors skipped · {summary}"),
+            (None, _) => summary,
+        };
         let footer = Line::split(
             vec![
                 seg(Tok::Slot(S::Ghost2), "↵"),
@@ -951,14 +950,34 @@ mod tests {
     fn skipped_error_count_is_kept_from_the_final_batch() {
         let mut o = overlay();
         o.push_char('x');
-        let _ = o.tx.send(SearchBatch {
-            sg: o.search_gen,
-            matches: Vec::new(),
-            done: true,
-            truncated: false,
-            skipped_errors: 2,
-        });
+        assert!(
+            o.tx.send(SearchBatch {
+                sg: o.search_gen,
+                matches: Vec::new(),
+                done: true,
+                truncated: false,
+                skipped_errors: 2,
+            })
+            .is_ok()
+        );
         o.drain();
         assert_eq!(o.skipped_errors, 2);
+    }
+
+    #[test]
+    fn narrow_footer_keeps_skipped_count_with_status() {
+        let mut o = overlay();
+        o.skipped_errors = 2;
+        o.status = Some("1 replacement applied".into());
+        let mut surface = Surface::new(40, 20);
+        o.render(&mut surface, Rect::full(40, 20));
+        let rendered: String = surface
+            .screen_cells()
+            .iter()
+            .flatten()
+            .map(|cell| cell.str())
+            .collect();
+        assert!(rendered.contains("2 errors skipped"), "{rendered:?}");
+        assert!(rendered.contains("1 replacement"), "{rendered:?}");
     }
 }

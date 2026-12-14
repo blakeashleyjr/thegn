@@ -104,7 +104,7 @@ fn run_textual(
     };
     let (matches, truncated, skipped_errors) =
         crate::search_worker::search_collect(root, &spec, filter, max)
-        .map_err(|e| anyhow::anyhow!(e))?;
+            .map_err(|e| anyhow::anyhow!(e))?;
 
     let Some(tpl) = &args.replace else {
         // Query mode.
