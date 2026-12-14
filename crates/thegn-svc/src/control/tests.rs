@@ -5804,6 +5804,20 @@ async fn the_default_confined_input_fails_closed() {
     );
 }
 
+#[tokio::test]
+async fn default_session_facts_fails_closed() {
+    let api = PluginsStatusApi {
+        reply: super::PluginsStatusReply::default(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let err = api.session_facts("s1").await.unwrap_err();
+    assert!(matches!(
+        &err,
+        super::ControlError::FailedPrecondition(message)
+            if message == "session facts unavailable"
+    ));
+}
+
 /// `dispatches.put` from the Lead may record a row but never bind a session.
 #[tokio::test]
 async fn lead_dispatch_put_may_not_bind_a_session() {

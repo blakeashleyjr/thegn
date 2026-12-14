@@ -1601,7 +1601,7 @@ fn classify_error_history(
 /// Whether a session's launched program can be an agent, by the same rules the
 /// sidebar applies: a recognized `[activity] agent_programs` or configured
 /// `[[agents]]` command.
-fn is_agent_program(program: &str, cfg: &Config) -> bool {
+pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
     }
