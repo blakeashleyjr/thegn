@@ -127,7 +127,10 @@ pub(crate) fn on_thread_start() {
 }
 
 pub(crate) fn on_thread_stop() {
-    let enabled = crate::perf::enabled();
+    on_thread_stop_with_enabled(crate::perf::enabled());
+}
+
+fn on_thread_stop_with_enabled(enabled: bool) {
     if enabled {
         IS_WORKER.with(|is_worker| {
             if is_worker.get() {
@@ -140,10 +143,14 @@ pub(crate) fn on_thread_stop() {
 }
 
 pub(crate) fn on_thread_park() {
+    on_thread_park_with_enabled(crate::perf::enabled());
+}
+
+fn on_thread_park_with_enabled(enabled: bool) {
     // Mark worker identity even while perf is off: a live re-enable must still
     // attribute this worker's eventual stop correctly if it never parks again.
     IS_WORKER.with(|is_worker| is_worker.set(true));
-    record_worker_park(crate::perf::enabled());
+    record_worker_park(enabled);
 }
 
 pub(crate) fn on_thread_unpark() {
@@ -452,20 +459,17 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_counts();
-        crate::perf::set_enabled(false);
         let (parked_tx, parked_rx) = std::sync::mpsc::channel();
         let (enabled_tx, enabled_rx) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
-            on_thread_park();
+            on_thread_park_with_enabled(false);
             parked_tx.send(()).expect("test waits for the park");
             enabled_rx.recv().expect("test enables perf");
-            on_thread_stop();
+            on_thread_stop_with_enabled(true);
         });
         parked_rx.recv().expect("worker parked");
-        crate::perf::set_enabled(true);
         enabled_tx.send(()).expect("worker waits for enable");
         worker.join().expect("worker thread");
-        crate::perf::set_enabled(false);
 
         let counts = take_counts();
         assert_eq!(counts.worker_thread_stops, 1);

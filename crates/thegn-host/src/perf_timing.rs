@@ -49,13 +49,7 @@ pub(crate) fn early_startup_phase(name: &'static str, elapsed: Duration) {
         );
         return;
     }
-    let perf_requested = std::env::var("THEGN_PERF")
-        .ok()
-        .is_some_and(|value| value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
-        || std::env::var("THEGN_LOG")
-            .ok()
-            .is_some_and(|value| value.contains("thegn::perf"));
-    if !perf_requested {
+    if !crate::perf::perf_requested() {
         return;
     }
     let phases = EARLY_STARTUP_PHASES.get_or_init(|| std::sync::Mutex::new(Vec::new()));

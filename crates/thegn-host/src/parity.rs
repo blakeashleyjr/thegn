@@ -16,10 +16,10 @@ use crate::agent::block_on_provider;
 
 const DEGRADED_SCOPE: &str = "parity_degraded";
 
-/// Largest single parity artifact (bundle, patch or untracked tar) the host
-/// loads into memory for upload. The provider file API takes the bytes whole,
-/// so a larger artifact is refused before it is read rather than allocated.
-const MAX_UPLOAD_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest single parity artifact (bundle, patch or untracked tar) accepted by
+/// the provider file API. Sprites limits a file write to 256 MiB, so parity
+/// refuses larger artifacts before loading them into memory.
+const MAX_UPLOAD_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 fn ensure_artifact_fits(name: &str, len: u64, cap: u64) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -69,6 +69,42 @@ fn hash_untracked_file(hasher: &mut Sha256, path: &Path) -> std::io::Result<()> 
     hasher.update(len.to_le_bytes());
     hasher.update(content.finalize());
     Ok(())
+}
+
+/// Write `git diff` directly to disk, enforcing the upload cap before the
+/// patch is loaded into memory.
+#[expect(clippy::disallowed_methods, reason = "off-loop provisioning path")]
+fn write_tracked_diff(wt: &Path, base: &str, path: &Path, cap: u64) -> anyhow::Result<u64> {
+    use std::process::Stdio;
+    use thegn_core::util::git_cmd;
+
+    let output = std::fs::File::create(path)?;
+    let status = git_cmd(wt)
+        .args(["diff", base, "--binary"])
+        .stdout(Stdio::from(output))
+        .status()?;
+    anyhow::ensure!(status.success(), "git diff failed during parity capture");
+    let len = std::fs::metadata(path)?.len();
+    ensure_artifact_fits("patch", len, cap)?;
+    Ok(len)
+}
+
+fn hash_file(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        hasher.update(&buf[..read]);
+    }
+    Ok(lower_hex(&hasher.finalize()))
 }
 
 /// The tree to diff the worktree against: `HEAD`, or the empty tree when the
@@ -245,7 +281,7 @@ impl std::error::Error for CaptureIncoherent {}
 struct Capture {
     host_head: Option<String>,
     has_bundle: bool,
-    patch: Option<Vec<u8>>,
+    has_patch: bool,
     has_tar: bool,
     artifacts: Vec<(String, Vec<u8>)>,
 }
@@ -269,13 +305,9 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
         "git status failed while fingerprinting worktree"
     );
     let base = diff_base(wt, head.as_deref())?;
-    let tracked = git_cmd(wt)
-        .args(["diff", base.as_str(), "--binary"])
-        .output()?;
-    anyhow::ensure!(
-        tracked.status.success(),
-        "git diff failed while fingerprinting worktree"
-    );
+    let tracked_file = tempfile::NamedTempFile::new()?;
+    let tracked_path = tracked_file.path();
+    write_tracked_diff(wt, &base, tracked_path, MAX_UPLOAD_ARTIFACT_BYTES)?;
     let untracked = git_cmd(wt)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .output()?;
@@ -325,7 +357,7 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
     Ok(WorktreeFingerprint {
         head,
         status_sha256: lower_hex(&Sha256::digest(status.stdout)),
-        tracked_sha256: lower_hex(&Sha256::digest(tracked.stdout)),
+        tracked_sha256: hash_file(tracked_path)?,
         untracked_sha256: lower_hex(&untracked_hasher.finalize()),
     })
 }
@@ -415,15 +447,14 @@ fn capture_capped(wt: &Path, tmp: &Path, mode: ParityMode, cap: u64) -> anyhow::
     // 2. Uncommitted tracked changes (staged + unstaged vs HEAD), incl. deletions.
     //    An unborn HEAD diffs against the empty tree instead.
     let base = diff_base(wt, host_head.as_deref())?;
-    let patch_output = git_cmd(wt)
-        .args(["diff", base.as_str(), "--binary"])
-        .output()?;
-    anyhow::ensure!(
-        patch_output.status.success(),
-        "git diff failed during parity capture"
-    );
-    ensure_artifact_fits("patch", patch_output.stdout.len() as u64, cap)?;
-    let patch = (!patch_output.stdout.is_empty()).then_some(patch_output.stdout);
+    let patch_file = tempfile::Builder::new()
+        .prefix("patch-")
+        .suffix(".diff")
+        .tempfile_in(tmp)?;
+    let patch_len = write_tracked_diff(wt, &base, patch_file.path(), cap)?;
+    let patch = (patch_len > 0)
+        .then(|| read_artifact_capped("patch", patch_file.path(), cap))
+        .transpose()?;
     // 3. Untracked, non-ignored files -> a tar (paths relative to the worktree).
     let untracked_output = git_cmd(wt)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -457,8 +488,8 @@ fn capture_capped(wt: &Path, tmp: &Path, mode: ParityMode, cap: u64) -> anyhow::
             read_artifact_capped("bundle", bundle_file.path(), cap)?,
         ));
     }
-    if let Some(patch_bytes) = &patch {
-        artifacts.push(("patch".to_string(), patch_bytes.clone()));
+    if let Some(patch_bytes) = patch {
+        artifacts.push(("patch".to_string(), patch_bytes));
     }
     if has_tar {
         artifacts.push((
@@ -469,7 +500,7 @@ fn capture_capped(wt: &Path, tmp: &Path, mode: ParityMode, cap: u64) -> anyhow::
     Ok(Capture {
         host_head,
         has_bundle,
-        patch,
+        has_patch: patch_len > 0,
         has_tar,
         artifacts,
     })
@@ -539,7 +570,7 @@ pub(crate) fn apply_local_parity_mode(
     }
     let tmp = tempfile::Builder::new().prefix("tg-parity-").tempdir()?;
     let captured = capture_coherent(|| fingerprint(wt), || capture(wt, tmp.path(), mode))?;
-    if !captured.has_bundle && captured.patch.is_none() && !captured.has_tar {
+    if !captured.has_bundle && !captured.has_patch && !captured.has_tar {
         // Clean working tree with nothing unpushed — the origin clone is parity.
         return Ok(());
     }
@@ -584,7 +615,7 @@ pub(crate) fn apply_local_parity_mode(
             .host_head
             .as_deref()
             .filter(|_| captured.has_bundle),
-        captured.patch.is_some(),
+        captured.has_patch,
         captured.has_tar,
         "local parity applied",
     );
@@ -1034,11 +1065,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let full = capture(repo.path(), tmp.path(), ParityMode::Full).unwrap();
         assert!(full.has_bundle, "an unpushed commit rides the thin bundle");
-        assert!(full.patch.is_some());
+        assert!(full.has_patch);
 
         let seeded = capture(repo.path(), tmp.path(), ParityMode::WorkingTreeOnly).unwrap();
         assert!(!seeded.has_bundle, "a bundle-seeded sandbox has the tip");
-        assert!(seeded.patch.is_some(), "the patch still rides");
+        assert!(seeded.has_patch, "the patch still rides");
         assert!(seeded.artifacts.iter().all(|(name, _)| name != "bundle"));
     }
 
@@ -1073,6 +1104,15 @@ mod tests {
             4096
         );
         assert!(super::ensure_artifact_fits("patch", 2, 1).is_err());
+        assert!(
+            super::ensure_artifact_fits(
+                "bundle",
+                256 * 1024 * 1024 + 1,
+                super::MAX_UPLOAD_ARTIFACT_BYTES
+            )
+            .is_err(),
+            "reject before allocating an artifact above Sprites' 256 MiB write limit"
+        );
     }
 
     #[test]
@@ -1106,6 +1146,38 @@ mod tests {
     #[test]
     #[expect(
         clippy::disallowed_methods,
+        reason = "test fixture invokes git to exercise the tracked patch capture cap"
+    )]
+    fn capture_refuses_an_oversized_tracked_patch_before_loading_it() {
+        use super::{ParityMode, capture_capped};
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            thegn_core::util::git_cmd(repo.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(&["init", "-q"]).status.success());
+        assert!(run_git(&["config", "user.name", "Parity Test"]).status.success());
+        assert!(run_git(&["config", "user.email", "parity@example.invalid"]).status.success());
+        std::fs::write(repo.path().join("tracked.txt"), "initial\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(run_git(&["commit", "-m", "initial"]).status.success());
+        std::fs::write(repo.path().join("tracked.txt"), vec![b'x'; 64 * 1024]).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let error = capture_capped(repo.path(), tmp.path(), ParityMode::Full, 1024)
+            .err()
+            .expect("an oversized tracked patch is refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("patch artifact"), "got {message}");
+        assert!(message.contains("upload cap"), "got {message}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
         reason = "test fixture invokes git to exercise parity on an unborn HEAD"
     )]
     fn unborn_head_fingerprints_and_captures_staged_and_untracked_files() {
@@ -1131,11 +1203,81 @@ mod tests {
             let captured = capture(repo.path(), tmp.path(), mode).expect("an unborn HEAD captures");
             assert_eq!(captured.host_head, None);
             assert!(!captured.has_bundle, "no commits to bundle");
-            let patch =
-                String::from_utf8(captured.patch.expect("staged file rides the patch")).unwrap();
+            let patch = String::from_utf8(
+                captured
+                    .artifacts
+                    .iter()
+                    .find(|(name, _)| name == "patch")
+                    .expect("staged file rides the patch")
+                    .1
+                    .clone(),
+            )
+            .unwrap();
             assert!(patch.contains("staged.txt"), "got {patch}");
             assert!(captured.has_tar, "the untracked file rides the tar");
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture invokes git to verify parity replay into an empty checkout"
+    )]
+    fn unborn_head_replay_restores_staged_and_untracked_contents() {
+        use super::ParityMode;
+        use thegn_core::syncstate::{manifest_for_bytes, replay_script_verified};
+
+        let host = tempfile::tempdir().unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            thegn_core::util::git_cmd(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(host.path(), &["init", "-q"]).status.success());
+        assert!(std::fs::write(host.path().join("staged.txt"), "staged contents\n").is_ok());
+        assert!(run_git(host.path(), &["add", "staged.txt"]).status.success());
+        assert!(std::fs::write(host.path().join("loose.txt"), "untracked contents\n").is_ok());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let captured = super::capture(host.path(), tmp.path(), ParityMode::Full).unwrap();
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        for (name, bytes) in &captured.artifacts {
+            std::fs::write(stage.join(name), bytes).unwrap();
+        }
+        let manifest = manifest_for_bytes(&captured.artifacts);
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(run_git(empty.path(), &["init", "-q"]).status.success());
+        let script = replay_script_verified(
+            empty.path().to_str().unwrap(),
+            stage.to_str().unwrap(),
+            &manifest,
+            None,
+            captured.has_patch,
+            captured.has_tar,
+            "replayed",
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-lc", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "replay failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(empty.path().join("staged.txt")).unwrap(),
+            "staged contents\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(empty.path().join("loose.txt")).unwrap(),
+            "untracked contents\n"
+        );
+        assert!(!stage.exists(), "replay removes its staged artifacts");
     }
 
     #[test]
