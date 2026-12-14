@@ -538,9 +538,11 @@ pub fn anthropic_to_openai(raw: &[u8]) -> Result<Value, serde_json::Error> {
             }));
         }
         body.insert("tools".into(), Value::Array(out_tools));
-        if let Some(tc) = anthropic_tool_choice(req.get("tool_choice")) {
-            body.insert("tool_choice".into(), tc);
-        }
+    }
+    // Keep an explicit opt-out even when the caller supplied no tools. The
+    // router may inject default tools, but must not infer that they are allowed.
+    if let Some(tc) = anthropic_tool_choice(req.get("tool_choice")) {
+        body.insert("tool_choice".into(), tc);
     }
     Ok(Value::Object(body))
 }
@@ -929,6 +931,20 @@ mod tests {
             br#"{"model":"c","messages":[],"tools":[{"name":"f"}],"tool_choice":{"type":"none"}}"#;
         let out = anthropic_to_openai(raw).unwrap();
         assert_eq!(out["tool_choice"], json!("none"));
+    }
+
+    #[test]
+    fn anthropic_tool_choice_none_survives_without_tool_definitions() {
+        let raw = br#"{"model":"c","messages":[],"tool_choice":{"type":"none"}}"#;
+        let out = anthropic_to_openai(raw).unwrap();
+        assert_eq!(out["tool_choice"], json!("none"));
+        assert!(out.get("tools").is_none());
+
+        let empty_tools =
+            br#"{"model":"c","messages":[],"tools":[],"tool_choice":{"type":"none"}}"#;
+        let out = anthropic_to_openai(empty_tools).unwrap();
+        assert_eq!(out["tool_choice"], json!("none"));
+        assert!(out.get("tools").is_none());
     }
 
     #[test]

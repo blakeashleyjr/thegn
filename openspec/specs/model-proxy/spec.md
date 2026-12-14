@@ -339,6 +339,54 @@ the shell already gathers.
 - **WHEN** every lane's account is past the critical threshold
 - **THEN** the request is still routed using plain strategy order
 
+### Requirement: Protocol translation preserves caller instructions and disabled tools
+
+The OpenAI and Anthropic request bridge SHALL promote OpenAI `system` and
+`developer` messages to Anthropic system instructions and SHALL preserve an
+explicit disabled-tool choice in either direction, including when the request
+has no tool definitions. On MiniMax Anthropic-compatible lanes, a disabled-tool
+request SHALL be encoded without tool definitions when the history has no tool
+calls; if tool-call history makes that encoding incompatible, the request SHALL
+be rejected before upstream dispatch rather than sent with tools enabled.
+
+#### Scenario: Developer instructions retain system priority
+
+- **WHEN** an OpenAI request includes a `developer` message
+- **THEN** its content is placed in the Anthropic `system` field and is omitted
+  from the Anthropic user-message list
+
+#### Scenario: Disabled tools survive translation without definitions
+
+- **WHEN** an Anthropic request specifies `tool_choice` type `none` without a
+  nonempty `tools` array
+- **THEN** the OpenAI-shaped request preserves `tool_choice: "none"` so backend
+  defaults cannot enable tools
+
+#### Scenario: MiniMax receives no tools for an eligible opt-out
+
+- **WHEN** an OpenAI request selects `tool_choice: "none"` for MiniMax and its
+  history contains no tool calls
+- **THEN** the outbound Anthropic request omits both `tools` and `tool_choice`
+
+#### Scenario: MiniMax rejects incompatible tool history
+
+- **WHEN** an OpenAI request selects `tool_choice: "none"` for MiniMax and its
+  history contains tool calls or tool results
+- **THEN** dispatch is rejected before any upstream request is sent
+
+### Requirement: Reused rate-limit identities adopt the current policy
+
+When a rate-limit identity is reused with a changed policy, the limiter SHALL
+retune its existing bucket to the supplied policy before deciding whether the
+request can acquire capacity. A prior bucket policy MUST NOT remain effective
+after configuration changes.
+
+#### Scenario: A changed rate policy retunes an existing identity
+
+- **WHEN** an identity first acquires under one rate and burst policy, then is
+  acquired under a different policy
+- **THEN** the second acquisition uses the new rate and burst values
+
 ### Requirement: Every request is accounted as metadata; content is never recorded
 
 The proxy SHALL record one audit row per request — route, backend, model,
@@ -349,7 +397,9 @@ and outcome classification. Prompt, message, tool-call, and response content
 MUST NOT be logged or persisted at any log level in release builds. Stats
 rollups (spend, token throughput, latency percentiles, per-route/backend/scope
 breakdowns) SHALL be computed by one shared pure implementation consumed by
-the `/stats` endpoint, the CLI, and the usage panel alike.
+the `/stats` endpoint, the CLI, and the usage panel alike. Spend totals SHALL
+include only finite, non-negative `cost_usd` values so invalid persisted costs
+cannot poison aggregate spend.
 
 #### Scenario: Subscription lanes account at zero marginal cost
 

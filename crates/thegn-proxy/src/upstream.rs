@@ -340,6 +340,31 @@ fn azure_chat_completions_url(
 
 // ── Anthropic surface ───────────────────────────────────────────────────────
 
+fn openai_tool_choice_disables_tools(request: &serde_json::Value) -> bool {
+    let Some(choice) = request.get("tool_choice") else {
+        return false;
+    };
+    choice.as_str() == Some("none")
+        || choice.get("type").and_then(serde_json::Value::as_str) == Some("none")
+}
+
+fn has_openai_tool_history(request: &serde_json::Value) -> bool {
+    request
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+                    || (message.get("role").and_then(serde_json::Value::as_str)
+                        == Some("assistant")
+                        && message
+                            .get("tool_calls")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|calls| !calls.is_empty()))
+            })
+        })
+}
+
 /// `/v1/messages` — the proxy translates OpenAI⇄Anthropic around it so the
 /// router stays in OpenAI space. Streaming is buffered-then-synthesized (no live
 /// stream), so `caps().streaming` is false.
@@ -366,11 +391,26 @@ impl ModelUpstream for AnthropicUpstream {
     ) -> BoxFuture<'a, Result<BackendResponse>> {
         Box::pin(async move {
             // OpenAI → Anthropic, forcing non-streaming upstream.
-            let anthropic_body = translate::openai_to_anthropic(
+            let mut anthropic_body = translate::openai_to_anthropic(
                 &translate::openai_request_without_stream(body_openai),
                 &backend.model,
             )
             .context("translate request to anthropic")?;
+            if backend.name.eq_ignore_ascii_case("minimax") {
+                let request: serde_json::Value = serde_json::from_slice(body_openai)
+                    .context("parse request for MiniMax tool policy")?;
+                if openai_tool_choice_disables_tools(&request) {
+                    if has_openai_tool_history(&request) {
+                        return Err(anyhow::anyhow!(
+                            "MiniMax cannot honor tool_choice none with tool history"
+                        ));
+                    }
+                    if let Some(body) = anthropic_body.as_object_mut() {
+                        body.remove("tools");
+                        body.remove("tool_choice");
+                    }
+                }
+            }
             let url = format!("{}/messages", backend.base_url.trim_end_matches('/'));
             let req = client
                 .post(&url)
@@ -480,6 +520,151 @@ fn merge_anthropic_cache_tokens(anthropic_raw: &[u8], openai: &mut serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn anthropic_backend(name: &str, base_url: String) -> Backend {
+        Backend {
+            name: name.into(),
+            key_id: String::new(),
+            base_url,
+            api_version: String::new(),
+            model: "fixture-model".into(),
+            api_key: "fixture-secret".into(),
+            wire: Wire::Anthropic,
+            context_limit: 0,
+            defaults: serde_json::Map::new(),
+            rate: thegn_core::proxy::ratelimit::RatePolicy {
+                rpm: 60.0,
+                burst: 5.0,
+            },
+            inflight_cap: 0,
+            pool: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn minimax_tool_choice_none_is_enforced_at_outbound_request_boundary() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = br#"{
+                "id":"msg-fixture",
+                "type":"message",
+                "role":"assistant",
+                "model":"fixture-model",
+                "content":[{"type":"text","text":"ok"}],
+                "stop_reason":"end_turn",
+                "usage":{"input_tokens":1,"output_tokens":1}
+            }"#;
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                response.len()
+            );
+            stream.write_all(response_head.as_bytes()).unwrap();
+            stream.write_all(response).unwrap();
+            request
+        });
+
+        let request = br#"{
+            "model":"m",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f"}}],
+            "tool_choice":"none"
+        }"#;
+        AnthropicUpstream
+            .dispatch(
+                &reqwest::Client::new(),
+                &anthropic_backend("minimax", format!("http://{addr}")),
+                request,
+                DispatchDeadlines {
+                    first_byte: std::time::Duration::from_secs(2),
+                    idle: std::time::Duration::from_secs(2),
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = server.join().unwrap();
+        let body_start = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let sent: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
+        assert!(sent.get("tools").is_none());
+        assert!(sent.get("tool_choice").is_none());
+    }
+
+    #[tokio::test]
+    async fn minimax_tool_choice_none_rejects_tool_history_before_dispatch() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request = br#"{
+            "model":"m",
+            "messages":[
+                {
+                    "role":"assistant",
+                    "content":null,
+                    "tool_calls":[{"id":"call-1","type":"function","function":{"name":"f","arguments":"{}"}}]
+                },
+                {"role":"tool","tool_call_id":"call-1","content":"done"}
+            ],
+            "tools":[{"type":"function","function":{"name":"f"}}],
+            "tool_choice":"none"
+        }"#;
+
+        let result = AnthropicUpstream
+            .dispatch(
+                &reqwest::Client::new(),
+                &anthropic_backend("minimax", format!("http://{addr}")),
+                request,
+                DispatchDeadlines {
+                    first_byte: std::time::Duration::from_secs(2),
+                    idle: std::time::Duration::from_secs(2),
+                },
+            )
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("MiniMax dispatch unexpectedly accepted tool history"),
+        };
+
+        assert!(error.to_string().contains("cannot honor tool_choice none"));
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
 
     #[test]
     fn registry_dispatches_by_wire() {
