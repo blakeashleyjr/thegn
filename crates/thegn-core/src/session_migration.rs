@@ -571,16 +571,12 @@ pub fn select_groups(
     selected
 }
 
-/// Whether a sidebar key belongs to the exact `{kind}:{group}` segment. This
-/// accepts child segments such as `pin:api/feature`, but never `pin:api-v2`.
+/// Whether a sidebar key belongs to the exact `{kind}:{group}` segment.
 pub fn sidebar_key_matches(key: &str, kind: &str, group: &str) -> bool {
     let Some(rest) = key.strip_prefix(&format!("{kind}:")) else {
         return false;
     };
     rest == group
-        || rest
-            .strip_prefix(group)
-            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 /// Select only sidebar collapse/pin families for the selected group names.
@@ -1279,11 +1275,35 @@ mod tests {
     #[test]
     fn sidebar_matching_is_segment_anchored() {
         assert!(sidebar_key_matches("pin:api", "pin", "api"));
-        assert!(sidebar_key_matches("pin:api/feature", "pin", "api"));
+        assert!(!sidebar_key_matches("pin:api/feature", "pin", "api"));
         assert!(!sidebar_key_matches("pin:api-v2", "pin", "api"));
+        assert!(sidebar_key_matches("pin:api/feature", "pin", "api/feature"));
         let state = select_sidebar_state(&bundle().ui_state, ["api"]);
         assert_eq!(state.len(), 1);
         assert_eq!(state[0].key, "pin:api");
+    }
+
+    #[test]
+    fn sidebar_selection_excludes_a_different_groups_child_keys() {
+        let rows = [
+            MigrationUiState {
+                scope: "sidebar".into(),
+                key: "pin:app".into(),
+                value: "1".into(),
+            },
+            MigrationUiState {
+                scope: "sidebar".into(),
+                key: "pin:app/feat".into(),
+                value: "1".into(),
+            },
+        ];
+        assert_eq!(
+            select_sidebar_state(&rows, ["app"])
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            ["pin:app"]
+        );
     }
 
     #[test]

@@ -1131,10 +1131,11 @@ impl Workspace {
                 command,
             );
         }
-        let direct = thegn_core::shellinv::direct_argv(command);
+        let shell = thegn_core::util::shell();
+        let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command));
+            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1312,10 +1313,11 @@ impl NativeWorkspace {
                 command,
             );
         }
-        let direct = thegn_core::shellinv::direct_argv(command);
+        let shell = thegn_core::util::shell();
+        let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command));
+            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {

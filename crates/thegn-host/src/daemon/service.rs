@@ -607,7 +607,6 @@ impl DaemonService {
             Self::layout_admin(ctx),
             live,
             workspace.as_deref(),
-            &roster,
         )
         .map_err(Self::layout_error)
     }

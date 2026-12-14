@@ -2070,7 +2070,7 @@ fn host_mode_gate_command_is_unchanged() {
     let (command, exec_confirmed, env_file, _) = workspace.command_for("printf gate").unwrap();
     assert!(env_file.is_none());
     let (expected, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
-        thegn_core::shellinv::direct_argv("printf gate").unwrap(),
+        thegn_core::shellinv::direct_argv("printf gate", "/bin/sh").unwrap(),
         &thegn_core::sandbox_cpucap::ScopeTag {
             kind: thegn_core::sandbox_cpucap::ScopeKind::Gate,
             worktree: workspace.repo.root.path().to_string_lossy().into_owned(),
