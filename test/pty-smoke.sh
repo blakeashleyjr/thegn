@@ -108,6 +108,7 @@ run_case() {
 echo "thegn PTY smoke test"
 run_case normal 100 30
 run_case short 40 8
+"$HERE/pty-sidebar-batches.sh" "$TG"
 
 echo
 if [[ $fail -eq 0 ]]; then
