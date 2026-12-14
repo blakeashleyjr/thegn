@@ -742,6 +742,28 @@ impl ContainerDelivery {
     }
 }
 
+/// Check the slot cap before the delivery gate records the listing or
+/// footprint. An oversized refresh must not become the value carried by a
+/// later accepted tick.
+fn prepare_container_refresh(
+    delivery: &mut ContainerDelivery,
+    refresh: ContainerRefresh,
+    detailed: bool,
+    demand_rise: bool,
+) -> Result<Option<ContainerRefresh>, usize> {
+    let bytes = container_refresh_bytes(&refresh);
+    if bytes > CONTAINER_SLOT_MAX_BYTES {
+        return Err(bytes);
+    }
+    let Some(refresh) = delivery.filter(refresh, detailed, demand_rise) else {
+        return Ok(None);
+    };
+    Ok(Some(merge_container_refresh(
+        delivery.last_footprint,
+        refresh,
+    )))
+}
+
 fn container_snapshot_equal(
     left: &[thegn_core::sandbox::ContainerInfo],
     right: &[thegn_core::sandbox::ContainerInfo],
@@ -930,27 +952,25 @@ impl TickerIo for LiveIo {
                 footprint,
             }
         };
-        let Some(refresh) = self.delivery.filter(refresh, live, demand_rise) else {
-            return Ok(false);
-        };
-        // The size estimate does not depend on the merge (the footprint is
-        // always counted): an oversized snapshot is refused and the slot and
-        // the model keep the old value.
+        // Validate before the gate mutates its remembered listing/footprint.
+        let refresh =
+            match prepare_container_refresh(&mut self.delivery, refresh, live, demand_rise) {
+                Ok(Some(refresh)) => refresh,
+                Ok(None) => return Ok(false),
+                Err(bytes) => {
+                    tracing::debug!(
+                        target: "thegn::hydrate",
+                        bytes,
+                        "container snapshot over the slot cap; keeping the last value"
+                    );
+                    return Ok(false);
+                }
+            };
+        // Latest-wins: an unconsumed snapshot is replaced outright, so the
+        // preparation step carries a footprint-less tick forward. The
+        // producer never `take()`s, so it cannot race the consumer or reset
+        // the slot's pending wake (one wake per empty-to-full change).
         let bytes = container_refresh_bytes(&refresh);
-        if bytes > CONTAINER_SLOT_MAX_BYTES {
-            tracing::debug!(
-                target: "thegn::hydrate",
-                bytes,
-                "container snapshot over the slot cap; keeping the last value"
-            );
-            return Ok(false);
-        }
-        // Latest-wins: an unconsumed snapshot is replaced outright, so a
-        // footprint-less tick (`None` = no update) carries the last delivered
-        // footprint forward instead of losing one the loop has not taken yet.
-        // The producer never `take()`s, so it cannot race the consumer or
-        // reset the slot's pending wake (one wake per empty-to-full change).
-        let refresh = merge_container_refresh(self.delivery.last_footprint, refresh);
         self.container_generation = self.container_generation.saturating_add(1);
         // Size was checked above and the generation only rises, so this
         // stores or replaces.

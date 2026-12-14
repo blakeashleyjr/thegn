@@ -108,6 +108,21 @@ waker.
 - **THEN** stats sampling begins off-thread and readings appear as they
   arrive, without a synchronous wait
 
+### Requirement: Oversized container refreshes leave accepted state intact
+
+The container refresh producer SHALL validate a refresh against the latest
+snapshot slot's byte cap before recording it as delivered. A refresh over the
+cap SHALL leave the last accepted listing and aggregate footprint intact. A
+later accepted refresh without a footprint sample SHALL retain the last
+accepted footprint.
+
+#### Scenario: An oversized refresh does not replace the accepted footprint
+
+- **WHEN** a small refresh with footprint A is accepted, a refresh over the
+  slot cap with footprint B is rejected, and a later small refresh has no
+  footprint sample
+- **THEN** the later published refresh retains footprint A
+
 ### Requirement: Orphan GC and prune are on-demand cleanup verbs
 
 thegn SHALL keep the startup orphan sweep (removing thegn containers whose
