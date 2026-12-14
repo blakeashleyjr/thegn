@@ -622,6 +622,23 @@ mod tests {
     }
 
     #[test]
+    fn help_documents_resident_inbox_byte_caps() {
+        const HELP: &str = include_str!("../../../../docs/help/plugins.md");
+        let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mib = 1 << 20;
+        let limits = format!(
+            "{} messages and {} MiB per plugin, and {} messages and {} MiB total.",
+            MAX_QUEUED_EVENTS_PER_PLUGIN,
+            MAX_QUEUED_BYTES_PER_PLUGIN / mib,
+            MAX_QUEUED_EVENTS_TOTAL,
+            MAX_QUEUED_BYTES_TOTAL / mib,
+        );
+
+        assert!(help.contains("Resident plugin messages"));
+        assert!(help.contains(&limits));
+    }
+
+    #[test]
     fn pop_releases_queued_bytes() {
         let inbox = PluginInbox::default();
         let event = update(Some("s"), "bytes", None);

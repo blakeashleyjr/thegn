@@ -145,10 +145,16 @@ state and views alone would exceed the limit. A new event is refused if it
 cannot fit alongside state and views, otherwise older events are evicted as
 needed. The 256-event queue also drops the oldest 64 events when full.
 
-Resident plugin messages use a bounded queue of 1024 per plugin and 8192 total.
-Repeated `update` and `invalidate` notifications for one surface, and `state.set`
-for one key, coalesce to the latest value. At the limit, notifications are
-dropped; requests get a `rate_limited` reply with `host plugin queue full`.
+Resident plugin messages use a bounded queue of 1024 messages and 8 MiB per
+plugin, and 8192 messages and 32 MiB total. Repeated `update` and `invalidate`
+notifications for one surface, and `state.set` for one key, coalesce to the
+latest value. At any of these limits, notifications are dropped. Requests
+rejected because the inbox is full are queued for a `rate_limited` reply with
+`host plugin queue full`, subject to a separate FIFO limit of 1024 pending
+rejections per plugin and 8192 total. Once either rejection limit is full,
+further requests that need a new pending entry are dropped without a reply.
+Rejected replies are delivered on a best-effort basis: a session may close or
+its live writer may be full before the reply is admitted.
 Saturation logs one `thegn::plugin` warning per plugin per flush. Exit is never
 dropped.
 
