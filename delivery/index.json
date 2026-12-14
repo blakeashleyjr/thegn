@@ -1014,6 +1014,18 @@
       "summary": "A versioned proxy-backed registry remains distinct from shipped embedded skills."
     },
     {
+      "change": "add-smolvm-backend",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2090",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "The worktree preflight is not evidence from the named Linux dev box; required live Linux results gate WS07-P2-03. Mac rows may be unavailable while the backend remains unverified and excluded from macOS support."
+    },
+    {
       "change": "add-sqlite-attempt-recovery",
       "lifecycle": "active",
       "disposition": "residual-split",
@@ -1333,7 +1345,7 @@
           "project": "Cross-Platform Support & Verification"
         }
       ],
-      "summary": "The isolation matrix shipped; smolvm and WSL still need real-host verification."
+      "summary": "The isolation matrix shipped; smolvm verification is tracked by THE-2090 and WSL still needs real-host verification. THE-141's tracker transition remains with the lead."
     },
     {
       "change": "authenticate-pr-agent-authorship",
