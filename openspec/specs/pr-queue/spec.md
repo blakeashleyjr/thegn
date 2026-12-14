@@ -356,6 +356,13 @@ notifications or status text.
 - **THEN** the PR is not merged, the row returns to watching, and thegn reports
   that the head moved before the merge and is refreshing
 
+#### Scenario: A live lease observed during pre-effect re-attestation is not reported as needing a human
+
+- **WHEN** pre-effect re-attestation reads a live PR-agent lease
+- **THEN** that merge, CI rerun or agent dispatch is skipped, no status is
+  written under the observed live lease, and the pass reports the row as blocked
+  with an `agent_running` step rather than `needs_human`
+
 #### Scenario: Server merge queue accepts the reviewed head
 
 - **WHEN** a merge request is accepted and the same PR still reports the

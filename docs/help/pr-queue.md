@@ -146,7 +146,7 @@ before.
 
 Each PR-agent run holds a durable per-PR lease, so the PR queue and CI autofix cannot run two agents on the same PR at once; each admitted run spends exactly one attempt. A second dispatcher is refused while the lease is live. If thegn exits mid-run, the lease lapses within five minutes; the next PR-queue or CI-autofix pass clears the stale claim, notes that the previous agent's outcome is unknown, and may dispatch again. The attempt that run consumed stays spent.
 
-While a PR agent's lease is live, other refresh passes skip that PR entirely: no merge, re-run or status change happens under a running agent.
+When pre-effect re-attestation observes a live PR-agent lease, that merge, re-run or agent dispatch is skipped without changing the row's status, and the pass reports it as `agent_running`, not `needs_human`.
 
 If thegn cannot confirm a running PR agent's lease before it expires, it stops
 the agent and reports that the next refresh re-evaluates the row.
