@@ -883,10 +883,106 @@ fn test_run_go_uses_run_flag() {
     let base = crate::panel::TestTask::new("go test", "go test ./...", "go-test");
     let task = test_task_for_run(&st, TestRun::Selected, base);
     assert!(
-        task.command.contains("-run 'mymod::test_a'"),
+        task.command.contains("-run '^mymod::test_a$'"),
         "{}",
         task.command
     );
+}
+
+/// THE-3522: go `-run` is an unanchored regex, so a bare test name also ran
+/// every test it prefixes (`TestFoo` → `TestFooBar`), several failures
+/// joined with `|` ran `TestAB` too, and an unescaped `(`/`[` in a subtest
+/// name broke the pattern. Test nodes are now escaped and anchored per level;
+/// package/group narrowing is unchanged.
+#[test]
+fn test_run_go_anchors_and_escapes_test_ids() {
+    use crate::panel::{TestNodeKind, TestState};
+    let go = || crate::panel::TestTask::new("go", "go test ./...", "go-test");
+
+    let mut st = tests_state(None, 1);
+    st.nodes = vec![
+        t_node(
+            "pkg",
+            "pkg",
+            0,
+            TestNodeKind::Group,
+            TestState::Unknown,
+            None,
+        ),
+        t_node(
+            "TestFoo",
+            "TestFoo",
+            1,
+            TestNodeKind::Test,
+            TestState::Pass,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(&st, TestRun::Selected, go());
+    assert!(
+        task.command.ends_with("-run '^TestFoo$'"),
+        "{}",
+        task.command
+    );
+    let re = regex::Regex::new("^TestFoo$").unwrap();
+    assert!(re.is_match("TestFoo") && !re.is_match("TestFooBar"));
+
+    // Package narrowing keeps the group id as-is (no anchoring).
+    let task = test_task_for_run(&st, TestRun::Package, go());
+    assert!(task.command.ends_with("-run 'pkg'"), "{}", task.command);
+
+    // A subtest with regex metacharacters: escaped, anchored per `/` level.
+    st.nodes[1] = t_node(
+        "TestParse/case(1)[x]",
+        "case(1)[x]",
+        1,
+        TestNodeKind::Test,
+        TestState::Pass,
+        None,
+    );
+    let task = test_task_for_run(&st, TestRun::Selected, go());
+    assert!(
+        task.command
+            .ends_with(r"-run '^TestParse$/^case\(1\)\[x\]$'"),
+        "{}",
+        task.command
+    );
+
+    // Several failures: one anchored alternation, so `TestAB` is excluded.
+    st.nodes = vec![
+        t_node(
+            "TestA",
+            "TestA",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestB",
+            "TestB",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestB/sub",
+            "sub",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(&st, TestRun::Failed, go());
+    assert!(
+        task.command.ends_with("-run '^(?:TestA|TestB)$'"),
+        "{}",
+        task.command
+    );
+    let re = regex::Regex::new("^(?:TestA|TestB)$").unwrap();
+    assert!(re.is_match("TestA") && re.is_match("TestB") && !re.is_match("TestAB"));
 }
 
 #[test]
@@ -4815,7 +4911,7 @@ fn test_run_failed_covers_every_failure() {
         crate::panel::TestTask::new("go", "go test ./...", "go-test"),
     );
     assert!(
-        go.command.ends_with("-run 'mod::a|mod::b|mod::c'"),
+        go.command.ends_with("-run '^(?:mod::a|mod::b|mod::c)$'"),
         "{}",
         go.command
     );

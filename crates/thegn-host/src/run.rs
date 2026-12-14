@@ -6503,12 +6503,42 @@ enum TestRun {
 /// or by a file path (File on path-native runners). `None` → whole suite.
 enum TestNarrow {
     None,
-    /// `(filter_id, display_label)`
-    Id(String, String),
+    /// `(filter_id, display_label, is_test)`: `is_test` marks a single test
+    /// node (exact-name runners anchor it), not a group/package.
+    Id(String, String, bool),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
     /// `(file_path, display_label)`
     Path(String, String),
+}
+
+/// An exact-match `go test -run` pattern for test ids (`TestFoo`, or a
+/// subtest `TestFoo/case`). `-run` is an unanchored regex split on `/` into
+/// one pattern per subtest level, so each name is regex-escaped and anchored
+/// per level: `TestFoo` must not also run `TestFooBar`. A single id keeps its
+/// full subtest path; several ids alternate their top-level names (a level-wise
+/// cross product of subtest names would run unrelated subtests).
+fn go_test_run_pattern(ids: &[String]) -> String {
+    if let [id] = ids {
+        return id
+            .split('/')
+            .map(|level| format!("^{}$", regex::escape(level)))
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    let mut tops: Vec<&str> = Vec::new();
+    for id in ids {
+        let top = id.split('/').next().unwrap_or(id);
+        if !tops.contains(&top) {
+            tops.push(top);
+        }
+    }
+    let alts = tops
+        .iter()
+        .map(|t| regex::escape(t))
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("^(?:{alts})$")
 }
 
 /// Narrow the base task command to the slice `kind` selects, where the runner
@@ -6522,7 +6552,7 @@ fn test_task_for_run(
 ) -> crate::panel::TestTask {
     use crate::panel::TestNodeKind;
     let id_of = |n: Option<&crate::panel::TestNode>| match n {
-        Some(n) => TestNarrow::Id(n.id.clone(), n.label.clone()),
+        Some(n) => TestNarrow::Id(n.id.clone(), n.label.clone(), n.kind == TestNodeKind::Test),
         None => TestNarrow::None,
     };
     let selected = tests
@@ -6566,10 +6596,15 @@ fn test_task_for_run(
     let mut task = base;
     let label = match narrow {
         TestNarrow::None => return task,
-        TestNarrow::Id(id, label) => {
+        TestNarrow::Id(id, label, is_test) => {
             match task.matcher.as_str() {
                 "go-test" => {
-                    task.command = format!("{} -run {}", task.command, test_shell_quote(&id))
+                    let pattern = if is_test {
+                        go_test_run_pattern(std::slice::from_ref(&id))
+                    } else {
+                        id
+                    };
+                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern))
                 }
                 "nix-flake" => {
                     let attr = format!("checks.{}", id.replace("::", "."));
@@ -6585,7 +6620,7 @@ fn test_task_for_run(
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
                 "go-test" => {
-                    let pattern = ids.join("|");
+                    let pattern = go_test_run_pattern(&ids);
                     task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
                 }
                 "nix-flake" => {
@@ -28476,19 +28511,43 @@ async fn event_loop<T: Terminal>(
                                 // the mutable wizard/session/panes state.
                                 match keymap.custom_actions().get(idx as usize).cloned() {
                                     Some(crate::keymap::HostCustomAction::Shell {
-                                        run, ..
+                                        name,
+                                        run,
+                                        floating,
+                                        close_on_exit,
                                     }) => {
-                                        let argv = thegn_core::shellinv::run_argv(
+                                        let cwd = active_cwd(&session);
+                                        match crate::actions::shell_action_launch(
                                             &thegn_core::util::shell(),
                                             &run,
-                                        );
-                                        let mut cmd =
-                                            std::process::Command::new(&argv[0]);
-                                        cmd.args(&argv[1..]);
-                                        if let Some(dir) = active_cwd(&session) {
-                                            cmd.current_dir(dir);
+                                            floating,
+                                            close_on_exit,
+                                        ) {
+                                            crate::actions::ShellActionLaunch::Pane(argv) => {
+                                                if crate::actions::open_argv_split(
+                                                    &mut session,
+                                                    &mut panes,
+                                                    &argv,
+                                                    cwd.as_deref(),
+                                                    chrome.center,
+                                                ) {
+                                                    focus.zone = crate::focus::Zone::Center;
+                                                    refresh_tab_model(&mut model, &session, &mut sb);
+                                                    need_relayout = true;
+                                                } else {
+                                                    model.status =
+                                                        format!("{name}: could not open a pane");
+                                                }
+                                            }
+                                            crate::actions::ShellActionLaunch::Background(argv) => {
+                                                crate::actions::spawn_detached_reaped(
+                                                    crate::actions::detached_argv_command(
+                                                        &argv,
+                                                        cwd.as_deref(),
+                                                    ),
+                                                );
+                                            }
                                         }
-                                        crate::actions::spawn_detached_reaped(cmd);
                                     }
                                     Some(crate::keymap::HostCustomAction::Composite {
                                         action: composite,

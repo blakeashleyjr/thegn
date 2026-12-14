@@ -28,14 +28,10 @@ pub(crate) fn editor_launch(
 
 /// Run an editor shell line as a detached, reaped process (windowed editors
 /// and the explicit "open externally" keys).
+/// Stdio is nulled: the TUI owns the tty, and an editor's or the shell's
+/// output (e.g. `code: command not found`) would otherwise paint over it.
 pub(crate) fn spawn_editor_detached(command: &str, cwd: Option<&std::path::Path>) {
-    let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command);
-    let mut c = std::process::Command::new(&argv[0]);
-    c.args(&argv[1..]);
-    if let Some(d) = cwd {
-        c.current_dir(d);
-    }
-    crate::actions::spawn_detached_reaped(c);
+    crate::actions::spawn_detached_reaped(crate::actions::detached_shell_command(command, cwd));
 }
 
 /// Open `path` in the editor the way its placement wants: terminal editors

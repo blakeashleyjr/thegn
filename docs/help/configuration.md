@@ -137,7 +137,11 @@ missing or unavailable; presence checks do not cache that result as absent.
   `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =
 "vscode"|"jetbrains"` overlays familiar IDE chords.
 - `[[actions]]` — custom shell or composite actions, surfaced in the
-  [[command-palette]] and bindable.
+  [[command-palette]] and bindable. A `run` action opens in a pane split
+  beside the focused one (`floating = true`, the default), so interactive
+  tools like `lazygit` get a terminal; `floating = false` runs it in the
+  background with no output shown. `close_on_exit = false` keeps the pane
+  open after the command ends, showing its exit status until you press Enter.
 - `[[agents]]` / `[[tools]]` — the `Alt-w` "what to run" picker entries, and
   the cast a pipeline names. Each entry carries its `command`, and optionally
   its `harness`, `model`, `env` overlay and headless `permissions` — see
