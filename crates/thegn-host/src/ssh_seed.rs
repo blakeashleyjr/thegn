@@ -3,9 +3,9 @@
 //! A provider env gets its repository from the `bundle_seed` provisioning step;
 //! an `[env.<name>] placement = "ssh"` env with `data = "in_env"` had nothing
 //! equivalent, so the pane `cd`-ed to the LOCAL worktree path on the remote
-//! host. [`seed_if_needed`] bundles the local branch, seeds it into
+//! host. `seed_if_needed` bundles the local branch, seeds it into
 //! `$HOME/thegn-worktrees/<repo>/<worktree>` on the host through the shared
-//! [`seed_from_bundle_with`], and
+//! `seed_from_bundle_with`, and
 //! only then records the worktree's location as that remote checkout.
 
 use std::cell::RefCell;
@@ -27,12 +27,12 @@ use crate::provider_git::{SeedTransport, seed_from_bundle_with};
 /// `TG-SEED-*` markers and an error gist).
 const OUTPUT_TAIL: usize = 64 * 1024;
 
-/// [`SeedTransport`] over a plain ssh host. Every command runs under
+/// `SeedTransport` over a plain ssh host. Every command runs under
 /// `/bin/sh -c` so the remote login shell's dialect never matters.
 pub(crate) struct SshSeed {
     /// `GitLoc::Remote { ssh, path: "/" }`: commands run from `/`.
     pub(crate) loc: GitLoc,
-    /// The output of the last [`SeedTransport::sh`] run, so the caller can
+    /// The output of the last `SeedTransport::sh` run, so the caller can
     /// require the seed script's `TG-SEED-OK` marker before recording the row.
     last_output: RefCell<String>,
 }
