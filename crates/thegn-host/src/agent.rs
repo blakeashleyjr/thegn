@@ -2124,12 +2124,12 @@ mod native_health {
     /// Poison the registry mutex (a panic while holding it), for tests.
     #[cfg(test)]
     pub(super) fn poison_for_test() {
-        let join = std::thread::spawn(|| {
+        // Unwinding past a held guard poisons the mutex; no extra thread needed.
+        let caught = std::panic::catch_unwind(|| {
             let _guard = reg().lock();
             panic!("poison native_health registry");
-        })
-        .join();
-        assert!(join.is_err(), "worker should panic while holding the registry");
+        });
+        assert!(caught.is_err(), "the closure should panic while holding the registry");
         assert!(reg().is_poisoned());
     }
 
