@@ -2232,10 +2232,10 @@
       ]
     },
     {
-      "issue": "THE-3652",
+      "issue": "THE-3517",
       "project": "Runtime Security & Host Architecture",
       "changes": [
-        "add-crash-reporting-and-traceability"
+        "fix-host-query-replies-and-renderer-binds"
       ]
     },
     {
@@ -2243,6 +2243,13 @@
       "project": "Host Lifecycle & Reliability",
       "changes": [
         "reconcile-reverse-tunnel-lifecycle"
+      ]
+    },
+    {
+      "issue": "THE-3652",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-crash-reporting-and-traceability"
       ]
     }
   ]

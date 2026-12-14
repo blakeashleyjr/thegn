@@ -1945,6 +1945,19 @@
       "summary": "Resolve daemon wait teardown races, confine merge queue membership to registered repos, prune ended layout authority safely, and report safe worktree registration recovery details; centralized compile and test verification remains open."
     },
     {
+      "change": "fix-host-query-replies-and-renderer-binds",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3517",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Honor kitty reply suppression and DECOM cursor reports, track emulator region resets, and constrain home renderer binds to their intended subtrees.",
+      "delivered_at": "2026-12-14"
+    },
+    {
       "change": "fix-launch-perf-harness",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
