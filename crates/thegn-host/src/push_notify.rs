@@ -214,7 +214,9 @@ fn acquire_rate_limit(
         match rate_limit_decision(limiter, remaining) {
             Decision::Send => return true,
             Decision::Defer(delay) => {
-                rt.block_on(tokio::time::sleep(delay));
+                // Build the timer inside the runtime: `tokio::time::sleep`
+                // panics when constructed outside a runtime context.
+                rt.block_on(async { tokio::time::sleep(delay).await });
             }
             Decision::Drop => {
                 snapshot.event(sink, DeliveryEvent::RateLimitDrop);
