@@ -3005,17 +3005,21 @@ template = "image:registry.example/dev:1"
             );
         }
 
-        for body in [
-            "[zone.clientA]\n",
-            "[zone.clientA.budget]\nlimit_compute_cost = 0.0\n",
-            "[zone.clientA.budget]\nlimit_compute_cost = 12.5\n",
+        for (body, description) in [
+            ("[zone.clientA]\n", "omitted"),
+            (
+                "[zone.clientA.budget]\nlimit_compute_cost = 0.0\n",
+                "zero",
+            ),
+            (
+                "[zone.clientA.budget]\nlimit_compute_cost = 12.5\n",
+                "positive",
+            ),
         ] {
             let errors = validate_str(body);
             assert!(
-                !errors
-                    .iter()
-                    .any(|error| error.contains("zone.clientA.budget.limit_compute_cost")),
-                "valid cap config was rejected: {errors:?}"
+                errors.is_empty(),
+                "valid {description} cap config was rejected: {errors:?}"
             );
         }
     }
