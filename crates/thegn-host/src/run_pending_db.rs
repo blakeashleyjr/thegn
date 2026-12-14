@@ -188,6 +188,21 @@ pub(crate) fn account_gone_pane_status(provider: &str, name: &str) -> String {
     format!("Account {provider}:{name} registered; focused pane closed, run the login yourself")
 }
 
+/// The line typed into the focused pane to log a freshly added account in.
+/// The credential dir comes from `$XDG_STATE_HOME`/`$HOME` and may hold spaces
+/// or shell metacharacters, so every word is shell-quoted.
+pub(crate) fn account_login_line(home_env: &str, dir: &str, login_argv: &[&str]) -> String {
+    format!(
+        "{home_env}={} {}\n",
+        thegn_core::util::sh_quote(dir),
+        login_argv
+            .iter()
+            .map(|arg| thegn_core::util::sh_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountAddDrainStatus {
     LoginQueued,
@@ -610,7 +625,17 @@ fn add_account(db: &thegn_core::db::Db, provider: &str) -> anyhow::Result<(Strin
             Err(error) => return Err(error.into()),
         };
         let dir_string = dir.to_string_lossy().into_owned();
-        db.put_account(provider, &name, &dir_string, true, thegn_core::util::now())?;
+        if let Err(error) =
+            db.put_account(provider, &name, &dir_string, true, thegn_core::util::now())
+        {
+            // Without a row the fresh home would read as a forgotten one and
+            // burn this name for every later add; release it while it still
+            // holds only the owner marker.
+            if let Err(cleanup) = thegn_core::account::discard_created_home(provider, &name) {
+                tracing::warn!(target: "thegn::db", %cleanup, %provider, %name, "unregistered account home cleanup failed");
+            }
+            return Err(error);
+        }
         return Ok((name, dir_string));
     }
     anyhow::bail!("no free managed account name for {provider} after {attempts} attempts")
@@ -840,6 +865,26 @@ mod tests {
     }
 
     #[test]
+    fn account_login_line_quotes_the_credential_dir() {
+        assert_eq!(
+            account_login_line(
+                "CLAUDE_CONFIG_DIR",
+                "/home/John Smith/.local/state/thegn/accounts/claude/acct1",
+                &["claude", "/login"],
+            ),
+            "CLAUDE_CONFIG_DIR='/home/John Smith/.local/state/thegn/accounts/claude/acct1' claude /login\n"
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/s/it's;$(x)", &["codex", "login"]),
+            "CODEX_HOME='/s/it'\\''s;$(x)' codex login\n"
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state/acct1", &["codex", "login"]),
+            "CODEX_HOME=/state/acct1 codex login\n"
+        );
+    }
+
+    #[test]
     fn account_add_drain_distinguishes_closed_and_unwritable_panes() {
         assert_eq!(
             account_add_drain_status(false, false),
@@ -909,6 +954,31 @@ mod tests {
         let accounts = db.list_accounts("claude").unwrap();
         assert!(accounts.iter().any(|(name, _, _)| name == "acct1"));
         assert!(accounts.iter().any(|(name, _, _)| name == "acct2"));
+    }
+
+    #[test]
+    fn account_add_releases_the_home_when_the_row_insert_fails() {
+        let state = crate::testenv::IsolatedState::new();
+        let db_path = state.root().join("accounts.db");
+        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_account_insert BEFORE INSERT ON accounts \
+             BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+        )
+        .unwrap();
+
+        let error = add_account(&db, "claude").unwrap_err();
+
+        assert!(
+            error.to_string().contains("injected insert failure"),
+            "{error}"
+        );
+        assert!(!thegn_core::account::managed_dir("claude", "acct1").exists());
+        raw.execute_batch("DROP TRIGGER fail_account_insert;")
+            .unwrap();
+        let (name, _) = add_account(&db, "claude").unwrap();
+        assert_eq!(name, "acct1");
     }
 
     #[test]

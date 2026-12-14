@@ -4,6 +4,17 @@ use crate::panel::{PanelUi, TestCache};
 use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc::UnboundedSender;
 
+/// What a worker-side test cache read delivered to the loop.
+#[derive(Debug)]
+pub(crate) enum TestCacheLoadResult {
+    /// The read ran; `None` means the worktree has no (readable) cache.
+    Loaded(Option<Box<TestCache>>),
+    /// The best-effort DB queue dropped the read before it ran.
+    Dropped,
+}
+
+pub(crate) type TestCacheLoadMessage = (String, u64, TestCacheLoadResult);
+
 #[derive(Debug, Default)]
 pub(crate) struct TestCacheLoad {
     seq: u64,
@@ -31,7 +42,7 @@ impl TestCacheLoad {
         seq: u64,
         current_worktree: &str,
         ui: &mut PanelUi,
-        cache: Option<TestCache>,
+        result: TestCacheLoadResult,
     ) -> bool {
         let Some((pending_worktree, pending_seq)) = self.pending.as_ref() else {
             return false;
@@ -40,9 +51,13 @@ impl TestCacheLoad {
             return false;
         }
         self.pending = None;
-        self.loaded_for = Some(worktree.to_owned());
-        if let Some(cache) = cache {
-            ui.tests.apply_cache(cache);
+        // A dropped read leaves `loaded_for` unset so the next `begin_sync`
+        // (Tests entry or run start) retries instead of trusting an empty cache.
+        if let TestCacheLoadResult::Loaded(cache) = result {
+            self.loaded_for = Some(worktree.to_owned());
+            if let Some(cache) = cache {
+                ui.tests.apply_cache(*cache);
+            }
         }
         true
     }
@@ -93,7 +108,7 @@ pub(crate) fn outcome_disposition(
 pub(crate) fn spawn_test_cache_load(
     fence: &mut TestCacheLoad,
     worktree: &str,
-    tx: &UnboundedSender<(String, u64, Option<TestCache>)>,
+    tx: &UnboundedSender<TestCacheLoadMessage>,
     waker: &TerminalWaker,
 ) {
     let seq = fence.begin_switch(worktree);
@@ -106,7 +121,11 @@ pub(crate) fn spawn_test_cache_load(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     crate::db_task::persist(move |db| {
         let cache = load_test_cache(db, &worktree);
-        if let Err(error) = tx.send((worktree, seq, cache)) {
+        if let Err(error) = tx.send((
+            worktree,
+            seq,
+            TestCacheLoadResult::Loaded(cache.map(Box::new)),
+        )) {
             tracing::debug!(target: "thegn::db", %error, "test cache load receiver is gone");
         }
         if let Err(error) = waker.wake() {
@@ -118,7 +137,9 @@ pub(crate) fn spawn_test_cache_load(
     });
     tokio::spawn(async move {
         if done_rx.await.is_err() {
-            if let Err(error) = fallback_tx.send((fallback_worktree, seq, None)) {
+            if let Err(error) =
+                fallback_tx.send((fallback_worktree, seq, TestCacheLoadResult::Dropped))
+            {
                 tracing::debug!(target: "thegn::db", %error, "test cache load receiver is gone");
             }
             if let Err(error) = fallback_waker.wake() {

@@ -232,6 +232,38 @@ pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
     }
 }
 
+/// Undo a successful [`create_managed_home`] whose registration then failed.
+///
+/// The home is removed only while it still holds nothing but this account's
+/// owner manifest, so a login that already wrote credentials (or any other
+/// user entry) is never deleted. Returns `Ok(true)` when the home was removed
+/// and `Ok(false)` when it was absent or left in place.
+pub fn discard_created_home(provider_id: &str, name: &str) -> std::io::Result<bool> {
+    if validate_account_name(name).is_err() || provider(provider_id).is_none() {
+        return Ok(false);
+    }
+    let anchor = util::xdg_state_home().join("thegn");
+    let parent = crate::fsperm::ensure_private_dir_beneath(
+        &anchor,
+        &Path::new("accounts").join(provider_id),
+    )?;
+    let component = home_component(name);
+    let Some(home) = parent.open_child_nofollow(&component)? else {
+        return Ok(false);
+    };
+    let entries = home.file_names()?;
+    if entries.len() != 1 || entries[0] != OWNER_MANIFEST {
+        return Ok(false);
+    }
+    if home.read_regular(OWNER_MANIFEST, OWNER_MANIFEST_LIMIT)?
+        != Some(owner_manifest(provider_id, name))
+    {
+        return Ok(false);
+    }
+    home.remove_file(OWNER_MANIFEST)?;
+    parent.remove_empty_child_dir(&component)
+}
+
 fn ensure_managed_home_claiming(
     provider_id: &str,
     name: &str,
@@ -2027,6 +2059,33 @@ mod tests {
             account_dir(&Config::default(), &db, "codex", "primary"),
             Some(adopted)
         );
+    }
+
+    #[test]
+    fn discard_created_home_removes_only_a_manifest_only_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let home = create_managed_home("codex", "discard").unwrap();
+        assert!(discard_created_home("codex", "discard").unwrap());
+        assert!(!home.exists());
+        assert!(!discard_created_home("codex", "discard").unwrap());
+
+        let used = create_managed_home("codex", "logged-in").unwrap();
+        std::fs::write(used.join("auth.json"), b"credentials").unwrap();
+        assert!(!discard_created_home("codex", "logged-in").unwrap());
+        assert_eq!(
+            std::fs::read(used.join("auth.json")).unwrap(),
+            b"credentials"
+        );
+        assert!(used.join(OWNER_MANIFEST).is_file());
+
+        let foreign = create_managed_home("codex", "foreign").unwrap();
+        std::fs::write(
+            foreign.join(OWNER_MANIFEST),
+            owner_manifest("codex", "other"),
+        )
+        .unwrap();
+        assert!(!discard_created_home("codex", "foreign").unwrap());
+        assert!(foreign.is_dir());
     }
 
     #[test]

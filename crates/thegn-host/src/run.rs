@@ -6310,7 +6310,7 @@ fn spawn_test_discovery(
 /// Load cached test state; `detect` runs the `detect_test_task` FS scan only when
 /// needed (D2: the per-switch caller passes `false` to keep that scan off the loop).
 struct TestCacheWiring<'a> {
-    tx: &'a tokio_mpsc::UnboundedSender<(String, u64, Option<crate::panel::TestCache>)>,
+    tx: &'a tokio_mpsc::UnboundedSender<run_test_cache::TestCacheLoadMessage>,
     waker: &'a TerminalWaker,
 }
 
@@ -7808,7 +7808,7 @@ async fn event_loop<T: Terminal>(
     let (test_discovery_tx, mut test_discovery_rx) =
         tokio_mpsc::unbounded_channel::<crate::task::DiscoveryOutcome>();
     let (test_cache_tx, mut test_cache_rx) =
-        tokio_mpsc::unbounded_channel::<(String, u64, Option<crate::panel::TestCache>)>();
+        tokio_mpsc::unbounded_channel::<run_test_cache::TestCacheLoadMessage>();
     let (palette_db_tx, mut palette_db_rx) =
         tokio_mpsc::unbounded_channel::<run_palette_db::PaletteDbResult>();
     let mut palette_db_cache = run_palette_db::PaletteDbCache::default();
@@ -11980,11 +11980,10 @@ async fn event_loop<T: Terminal>(
                     dir,
                 } => {
                     if let Some(provider_info) = thegn_core::account::provider(&provider) {
-                        let login_line = format!(
-                            "{}={} {}\n",
+                        let login_line = run_pending_db::account_login_line(
                             provider_info.home_env,
-                            dir,
-                            provider_info.login_argv.join(" ")
+                            &dir,
+                            provider_info.login_argv,
                         );
                         let queued = panes.table.get_mut(&pane).is_some_and(|target| {
                             target.write_input(login_line.as_bytes()).is_ok()
