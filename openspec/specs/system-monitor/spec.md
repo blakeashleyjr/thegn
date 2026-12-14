@@ -631,6 +631,12 @@ across restarts.
 - **THEN** the bucket is represented as NaN
 - **AND** rendering preserves the gap instead of drawing a zero
 
+#### Scenario: A closed partial bucket is readable after a skipped interval
+
+- **WHEN** samples in a T1 or T2 bucket are followed by a sample in a later
+  bucket before the first bucket's normal closing second arrives
+- **THEN** the earlier bucket is committed and appears in reads immediately
+
 #### Scenario: History is updated and restarted
 
 - **WHEN** a sample is pushed into a series
