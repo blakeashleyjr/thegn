@@ -709,6 +709,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::host::Action,
     },
+    /// Inspect configured SSH builders and decide whether they can take work.
+    Builder {
+        #[command(subcommand)]
+        action: cmd::builder::Action,
+    },
     /// BugStalker debugger: list adapters, install/pin `bs`, inspect its path,
     /// or start a session (`debug run <program>` / `debug attach <pid>`).
     Debug {
@@ -2192,6 +2197,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Usage(args) => cmd::usage::run(&cfg, args),
         Command::Info(args) => cmd::info::run(&cfg, args, config_path.clone()),
         Command::Host { action } => cmd::host::run(&cfg, action),
+        Command::Builder { action } => cmd::builder::run(&cfg, action),
         Command::Sandbox { action } => cmd::sandbox::run(&cfg, action),
         Command::Debug { action } => cmd::debug::run(&cfg, action),
         Command::Mcp { action } => cmd::mcp::run(&cfg, action, config_path),

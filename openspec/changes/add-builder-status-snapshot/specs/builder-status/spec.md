@@ -112,3 +112,33 @@ a `builders` array.
 - **WHEN** a configured builder has no saved host row or live reachability
   result
 - **THEN** the missing facts remain unknown and are not inferred from config
+
+### Requirement: Agents can inspect and request admission from the CLI
+
+The CLI SHALL expose `thegn builder status [ENV]`, `thegn builder list`, and
+`thegn builder admit <ENV>`, each with a `--json` form. Status and list JSON
+SHALL use schema version 1 with a `builders` array of rows containing `env`,
+`host`, `state`, `heartbeat_age_ms`, `headroom`, `jobs`, and `reason`. Admission
+JSON SHALL contain schema version 1, `env`, `host`, `decision`, `reason`,
+`headroom`, and `jobs`. A failed probe or configured floor violation SHALL
+return `refuse` with a reason; existing running or queued jobs SHALL return
+`queue`; an idle builder meeting its floors SHALL return `admit`. These commands
+SHALL use the configured SSH transport without requiring a private key in the
+worktree.
+
+#### Scenario: An idle builder admits work
+
+- **WHEN** `thegn builder admit <ENV> --json` probes an SSH builder whose queue
+  is empty and configured resource floors are met
+- **THEN** it returns decision `admit` with the headroom and job sample
+
+#### Scenario: Existing work queues a new job
+
+- **WHEN** `thegn builder admit <ENV> --json` probes an SSH builder with at least
+  one running or queued job
+- **THEN** it returns decision `queue` with the observed counts
+
+#### Scenario: A failed probe refuses admission
+
+- **WHEN** `thegn builder admit <ENV> --json` cannot probe the SSH builder
+- **THEN** it returns decision `refuse` and a reason

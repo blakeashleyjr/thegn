@@ -58,7 +58,7 @@ programs grouping repos):
 | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                     |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
 | Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                    |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                           |
 | Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                         |
@@ -84,6 +84,7 @@ below do not cover in detail:
 | `env create <name> --provider <kind>` · `rm <name>` · `pull` · `reap` · `adopt` · `sync-retry` · `pool-fill`                                                                                                                                                                               | Configure envs, fetch sandbox commits, reconcile inventory, and retry/fill provider work                 |
 | `env clear [--workspace [--yes]]` · `env forward <port\|local:remote>` · `env up [--shell-ready\|--wait]` · `env down [--stop] [--force]`                                                                                                                                                  | Clear a selection, forward a port, start an env, or stop/destroy it                                      |
 | `host status` · `probe` · `provision` · `drain` · `rm-cache`                                                                                                                                                                                                                               | Inspect, re-probe, provision, drain or forget a `[host.<name>]` machine                                  |
+| `builder status [ENV] [--json]` · `list [--json]` · `admit <ENV> [--json]`                                                                                                                                                                                                               | Probe SSH builder status or return an `admit`, `queue` or `refuse` decision                              |
 | `placement explain` · `events` · `budget`                                                                                                                                                                                                                                                  | Why the last spawn landed where it did; recent decisions; spend scopes and caps                          |
 | `zone list` · `rename` · `rm [--force]`                                                                                                                                                                                                                                                    | Manage zones                                                                                             |
 | `proxy start` · `status` · `stop`                                                                                                                                                                                                                                                          | Control the model proxy daemon                                                                           |
@@ -104,6 +105,25 @@ below do not cover in detail:
 
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
+
+`builder status [ENV] --json` and `builder list --json` return one schema 1
+object: `{"schema":1,"builders":[...]}`. Each builder row has `env`, `host`,
+`state`, `heartbeat_age_ms`, `headroom`, `jobs`, and `reason`. A successful
+one-shot probe reports `state: "up"` and `heartbeat_age_ms: 0`; a failed probe
+reports `state: "unknown"` with null sample fields and a reason. `builder admit
+<ENV> --json` returns one schema 1 object with `env`, `host`, `decision`,
+`reason`, `headroom`, and `jobs`. `decision` is `refuse` for a failed probe or
+resource-floor violation, `queue` when a job is already running or queued, and
+`admit` when the builder is idle and meets its configured floors. Failed probes
+and policy refusals are returned as decisions so an agent can act on the reason.
+`headroom` is either null or contains `cpus`, `mem_total_kb`,
+`mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`, and
+`containers_running`. `jobs` is either null or contains `running` and `queued`.
+In a sandbox that hides private-key files, pass through an authorized
+`SSH_AUTH_SOCK` socket with the configured builder identity loaded in the agent.
+The socket must be reachable by the CLI process; without an authorized agent or
+another usable authenticated SSH connection, the probe fails and status reports
+`unknown` or admission returns `refuse`.
 
 `thegn db vacuum` is now an escape hatch: the database maintains itself (see
 [[configuration]]). It takes the same maintenance lock as the UI, waiting at

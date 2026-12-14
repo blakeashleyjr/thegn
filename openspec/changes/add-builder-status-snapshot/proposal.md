@@ -36,8 +36,11 @@ same way everywhere.
 
 Scheduling the polls and keeping the tracks in the daemon remain follow-ups.
 The doctor report reads saved provisioning data; it does not expose or compute
-the builder snapshot. A CLI snapshot command and stale/down UI are also
-follow-ups.
+the builder snapshot. Stale/down UI is also a follow-up. The CLI exposes
+one-shot `builder status`, `builder list` and `builder admit` commands, using
+the local SSH transport. In sandboxes that hide private-key files, an
+authorized SSH agent socket with the configured builder identity loaded must be
+available to the command.
 
 ## Impact
 
@@ -45,4 +48,5 @@ follow-ups.
   `parse_job_counts`.
 - `HEADROOM_SCRIPT` gains a job-queue section. `parse_headroom` ignores the
   new keys, so existing callers are unaffected.
-- No new config keys or snapshot CLI command.
+- No config keys are added. The `builder` CLI and help page describe the
+  one-shot status, list, and admission commands.
