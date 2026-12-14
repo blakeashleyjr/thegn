@@ -11,11 +11,10 @@
 //! `placement.interactive_argv( backend_enter_argv( wrap_script(inner) ) )` —
 //! the inner backend wrap is unchanged; only the outer wrap is polymorphic.
 //!
-//! Invariant: for `Local` and a plain `Ssh` (no extra knobs) the emitted argv is
-//! byte-identical to the pre-refactor `Transport` path, so the existing remote
-//! argv tests hold unchanged.
+//! Invariant: local emitted argv stays unchanged. SSH encodes remote commands
+//! in a fixed wrapper so the login shell never parses their script contents.
 
-use crate::remote::{control_mux, ssh_base_with};
+use crate::remote::{control_mux, ssh_base_with, ssh_remote_command};
 use crate::util;
 use sha2::{Digest, Sha256};
 
@@ -349,24 +348,16 @@ impl SshPlacement {
         }
     }
 
-    /// `ssh -t host -- /bin/sh -lc <remote_cmd>`: the plain-ssh interactive pane,
-    /// also the fallback when mosh cannot start on the remote host.
+    /// `ssh -t host -- <fixed wrapper>`: the plain-ssh interactive pane, also
+    /// the fallback when mosh cannot start on the remote host.
     fn ssh_tty_argv(&self, remote_cmd: &str) -> Vec<String> {
         let mut v = self.ssh_base(false);
         v.push("-t".into());
         v.push(self.host.clone());
         v.push("--".into());
-        // ssh appends the remaining argv space-joined and hands the RESULT to
-        // the remote login shell — it does NOT re-quote. So a multi-word
-        // `if…then…fi` script must be ONE pre-quoted arg, else the remote shell
-        // re-parses it ("syntax error near `then`"). sh_join quotes
-        // `/bin/sh -lc <script>` as one word — matching how `control_wrap`
-        // passes control-plane commands.
-        v.push(util::sh_join(&[
-            "/bin/sh".to_string(),
-            "-lc".to_string(),
-            remote_cmd.to_string(),
-        ]));
+        // The login shell sees only a fixed, shell-neutral wrapper; the script
+        // itself is base64 data decoded by the explicit POSIX shell.
+        v.push(ssh_remote_command(remote_cmd, true));
         v
     }
 
@@ -375,7 +366,7 @@ impl SshPlacement {
         let mut v = self.ssh_base(true);
         v.push(self.host.clone());
         v.push("--".into());
-        v.push(util::sh_join(argv));
+        v.push(ssh_remote_command(&util::sh_join(argv), false));
         v
     }
 
@@ -1132,14 +1123,14 @@ mod tests {
         ));
         let argv = vec!["podman".to_string(), "exec".into(), "c".into()];
         let out = p.interactive_argv(&argv);
-        // ssh ... -A ... -t dev@box -- '/bin/sh -lc <quoted-script>'
+        // ssh ... -A ... -t dev@box -- <fixed shell-neutral wrapper>
         assert_eq!(out[0], "ssh");
         assert!(out.contains(&"-A".to_string()));
         assert!(out.contains(&"-t".to_string()));
         assert!(out.contains(&"dev@box".to_string()));
         // The remote command is ONE pre-quoted arg (ssh re-parses otherwise).
         assert_eq!(out[out.len() - 2], "--");
-        assert!(out.last().unwrap().starts_with("/bin/sh -lc "));
+        assert!(out.last().unwrap().starts_with("/bin/sh -c '"));
 
         let raw = util::sh_join(&argv);
         let session_id = dtach_session_id(
@@ -1147,7 +1138,7 @@ mod tests {
             &raw,
         );
         let remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
-        let expected = util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), remote_cmd]);
+        let expected = ssh_remote_command(&remote_cmd, true);
         assert_eq!(out[out.len() - 1], expected);
         // Plain target adds no -F/-J/-i.
         assert!(!out.contains(&"-F".to_string()));
@@ -1172,9 +1163,7 @@ mod tests {
         // The command only runs inside dtach. The no-dtach branch warns and
         // exits, so detaching can never silently lose the remote shell.
         assert!(cmd.contains("exec dtach -A"));
-        // The pane command is the script re-quoted as one `sh -lc` argument, so
-        // single quotes inside it appear escaped; assert the refusal branch on the
-        // unquoted script and that the pane command is exactly its quoting.
+        // The wrapper carries the refusal script as base64 data.
         let raw = util::sh_join(&argv);
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
         let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
@@ -1183,7 +1172,7 @@ mod tests {
         assert!(!script.contains("else exec echo hello"));
         assert_eq!(
             *cmd,
-            util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script])
+            ssh_remote_command(&script, true)
         );
     }
 

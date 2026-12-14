@@ -14,6 +14,7 @@
 
 use crate::store::WorkspaceStore;
 use crate::util;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -302,13 +303,33 @@ pub fn control_path(host: &str, port: u16) -> Option<PathBuf> {
 pub fn remote_home(ssh: &SshTarget) -> Option<String> {
     let mut argv = ssh.ssh_base(true);
     argv.push(ssh.host.clone());
-    argv.push("printf %s \"$HOME\"".into());
+    argv.push(ssh_remote_command("printf %s \"$HOME\"", false));
     let out = Command::new(&argv[0]).args(&argv[1..]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+/// Encode a POSIX shell script as data for ssh's remote login shell, then run
+/// it with `/bin/sh`. The login shell sees only this fixed wrapper and a
+/// base64 payload, so shell-specific quoting rules cannot reinterpret script
+/// contents. `login` preserves login-shell startup behavior where callers rely
+/// on it.
+pub fn ssh_remote_command(script: &str, login: bool) -> String {
+    let payload = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    let shell = if login { "-lc" } else { "-c" };
+    format!(
+        concat!(
+            "/bin/sh -c 'if printf %s {payload} | base64 -d >/dev/null 2>&1; then ",
+            "/bin/sh {shell} \"$(printf %s {payload} | base64 -d)\"; ",
+            "elif printf %s {payload} | base64 -D >/dev/null 2>&1; then ",
+            "/bin/sh {shell} \"$(printf %s {payload} | base64 -D)\"; else exit 127; fi'"
+        ),
+        payload = payload,
+        shell = shell,
+    )
 }
 
 /// Serialized form stored in `worktrees.location` for an ssh remote.
@@ -546,9 +567,9 @@ impl GitLoc {
     }
 
     /// Build an interactive terminal process projection for this location.
-    /// Remote commands use ssh's interactive authentication mode and a single
-    /// quoted remote shell command. Providers have no interactive prefix in
-    /// their persisted location record and must fail closed.
+    /// Remote commands use ssh's interactive authentication mode and a fixed
+    /// shell-neutral wrapper carrying the command as data. Providers have no
+    /// interactive prefix in their persisted location record and must fail closed.
     pub fn interactive_argv(
         &self,
         program: &[String],
@@ -582,7 +603,7 @@ impl GitLoc {
                 argv.push("-t".into());
                 argv.push(host.to_string());
                 argv.push("--".into());
-                argv.push(util::sh_join(&["/bin/sh".into(), "-lc".into(), remote]));
+                argv.push(ssh_remote_command(&remote, true));
                 Ok((argv, None))
             }
             GitLoc::Provider { .. } => Err(
@@ -824,7 +845,7 @@ impl GitLoc {
     fn ssh_command(&self, ssh: &SshTarget, remote_cmd: String) -> Command {
         let mut argv = ssh.ssh_base(true);
         argv.push(ssh.host.clone());
-        argv.push(remote_cmd);
+        argv.push(ssh_remote_command(&remote_cmd, false));
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
         c
@@ -2199,10 +2220,8 @@ mod tests {
             "-t".into(),
             "dev@example.test".into(),
             "--".into(),
-            util::sh_join(&[
-                "/bin/sh".into(),
-                "-lc".into(),
-                format!(
+            ssh_remote_command(
+                &format!(
                     "{} cd {} && exec git status --short",
                     util::GIT_ENV_VARS
                         .iter()
@@ -2211,7 +2230,8 @@ mod tests {
                         .join(" "),
                     util::sh_quote("/srv/work tree/it's-here")
                 ),
-            ]),
+                true,
+            ),
         ]);
         assert_eq!(argv, expected);
         assert!(!argv.contains(&"BatchMode=yes".into()));
@@ -2230,6 +2250,27 @@ mod tests {
                 "unsafe SSH destination should be refused: {host:?}"
             );
         }
+    }
+
+    #[test]
+    fn ssh_remote_command_keeps_script_data_out_of_login_shell_parsing() {
+        let value = "\\';printf injected;#";
+        let script = format!("printf '%s' {}", util::sh_quote(value));
+        let command = ssh_remote_command(&script, false);
+        assert!(command.contains("base64 -d"));
+        assert!(command.contains("base64 -D"));
+        assert!(!command.contains(value));
+
+        let Some(fish) = util::which_path("fish") else {
+            return;
+        };
+        let output = Command::new(fish)
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run generated SSH wrapper under fish");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, value.as_bytes());
     }
 
     #[test]
@@ -2562,10 +2603,9 @@ mod tests {
         assert_eq!(argv[0], "ssh");
         assert!(argv.iter().any(|a| a == "-p"));
         assert!(argv.iter().any(|a| a == "user@box"));
-        assert!(
-            argv.last()
-                .unwrap()
-                .contains("git -C /remote/wt status --short")
+        assert_eq!(
+            argv.last().unwrap(),
+            &ssh_remote_command("git -C /remote/wt status --short", false)
         );
     }
 
@@ -2671,9 +2711,9 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert!(
-            last.starts_with("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i"),
-            "{last}"
+        assert_eq!(
+            last,
+            ssh_remote_command("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i", false)
         );
 
         let local = GitLoc::from_db("/wt/x", None);

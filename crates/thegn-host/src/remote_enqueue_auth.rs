@@ -678,7 +678,7 @@ pub(crate) fn revoke_for_sandbox(
 fn ssh_command(target: &SshTarget, remote_script: &str) -> Command {
     let mut argv = target.ssh_base(true);
     argv.push(target.host.clone());
-    argv.push(remote_script.to_string());
+    argv.push(thegn_core::remote::ssh_remote_command(remote_script, false));
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
