@@ -37,7 +37,7 @@ impl Default for Policy {
 /// Nothing is consumed/replayed during recovery and producers retain the same
 /// Full/backpressure behavior. Receiver::is_closed sees owner drop even when the
 /// input queue is full; the short timer exists only while recovery is in flight.
-async fn cancellable<T>(
+pub(crate) async fn cancellable<T>(
     future: impl std::future::Future<Output = T>,
     controls: &mpsc::Receiver<ExecControl>,
 ) -> Option<T> {
@@ -47,7 +47,11 @@ async fn cancellable<T>(
             return None;
         }
         tokio::select! {
-            result = &mut future => return Some(result),
+            result = &mut future => {
+                // The owner may close while the ready future is being polled.
+                // Cancellation wins before callers can start a replacement.
+                return if controls.is_closed() { None } else { Some(result) };
+            },
             _ = tokio::time::sleep(Duration::from_millis(25)) => {}
         }
     }

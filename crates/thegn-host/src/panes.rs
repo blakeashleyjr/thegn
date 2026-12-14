@@ -1420,7 +1420,7 @@ impl Panes {
                 session,
                 cols,
                 rows,
-                fallback: spec,
+                fallback: crate::pane::ExecFallback::Prepared(spec),
             },
             None => crate::pane::ExecOpen::Open(spec),
         };
@@ -1534,7 +1534,7 @@ impl Panes {
                 session,
                 cols,
                 rows,
-                fallback: n.open_spec(cols, rows),
+                fallback: crate::pane::ExecFallback::Prepared(n.open_spec(cols, rows)),
             },
             None => crate::pane::ExecOpen::Open(n.open_spec(cols, rows)),
         };
