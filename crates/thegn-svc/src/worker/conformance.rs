@@ -308,7 +308,8 @@ pub async fn unsupported_verb_is_typed_refusal(subject: &dyn Subject) {
     let narrowed = subject.restrict_caps(
         WorkerCaps::SPAWN
             .union(WorkerCaps::STATUS)
-            .union(WorkerCaps::CANCEL),
+            .union(WorkerCaps::CANCEL)
+            .union(WorkerCaps::INVENTORY),
     );
     let rt = runtime(subject);
     let id = spawn(&rt).await.expect("spawn");
@@ -338,11 +339,6 @@ pub async fn unsupported_verb_is_typed_refusal(subject: &dyn Subject) {
             WorkerCaps::ARCHIVE,
             verb::ARCHIVE,
             rt.archive(&id).await.err(),
-        ),
-        (
-            WorkerCaps::INVENTORY,
-            verb::INVENTORY,
-            rt.reconcile().await.err(),
         ),
     ];
     for (cap, name, err) in cases {

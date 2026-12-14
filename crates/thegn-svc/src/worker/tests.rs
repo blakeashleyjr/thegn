@@ -305,7 +305,9 @@ async fn restart_reattaches_every_non_terminal_worker() {
         Arc::new(fake.clone()),
     );
     let handles = reattach_all(&second, fast()).await.unwrap();
-    assert_eq!(handles.len(), 2, "the cancelled worker is not reattached");
+    // Two live workers, plus the cancelled one reattached only to drain its
+    // final events (the fake provider has EVENTS and the row has a reference).
+    assert_eq!(handles.len(), 3, "every live worker and the event drain are reattached");
     for (_, handle) in handles {
         tokio::time::timeout(Duration::from_secs(10), handle)
             .await
