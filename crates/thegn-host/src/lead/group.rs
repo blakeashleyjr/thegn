@@ -60,24 +60,6 @@ pub(crate) enum JumpPlan {
     Create,
 }
 
-/// Pure decision for the jump key.
-pub(crate) fn plan(
-    cfg: &thegn_core::config::Config,
-    session: &crate::session::Session,
-    db_terminals: &[TerminalRow],
-) -> JumpPlan {
-    if !super::enabled(cfg) {
-        return JumpPlan::Disabled;
-    }
-    let host = super::setup::RealHost { cfg };
-    plan_with_facts(
-        cfg,
-        session,
-        db_terminals,
-        &super::setup::Host::facts(&host),
-    )
-}
-
 fn plan_with_facts(
     cfg: &thegn_core::config::Config,
     session: &crate::session::Session,
@@ -113,6 +95,19 @@ fn plan_with_facts(
     JumpPlan::Create
 }
 
+fn plan_for_jump<F>(
+    cfg: &thegn_core::config::Config,
+    session: &crate::session::Session,
+    db_terminals: &[TerminalRow],
+    facts: F,
+) -> JumpPlan
+where
+    F: FnOnce() -> super::setup::Facts,
+{
+    let facts = facts();
+    plan_with_facts(cfg, session, db_terminals, &facts)
+}
+
 /// The run.rs arm's one-liner. Returns a target for the caller to activate
 /// through its normal row door, or `None` when it handled the jump itself
 /// (disabled/unready: the caller opens the setup; created: group pushed and registry row queued, the
@@ -128,13 +123,12 @@ pub(crate) fn jump(
     if !super::enabled(cfg) {
         return JumpOutcome::Setup;
     }
-    // Readiness applies to resident and registered groups too. Otherwise a
-    // click on an existing Lead row can bypass setup and land on a failed tab.
+    // Readiness applies to resident and registered groups too. Capture the
+    // blocking host facts once, then use that same snapshot for the decision.
     let host = super::setup::RealHost { cfg };
-    if super::setup::incomplete(&super::setup::Host::facts(&host)) {
-        return JumpOutcome::Setup;
-    }
-    match plan(cfg, session, db_terminals) {
+    match plan_for_jump(cfg, session, db_terminals, || {
+        super::setup::Host::facts(&host)
+    }) {
         JumpPlan::Disabled => JumpOutcome::Setup,
         JumpPlan::Activate(t) => JumpOutcome::Activate(t),
         JumpPlan::Create => {
@@ -218,6 +212,28 @@ pub(crate) enum JumpOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_plan_reads_one_facts_snapshot() {
+        let cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig::default()),
+            ..Default::default()
+        };
+        let session = crate::session::Session {
+            id: "s".into(),
+            worktrees: vec![],
+            active: 0,
+        };
+        let calls = std::cell::Cell::new(0);
+
+        let plan = plan_for_jump(&cfg, &session, &[], || {
+            calls.set(calls.get() + 1);
+            ready_facts()
+        });
+
+        assert_eq!(calls.get(), 1);
+        assert_eq!(plan, JumpPlan::Create);
+    }
 
     fn ready_facts() -> super::super::setup::Facts {
         super::super::setup::Facts {

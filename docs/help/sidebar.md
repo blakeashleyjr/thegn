@@ -554,10 +554,10 @@ Four ways to set it, all persisted, all writing the same width:
 - `sidebar_width` in [[config-reference]] `[ui]` — the resting width a
   fresh install starts at. Any of the three above beats it from then on
 
-The floor is 12 columns and the ceiling is ~half the window — the same
-ceiling `e` (wide mode) expands to, tunable with `sidebar_wide_ratio`. The
-status line reports the width you land on, so a nudge that hits the clamp
-says so rather than reading as a dead key.
+Resting and nudged widths have a floor of 12 columns and a ceiling of ~half
+the window. `e` uses the separate `sidebar_wide_ratio` setting for its
+expanded width. The status line reports the width you land on, so a nudge
+that hits the clamp says so rather than reading as a dead key.
 
 Setting a width while in wide mode drops you out of it, so the width you
 asked for is the width you get — that holds for the nudge and the drag

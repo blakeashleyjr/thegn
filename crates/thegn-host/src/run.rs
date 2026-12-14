@@ -1789,7 +1789,8 @@ impl SidebarState {
                 .max(crate::layout::sidebar_default_cols()),
             _ => self
                 .width
-                .unwrap_or_else(crate::layout::sidebar_default_cols),
+                .unwrap_or_else(crate::layout::sidebar_default_cols)
+                .min((cols / 2).max(crate::layout::SIDEBAR_MIN_WIDTH)),
         }
     }
 

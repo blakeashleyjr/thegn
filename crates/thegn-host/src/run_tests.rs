@@ -2025,6 +2025,17 @@ fn configured_sidebar_width_and_wide_ratio_drive_effective_cols() {
 }
 
 #[test]
+fn configured_resting_sidebar_width_is_capped_at_half_the_window() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+
+    let sb = SidebarState::default();
+    assert_eq!(sb.effective_cols(160), 80);
+
+    crate::layout::set_sidebar_width_cfg(None, None);
+}
+
+#[test]
 fn effective_cols_per_sidebar_mode() {
     use crate::layout::{RAIL_COLS, SIDEBAR_COLS, SidebarMode};
     let mut sb = SidebarState::default();

@@ -234,9 +234,10 @@ from any zone, and dragging the sidebar's separator with the mouse.
 `[ui] sidebar_width` SHALL set the resting width a fresh install starts at,
 and `[ui] sidebar_wide_ratio` the fraction of the window the wide expand
 (`e`) claims; a stored runtime width MUST take precedence over the config
-key. Every route MUST clamp to a floor of 12 columns and a ceiling of ~half
-the window, and MUST report the width it settled on so a nudge that reaches
-the clamp is distinguishable from a dead key.
+key. A resting or stored runtime width MUST clamp to a floor of 12 columns
+and a ceiling of ~half the window. The wide expand uses its configured ratio.
+Every width adjustment route MUST report the width it settled on so a nudge
+that reaches the clamp is distinguishable from a dead key.
 
 The drag's grab target SHALL be a two-column band — the separator column plus
 the adjacent pane frame cell, the second vertical rule at that boundary —
