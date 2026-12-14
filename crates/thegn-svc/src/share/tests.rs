@@ -536,11 +536,27 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
         a,
         share_state_dir_at(&base, &nested, "bore", 3000, 2).expect("generation identity")
     );
+    assert_ne!(
+        a,
+        share_state_dir_at(&base, &nested, "bore", 3001, 1).expect("local port identity")
+    );
     assert_eq!(
         a,
         share_state_dir_at(&base, &nested.join("."), "bore", 3000, 1).expect("canonical alias")
     );
     assert!(a.file_name().expect("component").to_string_lossy().len() < 100);
+
+    let mut long_worktree = repo.clone();
+    for _ in 0..2 {
+        long_worktree.push("x".repeat(140));
+    }
+    long_worktree.push("worktree");
+    std::fs::create_dir_all(&long_worktree).expect("long nested worktree fixture");
+    assert!(long_worktree.as_os_str().as_encoded_bytes().len() > 255);
+    let long_state = share_state_dir_at(&base, &long_worktree, "bore", 3004, 1)
+        .expect("long worktree state directory");
+    assert!(long_state.is_dir());
+    assert!(long_state.file_name().expect("component").to_string_lossy().len() < 100);
 
     let moved = repo.join("renamed");
     let before_rename = share_state_dir_at(&base, &moved, "bore", 3001, 1).expect("before rename");
@@ -553,6 +569,23 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
     assert!(
         share_state_dir_at(&base, &missing_worktree, "bore", 3002, 1).is_ok(),
         "missing worktree paths retain a usable identity"
+    );
+    let parent_alias = temp.path().join("repo-alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&repo, &parent_alias).expect("parent symlink alias");
+    #[cfg(not(unix))]
+    let parent_alias = repo.clone();
+    assert_eq!(
+        share_state_dir_at(&base, &missing_worktree, "bore", 3005, 1)
+            .expect("missing path via real parent"),
+        share_state_dir_at(
+            &base,
+            &parent_alias.join("remote-or-deleted-worktree"),
+            "bore",
+            3005,
+            1,
+        )
+        .expect("missing path via aliased parent")
     );
     let relative = std::path::PathBuf::from(format!("missing-share-wt-{}", std::process::id()));
     let absolute = std::env::current_dir()
@@ -607,6 +640,37 @@ fn share_state_identity_preserves_non_utf8_path_bytes() {
     assert_ne!(actual, other);
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_worktree_repository_identity_preserves_non_utf8_common_dir() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let worktree = temp.path().join("linked-worktree");
+    let git_dir = temp.path().join("git-dir");
+    let common_dir = temp.path().join(std::ffi::OsStr::from_bytes(b"common-\xff"));
+    std::fs::create_dir_all(&worktree).expect("worktree fixture");
+    std::fs::create_dir_all(&git_dir).expect("git dir fixture");
+    std::fs::create_dir_all(&common_dir).expect("common dir fixture");
+    let mut git_file = b"gitdir: ".to_vec();
+    git_file.extend_from_slice(git_dir.as_os_str().as_encoded_bytes());
+    std::fs::write(worktree.join(".git"), git_file).expect("linked worktree .git file");
+    let relative_common = std::path::Path::new("..")
+        .join(common_dir.strip_prefix(temp.path()).unwrap());
+    std::fs::write(git_dir.join("commondir"), relative_common.as_os_str().as_encoded_bytes())
+        .expect("commondir file");
+
+    let resolved = repository_identity(&worktree);
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(common_dir)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec()
+    );
+}
+
 #[test]
 fn share_state_identity_distinguishes_unicode_normalization_when_supported() {
     let temp = tempfile::tempdir().expect("temporary root");
@@ -645,6 +709,24 @@ fn foreign_manifest_collision_blocks_reuse_and_cleanup() {
     assert_eq!(
         std::fs::read(manifest).expect("foreign manifest remains"),
         b"different canonical identity"
+    );
+}
+
+#[test]
+fn stale_share_state_without_manifest_is_not_reused() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let base = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
+    std::fs::create_dir(&worktree).expect("worktree fixture");
+    let state =
+        share_state_dir_at(&base, &worktree, "bore", 3000, 1).expect("owned state directory");
+    std::fs::remove_file(state.join("owner.manifest")).expect("remove owner manifest");
+
+    assert!(share_state_dir_at(&base, &worktree, "bore", 3000, 1).is_err());
+    assert!(state.is_dir(), "stale state must not be adopted or deleted");
+    assert!(
+        !state.join("owner.manifest").exists(),
+        "reuse must not silently recreate ownership for stale state"
     );
 }
 

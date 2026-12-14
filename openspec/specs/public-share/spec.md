@@ -6,6 +6,49 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Isolate per-share state by canonical ownership identity
+
+The share service SHALL derive each per-share state directory from a
+canonical, lossless identity containing the owning repository and worktree,
+provider, local port, and generation. The directory component SHALL remain
+bounded and include a collision-resistant digest with a safe human-readable
+prefix. The service SHALL persist and verify an ownership manifest before
+reusing or mutating state and before cleanup. It SHALL refuse stale or
+foreign-owned state rather than adopting or deleting it.
+
+#### Scenario: Equivalent path aliases share one identity
+
+- **WHEN** the same worktree is named through a relative path, an absolute
+  path, or a symlink alias
+- **THEN** those aliases resolve to the same state directory
+
+#### Scenario: Distinct ownership dimensions do not collide
+
+- **WHEN** worktree paths collide under a lossy slug, or the provider, local
+  port, repository/worktree identity, or generation differs
+- **THEN** the state directories are distinct, including for non-UTF-8 paths
+  and distinct Unicode normalization forms supported by the filesystem
+
+#### Scenario: Renamed or stale worktree state is not adopted
+
+- **WHEN** a worktree is renamed or a prior state directory has no valid owner
+  manifest
+- **THEN** the renamed worktree receives a distinct identity and stale state
+  is refused without being overwritten or removed
+- **AND** a supported missing worktree is identified through its canonical
+  existing parent prefix, including when that parent is named through a
+  symlink alias
+
+#### Scenario: Manifest collision and concurrent creation are safe
+
+- **WHEN** a state path contains a manifest for another identity or two
+  callers create the same identity concurrently
+- **THEN** the foreign manifest is refused and concurrent callers agree on
+  one manifest-owned state directory, which is published only after its
+  complete owner manifest has been written
+- **AND** Git linked-worktree metadata is read with a bounded size and native
+  path bytes, including non-UTF-8 common-directory components
+
 ### Requirement: Reconcile uncertain sidecar serve startup
 
 When the command that starts tailscale serve/funnel returns a transport error

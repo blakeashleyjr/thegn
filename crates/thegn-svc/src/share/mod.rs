@@ -1797,10 +1797,7 @@ fn share_state_dir_at(
     port: u16,
     generation: u64,
 ) -> Result<std::path::PathBuf> {
-    let canonical = match std::fs::canonicalize(worktree) {
-        Ok(path) => path,
-        Err(_) => std::path::absolute(worktree).context("share: absolutize worktree identity")?,
-    };
+    let canonical = canonical_worktree_identity(worktree)?;
     let path_bytes = canonical.as_os_str().as_encoded_bytes();
     let repo_bytes = repository_identity(&canonical);
     let mut identity = format!(
@@ -1845,82 +1842,115 @@ fn share_state_dir_at(
     let parent = dir.parent().context("share: state dir has no parent")?;
     thegn_core::fsperm::ensure_private_dir(parent)
         .with_context(|| format!("share: state parent {}", parent.display()))?;
-    let created = match std::fs::create_dir(&dir) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("share: create state dir {}", dir.display()));
+    let created = match tempfile::Builder::new()
+        .prefix(".share-state-")
+        .tempdir_in(parent)
+        .context("share: stage owner manifest")
+    {
+        Ok(staged) => {
+            thegn_core::fsperm::ensure_private_dir(staged.path())
+                .with_context(|| format!("share: staged state dir {}", staged.path().display()))?;
+            let manifest = staged.path().join("owner.manifest");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest)
+                .context("share: create owner manifest")?;
+            file.write_all(identity.as_bytes())
+                .context("share: write owner manifest")?;
+            file.sync_all().context("share: sync owner manifest")?;
+            match std::fs::symlink_metadata(&dir) {
+                Ok(_) => {
+                    verify_existing_share_state(&dir, &identity)?;
+                    false
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("share: inspect state dir before publish"),
+            }
+            match std::fs::rename(staged.path(), &dir) {
+                Ok(()) => {
+                    drop(staged.keep());
+                    true
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+                Err(error) => return Err(error).context("share: publish state directory"),
+            }
         }
+        Err(error) => return Err(error),
     };
-    let metadata = std::fs::symlink_metadata(&dir).context("share: inspect state dir")?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        anyhow::bail!("share: refusing non-directory state path");
-    }
-    let manifest = dir.join("owner.manifest");
-    if created {
+    if !created {
+        verify_existing_share_state(&dir, &identity)?;
         thegn_core::fsperm::ensure_private_dir(&dir)
             .with_context(|| format!("share: state dir {}", dir.display()))?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest)
-            .context("share: create owner manifest")?;
-        file.write_all(identity.as_bytes())
-            .context("share: write owner manifest")?;
-        file.sync_all().context("share: sync owner manifest")?;
     } else {
-        let manifest_meta = match std::fs::symlink_metadata(&manifest) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Another creator may have won mkdir and be writing its manifest.
-                let mut found = false;
-                for _ in 0..50 {
-                    match std::fs::symlink_metadata(&manifest) {
-                        Ok(_) => {
-                            found = true;
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            std::thread::sleep(Duration::from_millis(2))
-                        }
-                        Err(e) => return Err(e).context("share: inspect owner manifest"),
-                    }
-                }
-                if !found {
-                    anyhow::bail!("share: existing state directory has no owner manifest");
-                }
-                std::fs::symlink_metadata(&manifest).context("share: inspect owner manifest")?
-            }
-            Err(error) => return Err(error).context("share: inspect owner manifest"),
-        };
-        if !manifest_meta.file_type().is_file() {
-            anyhow::bail!("share: refusing non-regular owner manifest");
-        }
-        let mut matches = false;
-        for _ in 0..50 {
-            let mut existing = String::new();
-            thegn_core::fsperm::open_regular_file_nofollow(&manifest)
-                .context("share: open owner manifest")?
-                .read_to_string(&mut existing)?;
-            if existing == identity {
-                matches = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if !matches {
-            anyhow::bail!("share: state directory ownership manifest mismatch");
-        }
         thegn_core::fsperm::ensure_private_dir(&dir)
             .with_context(|| format!("share: state dir {}", dir.display()))?;
     }
     Ok(dir)
 }
 
-/// Identify the repository shared by linked worktrees. If `.git` cannot be
-/// decoded, retain the canonical worktree path as the repository identity;
-/// the worktree bytes below still distinguish it losslessly.
+fn verify_existing_share_state(dir: &std::path::Path, identity: &str) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(dir).context("share: inspect state dir")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        anyhow::bail!("share: refusing non-directory state path");
+    }
+    let manifest = dir.join("owner.manifest");
+    let manifest_meta = match std::fs::symlink_metadata(&manifest) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("share: existing state directory has no owner manifest")
+        }
+        Err(error) => return Err(error).context("share: inspect owner manifest"),
+    };
+    if !manifest_meta.file_type().is_file() {
+        anyhow::bail!("share: refusing non-regular owner manifest");
+    }
+    let mut existing = String::new();
+    thegn_core::fsperm::open_regular_file_nofollow(&manifest)
+        .context("share: open owner manifest")?
+        .read_to_string(&mut existing)?;
+    if existing != identity {
+        anyhow::bail!("share: state directory ownership manifest mismatch");
+    }
+    Ok(())
+}
+
+fn canonical_worktree_identity(worktree: &std::path::Path) -> Result<std::path::PathBuf> {
+    match std::fs::canonicalize(worktree) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let absolute =
+                std::path::absolute(worktree).context("share: absolutize worktree identity")?;
+            let mut prefix = absolute.as_path();
+            let mut suffix = Vec::new();
+            loop {
+                match std::fs::canonicalize(prefix) {
+                    Ok(mut canonical) => {
+                        for component in suffix.into_iter().rev() {
+                            canonical.push(component);
+                        }
+                        return Ok(canonical);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(name) = prefix.file_name() else {
+                            return Err(error).context("share: resolve missing worktree identity");
+                        };
+                        suffix.push(name.to_os_string());
+                        let Some(parent) = prefix.parent() else {
+                            return Err(error).context("share: resolve missing worktree identity");
+                        };
+                        prefix = parent;
+                    }
+                    Err(error) => return Err(error).context("share: resolve worktree identity"),
+                }
+            }
+        }
+        Err(error) => Err(error).context("share: resolve worktree identity"),
+    }
+}
+
+/// Identify the repository shared by linked worktrees using bounded native paths.
 fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
     let dot_git = worktree.join(".git");
     let Ok(metadata) = std::fs::metadata(&dot_git) else {
@@ -1935,9 +1965,9 @@ fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
             }
         }
     } else {
-        match std::fs::read_to_string(&dot_git) {
-            Ok(contents) => match contents.trim().strip_prefix("gitdir:") {
-                Some(raw) => match std::fs::canonicalize(worktree.join(raw.trim())) {
+        match read_bounded_regular_file(worktree, ".git", 4096) {
+            Ok(Some(contents)) => match strip_git_directive(&contents, b"gitdir:") {
+                Some(raw) => match std::fs::canonicalize(worktree.join(native_path(raw))) {
                     Ok(path) => Some(path),
                     Err(error) => {
                         tracing::trace!(%error, "could not canonicalize worktree git directory");
@@ -1952,14 +1982,54 @@ fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
     let Some(git_dir) = git_dir else {
         return worktree.as_os_str().as_encoded_bytes().to_vec();
     };
-    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw) => match std::fs::canonicalize(git_dir.join(raw.trim())) {
+    let common_dir = match read_bounded_regular_file(&git_dir, "commondir", 4096) {
+        Ok(Some(raw)) => match std::fs::canonicalize(git_dir.join(native_path(trim_ascii(&raw)))) {
             Ok(path) => path,
             Err(_) => git_dir.clone(),
         },
         Err(_) => git_dir,
+        Ok(None) => git_dir,
     };
     common_dir.as_os_str().as_encoded_bytes().to_vec()
+}
+
+fn read_bounded_regular_file(
+    dir: &std::path::Path,
+    name: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let rooted = thegn_core::fsperm::open_rooted_dir(dir).context("share: open Git metadata dir")?;
+    rooted
+        .read_regular_entry(name, limit as u64)
+        .map(|entry| entry.map(|(bytes, _)| bytes))
+        .context("share: read bounded Git metadata")
+}
+
+fn strip_git_directive<'a>(bytes: &'a [u8], directive: &[u8]) -> Option<&'a [u8]> {
+    let bytes = trim_ascii(bytes);
+    let value = bytes.strip_prefix(directive)?;
+    Some(trim_ascii(value))
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+#[cfg(unix)]
+fn native_path(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn native_path(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
 }
 
 #[derive(Clone, Copy)]
