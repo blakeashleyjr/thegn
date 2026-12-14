@@ -736,7 +736,9 @@ fn recovery_restores_primary_private_half_stranded_by_interrupted_promotion() {
     let Some(fixture) = fixture() else {
         return;
     };
-    let remote = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(10), 1);
+    // Stop after both rows have recorded retirement, before pair promotion.
+    let retirement_recorded = 1 + 5 * INSTANCES.len();
+    let remote = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(retirement_recorded), 1);
     assert!(matches!(
         run_rotation(&remote, &fixture.key_path),
         Run::Crashed
