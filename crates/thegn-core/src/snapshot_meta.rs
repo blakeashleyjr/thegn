@@ -149,8 +149,18 @@ impl SnapshotManifest {
     /// Verify a set of `(name, bytes, sha256)` observations (e.g. re-hashed
     /// after a store round-trip) against this manifest: every manifest
     /// artifact must be present and match exactly. Extra observations are an
-    /// error too — the store returned something this manifest never wrote.
+    /// error too — the store returned something this manifest never wrote —
+    /// and so is a name observed twice: only one of them can be the artifact
+    /// the manifest describes.
     pub fn verify(&self, got: &[(String, u64, String)]) -> Result<(), String> {
+        for (i, (n, _, _)) in got.iter().enumerate() {
+            if got[..i].iter().any(|(prev, _, _)| prev == n) {
+                return Err(format!(
+                    "snapshot {}: artifact {n} observed more than once",
+                    self.id
+                ));
+            }
+        }
         for a in &self.artifacts {
             let hit = got
                 .iter()
@@ -356,6 +366,11 @@ mod tests {
         let mut extra = ok.clone();
         extra.push(("patch".to_string(), 1, "d".repeat(64)));
         assert!(man.verify(&extra).is_err());
+        // A duplicate observation cannot hide behind a matching first one.
+        let mut dup = ok.clone();
+        dup.push(("bundle".to_string(), 99, "e".repeat(64)));
+        let err = man.verify(&dup).unwrap_err();
+        assert!(err.contains("more than once"), "{err}");
     }
 
     #[test]
