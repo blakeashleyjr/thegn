@@ -3777,8 +3777,10 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         ["work", "plugin:todoist:workspace"]
     );
 
-    let mut dev = Config::default();
-    dev.lead = Some(crate::config_lead::LeadConfig::default());
+    let mut dev = Config {
+        lead: Some(crate::config_lead::LeadConfig::default()),
+        ..Config::default()
+    };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
     assert!(dev.lead.is_some());
 }
@@ -4326,8 +4328,10 @@ fn repo_overlay_may_narrow_an_unpinned_global_scope() {
 #[test]
 fn clamp_to_channel_is_a_noop_in_dev() {
     use crate::channel::Channel;
-    let mut cfg = Config::default();
-    cfg.lead = Some(crate::config_lead::LeadConfig::default());
+    let mut cfg = Config {
+        lead: Some(crate::config_lead::LeadConfig::default()),
+        ..Config::default()
+    };
     cfg.voice.enabled = true;
     cfg.sandbox.remote.host = "box.example".into();
     let before = cfg.clone();
