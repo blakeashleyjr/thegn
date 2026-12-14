@@ -263,6 +263,7 @@ impl WorkspacePool {
         } else if tab_closed {
             let group = &mut rw.worktrees[gi];
             group.tabs.remove(ti);
+            group.renumber();
             group.active_tab = group.active_tab.min(group.tabs.len().saturating_sub(1));
         } else {
             let tab = &mut rw.worktrees[gi].tabs[ti];
@@ -479,6 +480,43 @@ mod tests {
         assert_eq!(exit.snapshot.worktrees.len(), 1);
         assert_eq!(exit.snapshot.worktrees[0].name, "home");
         assert!(pool.resident_terminal_names().next().is_none());
+    }
+
+    #[test]
+    fn exited_middle_tab_in_parked_terminal_renumbers_ordinal_titles() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        let mut terminal = group("prod", GroupKind::Terminal, 41);
+        for id in [42, 43] {
+            let tab = terminal.add_tab();
+            terminal.tabs[tab].center = CenterTree::Leaf(id);
+            terminal.tabs[tab].focused_pane = id;
+        }
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![group("home", GroupKind::Home, 40), terminal],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        let exit = pool.detach_exited_terminal_pane(42).expect("parked owner");
+
+        let terminal = exit
+            .snapshot
+            .worktrees
+            .iter()
+            .find(|group| group.name == "prod")
+            .expect("terminal remains parked");
+        assert_eq!(
+            terminal
+                .tabs
+                .iter()
+                .map(|tab| tab.title.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
     }
 
     #[test]
