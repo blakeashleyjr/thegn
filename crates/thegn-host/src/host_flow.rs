@@ -788,9 +788,7 @@ fn run_effect(
             );
             publish(board);
             let mut note = |s: String| {
-                board.start(HostStep::Install, Some(s));
-                publish(board);
-                let _ = db.host_heartbeat(&binding.id, "install", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+                report_install_progress(db, binding, board, publish, s);
             };
             // No retry: a package install is not idempotent enough to blindly
             // re-run on a flap — the background healer re-drives a failed
@@ -983,6 +981,22 @@ fn run_effect(
     Some(DriveFlow::Event(ev))
 }
 
+fn report_install_progress(
+    db: &Db,
+    binding: &HostBinding,
+    board: &mut StepBoard,
+    publish: &mut dyn FnMut(&StepBoard),
+    detail: String,
+) {
+    board.start(HostStep::Install, Some(detail));
+    publish(board);
+    let _ = db.host_heartbeat(&binding.id, "install", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+}
+
+fn refresh_consent_heartbeat(db: &Db, binding: &HostBinding) {
+    let _ = db.host_heartbeat(&binding.id, "consent", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+}
+
 fn record_image(
     db: &Db,
     binding: &HostBinding,
@@ -1094,6 +1108,9 @@ fn wait_for_consent(
     cv: &Condvar,
 ) -> Option<bool> {
     let deadline = std::time::Instant::now() + CONSENT_WAIT;
+    // The probe before consent can consume nearly its full budget. Stamp the
+    // interactive wait before taking the flight lock, then refresh on wakes.
+    refresh_consent_heartbeat(db, binding);
     let mut m = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1107,7 +1124,7 @@ fn wait_for_consent(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 m = guard;
                 drop(m);
-                let _ = db.host_heartbeat(&binding.id, "consent", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+                refresh_consent_heartbeat(db, binding);
                 m = map
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1413,6 +1430,7 @@ mod tests {
         delivers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         present_after_deliver: std::cell::Cell<bool>,
         report_install_note: bool,
+        stale_install_heartbeat: Option<(std::path::PathBuf, HostId, i64)>,
     }
 
     impl MockRunner {
@@ -1425,6 +1443,7 @@ mod tests {
                 delivers,
                 present_after_deliver: std::cell::Cell::new(false),
                 report_install_note: false,
+                stale_install_heartbeat: None,
             }
         }
     }
@@ -1445,7 +1464,16 @@ mod tests {
             note: &mut dyn FnMut(String),
         ) -> Result<RuntimeInfo, ClassifiedErr> {
             if self.report_install_note {
+                if let Some((path, host, heartbeat)) = &self.stale_install_heartbeat {
+                    let db = Db::open_at(path).unwrap();
+                    db.host_heartbeat(host, "install", *heartbeat).unwrap();
+                }
                 note("installing runtime".into());
+                if let Some((path, host, heartbeat)) = &self.stale_install_heartbeat {
+                    let db = Db::open_at(path).unwrap();
+                    db.host_heartbeat(host, "install", *heartbeat).unwrap();
+                }
+                note("package manager still running".into());
                 return Err(ClassifiedErr::permanent("install intentionally stopped"));
             }
             unreachable!("runtime present in mock probe")
@@ -1758,8 +1786,10 @@ mod tests {
     }
 
     #[test]
-    fn consent_wait_refreshes_host_heartbeat_after_each_wake() {
-        let db = Db::open_memory().unwrap();
+    fn consent_wait_refreshes_host_heartbeat_while_answer_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consent-heartbeat.sqlite");
+        let db = Db::open_at(&path).unwrap();
         let b = binding("consent-heartbeat");
         let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
         db.host_checkpoint(
@@ -1789,21 +1819,51 @@ mod tests {
             std::thread::sleep(Duration::from_secs(5) + Duration::from_millis(100));
             resolve_consent(&answer_key, true);
         });
+        let waiter_path = path.clone();
+        let waiter_binding = b.clone();
+        let waiter = std::thread::spawn(move || {
+            let waiter_db = Db::open_at(&waiter_path).unwrap();
+            wait_for_consent(&waiter_db, &waiter_binding, &answer_key, map, cv)
+        });
 
-        assert_eq!(wait_for_consent(&db, &b, &key, map, cv), Some(true));
+        let pending_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut heartbeat_while_pending = None;
+        while std::time::Instant::now() < pending_deadline {
+            let row = db.host_get(&b.id).unwrap().unwrap();
+            let consent_pending = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|flight| flight.consent == Some(None));
+            if consent_pending
+                && row
+                    .heartbeat
+                    .is_some_and(|heartbeat| heartbeat > old_heartbeat)
+            {
+                heartbeat_while_pending = row.heartbeat;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let heartbeat_while_pending =
+            heartbeat_while_pending.expect("consent heartbeat refreshed before the answer");
+        assert_eq!(waiter.join().unwrap(), Some(true));
         answer.join().unwrap();
 
         let row = db.host_get(&b.id).unwrap().unwrap();
         assert_eq!(row.active_step.as_deref(), Some("consent"));
         assert!(row.heartbeat.unwrap() > old_heartbeat);
+        assert!(row.heartbeat.unwrap() > heartbeat_while_pending);
         map.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
     }
 
     #[test]
-    fn install_progress_note_refreshes_host_heartbeat() {
-        let db = Db::open_memory().unwrap();
+    fn install_progress_ticks_refresh_host_heartbeat_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("install-heartbeat.sqlite");
+        let db = Db::open_at(&path).unwrap();
         let b = binding("install-heartbeat");
         let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
         db.host_checkpoint(
@@ -1821,6 +1881,7 @@ mod tests {
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         );
         runner.report_install_note = true;
+        runner.stale_install_heartbeat = Some((path, b.id.clone(), old_heartbeat));
         let mut board = StepBoard::new("install-heartbeat");
         let mut publish = |_board: &StepBoard| {};
 

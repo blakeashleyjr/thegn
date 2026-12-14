@@ -1045,8 +1045,9 @@ request a host that is mid-provision, later callers MUST await the same
 in-flight run — each still receiving live step progress — rather than starting
 a duplicate install or transfer. The active host heartbeat MUST be refreshed
 while interactive consent is pending and whenever runtime-install progress is
-reported, so other processes continue to recognize the active driver. A
-non-terminal driver exit MUST clear its heartbeat.
+reported, and while a runtime-install command remains in flight, so other
+processes continue to recognize the active driver. A non-terminal driver exit
+MUST clear its heartbeat.
 
 #### Scenario: Two tabs await one provision
 
@@ -1058,7 +1059,7 @@ non-terminal driver exit MUST clear its heartbeat.
 #### Scenario: Consent and installation keep the host drive alive
 
 - **WHEN** interactive consent is pending or a runtime install reports
-  progress
+  progress while its package-manager command is still running
 - **THEN** the host heartbeat remains fresh until the drive reaches a terminal
   state or exits
 
