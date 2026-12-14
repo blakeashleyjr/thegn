@@ -8,6 +8,7 @@ use thegn_core::util;
 
 const OCI_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const OCI_PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
+const OCI_INSPECT_BATCH_SIZE: usize = 16;
 const OCI_INSPECT_FORMAT: &str =
     r#"{{range .Mounts}}{{printf "mount:%s\n" .Source}}{{end}}{{printf "end\n"}}"#;
 
@@ -199,32 +200,47 @@ fn query_oci_runtime(binary: &Path, name: &str, target: &Path) -> Result<(), Str
         return Ok(());
     }
 
-    let mut inspect = std::process::Command::new(binary);
-    inspect
-        .arg("inspect")
-        .args(["--format", OCI_INSPECT_FORMAT]);
-    inspect.args(&ids);
-    let output = run_oci_command(inspect, name, "inspect")?;
-    if !output.status.success() {
-        return Err(oci_command_refusal(name, "inspect", &output));
-    }
-    let sources = parse_mount_sources(&output.stdout).map_err(|reason| {
-        format!("OCI runtime '{name}' could not be queried: malformed inspect output: {reason}")
-    })?;
-    for source in sources {
-        if mount_source_may_own(&source, target) {
-            return Err(format!(
-                "OCI runtime '{name}' reports a mount source that may own the worktree"
-            ));
+    for batch in ids.chunks(OCI_INSPECT_BATCH_SIZE) {
+        let mut inspect = std::process::Command::new(binary);
+        inspect
+            .arg("inspect")
+            .args(["--format", OCI_INSPECT_FORMAT])
+            .args(batch);
+        let output = run_oci_command(inspect, name, "inspect")?;
+        if !output.status.success() {
+            return Err(oci_command_refusal(name, "inspect", &output));
+        }
+        let sources = parse_mount_sources(&output.stdout, batch.len()).map_err(|reason| {
+            format!("OCI runtime '{name}' could not be queried: malformed inspect output: {reason}")
+        })?;
+        for source in sources {
+            if mount_source_may_own(&source, target) {
+                return Err(format!(
+                    "OCI runtime '{name}' reports a mount source that may own the worktree"
+                ));
+            }
         }
     }
     Ok(())
 }
 
 fn mount_source_may_own(source: &Path, target: &Path) -> bool {
-    source.canonicalize().map_or(true, |source| {
-        source == target || source.starts_with(target)
-    })
+    let Ok(source) = source.canonicalize() else {
+        return true;
+    };
+    if source == target || source.starts_with(target) {
+        return true;
+    }
+    if source.parent().is_none() || home_directory().is_some_and(|home| source == home) {
+        return false;
+    }
+    target.starts_with(&source)
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .and_then(|home| PathBuf::from(home).canonicalize().ok())
 }
 
 fn run_oci_command(
@@ -313,7 +329,10 @@ fn parse_container_ids(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
 /// podman's native CLI prints no separator at all. A blank anywhere else is
 /// truncated or mangled output and must refuse, so this cannot become the
 /// fail-open "skip every blank" reading.
-fn parse_mount_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
+fn parse_mount_sources(
+    bytes: &[u8],
+    expected_containers: usize,
+) -> Result<Vec<PathBuf>, &'static str> {
     if !bytes.ends_with(b"\n") {
         return Err("output did not end with a newline");
     }
@@ -346,8 +365,8 @@ fn parse_mount_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
         let source = std::str::from_utf8(source).map_err(|_| "mount source was not UTF-8")?;
         sources.push(PathBuf::from(source));
     }
-    if containers == 0 {
-        return Err("missing end marker");
+    if containers != expected_containers {
+        return Err("end marker count did not match container count");
     }
     // Every container's records must be terminated, so the batch ends with one.
     if !after_end {

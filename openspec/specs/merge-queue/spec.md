@@ -737,6 +737,34 @@ external same-UID writer or treat a fixed query deadline as a bound on OS calls.
 - **THEN** documentation identifies that race as unproven rather than claiming
   an atomic filesystem or Git transaction
 
+### Requirement: OCI container mounts block automatic cleanup when they can reach a worktree
+
+Automatic merged-worktree cleanup SHALL inspect every container in bounded
+batches and SHALL refuse cleanup if any container bind-mount source is the
+worktree, is below it, or is an ancestor that can expose it. Filesystem roots
+and the current user's home directory SHALL not count as ancestor ownership.
+Each inspect batch SHALL produce exactly one end marker per requested container;
+missing or extra markers SHALL make ownership unknown and refuse cleanup.
+
+#### Scenario: Many containers are checked in bounded batches
+
+- **WHEN** the OCI runtime reports more containers than fit in one inspect batch
+- **THEN** automatic cleanup inspects every container in bounded batches before
+  it decides whether the worktree is unattached
+
+#### Scenario: An ancestor bind mount exposes the worktree
+
+- **WHEN** a container bind-mounts the repository root or another non-root
+  ancestor of a merged worktree
+- **THEN** automatic cleanup retains the worktree while that container exists
+
+#### Scenario: Inspect output omits or invents a container terminator
+
+- **WHEN** an inspect batch emits a number of end markers different from the
+  number of requested container IDs
+- **THEN** automatic cleanup refuses because container ownership could not be
+  queried completely
+
 ### Requirement: Own private cross-host bundle storage through fetch
 
 The local merge-queue bundle receiver SHALL create an unpredictable private directory and an exclusive regular bundle leaf, retaining their identities until the actual Git fetch completes or fails. Unix directories and leaves SHALL be created with owner-only modes. Windows directories SHALL receive a protected owner-only DACL at creation and retain no-follow handle identity. Existing paths SHALL NOT be adopted or overwritten.

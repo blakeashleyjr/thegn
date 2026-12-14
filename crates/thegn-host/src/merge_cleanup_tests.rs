@@ -85,17 +85,18 @@ fn oci_output_parsers_reject_truncation_and_garbage() {
     assert!(parse_container_ids(b"garbage\n").is_err());
     assert!(parse_container_ids(b"0123").is_err());
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/unrelated\nend\n").unwrap(),
+        parse_mount_sources(b"mount:/tmp/unrelated\nend\n", 1).unwrap(),
         vec![PathBuf::from("/tmp/unrelated")]
     );
-    assert!(parse_mount_sources(b"garbage\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n").is_err());
+    assert!(parse_mount_sources(b"garbage\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n", 1).is_err());
 }
 
 #[test]
 fn oci_inspect_parser_accepts_one_record_per_batched_container() {
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/first\nend\nmount:/tmp/second\nend\n").unwrap(),
+        parse_mount_sources(b"mount:/tmp/first\nend\nmount:/tmp/second\nend\n", 2)
+            .unwrap(),
         vec![PathBuf::from("/tmp/first"), PathBuf::from("/tmp/second")]
     );
 }
@@ -116,19 +117,26 @@ fn oci_inspect_parser_accepts_the_docker_compat_blank_separator() {
         PathBuf::from("/b"),
         PathBuf::from("/c"),
     ];
-    assert_eq!(parse_mount_sources(podman).unwrap(), expected);
-    assert_eq!(parse_mount_sources(docker).unwrap(), expected);
+    assert_eq!(parse_mount_sources(podman, 2).unwrap(), expected);
+    assert_eq!(parse_mount_sources(docker, 2).unwrap(), expected);
     // A separator is not a licence to skip blanks anywhere else.
-    assert!(parse_mount_sources(b"mount:/a\n\nend\n").is_err());
-    assert!(parse_mount_sources(b"\nmount:/a\nend\n").is_err());
+    assert!(parse_mount_sources(b"mount:/a\n\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"\nmount:/a\nend\n", 1).is_err());
+}
+
+#[test]
+fn oci_inspect_parser_requires_one_end_marker_per_container() {
+    assert!(parse_mount_sources(b"mount:/only-one\nend\n", 2).is_err());
+    // A newline followed by `end` in a mount source can forge a second record.
+    assert!(parse_mount_sources(b"mount:/a\nend\nmount:/b\nend\n", 1).is_err());
 }
 
 #[test]
 fn oci_parsers_reject_blank_records_as_malformed() {
     assert!(parse_container_ids(b"\n").is_err());
     assert!(parse_container_ids(b"0123456789abcdef\n\n").is_err());
-    assert!(parse_mount_sources(b"\nend\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/source\n\nend\n").is_err());
+    assert!(parse_mount_sources(b"\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:/tmp/source\n\nend\n", 1).is_err());
 }
 
 #[test]
@@ -145,6 +153,9 @@ fn mount_source_matching_is_canonical_and_path_component_bounded() {
     assert!(mount_source_may_own(&target, &target));
     assert!(mount_source_may_own(&nested, &target));
     assert!(!mount_source_may_own(&sibling, &target));
+    assert!(mount_source_may_own(&base, &target));
+    #[cfg(unix)]
+    assert!(!mount_source_may_own(Path::new("/"), &target));
     assert!(mount_source_may_own(
         &target.join("does-not-exist"),
         &target
@@ -159,6 +170,36 @@ fn mount_source_matching_is_canonical_and_path_component_bounded() {
         std::os::unix::fs::symlink(&nested, &link).unwrap();
         assert!(mount_source_may_own(&link, &target));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_probe_inspects_container_ids_in_bounded_batches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("inspect-counts");
+    let unrelated = dir.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  ps) i=0; while [ $i -lt 100 ]; do printf '0123456789abcdef%02x\\n' $i; i=$((i + 1)); done ;;\n  inspect) shift 3; count=$#; printf '%s\\n' \"$count\" >> '{}'; while [ $# -gt 0 ]; do printf 'mount:{}\\nend\\n' ; shift; done ;;\n  *) exit 64 ;;\nesac\n",
+        calls.display(),
+        unrelated.display()
+    );
+    let binary = dir.path().join("docker");
+    std::fs::write(&binary, script).unwrap();
+    let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&binary, permissions).unwrap();
+
+    let target = dir.path().join("worktree");
+    std::fs::create_dir(&target).unwrap();
+    assert!(oci_resources_absent(Some(dir.path().as_os_str()), &target).is_ok());
+    let counts = std::fs::read_to_string(calls).unwrap();
+    let counts: Vec<usize> = counts.lines().map(|line| line.parse().unwrap()).collect();
+    assert!(counts.len() > 1);
+    assert!(counts.iter().all(|count| *count <= OCI_INSPECT_BATCH_SIZE));
+    assert_eq!(counts.iter().sum::<usize>(), 100);
 }
 
 #[cfg(unix)]
