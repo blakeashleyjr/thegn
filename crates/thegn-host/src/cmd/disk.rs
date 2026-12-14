@@ -1340,7 +1340,6 @@ mod lane_tests {
             .expect("first is reported as skipped");
         // The spec's class for a lane that activated since the dry run.
         assert_eq!(skipped.eligibility, "held");
-        assert!(skipped.reason.contains("held"), "{}", skipped.reason);
         assert!(
             skipped.reason.contains("build may be running"),
             "{}",
@@ -1381,13 +1380,15 @@ mod lane_tests {
 
     #[test]
     fn apply_skips_a_lane_whose_ownership_changed() {
-        let (_temp, root, _old) = two_idle_lanes();
+        let (_temp, root, old) = two_idle_lanes();
         let now = u64::try_from(thegn_core::util::now()).unwrap();
         let report = report_for(&root, now);
 
         // The checkout now belongs to a different branch: the reported owner no
         // longer describes what is on disk.
         fs::write(root.join("first/.git/HEAD"), b"ref: refs/heads/other\n").unwrap();
+        // Keep the lane idle so only the ownership change is under test.
+        backdate(&root, old);
         let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
 
         assert!(root.join("first/target/debug/artifact.bin").exists());

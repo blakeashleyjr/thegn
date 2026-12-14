@@ -608,11 +608,9 @@ async fn persist_handoff(
 fn report_fork_record(child_id: &str, result: ControlResult<()>) {
     if let Err(error) = result {
         let cause = match &error {
-            ControlError::Internal(internal) => internal
-                .chain()
-                .last()
-                .map(std::string::ToString::to_string)
-                .unwrap_or_else(|| internal.to_string()),
+            // The whole chain: rusqlite's root source is the bare SQLite code,
+            // which drops the message carried one level up.
+            ControlError::Internal(internal) => format!("{internal:#}"),
             other => other.to_string(),
         };
         tracing::warn!(target: "thegn::daemon", "fork lineage for {child_id} failed: {cause}");
@@ -724,10 +722,13 @@ mod tests {
             tokio::spawn(async move {
                 let _ = tx.send(());
             });
-            persist_handoff("child".into(), "context".into(), writer).await
+            // Drop the owner inside the runtime: its cleanup uses spawn_blocking.
+            persist_handoff("child".into(), "context".into(), writer)
+                .await
+                .map(|(path, _owner)| path)
         });
         assert_eq!(
-            path.expect("handoff written").0,
+            path.expect("handoff written"),
             std::path::PathBuf::from("handoff.txt")
         );
     }

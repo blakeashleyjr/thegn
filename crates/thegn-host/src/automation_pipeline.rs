@@ -245,12 +245,7 @@ pub(crate) fn autopilot_owns(
     key: &thegn_core::autopilot::AutopilotIssueKey,
 ) -> Result<bool> {
     use thegn_core::store::{AutopilotStore, WorkspaceStore};
-    // Query the live runs directly: a bounded "newest N" scan would miss an
-    // old non-terminal run behind a long autopilot history.
-    let live = db.list_active_autopilot_runs(&key.provider, &key.account)?;
-    if !live.iter().any(|run| autopilot_run_matches(run, key)) {
-        return Ok(false);
-    }
+    // Refuse an ambiguous repository key before reading any journal row.
     let mut repos = std::collections::HashSet::new();
     for ws in db.workspaces()?.into_iter().filter(|w| w.kind == "repo") {
         let Some(repo_key) = crate::autopilot_driver::autopilot_repo_key(Path::new(&ws.repo_path))
@@ -259,6 +254,9 @@ pub(crate) fn autopilot_owns(
         };
         repos.insert(repo_key);
     }
+    // Query the live runs directly: a bounded "newest N" scan would miss an
+    // old non-terminal run behind a long autopilot history.
+    let live = db.list_active_autopilot_runs(&key.provider, &key.account)?;
     Ok(live
         .iter()
         .any(|run| repos.contains(&run.repo_root) && autopilot_run_matches(run, key)))

@@ -1981,7 +1981,12 @@ mod tests {
                 .await
                 .expect("identity-checked cleanup")
         );
-        assert!(probe_unix_listener(&sock).is_ok(), "replacement stays live");
+        // The probe blocks on the runtime handle, so run it where production does.
+        let probe_sock = sock.clone();
+        let probe = tokio::task::spawn_blocking(move || probe_unix_listener(&probe_sock))
+            .await
+            .expect("probe worker");
+        assert!(probe.is_ok(), "replacement stays live");
 
         drop(replacement);
         drop(original);

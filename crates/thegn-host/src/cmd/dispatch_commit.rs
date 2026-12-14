@@ -118,8 +118,12 @@ pub(crate) fn commit_in(
 
     let _scope = thegn_core::util::GitWriteScope::begin();
     git_checked(worktree, &["add", "-A"])?;
-    // `diff --cached --quiet` exits 1 when something is staged.
-    match git(worktree, &["diff", "--cached", "--quiet"]) {
+    // `diff --cached --quiet` exits 1 when something is staged. A configured
+    // diff helper must not decide that either.
+    match git(
+        worktree,
+        &["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"],
+    ) {
         GitOutcome::Exit { code: Some(1), .. } => {}
         o if o.is_success() => {
             return Ok(CommitOutcome {

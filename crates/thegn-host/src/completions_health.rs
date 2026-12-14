@@ -612,7 +612,7 @@ mod tests {
             .find(|row| row.shell == Shell::Bash && row.command == "tg")
             .expect("row");
         assert_eq!(tg.state, State::Absent);
-        assert!(tg.fix.ends_with("bash-completion/completions/tg"));
+        assert!(tg.fix.ends_with("bash-completion/completions/tg'"));
     }
 
     /// A dev-channel install is reported under the names it was actually
@@ -628,7 +628,7 @@ mod tests {
         let t = search_paths(&env("/home/u"), dev);
         assert_eq!(
             dirs_for(&t, Shell::Zsh, "thegn-dev")[0],
-            "/home/u/.zfunc/_thegn-dev"
+            "/home/u/.local/share/zsh/site-functions/_thegn-dev"
         );
         assert!(dirs_for(&t, Shell::Zsh, "thegn").is_empty());
         // And the fix command names the binary the user actually has.
@@ -638,7 +638,7 @@ mod tests {
                 .iter()
                 .all(|r| r.command == "thegn-dev" || r.command == "tg-dev")
         );
-        assert!(row.rows[0].fix.starts_with("thegn-dev completions "));
+        assert!(row.rows[0].fix.contains(" && thegn-dev completions "));
     }
 
     /// HUNT-host-42: an `absent` zsh row told the user to write
@@ -812,7 +812,7 @@ mod tests {
             .find(|row| row.shell == Shell::Bash && row.command == "tg")
             .expect("row");
         assert_eq!(bash.state, State::Absent);
-        assert!(bash.fix.starts_with("tg completions bash > "));
+        assert!(bash.fix.contains(" && tg completions bash > "));
         assert!(r.needs_attention());
 
         std::fs::write(dir.join("_thegn"), b"#compdef thegn\n_thegn() { drift; }\n")

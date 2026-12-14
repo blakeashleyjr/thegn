@@ -3767,7 +3767,13 @@ impl ControlApi for DaemonService {
                             // observable, so the outcome is knowable here — and
                             // a supervisor that waited on a line it never got
                             // still has to tell a clean finish from a crash.
-                            Err(_) => self.exited_after_live_feed(&mut rx, session).await,
+                            // The actor buries the tombstone before dropping
+                            // the matcher, so read it first; fall back to the
+                            // exit frame only if it is not visible yet.
+                            Err(_) => match self.tombstone(session).await {
+                                Some(t) => Self::exited_outcome(&t),
+                                None => self.exited_after_live_feed(&mut rx, session).await,
+                            },
                         }
                     };
                     Ok(with_timeout(feed, timeout_ms, "output_matches").await)
@@ -6647,7 +6653,10 @@ mod tests {
         )
         .await
         .expect("short-lived session admitted");
-        for _ in 0..100 {
+        // The child's exit is real time even under the paused clock: bound
+        // the wait by the wall clock, not a fixed number of yields.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             if svc.sessions.lock().await.is_empty() {
                 break;
             }

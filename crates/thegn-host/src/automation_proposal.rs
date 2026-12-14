@@ -477,6 +477,12 @@ mod tests {
         second.approval_sha = "b".repeat(40);
         assert!(db.put_proposal(&first).unwrap());
         assert!(db.put_proposal(&second).unwrap());
+        let stored = |r: &ProposalRow| {
+            db.proposal_for(&r.approval_issue, &r.approval_stage, &r.approval_sha)
+                .unwrap()
+                .unwrap()
+        };
+        let (first, second) = (stored(&first), stored(&second));
         drop(db);
 
         let attempt = |proposal: ProposalRow| {
@@ -510,6 +516,10 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let r = row();
         assert!(db.put_proposal(&r).unwrap());
+        let r = db
+            .proposal_for(&r.approval_issue, &r.approval_stage, &r.approval_sha)
+            .unwrap()
+            .unwrap();
         let failed = claim_and_record_with(&db, &r, NOW, |_db, _run| {
             anyhow::bail!("injected audit insert failure")
         });

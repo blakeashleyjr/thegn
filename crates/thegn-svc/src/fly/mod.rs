@@ -1013,7 +1013,10 @@ impl RemoteProvider for FlyProvider {
             };
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
-            let (custody_account, custody_name) = (account.clone(), name.clone());
+            let (custody_account, custody_name) = (
+                thegn_core::managed_ssh::account_label(&self.spec.key_path),
+                name.clone(),
+            );
             let key_path = self.spec.key_path.clone();
             let pubkey = self.spec.pubkey.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {

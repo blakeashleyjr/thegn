@@ -71,3 +71,7 @@ worktree.rs
 # devcontainer id regression builds a Unix symlink alias of one checkout to prove
 # both spellings hash identically. The id derivation itself is platform-free.
 devcontainer.rs
+
+# TEST-ONLY cfg, not per-OS production code (cint-4 integration): unix-only permission/symlink fixtures (THE-3405, THE-3406)
+migrate_brand.rs
+paste_drop.rs

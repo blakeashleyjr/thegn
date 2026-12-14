@@ -5291,6 +5291,10 @@ async fn http_mutating_handlers_audit_their_target_resource() {
     }
     let recs = captured.records();
     for (verb, path, _, resource) in cases {
+        // Both notify cases share one capability; checked in order below.
+        if verb == Verb::NotifyPush {
+            continue;
+        }
         assert_eq!(
             audit_resource(&recs, verb, "ok").as_deref(),
             Some(resource),

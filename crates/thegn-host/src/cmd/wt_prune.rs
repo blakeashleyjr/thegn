@@ -1508,6 +1508,8 @@ mod tests {
         let main = repo();
         let root = main.path();
         git(root, &["switch", "-q", "-c", "tg/primary"]);
+        // A configured remote: same-name matching splits the ref on remote names.
+        git(root, &["remote", "add", "origin", root.to_str().unwrap()]);
         git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
         let wt = root.join("wt-main");
         git(
@@ -1659,7 +1661,7 @@ mod tests {
 
         assert!(!called && out.removed == 0);
         assert_eq!(out.skipped.len(), 1);
-        assert_eq!(out.skipped[0].1, "changed since planning: target branch");
+        assert_eq!(out.skipped[0].1, "changed since planning: holds the target branch");
         assert!(wt.is_dir());
     }
 

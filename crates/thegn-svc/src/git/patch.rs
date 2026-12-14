@@ -225,9 +225,22 @@ pub trait PatchOps: GitBackend {
             let parent = parent_tree(loc)?;
             if index_matches_tree(loc, parent.as_deref())? {
                 if parent.is_none() {
-                    return self
-                        .rebase_skip(loc)
-                        .map(EditStopAction::Completed);
+                    let rev = |spec: &str| {
+                        loc.git_text(&["rev-parse", "--verify", spec])
+                            .map(|out| out.trim().to_string())
+                            .map_err(|error| anyhow::anyhow!("rev-parse {spec}: {error}"))
+                    };
+                    let root = rev(&format!("{sha}^{{commit}}"))?;
+                    let outcome = self.rebase_skip(loc)?;
+                    // Skipping the only commit leaves Git on the original root;
+                    // drop it so the branch is unborn, as the removal asked.
+                    if outcome == RebaseOutcome::Done
+                        && rev("HEAD")? == root
+                    {
+                        run_w(loc, &[], &["rm", "-r", "-q", "-f", "--", "."])?;
+                        run_w(loc, &[], &["update-ref", "-d", "HEAD", &root])?;
+                    }
+                    return Ok(EditStopAction::Completed(outcome));
                 }
                 return run_w(loc, &[], &["reset", "--soft", "HEAD^"])
                     .map(|_| EditStopAction::Continue);
@@ -635,7 +648,7 @@ mod tests {
         let head = r.head();
 
         let error = CliGit.rebase_continue(&r.loc()).unwrap_err();
-        assert!(error.to_string().contains("read limit"));
+        assert!(format!("{error:#}").contains("read limit"), "{error:#}");
         assert_eq!(r.head(), head);
         assert_eq!(std::fs::metadata(pending).unwrap().len(), 16 * 1024 * 1024 + 1);
     }

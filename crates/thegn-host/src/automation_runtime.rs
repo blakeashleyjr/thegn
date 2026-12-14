@@ -1981,10 +1981,16 @@ mod tests {
         .expect("the lost exit's origin is dropped after a lag");
         assert!(rule_has_live_session("lag-live-rule"));
         assert!(rule_has_live_session("lag-spawning-rule"));
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "the grace re-check read the live list"
-        );
+        // The grace re-check is scheduled after the lag pass; wait for it on
+        // the paused clock rather than racing the first read.
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the grace re-check read the live list");
+        assert!(rule_has_live_session("lag-spawning-rule"));
         drop(tx);
         clear_session_origin("lag-live");
         clear_session_origin("lag-spawning");

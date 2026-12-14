@@ -437,7 +437,7 @@ mod tests {
             let location = failing_provider(
                 wrapper_dir.path(),
                 repo.path(),
-                "symbolic-ref --quiet --short",
+                "symbolic-ref --quiet refs/remotes/origin/HEAD",
                 exit_code,
             );
             let result = default_branch_checked(&location);

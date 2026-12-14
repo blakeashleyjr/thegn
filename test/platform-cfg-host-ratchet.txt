@@ -170,3 +170,6 @@ perf_workloads_pty.rs
 # provider_identity_marker.rs: the marker write uses Unix mode bits (owner-only)
 # with a Windows ACL arm; explicit shrink-only debt to move behind `platform::`.
 provider_identity_marker.rs
+
+# TEST-ONLY cfg, not per-OS production code (cint-4 integration): a non-UTF-8 path fixture (THE-3403)
+mcp_proxy/context.rs
