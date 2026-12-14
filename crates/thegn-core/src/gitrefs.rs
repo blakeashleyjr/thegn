@@ -1701,7 +1701,7 @@ mod tests {
         let row_with = |index: usize, value: &str| {
             let mut fields: [String; 7] = [
                 "*".to_string(),
-                "main".to_string(),
+                "refs/heads/main".to_string(),
                 "origin/main".to_string(),
                 "[ahead 1, behind 2]".to_string(),
                 oid(1),
@@ -1711,7 +1711,7 @@ mod tests {
             fields[index] = value.to_string();
             format!("{}\n", fields.join("\u{1f}"))
         };
-        let good = row_with(1, "main");
+        let good = row_with(1, "refs/heads/main");
         let short = good.replacen("\u{1f}subject", "", 1);
         let doubled = good.replacen("main\u{1f}", "main\u{1f}\u{1f}", 1);
         let table = vec![
@@ -1720,7 +1720,7 @@ mod tests {
                 row_with(0, "x"),
                 "malformed branch marker on row 1",
             ),
-            ("empty name", row_with(1, ""), "empty branch name on row 1"),
+            ("empty name", row_with(1, "refs/heads/"), "empty branch name on row 1"),
             (
                 "bad track",
                 row_with(3, "[ahead x]"),

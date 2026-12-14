@@ -5172,6 +5172,11 @@ mod tests {
             &["update-ref", "refs/remotes/origin/release", &release_tip],
         );
         testutil::git_in(&repo.dir, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        testutil::git_in(&repo.dir, &["config", "remote.origin.url", "."]);
+        testutil::git_in(
+            &repo.dir,
+            &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+        );
         testutil::git_in(&repo.dir, &["config", "branch.release.remote", "origin"]);
         testutil::git_in(
             &repo.dir,
