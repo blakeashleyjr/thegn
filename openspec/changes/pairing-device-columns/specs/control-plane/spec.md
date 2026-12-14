@@ -4,10 +4,11 @@
 
 A pairing row SHALL store an optional device kind, an optional device policy
 (JSON text, stored verbatim) and an optional bound peer (an iroh endpoint id).
-For ordinary rows, all three fields SHALL be NULL. After migration from schema
-v130, existing rows SHALL read back with all three fields NULL. A device kind
-SHALL be NULL or `phone`. Binding a peer SHALL succeed only for an unrevoked
-token row whose bound peer is absent, and SHALL never replace a bound peer.
+At ordinary issuance, all three fields SHALL be NULL. After migration from
+schema v130, existing rows SHALL read back with all three fields NULL. A device
+kind SHALL be NULL or `phone`. Binding a peer SHALL succeed only for an
+unrevoked token row whose bound peer is absent, and SHALL never replace a
+bound peer.
 
 #### Scenario: A v130 live token row retains its authorization
 

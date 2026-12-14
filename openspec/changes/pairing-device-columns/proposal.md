@@ -10,6 +10,9 @@ row used for token authentication.
 
 - Schema v131 adds nullable `device_kind`, `device_policy` and `bound_peer`
   columns to `pairings`. Existing v130 rows read back as NULL in all three.
+- THE-3141 (`d5508b40bc`) is the shared storage prerequisite; v131 is the
+  canonical trial integration of that work. Pair-list changes remain tracked
+  separately.
 - `PairingRow` carries the three values through pairing reads, writes, code
   redemption and live-token lookup.
 - The supported device kind is `phone`; policy JSON is stored verbatim.

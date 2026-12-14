@@ -1553,14 +1553,10 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
 }
 
 fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
-    let context = match std::env::var("DOCKER_CONTEXT") {
-        Ok(context) => Some(context),
-        Err(_) => None,
-    };
-    let host = match std::env::var("DOCKER_HOST") {
-        Ok(host) if !host.trim().is_empty() => Some(host),
-        Ok(_) | Err(_) => None,
-    };
+    let context = std::env::var("DOCKER_CONTEXT").map_or(None, Some);
+    let host = std::env::var("DOCKER_HOST")
+        .map_or(None, Some)
+        .filter(|host| !host.trim().is_empty());
     resolve_docker_target_with(target, spec, host, context, |argv| {
         use crate::sandbox::proc::{Capture, run_bounded};
         run_bounded(

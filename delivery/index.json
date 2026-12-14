@@ -2606,11 +2606,15 @@
       "disposition": "alpha-delivery",
       "owners": [
         {
+          "issue": "THE-3141",
+          "project": "Client API & Remote Access"
+        },
+        {
           "issue": "THE-3142",
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Pairing rows persist optional device kind, raw policy JSON and a write-once bound peer through schema v131; remote verification remains open."
+      "summary": "THE-3141 at d5508b40bc is the shared storage prerequisite, canonically integrated in trial schema v131; pair-list work remains separate and remote verification remains open."
     },
     {
       "change": "pane-memory-watch",
