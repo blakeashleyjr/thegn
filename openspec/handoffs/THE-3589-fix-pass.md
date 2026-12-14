@@ -18,6 +18,6 @@ No build or test command was run under the lane restriction. The required ratche
 
 ## Open limitations
 
-`just agent-context THE-3589` identified `/home/blake/.local/state/thegn/worktrees/88b23253ddb75209374e5d2d180b6b86fa21845ba024b9595109db1fcbf8e6cd/pipeline/THE-3589/`, but creating that directory failed with `Read-only file system`. This repository handoff is the fallback. The AgentMemory CLI has no save command and this session exposes no AgentMemory writer; add an AgentMemory citation for the final commit and source paths after the primary commits the fix-up.
+`just agent-context THE-3589` identified `~/.local/state/thegn/worktrees/88b23253ddb75209374e5d2d180b6b86fa21845ba024b9595109db1fcbf8e6cd/pipeline/THE-3589/`, but creating that directory failed with `Read-only file system`. This repository handoff is the fallback. The AgentMemory CLI has no save command and this session exposes no AgentMemory writer; add an AgentMemory citation for the final commit and source paths after the primary commits the fix-up.
 
 Source paths: `crates/thegn-host/src/merge_driver.rs`, `crates/thegn-host/src/merge_driver_claim_tests.rs`, `crates/thegn-core/src/db_aux.rs`, `crates/thegn-core/src/db_merge_claim_tests.rs`, `crates/thegn-core/src/git_memo.rs`, `crates/thegn-metrics/src/cpu_freq.rs`, and `openspec/specs/merge-queue/spec.md`.

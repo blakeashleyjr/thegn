@@ -7,5 +7,5 @@
 - Reviewer item 7 did not reproduce at current HEAD: the named `git_memo.rs` and `cpu_freq.rs` ignored-result matches are absent from source and from `test/ignored-result-ratchet.txt`. No out-of-scope core or metrics changes were made.
 - `git diff --check` passed. The required lint-ratchet command printed `ratchets-done` with no `ERROR` lines.
 - No Cargo, rustc, Nix, just, build, or test command ran, per lane constraints. Central compile and test verification is pending.
-- Per-worktree state handoff target from `python3 scripts/delivery_state.py context THE-3613` was `/home/blake/.local/state/thegn/worktrees/da4606dff15304cf47ae3818d2e220ed5bebdeb60ba8dffd5a18c771dc5b1610/pipeline/THE-3613/`. Creating it failed with `Read-only file system`; this checked-in handoff records the same details as fallback.
+- Per-worktree state handoff target from `python3 scripts/delivery_state.py context THE-3613` was `~/.local/state/thegn/worktrees/da4606dff15304cf47ae3818d2e220ed5bebdeb60ba8dffd5a18c771dc5b1610/pipeline/THE-3613/`. Creating it failed with `Read-only file system`; this checked-in handoff records the same details as fallback.
 - AgentMemory was not available in this session.
