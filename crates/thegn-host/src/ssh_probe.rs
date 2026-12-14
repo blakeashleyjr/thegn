@@ -528,7 +528,6 @@ mod tests {
                 first_tx.send(status).unwrap();
             });
             started_rx.recv().unwrap();
-            let (cache, launches, host) = (&cache, &launches, &host);
             scope.spawn(move || {
                 let status =
                     probe_shared_with(cache, host, Some("/srv/second"), Instant::now, |_, _| {
