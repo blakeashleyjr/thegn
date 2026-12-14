@@ -703,6 +703,58 @@ fn expired_recoverable_decision_table() {
 }
 
 #[test]
+fn cancelled_fixer_returns_row_to_queue_and_releases_its_claim() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let db = Db::open_memory().unwrap();
+    let worktree = root.join("feature").to_string_lossy().into_owned();
+    let item = registered_row(&db, &root, &worktree, "feature");
+    let cancelled = Rc::new(Cell::new(false));
+    let probe = Rc::clone(&cancelled);
+    let _scope = crate::fold_cancel::scope(move || probe.get());
+    let cfg = MergeQueueConfig {
+        conflict_handoff: ConflictHandoff::Agent,
+        agent_command: "true".into(),
+        agent_max_attempts: 1,
+        organize_folders: false,
+        ..registered_config()
+    };
+
+    let outcome = drive_queue_with(
+        &cfg,
+        &Config::default(),
+        &root,
+        &db,
+        vec![item.clone()],
+        |_| {},
+        ready_actions(
+            |_, _, _| {
+                Ok(AttemptOutcome::GateFailed {
+                    base: "base".into(),
+                    log: "fixture failure".into(),
+                })
+            },
+            |_| crate::agent_run::AgentDispatch::Run(None),
+            |_, _, _, _, _, _| {
+                cancelled.set(true);
+                crate::agent_run::AgentRunVerdict::Interrupted("cancelled".into())
+            },
+        ),
+    );
+
+    assert_eq!(db.list_merge_queue().unwrap()[0].status, "queued");
+    assert_eq!(
+        db.observe_merge_claim(&item.worktree).unwrap().unwrap().phase,
+        "unclaimed"
+    );
+    assert!(outcome.warnings.iter().any(|warning| warning.contains("cancelled")));
+}
+
+#[test]
 fn expired_claim_on_landed_or_agent_running_row_is_not_recovered() {
     for (status, result_oid) in [
         ("landed", Some("0123456789abcdef0123456789abcdef01234567")),
