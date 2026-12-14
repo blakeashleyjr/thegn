@@ -42,6 +42,25 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+### Requirement: Bulk close/delete explains skipped marks by row kind
+
+Bulk close/delete SHALL report marked workspace rows separately from dormant
+worktree rows that cannot be acted on until their workspace is open. Live
+worktree marks SHALL continue into the close/delete confirmation.
+
+#### Scenario: A marked dormant worktree is skipped beside a live worktree
+
+- **WHEN** the user marks a dormant worktree and a live worktree, then invokes
+  close/delete
+- **THEN** the live worktree enters confirmation and the status identifies a
+  dormant worktree was skipped and says to open its project first
+
+#### Scenario: Marked workspace and dormant worktree rows are distinct
+
+- **WHEN** the user marks a workspace row and a dormant worktree row, then
+  invokes close/delete
+- **THEN** the status reports the project and dormant worktree separately
+
 ### Requirement: Missing local worktree folders remain recoverable
 
 Sidebar hydration SHALL retain a local worktree registry row when its checkout
