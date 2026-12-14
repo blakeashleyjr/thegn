@@ -30,10 +30,9 @@
   and descriptions, enforce provider egress and doctor warnings, and authorize
   any registered operator approval route. These routes and adapters are absent
   from this checkout.
-- [ ] 11. THE-2878: `workers.*` catalog rows, `/v1/workers/*` routes, the
-  `thegn worker` CLI, MCP tools, the `agent run`/`agents.run` alias and Lead
-  ownership checks are in place, which wires the MCP/control envelopes from
-  task 10 and the admin-only approve route. Pipeline stages with an
-  agent-only `exec_env` do not spawn workers yet: no stage launch path reads
-  `exec_env` in this checkout. Lead worker ownership is in memory and fails
-  closed after a daemon restart.
+- [ ] 11. THE-2878: catalog rows, HTTP routes, CLI, MCP tools, aliases and
+  basic Lead ownership are implemented. Remaining work includes full gRPC
+  transport handlers, atomic metered-budget reservation, adapter-staged bundle
+  collection, pipeline-stage worker launch/wait, response schema snapshots,
+  and hermetic MCP-client lifecycle coverage. Worker ownership remains in
+  memory and fails closed after a daemon restart.

@@ -701,7 +701,10 @@ struct GitDiscoveryInput {
 
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
-    let dot_git_meta = std::fs::metadata(&dot_git).ok();
+    let dot_git_meta = match std::fs::metadata(&dot_git) {
+        Ok(metadata) => Some(metadata),
+        Err(_) => None,
+    };
     let dot_git_content = dot_git_meta
         .as_ref()
         .filter(|meta| !meta.is_dir())

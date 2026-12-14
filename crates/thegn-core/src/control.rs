@@ -586,8 +586,7 @@ pub enum Verb {
     WorkersCollect,
     /// Cancel a cloud worker (write).
     WorkersCancel,
-    /// Answer a cloud worker's pending approval request — admin only, like
-    /// `approvals.resolve`: approvals are a human act, never an agent's.
+    /// Answer a cloud worker's pending approval request (operator only).
     WorkersApprove,
 }
 
@@ -890,8 +889,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::AutomationsResume
         // b155 (6f): killing sessions is the operator's kill switch.
         | Verb::AutomationsHalt
-        // THE-2878: a worker's approval is a human act, like approvals.resolve.
-        | Verb::WorkersApprove => Scope::Admin,
+        // Operator authorization is checked at the approval boundary; this is
+        // a write capability and remains unavailable to MCP.
+        | Verb::WorkersApprove => Scope::Write,
     }
 }
 
@@ -1360,6 +1360,7 @@ mod tests {
             WorkersSend,
             WorkersInterrupt,
             WorkersCancel,
+            WorkersApprove,
         ];
         let git = [
             GitStage,
@@ -1397,7 +1398,6 @@ mod tests {
             // Restarting automations is the operator's call (THE-2197).
             AutomationsResume,
             AutomationsHalt,
-            WorkersApprove,
         ];
         for v in read {
             assert_eq!(required_scope(v), Scope::Read, "{v:?}");

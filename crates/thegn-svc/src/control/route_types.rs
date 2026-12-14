@@ -153,8 +153,8 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
     ("automations.halt", "{keep_sessions}", "{paused, killed}"),
-    // Agent-only cloud workers (THE-2878): typed in thegn_core::worker_api,
-    // not pinned in the wire snapshot.
+    // Agent-only cloud worker requests (THE-2878) are registered below;
+    // response DTOs still need schema-backed snapshot coverage.
     (
         "workers.spawn",
         "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}",

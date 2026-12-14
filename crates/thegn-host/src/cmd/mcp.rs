@@ -535,7 +535,7 @@ fn without_local_orchestration(
     token_addressed: bool,
 ) -> Vec<&'static str> {
     if token_addressed {
-        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
+        caps.retain(|id| *id != "agent.dispatch");
     }
     caps
 }
@@ -1129,13 +1129,36 @@ async fn fetch_state(
                 .as_object()
                 .cloned()
                 .ok_or("state tool arguments must be an object")?;
+            if matches!(cap, "workers.status" | "workers.transcript") {
+                let id = params
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("missing `id`")?;
+                let (method, path, body) = thegn_svc::control::routes::build_call(
+                    "workers.status",
+                    json!({ "id": id }),
+                )?;
+                let status = c
+                    .call_raw(method, &path, body)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !worker_view_matches_worktree(&status["worker"], serving_worktree) {
+                    return Err(format!("tool `{cap}` is scoped to the server's worktree"));
+                }
+            }
             if cap == "notifications.list" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
-            c.call_raw(method, &path, body)
+            let mut result = c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if cap == "workers.list"
+                && let Some(workers) = result["workers"].as_array_mut()
+            {
+                workers.retain(|worker| worker_view_matches_worktree(worker, serving_worktree));
+            }
+            Ok(result)
         }
         // A pure filesystem read of the harness session stores — answered
         // locally, no daemon required (like the worktrees.list DB fallback).
@@ -1471,6 +1494,10 @@ async fn fetch_state(
         }
         other => Err(format!("unknown state capability `{other}`")),
     }
+}
+
+fn worker_view_matches_worktree(worker: &serde_json::Value, serving_worktree: &str) -> bool {
+    worker["worktree"].as_str() == Some(serving_worktree)
 }
 
 fn sessions_for_worktree(
@@ -2863,7 +2890,7 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(local.contains(&"agent.dispatch"));
         let token = super::without_local_orchestration(write, true);
         assert!(!token.contains(&"agent.dispatch"));
-        assert!(!token.contains(&"agents.run"));
+        assert!(token.contains(&"agents.run"));
         assert!(token.contains(&"sessions.open"));
     }
 }

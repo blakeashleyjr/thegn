@@ -82,8 +82,8 @@ pub enum Action {
     Run {
         /// An `[[agents]]`/`[[tools]]` name, or a provider id (`claude`,
         /// `codex`) when no entry is named that.
-        #[arg(long)]
-        agent: String,
+        #[arg(long, required_unless_present = "env")]
+        agent: Option<String>,
         /// Pin a named backend configured on this role.
         #[arg(long)]
         backend: Option<String>,
@@ -207,7 +207,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             let env = env.unwrap_or_default();
             if let Some(refusal) = thegn_core::worker_api::agent_run_alias_refusal(
                 &env,
-                &agent,
+                agent.as_deref().unwrap_or("worker"),
                 backend.as_deref(),
                 keep_running,
             ) {
@@ -228,6 +228,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 .to_string_lossy()
                 .into_owned();
             super::worker::spawn(
+                cfg,
                 thegn_core::worker_api::WorkerSpawnRequest {
                     env,
                     worktree,
@@ -257,7 +258,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         } => super::agent_spawn::run(
             cfg,
             super::agent_spawn::RunArgs {
-                agent,
+                agent: agent.unwrap_or_default(),
                 backend,
                 worktree,
                 env,

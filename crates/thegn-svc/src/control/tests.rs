@@ -3364,7 +3364,6 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
         ("workers.interrupt", "/v1/workers/interrupt", Scope::Write),
         ("workers.collect", "/v1/workers/collect", Scope::Git),
         ("workers.cancel", "/v1/workers/cancel", Scope::Write),
-        ("workers.approve", "/v1/workers/approve", Scope::Admin),
     ];
     for (capability, path, scope) in workers {
         assert!(
@@ -3399,7 +3398,6 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
         ("/v1/workers/interrupt", Some(&read), &write),
         ("/v1/workers/cancel", Some(&read), &write),
         ("/v1/workers/collect", Some(&write), &git),
-        ("/v1/workers/approve", Some(&write), &admin),
     ] {
         if let Some(under) = under {
             assert_eq!(
@@ -3414,19 +3412,30 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
             "{path}"
         );
     }
+    assert_eq!(
+        post_json(&r, "/v1/workers/approve", &write, id.clone()).await.0,
+        StatusCode::FORBIDDEN,
+        "write scope cannot grant an approval"
+    );
+    assert_eq!(
+        post_json(&r, "/v1/workers/approve", &admin, id.clone()).await.0,
+        authorized,
+        "operator scope reaches the approval boundary"
+    );
     assert!(
         !r.api.calls().iter().any(|call| call.starts_with("workers")),
         "the fake records no worker calls: {:?}",
         r.api.calls()
     );
-    // The Lead reaches the reads and the daemon-gated verbs; collect runs
-    // host git and approve is a human act, so both are refused at the door.
+    // The Lead reaches reads and daemon-gated worker operations; approval
+    // remains an operator-only action.
     for path in [
         "/v1/workers/list",
         "/v1/workers/spawn",
         "/v1/workers/send",
         "/v1/workers/interrupt",
         "/v1/workers/cancel",
+        "/v1/workers/collect",
     ] {
         assert_eq!(
             post_json(&r, path, &lead, id.clone()).await.0,
@@ -3434,7 +3443,7 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
             "{path} for the Lead"
         );
     }
-    for path in ["/v1/workers/collect", "/v1/workers/approve"] {
+    for path in ["/v1/workers/approve"] {
         let (status, body) = post_json(&r, path, &lead, id.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
         assert!(

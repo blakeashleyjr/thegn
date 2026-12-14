@@ -586,9 +586,8 @@ pub const CATALOG: &[HostCapability] = &[
     ),
     // --- agent-only cloud workers (THE-2878) ---------------------------------
     // A worker is an agent running on a cloud provider that thegn cannot
-    // shell into. JSON in, JSON out like the Lead rows; gRPC and plugin are
-    // queued, not claimed, so there are no gap rows. Approving a worker's
-    // pending request is a human act: admin scope, operator doors only.
+    // shell into. gRPC projection is not implemented in this branch; the
+    // supported surfaces remain HTTP, CLI and MCP. Approval is operator-only.
     cap(
         "workers.spawn",
         Verb::WorkersSpawn,

@@ -328,7 +328,7 @@ pub struct WorkerCollectReply {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerArtifactView {
-    pub name: String,
+    pub name: UntrustedEnvelope,
     pub media_type: String,
     pub uri: String,
 }

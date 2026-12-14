@@ -139,19 +139,40 @@ pub enum Action {
     },
 }
 
-fn call_daemon(path: &'static str, body: Value) -> Result<Value> {
+fn call_daemon(cfg: &Config, path: &'static str, body: Value) -> Result<Value> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        crate::automation_executor::client()
+        super::session::connect(cfg)
             .await?
             .call_raw("POST", path, Some(body))
             .await
     })
 }
 
-pub fn run(_cfg: &Config, action: Action) -> Result<()> {
+fn call_daemon_bounded(
+    cfg: &Config,
+    path: &'static str,
+    body: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        tokio::time::timeout(timeout, async {
+            super::session::connect(cfg)
+                .await?
+                .call_raw("POST", path, Some(body))
+                .await
+        })
+        .await
+        .context("worker status request exceeded --timeout")?
+    })
+}
+
+pub fn run(cfg: &Config, action: Action) -> Result<()> {
     match action {
         Action::Spawn {
             env,
@@ -187,10 +208,10 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
                 budget_usd,
                 issue_id: issue,
             };
-            spawn(request, wait.then(|| Duration::from_secs(timeout)), json)
+            spawn(cfg, request, wait.then(|| Duration::from_secs(timeout)), json)
         }
         Action::List { env, active, json } => {
-            let reply = call_daemon("/v1/workers/list", json!({ "env": env, "active": active }))?;
+            let reply = call_daemon(cfg, "/v1/workers/list", json!({ "env": env, "active": active }))?;
             if json {
                 return crate::cmd::emit_json(&reply);
             }
@@ -204,7 +225,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             Ok(())
         }
         Action::Status { id, json } => {
-            let reply = call_daemon("/v1/workers/status", json!({ "id": id }))?;
+            let reply = call_daemon(cfg, "/v1/workers/status", json!({ "id": id }))?;
             if json {
                 return crate::cmd::emit_json(&reply);
             }
@@ -217,7 +238,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             limit,
             json,
         } => {
-            let reply = call_daemon(
+            let reply = call_daemon(cfg,
                 "/v1/workers/transcript",
                 json!({ "id": id, "after_seq": after, "limit": limit }),
             )?;
@@ -233,29 +254,29 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
                 outln!(
                     "{:>6}  {:<18}  {}",
                     event["seq"],
-                    event["kind"].as_str().unwrap_or_default(),
-                    body
+                    terminal_safe(event["kind"].as_str().unwrap_or_default()),
+                    terminal_safe(body)
                 );
             }
             Ok(())
         }
-        Action::Send { id, message, json } => simple(
+        Action::Send { id, message, json } => simple(cfg,
             "/v1/workers/send",
             json!({ "id": id, "message": message }),
             json,
             "sent",
         ),
-        Action::Interrupt { id, json } => simple(
+        Action::Interrupt { id, json } => simple(cfg,
             "/v1/workers/interrupt",
             json!({ "id": id }),
             json,
             "interrupted",
         ),
         Action::Cancel { id, json } => {
-            simple("/v1/workers/cancel", json!({ "id": id }), json, "cancelled")
+            simple(cfg, "/v1/workers/cancel", json!({ "id": id }), json, "cancelled")
         }
         Action::Collect { id, json } => {
-            let reply = call_daemon("/v1/workers/collect", json!({ "id": id }))?;
+            let reply = call_daemon(cfg, "/v1/workers/collect", json!({ "id": id }))?;
             if json {
                 return crate::cmd::emit_json(&reply);
             }
@@ -274,7 +295,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             request,
             deny,
             json,
-        } => simple(
+        } => simple(cfg,
             "/v1/workers/approve",
             json!({ "id": id, "request_id": request, "allow": !deny }),
             json,
@@ -293,9 +314,9 @@ fn absolute(path: &str) -> Result<String> {
     Ok(absolute.display().to_string())
 }
 
-fn simple(path: &'static str, body: Value, json: bool, verb: &str) -> Result<()> {
+fn simple(cfg: &Config, path: &'static str, body: Value, json: bool, verb: &str) -> Result<()> {
     let id = body["id"].as_str().unwrap_or_default().to_string();
-    let reply = call_daemon(path, body)?;
+    let reply = call_daemon(cfg, path, body)?;
     if json {
         return crate::cmd::emit_json(&reply);
     }
@@ -305,10 +326,10 @@ fn simple(path: &'static str, body: Value, json: bool, verb: &str) -> Result<()>
 
 /// Spawn through the daemon, optionally waiting for a terminal state. Shared
 /// with `thegn agent run --env <agent-only env>`.
-pub(crate) fn spawn(request: WorkerSpawnRequest, wait: Option<Duration>, json: bool) -> Result<()> {
+pub(crate) fn spawn(cfg: &Config, request: WorkerSpawnRequest, wait: Option<Duration>, json: bool) -> Result<()> {
     request.validate().map_err(anyhow::Error::msg)?;
     let body = serde_json::to_value(&request)?;
-    let reply = call_daemon("/v1/workers/spawn", body)?;
+    let reply = call_daemon(cfg, "/v1/workers/spawn", body)?;
     let id = reply["worker"]["id"]
         .as_str()
         .unwrap_or_default()
@@ -320,9 +341,32 @@ pub(crate) fn spawn(request: WorkerSpawnRequest, wait: Option<Duration>, json: b
         outln!("spawned worker {id}");
         return Ok(());
     };
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("--timeout is too large")?;
     loop {
-        let status = call_daemon("/v1/workers/status", json!({ "id": id }))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if !json {
+                outln!("worker {id} still running after --timeout; it keeps running");
+            }
+            std::process::exit(2);
+        }
+        let status = match call_daemon_bounded(
+            cfg,
+            "/v1/workers/status",
+            json!({ "id": id }),
+            remaining,
+        ) {
+            Ok(status) => status,
+            Err(error) if error.to_string().contains("--timeout") => {
+                if !json {
+                    outln!("worker {id} still running after --timeout; it keeps running");
+                }
+                std::process::exit(2);
+            }
+            Err(error) => return Err(error),
+        };
         let worker = &status["worker"];
         if worker["terminal"].as_bool() == Some(true) {
             if json {
@@ -343,33 +387,45 @@ pub(crate) fn spawn(request: WorkerSpawnRequest, wait: Option<Duration>, json: b
             }
             std::process::exit(2);
         }
-        std::thread::sleep(WAIT_POLL);
+        std::thread::sleep(WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
 fn print_worker_line(worker: &Value) {
     outln!(
         "{}  {:<10}  {:<12}  ${:.2}  {}",
-        worker["id"].as_str().unwrap_or_default(),
-        worker["state"].as_str().unwrap_or_default(),
-        worker["env"].as_str().unwrap_or_default(),
+        terminal_safe(worker["id"].as_str().unwrap_or_default()),
+        terminal_safe(worker["state"].as_str().unwrap_or_default()),
+        terminal_safe(worker["env"].as_str().unwrap_or_default()),
         worker["cost_usd"].as_f64().unwrap_or_default(),
-        worker["worktree"].as_str().unwrap_or_default(),
+        terminal_safe(worker["worktree"].as_str().unwrap_or_default()),
     );
 }
 
 fn print_worker(worker: &Value) {
     print_worker_line(worker);
     if let Some(note) = worker["note"]["text"].as_str() {
-        outln!("note (untrusted):\n{note}");
+        outln!("note (untrusted):\n{}", terminal_safe(note));
     }
     for approval in worker["approvals"].as_array().cloned().unwrap_or_default() {
         outln!(
             "approval {} pending (untrusted summary):\n{}",
-            approval["request_id"].as_str().unwrap_or_default(),
-            approval["summary"]["text"].as_str().unwrap_or_default()
+            terminal_safe(approval["request_id"].as_str().unwrap_or_default()),
+            terminal_safe(approval["summary"]["text"].as_str().unwrap_or_default())
         );
     }
+}
+
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() {
+                format!("\\u{{{:x}}}", ch as u32)
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -472,5 +528,11 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(&argv).is_ok(), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn human_output_escapes_terminal_controls_from_provider_text() {
+        let hostile = "line\u{1b}[2J\u{7}done";
+        assert_eq!(terminal_safe(hostile), "line\\u{1b}[2J\\u{7}done");
     }
 }

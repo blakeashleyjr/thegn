@@ -40,6 +40,9 @@ fn config(allow_metered: bool) -> thegn_core::config::Config {
         ..Default::default()
     };
     cfg.workers.allow_metered = allow_metered;
+    if allow_metered {
+        cfg.workers.metered_daily_usd = 100.0;
+    }
     cfg
 }
 
@@ -50,6 +53,10 @@ struct Rig {
 }
 
 fn rig_with(provider: FakeWorkerProvider, allow_metered: bool) -> Rig {
+    rig_with_config(provider, config(allow_metered))
+}
+
+fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Config) -> Rig {
     let profile = tempfile::Builder::new()
         .prefix("daemon-workers-")
         .tempdir()
@@ -78,7 +85,7 @@ fn rig_with(provider: FakeWorkerProvider, allow_metered: bool) -> Rig {
         idle_tx,
         shutdown: tokio_util::sync::CancellationToken::new(),
         seatbelt_log: crate::daemon::seatbelt_log::SeatbeltLogSupervisor::inactive(),
-        config: Arc::new(config(allow_metered)),
+        config: Arc::new(config),
         profile_root: profile.path().to_path_buf(),
         endpoint: "/tmp/test.sock".into(),
         workers: Default::default(),
@@ -322,17 +329,54 @@ async fn spawn_refuses_non_agent_only_envs_bad_bodies_and_unknown_workers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn metered_billing_needs_allow_metered() {
+async fn provider_billing_overrides_and_daily_ceiling_are_enforced() {
     let wt = worktree();
     let mut body = spawn_body(wt.path());
-    body["billing"] = json!("metered");
-    let refused = rig();
+    body["billing"] = json!("included");
+    let refused = rig_with(FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered), false);
     let err = call(&refused, Verb::WorkersSpawn, body.clone())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("allow_metered"), "{err}");
-    let allowed = rig_with(FakeWorkerProvider::new(), true);
-    call(&allowed, Verb::WorkersSpawn, body).await.unwrap();
+    assert!(err.to_string().contains("determined by the admitted provider"), "{err}");
+    body.as_object_mut().unwrap().remove("billing");
+    let no_billing = call(&refused, Verb::WorkersSpawn, body.clone())
+        .await
+        .unwrap_err();
+    assert!(no_billing.to_string().contains("allow_metered"), "{no_billing}");
+    let allowed = rig_with(FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered), true);
+    body["billing"] = json!("included");
+    let mismatch = call(&allowed, Verb::WorkersSpawn, body.clone()).await.unwrap_err();
+    assert!(mismatch.to_string().contains("determined by the admitted provider"), "{mismatch}");
+    body.as_object_mut().unwrap().remove("billing");
+    call(&allowed, Verb::WorkersSpawn, body.clone()).await.unwrap();
+
+    let mut zero = config(true);
+    zero.workers.metered_daily_usd = 0.0;
+    let zero = rig_with_config(
+        FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered),
+        zero,
+    );
+    let err = call(&zero, Verb::WorkersSpawn, body.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("metered_daily_usd is zero"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_worker_spawns_reserve_the_last_active_slot() {
+    let wt = worktree();
+    let mut cfg = config(false);
+    cfg.workers.max_active = 1;
+    let rig = rig_with_config(FakeWorkerProvider::new(), cfg);
+    let (first, second) = tokio::join!(
+        call(&rig, Verb::WorkersSpawn, spawn_body(wt.path())),
+        call(&rig, Verb::WorkersSpawn, spawn_body(wt.path())),
+    );
+    let successes = [first.is_ok(), second.is_ok()]
+        .into_iter()
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(successes, 1);
+    let refusal = first.err().or_else(|| second.err()).expect("one spawn refused");
+    assert!(matches!(refusal, ControlError::ResourceExhausted(_)), "{refusal}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

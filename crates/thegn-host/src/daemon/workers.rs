@@ -43,6 +43,9 @@ pub(crate) struct WorkerRegistry {
     reads: RwLock<Option<WorkerLedger>>,
     /// Worker id → the pairing label of the Lead that spawned it.
     owners: Mutex<HashMap<String, String>>,
+    /// Serialize admission through the durable ledger intent so concurrent
+    /// spawns cannot both consume the last active slot.
+    admission: tokio::sync::Mutex<()>,
 }
 
 impl WorkerRegistry {
@@ -164,7 +167,23 @@ impl DaemonService {
                         "`request_id` must not be empty".into(),
                     ));
                 }
+                if caller.is_some() {
+                    return Err(ControlError::FailedPrecondition(
+                        "worker approvals require an operator caller".into(),
+                    ));
+                }
                 let (_, runtime) = self.worker_target(verb, &req.id, caller.as_ref()).await?;
+                let open = self
+                    .worker_ledger()
+                    .await?
+                    .open_approvals(&req.id)
+                    .await
+                    .map_err(ledger_error)?;
+                if !open.iter().any(|(request_id, _)| request_id == &req.request_id) {
+                    return Err(ControlError::NotFound(format!(
+                        "open approval {} for worker {}", req.request_id, req.id
+                    )));
+                }
                 runtime
                     .approve(&req.id, &req.request_id, req.allow)
                     .await
@@ -242,6 +261,7 @@ impl DaemonService {
         req: WorkerSpawnRequest,
         caller: Option<LeadCaller>,
     ) -> ControlResult<Value> {
+        let _admission = self.workers.admission.lock().await;
         req.validate().map_err(ControlError::InvalidArgument)?;
         let env = req.env.trim().to_string();
         let env_config = self.config.env.get(&env).ok_or_else(|| {
@@ -279,15 +299,25 @@ impl DaemonService {
             }
         }
         let workers_cfg = &self.config.workers;
-        let billing = match req.billing.as_deref() {
-            Some(raw) => parse_billing(raw).ok_or_else(|| {
+        let billing = runtime.provider().billing_class();
+        if let Some(requested) = req.billing.as_deref() {
+            let requested = parse_billing(requested).ok_or_else(|| {
                 ControlError::InvalidArgument("`billing` must be included or metered".into())
-            })?,
-            None => runtime.provider().billing_class(),
-        };
+            })?;
+            if requested != billing {
+                return Err(ControlError::FailedPrecondition(
+                    "billing is determined by the admitted provider".into(),
+                ));
+            }
+        }
         if billing == BillingClass::Metered && !workers_cfg.allow_metered {
             return Err(ControlError::FailedPrecondition(
                 "metered workers are disabled; set [workers] allow_metered = true".into(),
+            ));
+        }
+        if billing == BillingClass::Metered && workers_cfg.metered_daily_usd <= 0.0 {
+            return Err(ControlError::ResourceExhausted(
+                "workers.metered_daily_usd is zero; metered workers are disabled".into(),
             ));
         }
         let live = self
@@ -302,6 +332,21 @@ impl DaemonService {
                 "{live} workers are active; [workers] max_active is {}",
                 workers_cfg.max_active
             )));
+        }
+        if billing == BillingClass::Metered {
+            let rows = self.worker_ledger().await?.list(None).await.map_err(ledger_error)?;
+            let now = thegn_core::util::now_ms();
+            let day_start = now.div_euclid(86_400_000) * 86_400_000;
+            let spent_today: f64 = rows
+                .iter()
+                .filter(|row| row.created_ms >= day_start)
+                .map(|row| row.cost_usd)
+                .sum();
+            if spent_today >= workers_cfg.metered_daily_usd {
+                return Err(ControlError::ResourceExhausted(
+                    "workers.metered_daily_usd daily ceiling has been reached".into(),
+                ));
+            }
         }
         let global = WorkerDefaults {
             model: Some(workers_cfg.default_model.trim().to_string()).filter(|m| !m.is_empty()),
@@ -377,13 +422,34 @@ impl DaemonService {
 
     async fn workers_collect(&self, id: &str, caller: Option<&LeadCaller>) -> ControlResult<Value> {
         let (row, runtime) = self.worker_target(Verb::WorkersCollect, id, caller).await?;
+        if let Some(caller) = caller {
+            self.refuse_while_paused().await?;
+            let target = row.worktree.clone();
+            let registered = self
+                .with_db(move |db| {
+                    use thegn_core::store::WorkspaceStore;
+                    Ok(db.worktrees()?.iter().any(|worktree| worktree.worktree == target))
+                })
+                .await?;
+            if !registered {
+                return Err(super::service::lead_refusal_for(
+                    Verb::WorkersCollect,
+                    caller,
+                    &row.worktree,
+                    &ConfineRefusal::UnregisteredWorktree(row.worktree.clone()),
+                ));
+            }
+        }
         let result = runtime.collect(id).await.map_err(op_error)?;
         let worktree = row.worktree.clone();
         let bundle = result.bundle.clone();
         let (landed, landed_note) = match bundle {
             None => (false, Some("the provider returned no bundle".to_string())),
             Some(bundle) => {
-                tokio::task::spawn_blocking(move || land_bundle(Path::new(&worktree), &bundle))
+                let worker_id = row.id.clone();
+                tokio::task::spawn_blocking(move || {
+                    land_bundle(Path::new(&worktree), &bundle, &worker_id)
+                })
                     .await
                     .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
             }
@@ -394,7 +460,7 @@ impl DaemonService {
                 .artifacts
                 .into_iter()
                 .map(|a| WorkerArtifactView {
-                    name: a.name,
+                    name: thegn_core::worker_untrusted::untrusted_envelope(&a.name),
                     media_type: a.media_type,
                     uri: a.uri,
                 })
@@ -433,27 +499,81 @@ fn worktree_head(dir: &Path) -> Result<String, String> {
     clippy::disallowed_methods,
     reason = "only called on spawn_blocking from workers_collect"
 )]
-fn land_bundle(worktree: &Path, bundle: &str) -> (bool, Option<String>) {
+fn land_bundle(worktree: &Path, bundle: &str, worker_id: &str) -> (bool, Option<String>) {
     let path = Path::new(bundle.strip_prefix("file://").unwrap_or(bundle));
-    if !path.is_absolute() || !path.is_file() {
+    let file_type = std::fs::symlink_metadata(path).map(|metadata| metadata.file_type());
+    if !path.is_absolute() || !file_type.is_ok_and(|kind| kind.is_file()) {
         return (
             false,
-            Some("the bundle is not a local file; fetch it from the provider".into()),
+            Some("the bundle is not a regular local file; fetch it from the provider".into()),
         );
     }
-    let fetch = thegn_core::util::git_cmd(worktree)
+    let fenced_git = || {
+        let mut command = thegn_core::util::git_cmd(worktree);
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.hooksPath=/dev/null"]);
+        command
+    };
+    let verified = fenced_git()
+        .args(["bundle", "verify"])
+        .arg(path)
+        .output();
+    if !verified.is_ok_and(|out| out.status.success()) {
+        return (false, Some("git bundle verification failed".into()));
+    }
+    let heads = fenced_git().args(["bundle", "list-heads"]).arg(path).output();
+    let advertised = match heads {
+        Ok(out) if out.status.success() => {
+            let mut parts = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string);
+            match (parts.next(), parts.next()) {
+                (Some(sha), Some(reference))
+                    if matches!(sha.len(), 40 | 64)
+                        && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    Some((sha, reference))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((commit, source_ref)) = advertised else {
+        return (false, Some("git bundle did not advertise a commit".into()));
+    };
+    let import_ref = format!("refs/thegn/worker-import/{worker_id}");
+    let fetch = fenced_git()
         .arg("fetch")
         .arg("--no-tags")
         .arg(path)
-        .arg("HEAD")
+        .arg(format!("{source_ref}:{import_ref}"))
         .output();
     match fetch {
         Ok(out) if out.status.success() => {}
         Ok(_) | Err(_) => return (false, Some("git fetch from the bundle failed".into())),
     }
-    let merge = thegn_core::util::git_cmd(worktree)
-        .args(["merge", "--ff-only", "FETCH_HEAD"])
+    let imported = fenced_git()
+        .args(["rev-parse", "--verify", &import_ref])
         .output();
+    if !imported.is_ok_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == commit
+    }) {
+        return (false, Some("imported bundle commit did not match its advertised tip".into()));
+    }
+    let merge = fenced_git()
+        .args(["merge", "--ff-only", &import_ref])
+        .output();
+    if let Ok(cleanup) = fenced_git()
+        .args(["update-ref", "-d", &import_ref])
+        .output()
+        && !cleanup.status.success()
+    {
+        tracing::debug!("could not remove temporary worker import ref");
+    }
     match merge {
         Ok(out) if out.status.success() => (true, None),
         _ => (

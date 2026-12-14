@@ -76,7 +76,7 @@ run summaries for the selected repository (the current repository by default).
 with `--tokens`, host-wide token totals from local transcripts.
 
 `thegn worker spawn --env <agent-only-env> (--prompt <text>|--prompt-file <path>)
-[--worktree <path>] [--billing subscription|metered] [--model <m>] [--effort <e>]
+[--worktree <path>] [--billing included|metered] [--model <m>] [--effort <e>]
 [--budget-usd <usd>] [--issue <id>] [--wait [--timeout <secs>]] [--json]` starts
 a cloud worker: an agent running on a cloud provider that thegn cannot shell
 into. `thegn worker list [--env <env>] [--active]`, `status <id>`,

@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
-use thegn_core::control::{RouteToHostTokenBinding, Verb};
+use thegn_core::control::{RouteToHostTokenBinding, Scope, Verb};
 use thegn_core::lead_confine::RequestShape;
 
 use super::http::{ControlState, RequestAuth, authed_shaped, bad_request};
@@ -43,6 +43,9 @@ async fn worker_post(
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
+    if verb == Verb::WorkersApprove && !ctx.scopes.allows(Scope::Admin) {
+        return ControlError::NoScope { need: Scope::Admin }.into_response();
+    }
     if RouteToHostTokenBinding::parse_label(&ctx.label).is_some() {
         return ControlError::FailedPrecondition("confined token".into()).into_response();
     }

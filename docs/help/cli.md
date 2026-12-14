@@ -963,7 +963,7 @@ thegn worker cancel <id>
 thegn worker approve <id> --request <request-id> [--deny]
 ```
 
-`spawn` also takes `--prompt-file`, `--billing subscription|metered`,
+`spawn` also takes `--prompt-file`, `--billing included|metered`,
 `--model`, `--effort`, `--budget-usd` and `--issue`. Metered billing needs
 `[workers] allow_metered = true`. `--wait` polls until the worker finishes
 (default limit 3600 seconds, changed with `--timeout`). Every verb takes

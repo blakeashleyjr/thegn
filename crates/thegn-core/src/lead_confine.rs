@@ -203,8 +203,9 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::WorkersSpawn | Verb::WorkersSend | Verb::WorkersInterrupt | Verb::WorkersCancel => {
             Rule::AllowIf
         }
-        // Collecting runs git on the host to land the worker's commits.
-        Verb::WorkersCollect => Rule::Refuse(NO_HOST_GIT),
+        // Collection is constrained to an owned worker and registered target
+        // worktree by the daemon; this does not grant general host Git.
+        Verb::WorkersCollect => Rule::AllowIf,
         // b155 (6a, 6f).
         Verb::ApprovalsRedeem => Rule::Refuse(NO_REDEEM),
         Verb::AutomationsHalt => Rule::Refuse(NO_HALT),
@@ -793,7 +794,7 @@ mod tests {
         (Verb::WorkersTranscript, Allow),
         (Verb::WorkersSend, AllowIf),
         (Verb::WorkersInterrupt, AllowIf),
-        (Verb::WorkersCollect, Refuse),
+        (Verb::WorkersCollect, AllowIf),
         (Verb::WorkersCancel, AllowIf),
         (Verb::WorkersApprove, Refuse),
     ];
