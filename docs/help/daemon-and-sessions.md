@@ -200,7 +200,9 @@ owner-only handoff file, `--tab` adopts it in a new tab, and
 `--fork-worktree` creates a separate worktree before launching (it cannot be
 combined with `--worktree`). `--cwd` must be an absolute path. Exited sessions
 must be reopened with `session open`; native agent conversations can also be
-forked by supplying their recorded harness id.
+forked by supplying their recorded harness id. If a UI fork cannot reach the
+daemon or the daemon refuses it, the compositor shows the failure in an alert
+toast.
 
 ## Moving a session to another profile
 

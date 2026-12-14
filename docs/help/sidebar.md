@@ -108,6 +108,8 @@ easy to identify. Remote worktrees are not judged by a local path check.
 - `f` — move to a folder (or create one)
 - `r` / `F2` — rename
 - `p` — pin to top
+- Delete a folder from its row menu; a folder still being created must finish
+  its first save before it can be deleted.
 - `u` — mark unread: turn a hollow (seen) dot back to its filled amber/red
   state until you focus the tab again. Acts on every marked row, else the
   cursor row (on a batch row, every member of the batch); a row with no dot

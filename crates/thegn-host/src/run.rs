@@ -30432,6 +30432,7 @@ async fn event_loop<T: Terminal>(
                                     &panes,
                                     focused,
                                     &current_config,
+                                    &refresh_tx,
                                     &waker,
                                 );
                             }

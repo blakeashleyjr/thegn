@@ -4,14 +4,22 @@
 //! request. The daemon writes the normal adopt intent, so placement returns
 //! through the existing intent drain and never blocks the render loop.
 
+use crate::hydrate::RefreshKind;
 use crate::panes::Panes;
 use termwiz::terminal::TerminalWaker;
 use thegn_core::config::Config;
 use thegn_svc::control::ForkSpec;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// Request a sibling fork for the focused pane. Returns the immediate status
 /// to show in the compositor.
-pub(crate) fn request(panes: &Panes, focused: u32, cfg: &Config, waker: &TerminalWaker) -> String {
+pub(crate) fn request(
+    panes: &Panes,
+    focused: u32,
+    cfg: &Config,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) -> String {
     let Some(pane) = panes.table.get(&focused) else {
         return "Fork: focused pane is not a live session".into();
     };
@@ -24,6 +32,7 @@ pub(crate) fn request(panes: &Panes, focused: u32, cfg: &Config, waker: &Termina
     let session = provider.session;
     let daemon = cfg.daemon.clone();
     let wake = waker.clone();
+    let refresh_tx = refresh_tx.clone();
     let shown = session.clone();
     let log_source = shown.clone();
     tokio::spawn(async move {
@@ -52,19 +61,49 @@ pub(crate) fn request(panes: &Panes, focused: u32, cfg: &Config, waker: &Termina
                 child = %info.id,
                 "UI session fork requested"
             ),
-            Err(error) => tracing::warn!(
-                target: "thegn::daemon",
-                source = %log_source,
-                "UI session fork failed: {error}"
-            ),
+            Err(error) => report_failure(&refresh_tx, &log_source, &error),
         }
         let _ = wake.wake(); // best-effort: wake the compositor for the next status refresh
     });
     format!("Forking daemon session {shown}…")
 }
 
+fn report_failure(refresh_tx: &UnboundedSender<RefreshKind>, source: &str, error: &anyhow::Error) {
+    tracing::warn!(
+        target: "thegn::daemon",
+        source = %source,
+        "UI session fork failed: {error}"
+    );
+    if let Err(send_error) = refresh_tx.send(RefreshKind::Toast {
+        message: format!("Session fork failed: {error}"),
+        priority: thegn_core::notification::Priority::Alert,
+    }) {
+        tracing::debug!(
+            target: "thegn::daemon",
+            error = %send_error,
+            "UI session fork failure toast receiver is gone"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::report_failure;
+
+    #[test]
+    fn failed_fork_is_shown_as_an_alert_toast() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        report_failure(&tx, "session-1", &anyhow::anyhow!("daemon refused fork"));
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast {
+                message,
+                priority: thegn_core::notification::Priority::Alert,
+            }) if message.contains("daemon refused fork")
+        ));
+    }
+
     #[test]
     fn action_is_named_for_help_and_palette() {
         assert_eq!(

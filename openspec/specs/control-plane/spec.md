@@ -1081,6 +1081,11 @@ dropping one.
 - **THEN** the forked session is grafted as a sibling split beside the source
   pane
 
+#### Scenario: A failed UI fork is reported
+
+- **WHEN** a UI fork request cannot reach the daemon or the daemon refuses it
+- **THEN** the compositor shows an alert toast with the failure reason
+
 #### Scenario: Fork into a fresh worktree
 
 - **WHEN** the user forks with worktree fork from a session whose cwd is
