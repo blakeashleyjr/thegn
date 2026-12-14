@@ -813,6 +813,7 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
                 .map(unquote_git_path)
                 .or_else(|| rest.rsplit_once(" b/").map(|(_, path)| path.to_string()))
                 .unwrap_or_else(|| rest.to_string());
+            let path = visible_terminal_path(&path);
             current = Some((path, 0, 0));
         } else if let Some((_, added, deleted)) = current.as_mut() {
             if line.starts_with('+') && !line.starts_with("+++") {
@@ -866,14 +867,14 @@ fn unquote_git_path(path: &str) -> String {
             b'\\' => b'\\',
             b'"' => b'"',
             digit @ b'0'..=b'7' => {
-                let mut value = digit - b'0';
+                let mut value = u16::from(digit - b'0');
                 let mut count = 1;
                 while count < 3 && i + 1 < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1]) {
                     i += 1;
-                    value = value * 8 + (bytes[i] - b'0');
+                    value = value * 8 + u16::from(bytes[i] - b'0');
                     count += 1;
                 }
-                value
+                u8::try_from(value).unwrap_or(b'?')
             }
             other => other,
         };
@@ -881,6 +882,11 @@ fn unquote_git_path(path: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Escape terminal-sensitive characters before a path reaches the chrome sanitizer.
+fn visible_terminal_path(path: &str) -> String {
+    path.chars().flat_map(|ch| ch.escape_default()).collect()
 }
 
 /// Half-width commit view: full-width single-line history followed by the
@@ -1058,6 +1064,9 @@ fn branches_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow
 /// (`stash show -p -u`, fetched off-loop by the demand check; a spinner
 /// while the read is out).
 fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
+    if avail == 0 {
+        return Vec::new();
+    }
     let ix = list_indices(ui, data, GitView::Stash);
     let cur = ui
         .git
@@ -1093,8 +1102,10 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
             let body = avail.saturating_sub(out.len());
             out.extend(diff_text_rows(text, ui.scroll, body));
         }
-        None => out.push(spinner(ui.docs.tick, "stash diff")),
+        None if out.len() < avail => out.push(spinner(ui.docs.tick, "stash diff")),
+        None => {}
     }
+    out.truncate(avail);
     out
 }
 
@@ -2232,6 +2243,10 @@ mod tests {
             "--- \"a/src/caf\\303\\251 file.rs\"\n",
             "+++ \"b/src/caf\\303\\251 file.rs\"\n",
             "@@ -1 +1 @@\n-old\n+new\n",
+            "diff --git \"a/src/with\\ttab.rs\" \"b/src/with\\ttab.rs\"\n",
+            "--- \"a/src/with\\ttab.rs\"\n",
+            "+++ \"b/src/with\\ttab.rs\"\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
         );
 
         let rendered = commit_stat_rows(patch, 4)
@@ -2240,6 +2255,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("src/café file.rs"), "{rendered}");
+        assert!(rendered.contains(r"src/with\ttab.rs"), "{rendered}");
         assert!(
             !rendered.contains("\"a/"),
             "the diff pair is not shown as a path: {rendered}"
@@ -2258,6 +2274,13 @@ mod tests {
         let rows = stash_region(&m.panel, &ui, 3);
         assert_eq!(rows.len(), 3, "the three header rows consume the full budget");
         assert!(!rows.iter().any(|row| text_of(&row.line).contains("diff --git")));
+
+        let loaded_rows = stash_region(&m.panel, &ui, 2);
+        assert_eq!(loaded_rows.len(), 2, "loaded stash header respects a short budget");
+
+        ui.git.stash_diff = None;
+        let pending_rows = stash_region(&m.panel, &ui, 3);
+        assert_eq!(pending_rows.len(), 3, "pending stash does not append a fourth row");
     }
 
     #[test]
