@@ -113,7 +113,7 @@ pub struct TerminalWizard {
 /// The connection string for a registered host, or `None` when its reach has no
 /// interactive pane transport (iroh/cloud — they provision but don't back a
 /// terminal). Terminals always speak plain `ssh` (universally available and the
-/// pane parser understands `ssh [-p N] target`); the host's `transport`
+/// pane parser understands ssh arguments); the host's `transport`
 /// preference governs long-lived sandbox panes, not a quick shell.
 fn host_connection(name: &str, hc: &HostConfig) -> Option<String> {
     match hc.reach {
@@ -124,6 +124,23 @@ fn host_connection(name: &str, hc: &HostConfig) -> Option<String> {
             let mut conn = String::from("ssh ");
             if hc.ssh.port != 0 && hc.ssh.port != 22 {
                 write!(conn, "-p {} ", hc.ssh.port).expect("writing to String cannot fail");
+            }
+            for (flag, value) in [
+                ("-J", hc.ssh.jump_host.trim()),
+                ("-i", hc.ssh.identity.trim()),
+                ("-F", hc.ssh.ssh_config.trim()),
+            ] {
+                if !value.is_empty() {
+                    write!(conn, "{flag} {value} ").expect("writing to String cannot fail");
+                }
+            }
+            if hc.ssh.forward_agent {
+                conn.push_str("-A ");
+            }
+            for arg in &hc.ssh.extra_args {
+                if !arg.is_empty() {
+                    write!(conn, "{arg} ").expect("writing to String cannot fail");
+                }
             }
             conn.push_str(target);
             Some(conn)
@@ -223,7 +240,7 @@ impl TerminalWizard {
 
     /// The host slug used as name context, or `None` for a local shell. For a
     /// registered host it is the host key; for a manual remote it is the
-    /// sanitized ssh target (last whitespace-separated token).
+    /// sanitized ssh target (the first positional argument after ssh options).
     fn host_token(&self) -> Option<String> {
         let hc = self.selected_host();
         if hc.manual {
@@ -231,14 +248,10 @@ impl TerminalWizard {
             if conn.is_empty() {
                 return None; // manual local shell
             }
-            // Strip a leading ssh/mosh verb (+ any flags), then sanitize the
-            // target into a slug (the target is the last token).
-            let rest = conn
-                .strip_prefix("ssh ")
-                .or_else(|| conn.strip_prefix("mosh "))
-                .unwrap_or(conn)
-                .trim();
-            let target = rest.split_whitespace().last().unwrap_or(rest);
+            let target = connection_target(conn).unwrap_or("");
+            if target.is_empty() {
+                return None;
+            }
             return Some(target.replace([' ', '@', ':', '/'], "-"));
         }
         if hc.connection.trim().is_empty() {
@@ -610,6 +623,35 @@ impl TerminalWizard {
     }
 }
 
+/// Find the first target in a manually entered ssh/mosh command. Values for
+/// options that take arguments are skipped, while `--` ends option parsing.
+fn connection_target(connection: &str) -> Option<&str> {
+    let mut words = connection.split_whitespace();
+    let command = words.next()?;
+    let mut words = match command {
+        "ssh" | "mosh" => words,
+        _ => connection.split_whitespace(),
+    };
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return words.next();
+        }
+        if !word.starts_with('-') || word == "-" {
+            return Some(word);
+        }
+        if matches!(
+            word,
+            "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L"
+                | "-l" | "-m" | "-O" | "-o" | "-p" | "-Q" | "-R" | "-S" | "-W"
+                | "-w" | "--ssh" | "--port"
+        ) {
+            // A missing value means there is no target to use as name context.
+            words.next()?;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,6 +826,28 @@ mod tests {
     }
 
     #[test]
+    fn manual_connection_name_uses_target_before_remote_command() {
+        let mut w = wiz();
+        w.host_sel = w.host_rows.len() - 1;
+        w.connection = "ssh -p 2222 -i key -J bastion user@box -t tmux attach".into();
+
+        assert_eq!(w.host_token().as_deref(), Some("user-box"));
+        assert_eq!(
+            w.resolved_name(),
+            format!("user-box/{}", w.generated_slug)
+        );
+    }
+
+    #[test]
+    fn manual_connection_name_stops_after_option_terminator_target() {
+        let mut w = wiz();
+        w.host_sel = w.host_rows.len() - 1;
+        w.connection = "ssh -p 2222 -- user@box tmux attach".into();
+
+        assert_eq!(w.host_token().as_deref(), Some("user-box"));
+    }
+
+    #[test]
     fn registered_ssh_host_resolves_connection_and_port() {
         let mut w = TerminalWizard::new(&cfg_with_hosts(), &[]);
         // Cycle: [local, build-box, ported, manual…] — iroh `pi` excluded.
@@ -811,6 +875,56 @@ mod tests {
             Outcome::Submit(c) => assert_eq!(c.connection, "ssh -p 2222 me@far"),
             _ => panic!("expected submit"),
         }
+    }
+
+    #[test]
+    fn registered_ssh_host_preserves_connection_options() {
+        let mut cfg = Config::default();
+        cfg.host.insert(
+            "behind-bastion".into(),
+            HostConfig {
+                reach: HostReach::Ssh,
+                ssh: thegn_core::config::EnvSshConfig {
+                    host: "dev@builder".into(),
+                    port: 2222,
+                    jump_host: "bastion".into(),
+                    identity: "/keys/build".into(),
+                    ssh_config: "/configs/build".into(),
+                    forward_agent: true,
+                    extra_args: vec!["-o".into(), "IdentitiesOnly=yes".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut w = TerminalWizard::new(&cfg, &[]);
+        w.host_sel = 1;
+
+        let expected = "ssh -p 2222 -J bastion -i /keys/build -F /configs/build -A -o IdentitiesOnly=yes dev@builder";
+        match w.submit() {
+            Outcome::Submit(choice) => assert_eq!(choice.connection, expected),
+            other => panic!("expected submit, got {other:?}"),
+        }
+        assert_eq!(
+            crate::panes::pane_shell_argv(&cfg, expected),
+            (
+                "ssh".into(),
+                vec![
+                    "-p".into(),
+                    "2222".into(),
+                    "-J".into(),
+                    "bastion".into(),
+                    "-i".into(),
+                    "/keys/build".into(),
+                    "-F".into(),
+                    "/configs/build".into(),
+                    "-A".into(),
+                    "-o".into(),
+                    "IdentitiesOnly=yes".into(),
+                    "dev@builder".into(),
+                ]
+            )
+        );
     }
 
     #[test]

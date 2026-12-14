@@ -55,6 +55,18 @@ A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HO
 - **WHEN** an `ssh` terminal is opened
 - **THEN** the pane execs `ssh <connection>` rather than a local shell
 
+#### Scenario: Registered SSH host keeps its connection settings
+
+- **WHEN** the user creates a terminal from a registered SSH host
+- **THEN** its SSH command carries the configured port, jump host, identity,
+  ssh config, agent forwarding and extra arguments through to the pane
+
+#### Scenario: Manual SSH name uses the connection target
+
+- **WHEN** a manual SSH connection includes options or a remote command
+- **THEN** the generated terminal name uses the first target after its options,
+  not a later remote-command argument
+
 #### Scenario: Missing connection binary
 
 - **WHEN** the connection binary for a terminal is not installed
