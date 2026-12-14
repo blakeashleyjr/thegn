@@ -1158,3 +1158,41 @@ prompt SHALL use that form with the prompt inside it.
 - **WHEN** an agent launch carries `resume` with a valid session id,
   `headless: true` and an empty or whitespace prompt
 - **THEN** the launch is refused and no interactive resume command is rendered
+
+### Requirement: Pi lifecycle reporting extension is managed by MCP wire
+
+`thegn mcp wire` SHALL install or update a version-marked pi extension under
+the pi agent directory, including `$PI_CODING_AGENT_DIR` when set. `--remove`
+SHALL remove only an intact thegn-managed copy. A same-path user extension or
+a managed extension whose body was edited SHALL be preserved.
+
+#### Scenario: Pi extension is installed and updated
+
+- **WHEN** pi is selected by `thegn mcp wire` and its extension path is absent
+  or contains an intact older thegn-managed copy
+- **THEN** the extension is installed or updated at that path
+
+#### Scenario: A user-owned pi extension is preserved
+
+- **WHEN** the proposed extension path contains a user-owned or edited file
+- **THEN** wiring and removal leave that file unchanged
+
+The managed extension SHALL report `agent_start` as working, `ui_prompt_start`
+and `ui_prompt_end` as needs-you and resumed work, and `agent_settled` as
+completion. It SHALL NOT treat `agent_end` as completion because Pi may retry,
+compact and retry, or begin queued work. Provider stream failures SHALL be
+classified as quota, rate limit, expired authentication, or unavailable model
+and carry the active provider name; ordinary assistant content SHALL NOT be
+classified as provider failure. The extension SHALL return before registering
+listeners when `THEGN_SESSION_ID` is absent.
+
+#### Scenario: Pi retries after a low-level run
+
+- **WHEN** Pi emits `agent_end` and immediately starts a retry
+- **THEN** the thegn session remains working until the settled event
+
+#### Scenario: Pi reports a provider failure
+
+- **WHEN** a provider stream reports a recognized failure class
+- **THEN** the failure report carries its class and provider identity for
+  backend classification and usage handling

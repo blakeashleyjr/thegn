@@ -670,6 +670,10 @@ pub(crate) fn hook_note(
             };
             Some((title, Some("alert")))
         }
+        "failure" if !message.is_empty() => Some((
+            format!("{agent} provider failure: {message}"),
+            Some("alert"),
+        )),
         _ => None,
     }
 }
@@ -956,6 +960,13 @@ mod hook_tests {
             Some(("codex needs you".to_string(), Some("alert")))
         );
         assert_eq!(hook_note("claude", "working", ""), None);
+        assert_eq!(
+            hook_note("pi", "failure", "quota:openai"),
+            Some((
+                "pi provider failure: quota:openai".to_string(),
+                Some("alert")
+            ))
+        );
     }
 
     #[test]

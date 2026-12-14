@@ -19,8 +19,9 @@ gets and the one command that finishes the setup.
 thegn mcp wire
 ```
 
-writes two entries into the MCP settings of every agent you configured in
-`[[agents]]` and every supported agent installed for you:
+writes two entries into the MCP settings of each supported agent with an MCP
+client that you configured in `[[agents]]` or installed for you. Pi has no MCP
+client; `wire` manages its lifecycle extension separately:
 
 - `thegn-serve` runs `thegn mcp serve`: the agent can search thegn's help
   pages, read your configuration with secrets masked, and list sessions,
@@ -51,12 +52,17 @@ The same command also writes lifecycle hooks, so the [[sidebar]] and attention
 queue hear from the agent itself instead of guessing: Claude gets a `Stop` and
 a `Notification` hook in `~/.claude/settings.json`, Codex a `notify` line in
 `config.toml`. Each calls `thegn agent hook`, which tells the daemon a turn
-finished or the agent needs you, and prints nothing. A hook or `notify` you
-wrote yourself is never replaced; Codex runs only one notifier, so thegn skips
-it and says so. The welcome tour offers all of this with one key (`w`) on its
-agents step and writes nothing until you press it. If you finished the tour before agents were
-wired, thegn asks once at a later start; either answer is remembered and the
-answer is never asked again.
+finished or the agent needs you, and prints nothing. For pi, thegn installs or
+updates its marked extension at `$PI_CODING_AGENT_DIR/extensions/thegn-agent-state.ts`
+(or `~/.pi/agent/extensions/thegn-agent-state.ts`); `thegn mcp wire --remove`
+removes an intact managed copy. The extension reports run starts, settled
+completion, blocking extension prompts, and recognized provider failures. A
+user-owned, symlinked, or edited extension is preserved. A hook or `notify` you wrote yourself is
+never replaced; Codex runs only one notifier, so thegn skips it and says so.
+The welcome tour offers the Claude and Codex wiring with one key (`w`) on its
+agents step and writes nothing until you press it. If you finished the tour
+before agents were wired, thegn asks once at a later start; either answer is
+remembered and the answer is never asked again.
 Remote Sprites and Vercel environments get the same MCP entries and hooks, run
 through a resolver that finds `thegn` inside the environment.
 
@@ -81,15 +87,15 @@ tables carry a `# x-thegn-managed` comment.
 
 ## Per agent
 
-| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`        | Remote install |
-| ----------------------- | -------------------- | ----------------- | ----------------------- | -------------- |
-| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`        | yes            |
-| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`  | yes            |
-| pi                      | yes                  | `.pi/skills/`     | pi has no MCP client    | yes            |
-| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml` | yes            |
-| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                     | no             |
-| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                     | no             |
-| Aider                   | yes                  | no                | no                      | no             |
+| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                     | Remote install |
+| ----------------------- | -------------------- | ----------------- | ------------------------------------ | -------------- |
+| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                     | yes            |
+| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`               | yes            |
+| pi                      | yes                  | `.pi/skills/`     | managed extension; no MCP client    | yes            |
+| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`              | yes            |
+| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                  | no             |
+| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                  | no             |
+| Aider                   | yes                  | no                | no                                   | no             |
 
 Every agent, named or not, gets the same activity tracking in the [[sidebar]]
 (working, waiting, finished), the automatic build route for a project with
