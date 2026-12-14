@@ -414,6 +414,7 @@ mod tests {
     use super::{EnvSource, Hub, ServerSelection, effective_global_instances, rpc_error_response};
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::time::Duration;
     use thegn_core::mcp::proxy::partition::WorktreeContext;
 
     fn profiles() -> BTreeMap<String, Vec<String>> {
@@ -548,5 +549,46 @@ mod tests {
         assert_eq!(reply["error"]["code"], 42);
         assert_eq!(reply["error"]["message"], "denied");
         assert_eq!(reply["error"]["data"], data);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn routed_tool_call_preserves_upstream_error_data_and_safely_maps_code() {
+        use super::super::upstream::upstream_with_reply;
+        use thegn_core::mcp::proxy::aggregate::{UpstreamTools, aggregate};
+
+        let tools = json!({ "tools": [{ "name": "run" }] });
+        let exposure = vec!["*".to_string()];
+        let aggregate = aggregate(&[UpstreamTools {
+            name: "scripted",
+            tools: &tools,
+            exposure: &exposure,
+        }]);
+
+        for (upstream_code, expected_code) in [(42, 42), (4_294_934_528_i64, -32000)] {
+            let data = json!({ "reason": "policy" });
+            let upstream = upstream_with_reply(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": upstream_code, "message": "denied", "data": data },
+            }));
+            let mut hub = Hub {
+                upstreams: vec![upstream],
+                aggregate: aggregate.clone(),
+                reports: Vec::new(),
+                request_timeout: Duration::from_millis(50),
+            };
+            let reply = hub
+                .handle(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "client-original",
+                    "method": "tools/call",
+                    "params": { "name": "scripted__run", "arguments": {} },
+                }))
+                .expect("tools/call receives a response");
+            assert_eq!(reply["id"], "client-original");
+            assert_eq!(reply["error"]["code"], expected_code);
+            assert_eq!(reply["error"]["data"], json!({ "reason": "policy" }));
+        }
     }
 }

@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -136,38 +138,30 @@ impl Upstream {
         let child = cmd
             .spawn()
             .map_err(|e| format!("spawn upstream `{name}` ({prog}): {e}"))?;
-        let mut child = ChildGuard(Some(child));
-        let stdin = child
-            .child_mut()
-            .and_then(|child| child.stdin.take())
-            .ok_or("no stdin")?;
-        let stdout = child
-            .child_mut()
-            .and_then(|child| child.stdout.take())
-            .ok_or("no stdout")?;
-
         // Reader thread: one parsed JSON message per line onto the channel.
         let (tx, rx) = channel::<Value>();
-        thegn_core::thread_name::try_spawn_named("thegn-mcp-up", move || {
-            // Utility: this pump's lag lands on deadline-enforced MCP tool calls (a
-            // miss is a breaker-feeding transport failure), not on background scrapes.
-            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                let t = line.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(t) {
-                    // best-effort: the receiver is gone once the upstream is dropped.
-                    if tx.send(v).is_err() {
-                        break;
+        let (child, stdin, _reader) = start_reader_owned(child, move |stdout| {
+            thegn_core::thread_name::try_spawn_named("thegn-mcp-up", move || {
+                // Utility: this pump's lag lands on deadline-enforced MCP tool calls (a
+                // miss is a breaker-feeding transport failure), not on background scrapes.
+                crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(t) {
+                        // best-effort: the receiver is gone once the upstream is dropped.
+                        if tx.send(v).is_err() {
+                            break;
+                        }
                     }
                 }
-            }
-        })
-        .map_err(|e| e.to_string())?;
+            })
+            .map_err(|e| e.to_string())
+        })?;
 
         let mut up = Upstream {
             name: name.to_string(),
@@ -250,8 +244,8 @@ impl Upstream {
     }
 
     /// Forward a `tools/call` to the upstream, honoring the breaker. Returns the
-    /// upstream's `result` on success, or a JSON-RPC `(code, message)` for a
-    /// breaker-open, transport, or upstream error.
+    /// upstream's `result` on success, or a JSON-RPC `(code, message, data)` for
+    /// a breaker-open, transport, or upstream error.
     pub fn call_tool(
         &mut self,
         tool: &str,
@@ -274,7 +268,11 @@ impl Upstream {
             }
             Err(RpcFail::Transport(e)) => {
                 self.breaker.on_failure(now_ms);
-                Err((-32000, format!("upstream `{}` failed: {e}", self.name)))
+                Err((
+                    -32000,
+                    format!("upstream `{}` failed: {e}", self.name),
+                    None,
+                ))
             }
         }
     }
@@ -293,7 +291,9 @@ impl Upstream {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.cancel_request(id);
+                if method == "tools/call" {
+                    self.cancel_request(id);
+                }
                 return Err(RpcFail::Transport("timed out".into()));
             }
             match self.rx.recv_timeout(remaining) {
@@ -309,7 +309,9 @@ impl Upstream {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    self.cancel_request(id);
+                    if method == "tools/call" {
+                        self.cancel_request(id);
+                    }
                     return Err(RpcFail::Transport("timed out".into()));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -320,9 +322,7 @@ impl Upstream {
     }
 
     fn cancel_request(&mut self, id: u64) {
-        if let Err(error) = writeln!(self.stdin, "{}", cancellation_notification(id))
-            .and_then(|_| self.stdin.flush())
-        {
+        if let Err(error) = write_cancellation_bounded(&mut self.stdin, id) {
             tracing::debug!(
                 target: "thegn::mcp_proxy",
                 request_id = id,
@@ -340,12 +340,100 @@ impl Upstream {
     }
 }
 
+fn start_reader_owned(
+    child: Child,
+    start_reader: impl FnOnce(ChildStdout) -> Result<std::thread::JoinHandle<()>, String>,
+) -> Result<(ChildGuard, ChildStdin, std::thread::JoinHandle<()>), String> {
+    let mut child = ChildGuard(Some(child));
+    let stdin = child
+        .child_mut()
+        .and_then(|child| child.stdin.take())
+        .ok_or_else(|| "no stdin".to_string())?;
+    let stdout = child
+        .child_mut()
+        .and_then(|child| child.stdout.take())
+        .ok_or_else(|| "no stdout".to_string())?;
+    let reader = start_reader(stdout)?;
+    Ok((child, stdin, reader))
+}
+
+#[cfg(unix)]
+fn write_cancellation_bounded(stdin: &mut ChildStdin, id: u64) -> std::io::Result<()> {
+    let fd = stdin.as_raw_fd();
+    // A full pipe must not hold up the synchronous shim after its receive deadline.
+    // SAFETY: `fd` is the live descriptor owned by the borrowed `ChildStdin`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: same live descriptor; F_SETFL only changes this descriptor's flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut message = cancellation_notification(id).to_string();
+    message.push('\n');
+    // SAFETY: `message` is readable for `message.len()` bytes and `fd` remains live.
+    let written = unsafe { libc::write(fd, message.as_ptr().cast(), message.len()) };
+    let result = if written == message.len() as isize {
+        Ok(())
+    } else if written == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "upstream cancellation was only partially written",
+        ))
+    };
+    // SAFETY: restore the original flags on the same live descriptor.
+    let restore = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    if restore == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn write_cancellation_bounded(_stdin: &mut ChildStdin, _id: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bounded upstream cancellation writes are unavailable on this platform",
+    ))
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn upstream_with_reply(reply: Value) -> Upstream {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("sleep command available for routed error test");
+    let mut child = child;
+    let stdin = child.stdin.take().expect("piped child stdin");
+    let (tx, rx) = channel();
+    tx.send(reply).unwrap();
+    Upstream {
+        name: "scripted".into(),
+        child,
+        stdin,
+        rx,
+        next_id: 0,
+        breaker: Breaker::new(BreakerConfig::default()),
+        timeout: Duration::from_millis(50),
+        tools: json!({ "tools": [{ "name": "run" }] }),
+        exposure: vec!["*".into()],
+        health_checked_at: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_rpc_error;
     #[cfg(unix)]
-    use super::{ChildGuard, RpcFail, Upstream};
-    use serde_json::{Value, json};
+    use super::{RpcFail, Upstream};
+    use super::{parse_rpc_error, start_reader_owned};
+    #[cfg(unix)]
+    use serde_json::Value;
+    use serde_json::json;
     #[cfg(unix)]
     use std::io::{BufRead, BufReader};
     #[cfg(unix)]
@@ -359,7 +447,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn child_guard_kills_and_reaps_child_on_early_setup_return() {
+    fn reader_start_failure_kills_and_reaps_spawned_child() {
         let child = Command::new("sleep")
             .arg("30")
             .stdin(Stdio::piped())
@@ -367,13 +455,14 @@ mod tests {
             .spawn()
             .expect("sleep command available for process cleanup test");
         let pid = child.id();
-        drop(ChildGuard(Some(child)));
-        let pid = pid.to_string();
-        let status = Command::new("kill")
-            .args(["-0", pid.as_str()])
-            .status()
-            .expect("kill command available for process cleanup test");
-        assert!(!status.success(), "guard left child process {pid} alive");
+        let result = start_reader_owned(child, |_| Err("injected reader start failure".into()));
+        assert!(result.is_err());
+        // SAFETY: signal zero only checks whether this child pid still exists.
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        assert!(
+            alive == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+            "reader setup failure left spawned child {pid} alive or unreaped"
+        );
     }
 
     #[test]
@@ -408,13 +497,128 @@ mod tests {
             upstream.rpc("tools/call", json!({})),
             Err(RpcFail::Transport(message)) if message == "timed out"
         ));
+        let (line_tx, line_rx) = channel();
+        let _reader = thegn_core::thread_name::try_spawn_named("thegn-test-rd", move || {
+            let mut line = String::new();
+            let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            assert!(line_tx.send(result).is_ok());
+        })
+        .unwrap();
         drop(tx);
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let line = line_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("upstream cancellation line arrived by deadline")
+            .unwrap();
         let message: Value = serde_json::from_str(line.trim()).unwrap();
 
         assert_eq!(message["method"], "notifications/cancelled");
         assert_eq!(message["params"]["requestId"], 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn initialize_timeout_does_not_send_cancellation() {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "IFS= read -r request; IFS= read -r cancellation; printf '%s\\n' \"${cancellation:-none}\"",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh command available for initialize timeout test");
+        let stdin = child.stdin.take().expect("piped child stdin");
+        let stdout = child.stdout.take().expect("piped child stdout");
+        let (tx, rx) = channel();
+        let mut upstream = Upstream {
+            name: "test".into(),
+            child,
+            stdin,
+            rx,
+            next_id: 0,
+            breaker: Breaker::new(BreakerConfig::default()),
+            timeout: Duration::from_millis(50),
+            tools: json!({ "tools": [] }),
+            exposure: Vec::new(),
+            health_checked_at: None,
+        };
+        assert!(matches!(
+            upstream.rpc("initialize", json!({})),
+            Err(RpcFail::Transport(_))
+        ));
+        drop(upstream.stdin);
+        let (line_tx, line_rx) = channel();
+        let _reader = thegn_core::thread_name::try_spawn_named("thegn-test-rd", move || {
+            let mut line = String::new();
+            let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            assert!(line_tx.send(result).is_ok());
+        })
+        .unwrap();
+        drop(tx);
+        let line = line_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("initialize fixture completed by deadline")
+            .unwrap();
+        assert_eq!(line.trim(), "none");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancellation_write_returns_when_upstream_pipe_is_full() {
+        use std::os::fd::AsRawFd;
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sleep command available for pipe backpressure test");
+        let stdin = child.stdin.take().expect("piped child stdin");
+        let fd = stdin.as_raw_fd();
+        // Make the test fill deterministic: set nonblocking and write until the pipe refuses data.
+        // SAFETY: `fd` is the live descriptor owned by `stdin`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        // SAFETY: the descriptor remains live and only its nonblocking bit changes.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let bytes = [0_u8; 4096];
+        let mut full = false;
+        loop {
+            // SAFETY: `fd` is the live descriptor owned by `stdin`; `bytes` remains readable.
+            let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            if written == -1 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "pipe fill failed for an unexpected reason: {error}"
+                );
+                full = true;
+                break;
+            }
+            assert!(written > 0);
+        }
+        assert!(full, "upstream pipe did not reach backpressure");
+        // SAFETY: restore the original flags on the same live descriptor.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+        let mut upstream = Upstream {
+            name: "test".into(),
+            child,
+            stdin,
+            rx: channel().1,
+            next_id: 0,
+            breaker: Breaker::new(BreakerConfig::default()),
+            timeout: Duration::from_millis(50),
+            tools: json!({ "tools": [] }),
+            exposure: Vec::new(),
+            health_checked_at: None,
+        };
+        let started = std::time::Instant::now();
+        upstream.cancel_request(1);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
