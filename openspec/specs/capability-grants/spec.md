@@ -33,3 +33,11 @@ tools; absent a matching grant, the action MUST be refused.
 - **WHEN** a grant scope uses `*` or `**`
 - **THEN** `*` matches within one segment and `**` matches across segments, so a
   scope can be narrow (`npm:install` of `@scope/*`) or broad (`**`)
+
+#### Scenario: An unknown grant kind is a config error
+
+- **WHEN** a `[mcp_servers.<name>] grants` entry declares a `kind` that is not
+  one of the known tokens (e.g. the typo `npm-install`)
+- **THEN** config validation reports an error naming the server, the grant
+  index and the unknown token, and listing the valid kinds, rather than letting
+  the grant parse and silently never match

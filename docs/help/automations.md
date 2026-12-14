@@ -256,7 +256,10 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
 - An active lane is a tracker issue with a dispatch row that an automation
   rule started and that is either active or still has a running session (a
   row marked done while its worker runs still holds its slot), plus each
-  `pipeline.start` run still in flight. Manual dispatches never count; autopilot runs and the Lead's manual spawns do.
+  `pipeline.start` or `autopilot.run` run still in flight (a run left
+  unfinished by a crash stops holding its lane after six hours, though it
+  still counts as a spawn for the 24 h window). Manual dispatches never
+  count; autopilot runs and the Lead's manual spawns do.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
   run may still have started something; a `propose` start is not a spawn: it

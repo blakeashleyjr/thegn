@@ -47,3 +47,15 @@ claim to detect that label.
   one, or thegn's control/state directory
 - **THEN** the bind is omitted, excluded from `devcontainer.mounts`, and
   reported with text beginning `refused: engine-socket`
+
+### Requirement: Devcontainer lifecycle trust keys preserve command form
+
+The lifecycle trust value SHALL distinguish shell strings from argv arrays and
+retain argv element boundaries. Its versioned value SHALL be incompatible with
+legacy lifecycle approvals, requiring one-time reapproval after upgrade.
+
+#### Scenario: Legacy lifecycle approval requires reapproval
+
+- **WHEN** a stored lifecycle approval uses the legacy value format
+- **THEN** it does not approve lifecycle commands under the versioned format,
+  the commands remain pending, and no lifecycle step is emitted

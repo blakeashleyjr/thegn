@@ -611,7 +611,15 @@ fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, Pa
         seen.insert(account.name.clone());
         entries.push((account.name.clone(), dir, account.dir.is_none()));
     }
-    for (name, dir, managed) in db.list_accounts(provider_id).unwrap_or_default() {
+    let stored = db.list_accounts(provider_id).unwrap_or_else(|error| {
+        tracing::warn!(
+            provider = provider_id,
+            error = %format!("{error:#}"),
+            "stored accounts unreadable; listing configured accounts only"
+        );
+        Vec::new()
+    });
+    for (name, dir, managed) in stored {
         if seen.insert(name.clone()) {
             entries.push((name, PathBuf::from(dir), managed));
         }
@@ -1152,12 +1160,20 @@ mod tests {
     fn colliding_config_and_db_accounts_are_refused() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
+        cfg.agents.push(agent("codex", "codex", None));
         cfg.accounts.push(Account {
             name: "cfg".into(),
             provider: "codex".into(),
             dir: Some("/shared/creds".into()),
         });
         db.put_account("codex", "dbrow", "/shared/creds", true, 1)
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (provider, name, dir, managed, created_at) \
+                 VALUES ('codex', 'broken', X'FF', 1, 2)",
+                [],
+            )
             .unwrap();
 
         assert_eq!(account_dir(&cfg, &db, "codex", "cfg"), None);
@@ -1167,6 +1183,13 @@ mod tests {
             !listed
                 .iter()
                 .any(|account| account.name == "cfg" || account.name == "dbrow")
+        );
+        set_active(&db, Bind::Global, "/wt", None, "codex", "cfg").unwrap();
+        assert!(
+            launch_env_checked(&cfg, &db, "/wt", None, "codex")
+                .unwrap_err()
+                .to_string()
+                .contains("no safe, uniquely owned credential home")
         );
     }
 

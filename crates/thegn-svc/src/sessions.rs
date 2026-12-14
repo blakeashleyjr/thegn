@@ -138,7 +138,7 @@ fn collect_session_files(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !layout.matches(name) {
+            if layout.session_id(name).is_none() {
                 continue;
             }
             let mtime = entry
@@ -260,7 +260,7 @@ mod tests {
         let day = home.join("sessions").join("2026").join("08");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(
-            day.join("rollout-2026-08-25T10-00-00-abc.jsonl"),
+            day.join("rollout-2026-08-25T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl"),
             concat!(
                 r#"{"type":"session_meta","payload":{"cwd":"/srv/app"}}"#,
                 "\n",
@@ -275,9 +275,67 @@ mod tests {
         let recs = discover(&cfg, &SessionFilter::default(), &HashSet::new());
         assert_eq!(recs.len(), 1, "only the rollout is a session: {recs:?}");
         assert_eq!(recs[0].harness, "codex");
-        assert_eq!(recs[0].id, "rollout-2026-08-25T10-00-00-abc");
+        // The id is the thread UUID `codex resume` accepts, not the stem.
+        assert_eq!(recs[0].id, "0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
         assert_eq!(recs[0].worktree.as_deref(), Some("/srv/app"));
         assert_eq!(recs[0].summary, "Add a flag");
+
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn invalid_rollouts_do_not_crowd_out_valid_sessions() {
+        let home = tmpdir("codex-invalid-rollouts");
+        let day = home.join("sessions").join("2026").join("08");
+        std::fs::create_dir_all(&day).unwrap();
+        let valid = day.join(
+            "rollout-2026-08-01T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl",
+        );
+        std::fs::write(&valid, b"{}").unwrap();
+        std::fs::File::open(&valid)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
+
+        for index in 0..MAX_SESSIONS {
+            std::fs::write(
+                day.join(format!("rollout-2026-08-25T10-00-{index:02}-invalid.jsonl")),
+                b"{}",
+            )
+            .unwrap();
+        }
+
+        let cfg = cfg_for("codex", &home);
+        let recs = discover(&cfg, &SessionFilter::default(), &HashSet::new());
+        assert_eq!(recs.len(), 1, "invalid newer names must not consume the cap: {recs:?}");
+        assert_eq!(recs[0].id, "0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
+
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn discovers_revised_codex_rollout_under_native_thread_id() {
+        let home = tmpdir("codex-revised-rollout");
+        let day = home.join("sessions").join("2026").join("08");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-08-25T10-00-00-1199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b_0299a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5c.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"cwd":"/srv/app"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Revised active turn"}}"#,
+            ),
+        )
+        .unwrap();
+
+        let cfg = cfg_for("codex", &home);
+        let recs = discover(&cfg, &SessionFilter::default(), &HashSet::new());
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].id, "1199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
+        assert_eq!(recs[0].summary, "Revised active turn");
 
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
     }

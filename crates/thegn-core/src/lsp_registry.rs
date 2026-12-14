@@ -16,6 +16,14 @@
 
 use crate::config::LspServerConfig;
 
+// Keep these registry bounds in sync with `thegn_svc::lsp::limits` and its
+// runtime registry validation. Core owns validation and cannot depend on svc.
+const MAX_IDENTITY_BYTES: usize = 4 * 1024;
+const MAX_SCALAR_STRING_BYTES: usize = 64 * 1024;
+const MAX_CONTAINER_ITEMS: usize = 4096;
+const MAX_REGISTRY_ENTRIES: usize = 256;
+const MAX_REGISTRY_ARGS: usize = 256;
+
 /// A built-in language server: its registry key, the extensions it serves, the
 /// `didOpen` languageId, and the default command/args (used only when the
 /// binary is found on `PATH`). The extension sets mirror
@@ -102,29 +110,25 @@ pub fn normalize_ext(ext: &str) -> String {
 ///    runtime the first-declared entry still wins, so a bad config degrades
 ///    rather than failing.
 pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
 
     let mut errs = Vec::new();
 
-    // Collect the effective (extension → key) claims in declaration order. A
-    // built-in key with its own `extensions` replaces the built-in set; a
-    // built-in key without `extensions` keeps the built-in set; a non-built-in
-    // key contributes exactly what it declares.
-    let mut claims: Vec<(String, String)> = Vec::new(); // (ext, key), in order
-
-    // Seed with built-ins that the config does not re-declare extensions for.
-    let overridden: HashSet<&str> = servers
+    // Fold entries per key exactly as the runtime registry does
+    // (`thegn_svc::lsp::registry::Registry::build`): built-ins are seeded in
+    // order, a later entry for an existing key replaces that key's extensions
+    // only when it declares some (last non-empty list wins), and a new key is
+    // appended with exactly what it declares. Claims come from the folded
+    // result, so a superseded duplicate's extensions are not counted.
+    let mut folded: Vec<(String, Vec<String>)> = BUILTIN_SERVERS
         .iter()
-        .filter(|s| !s.extensions.is_empty())
-        .map(|s| s.lang.trim())
+        .map(|b| {
+            (
+                b.key.to_string(),
+                b.extensions.iter().map(|e| (*e).to_string()).collect(),
+            )
+        })
         .collect();
-    for b in BUILTIN_SERVERS {
-        if !overridden.contains(b.key) {
-            for e in b.extensions {
-                claims.push(((*e).to_string(), b.key.to_string()));
-            }
-        }
-    }
 
     for s in servers {
         let key = s.lang.trim();
@@ -144,10 +148,21 @@ pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
                  `extensions` (add e.g. `extensions = [\"{key}\"]`)"
             ));
         }
-        for ext in declared {
-            claims.push((ext, key.to_string()));
+        if !runtime_eligible(s, key) {
+            continue;
+        }
+        if let Some((_, exts)) = folded.iter_mut().find(|(k, _)| k == key) {
+            if !declared.is_empty() {
+                *exts = declared;
+            }
+        } else if folded.len() < MAX_REGISTRY_ENTRIES {
+            folded.push((key.to_string(), declared));
         }
     }
+
+    let claims = folded
+        .into_iter()
+        .flat_map(|(key, exts)| exts.into_iter().map(move |ext| (ext, key.clone())));
 
     // Rule 2: any extension claimed by two or more distinct keys.
     let mut by_ext: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -168,6 +183,26 @@ pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
     }
 
     errs
+}
+
+/// Whether runtime `Registry::build` accepts this entry before merging it.
+fn runtime_eligible(server: &LspServerConfig, key: &str) -> bool {
+    key.len() <= MAX_IDENTITY_BYTES
+        && server.command.len() <= MAX_IDENTITY_BYTES
+        && server.args.len() <= MAX_REGISTRY_ARGS
+        && server
+            .args
+            .iter()
+            .all(|arg| arg.len() <= MAX_SCALAR_STRING_BYTES)
+        && server.extensions.len() <= MAX_CONTAINER_ITEMS
+        && server
+            .extensions
+            .iter()
+            .all(|ext| ext.len() <= MAX_IDENTITY_BYTES)
+        && server
+            .language_id
+            .as_ref()
+            .is_none_or(|id| id.len() <= MAX_IDENTITY_BYTES)
 }
 
 /// The notice text for an ignored worktree-local LSP declaration.
@@ -303,6 +338,51 @@ mod tests {
             cfg("other", "x", &["rlib"]),
         ]);
         assert!(errs.iter().any(|e| e.contains(".rlib")), "{errs:?}");
+    }
+
+    #[test]
+    fn superseded_duplicate_key_extensions_do_not_collide() {
+        // THE-3391: at runtime the second `foo` replaces the first one's
+        // extensions, so `.x` resolves to `bar` only; validate must agree.
+        let errs = validate_servers(&[
+            cfg("foo", "a", &["x"]),
+            cfg("foo", "a", &["y"]),
+            cfg("bar", "b", &["x"]),
+        ]);
+        assert!(errs.is_empty(), "{errs:?}");
+        // A later duplicate with no extensions keeps the earlier list, so the
+        // collision is still real.
+        let errs = validate_servers(&[
+            cfg("foo", "a", &["x"]),
+            cfg("foo", "a2", &[]),
+            cfg("bar", "b", &["x"]),
+        ]);
+        assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
+    }
+
+    #[test]
+    fn runtime_rejected_duplicate_does_not_mask_extension_collision() {
+        let mut rejected = cfg("foo", "a", &["y"]);
+        rejected.command = "x".repeat(MAX_IDENTITY_BYTES + 1);
+        let errs = validate_servers(&[
+            cfg("foo", "a", &["x"]),
+            rejected,
+            cfg("bar", "b", &["x"]),
+        ]);
+        assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
+    }
+
+    #[test]
+    fn runtime_entry_cap_is_applied_to_extension_collision_claims() {
+        let mut servers = Vec::new();
+        for i in 0..(MAX_REGISTRY_ENTRIES - BUILTIN_SERVERS.len() - 1) {
+            servers.push(cfg(&format!("filler-{i}"), "server", &["filler"]));
+        }
+        servers.push(cfg("foo", "server", &["x"]));
+        servers.push(cfg("bar", "server", &["x"]));
+
+        let errs = validate_servers(&servers);
+        assert!(!errs.iter().any(|e| e.contains("extension `.x`")), "{errs:?}");
     }
 
     #[test]

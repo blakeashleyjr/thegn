@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use thegn_core::iroh_wire::{ALPN, ExecReq, Hello, Wire, WireDecoder, encode};
+use thegn_core::iroh_wire::{
+    ALPN, ExecReq, Hello, MAX_WIRE_PAYLOAD, Wire, WireDecoder, WireError, encode,
+};
 use tokio::sync::{mpsc, watch};
 
 use crate::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
@@ -161,7 +163,6 @@ impl IrohHome {
                 .ok_or_else(|| anyhow!("sandbox '{sandbox}' is not connected home"))?
         };
 
-        let (mut send, recv) = conn.open_bi().await.context("open exec stream")?;
         let req = ExecReq {
             argv: spec.argv,
             tty: spec.tty,
@@ -170,9 +171,9 @@ impl IrohHome {
             env: spec.env,
             cwd: spec.cwd,
         };
-        send.write_all(&encode(&Wire::Exec(req)))
-            .await
-            .context("send exec request")?;
+        let frame = encode_exec_request(req)?;
+        let (mut send, recv) = conn.open_bi().await.context("open exec stream")?;
+        send.write_all(&frame).await.context("send exec request")?;
 
         let (frames_tx, frames_rx) = mpsc::channel::<ExecFrame>(256);
         let (control_tx, control_rx) = mpsc::channel::<ExecControl>(256);
@@ -304,6 +305,18 @@ async fn drive_frames(mut recv: RecvStream, frames_tx: mpsc::Sender<ExecFrame>) 
     }
 }
 
+/// Encode an [`ExecReq`], refusing one the agent's decoder would reject as over
+/// [`MAX_WIRE_PAYLOAD`] (a huge argv/env) with a clear error instead of an
+/// opaque stream teardown.
+fn encode_exec_request(req: ExecReq) -> Result<Vec<u8>> {
+    encode(&Wire::Exec(req)).map_err(|error| match error {
+        WireError::PayloadTooLarge(len) => anyhow!(
+            "exec request too large: {len} bytes encoded, limit {MAX_WIRE_PAYLOAD} (shrink argv/env)"
+        ),
+        other => anyhow!("encode exec request: {other}"),
+    })
+}
+
 /// Bridge the compositor→sandbox half: [`ExecControl`] messages → wire frames.
 async fn drive_control(mut send: SendStream, mut control_rx: mpsc::Receiver<ExecControl>) {
     while let Some(ctl) = control_rx.recv().await {
@@ -313,7 +326,12 @@ async fn drive_control(mut send: SendStream, mut control_rx: mpsc::Receiver<Exec
             ExecControl::Close => Wire::Close,
         };
         let closing = matches!(w, Wire::Close);
-        if send.write_all(&encode(&w)).await.is_err() {
+        // An oversized frame would make the agent's decoder tear the stream
+        // down; stop here just as for a failed write.
+        let Ok(frame) = encode(&w) else {
+            break;
+        };
+        if send.write_all(&frame).await.is_err() {
             break;
         }
         if closing {
@@ -342,6 +360,33 @@ async fn read_frame(recv: &mut RecvStream, dec: &mut WireDecoder) -> Result<Opti
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn oversized_exec_request_reports_too_large() {
+        let req = ExecReq {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![("BIG".into(), "x".repeat(MAX_WIRE_PAYLOAD))],
+            cwd: None,
+        };
+        let error = encode_exec_request(req).expect_err("oversized exec must be refused");
+        assert!(
+            error.to_string().contains("exec request too large"),
+            "{error}"
+        );
+
+        let small = ExecReq {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(encode_exec_request(small).is_ok());
+    }
 
     /// Bind a local, relay-free iroh endpoint for the test (offline loopback).
     async fn local_endpoint() -> iroh::Endpoint {
@@ -399,6 +444,86 @@ mod tests {
         assert!(!home.is_connected("wt-stall"));
     }
 
+    #[tokio::test]
+    async fn open_exec_rejects_oversized_request_before_waiting_for_stream_credit() {
+        let verifier: Arc<dyn TokenVerifier> =
+            Arc::new(FnVerifier(|hello: &Hello| Some(hello.sandbox.clone())));
+        let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
+        let dialer = local_endpoint().await;
+        let conn = dialer
+            .connect(home.addr(), ALPN)
+            .await
+            .expect("dial home");
+        let (mut send, _recv) = conn.open_bi().await.expect("open hello stream");
+        send.write_all(
+            &encode(&Wire::Hello(Hello {
+                token: "tok".into(),
+                sandbox: "wt-large-exec".into(),
+            }))
+            .expect("hello fits"),
+        )
+        .await
+        .expect("send hello");
+        send.finish().expect("finish hello");
+        tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("registration timed out")
+            .expect("registered channel closed");
+
+        // Exhaust the home side's bidirectional stream credit and leave the
+        // streams open. A later open_bi would wait for peer stream capacity.
+        let home_conn = home
+            .conns
+            .lock()
+            .expect("registry lock")
+            .get("wt-large-exec")
+            .cloned()
+            .expect("registered connection");
+        let mut held_streams = Vec::new();
+        let mut stream_credit_waited = false;
+        for _ in 0..1024 {
+            match tokio::time::timeout(Duration::from_millis(100), home_conn.open_bi()).await {
+                Ok(Ok(streams)) => held_streams.push(streams),
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    stream_credit_waited = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            stream_credit_waited,
+            "fixture did not exhaust bidirectional stream credit"
+        );
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            home.open_exec(
+                "wt-large-exec",
+                ExecSpec {
+                    argv: vec!["/bin/sh".into()],
+                    tty: true,
+                    cols: 80,
+                    rows: 24,
+                    env: vec![("BIG".into(), "x".repeat(MAX_WIRE_PAYLOAD))],
+                    cwd: None,
+                },
+            ),
+        )
+        .await;
+        let error = match result {
+            Err(_) => panic!("oversized request waited for stream credit"),
+            Ok(Err(error)) => error,
+            Ok(Ok(_)) => panic!("oversized request unexpectedly opened an exec session"),
+        };
+        assert!(
+            error.to_string().contains("exec request too large"),
+            "unexpected error: {error:#}"
+        );
+
+        drop(held_streams);
+    }
+
     /// Regression: when a registered sandbox's connection dies, the registry must
     /// evict it so `is_connected` stops reporting a dead sandbox reachable (which
     /// would keep the pane path on iroh instead of falling back to ssh).
@@ -413,10 +538,13 @@ mod tests {
         let dialer = local_endpoint().await;
         let conn = dialer.connect(home_addr, ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open bi");
-        send.write_all(&encode(&Wire::Hello(Hello {
-            token: "tok".into(),
-            sandbox: "wt-dead".into(),
-        })))
+        send.write_all(
+            &encode(&Wire::Hello(Hello {
+                token: "tok".into(),
+                sandbox: "wt-dead".into(),
+            }))
+            .expect("hello fits"),
+        )
         .await
         .expect("send hello");
         send.finish().expect("finish hello");

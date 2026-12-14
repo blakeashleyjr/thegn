@@ -3044,6 +3044,28 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: retain verified failed-job names after the bounded CI-log cache evicts them.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ci_run_failed_jobs (
+           worktree TEXT NOT NULL,
+           run_id   TEXT NOT NULL,
+           job_id   TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           PRIMARY KEY (worktree, run_id, job_id)
+         );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT worktree, run_id, job_id, job_name FROM ci_run_failed_jobs LIMIT 0")
+        .map_err(|error| {
+            anyhow::anyhow!("schema v125 ci_run_failed_jobs table is unusable ({error})")
+        })?;
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);

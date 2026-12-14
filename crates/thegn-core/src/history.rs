@@ -41,6 +41,11 @@ enum AnsiState {
 pub struct AnsiStripper {
     state: AnsiState,
     param: u32,
+    /// First CSI parameter, once a `;` separator has closed it.
+    first_param: Option<u32>,
+    /// Whether any `;`-closed parameter of the current CSI was an
+    /// alt-screen private mode (47/1047/1049).
+    alt_mode_seen: bool,
     private: bool,
     cr_pending: bool,
     rewind: usize,
@@ -56,6 +61,11 @@ enum AnsiEvent {
     CarriageReturn,
     Newline,
     Alt(bool),
+}
+
+/// DEC private modes that switch to/from the alternate screen.
+fn is_alt_screen_mode(param: u32) -> bool {
+    matches!(param, 47 | 1047 | 1049)
 }
 
 /// Length of `bytes` minus an incomplete trailing UTF-8 sequence (at most 3 bytes).
@@ -102,6 +112,13 @@ impl AnsiStripper {
         }
     }
 
+    fn reset_csi(&mut self) {
+        self.param = 0;
+        self.first_param = None;
+        self.alt_mode_seen = false;
+        self.private = false;
+    }
+
     fn consume_byte(&mut self, b: u8) -> Option<AnsiEvent> {
         match self.state {
             AnsiState::Normal => {
@@ -121,8 +138,7 @@ impl AnsiStripper {
             }
             AnsiState::Esc => match b {
                 b'[' => {
-                    self.param = 0;
-                    self.private = false;
+                    self.reset_csi();
                     self.state = AnsiState::Csi;
                     None
                 }
@@ -157,22 +173,25 @@ impl AnsiStripper {
                         .min(9999);
                 } else if b == b'?' {
                     self.private = true;
+                } else if b == b';' {
+                    // Parameter separator: close the current parameter.
+                    self.alt_mode_seen |= is_alt_screen_mode(self.param);
+                    self.first_param.get_or_insert(self.param);
+                    self.param = 0;
                 } else if (0x40..=0x7e).contains(&b) {
-                    let param = self.param;
+                    let last = self.param;
+                    // Cursor/erase sequences take their count from the first parameter.
+                    let param = self.first_param.unwrap_or(last);
+                    let alt_mode = self.alt_mode_seen || is_alt_screen_mode(last);
                     let private = self.private;
                     self.state = AnsiState::Normal;
-                    self.param = 0;
-                    self.private = false;
+                    self.reset_csi();
                     return match b {
                         b'C' => Some(AnsiEvent::Spaces(param.clamp(1, 256) as usize)),
                         b'A' => Some(AnsiEvent::CursorUp(param.max(1) as usize)),
                         b'K' if param == 2 => Some(AnsiEvent::EraseLine),
-                        b'h' if private && matches!(param, 47 | 1047 | 1049) => {
-                            Some(AnsiEvent::Alt(true))
-                        }
-                        b'l' if private && matches!(param, 47 | 1047 | 1049) => {
-                            Some(AnsiEvent::Alt(false))
-                        }
+                        b'h' if private && alt_mode => Some(AnsiEvent::Alt(true)),
+                        b'l' if private && alt_mode => Some(AnsiEvent::Alt(false)),
                         _ => None,
                     };
                 }
@@ -797,5 +816,30 @@ mod tests {
         );
         assert!(buf.is_empty());
         assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn csi_parameters_are_separated_by_semicolons() {
+        // Alt-screen mode combined with another private mode must still be seen.
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "\x1b[?1049;1halt-screen line\nsecond\x1b[?1;1049l",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert!(buf.is_empty(), "alt-screen output leaked into history");
+        feed_str("after\n", &mut buf, &mut partial, &mut st);
+        assert_eq!(buf.get(0), Some("after"));
+
+        // `ESC[1;2A` moves the cursor up by the first parameter (1), not 12.
+        let mut st = AnsiStripper::default();
+        let events: Vec<_> = b"\x1b[1;2A"
+            .iter()
+            .filter_map(|&b| st.consume_byte(b))
+            .collect();
+        assert!(matches!(events.as_slice(), [AnsiEvent::CursorUp(1)]));
     }
 }

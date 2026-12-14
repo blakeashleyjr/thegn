@@ -714,7 +714,11 @@ where
         let mut fields = String::new();
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
+        // Redact first, then neutralise line breaks: one event must stay one
+        // physical line, or an embedded `\n` could forge a whole Brand-shaped
+        // row (level, target, `wt=`) that `parse_log` would trust.
         let fields = crate::log_redact::redact_text(&fields);
+        let fields = escape_line_breaks(&fields);
         if self.ansi {
             write!(writer, "{}", ansi_field_names(&fields))?;
         } else {
@@ -722,6 +726,23 @@ where
         }
         writeln!(writer)
     }
+}
+
+/// Escape `\n` / `\r` as the two-character sequences `\\n` / `\\r` so a
+/// rendered event can never span more than one physical log line.
+fn escape_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\n', '\r']) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Reapply the default field formatter's ANSI name/equal styling after the
@@ -930,7 +951,10 @@ impl Rotating {
 impl Write for FileSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut g = self.0.lock().map_err(|_| io::Error::other("log lock"))?;
-        if g.size + buf.len() as u64 > g.cap_bytes {
+        // Never rotate an empty active file: a single oversized write would
+        // otherwise shift real history down a slot (or, with `max_files = 1`,
+        // overwrite `.1`) with an empty generation.
+        if g.size > 0 && g.size + buf.len() as u64 > g.cap_bytes {
             g.rotate()?;
         }
         let n = g.file.write(buf)?;
@@ -988,6 +1012,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d); // best-effort: test setup: fresh scratch dir
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn oversized_write_into_empty_file_does_not_rotate() {
+        // THE-3391: one event larger than the cap must not rename the empty
+        // active file over `.1` (with `max_files = 1` that destroys history).
+        let dir = tmp("rot-empty");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 1,
+            ..LogConfig::default()
+        };
+        std::fs::write(dir.join("t.log.1"), b"older history\n").unwrap();
+        let mut sink = FileSink::open(&cfg, "t.log").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 16;
+        sink.write_all(b"an event much larger than the sixteen byte cap\n")
+            .unwrap();
+        sink.flush().unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("t.log.1")).unwrap(),
+            b"older history\n"
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("t.log"))
+                .unwrap()
+                .starts_with("an event much larger")
+        );
+        // The next write finds a non-empty, over-cap file and rotates normally.
+        sink.write_all(b"next\n").unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("t.log.1"))
+                .unwrap()
+                .starts_with("an event much larger")
+        );
+        assert_eq!(std::fs::read(dir.join("t.log")).unwrap(), b"next\n");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
     #[test]
@@ -1379,6 +1441,47 @@ mod tests {
             let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(line.contains("formatter sentinel event"), "{line:?}");
             assert!(!line.contains(sentinel), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn text_formatter_escapes_embedded_newlines_so_rows_cannot_be_forged() {
+        // THE-3391: a message or field carrying `\n` must not produce a second
+        // physical line that `parse_log` reads back as a genuine ERROR row
+        // attributed to another worktree.
+        let forged = "2026-07-03T10:00:00  ERROR  thegn::host  wt=other-wt  fake";
+        for ansi in [false, true] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
+                .with_writer(BufWriter(buf.clone()))
+                .event_format(Brand {
+                    ansi,
+                    timestamp: true,
+                    json: false,
+                });
+            {
+                let _worktree = enter_wt("original-wt");
+                tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                    tracing::error!(
+                        target: "thegn::inject",
+                        detail = %format!("y\r\n{forged}"),
+                        "x\n{forged}"
+                    );
+                });
+            }
+            let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert_eq!(out.matches('\n').count(), 1, "{out:?}");
+            assert!(!out.contains('\r'), "{out:?}");
+            assert!(out.contains("x\\n2026-07-03T10:00:00"), "{out:?}");
+            if !ansi {
+                for line in out.lines() {
+                    let row = crate::log::parser::parse_log(line);
+                    assert_eq!(row.level, crate::log::parser::LogLevel::Error, "{line:?}");
+                    assert_eq!(row.worktree.as_deref(), Some("original-wt"), "{line:?}");
+                    assert_eq!(row.target.as_deref(), Some("thegn::inject"), "{line:?}");
+                }
+            }
         }
     }
 

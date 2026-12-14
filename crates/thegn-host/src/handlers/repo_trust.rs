@@ -202,13 +202,17 @@ fn unreadable_worktree_isolation(worktree: &str, error: &anyhow::Error) -> anyho
 /// (the local-sandbox invariant): the host and in-container workspace folders
 /// are the same path, so devcontainer `${localWorkspaceFolder}` and
 /// `${containerWorkspaceFolder}` both resolve to `worktree`.
-fn subst_ctx<'a>(worktree: &str, local_env: &'a dyn Fn(&str) -> Option<String>) -> SubstCtx<'a> {
+fn subst_ctx<'a>(
+    worktree: &str,
+    local_env: &'a dyn Fn(&str) -> Option<String>,
+    container_env: &'a dyn Fn(&str) -> Option<String>,
+) -> SubstCtx<'a> {
     let wt = worktree.to_string();
     SubstCtx {
         local_workspace_folder: wt.clone(),
         container_workspace_folder: wt,
         local_env,
-        container_env: &|_| None,
+        container_env,
     }
 }
 
@@ -258,7 +262,8 @@ fn overlay_devcontainer(
     };
     let allow_local_env =
         |key: &str| local_env_admitted(&allowed, key, |name| firewall.admits(name));
-    let ctx = subst_ctx(worktree, &local_env);
+    let container_env = |key: &str| dc.container_env.get(key).cloned();
+    let ctx = subst_ctx(worktree, &local_env, &container_env);
     let outcome = devcontainer_overlay::apply_gated_with_policy(
         dc,
         sb,
@@ -292,7 +297,14 @@ fn overlay_devcontainer(
         && outcome.substitution.blocked_local_env.is_empty()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
-        && inventory.unknown.is_empty();
+        && inventory.unknown.is_empty()
+        // The CLI consumes merged image/feature metadata which this host-side
+        // path does not inspect. Keep the original config on native OCI until
+        // startup can verify the effective CLI inputs before `up`.
+        && !has_unchecked_cli_metadata(dc)
+        // The CLI receives the original config, so a protected mount refused
+        // by the native overlay must also keep this config off the CLI path.
+        && !outcome.warnings.iter().any(|warning| warning.starts_with("refused:"));
     let config_path = selected.selected.unwrap_or_default();
     let Some(config_content) = selected.raw_content.as_ref() else {
         tracing::warn!(
@@ -320,6 +332,17 @@ fn overlay_devcontainer(
         config_content: config_content.as_bytes().to_vec(),
         provider_eligible,
     })
+}
+
+fn has_unchecked_cli_metadata(dc: &thegn_core::devcontainer::DevContainer) -> bool {
+    // Image labels and feature metadata can add privilege settings after the
+    // top-level document is parsed. No merged-configuration preflight exists
+    // in the current provider startup API, so these inputs cannot be checked.
+    !dc.features.is_empty()
+        || match &dc.source {
+            ImageSource::Image(image) => !image.is_empty(),
+            ImageSource::Build(_) | ImageSource::Compose(_) => true,
+        }
 }
 
 /// The trust-gated devcontainer one-time lifecycle steps
@@ -372,7 +395,8 @@ pub(crate) fn devcontainer_lifecycle_steps(
             .then(|| std::env::var(key).ok())
             .flatten()
     };
-    let ctx = subst_ctx(worktree, &local_env);
+    let container_env = |key: &str| dc.container_env.get(key).cloned();
+    let ctx = subst_ctx(worktree, &local_env, &container_env);
     devcontainer_overlay::gated_steps(&dc, workdir, &ctx, &approvals)
 }
 
@@ -513,8 +537,37 @@ fn local_env_admitted(
 
 #[cfg(test)]
 mod tests {
-    use super::{environment_from_reads, local_env_admitted};
+    use super::{devcontainer_overlay, environment_from_reads, local_env_admitted, subst_ctx};
+    use thegn_core::config::SandboxConfig;
+    use thegn_core::config_resolve::Approvals;
     use thegn_core::sandbox_pin::EnvSelection;
+
+    #[test]
+    fn native_overlay_substitutes_declared_and_missing_container_env_values() {
+        let dc = thegn_core::devcontainer::parse(
+            r#"{"containerEnv":{"COLOR":"red"},"remoteEnv":{
+                "DECLARED":"${containerEnv:COLOR:blue}",
+                "MISSING":"${containerEnv:MISSING:blue}"
+            }}"#,
+        )
+        .unwrap();
+        let local_env = |_: &str| None;
+        let container_env = |key: &str| dc.container_env.get(key).cloned();
+        let ctx = subst_ctx("/work/example", &local_env, &container_env);
+        let mut sandbox = SandboxConfig::default();
+        let result = devcontainer_overlay::apply_gated_with_policy(
+            &dc,
+            &mut sandbox,
+            &ctx,
+            "/work/example",
+            &Approvals::deny_all(),
+            &|_| true,
+        );
+
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert!(sandbox.init_script.contains("export DECLARED=red"));
+        assert!(sandbox.init_script.contains("export MISSING=blue"));
+    }
 
     #[test]
     fn environment_from_reads_refuses_an_unreadable_selection() {

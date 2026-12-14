@@ -49,6 +49,15 @@ partial copy.
 - **THEN** opening is refused with the on-disk schema version and the database
   remains available for a compatible build or backup restore
 
+#### Scenario: An override preserves schema lease failures
+
+- **WHEN** the operator enables `THEGN_ALLOW_SCHEMA_DOWNGRADE=1` and opening a
+  newer-schema database fails while acquiring its schema lease
+- **THEN** the returned error identifies the lease failure instead of reporting
+  a newer-schema refusal
+- **AND** when the override is absent, the newer-schema refusal still names the
+  observed schema version
+
 #### Scenario: Version-zero state is checked after bootstrap arbitration
 
 - **WHEN** two processes race to initialize a database and one observes the

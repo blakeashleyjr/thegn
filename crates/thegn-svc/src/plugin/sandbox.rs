@@ -429,10 +429,14 @@ pub fn mount_plan(
 }
 
 /// The bwrap argv for `plan`, launched through the probed absolute binary.
-pub fn wrap_argv(bwrap: &Path, plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
-    let mut argv = lead_sandbox::bwrap_argv(plan, inner);
+pub fn wrap_argv(
+    bwrap: &Path,
+    plan: &LeadMountPlan,
+    inner: &[String],
+) -> Result<Vec<String>, String> {
+    let mut argv = lead_sandbox::bwrap_argv(plan, inner)?;
     argv[0] = bwrap.display().to_string();
-    argv
+    Ok(argv)
 }
 
 /// Read-only, executable system paths of a macOS plugin sandbox: what a
@@ -698,7 +702,7 @@ pub fn resolve_launch_in(
     let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
-            wrap_argv(launcher, &plan, &plugin.spec.command),
+            wrap_argv(launcher, &plan, &plugin.spec.command).map_err(refuse)?,
             CONTAINMENT_BWRAP,
         ),
         Backend::SandboxExec(_) => (

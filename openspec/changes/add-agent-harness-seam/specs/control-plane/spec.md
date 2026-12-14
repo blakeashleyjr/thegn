@@ -31,6 +31,13 @@ reported at server start and by `thegn doctor`.
 - **THEN** the server for that workspace serves read tools only, and reports
   the workspace overlay as the clamping level
 
+#### Scenario: A configured level that grants every scope is not reported as the default
+
+- **WHEN** `[mcp.serve] scopes` (or `--scopes`) lists every scope, so no level
+  narrows the grant
+- **THEN** the effective set is every scope, and the reported clamping level is
+  the outermost configured level, not the built-in default
+
 #### Scenario: A repo-local overlay cannot widen the grant
 
 - **WHEN** the workspace overlay lists a scope the global ceiling does not

@@ -178,13 +178,22 @@ pub(crate) fn dispatch_drawer_command(
         thegn_core::file_manager::DrawerCmd::Editor(path) => {
             // Open the manager's hovered file in a fresh center editor tab (via
             // the editor seam), reusing the same invocation every panel open
-            // path uses. The drawer stays live.
+            // path uses. The drawer stays live. The editor seam builds a shell
+            // line from a `&str`, so a non-UTF-8 name is refused with a log
+            // line rather than opened under a lossily-renamed path.
+            let Some(path) = path.to_str() else {
+                tracing::warn!(
+                    target: "thegn::drawer",
+                    "drawer asked to open a non-UTF-8 path {path:?}; the editor seam cannot launch it"
+                );
+                return;
+            };
             let cwd = crate::run::active_cwd(session);
             if crate::panel_util::open_editor(
                 session,
                 panes,
                 cfg,
-                &path,
+                path,
                 None,
                 cwd.as_deref(),
                 center,
@@ -1295,13 +1304,14 @@ fn record_usage_history_in_store(
             })
         })
         .collect();
-    // best-effort: history is a nicety; a write failure must not fail the poll.
-    if can_write {
-        let _ = db.put_usage_samples(&samples);
-    }
     let since = now.saturating_sub(i64::from(cfg.history_days) * 86_400);
+    // Prune BEFORE inserting so the put's dedupe compares against the retained
+    // window: an unchanged account whose only row has aged out must get a fresh
+    // row this poll, not have the put skip it and the prune then delete it.
     if can_write {
         let _ = db.prune_usage_samples(since); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+        // best-effort: history is a nicety; a write failure must not fail the poll.
+        let _ = db.put_usage_samples(&samples);
     }
     for (account_key, window) in windows {
         let hist = db
@@ -2881,6 +2891,138 @@ mod tests {
             notification_count(),
             1,
             "increased spend in the same window does not duplicate the alert"
+        );
+    }
+
+    /// THE-3359: an account whose usage has not changed for longer than
+    /// `history_days` must still have a history point after the poll.
+    #[test]
+    fn steady_usage_older_than_history_window_still_has_history_after_poll() {
+        use thegn_core::store::{UsageSample, UsageStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
+        let now = 1_800_000_000;
+        let resets_at = Some(now + 3600);
+        db.put_usage_samples(&[UsageSample {
+            account_key: "claude-fixture".into(),
+            window: "5h".into(),
+            used_percent: 25.0,
+            resets_at,
+            sampled_at: now - 10 * 86_400,
+        }])
+        .unwrap();
+        let mut account = thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude fixture",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("5h", 25.0, resets_at)],
+        );
+        account.key = "claude-fixture".into();
+
+        let history = record_usage_history_in_store(
+            &db,
+            &thegn_core::config::UsageConfig {
+                history_days: 7,
+                ..Default::default()
+            },
+            &[account],
+            now,
+            true,
+        );
+        assert_eq!(history["claude-fixture#5h"], vec![(now, 25.0)]);
+    }
+
+    #[test]
+    fn usage_forecast_uses_retained_plateau_endpoint() {
+        use thegn_core::store::{UsageSample, UsageStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
+        let now = 1_800_000_000;
+        let reset = now + 3 * 3600;
+        db.put_usage_samples(&[
+            UsageSample {
+                account_key: "claude-fixture".into(),
+                window: "5h".into(),
+                used_percent: 40.0,
+                resets_at: Some(reset),
+                sampled_at: now - 11 * 3600,
+            },
+            UsageSample {
+                account_key: "claude-fixture".into(),
+                window: "5h".into(),
+                used_percent: 40.0,
+                resets_at: Some(reset),
+                sampled_at: now - 3600,
+            },
+            UsageSample {
+                account_key: "claude-fixture".into(),
+                window: "5h".into(),
+                used_percent: 60.0,
+                resets_at: Some(reset),
+                sampled_at: now,
+            },
+        ])
+        .unwrap();
+
+        let stored = db.usage_history("claude-fixture", "5h", now - 24 * 3600).unwrap();
+        let points: Vec<(i64, f32)> = stored
+            .iter()
+            .map(|sample| (sample.sampled_at, sample.used_percent))
+            .collect();
+        assert_eq!(
+            thegn_core::usage::forecast_exhaustion(&points, now, Some(reset)),
+            Some(now + 2 * 3600)
+        );
+    }
+
+    #[test]
+    fn usage_retention_prunes_before_equal_sample_deduplication() {
+        use thegn_core::store::{UsageSample, UsageStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
+        let now = 1_800_000_000;
+        let since = now - 7 * 86_400;
+        db.put_usage_samples(&[
+            UsageSample {
+                account_key: "claude-fixture".into(),
+                window: "5h".into(),
+                used_percent: 25.0,
+                resets_at: None,
+                sampled_at: since - 1,
+            },
+            UsageSample {
+                account_key: "claude-fixture".into(),
+                window: "5h".into(),
+                used_percent: 25.0,
+                resets_at: None,
+                sampled_at: since + 1,
+            },
+        ])
+        .unwrap();
+        let mut account = thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude fixture",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("5h", 25.0, None)],
+        );
+        account.key = "claude-fixture".into();
+
+        let history = record_usage_history_in_store(
+            &db,
+            &thegn_core::config::UsageConfig {
+                history_days: 7,
+                ..Default::default()
+            },
+            &[account],
+            now,
+            true,
+        );
+        assert_eq!(
+            history["claude-fixture#5h"],
+            vec![(since + 1, 25.0), (now, 25.0)]
         );
     }
 

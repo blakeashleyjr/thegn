@@ -1080,8 +1080,16 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             };
             // Shared derivation with the headless `worktrees.create` door, so
             // the TUI action and the catalog door never diverge.
-            let raw_branch =
-                thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue_number);
+            let raw_branch = match thegn_core::issue::issue_branch_seed(
+                issue.branch_hint.as_deref(),
+                &issue_number,
+            ) {
+                Ok(branch) => branch,
+                Err(e) => {
+                    thegn_core::msg::warn(&format!("agent dispatch: {e}"));
+                    return;
+                }
+            };
             let branch = wt::dedupe(&raw_branch, &taken);
             // THE-516: the checkout path and workspace slug are identities;
             // resolution failures refuse instead of falling back to aliases.

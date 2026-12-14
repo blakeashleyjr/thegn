@@ -58,6 +58,27 @@ pub trait NotificationStore {
         worktree_path: &str,
     ) -> Result<usize>;
 
+    /// Insert or replace the single notification for a source in one immediate
+    /// transaction. Existing read state is preserved and legacy duplicate rows
+    /// are consolidated, so concurrent producers cannot create competing rows.
+    fn upsert_notification_by_source(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<()>;
+
+    /// Insert only when no notification exists for the source. The check and
+    /// insert are serialized; existing message and read state stay untouched.
+    fn put_notification_if_source_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<bool>;
+
     /// Emit-once variant returning the inserted row identity. `None` means an
     /// identical row already existed. Normalized automation events use this id
     /// so repeated appends can never collide at whole-second resolution.

@@ -189,6 +189,24 @@ mod tests {
         );
     }
 
+    /// The grouped block is spliced into clap's `help_template`, which
+    /// substitutes `{name}`, `{bin}`, `{usage}` … anywhere in it and drops
+    /// text after an unclosed `{`; clap has no escape for a literal brace. An
+    /// about-string with a brace would therefore render wrongly.
+    #[test]
+    fn grouped_about_lines_contain_no_template_braces() {
+        let block = grouped_commands(&built());
+        let offending: Vec<&str> = block
+            .lines()
+            .filter(|line| line.contains('{') || line.contains('}'))
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "top-level about-strings must not contain braces (clap's help \
+             template would interpret them): {offending:?}"
+        );
+    }
+
     #[test]
     fn grouped_help_renders_headings_not_hidden_commands() {
         let mut cmd = attach(crate::Cli::command());

@@ -249,6 +249,7 @@ async fn process_event(
     event: AutomationEvent,
 ) -> anyhow::Result<()> {
     let cfg_for_budget = Arc::clone(&cfg);
+    let audit_retention_per_rule = settings.audit_retention_per_rule;
     let (event, admissions) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let db = thegn_core::db::Db::open()?;
         let mut event = event;
@@ -271,7 +272,7 @@ async fn process_event(
         let rules = refuse_over_budget(&db, rules, &event, now, &|kind, pending| {
             crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
         })?;
-        let admissions = admit_unless_paused(&db, &rules, &event, now)?;
+        let admissions = admit_and_prune(&db, &rules, &event, now, audit_retention_per_rule)?;
         Ok((event, admissions))
     })
     .await??;
@@ -483,6 +484,18 @@ fn admit_unless_paused(
     db.admit_automation_event(rules, event, now)
 }
 
+fn admit_and_prune(
+    db: &thegn_core::db::Db,
+    rules: &[thegn_core::automation::AutomationRule],
+    event: &AutomationEvent,
+    now: i64,
+    retention: usize,
+) -> anyhow::Result<Vec<AutomationAdmission>> {
+    let admissions = admit_unless_paused(db, rules, event, now)?;
+    db.prune_automation_runs(retention)?;
+    Ok(admissions)
+}
+
 /// Which automation budget a planned action draws on (6e): a
 /// `pipeline.start` above `propose` and `autopilot.run` start a lane;
 /// `sessions.open` and `lead.wake` are sessions. Everything else is
@@ -527,6 +540,12 @@ pub(crate) fn refuse_over_budget(
             kept.push(rule);
             continue;
         };
+        if !db.automation_rule_ledger_readable(&rule.id)? {
+            // Admission will fail closed and audit this rule. It cannot spend
+            // a reservation that would otherwise refuse a healthy rule.
+            kept.push(rule);
+            continue;
+        }
         if admit(kind, &pending).is_err() {
             refused.push(rule);
             continue;
@@ -926,6 +945,26 @@ mod tests {
         .expect("deterministic issue event fixture")
     }
 
+    fn issue_rule(id: &str, cap: &str) -> thegn_core::automation::AutomationRule {
+        thegn_core::automation::AutomationRule {
+            id: id.into(),
+            enabled: true,
+            event: thegn_core::automation::AutomationEventKind::IssueMatched,
+            predicate: thegn_core::automation::AutomationPredicate::default(),
+            action: thegn_core::automation::ActionTemplate {
+                cap: cap.into(),
+                params: BTreeMap::new(),
+            },
+            debounce_secs: 0,
+            idle_secs: None,
+            once_per_key: false,
+            max_per_hour: 30,
+            max_action_per_hour: 30,
+            schedule: None,
+            autonomy: thegn_core::automation_autonomy::Autonomy::Review,
+        }
+    }
+
     #[test]
     fn autopilot_rule_preserves_policy_and_review_ceiling() {
         let mut cfg = Config::default();
@@ -1032,6 +1071,95 @@ mod tests {
     #[test]
     fn summaries_are_bounded() {
         assert_eq!(bounded(&"x".repeat(600)).len(), 512);
+    }
+
+    #[test]
+    fn corrupt_lane_rule_does_not_reserve_the_last_budget_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automation.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        let bad = issue_rule("bad", "autopilot.run");
+        let healthy = issue_rule("healthy", "autopilot.run");
+        for rule in [&bad, &healthy] {
+            db.put_automation_state(&thegn_core::store::AutomationStateRow {
+                rule_id: rule.id.clone(),
+                updated_at: 1_700_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE automation_state SET once_keys_json='not json' WHERE rule_id='bad'",
+                [],
+            )
+            .unwrap();
+        let event = autopilot_fixture();
+        let now = event.occurred_at;
+        let admit = |kind, pending: &thegn_core::automation_budget::BudgetUsage| {
+            if kind == thegn_core::automation_budget::SpawnKind::NewLane
+                && pending.active_lanes >= 1
+            {
+                Err(
+                    thegn_core::automation_budget::BudgetRefusal::ConcurrentLanes {
+                        limit: 1,
+                        active: pending.active_lanes,
+                    },
+                )
+            } else {
+                Ok(())
+            }
+        };
+        let budgeted = refuse_over_budget(&db, vec![bad, healthy], &event, now, &admit).unwrap();
+        assert_eq!(budgeted.len(), 2, "corrupt rule must not reserve the slot");
+        let admissions = admit_and_prune(&db, &budgeted, &event, now, 20).unwrap();
+        assert_eq!(admissions.len(), 2);
+        assert_eq!(
+            db.automation_runs(Some("bad"), 1).unwrap()[0].outcome,
+            "failed"
+        );
+        assert_eq!(
+            db.automation_runs(Some("healthy"), 1).unwrap()[0].outcome,
+            "started"
+        );
+    }
+
+    #[test]
+    fn corrupt_ledger_audits_obey_configured_retention_without_plans() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automation.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        let rule = issue_rule("bad", "notify.push");
+        db.put_automation_state(&thegn_core::store::AutomationStateRow {
+            rule_id: rule.id.clone(),
+            updated_at: 1_700_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE automation_state SET once_keys_json='not json' WHERE rule_id='bad'",
+                [],
+            )
+            .unwrap();
+        for index in 0..5 {
+            let mut event = autopilot_fixture();
+            event.id = format!("corrupt-event-{index}");
+            event.key = thegn_core::automation::EventKey(event.id.clone());
+            admit_and_prune(
+                &db,
+                std::slice::from_ref(&rule),
+                &event,
+                event.occurred_at,
+                2,
+            )
+            .unwrap();
+        }
+        let rows = db.automation_runs(Some("bad"), 20).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.outcome == "failed"));
     }
 
     #[test]

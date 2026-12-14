@@ -779,11 +779,22 @@ operations are plain tracker, git, and roster reads/writes).
 - **THEN** both return machine-readable rows from the tracker router and the
   durable roster, without spawning anything
 
+Issue branch hints MUST pass local branch-creation name validation. Invalid
+hints, including `HEAD`, MUST fall back to the slugified issue number. If that
+fallback is also unusable, the operation MUST refuse before creating a branch.
+
 #### Scenario: Creating a worktree from an issue
 
 - **WHEN** a caller with git scope creates a worktree naming an issue id
 - **THEN** the branch derives from the tracker's branch hint (with the naming
   fallback), the worktree is registered, and the issue is linked to it
+
+#### Scenario: An unusable issue branch hint
+
+- **WHEN** a tracker returns a branch hint that cannot be created as a local
+  branch, including the reserved name `HEAD`
+- **THEN** the slugified issue number is used when it is a valid branch name,
+  and the operation is refused when no usable seed exists
 
 #### Scenario: A write without write scope is refused
 
@@ -1284,6 +1295,8 @@ kind filters against one canonical set containing only frames the observer
 broadcast can emit. Pane-attach-only `snapshot` and `delta` kinds MUST NOT be
 accepted by generic observer filters. Rejection SHALL use the stable bad-request
 taxonomy and identify the supported observer kinds.
+The binary WebSocket observer SHALL skip an event that exceeds the wire payload
+limit and continue delivering later events on the same subscription.
 
 #### Scenario: Attach frame requested from observer feed
 
@@ -1317,6 +1330,10 @@ unless one is implemented with defined consistency semantics.
 The authenticated session-attach path SHALL continue to deliver an initial pane
 snapshot followed by live pane deltas using its attach-specific vocabulary;
 clarifying the generic observer contract MUST NOT remove or rename those frames.
+Daemon-created session ids SHALL be limited to 256 bytes so pane headers fit the
+binary wire protocol. An attach stream SHALL send a successfully encoded and
+sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
+daemon SHALL close the stream and release its attachment and layout admission.
 
 #### Scenario: Session reattach
 
