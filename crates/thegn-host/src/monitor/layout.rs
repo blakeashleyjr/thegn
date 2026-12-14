@@ -888,4 +888,36 @@ mod tests {
             vec![4, 27]
         );
     }
+
+    #[test]
+    fn nested_fixed_preference_does_not_displace_minimum_sibling() {
+        static LARGE_PREF: &[Variant] = &[Variant {
+            kind: VariantKind::Mini,
+            min: (5, 1),
+            pref: (20, 1),
+        }];
+        static SPECS: &[PanelSpec] = &[
+            PanelSpec {
+                id: CPU,
+                priority: 0,
+                variants: LARGE_PREF,
+            },
+            PanelSpec {
+                id: MEM,
+                priority: 0,
+                variants: LARGE_PREF,
+            },
+        ];
+        let tree = Node::Row(vec![
+            (
+                Size::Min(1),
+                Node::Row(vec![(Size::Fixed(5), panel(CPU))]),
+            ),
+            (Size::Min(1), panel(MEM)),
+        ]);
+        let solution = solve(&tree, SPECS, area(20, 16), None, &[]);
+        assert_eq!(solution.placed[0].rect.cols, 5);
+        assert_eq!(solution.placed[1].rect.x, 5);
+        assert_eq!(solution.placed[1].rect.cols, 15);
+    }
 }

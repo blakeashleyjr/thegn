@@ -366,8 +366,12 @@ fn collapse_rank(id: ColId) -> usize {
 }
 
 fn special_fit(width: usize, ids: &[ColId], flags: FitFlags) -> Vec<(ColId, usize)> {
+    let decorations = usize::from(flags.detail_open) + if flags.tree { 2 } else { 0 };
+    if width <= decorations {
+        return Vec::new();
+    }
     let gutters = ids.len().saturating_sub(1);
-    let reserved = gutters + usize::from(flags.detail_open) + if flags.tree { 2 } else { 0 };
+    let reserved = gutters + decorations;
     let available = width.saturating_sub(reserved);
     let mut out: Vec<(ColId, usize)> = ids.iter().map(|id| (*id, spec(*id).min)).collect();
     let used: usize = out.iter().map(|(_, n)| *n).sum();

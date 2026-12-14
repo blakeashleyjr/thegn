@@ -419,7 +419,9 @@ It SHALL measure and clip the same sanitized display cells, preserving sampled
 selection and signal-confirmation identity for the rendered row.
 The fitted columns, inter-column gutters, tree prefix, and detail divider MUST
 not exceed the available viewport. When the minimum process columns do not fit,
-COMMAND SHALL shrink before PID.
+COMMAND SHALL shrink before PID. If the tree prefix and detail divider alone
+exhaust the viewport, no process columns SHALL be fitted, and the decorations
+SHALL be clipped to the viewport.
 
 #### Scenario: Sampled ranks and Unicode names change at a fixed viewport
 
@@ -433,6 +435,12 @@ COMMAND SHALL shrink before PID.
 - **THEN** COMMAND shrinks first and PID shrinks only as needed
 - **AND** column widths, gutters, and reserved cells stay within the viewport
 - **AND** clipped text does not write zero-width characters into the grid
+
+#### Scenario: Decorations exhaust a tiny process viewport
+
+- **WHEN** the tree prefix and detail divider use all available cells or more
+- **THEN** no process columns are fitted
+- **AND** the decorations are clipped to the viewport
 
 ### Requirement: Process snapshots survive unrelated hydration
 
@@ -539,9 +547,11 @@ it SHALL downgrade panel presentations and then drop panels by priority,
 monotonically and deterministically, showing the dropped count as `+N hidden`.
 The monitor overlay interior SHALL be clamped to a minimum of 56×16 where the
 screen permits; tab content scrolls within the available interior.
-An explicitly fixed child in the board layout SHALL receive at least its fixed
-size and its panel minimum, but SHALL not grow toward its preferred size or
-absorb unused remainder. Remaining space may go to a non-fixed sibling.
+During normal board allocation, an explicitly fixed child in the board layout
+SHALL receive at least its fixed size and its panel minimum, but SHALL not grow
+toward its preferred size or absorb unused remainder. Remaining space may go to
+a non-fixed sibling. Zoom and exhausted-layout allocation paths are outside this
+fixed-size guarantee.
 
 #### Scenario: The Overview board uses the available area
 
