@@ -256,8 +256,68 @@ struct RawStatus {
     control_url: Option<String>,
     #[serde(rename = "Self")]
     self_node: Option<RawPeer>,
-    #[serde(rename = "Peer")]
+    /// Capped at [`MAX_PEERS`] while deserializing (see `bounded_peers`), so
+    /// a hostile capture can't make one parse hold millions of peers.
+    #[serde(rename = "Peer", default, deserialize_with = "bounded_peers")]
     peer: Option<std::collections::BTreeMap<String, RawPeer>>,
+}
+
+/// Deserialize the `Peer` map keeping at most [`MAX_PEERS`] entries — the
+/// lexicographically smallest keys, the same selection a full map followed by
+/// `.take(MAX_PEERS)` would make — while holding no more than `MAX_PEERS + 1`
+/// peers at any point. Entries that can't make the cut are skipped unparsed.
+fn bounded_peers<'de, D>(
+    de: D,
+) -> Result<Option<std::collections::BTreeMap<String, RawPeer>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use std::collections::BTreeMap;
+
+    struct Bounded;
+
+    impl<'de> Visitor<'de> for Bounded {
+        type Value = Option<BTreeMap<String, RawPeer>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of peers or null")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            de: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            de.deserialize_map(self)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out: BTreeMap<String, RawPeer> = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let full = out.len() >= MAX_PEERS;
+                if full && out.last_key_value().is_some_and(|(last, _)| key >= *last) {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                let peer = map.next_value::<RawPeer>()?;
+                out.insert(key, peer);
+                if out.len() > MAX_PEERS {
+                    out.pop_last();
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+
+    de.deserialize_option(Bounded)
 }
 
 #[derive(Deserialize)]
@@ -1038,5 +1098,33 @@ mod tests {
         let json = format!(r#"{{"BackendState":"Running","Peer":{{{peers}}}}}"#);
         let st = parse_status_json(&json).unwrap();
         assert_eq!(st.peers.len(), MAX_PEERS);
+    }
+
+    /// THE-3484: the cap must bound what deserialization holds, not just the
+    /// returned Vec — the raw `Peer` map itself stays within `MAX_PEERS`, and
+    /// it keeps the same (lexicographically smallest) keys as before.
+    #[test]
+    fn raw_peer_map_is_capped_during_deserialization() {
+        let mut peers = String::new();
+        // Descending key order so every late entry evicts an earlier one.
+        for i in (0..(MAX_PEERS + 50)).rev() {
+            if !peers.is_empty() {
+                peers.push(',');
+            }
+            write!(peers, r#""k{i:06}":{{"HostName":"h{i}"}}"#)
+                .expect("writing to String cannot fail");
+        }
+        let json = format!(r#"{{"BackendState":"Running","Peer":{{{peers}}}}}"#);
+        let raw: RawStatus = serde_json::from_str(&json).unwrap();
+        let map = raw.peer.expect("peer map present");
+        assert_eq!(map.len(), MAX_PEERS);
+        assert_eq!(map.keys().next().map(String::as_str), Some("k000000"));
+        let last = format!("k{:06}", MAX_PEERS - 1);
+        assert_eq!(map.keys().next_back(), Some(&last));
+        // Absent and null `Peer` still parse to `None`.
+        let raw: RawStatus = serde_json::from_str(r#"{"Peer":null}"#).unwrap();
+        assert!(raw.peer.is_none());
+        let raw: RawStatus = serde_json::from_str("{}").unwrap();
+        assert!(raw.peer.is_none());
     }
 }

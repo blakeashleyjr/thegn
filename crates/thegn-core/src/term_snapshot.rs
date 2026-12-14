@@ -136,8 +136,11 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
     out.extend_from_slice(b"\x1b[2J\x1b[H");
 
     for row in 0..s.rows {
-        let base = row as usize * s.cols as usize;
-        let cells = &s.cells[base..(base + s.cols as usize).min(s.cells.len())];
+        // A deserialized snapshot may carry fewer cells than rows*cols: clamp
+        // both ends so a short grid paints what it has instead of panicking.
+        let len = s.cells.len();
+        let base = (row as usize * s.cols as usize).min(len);
+        let cells = &s.cells[base..(base + s.cols as usize).min(len)];
         // The screen was just cleared: trailing default blanks are already there.
         let mut last = cells.len();
         while last > 0 && is_default_blank(&cells[last - 1]) {
@@ -192,7 +195,14 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
         out.extend_from_slice(title.as_bytes());
         out.push(0x07);
     }
-    out.extend_from_slice(format!("\x1b[{};{}H", s.cursor.0 + 1, s.cursor.1 + 1).as_bytes());
+    out.extend_from_slice(
+        format!(
+            "\x1b[{};{}H",
+            u32::from(s.cursor.0) + 1,
+            u32::from(s.cursor.1) + 1
+        )
+        .as_bytes(),
+    );
     out.extend_from_slice(if s.cursor_visible {
         b"\x1b[?25h"
     } else {
@@ -233,6 +243,31 @@ mod tests {
 
     fn ansi(s: &ScreenSnapshot) -> String {
         String::from_utf8(encode_ansi(s)).unwrap()
+    }
+
+    /// THE-3484: a snapshot with fewer cells than rows*cols (it's a public
+    /// Deserialize type) must not panic, and a `u16::MAX` cursor must not
+    /// overflow.
+    #[test]
+    fn short_cell_grid_and_max_cursor_do_not_panic() {
+        let mut s = blank_snapshot(2, 4);
+        s.cells = vec![];
+        assert_eq!(ansi(&s), "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[?25h\x1b[0m");
+
+        let mut s = blank_snapshot(3, 4);
+        s.cells = vec![
+            text_cell("a"),
+            text_cell("b"),
+            text_cell("c"),
+            text_cell("d"),
+            text_cell("e"),
+        ];
+        s.cursor = (u16::MAX, u16::MAX);
+        let out = ansi(&s);
+        assert!(out.contains("\x1b[1;1H"), "{out:?}");
+        assert!(out.contains("\x1b[2;1H\x1b[0me"), "{out:?}");
+        assert!(!out.contains("\x1b[3;1H"), "{out:?}");
+        assert!(out.contains("\x1b[65536;65536H"), "{out:?}");
     }
 
     #[test]
