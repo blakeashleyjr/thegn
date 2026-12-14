@@ -1290,8 +1290,9 @@ fn unmount_after_stop_refusal(
     unmount(env)
 }
 
-/// Pull an SSH worktree's commits back, then remove its remote directory and
-/// clear the recorded location so the next `env up` can seed it again.
+/// Pull an SSH worktree's commits back, then remove its remote directory (only
+/// when thegn's seeder created it) and clear the recorded location so the next
+/// `env up` can seed it again.
 fn down_ssh(
     cfg: &Config,
     env: &thegn_core::env::Environment,
@@ -1320,28 +1321,40 @@ fn down_ssh(
             )
         }
     }
-    if let Err(error) =
-        crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(ssh, path, "ssh")
-    {
-        msg::warn(&format!(
-            "could not reap remote SSH sessions for {path}: {error}"
-        ));
-    }
     let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
-    let removed = transport.remove_worktree(path)?;
-    let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
+    let db = Db::open().context("open the state DB to clear the SSH worktree location")?;
+    let recorded_location = db.location_for(wt)?;
+    let shared_legacy_location = match recorded_location.as_deref() {
+        Some(location) => db.worktree_location_used_by_other(wt, location)?,
+        None => false,
+    };
+    let removal = if shared_legacy_location || !transport.removal_eligible(path)? {
+        crate::ssh_seed::WorktreeRemoval::NotSeeded
+    } else {
+        if let Err(error) =
+            crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(ssh, path, "ssh")
+        {
+            msg::warn(&format!(
+                "could not reap remote SSH sessions for {path}: {error}"
+            ));
+        }
+        transport.remove_worktree(path)?
+    };
     db.set_worktree_location(wt, "local")
-        .with_context(|| format!("clear the removed SSH worktree location for {wt}"))?;
+        .with_context(|| format!("clear the SSH worktree location for {wt}"))?;
     let recorded = db.location_for(wt)?;
     anyhow::ensure!(
         recorded.as_deref() == Some("local"),
-        "env down: removed {path}, but could not record {wt} as local"
+        "env down: could not record {wt} as local after processing {path}"
     );
-    outln!(
-        "env {} is down; remote worktree directory {}",
-        env.name,
-        if removed { "removed" } else { "already absent" }
-    );
+    let outcome = match removal {
+        crate::ssh_seed::WorktreeRemoval::Removed => "remote worktree directory removed",
+        crate::ssh_seed::WorktreeRemoval::Absent => "remote worktree directory already absent",
+        crate::ssh_seed::WorktreeRemoval::NotSeeded => {
+            "remote worktree directory kept (thegn did not seed it); location cleared"
+        }
+    };
+    outln!("env {} is down; {outcome}", env.name);
     Ok(())
 }
 
@@ -4295,9 +4308,8 @@ mod ssh_down_tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    fn prepare(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn prepare(root: &Path, remote: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let local = root.join("local");
-        let remote = root.join("remote");
         std::fs::create_dir_all(&local).unwrap();
         git(&local, &["init", "-q", "-b", "main"]);
         git(&local, &["config", "user.name", "SSH Down Test"]);
@@ -4319,6 +4331,7 @@ mod ssh_down_tests {
             ],
         );
         git(&local, &["checkout", "-q", "-b", "lane"]);
+        std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
         git(
             &local,
             &[
@@ -4347,7 +4360,7 @@ mod ssh_down_tests {
                 None,
             )
             .unwrap();
-        (local, remote)
+        (local, remote.to_path_buf())
     }
 
     fn fake_ssh(root: &Path) -> String {
@@ -4358,7 +4371,7 @@ mod ssh_down_tests {
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\nfor arg do previous=$remote; remote=$arg; done\nprintf '%s\\n' \"$previous\" >> {}\nexec /bin/sh -c \"$remote\"\n",
+                "#!/bin/sh\nfor arg do previous=$remote; remote=$arg; done\nprintf '%s\\n%s\\n' \"$previous\" \"$remote\" >> {}\nexec /bin/sh -c \"$remote\"\n",
                 thegn_core::util::sh_quote(&root.join("ssh.log").to_string_lossy())
             ),
         )
@@ -4396,7 +4409,8 @@ mod ssh_down_tests {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
         let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
-        let (local, remote) = prepare(root.path());
+        let remote = _state.root().join("thegn-worktrees/app/feat-0123abcd");
+        let (local, remote) = prepare(root.path(), &remote);
         std::fs::write(remote.join("remote"), "remote commit\n").unwrap();
         git(&remote, &["add", "remote"]);
         git(&remote, &["commit", "-q", "-m", "remote commit"]);
@@ -4427,7 +4441,8 @@ mod ssh_down_tests {
         );
 
         let diverged = root.path().join("diverged");
-        let (local, remote) = prepare(&diverged);
+        let remote = _state.root().join("thegn-worktrees/app/feat-0123abcd");
+        let (local, remote) = prepare(&diverged, &remote);
         std::fs::write(local.join("local"), "local commit\n").unwrap();
         git(&local, &["add", "local"]);
         git(&local, &["commit", "-q", "-m", "local commit"]);
@@ -4446,6 +4461,81 @@ mod ssh_down_tests {
         assert!(format!("{error:#}").contains("remote worktree kept at"));
         assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
         assert!(remote.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_clears_foreign_location_without_reaping_or_removing_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let remote = state.root().join("srv/repo");
+        let (local, remote) = prepare(root.path(), &remote);
+
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert!(remote.exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+        let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
+        assert!(!ssh_log.contains("ps -ww -axo pid="), "{ssh_log}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_keeps_shared_legacy_checkout_for_the_other_row() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let remote = state.root().join("thegn-worktrees/app/legacy");
+        let (local, remote) = prepare(root.path(), &remote);
+        let target = SshTarget::plain("127.0.0.1".into(), 22, false);
+        let shared_location = GitLoc::remote_db_string_for(&target, remote.to_str().unwrap());
+        Db::open()
+            .unwrap()
+            .put_worktree(
+                "test",
+                "/other/local",
+                "/other/local",
+                "legacy",
+                Some(&shared_location),
+                None,
+            )
+            .unwrap();
+
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &target,
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert!(remote.exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+        let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
+        assert!(!ssh_log.contains("ps -ww -axo pid="), "{ssh_log}");
     }
 }
 
