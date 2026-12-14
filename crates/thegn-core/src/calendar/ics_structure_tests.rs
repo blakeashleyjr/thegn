@@ -476,7 +476,7 @@ END:VCALENDAR";
             .as_ref()
             .map(ics_key)
             .as_deref(),
-        Some("20261012T090000Z")
+        Some("2026-10-12T09:00:00+00:00")
     );
 }
 
