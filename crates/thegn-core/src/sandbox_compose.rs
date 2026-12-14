@@ -2241,9 +2241,11 @@ mod tests {
 
     #[test]
     fn docker_context_is_resolved_once_and_remote_hardening_is_refused() {
-        let mut spec = SandboxSpec::default();
-        spec.backend = Backend::Docker;
-        spec.network = crate::config::Network::Nat;
+        let mut spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            ..SandboxSpec::default()
+        };
         let mut target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
