@@ -1309,6 +1309,25 @@ fn launchable_guarded<'a>(
             ),
         ));
     }
+    // `[sandbox] volumes` are emitted as `-v <name>:<dest>` too; a destination
+    // like `/data:ro,exec` would smuggle extra `-v` options past the gate above.
+    // The name is admitted by `admit_volumes`; the destination is checked here.
+    if view.backend.profile().family == BackendFamily::Oci
+        && let Some((_, dest)) = view
+            .volumes
+            .iter()
+            .find(|(_, dest)| crate::sandbox_mounts::mount_path_unsafe(dest))
+    {
+        return Err(refusal(
+            spec,
+            RefusalClass::UnsafeMountPath,
+            Some(dest.clone()),
+            format!(
+                "OCI volume destination `{dest}` contains whitespace, a quote, a backslash or ':' \
+                 which a `-v` spec cannot express safely"
+            ),
+        ));
+    }
     if view.backend.profile().family == BackendFamily::Systemd {
         systemd_mount_props(&view).map_err(|message| {
             refusal(
@@ -3472,7 +3491,15 @@ fn running_containers_impl(with_stats: bool) -> Vec<ContainerInfo> {
         crate::sandbox_backend::available_for_listing,
         |backend, args| run_local_output(&backend_prefix(backend), args),
         oci_stats,
+        docker_resolves_to_podman,
     )
+}
+
+fn docker_resolves_to_podman() -> bool {
+    let mut argv = backend_prefix(Backend::Docker);
+    argv.push("--version".into());
+    output_with_timeout(&argv, PROBE_TIMEOUT)
+        .is_some_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
 }
 
 fn running_containers_with(
@@ -3480,6 +3507,7 @@ fn running_containers_with(
     mut available: impl FnMut(Backend) -> RuntimeProbe,
     mut run: impl FnMut(Backend, &[&str]) -> Option<String>,
     mut stats: impl FnMut(Backend) -> std::collections::HashMap<String, ContainerStat>,
+    mut docker_resolves_to_podman: impl FnMut() -> bool,
 ) -> Vec<ContainerInfo> {
     let mut out = Vec::new();
     if available(Backend::Podman) == RuntimeProbe::Present
@@ -3503,11 +3531,18 @@ fn running_containers_with(
         }
         out.extend(rows);
     }
-    if out.is_empty()
-        && available(Backend::Docker) == RuntimeProbe::Present
+    // Docker is listed even when podman returned rows: a host can run both
+    // engines. Only suppress same-name rows when the docker command resolves to
+    // the podman-docker shim; real engines can own same-named containers.
+    if available(Backend::Docker) == RuntimeProbe::Present
         && let Some(stdout) = run(Backend::Docker, &["ps", "--format", "{{json .}}"])
     {
         let mut rows = parse_docker_ps(&stdout);
+        if !out.is_empty() && docker_resolves_to_podman() {
+            let seen: std::collections::HashSet<String> =
+                out.iter().map(|c: &ContainerInfo| c.name.clone()).collect();
+            rows.retain(|c| !seen.contains(&c.name));
+        }
         if with_stats {
             apply_stats(&mut rows, &stats(Backend::Docker));
         }
@@ -5724,13 +5759,21 @@ fn backend_enter_argv_guarded_with_env(
             // inlined into the remote command string.
             let (inline_env, secret_env) = partition_secret_env(spec);
             if spec.placement.is_local() {
+                let (secret_env, unsafe_keys) =
+                    split_env_file_unsafe_secrets(&spec.name, secret_env);
+                if !unsafe_keys.is_empty() {
+                    omitted_secrets.extend(unsafe_keys);
+                    omitted_secrets.sort();
+                    omitted_secrets.dedup();
+                }
                 let state_home = util::xdg_state_home();
-                if let Some(envfile) = write_secret_env_file_in(
+                if let Some(envfile) = write_secret_env_file_as(
                     &state_home,
                     std::path::Path::new("thegn/sandbox-env"),
                     &spec.name,
                     &secret_env,
                     true,
+                    EnvFileSyntax::Systemd,
                 ) {
                     let dir = state_home.join("thegn/sandbox-env");
                     let guard = SecretEnvFile::adopt(dir, envfile);
@@ -5948,6 +5991,72 @@ fn write_secret_env_file_in(
     secret: &[(&String, &String)],
     generation: bool,
 ) -> Option<PathBuf> {
+    write_secret_env_file_as(anchor, rel, name, secret, generation, EnvFileSyntax::Oci)
+}
+
+/// The record syntax of a secret env-file, which differs per consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvFileSyntax {
+    /// `docker`/`podman --env-file`: `K=V` with the value taken verbatim.
+    Oci,
+    /// systemd `EnvironmentFile=`: an unquoted value is whitespace-trimmed, has
+    /// its surrounding quotes stripped and its backslash escapes processed, so
+    /// the value is written double-quoted with `\`, `"`, `$` and backtick
+    /// escaped (the set systemd's double-quote state unescapes).
+    Systemd,
+}
+
+/// One env-file record, or `None` when the value cannot be carried: neither
+/// syntax can express a `\n` or `\r` (the remainder would become a new record).
+fn env_file_record(syntax: EnvFileSyntax, key: &str, value: &str) -> Option<String> {
+    if value.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(match syntax {
+        EnvFileSyntax::Oci => format!("{key}={value}\n"),
+        EnvFileSyntax::Systemd => {
+            let mut quoted = String::with_capacity(value.len() + 2);
+            for ch in value.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            format!("{key}=\"{quoted}\"\n")
+        }
+    })
+}
+
+/// Split off host-sourced secrets whose values no env-file can carry (a `\n`
+/// or `\r` would split into a second record), warning with keys only. The
+/// returned keys are omitted from the pane rather than delivered mangled.
+fn split_env_file_unsafe_secrets<'a>(
+    name: &str,
+    secret: EnvPairs<'a>,
+) -> (EnvPairs<'a>, Vec<String>) {
+    let (unsafe_pairs, safe): (EnvPairs<'a>, EnvPairs<'a>) = secret
+        .into_iter()
+        .partition(|(_, value)| value.contains(['\n', '\r']));
+    let keys: Vec<String> = unsafe_pairs.iter().map(|(k, _)| k.to_string()).collect();
+    if !keys.is_empty() {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            name = %name,
+            keys = %secret_keys(&unsafe_pairs),
+            "host-sourced secret values containing a line break cannot be carried in an env-file; omitting them"
+        );
+    }
+    (safe, keys)
+}
+
+fn write_secret_env_file_as(
+    anchor: &std::path::Path,
+    rel: &std::path::Path,
+    name: &str,
+    secret: &[(&String, &String)],
+    generation: bool,
+    syntax: EnvFileSyntax,
+) -> Option<PathBuf> {
     if secret.is_empty() {
         return None;
     }
@@ -5961,7 +6070,12 @@ fn write_secret_env_file_in(
     } else {
         format!("{name}.env")
     };
-    let body: String = secret.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    // Callers drop line-broken values first (with a keys-only warning); skipping
+    // them here too keeps one from ever splitting into a forged extra record.
+    let body: String = secret
+        .iter()
+        .filter_map(|(k, v)| env_file_record(syntax, k, v))
+        .collect();
     match dir.write_owner_only_atomic(&file_name, body.as_bytes()) {
         Ok(path) => Some(path),
         Err(error) => {
@@ -6509,6 +6623,7 @@ fn oci_create_opts_in(
     if oci_create_uses_stdin(spec) && !stdin_secret_env.is_empty() {
         v.extend(["--env-file".into(), "/dev/stdin".into()]);
     } else if spec.placement.is_local() {
+        let (secret_env, _omitted) = split_env_file_unsafe_secrets(&spec.name, secret_env);
         if let Some(envfile) = write_secret_env_file(&spec.name, &secret_env, true) {
             v.extend(["--env-file".into(), envfile.to_string_lossy().into_owned()]);
         } else if !secret_env.is_empty() {
@@ -7403,6 +7518,10 @@ impl PruneReport {
 /// foreign resource is never targeted; persistent-role volumes are skipped and
 /// named. When `execute` is false this only lists candidates (the dry-run /
 /// pre-confirm plan); when true it removes each and returns what it removed.
+///
+/// A resource whose removal fails (an image still used by a container, a volume
+/// still mounted, a timed-out engine) is left out of the executed report and
+/// its bytes are not counted as reclaimed.
 pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
     let backends: Vec<Backend> = [Backend::Podman, Backend::PodmanRootful, Backend::Docker]
         .into_iter()

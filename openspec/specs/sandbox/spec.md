@@ -528,8 +528,9 @@ A sealed launch SHALL be refused, never run weaker and never downgraded to the
 host, when the backend/config would leave `$HOME` visible or no sandbox is
 produced: no filesystem boundary (host, Windows, WSL), `file_access = "all"`,
 an unset or unresolvable `$HOME`, a systemd `$HOME` outside `/home`, `/root` and
-`/run/user`, a systemd or OCI mount path containing whitespace, a quote, a
-backslash or `:`, and a pane anchored at `$HOME`. With `[sandbox] enabled =
+`/run/user`, a systemd or OCI mount path (an OCI `[sandbox] volumes`
+destination included) containing whitespace, a quote, a backslash or `:`, and
+a pane anchored at `$HOME`. With `[sandbox] enabled =
 false` (the user's explicit choice) the profile is not enforced and `thegn
 doctor` SHALL say so. The read-write automatic caches remain an integrity (not
 confidentiality) exposure.
@@ -2230,6 +2231,25 @@ The refusal SHALL name no secret value. Captured stderr from the stdin
 carrier SHALL remain bounded and SHALL redact every delivered value. Synthetic
 pairs whose values are absent from the host environment (for example
 `THEGN_SANDBOX`) are not secrets and MAY stay inline.
+
+A private env-file SHALL NOT carry a value containing CR or LF: such a secret
+SHALL be omitted with the keys-only warning rather than split into a forged
+record. The systemd `EnvironmentFile` SHALL write every value double-quoted
+with `\`, `"`, `$` and backtick backslash-escaped, so systemd's parser reads
+each value back byte-for-byte (no quote stripping, escape processing or
+whitespace trimming).
+
+#### Scenario: Systemd env-file preserves a quoted, backslashed secret
+
+- **WHEN** a local systemd pane inherits a host secret `TOKEN='ab\cd'`
+- **THEN** the env-file holds `TOKEN="'ab\\cd'"` and the pane sees `'ab\cd'`
+
+#### Scenario: Multi-line secret is omitted, not split
+
+- **WHEN** a host-sourced secret value contains a newline (a PEM block) and
+  the launch uses a private on-disk env-file
+- **THEN** its key is omitted with a keys-only warning and no line of the
+  value becomes an env-file record
 
 #### Scenario: Local launch keeps a passthrough token off argv
 
