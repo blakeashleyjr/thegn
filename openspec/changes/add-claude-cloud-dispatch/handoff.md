@@ -12,7 +12,7 @@
   documents `--cloud`, `--output-format json`, and the `{ok, session_id, url}`
   success result. It states a `Branch … is not on GitHub` notice may accompany
   a created session, and describes bundle forcing with `CCR_FORCE_BUNDLE`.
-- [THE-2850's owner-account verification](https://linear.app/blakeashley/issue/THE-2850/claude-cloud-s0-verify-scriptable-dispatch-on-the-owners-account)
+- THE-2850's owner-account verification
   could not be opened from this environment. The `(2, 1, 0)` minimum version
   remains provisional; the recorded creation stdout and exit status have not
   been checked into hermetic fixtures.
