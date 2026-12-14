@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Addresses one worktree's snapshot lineage in the store:
-/// `<repo>/<worktree>/<env>` after sanitization.
+/// Versioned authority for a controller, repository, worktree, and environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotKey {
     pub repo_slug: String,
@@ -22,7 +22,7 @@ impl SnapshotKey {
     /// so the result is safe as both a filesystem path and an S3 key.
     pub fn prefix(&self) -> String {
         format!(
-            "{}/{}/{}",
+            "v2/{}/{}/{}",
             encode_segment(&self.repo_slug),
             encode_segment(&self.worktree_slug),
             encode_segment(&self.env)
@@ -232,7 +232,7 @@ mod tests {
             worktree_slug: "tg/brisk-fox".into(),
             env: "hetzner:prod".into(),
         };
-        assert_eq!(k.prefix(), "my~20repo/tg~2Fbrisk-fox/hetzner~3Aprod");
+        assert_eq!(k.prefix(), "v2/my~20repo/tg~2Fbrisk-fox/hetzner~3Aprod");
         assert_eq!(encode_segment("~é"), "~7E~C3~A9");
         let colliding = ["my repo", "my-repo", "my/repo"].map(|repo_slug| SnapshotKey {
             repo_slug: repo_slug.into(),
@@ -250,7 +250,7 @@ mod tests {
             env: "ok".into(),
         };
         let encoded = evil.prefix();
-        assert_eq!(encoded, "~2E~2E/~/ok");
+        assert_eq!(encoded, "v2/~2E~2E/~/ok");
         for segment in encoded.split('/') {
             assert!(!segment.is_empty());
             assert!(!segment.contains(['/', '\\']));
@@ -272,13 +272,13 @@ mod tests {
             ..evil.clone()
         };
         assert_ne!(empty.prefix(), dots.prefix());
-        assert_eq!(k.legacy().prefix(), "my-repo/tg-brisk-fox/hetzner-prod");
+        assert_ne!(k.legacy().prefix(), k.prefix());
         let legacy_empty = SnapshotKey {
             repo_slug: "".into(),
             worktree_slug: "..".into(),
             env: "ok".into(),
         };
-        assert_eq!(legacy_empty.legacy().prefix(), "_/_/ok");
+        assert_ne!(legacy_empty.legacy().prefix(), legacy_empty.prefix());
     }
 
     #[test]

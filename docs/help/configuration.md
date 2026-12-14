@@ -212,6 +212,9 @@ missing or unavailable; presence checks do not cache that result as absent.
   `dir`, set it to the absolute path of the old store or move that store to the
   new state-relative location before restarting the host. Otherwise restore
   looks for saved IDs under the newly resolved root.
+  Snapshot authority keys are versioned and scoped to the controller database
+  and canonical repository/worktree paths. Older lossy snapshot prefixes are
+  quarantined and are not considered during restore.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the

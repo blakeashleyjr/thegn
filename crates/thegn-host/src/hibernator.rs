@@ -101,22 +101,53 @@ pub(crate) fn is_hibernated(worktree: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The snapshot key for one worktree: repo slug / worktree dir name / env.
+/// The v2 snapshot authority binds the controller database and canonical paths.
 fn snapshot_key(
     db: &thegn_core::db::Db,
     repo_root: &Path,
     worktree: &str,
     env: &str,
 ) -> anyhow::Result<SnapshotKey> {
-    let wt_slug = Path::new(worktree)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| worktree.to_string());
+    let controller = db
+        .file_path()
+        .ok_or_else(|| {
+            anyhow::anyhow!("snapshot authority requires a file-backed controller database")
+        })?
+        .canonicalize()
+        .context("canonicalize controller database path")?;
+    let repo_identity = repo_root
+        .canonicalize()
+        .context("canonicalize snapshot repository path")?;
+    let worktree_identity = Path::new(worktree)
+        .canonicalize()
+        .context("canonicalize snapshot worktree path")?;
     Ok(SnapshotKey {
-        repo_slug: thegn_core::repo::repo_slug_with_checked(db, repo_root)?,
-        worktree_slug: wt_slug,
-        env: env.to_string(),
+        repo_slug: path_authority(&repo_identity),
+        worktree_slug: path_authority(&worktree_identity),
+        env: format!("{env}\0{}", path_authority(&controller)),
     })
+}
+
+fn path_authority(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        encode_authority(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        encode_authority(path.to_string_lossy().as_bytes())
+    }
+}
+
+fn encode_authority(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2 + 5);
+    encoded.push_str("path-");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 /// Open the configured snapshot store with the host secret chain.
@@ -653,19 +684,10 @@ fn restore_into_sandbox(
         .ok_or_else(|| anyhow::anyhow!("no hibernation row for {worktree}"))?;
     let key = snapshot_key(db, Path::new(&row.repo_path), worktree, &row.env_name)?;
     let store = open_store(&cfg.lifecycle.snapshot)?;
-    let legacy_key = key.legacy();
-    let (restore_key, manifest) = match store.get_manifest(&key, snapshot_id) {
-        Ok(manifest) => (&key, manifest),
-        Err(primary) if legacy_key != key => match store.get_manifest(&legacy_key, snapshot_id) {
-            Ok(manifest) => (&legacy_key, manifest),
-            Err(legacy) => {
-                return Err(anyhow::anyhow!(
-                    "snapshot manifest lookup failed: {primary:#}; legacy key: {legacy:#}"
-                ));
-            }
-        },
-        Err(error) => return Err(error),
-    };
+    // Legacy prefixes were derived from lossy slugs and cannot be attributed
+    // safely to this controller. Keep them quarantined from v2 restores.
+    let restore_key = &key;
+    let manifest = store.get_manifest(&key, snapshot_id)?;
 
     let replay_manifest = syncstate::manifest_for_snapshot(&manifest.artifacts);
     let mut names = Vec::new();
@@ -934,6 +956,7 @@ fn capture_to_store(
     )
     .context("could not create a private capture staging directory")?;
 
+    let mut attempted_generation = None;
     let capture = (|| -> anyhow::Result<SnapshotManifest> {
         let out = exec_capture(
             provider,
@@ -965,6 +988,7 @@ fn capture_to_store(
         let generation = generation_hex(generation);
         let id_probe = SnapshotManifest::new(head, &report.branch, created_at, Vec::new())
             .with_generation(&generation);
+        attempted_generation = Some(id_probe.id.clone());
 
         let mut metas: Vec<ArtifactMeta> = Vec::new();
         for a in &report.artifacts {
@@ -1001,17 +1025,7 @@ fn capture_to_store(
             .with_generation(&generation);
         store.put_manifest(key, &manifest)?;
 
-        if let Err(error) = verify_published(store, key, &manifest) {
-            if let Err(cleanup) = store.delete(key, &manifest.id) {
-                tracing::debug!(
-                    target: "thegn::hibernate",
-                    %cleanup,
-                    id = %manifest.id,
-                    "could not delete an unverified snapshot generation"
-                );
-            }
-            return Err(error);
-        }
+        verify_published(store, key, &manifest)?;
 
         // Retention: prune older snapshots only after this one reads back intact.
         match store.list(key) {
@@ -1033,6 +1047,34 @@ fn capture_to_store(
         }
         Ok(manifest)
     })();
+
+    if capture.is_err()
+        && let Some(generation) = attempted_generation.as_deref()
+    {
+        match store.list(key) {
+            Ok(published) if published.iter().all(|manifest| manifest.id != generation) => {
+                if let Err(cleanup) = store.delete(key, generation) {
+                    tracing::warn!(
+                        target: "thegn::hibernate",
+                        %cleanup,
+                        id = %generation,
+                        "could not clean up an interrupted snapshot generation"
+                    );
+                }
+            }
+            Ok(_) => tracing::warn!(
+                target: "thegn::hibernate",
+                id = %generation,
+                "leaving a visible failed snapshot generation intact"
+            ),
+            Err(error) => tracing::warn!(
+                target: "thegn::hibernate",
+                %error,
+                id = %generation,
+                "could not determine whether a failed snapshot generation is committed"
+            ),
+        }
+    }
 
     let cleanup = exec_capture(
         provider,
@@ -1158,19 +1200,26 @@ mod tests {
     use thegn_core::store::WorkspaceStore;
 
     #[test]
-    fn snapshot_key_uses_repo_slug_worktree_dirname_env() {
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let k = snapshot_key(
-            &db,
-            Path::new("/home/u/code/myrepo"),
-            "/home/u/wt/tg-fox",
-            "hetzner",
-        )
-        .unwrap();
-        assert_eq!(k.repo_slug, "myrepo");
-        assert_eq!(k.worktree_slug, "tg-fox");
-        assert_eq!(k.env, "hetzner");
-        assert!(k.prefix().ends_with("/tg-fox/hetzner"));
+    fn snapshot_key_uses_controller_and_canonical_paths() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        let worktree = scratch.path().join("wt/tg-fox");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let db = thegn_core::db::Db::open_at(&scratch.path().join("controller.sqlite")).unwrap();
+        let k = snapshot_key(&db, &repo, worktree.to_str().unwrap(), "hetzner").unwrap();
+        assert_eq!(k.repo_slug, path_authority(&repo.canonicalize().unwrap()));
+        assert_eq!(
+            k.worktree_slug,
+            path_authority(&worktree.canonicalize().unwrap())
+        );
+        assert!(k.env.starts_with("hetzner\0"));
+        assert!(k.prefix().starts_with("v2/"));
+
+        let other_db =
+            thegn_core::db::Db::open_at(&scratch.path().join("other-controller.sqlite")).unwrap();
+        let other = snapshot_key(&other_db, &repo, worktree.to_str().unwrap(), "hetzner").unwrap();
+        assert_ne!(k.prefix(), other.prefix());
     }
 
     #[test]

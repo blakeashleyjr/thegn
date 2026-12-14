@@ -74,6 +74,123 @@ fn refuses_symlinked_staging_candidate() {
 }
 
 #[test]
+fn list_and_delete_refuse_symlinked_snapshot_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let outside = tmp.path().join("outside");
+    let outside_store = store(&outside);
+    let outside_manifest = manifest();
+    outside_store
+        .put(&k, &outside_manifest.id, "bundle", b"data")
+        .unwrap();
+    outside_store.put_manifest(&k, &outside_manifest).unwrap();
+    let prefix_store = store(tmp.path());
+    let committed = manifest();
+    prefix_store
+        .put(&k, &committed.id, "bundle", b"data")
+        .unwrap();
+    prefix_store.put_manifest(&k, &committed).unwrap();
+    let prefix = prefix_store.root.join(k.prefix());
+    std::os::unix::fs::symlink(
+        &outside.join(k.prefix()).join(&outside_manifest.id),
+        prefix.join("linked-generation"),
+    )
+    .unwrap();
+
+    assert!(s.list(&k).is_err());
+    assert!(s.delete(&k, "linked-generation").is_err());
+    assert_eq!(
+        outside_store
+            .get(&k, &outside_manifest.id, "bundle")
+            .unwrap(),
+        b"data"
+    );
+    assert_eq!(
+        outside_store
+            .get_manifest(&k, &outside_manifest.id)
+            .unwrap(),
+        outside_manifest
+    );
+}
+
+#[test]
+fn refuses_symlinked_snapshot_root_and_ancestor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let target = outside.join("canary");
+    fs::write(&target, b"keep").unwrap();
+    let root_link = tmp.path().join("root-link");
+    std::os::unix::fs::symlink(&outside, &root_link).unwrap();
+
+    let root_store = store(&root_link);
+    assert!(
+        root_store
+            .put(&key(), "gen-root", "bundle", b"bad")
+            .is_err()
+    );
+
+    let parent_link = tmp.path().join("parent-link");
+    std::os::unix::fs::symlink(&outside, &parent_link).unwrap();
+    let parent_store = store(&parent_link.join("store"));
+    assert!(
+        parent_store
+            .put(&key(), "gen-parent", "bundle", b"bad")
+            .is_err()
+    );
+    assert_eq!(fs::read(target).unwrap(), b"keep");
+    assert!(!outside.join(key().prefix()).exists());
+}
+
+#[test]
+fn publication_tightens_existing_directories_to_owner_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let s = store(&root);
+    let k = key();
+    let m = manifest();
+
+    s.put(&k, &m.id, "bundle", b"data").unwrap();
+    s.put_manifest(&k, &m).unwrap();
+
+    let mut directory = root;
+    assert_eq!(
+        thegn_core::fsperm::mode_bits(&directory).unwrap(),
+        Some(0o700)
+    );
+    for component in Path::new(&k.prefix()).components() {
+        directory.push(component.as_os_str());
+        assert_eq!(
+            thegn_core::fsperm::mode_bits(&directory).unwrap(),
+            Some(0o700)
+        );
+    }
+    directory.push(&m.id);
+    assert_eq!(
+        thegn_core::fsperm::mode_bits(&directory).unwrap(),
+        Some(0o700)
+    );
+}
+
+#[test]
+fn newly_created_store_root_is_reopenable_after_acknowledged_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("new-parent/store");
+    let first = store(&root);
+    let k = key();
+    let m = manifest();
+    first.put(&k, &m.id, "bundle", b"data").unwrap();
+    first.put_manifest(&k, &m).unwrap();
+
+    let reopened = store(&root);
+    assert_eq!(reopened.get_manifest(&k, &m.id).unwrap(), m);
+    assert_eq!(reopened.get(&k, &m.id, "bundle").unwrap(), b"data");
+}
+
+#[test]
 fn accepts_legacy_private_directories_and_rejects_writable_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let s = store(tmp.path());
