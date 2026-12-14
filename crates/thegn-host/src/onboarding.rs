@@ -239,15 +239,6 @@ const KEYMAP_PRESETS: &[&str] = &["default", "vscode", "jetbrains"];
 const ISSUE_PROVIDERS: &[&str] = &["none", "github", "linear", "jira"];
 const FORGE_KINDS: &[&str] = &["github", "ghe", "forgejo", "gitea"];
 
-fn canonical_keymap_preset(preset: &str) -> String {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "" | "default" => "default".to_string(),
-        "vscode" | "vs-code" | "code" => "vscode".to_string(),
-        "jetbrains" | "intellij" | "idea" => "jetbrains".to_string(),
-        _ => preset.to_string(),
-    }
-}
-
 /// Push a blank spacer line followed by `line` (a small body-lines helper).
 fn blank_then(lines: &mut Vec<Line>, line: Line) {
     lines.push(Line::segs(vec![sp(0)]));
@@ -303,8 +294,6 @@ pub struct OnboardingWizard {
     sandbox_sel: usize,
     profile_sel: usize,
     // Appearance
-    theme_rows: Vec<String>,
-    keymap_rows: Vec<String>,
     theme_sel: usize,
     keymap_sel: usize,
     keyring: bool,
@@ -330,12 +319,11 @@ impl OnboardingWizard {
         } else {
             cfg.theme.preset.clone()
         };
-        let configured_keymap = if cfg.keymap_preset.is_empty() {
+        let keymap = if cfg.keymap_preset.is_empty() {
             "default".to_string()
         } else {
             crate::keymap::canonical_keymap_preset(&cfg.keymap_preset).to_string()
         };
-        let keymap = canonical_keymap_preset(&configured_keymap);
         // Cycle rows: "auto" + the effective chain (a concrete configured
         // backend collapses the chain to itself, mirroring doctor's view).
         let mut sandbox_rows = vec!["auto".to_string()];
@@ -352,20 +340,6 @@ impl OnboardingWizard {
             );
         }
         let pos = |list: &[&str], v: &str| list.iter().position(|x| *x == v).unwrap_or(0);
-        let mut theme_rows: Vec<String> = thegn_core::theme::PRESETS
-            .iter()
-            .map(|preset| preset.to_string())
-            .collect();
-        if !theme_rows.contains(&theme) {
-            theme_rows.insert(0, theme.clone());
-        }
-        let mut keymap_rows: Vec<String> = KEYMAP_PRESETS
-            .iter()
-            .map(|preset| preset.to_string())
-            .collect();
-        if !keymap_rows.contains(&keymap) {
-            keymap_rows.insert(0, keymap.clone());
-        }
         // Explicit issue accounts already in config → the display list.
         let issue_accounts: Vec<(String, String)> = cfg
             .issues
@@ -438,16 +412,11 @@ impl OnboardingWizard {
             sandbox_rows,
             sandbox_avail: Probe::Idle,
             profile_sel: pos(SANDBOX_PROFILES, &profile),
-            theme_sel: theme_rows
+            theme_sel: thegn_core::theme::PRESETS
                 .iter()
-                .position(|preset| *preset == theme)
+                .position(|p| *p == theme)
                 .unwrap_or(0),
-            keymap_sel: keymap_rows
-                .iter()
-                .position(|preset| *preset == keymap)
-                .unwrap_or(0),
-            theme_rows,
-            keymap_rows,
+            keymap_sel: pos(KEYMAP_PRESETS, &keymap),
             keyring: crate::secret::keyring_available(),
             hint_new_worktree: crate::keymap::chord_hint_for(cfg, "new-worktree")
                 .unwrap_or_else(|| "alt-w".to_string()),
@@ -607,14 +576,14 @@ impl OnboardingWizard {
                 }
             }
             Step::Appearance => {
-                let theme = &self.theme_rows[self.theme_sel];
+                let theme = thegn_core::theme::PRESETS[self.theme_sel];
                 if changed(theme, &self.init_theme) {
                     w.push(WriteOp::Set {
                         key: "theme.preset".into(),
-                        value: theme.clone(),
+                        value: theme.to_string(),
                     });
                 }
-                let keymap = &self.keymap_rows[self.keymap_sel];
+                let keymap = KEYMAP_PRESETS[self.keymap_sel];
                 if changed(keymap, &self.init_keymap) {
                     w.push(WriteOp::KeymapPreset(keymap.to_string()));
                 }
@@ -633,14 +602,7 @@ impl OnboardingWizard {
             writes.extend(self.commit_issue_draft());
         }
         if self.step == Step::Forge {
-            let name = self.forge_name.trim();
-            let replaces_existing = self
-                .forges
-                .iter()
-                .any(|(configured, _)| configured.as_str() == name);
-            if !replaces_existing {
-                writes.extend(self.commit_forge_draft());
-            }
+            writes.extend(self.commit_forge_draft());
         }
         let mut effects = Effects {
             writes,
@@ -718,16 +680,7 @@ impl OnboardingWizard {
     /// `gh` auth action at the top of the step).
     fn forge_account_actions(&self) -> Vec<&'static str> {
         if self.forge_draft_has_content() {
-            let action = if self
-                .forges
-                .iter()
-                .any(|(name, _)| name.as_str() == self.forge_name.trim())
-            {
-                "replace forge"
-            } else {
-                "add forge"
-            };
-            vec![action, "continue"]
+            vec!["add forge", "continue"]
         } else {
             vec!["continue"]
         }
@@ -908,8 +861,10 @@ impl OnboardingWizard {
             Field::SandboxProfile => {
                 self.profile_sel = wrap(self.profile_sel, SANDBOX_PROFILES.len())
             }
-            Field::ThemePreset => self.theme_sel = wrap(self.theme_sel, self.theme_rows.len()),
-            Field::KeymapPreset => self.keymap_sel = wrap(self.keymap_sel, self.keymap_rows.len()),
+            Field::ThemePreset => {
+                self.theme_sel = wrap(self.theme_sel, thegn_core::theme::PRESETS.len())
+            }
+            Field::KeymapPreset => self.keymap_sel = wrap(self.keymap_sel, KEYMAP_PRESETS.len()),
             _ => {}
         }
     }
@@ -1017,7 +972,7 @@ impl OnboardingWizard {
                         .get(self.forge_account_action)
                         .copied()
                     {
-                        Some("add forge" | "replace forge") => Outcome::Do(Effects {
+                        Some("add forge") => Outcome::Do(Effects {
                             writes: self.commit_forge_draft(),
                             ..Effects::default()
                         }),
@@ -1053,7 +1008,7 @@ impl OnboardingWizard {
     fn theme_preview_outcome(&self) -> Option<Outcome> {
         (self.focus == Field::ThemePreset).then(|| {
             Outcome::Do(Effects {
-                preview_theme: Some(self.theme_rows[self.theme_sel].clone()),
+                preview_theme: Some(thegn_core::theme::PRESETS[self.theme_sel].to_string()),
                 ..Effects::default()
             })
         })
@@ -1449,12 +1404,12 @@ impl OnboardingWizard {
                 Line::segs(self.cycle_row(
                     "theme     ",
                     self.focus == Field::ThemePreset,
-                    &self.theme_rows[self.theme_sel],
+                    thegn_core::theme::PRESETS[self.theme_sel],
                 )),
                 Line::segs(self.cycle_row(
                     "keymap    ",
                     self.focus == Field::KeymapPreset,
-                    &self.keymap_rows[self.keymap_sel],
+                    KEYMAP_PRESETS[self.keymap_sel],
                 )),
                 blank(),
                 note("vscode/jetbrains layer familiar chords over the defaults."),
@@ -1825,58 +1780,6 @@ mod tests {
     }
 
     #[test]
-    fn forge_draft_names_existing_forge_as_a_replacement() {
-        let mut w = wiz();
-        w.forges.push(("corp".into(), "github".into()));
-        w.forge_name = "corp".into();
-        w.forge_host = "git.example.com".into();
-        goto(&mut w, Step::Forge);
-        assert_eq!(w.forge_account_actions(), vec!["replace forge", "continue"]);
-        while w.focus != Field::ForgeAccountAction {
-            w.move_focus(1);
-        }
-        assert!(matches!(
-            enter(&mut w),
-            Outcome::Do(e)
-                if e.writes.iter().any(|op| matches!(
-                    op,
-                    WriteOp::UpsertForge { name, host, .. }
-                        if name == "corp" && host == "git.example.com"
-                ))
-        ));
-        assert_eq!(w.forges, vec![("corp".into(), "github".into())]);
-    }
-
-    #[test]
-    fn continuing_from_either_forge_action_row_does_not_replace_existing_forge() {
-        let mut gh_row = wiz();
-        gh_row.forges.push(("corp".into(), "github".into()));
-        gh_row.forge_name = "corp".into();
-        goto(&mut gh_row, Step::Forge);
-        assert!(matches!(
-            enter(&mut gh_row),
-            Outcome::Do(e) if !e.writes.iter().any(|op| matches!(op, WriteOp::UpsertForge { .. }))
-        ));
-
-        let mut account_row = wiz();
-        account_row.forges.push(("corp".into(), "github".into()));
-        account_row.forge_name = "corp".into();
-        goto(&mut account_row, Step::Forge);
-        while account_row.focus != Field::ForgeAccountAction {
-            account_row.move_focus(1);
-        }
-        assert_eq!(
-            account_row.forge_account_actions(),
-            vec!["replace forge", "continue"]
-        );
-        account_row.handle_key(&KeyCode::RightArrow, NONE);
-        assert!(matches!(
-            enter(&mut account_row),
-            Outcome::Do(e) if !e.writes.iter().any(|op| matches!(op, WriteOp::UpsertForge { .. }))
-        ));
-    }
-
-    #[test]
     fn hosts_filled_writes_and_probes_empty_skips() {
         let mut w = wiz();
         goto(&mut w, Step::Hosts);
@@ -2015,8 +1918,8 @@ mod tests {
         cfg.keymap_preset = "vscode".into();
         cfg.repo_roots = vec!["~/code".into()];
         let w = OnboardingWizard::new(&cfg);
-        assert_eq!(w.theme_rows[w.theme_sel], "storm");
-        assert_eq!(w.keymap_rows[w.keymap_sel], "vscode");
+        assert_eq!(thegn_core::theme::PRESETS[w.theme_sel], "storm");
+        assert_eq!(KEYMAP_PRESETS[w.keymap_sel], "vscode");
         assert_eq!(w.repo_roots, "~/code");
         // Pre-filled values are the baseline: advancing writes nothing.
         let mut w = OnboardingWizard::new(&cfg);
@@ -2052,56 +1955,6 @@ mod tests {
                 ),
                 o => panic!("expected Do, got {o:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn appearance_keeps_custom_theme_and_canonicalizes_keymap_aliases() {
-        let cfg = Config {
-            theme: thegn_core::config::ThemeConfig {
-                preset: "my-user-theme".into(),
-                ..Default::default()
-            },
-            keymap_preset: "intellij".into(),
-            ..Config::default()
-        };
-        let mut w = OnboardingWizard::new(&cfg);
-        goto(&mut w, Step::Appearance);
-        let displayed: String = w
-            .body_lines()
-            .into_iter()
-            .filter_map(|line| match line {
-                crate::seg::Line::Segs(segs) => Some(
-                    segs.into_iter()
-                        .map(|segment| segment.text)
-                        .collect::<String>(),
-                ),
-                _ => None,
-            })
-            .collect();
-        assert!(displayed.contains("my-user-theme"), "{displayed:?}");
-        assert!(displayed.contains("jetbrains"), "{displayed:?}");
-        assert!(
-            w.leave_writes().is_empty(),
-            "unchanged aliases are not writes"
-        );
-
-        w.handle_key(&KeyCode::RightArrow, NONE);
-        w.move_focus(1);
-        w.handle_key(&KeyCode::RightArrow, NONE);
-        match enter(&mut w) {
-            Outcome::Do(effects) => {
-                assert!(effects.writes.contains(&WriteOp::Set {
-                    key: "theme.preset".into(),
-                    value: "prism".into(),
-                }));
-                assert!(
-                    effects
-                        .writes
-                        .contains(&WriteOp::KeymapPreset("default".into()))
-                );
-            }
-            outcome => panic!("expected Appearance advance, got {outcome:?}"),
         }
     }
 

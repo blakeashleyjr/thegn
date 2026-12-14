@@ -129,36 +129,6 @@ explicit user-gesture path.
 - **WHEN** the user invokes a host copy action
 - **THEN** the host MAY send its own bounded OSC 52 clipboard write
 
-### Requirement: Pane query strings recover after aborts
-
-The pane terminal-query parser SHALL return to top-level text after CAN or
-SUB aborts an OSC or APC string. An ESC followed by a byte other than ST inside
-one of those strings SHALL process that byte through the normal escape
-transitions, so a new query sequence is recognized. When the Kitty corner relay
-is active, it SHALL also release an APC at CAN or SUB so following emulator
-bytes reach the query parser. DCS, SOS, and PM strings SHALL remain opaque
-through their terminator, including embedded ESC sequences.
-
-#### Scenario: An aborted OSC is followed by a color query
-
-- **WHEN** a pane aborts an OSC with CAN or SUB and then sends an OSC 11 color query
-- **THEN** the query parser SHALL answer the color query
-
-#### Scenario: ESC starts a new query inside an unterminated OSC or APC
-
-- **WHEN** a pane sends ESC followed by a new OSC introducer before terminating the current OSC or APC
-- **THEN** the parser SHALL discard the incomplete string and answer the new query
-
-#### Scenario: Color query follows an aborted Kitty APC in the corner
-
-- **WHEN** a corner pane aborts an APC with CAN or SUB and then sends an OSC 11 color query
-- **THEN** the relay SHALL pass the query to the parser and the parser SHALL answer it once
-
-#### Scenario: DCS, SOS, and PM keep embedded queries opaque
-
-- **WHEN** a pane places a terminal query inside a DCS, SOS, or PM string
-- **THEN** the query parser SHALL NOT answer the embedded query
-
 ### Requirement: Bounded linear corner APC framing
 
 The corner relay SHALL examine newly received bytes in amortized linear time, retain at most 4 MiB for one APC, and emit completed pieces incrementally.

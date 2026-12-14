@@ -280,45 +280,34 @@ impl KittyRelay {
                     }
                 }
                 ScanState::Apc { escape } => {
-                    if byte == 0x18 || byte == 0x1a {
-                        // CAN/SUB aborts the APC. Do not keep swallowing the
-                        // bytes after it (an OSC query may follow in the same
-                        // stream); return the abort byte to the emulator and
-                        // resume framing at the next byte.
+                    let ended = escape && byte == b'\\';
+                    if self.partial.len() == MAX_APC_BYTES {
+                        // Release capacity too: a discarded oversized command
+                        // does not retain its 4 MiB allocation indefinitely.
                         self.partial = Vec::new();
+                        // An oversized/malformed APC inside a logical transfer
+                        // invalidates the whole unit; later Gm chunks are orphans.
                         self.drop_transfer(None, &mut None);
-                        text.push(byte);
-                        self.state = ScanState::Text;
-                    } else {
-                        let ended = escape && byte == b'\\';
-                        if self.partial.len() == MAX_APC_BYTES {
-                            // Release capacity too: a discarded oversized command
-                            // does not retain its 4 MiB allocation indefinitely.
-                            self.partial = Vec::new();
-                            // An oversized/malformed APC inside a logical transfer
-                            // invalidates the whole unit; later Gm chunks are orphans.
-                            self.drop_transfer(None, &mut None);
-                            self.state = if ended {
-                                ScanState::Text
-                            } else {
-                                ScanState::Discard {
-                                    escape: byte == ESC,
-                                }
-                            };
+                        self.state = if ended {
+                            ScanState::Text
                         } else {
-                            self.partial.push(byte);
-                            if ended {
-                                let seq = std::mem::take(&mut self.partial);
-                                let mut reservation = None;
-                                let piece =
-                                    classify(seq, content_size, &mut self.ids, &mut reservation);
-                                self.accept_piece(piece, content_size, reservation, &mut emit);
-                                self.state = ScanState::Text;
-                            } else {
-                                self.state = ScanState::Apc {
-                                    escape: byte == ESC,
-                                };
+                            ScanState::Discard {
+                                escape: byte == ESC,
                             }
+                        };
+                    } else {
+                        self.partial.push(byte);
+                        if ended {
+                            let seq = std::mem::take(&mut self.partial);
+                            let mut reservation = None;
+                            let piece =
+                                classify(seq, content_size, &mut self.ids, &mut reservation);
+                            self.accept_piece(piece, content_size, reservation, &mut emit);
+                            self.state = ScanState::Text;
+                        } else {
+                            self.state = ScanState::Apc {
+                                escape: byte == ESC,
+                            };
                         }
                     }
                 }
@@ -1557,28 +1546,6 @@ mod tests {
             pieces,
             vec![Piece::GfxAnswer(b"\x1b_Gi=31;OK\x1b\\".to_vec())]
         );
-    }
-
-    #[test]
-    fn aborted_apc_releases_following_osc_query_to_query_parser() {
-        let mut relay = KittyRelay::new();
-        let pieces = relay.feed(b"\x1b_Ga=d;\x18\x1a\x1b]11;?\x07");
-        let mut parser = crate::queries::QueryParser::default();
-        let mut replies = Vec::new();
-        for piece in pieces {
-            if let Piece::Emulator(bytes) = piece {
-                replies.extend(parser.feed(
-                    &bytes,
-                    (0, 0),
-                    (24, 80),
-                    crate::queries::PaneColors {
-                        fg: (237, 240, 248),
-                        bg: (11, 14, 22),
-                    },
-                ));
-            }
-        }
-        assert_eq!(replies, b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
     }
 
     #[test]

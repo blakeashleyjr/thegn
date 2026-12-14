@@ -40,9 +40,6 @@ enum StreamState {
     DiscardApc {
         escape: bool,
     },
-    DiscardOpaque {
-        escape: bool,
-    },
 }
 
 /// Per-pane incremental query scanner. Its bounded sequence retention follows
@@ -228,7 +225,7 @@ impl QueryParser {
                         self.body.clear();
                         StreamState::Apc { escape: false }
                     }
-                    b'P' | b'^' | b'X' => StreamState::DiscardOpaque { escape: false },
+                    b'P' | b'^' | b'X' => StreamState::DiscardApc { escape: false },
                     0x1b => StreamState::Escape,
                     b'c' => {
                         self.keyboard.reset();
@@ -257,70 +254,54 @@ impl QueryParser {
                     }
                 }
                 StreamState::Osc { escape } => {
-                    if byte == 0x18 || byte == 0x1a {
+                    let ended = byte == 7 || escape && byte == b'\\';
+                    if self.body.len() == MAX_QUERY_CONTROL {
                         self.body.clear();
-                        StreamState::Text
-                    } else if escape && byte != b'\\' {
-                        self.body.clear();
-                        self.escape_transition(byte)
-                    } else {
-                        let ended = byte == 7 || escape && byte == b'\\';
-                        if self.body.len() == MAX_QUERY_CONTROL {
-                            self.body.clear();
-                            if ended {
-                                StreamState::Text
-                            } else {
-                                StreamState::DiscardOsc {
-                                    escape: byte == 0x1b,
-                                }
-                            }
+                        if ended {
+                            StreamState::Text
                         } else {
-                            self.body.push(byte);
-                            if ended {
-                                let end = self.body.len() - if byte == 7 { 1 } else { 2 };
-                                respond_osc(&self.body[..end], colors, &mut out);
-                                self.body.clear();
-                                StreamState::Text
-                            } else if byte.is_ascii_control() && byte != 0x1b {
-                                self.body.clear();
-                                StreamState::DiscardOsc { escape: false }
-                            } else {
-                                StreamState::Osc {
-                                    escape: byte == 0x1b,
-                                }
+                            StreamState::DiscardOsc {
+                                escape: byte == 0x1b,
+                            }
+                        }
+                    } else {
+                        self.body.push(byte);
+                        if ended {
+                            let end = self.body.len() - if byte == 7 { 1 } else { 2 };
+                            respond_osc(&self.body[..end], colors, &mut out);
+                            self.body.clear();
+                            StreamState::Text
+                        } else if byte.is_ascii_control() && byte != 0x1b {
+                            self.body.clear();
+                            StreamState::DiscardOsc { escape: false }
+                        } else {
+                            StreamState::Osc {
+                                escape: byte == 0x1b,
                             }
                         }
                     }
                 }
                 StreamState::Apc { escape } => {
-                    if byte == 0x18 || byte == 0x1a {
+                    let ended = escape && byte == b'\\';
+                    if self.body.len() == MAX_QUERY_CONTROL {
                         self.body.clear();
-                        StreamState::Text
-                    } else if escape && byte != b'\\' {
-                        self.body.clear();
-                        self.escape_transition(byte)
-                    } else {
-                        let ended = escape && byte == b'\\';
-                        if self.body.len() == MAX_QUERY_CONTROL {
-                            self.body.clear();
-                            if ended {
-                                StreamState::Text
-                            } else {
-                                StreamState::DiscardApc {
-                                    escape: byte == 0x1b,
-                                }
-                            }
+                        if ended {
+                            StreamState::Text
                         } else {
-                            self.body.push(byte);
-                            if ended {
-                                let end = self.body.len() - 2;
-                                respond_apc(&self.body[..end], &mut out);
-                                self.body.clear();
-                                StreamState::Text
-                            } else {
-                                StreamState::Apc {
-                                    escape: byte == 0x1b,
-                                }
+                            StreamState::DiscardApc {
+                                escape: byte == 0x1b,
+                            }
+                        }
+                    } else {
+                        self.body.push(byte);
+                        if ended {
+                            let end = self.body.len() - 2;
+                            respond_apc(&self.body[..end], &mut out);
+                            self.body.clear();
+                            StreamState::Text
+                        } else {
+                            StreamState::Apc {
+                                escape: byte == 0x1b,
                             }
                         }
                     }
@@ -333,11 +314,8 @@ impl QueryParser {
                     }
                 }
                 StreamState::DiscardOsc { escape } => {
-                    if byte == 0x18 || byte == 0x1a || byte == 7 || escape && byte == b'\\' {
+                    if byte == 7 || escape && byte == b'\\' {
                         StreamState::Text
-                    } else if escape {
-                        self.body.clear();
-                        self.escape_transition(byte)
                     } else {
                         StreamState::DiscardOsc {
                             escape: byte == 0x1b,
@@ -345,22 +323,10 @@ impl QueryParser {
                     }
                 }
                 StreamState::DiscardApc { escape } => {
-                    if byte == 0x18 || byte == 0x1a || escape && byte == b'\\' {
+                    if escape && byte == b'\\' {
                         StreamState::Text
-                    } else if escape {
-                        self.body.clear();
-                        self.escape_transition(byte)
                     } else {
                         StreamState::DiscardApc {
-                            escape: byte == 0x1b,
-                        }
-                    }
-                }
-                StreamState::DiscardOpaque { escape } => {
-                    if byte == 0x18 || byte == 0x1a || escape && byte == b'\\' {
-                        StreamState::Text
-                    } else {
-                        StreamState::DiscardOpaque {
                             escape: byte == 0x1b,
                         }
                     }
@@ -368,30 +334,6 @@ impl QueryParser {
             };
         }
         out
-    }
-
-    fn escape_transition(&mut self, byte: u8) -> StreamState {
-        match byte {
-            b'[' => {
-                self.body.clear();
-                StreamState::Csi
-            }
-            b']' => {
-                self.body.clear();
-                StreamState::Osc { escape: false }
-            }
-            b'_' => {
-                self.body.clear();
-                StreamState::Apc { escape: false }
-            }
-            b'P' | b'^' | b'X' => StreamState::DiscardOpaque { escape: false },
-            0x1b => StreamState::Escape,
-            b'c' => {
-                self.keyboard.reset();
-                StreamState::Text
-            }
-            _ => StreamState::Text,
-        }
     }
 }
 
@@ -561,49 +503,6 @@ mod tests {
     }
 
     #[test]
-    fn aborted_osc_and_apc_strings_do_not_swallow_the_next_query() {
-        for abort in [b"\x18".as_slice(), b"\x1a".as_slice()] {
-            let mut input = b"\x1b]11;?".to_vec();
-            input.extend_from_slice(abort);
-            input.extend_from_slice(b"\x1b]11;?\x07");
-            assert_eq!(resp(&input), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
-
-            let mut input = b"\x1b_Gdiscard".to_vec();
-            input.extend_from_slice(abort);
-            input.extend_from_slice(b"\x1b]11;?\x07");
-            assert_eq!(resp(&input), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
-        }
-
-        // CAN also releases discard states reached after malformed C0 bytes.
-        for input in [
-            b"\x1b_Gbroken\t\x1a\x1b]11;?\x07".as_slice(),
-            b"\x1b]broken\x1b\x1b]11;?\x07".as_slice(),
-            b"\x1b_Gbroken\x1b\x1b]11;?\x07".as_slice(),
-        ] {
-            assert_eq!(resp(input), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
-        }
-
-        // A stray C0 makes the OSC opaque through its next embedded ESC, then
-        // that ESC starts the following top-level query.
-        assert_eq!(
-            resp(b"\x1b]broken\t\x1b]11;?\x07"),
-            b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\"
-        );
-
-        // Oversized APCs use DiscardApc, which must recover at an embedded ESC
-        // followed by a fresh OSC introducer. SUB also releases this discard
-        // state after the oversize boundary has been crossed.
-        let mut oversized_apc = b"\x1b_G".to_vec();
-        oversized_apc.extend(std::iter::repeat_n(b'x', MAX_QUERY_CONTROL + 20));
-        oversized_apc.extend_from_slice(b"\x1b]11;?\x07");
-        assert_eq!(resp(&oversized_apc), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
-        let mut oversized_apc = b"\x1b_G".to_vec();
-        oversized_apc.extend(std::iter::repeat_n(b'x', MAX_QUERY_CONTROL + 20));
-        oversized_apc.extend_from_slice(b"\x1a\x1b]11;?\x07");
-        assert_eq!(resp(&oversized_apc), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
-    }
-
-    #[test]
     fn kitty_graphics_probe_gets_an_error_reply() {
         let r = resp(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
         let s = String::from_utf8(r).unwrap();
@@ -710,8 +609,6 @@ mod tests {
             b"\x1b]x\x1b[5n\x07".as_slice(),
             b"\x1b_Gx\x1b[5n\x1b\\".as_slice(),
             b"\x1bPx\x1b[5n\x1b\\".as_slice(),
-            b"\x1b^x\x1b[5n\x1b\\".as_slice(),
-            b"\x1bXx\x1b[5n\x1b\\".as_slice(),
         ] {
             let mut parser = QueryParser::default();
             assert!(parser.feed(input, (4, 9), (24, 80), COLORS).is_empty());
