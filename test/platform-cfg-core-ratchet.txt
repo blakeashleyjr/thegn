@@ -85,3 +85,7 @@ paste_drop.rs
 # symlinked profiles directory is refused; std::os::unix::fs::symlink has no
 # portable equivalent. No production cfg.
 completion/sources.rs
+# placement.rs: TEST-ONLY `#[cfg(unix)]` tests (THE-3511) drive real `sleep`/`sh`
+# lifecycle commands to prove the bounded runner times out and reaps. No
+# production cfg.
+placement.rs
