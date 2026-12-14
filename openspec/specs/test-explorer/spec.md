@@ -46,11 +46,15 @@ braces, and Dart test result IDs SHALL include the suite path when available.
   or matches a symlink whose canonical target is outside the worktree
 - **THEN** no report outside the worktree is read
 
-#### Scenario: Structured parser recovers distinct results
+#### Scenario: RSpec recovers its JSON document from captured output
 
-- **WHEN** RSpec output contains a brace-bearing warning before its JSON document
-  or Dart reports same-named tests from different suites
-- **THEN** the JSON document is parsed and each Dart suite retains a unique result ID
+- **WHEN** captured output has text before the RSpec JSON document or diagnostics after it
+- **THEN** the RSpec document with an `examples` array is parsed
+
+#### Scenario: Dart result IDs include suite paths
+
+- **WHEN** Dart reports same-named tests from different suites
+- **THEN** each suite retains a unique result ID and merged results retain each outcome
 
 ### Requirement: Tests never auto-run and are resource-capped
 

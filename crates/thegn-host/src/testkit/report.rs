@@ -6,6 +6,7 @@
 //! no XML dependency — robust to the small, well-known shapes these tools produce.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::panel::{self, TestNode, TestNodeKind, TestState};
@@ -15,13 +16,23 @@ use crate::panel::{self, TestNode, TestNodeKind, TestState};
 /// JVM/.NET tools need.
 pub fn parse_glob(worktree: &Path, glob: &str) -> Vec<TestNode> {
     let mut nodes = Vec::new();
-    for path in glob_files(worktree, glob) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(root) = worktree.canonicalize() else {
+        return Vec::new();
+    };
+    for path in glob_files(&root, glob) {
+        let Ok(text) = read_report(&root, &path) else {
             continue;
         };
         nodes.extend(parse_report(&text));
     }
     panel::tree_from_flat_tests(nodes)
+}
+
+fn read_report(root: &Path, relative: &Path) -> std::io::Result<String> {
+    let mut file = crate::platform::open_beneath::open_regular_beneath(root, relative)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Detect format by content and parse. Public for fixture tests.
@@ -186,14 +197,12 @@ fn xml_unescape(s: &str) -> String {
 fn glob_files(worktree: &Path, glob: &str) -> Vec<PathBuf> {
     let glob_path = Path::new(glob);
     if glob_path.is_absolute()
-        || glob_path
-            .components()
-            .any(|component| {
-                matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
+        || glob_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return Vec::new();
     }
@@ -212,6 +221,7 @@ fn glob_files(worktree: &Path, glob: &str) -> Vec<PathBuf> {
     collect(
         &base,
         &root,
+        &dir_part,
         ext.as_deref(),
         recursive,
         &mut HashSet::new(),
@@ -224,22 +234,25 @@ fn glob_files(worktree: &Path, glob: &str) -> Vec<PathBuf> {
 fn collect(
     dir: &Path,
     root: &Path,
+    relative_dir: &str,
     ext: Option<&str>,
     recursive: bool,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
-    let Ok(dir) = dir.canonicalize() else {
+    let Ok(checked_dir) = dir.canonicalize() else {
         return;
     };
-    if !dir.starts_with(root) || !visited.insert(dir.clone()) {
+    if !checked_dir.starts_with(root) || !visited.insert(checked_dir.clone()) {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = std::fs::read_dir(&checked_dir) else {
         return;
     };
     for e in entries.flatten() {
-        let Ok(p) = e.path().canonicalize() else {
+        let entry_path = e.path();
+        let name = e.file_name();
+        let Ok(p) = entry_path.canonicalize() else {
             continue;
         };
         if !p.starts_with(root) {
@@ -247,15 +260,22 @@ fn collect(
         }
         if p.is_dir() {
             if recursive {
-                collect(&p, root, ext, recursive, visited, out);
+                let child = if relative_dir.is_empty() {
+                    name.to_string_lossy().into_owned()
+                } else {
+                    format!("{relative_dir}/{}", name.to_string_lossy())
+                };
+                collect(&p, root, &child, ext, recursive, visited, out);
             }
             continue;
         }
         let matches = ext
-            .map(|x| p.extension().and_then(|s| s.to_str()) == Some(x))
+            .map(|x| Path::new(&name).extension().and_then(|s| s.to_str()) == Some(x))
             .unwrap_or(true);
-        if matches {
-            out.push(p);
+        if p.is_file() {
+            if matches && let Ok(relative) = p.strip_prefix(root) {
+                out.push(relative.to_path_buf());
+            }
         }
     }
 }
@@ -357,11 +377,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
-    #[cfg(unix)]
     #[test]
     fn glob_skips_symlinked_files_outside_the_worktree() {
-        use std::os::unix::fs::symlink;
-
         let dir = std::env::temp_dir().join(format!("tg-report-link-{}", std::process::id()));
         let outside = dir.with_extension("outside");
         std::fs::create_dir_all(&dir).unwrap();
@@ -372,11 +389,88 @@ mod tests {
             r#"<testsuite><testcase name="outside"/></testsuite>"#,
         )
         .unwrap();
-        symlink(&report, dir.join("escape.xml")).unwrap();
+        if !crate::platform::test_symlink_supported() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&outside);
+            return;
+        }
+        crate::platform::test_symlink(&report, &dir.join("escape.xml")).unwrap();
 
         assert!(parse_glob(&dir, "*.xml").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&outside); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn glob_matches_alias_name_and_opens_checked_in_tree_target() {
+        let dir = std::env::temp_dir().join(format!("tg-report-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.data");
+        std::fs::write(
+            &target,
+            r#"<testsuite><testcase name="alias-target"/></testsuite>"#,
+        )
+        .unwrap();
+        if crate::platform::test_symlink_supported() {
+            crate::platform::test_symlink(&target, &dir.join("report.xml")).unwrap();
+            crate::platform::test_symlink(&target, &dir.join("not-a-report.txt")).unwrap();
+            let nodes = parse_glob(&dir, "*.xml");
+            assert!(nodes.iter().any(|n| n.id == "alias-target"));
+            assert_eq!(nodes.iter().filter(|n| n.id == "alias-target").count(), 1);
+            assert!(parse_glob(&dir, "*.txt").is_empty());
+            assert!(
+                parse_glob(&dir, "*.data")
+                    .iter()
+                    .any(|n| n.id == "alias-target")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir); // best-effort test cleanup
+    }
+
+    #[test]
+    fn glob_skips_non_regular_entries() {
+        let dir = std::env::temp_dir().join(format!("tg-report-special-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(dir.join("directory.xml")).unwrap();
+        if crate::platform::test_fifo_supported() {
+            crate::platform::test_fifo(&dir.join("pipe.xml")).unwrap();
+        }
+        assert!(parse_glob(&dir, "*.xml").is_empty());
+        let _ = std::fs::remove_dir_all(&dir); // best-effort test cleanup
+    }
+
+    #[test]
+    fn checked_report_destination_rejects_symlink_replacement() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tg-report-replace-{}", std::process::id()));
+        let outside = dir.with_extension("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let checked = dir.join("checked.data");
+        let outside_report = outside.join("escape.xml");
+        std::fs::write(
+            &checked,
+            r#"<testsuite><testcase name="checked"/></testsuite>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &outside_report,
+            r#"<testsuite><testcase name="outside"/></testsuite>"#,
+        )
+        .unwrap();
+        crate::platform::test_symlink(&checked, &dir.join("report.xml")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let checked_paths = glob_files(&root, "*.xml");
+        assert_eq!(checked_paths, vec![PathBuf::from("checked.data")]);
+
+        std::fs::remove_file(&checked).unwrap();
+        crate::platform::test_symlink(&outside_report, &checked).unwrap();
+        assert!(read_report(&root, &checked_paths[0]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort test cleanup
+        let _ = std::fs::remove_dir_all(&outside); // best-effort test cleanup
     }
 }

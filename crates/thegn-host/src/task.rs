@@ -1286,27 +1286,39 @@ fn run_task_in(
     } else {
         RunEnd::Exited
     };
-    let report_nodes = match (&task.ingestion, &task.report_glob) {
-        (panel::Ingestion::Report, Some(glob)) => {
-            crate::testkit::report::parse_glob(&worktree, glob)
-        }
-        _ => Vec::new(),
+    let exit_code = if out.timed_out {
+        Some(124)
+    } else {
+        out.exit_code
     };
+    let report_nodes = report_nodes_for_outcome(&task, &worktree, exit_code);
     TaskOutcome {
         worktree: worktree.to_string_lossy().into_owned(),
         generation,
         task,
         // A timeout kill is a failure, not a clean exit.
-        exit_code: if out.timed_out {
-            Some(124)
-        } else {
-            out.exit_code
-        },
+        exit_code,
         duration_ms: started.elapsed().as_millis(),
         truncated: out.truncated,
         stdout_stderr: out.text,
         report_nodes,
         end,
+    }
+}
+
+fn report_nodes_for_outcome(
+    task: &TestTask,
+    worktree: &Path,
+    exit_code: Option<i32>,
+) -> Vec<TestNode> {
+    if exit_code.is_none() {
+        return Vec::new();
+    }
+    match (&task.ingestion, &task.report_glob) {
+        (panel::Ingestion::Report, Some(glob)) => {
+            crate::testkit::report::parse_glob(worktree, glob)
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2353,13 +2365,7 @@ mod tests {
         let task = TestTask::new("maven", command, "junit")
             .with_ingestion(crate::panel::Ingestion::Report)
             .with_report_glob("target/surefire-reports/*.xml");
-        let outcome = run_task(
-            wt.clone(),
-            &GitLoc::Local(wt.clone()),
-            1,
-            task,
-            &uncapped(),
-        );
+        let outcome = run_task(wt.clone(), &GitLoc::Local(wt.clone()), 1, task, &uncapped());
         assert_eq!(outcome.exit_code, Some(0));
         assert!(!outcome.report_nodes.is_empty());
         std::fs::remove_file(reports.join("TEST-MathTests.xml")).unwrap();
@@ -2373,6 +2379,30 @@ mod tests {
         assert_eq!(f.state, TestState::Fail);
         assert_eq!(f.location.as_ref().unwrap().line, 9);
         let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn report_ingestion_skips_outcomes_without_an_exit_status() {
+        let wt = temp_dir("report-no-exit");
+        let reports = wt.join("target/surefire-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(
+            reports.join("TEST-MathTests.xml"),
+            r#"<testsuite><testcase name="works" classname="Math"/></testsuite>"#,
+        )
+        .unwrap();
+        let task = TestTask::new("maven", "mvn test", "junit")
+            .with_ingestion(crate::panel::Ingestion::Report)
+            .with_report_glob("target/surefire-reports/*.xml");
+
+        assert!(report_nodes_for_outcome(&task, &wt, None).is_empty());
+        assert!(
+            report_nodes_for_outcome(&task, &wt, Some(1))
+                .iter()
+                .any(|node| node.id == "Math::works")
+        );
+
+        let _ = std::fs::remove_dir_all(wt); // best-effort test cleanup
     }
 
     #[test]
