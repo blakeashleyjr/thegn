@@ -1249,7 +1249,7 @@ pub(crate) fn reattest(
     Ok(())
 }
 
-/// Why [`reattest`] refused an effect. Callers branch on the variant, never on
+/// Why `reattest` refused an effect. Callers branch on the variant, never on
 /// the wording: a moved head is a refresh, a live lease belongs to the running
 /// agent, and everything else needs a human.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1300,7 +1300,7 @@ fn checkout_root_matches(loc: &GitLoc, actual_root: &str, worktree: &str) -> Opt
     Some(actual_root.trim() == worktree)
 }
 
-/// Map a pre-effect [`reattest`] refusal to the row's hold. A moved head goes
+/// Map a pre-effect `reattest` refusal to the row's hold. A moved head goes
 /// back to watching; a live lease is the running agent's row, so nothing is
 /// written and the step reports `agent_running`; anything else needs a human.
 /// Returns the status to step, the detail, and whether the row needs a human.
@@ -4913,8 +4913,8 @@ mod tests {
     }
 
     #[test]
-    fn reattest_lease_refusal_is_typed_not_matched_on_wording() {
-        let (_, db) = temp_db("prq-reattest-typed");
+    fn reattest_head_moved_refusal_is_typed_not_matched_on_wording() {
+        let (_dir, db) = temp_db("prq-reattest-typed");
         db.enqueue_bound_pr(
             "/repo",
             7,
@@ -4977,23 +4977,22 @@ mod tests {
 
     /// THE-3499: a by-number row with a non-UTF-8 repo root must not query
     /// the forge from an empty location (the process cwd).
-    #[cfg(unix)]
     #[test]
     fn review_refresh_with_non_utf8_root_and_no_worktree_is_stale() {
-        use std::os::unix::ffi::OsStrExt;
-
         let (_dir, db) = temp_db("prq-review-non-utf8");
         let forge = FakeForge::new(Some(requested_pr()))
             .with_conversation(review_conversation("rename this"));
         let mut number_only = item();
         number_only.worktree = None;
-        let root = Path::new(std::ffi::OsStr::from_bytes(b"/repo-\xff"));
+        let Ok(root) = crate::platform::path_from_git_bytes(b"/repo-\xff") else {
+            return;
+        };
         let mut out = PrOutcome::default();
 
         let refresh = refresh_review_tasks(
             &cfg(),
             &forge,
-            root,
+            &root,
             &db,
             &number_only,
             &fetched(vec![]),
@@ -5014,6 +5013,10 @@ mod tests {
     /// TUI row does not keep its previous status for the pass.
     #[test]
     fn agent_admission_db_error_steps_the_progress_callback() {
+        if crate::agent_run::headless_unsupported().is_some() {
+            return;
+        }
+
         use crate::pr_authorship::tests::Fixture;
 
         let fixture = Fixture::new();
