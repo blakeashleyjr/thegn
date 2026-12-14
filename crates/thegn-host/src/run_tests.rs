@@ -1976,6 +1976,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     let state_home = std::env::temp_dir().join(format!("tg-host-width-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -1995,6 +1996,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
         model.status
     );
 
+    writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2007,6 +2009,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     let state_home = std::env::temp_dir().join(format!("tg-host-wmax-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2028,6 +2031,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     assert_eq!(sb.width, Some(50));
 
     crate::layout::set_window_cols(0);
+    writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2097,6 +2101,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2133,6 +2138,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     assert!(!sb.expanded);
 
     // SAFETY: test is single-threaded.
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2146,6 +2152,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2178,6 +2185,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     reloaded.load(&db, SIDEBAR_SCOPE);
     assert_eq!(reloaded.focus_detail_override, Some(FocusDetail::Cursor));
 
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2201,6 +2209,7 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     let state_home = std::env::temp_dir().join(format!("tg-host-wspin-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     // Two DB-backed workspaces; the active one is "/tmp/app" (session.id).
     let session = Session {

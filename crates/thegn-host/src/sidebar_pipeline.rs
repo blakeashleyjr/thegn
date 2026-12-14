@@ -260,11 +260,31 @@ pub(crate) fn lanes_with_persisted_paths(
     let mut durable_only: Vec<&str> = persisted_paths
         .iter()
         .map(String::as_str)
-        .filter(|path| !path.trim().is_empty() && seen_paths.insert(path_identity(path)))
+        .filter(|path| !path.trim().is_empty())
         .collect();
     durable_only.sort_unstable();
+    durable_only.retain(|path| seen_paths.insert(path_identity(path)));
+    let durable_keys: HashSet<String> = durable_only
+        .iter()
+        .map(|path| format!("durable worktree:{}", path_identity(path)))
+        .collect();
+    let mut occupied_keys: HashSet<String> = lanes.iter().map(|lane| lane.key.clone()).collect();
+    for lane in &mut lanes {
+        if durable_keys.contains(&lane.key) {
+            let original = lane.key.clone();
+            occupied_keys.remove(&original);
+            let mut candidate = format!("roster {original}");
+            while occupied_keys.contains(&candidate) || durable_keys.contains(&candidate) {
+                candidate.push_str(" roster");
+            }
+            occupied_keys.insert(candidate.clone());
+            lane.key = candidate;
+        }
+    }
     lanes.extend(durable_only.into_iter().map(|path| Lane {
-        key: format!("worktree:{path}"),
+        // The whitespace namespace is reserved against canonical ids; any
+        // raw roster key that equals this durable identity is disambiguated.
+        key: format!("durable worktree:{}", path_identity(path)),
         label: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
         finished: false,
         last_ms: 0,
@@ -670,6 +690,62 @@ mod tests {
         assert_eq!(first.len(), 1, "duplicate durable paths collapse");
         assert_eq!(first[0].key, "worktree:/repo/worktrees/old-pipeline");
         assert_eq!(first[0].worktrees[0].path, paths[0]);
+    }
+
+    #[test]
+    fn durable_path_lane_keys_cannot_collide_with_roster_issue_keys() {
+        let roster = vec![
+            dispatch(
+                1,
+                "worktree:/x",
+                "/wt/canonical",
+                AgentDispatchStatus::Running,
+                1_000,
+            ),
+            dispatch(
+                2,
+                "durable worktree:/x",
+                "/wt/raw",
+                AgentDispatchStatus::Running,
+                2_000,
+            ),
+        ];
+        let out = lanes_with_persisted_paths(&roster, &["/x".to_string()]);
+
+        assert_eq!(out.len(), 3);
+        let keys: HashSet<&str> = out.iter().map(|lane| lane.key.as_str()).collect();
+        assert_eq!(keys.len(), out.len(), "all roster and durable keys are unique");
+        assert!(keys.contains("roster durable worktree:/x"));
+        assert!(keys.contains("durable worktree:/x"));
+
+        let without_roster = lanes_with_persisted_paths(&[], &["/x".to_string()]);
+        let with_unrelated_roster = lanes_with_persisted_paths(
+            &[dispatch(
+                3,
+                "THE-3",
+                "/wt/unrelated",
+                AgentDispatchStatus::Running,
+                3_000,
+            )],
+            &["/x".to_string()],
+        );
+        let durable_key = |lanes: &[Lane]| {
+            lanes
+                .iter()
+                .find(|lane| lane.worktrees.iter().any(|worktree| worktree.path == "/x"))
+                .map(|lane| lane.key.as_str())
+                .unwrap()
+        };
+        assert_eq!(durable_key(&without_roster), durable_key(&with_unrelated_roster));
+    }
+
+    #[test]
+    fn durable_path_alias_key_uses_normalized_path_identity() {
+        let dotted = lanes_with_persisted_paths(&[], &["/r/./wt".to_string()]);
+        let normalized = lanes_with_persisted_paths(&[], &["/r/wt".to_string()]);
+
+        assert_eq!(dotted[0].key, normalized[0].key);
+        assert_eq!(dotted[0].key, "durable worktree:/r/wt");
     }
 
     #[test]

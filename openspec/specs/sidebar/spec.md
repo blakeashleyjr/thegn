@@ -523,6 +523,11 @@ remaining rows.
 The flat layout has no project rows to nest under and SHALL therefore emit no
 pipeline rows.
 
+Durable registered worktree paths that have no roster lane SHALL retain a
+path-keyed lane identity derived from the normalized path identity. That
+identity SHALL be independent of persisted-path input order and equivalent
+path spellings, and SHALL NOT collide with any roster lane key.
+
 The pipeline board SHALL remain reachable independently of any sidebar row, via
 `Action::OpenPipelineBoard`.
 
@@ -567,6 +572,13 @@ The pipeline board SHALL remain reachable independently of any sidebar row, via
 
 - **WHEN** the sidebar renders no pipeline rows at all
 - **THEN** `Action::OpenPipelineBoard` still opens the board
+
+#### Scenario: Durable path lane identity is normalized and distinct
+
+- **WHEN** durable registered paths include aliases of one path, or a roster
+  lane key matches a durable path lane identity
+- **THEN** the sidebar emits one lane per path identity with an order-stable
+  normalized key distinct from every roster lane key
 
 ### Requirement: The row-drag drop target covers the sidebar's rect
 
@@ -828,6 +840,13 @@ supports it, and every mouse gesture MUST have a keyboard equivalent.
   workspace and releases
 - **THEN** the worktree files into that folder immediately (optimistic),
   with the durable write deferred
+
+#### Scenario: Drag feedback rejects home's anchored slot
+
+- **WHEN** a worktree is dragged over the home row, even when another pinned
+  worktree appears earlier in the loose run
+- **THEN** the sidebar shows no insertion target and releasing there does not
+  move the dragged worktree
 
 #### Scenario: Dropping inside a folder files and positions in one move
 

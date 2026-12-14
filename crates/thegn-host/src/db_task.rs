@@ -68,6 +68,9 @@ enum Msg {
     },
     /// A barrier: the writer acks once every earlier job has run or been retained.
     Flush(SyncSender<()>),
+    /// Test-only barrier that also closes the cached connection before acking.
+    #[cfg(test)]
+    ResetForTest(SyncSender<bool>),
 }
 
 struct QueuedJob {
@@ -209,6 +212,16 @@ fn run(rx: Receiver<Msg>, open: impl Fn() -> anyhow::Result<Db>, state: Arc<Queu
             Msg::Flush(ack) => {
                 drain_retained(&mut db, &mut warned, &open, &mut retained, &state);
                 let _ = ack.send(()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            }
+            #[cfg(test)]
+            Msg::ResetForTest(ack) => {
+                drain_retained(&mut db, &mut warned, &open, &mut retained, &state);
+                let drained = retained.is_empty();
+                while retained.pop_front().is_some() {
+                    dequeue(&state);
+                }
+                db = None;
+                let _ = ack.send(drained);
             }
         }
     }
@@ -510,6 +523,17 @@ pub(crate) fn flush(timeout: Duration) -> bool {
         return false;
     }
     ack_rx.recv_timeout(timeout).is_ok()
+}
+
+/// Drain queued writes and close the cached connection so the next test can
+/// open the shared writer against its own isolated state root.
+#[cfg(test)]
+pub(crate) fn reset_for_test(timeout: Duration) -> bool {
+    let (ack_tx, ack_rx) = sync_channel(0);
+    if writer().tx.send(Msg::ResetForTest(ack_tx)).is_err() {
+        return false;
+    }
+    matches!(ack_rx.recv_timeout(timeout), Ok(true))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
