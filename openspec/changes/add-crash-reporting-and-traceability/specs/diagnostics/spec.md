@@ -225,6 +225,13 @@ program name and argument count only, never full argv. The sensitive-key
 list is a single shared definition also used by credential-audit events.
 Redaction is best-effort pattern matching; the primary rule is that
 secret-bearing shapes are not logged at all.
+The support bundle's redacted config SHALL also mask values at canonical
+credential-bearing config paths, every value of an environment map, and URL
+userinfo and query/fragment components in any URL. Environment values SHALL be
+masked without masking unrelated fields in a named bundle, including its
+`home` setting. The archive SHALL be published relative to a pinned output
+directory with owner-only permissions applied before its contents are written,
+including when replacing an existing archive.
 
 #### Scenario: Pane argv with a token is redacted
 
@@ -241,6 +248,20 @@ secret-bearing shapes are not logged at all.
   token value
 - **THEN** the bundled config carries a redaction placeholder where the
   token value was
+
+#### Scenario: Bundle URL components and named bundle settings are redacted
+
+- **WHEN** a model-proxy base URL has an apostrophe in its userinfo and a
+  sentinel query, and a named bundle called `env` sets `home = "managed"` and
+  an environment value containing a sentinel
+- **THEN** the bundled config omits both URL sentinels and the environment
+  value while preserving `home = "managed"`
+
+#### Scenario: Replacing a support archive keeps owner-only permissions
+
+- **WHEN** the support bundle replaces an existing archive with mode `0644`
+- **THEN** it publishes the new archive through the pinned output directory
+  with owner-only permissions applied before writing
 
 ### Requirement: Errors are surfaced, never silently dropped
 

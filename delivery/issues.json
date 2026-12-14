@@ -2146,6 +2146,13 @@
       "changes": [
         "the-3477-ssh-seed-path-safety"
       ]
+    },
+    {
+      "issue": "THE-3652",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-crash-reporting-and-traceability"
+      ]
     }
   ]
 }

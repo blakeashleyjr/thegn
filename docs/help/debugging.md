@@ -128,7 +128,10 @@ extended doctor report, `config.redacted.toml`, retained crash reports, and
 bounded tails of existing `thegn.log`, `thegn-daemon.log`,
 `thegn-stderr.log`, and `audit.log` files. Secret scalar values in the
 effective config and log text are redacted, including URL userinfo and PEM
-private-key blocks; each log tail is limited to the most recent 500 lines. The
+private-key blocks. In the config, calendar account URLs, usernames and
+command arguments, every `env` value, and the query string of any URL are
+also masked. Each log tail is limited to the most recent 500 lines, and the
+archive is created readable by your user only. The
 archive also includes the WARN+ diagnostics ring from the current bundle
 process.
 

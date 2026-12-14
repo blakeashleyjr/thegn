@@ -1657,6 +1657,10 @@ impl PrivateDir {
 }
 
 fn single_component(name: &str) -> std::io::Result<&Path> {
+    single_component_os(std::ffi::OsStr::new(name))
+}
+
+fn single_component_os(name: &std::ffi::OsStr) -> std::io::Result<&Path> {
     let path = Path::new(name);
     if matches!(
         path.components().collect::<Vec<_>>().as_slice(),
@@ -1848,6 +1852,49 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "directory is owned by another user",
+            ));
+        }
+        Ok(RootedDir {
+            path: path.to_path_buf(),
+            fd,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is a symlink or not a directory",
+            ));
+        }
+        Ok(RootedDir {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Open a directory for pinned file publication without requiring the
+/// directory itself to be owned by the current user. This is for destinations
+/// such as shared temporary directories; individual entries are still checked
+/// and staged relative to the held directory handle.
+pub fn open_rooted_dir_for_publication(path: &Path) -> std::io::Result<RootedDir> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+
+        let fd = open(
+            path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_directory_open_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a directory",
             ));
         }
         Ok(RootedDir {
@@ -2135,6 +2182,131 @@ impl RootedDir {
                         ));
                     }
                 }
+            }
+            Ok(())
+        }
+    }
+
+    /// Atomically publish one regular file relative to this pinned directory,
+    /// applying owner-only permissions before writing its contents.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "stat device and inode fields vary in width across Unix targets"
+    )]
+    pub fn publish_owner_only_file(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let name_path = single_component_os(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+            use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
+            use nix::unistd::{UnlinkatFlags, unlinkat};
+
+            match fstatat(&self.fd, name_path, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT
+                        == SFlag::S_IFREG => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination is not a regular file",
+                    ));
+                }
+                Err(nix::errno::Errno::ENOENT) => {}
+                Err(error) => return Err(nix_io_error(error)),
+            }
+
+            for _ in 0..8 {
+                let temporary = format!(".thegn-private-{}.tmp", temp_token());
+                let fd = match openat(
+                    &self.fd,
+                    temporary.as_str(),
+                    OFlag::O_CREAT
+                        | OFlag::O_EXCL
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_WRONLY
+                        | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                ) {
+                    Ok(fd) => fd,
+                    Err(nix::errno::Errno::EEXIST) => continue,
+                    Err(error) => return Err(nix_io_error(error)),
+                };
+                let mut file = std::fs::File::from(fd);
+                use std::os::unix::fs::MetadataExt;
+                let stat = file.metadata()?;
+                let identity = (stat.dev(), stat.ino());
+                let staged = fchmod(&file, Mode::from_bits_truncate(0o600))
+                    .map_err(nix_io_error)
+                    .and_then(|()| file.write_all(bytes))
+                    .and_then(|()| file.sync_all());
+                let result = match staged {
+                    Ok(()) => renameat(&self.fd, temporary.as_str(), &self.fd, name_path)
+                        .map_err(nix_io_error),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    let cleanup = match fstatat(
+                        &self.fd,
+                        temporary.as_str(),
+                        AtFlags::AT_SYMLINK_NOFOLLOW,
+                    ) {
+                        Ok(current)
+                            if (current.st_dev as u64, current.st_ino as u64) == identity =>
+                        {
+                            unlinkat(&self.fd, temporary.as_str(), UnlinkatFlags::NoRemoveDir)
+                                .map_err(nix_io_error)
+                        }
+                        Ok(_) | Err(nix::errno::Errno::ENOENT) => Ok(()),
+                        Err(cleanup_error) => Err(nix_io_error(cleanup_error)),
+                    };
+                    return match cleanup {
+                        Ok(()) => Err(error),
+                        Err(cleanup_error) => Err(std::io::Error::new(
+                            error.kind(),
+                            format!("{error}; staging cleanup failed: {cleanup_error}"),
+                        )),
+                    };
+                }
+                nix::unistd::fsync(&self.fd).map_err(nix_io_error)?;
+                return Ok(());
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a unique private temporary file",
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.path.join(name_path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination is not a regular file",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let temporary = self.path.join(format!(".thegn-private-{}.tmp", temp_token()));
+            let mut file = create_owner_only_exclusive(&temporary)?;
+            if let Err(error) = file.write_all(bytes) {
+                cleanup_path_if_same(&temporary, file);
+                return Err(error);
+            }
+            if let Err(error) = file.sync_all() {
+                cleanup_path_if_same(&temporary, file);
+                return Err(error);
+            }
+            drop(file);
+            if let Err(error) = rename_replace(&temporary, &path) {
+                cleanup_path(&temporary);
+                return Err(error);
             }
             Ok(())
         }
