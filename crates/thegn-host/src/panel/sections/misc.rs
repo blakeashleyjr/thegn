@@ -1251,7 +1251,32 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     let model = ctx.model;
     let cols = ctx.cols;
     let mut rows: Vec<PanelRow> = Vec::new();
-    rows.extend(sandbox_state_rows(model));
+
+    let active = model
+        .containers
+        .iter()
+        .find(|c| c.ours && c.name == model.active_container_name);
+    let degraded = active.is_some()
+        && matches!(
+            &model.container_health,
+            crate::chrome::ContainerHealth::Degraded(_)
+        );
+    // Keep enough body space for the selected container and timeline, plus
+    // the trailing action hint, before fitting optional orphan names.
+    let reserved_rows = 2
+        + 1 // trailing action hint
+        + 1 // rule above the list/detail body
+        + if model.active_placement_label.is_some() {
+            1
+        } else {
+            0
+        }
+        + if active.is_some() { 1 } else { 0 }
+        + if degraded { 1 } else { 0 };
+    rows.extend(sandbox_state_rows_with_budget(
+        model,
+        ctx.rows.saturating_sub(reserved_rows),
+    ));
 
     if let Some(placement) = &model.active_placement_label {
         rows.push(PanelRow::plain(Line::segs(vec![
@@ -1259,10 +1284,6 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
             seg(f(), placement.clone()),
         ])));
     }
-    let active = model
-        .containers
-        .iter()
-        .find(|c| c.ours && c.name == model.active_container_name);
     if let Some(c) = active {
         let (bullet, degraded) = match &model.container_health {
             crate::chrome::ContainerHealth::Degraded(reason) => {
@@ -1392,6 +1413,13 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
 
 /// Sandbox state that must remain visible at every panel width.
 fn sandbox_state_rows(model: &crate::chrome::FrameModel) -> Vec<PanelRow> {
+    sandbox_state_rows_with_budget(model, usize::MAX)
+}
+
+fn sandbox_state_rows_with_budget(
+    model: &crate::chrome::FrameModel,
+    max_rows: usize,
+) -> Vec<PanelRow> {
     let mut rows = Vec::new();
     if let Some(profile) = model.active_sandbox_profile_pin.as_deref() {
         rows.push(PanelRow::plain(Line::segs(vec![
@@ -1399,9 +1427,13 @@ fn sandbox_state_rows(model: &crate::chrome::FrameModel) -> Vec<PanelRow> {
             seg(f(), format!("{profile} (pinned for this worktree)")),
         ])));
     }
-    // Startup orphan GC notice (shown until the next model hydration clears it).
+    // Startup orphan cleanup state is hydrated from the startup removal record.
     if !model.startup_orphans_removed.is_empty() {
-        rows.push(PanelRow::blank());
+        let optional_rows = max_rows.saturating_sub(rows.len() + 1);
+        let names = model.startup_orphans_removed.len().min(optional_rows);
+        if optional_rows > names {
+            rows.push(PanelRow::blank());
+        }
         rows.push(PanelRow::plain(Line::segs(vec![
             seg(hue(Hue::Amber), "⚠"),
             seg(
@@ -1412,7 +1444,7 @@ fn sandbox_state_rows(model: &crate::chrome::FrameModel) -> Vec<PanelRow> {
                 ),
             ),
         ])));
-        for name in &model.startup_orphans_removed {
+        for name in model.startup_orphans_removed.iter().take(names) {
             rows.push(PanelRow::plain(Line::segs(vec![
                 sp(2),
                 seg(d(), name.clone()),
@@ -1599,6 +1631,42 @@ mod tests {
             "full sandbox view omitted orphan notice: {rendered}"
         );
         assert!(rendered.contains("thegn-stale"), "orphan name: {rendered}");
+    }
+
+    #[test]
+    fn short_full_view_keeps_state_selected_container_and_timeline() {
+        let model = FrameModel {
+            active_sandbox_profile_pin: Some("sealed".into()),
+            startup_orphans_removed: vec!["thegn-stale".into()],
+            timeline: vec![timeline_event(7_200)],
+            containers: vec![container("thegn-repo-home", true)],
+            ..model_with_containers()
+        };
+        let ui = PanelUi {
+            open: Section::Sandbox,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 100,
+            rows: 7,
+        };
+
+        let rows = sandbox_with(&ctx, false);
+        let rendered = text(&rows);
+        assert!(rendered.contains("sealed (pinned for this worktree)"));
+        assert!(rendered.contains("removed 1 orphan container(s) at startup"));
+        assert!(!rendered.contains("thegn-stale"));
+        assert!(rendered.contains("3f8a1c"), "timeline missing: {rendered}");
+        assert!(
+            rows.iter().any(|row| matches!(
+                row.hit,
+                Some(PanelHit::Row(Section::Sandbox, 0))
+            )),
+            "selected container hit missing: {rendered}"
+        );
     }
 
     #[test]
