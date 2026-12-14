@@ -403,7 +403,7 @@ check "doctor reports a Completions section" \
 check "doctor --json carries a completions row per shell and command" \
   "'$SZ' doctor --json | python3 -c 'import json,sys; r=json.load(sys.stdin)[\"completions\"]; assert {x[\"shell\"] for x in r} == {\"zsh\",\"bash\",\"fish\"}, r; assert {x[\"command\"] for x in r} == {\"thegn\",\"tg\"}, r'"
 check "doctor exits 0 with no completions installed, and names the fix" \
-  "'$SZ' doctor >/dev/null && '$SZ' doctor | grep -q 'absent.*run: thegn completions zsh > '"
+  "'$SZ' doctor >/dev/null && '$SZ' doctor | grep -q 'absent.*run: .*thegn completions zsh > '"
 # The value-source seam's third leg: a slot that deliberately does not complete
 # says so, with its reason, instead of looking like a bug.
 check "doctor names the reserved completion value sources" \

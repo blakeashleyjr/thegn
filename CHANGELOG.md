@@ -7,6 +7,43 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.164] — 2026-12-14
+
+A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core
+and thegn-metrics, plus the first piece of the cloud worker runtime.
+
+### Added
+
+- A provider-neutral cloud worker runtime: a worker provider trait, a ledger of worker runs, a driver, a fake
+  provider for tests and a conformance suite.
+
+### Fixed
+
+- Host commands, fleet SSH probes, remote journal reads, control client connects, login polling and transcript
+  reads are bounded by time or size, and timed-out command groups are killed as a whole.
+- Plugins: launch trust and path checks are stricter, plugin status is bound to the process across reboots, plugin
+  stderr control characters are escaped, and bubblewrap plugins start in their relative working directory.
+- Account and agent homes stay owner-only; unsafe adopted account homes and env wrappers are refused.
+- Windows named pipes verify the server identity and bind checks to the connected object.
+- Config: `config set` resolves values by target field and keeps digit strings as strings; overrides, warnings and
+  refusals no longer echo the supplied values; profile env reloads no longer race authorization.
+- Git: read paths fail closed on signature, unborn-branch and config errors; rebase, reword, stash and cherry-pick
+  edge cases are fixed; ref case is folded under `core.ignorecase`.
+- Automations: debounce handles clock steps, cleanup and proposal admission are serialized, and exits reconcile
+  from the daemon lifecycle state.
+- Daemon: session teardown, signal handling, startup errors and idle exit are fixed; per-pane attach ids are unique.
+- Metrics: thermal, cpufreq, PSI, RAPL, GPU (NVIDIA, AMD), zram, hwmon and `/proc` counters recover after transient
+  failures and reject implausible readings.
+- The control service keeps store work off async workers, matches MCP SSE responses by id and tightens audit
+  capture and approval acknowledgement.
+- JSON made terminal-safe stays valid, with newlines escaped.
+- Doctor rows, zsh completion guidance, `wt rm`, `repo recent`, archive listing, IMAP, MPD, Loki and Prometheus
+  parsing each get correctness fixes from the hunt findings.
+
+### Changed
+
+- The state database schema moves to v126, which adds the cloud worker ledger.
+
 ## [0.1.0-alpha.163] — 2026-12-14
 
 A hardening release. It lands the follow-up fixes from automated bug hunts across thegn-core and thegn-host: about
