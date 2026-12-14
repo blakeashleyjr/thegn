@@ -205,8 +205,9 @@ remain available, as do the Alt tab-switch chords. Other input goes to the app.
 F2 (`plugin-app-drafts`) opens draft recovery and F3
 (`plugin-app-requests`) opens request recovery for submissions whose outcome is
 unknown. Both actions are rebindable. These chords remain available when focus
-is on the masthead, status bar, or an editing panel filter. F2 and F3 pass
-through to terminal programs in the Work tab.
+is on the masthead or status bar, while editing a panel filter, and while an
+inline Files preview is open. F2 and F3 pass through to terminal programs in
+the Work tab.
 
 For a resident plugin, set `background = true` and declare the
 `background:sync` capability to let a hidden app keep syncing.

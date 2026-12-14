@@ -125,29 +125,98 @@ mod tests {
     #[test]
     fn every_host_overlay_marks_plugin_input_modal() {
         let overlays = [
-            HostModals { active_menu: true, ..HostModals::default() },
-            HostModals { palette: true, ..HostModals::default() },
-            HostModals { host_input: true, ..HostModals::default() },
-            HostModals { git_input: true, ..HostModals::default() },
-            HostModals { rollback: true, ..HostModals::default() },
-            HostModals { wizard_ui: true, ..HostModals::default() },
-            HostModals { env_wizard_ui: true, ..HostModals::default() },
-            HostModals { terminal_wizard_ui: true, ..HostModals::default() },
-            HostModals { workspace_picker: true, ..HostModals::default() },
-            HostModals { help_overlay: true, ..HostModals::default() },
-            HostModals { theme_builder: true, ..HostModals::default() },
-            HostModals { monitor: true, ..HostModals::default() },
-            HostModals { diff_view: true, ..HostModals::default() },
-            HostModals { board: true, ..HostModals::default() },
-            HostModals { pr_view: true, ..HostModals::default() },
-            HostModals { bar_detail: true, ..HostModals::default() },
-            HostModals { replay: true, ..HostModals::default() },
-            HostModals { search: true, ..HostModals::default() },
-            HostModals { search_replace: true, ..HostModals::default() },
-            HostModals { onboarding: true, ..HostModals::default() },
-            HostModals { which_key: true, ..HostModals::default() },
-            HostModals { which_key_filter: true, ..HostModals::default() },
-            HostModals { hover_popup: true, ..HostModals::default() },
+            HostModals {
+                active_menu: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                palette: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                host_input: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                git_input: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                rollback: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                wizard_ui: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                env_wizard_ui: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                terminal_wizard_ui: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                workspace_picker: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                help_overlay: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                theme_builder: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                monitor: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                diff_view: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                board: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                pr_view: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                bar_detail: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                replay: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                search: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                search_replace: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                onboarding: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                which_key: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                which_key_filter: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                hover_popup: true,
+                ..HostModals::default()
+            },
         ];
 
         assert!(overlays.iter().all(HostModals::any));

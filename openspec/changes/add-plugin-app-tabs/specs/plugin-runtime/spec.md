@@ -49,10 +49,11 @@ the keymap. Built-in tiles keep their existing input ownership.
 - **WHEN** the user binds Quit to `Ctrl x Ctrl c` and focuses a plugin app
 - **THEN** that sequence quits, and `Ctrl q` is delivered to the app
 
-#### Scenario: A host app action is pressed from bar or filter focus
+#### Scenario: A host app action is pressed outside the center
 
 - **WHEN** a plugin app is active and the user presses a configured host chord
-  while focus is on a bar or an editing panel filter
+  while focus is on a masthead, statusbar, or editing panel filter, or while
+  an inline Files preview is open
 - **THEN** the host action is dispatched instead of being consumed by that zone
 
 ### Requirement: Plugin focus requests are causal
