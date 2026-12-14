@@ -45,3 +45,10 @@ its first level probe.
   whose command basename differs from that name
 - **THEN** the live session row carries `agent: true` and `state`, and the
   actor tracks its agent activity and error signatures
+
+#### Scenario: A raw command matching an agent entry name remains a command
+
+- **WHEN** a raw `sessions.open` launches a program whose name matches a
+  configured `[[agents]]` entry, but does not match its command basename or
+  `[activity] agent_programs`
+- **THEN** the live session row omits `agent` and `state`

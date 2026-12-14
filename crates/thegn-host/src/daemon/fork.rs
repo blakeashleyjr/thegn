@@ -34,6 +34,8 @@ pub(crate) struct SpawnRequest {
     pub cols: u16,
     pub worktree: Option<String>,
     pub program: String,
+    /// The launch was resolved through the configured agent namespace.
+    pub agent_launch: bool,
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
     pub handoff: Option<PathBuf>,
@@ -113,6 +115,7 @@ pub(crate) async fn spawn_session(
         service.tombs.clone(),
         service.db.clone(),
         service.config.clone(),
+        request.agent_launch,
         request.handoff,
         service.daemon_id.clone(),
     )
@@ -250,7 +253,7 @@ pub(crate) fn run<'a>(
             None
         };
         let child_id = super::service::fresh_id();
-        let (argv, cwd, env, worktree, program, recipe) = match &plan {
+        let (argv, cwd, env, worktree, program, recipe, agent_launch) = match &plan {
             thegn_core::session_fork::ForkPlan::Raw {
                 argv,
                 cwd,
@@ -269,6 +272,7 @@ pub(crate) fn run<'a>(
                     env: env.clone(),
                     worktree: worktree.clone(),
                 }),
+                false,
             ),
             thegn_core::session_fork::ForkPlan::Harness {
                 harness,
@@ -345,6 +349,7 @@ pub(crate) fn run<'a>(
                         cwd: cwd.clone(),
                         worktree: worktree.clone(),
                     },
+                    true,
                 )
             }
         };
@@ -376,6 +381,7 @@ pub(crate) fn run<'a>(
                 cols: source_geometry.1,
                 worktree: worktree.clone(),
                 program,
+                agent_launch,
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
                 handoff,

@@ -338,10 +338,11 @@ impl SessionActor {
         tombs: Arc<tokio::sync::Mutex<Graveyard<Tombstone>>>,
         db: super::service::SharedDb,
         cfg: Arc<Config>,
+        agent_launch: bool,
         fork_handoff: Option<std::path::PathBuf>,
         daemon_id: String,
     ) -> Self {
-        let has_agent = is_agent_program(&meta.program, &cfg);
+        let has_agent = agent_launch || is_agent_program(&meta.program, &cfg);
         if has_agent && let Ok(mut live) = live.lock() {
             live.agent = true;
             live.agent_state = Some(PaneAgentState::Idle);
@@ -1521,20 +1522,17 @@ fn classify_error_history(
     }
 }
 
-/// Whether a session's launched program can be an agent, by the same rules the
-/// sidebar applies: a recognized `[activity] agent_programs` or configured
-/// `[[agents]]` entry name or command.
+/// Whether a raw session's launched program can be an agent, by the same rules
+/// the sidebar applies: a recognized `[activity] agent_programs` or configured
+/// `[[agents]]` command. Resolved named-agent launches are classified at spawn.
 fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
     }
     cfg.activity.is_agent_program(program)
-        || cfg
-            .agents
-            .iter()
-            .any(|a| {
-                a.name == program || crate::pane::agent_program_name(&a.command, &a.name) == program
-            })
+        || cfg.agents.iter().any(|a| {
+            crate::pane::agent_program_name(&a.command, &a.name) == program
+        })
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {
@@ -1754,6 +1752,7 @@ mod tests {
             tombs.clone(),
             db.clone(),
             Arc::new(cfg),
+            false,
             None,
             "test-daemon".into(),
         );
