@@ -205,7 +205,7 @@ mod tests {
         let mut created = false;
         let mut run = |args: &[&'static str]| match args[2] {
             "ls" => Some(if created {
-                r#"[{"name": "thegn-none"}]"#.to_string()
+                r#"[{"id": "thegn-none"}]"#.to_string()
             } else {
                 "[]".to_string()
             }),

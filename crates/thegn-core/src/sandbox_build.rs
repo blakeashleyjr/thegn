@@ -369,9 +369,7 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         .output()
         .map_err(|e| {
             let err = format!("{rt} build spawn failed: {e}");
-            crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed {
-                err: err.clone(),
-            });
+            crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: err.clone() });
             anyhow::anyhow!(err)
         })?;
     if !out.status.success() {
@@ -396,11 +394,14 @@ mod tests {
 
     #[test]
     fn build_spawn_failure_closes_progress_phase() {
+        use crate::placement::{Placement, ProviderPlacement};
         use crate::progress::{SandboxPhase, scoped};
         use crate::sandbox::Backend;
-        use crate::placement::{Placement, ProviderPlacement};
         use std::sync::{Arc, Mutex};
 
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing_executable = temp_dir.path().join("missing-container");
+        let missing_executable = missing_executable.to_string_lossy().into_owned();
         let events: Arc<Mutex<Vec<SandboxPhase>>> = Arc::default();
         let sink_events = events.clone();
         let _guard = scoped(Box::new(move |event| {
@@ -411,8 +412,8 @@ mod tests {
             placement: Placement::Provider(ProviderPlacement {
                 provider: "test".into(),
                 id: "sandbox".into(),
-                interactive_prefix: vec!["/thegn-test-missing-executable".into()],
-                control_prefix: vec!["/thegn-test-missing-executable".into()],
+                interactive_prefix: vec![missing_executable.clone()],
+                control_prefix: vec![missing_executable],
                 up_command: Vec::new(),
                 down_command: Vec::new(),
             }),
