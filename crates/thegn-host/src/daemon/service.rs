@@ -13423,6 +13423,7 @@ mod tests {
                     recipe: None,
                     forked_from: None,
                     handoff: None,
+                    prompt_file: None,
                 },
             )
         };
