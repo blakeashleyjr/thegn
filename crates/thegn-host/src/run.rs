@@ -12281,8 +12281,13 @@ async fn event_loop<T: Terminal>(
                         let login_line = format!(
                             "{}={} {}\n",
                             provider_info.home_env,
-                            dir,
-                            provider_info.login_argv.join(" ")
+                            test_shell_quote(&dir),
+                            provider_info
+                                .login_argv
+                                .iter()
+                                .map(|arg| test_shell_quote(arg))
+                                .collect::<Vec<_>>()
+                                .join(" ")
                         );
                         let queued = panes.table.get_mut(&pane).is_some_and(|target| {
                             target.write_input(login_line.as_bytes()).is_ok()

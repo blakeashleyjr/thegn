@@ -31,25 +31,17 @@ impl AccountStore for Db {
             "SELECT name, dir, managed FROM accounts WHERE provider=?1 \
              ORDER BY last_used DESC, name",
         )?;
-        let rows = stmt.query_map(params![provider], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? != 0,
-            ))
-        })?;
-        let mut accounts = Vec::new();
-        for row in rows {
-            match row {
-                Ok(account) => accounts.push(account),
-                Err(error) => tracing::warn!(
-                    provider = provider,
-                    error = %error,
-                    "stored account row is unreadable; skipping it"
-                ),
-            }
-        }
-        Ok(accounts)
+        let rows = stmt
+            .query_map(params![provider], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .map(|row| row.map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Register (or update) an account's credential-home dir.
