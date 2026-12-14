@@ -1579,7 +1579,10 @@ pub fn custom_commands_menu(cmds: &[(char, String)]) -> MenuOverlay {
     let items = cmds
         .iter()
         .enumerate()
-        .map(|(i, (key, label))| item(Some(*key), label.clone(), MenuChoice::CustomCommand(i)))
+        .map(|(i, (key, label))| {
+            let key = (!RESERVED.contains(&key.to_ascii_lowercase())).then_some(*key);
+            item(key, label.clone(), MenuChoice::CustomCommand(i))
+        })
         .collect();
     MenuOverlay::new(MenuKindTag::CustomCommands, "custom commands", items)
 }
@@ -2617,6 +2620,17 @@ mod tests {
         assert_eq!(m.items()[0].choice, MenuChoice::CustomCommand(0));
         assert_eq!(m.items()[1].choice, MenuChoice::CustomCommand(1));
         assert_eq!(m.items()[1].label, "fmt");
+    }
+
+    #[test]
+    fn custom_commands_menu_keeps_reserved_key_rows_enter_selectable() {
+        let mut m = custom_commands_menu(&[('J', "safe command".into())]);
+        assert_eq!(m.items()[0].key, None);
+        assert_eq!(m.items()[0].label, "safe command");
+        assert_eq!(
+            m.handle_key(&KeyCode::Enter, NONE),
+            MenuOutcome::Pick(MenuChoice::CustomCommand(0))
+        );
     }
 
     #[test]
