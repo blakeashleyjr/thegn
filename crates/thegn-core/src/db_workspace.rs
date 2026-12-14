@@ -1552,6 +1552,14 @@ impl WorkspaceStore for Db {
         Ok(())
     }
 
+    fn clear_active_tab(&self, session: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE session_state SET active_tab=NULL WHERE session_name=?1",
+            params![session],
+        )?;
+        Ok(())
+    }
+
     /// Record the workspace (repo path) that was focused at the last switch.
     /// Stored as a global `ui_state` pointer ("" scope) so startup can reopen
     /// the workspace the user was actually in — independent of the

@@ -232,6 +232,12 @@ The persisted layout SHALL model tabs as belonging to worktree groups (one group
   written
 - **THEN** the host records the first surviving group as active, when one exists
 
+#### Scenario: Clear the active group pointer when no groups survive
+
+- **WHEN** a layout snapshot is written after every group has been removed
+- **THEN** the host clears the persisted active group pointer while preserving
+  other session state
+
 ### Requirement: Per-pane scrollback is captured on snapshot and repainted on restore
 
 thegn SHALL capture a bounded tail of each pane's scrollback when a session is

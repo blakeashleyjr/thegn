@@ -3000,6 +3000,38 @@ mod tests {
     }
 
     #[test]
+    fn removed_sole_group_clears_active_pointer_and_preserves_pins() {
+        use thegn_core::store::WorkspaceStore;
+        let (_td, path) = unique_tmp("empty-layout");
+        std::fs::create_dir_all(&path).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let (group, tab) = layout_rows(&path_str, "app/gone");
+        let snap = crate::session::LayoutSnapshot {
+            session: "s-empty-layout".into(),
+            groups: vec![group],
+            tabs: vec![tab],
+            active: Some("app/gone".into()),
+            now: 2,
+        };
+        let db = Db::open_memory().unwrap();
+        db.set_active_tab("s-empty-layout", "app/gone", 1).unwrap();
+        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1)
+            .unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        note_worktree_removed(&path);
+
+        crate::session::Session::write_layout(&db, &snap).unwrap();
+
+        assert!(db.groups_for_session("s-empty-layout").unwrap().is_empty());
+        assert_eq!(db.active_tab("s-empty-layout").unwrap(), None);
+        assert_eq!(
+            db.pin_state("s-empty-layout").unwrap().as_deref(),
+            Some("[\"pin\"]")
+        );
+        forget_removed_worktree(&path);
+    }
+
+    #[test]
     fn missing_directory_never_removed_here_keeps_its_layout() {
         use thegn_core::store::WorkspaceStore;
         let (g, t) = layout_rows("/nonexistent/tg-689-remote", "app/remote");

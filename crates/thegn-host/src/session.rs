@@ -163,7 +163,7 @@ impl Tab {
     /// back to a single pane rather than failing the whole resurrect; malformed
     /// or absent `pane_cwds` simply yields no cwd hints.
     pub fn from_row(row: &GroupTabRow) -> Tab {
-        let center = serde_json::from_str::<CenterTree>(&row.pane_tree)
+        let mut center = serde_json::from_str::<CenterTree>(&row.pane_tree)
             .inspect_err(|e| tracing::warn!("malformed pane_tree in tab '{}': {e}", row.group_name))
             .unwrap_or(CenterTree::Leaf(0));
         let pane_cwds = if row.pane_cwds.is_empty() {
@@ -186,12 +186,17 @@ impl Tab {
         } else {
             serde_json::from_str(&row.scrollback_snapshot).unwrap_or_default()
         };
-        let pane_ids = center.pane_ids();
-        let focused_pane = u32::try_from(row.focused_pane.max(0))
+        let mut pane_ids = center.pane_ids();
+        if pane_ids.is_empty() {
+            center = CenterTree::Leaf(0);
+            pane_ids = vec![0];
+        }
+        let focused_pane = u32::try_from(row.focused_pane)
             .ok()
             .filter(|focused| pane_ids.contains(focused))
             .or_else(|| pane_ids.first().copied())
             .unwrap_or(0);
+        center.activate_stack_member(focused_pane);
         Tab {
             title: if row.title.is_empty() {
                 (row.ordinal + 1).to_string()
@@ -865,6 +870,8 @@ impl Session {
                 .or_else(|| groups.first().map(|group| group.name.as_str()));
             if let Some(active) = active {
                 db.set_active_tab(&snap.session, active, snap.now)?;
+            } else {
+                db.clear_active_tab(&snap.session)?;
             }
             Ok(())
         })
@@ -1842,7 +1849,16 @@ mod tests {
             group_name: "x/home".into(),
             ordinal: 0,
             title: "1".into(),
-            pane_tree: r#"{"Leaf":5}"#.into(),
+            pane_tree: r#"{
+                "Split": {
+                    "dir": "Row",
+                    "children": [
+                        {"weight": 1.0, "child": {"Leaf": 5}},
+                        {"weight": 1.0, "child": {"Leaf": 0}}
+                    ]
+                }
+            }"#
+            .into(),
             focused_pane: i64::from(u32::MAX) + 1,
             pane_cwds: String::new(),
             pane_cmds: String::new(),
@@ -1853,6 +1869,74 @@ mod tests {
         let tab = Tab::from_row(&row);
 
         assert_eq!(tab.focused_pane, 5);
+    }
+
+    #[test]
+    fn tab_row_negative_focus_falls_back_to_first_pane() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{
+                "Split": {
+                    "dir": "Row",
+                    "children": [
+                        {"weight": 1.0, "child": {"Leaf": 5}},
+                        {"weight": 1.0, "child": {"Leaf": 0}}
+                    ]
+                }
+            }"#
+            .into(),
+            focused_pane: -1,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.focused_pane, 5);
+    }
+
+    #[test]
+    fn tab_row_empty_tree_degrades_to_single_pane() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{"Split":{"dir":"Row","children":[]}}"#.into(),
+            focused_pane: 7,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.center, CenterTree::Leaf(0));
+        assert_eq!(tab.focused_pane, 0);
+    }
+
+    #[test]
+    fn tab_row_fallback_focus_expands_stack_member() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{"Stack":{"panes":[5,9],"active":1}}"#.into(),
+            focused_pane: 7,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.focused_pane, 5);
+        assert!(matches!(tab.center, CenterTree::Stack { active: 0, .. }));
     }
 
     fn group(name: &str) -> WorktreeGroup {
