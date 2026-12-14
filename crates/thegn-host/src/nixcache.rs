@@ -582,11 +582,14 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         let accepted = dir.path().join(format!("{hash}-Cargo.lock"));
         let rejected = dir.path().join(format!("{hash}-package.lock"));
-        let admitted = admitted_candidate(vec![rejected.clone(), accepted.clone()], |path| async move {
-            if path == accepted {
-                Ok(Some((path, "narinfo".to_string())))
-            } else {
-                Ok(None)
+        let admitted = admitted_candidate(vec![rejected.clone(), accepted.clone()], |path| {
+            let accepted = accepted.clone();
+            async move {
+                if path == accepted {
+                    Ok(Some((path, "narinfo".to_string())))
+                } else {
+                    Ok(None)
+                }
             }
         })
         .await

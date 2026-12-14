@@ -19211,6 +19211,7 @@ async fn event_loop<T: Terminal>(
         };
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
+                let wheel_event = m.mouse_buttons.contains(MouseButtons::VERT_WHEEL);
                 plugins_state.user_input();
                 let dispatch = crate::apps::dispatch_app_tab_input(
                     &app_host,
@@ -21370,7 +21371,7 @@ async fn event_loop<T: Terminal>(
                     mouse_drag_started = false;
                     dirty = true;
                 }
-                if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                if !wheel_event {
                     mouse_left_down = left;
                 }
             }

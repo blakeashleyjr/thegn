@@ -2011,8 +2011,6 @@ pub(crate) fn handle_picker_outcome(
         outcome,
         picker,
         clone_tx,
-        pending_switch,
-        switch_tx,
         model,
         cfg,
         move || wake_clone_loop_best_effort(&wake),
@@ -2025,8 +2023,6 @@ fn handle_picker_outcome_with(
     outcome: crate::workspace_picker::PickerOutcome,
     picker: &mut Option<crate::workspace_picker::WorkspacePicker>,
     clone_tx: &tokio::sync::mpsc::UnboundedSender<CloneEvent>,
-    pending_switch: &mut crate::workspace_switch_prep::PendingSwitch,
-    switch_tx: &tokio::sync::mpsc::UnboundedSender<crate::workspace_switch_prep::SwitchResult>,
     model: &mut FrameModel,
     cfg: &thegn_core::config::Config,
     wake_loop: impl FnOnce() + Send + 'static,
@@ -3753,9 +3749,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         use std::sync::mpsc;
 
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (switch_tx, _switch_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut picker = Some(WorkspacePicker::new(Vec::new(), HashSet::new()));
-        let mut pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
         let mut model = FrameModel::default();
         let cfg = thegn_core::config::Config::default();
         let (started_tx, started_rx) = mpsc::channel();
@@ -3766,8 +3760,6 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             PickerOutcome::Manual("stalled/path".into()),
             &mut picker,
             &event_tx,
-            &mut pending_switch,
-            &switch_tx,
             &mut model,
             &cfg,
             || {},
@@ -3790,8 +3782,6 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             PickerOutcome::Cancel,
             &mut picker,
             &event_tx,
-            &mut pending_switch,
-            &switch_tx,
             &mut model,
             &cfg,
             || {},
