@@ -624,12 +624,13 @@ pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Lin
             Line::Blank => vec![pad(w)],
             Line::Fill { ch, fg } => {
                 let ch_width = fill_char_width(*ch);
-                if ch_width == 0 {
-                    vec![pad(w)]
-                } else {
-                    let mut text = ch.to_string().repeat(w / ch_width);
-                    text.push_str(&" ".repeat(w % ch_width));
-                    vec![seg(*fg, text)]
+                match w.checked_div(ch_width) {
+                    None => vec![pad(w)],
+                    Some(count) => {
+                        let mut text = ch.to_string().repeat(count);
+                        text.push_str(&" ".repeat(w % ch_width));
+                        vec![seg(*fg, text)]
+                    }
                 }
             }
             Line::Segs(l) => {

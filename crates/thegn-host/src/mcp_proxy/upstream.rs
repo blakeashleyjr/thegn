@@ -546,7 +546,12 @@ mod tests {
             upstream.rpc("initialize", json!({})),
             Err(RpcFail::Transport(_))
         ));
-        drop(upstream.stdin);
+        // `Upstream` implements Drop, so swap the pipe out to close it.
+        let devnull = std::fs::File::open("/dev/null").unwrap();
+        drop(std::mem::replace(
+            &mut upstream.stdin,
+            std::process::ChildStdin::from(std::os::fd::OwnedFd::from(devnull)),
+        ));
         let (line_tx, line_rx) = channel();
         let _reader = thegn_core::thread_name::try_spawn_named("thegn-test-rd", move || {
             let mut line = String::new();
@@ -585,7 +590,7 @@ mod tests {
             0
         );
         let bytes = [0_u8; 4096];
-        let mut full = false;
+        let full;
         loop {
             // SAFETY: `fd` is the live descriptor owned by `stdin`; `bytes` remains readable.
             let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };

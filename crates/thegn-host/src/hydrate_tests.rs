@@ -2369,7 +2369,7 @@ fn prune_skips_session_pruning_when_worktree_registry_has_a_malformed_row() {
     .unwrap();
     db.put_worktree("repo/local", "/repo", "/wt/local", "local", None, None)
         .unwrap();
-    db.conn()
+    db.conn_for_test()
         .execute(
             "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/local'",
             [],

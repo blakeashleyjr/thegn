@@ -414,7 +414,7 @@ fn reap(
             Err(error) => DeleteResult {
                 name,
                 deleted: false,
-                error: Some(error),
+                error: Some(format!("{error:#}")),
             },
         });
     }

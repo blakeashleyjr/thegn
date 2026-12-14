@@ -770,7 +770,6 @@ pub struct TaskOutcome {
     pub task: TestTask,
     pub exit_code: Option<i32>,
     pub duration_ms: u128,
-    pub started_at: SystemTime,
     pub truncated: bool,
     pub stdout_stderr: String,
     pub stdout: String,
@@ -790,7 +789,6 @@ pub fn failed_test_run_outcome(
         task,
         exit_code: None,
         duration_ms: 0,
-        started_at: SystemTime::now(),
         truncated: false,
         stdout_stderr: format!("test run did not complete: {error}"),
         stdout: String::new(),
@@ -1363,7 +1361,6 @@ fn run_task_in(
             out.exit_code
         },
         duration_ms: started.elapsed().as_millis(),
-        started_at,
         truncated: out.truncated,
         stdout_stderr: out.text,
         stdout: out.stdout,
@@ -1907,7 +1904,7 @@ pub fn dap_launch_descriptor(task: &TestTask, target_id: &str) -> String {
 mod tests {
     use super::*;
 
-    fn private_temp_dir() -> tempfile::TempDir {
+    pub(super) fn private_temp_dir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("thegn-task-runner-")
             .tempdir()
@@ -2191,7 +2188,6 @@ mod tests {
             task: TestTask::new("unit", "false", "generic"),
             exit_code: Some(1),
             duration_ms: 1,
-            started_at: SystemTime::now(),
             truncated: false,
             stdout_stderr: "error at src/lib.rs:7:1".into(),
             stdout: String::new(),
@@ -2419,7 +2415,6 @@ mod tests {
             task,
             exit_code: Some(1),
             duration_ms: 1,
-            started_at: SystemTime::UNIX_EPOCH,
             truncated: false,
             stdout_stderr: String::new(),
             stdout: String::new(),
@@ -2477,7 +2472,6 @@ mod tests {
             task,
             exit_code: Some(1),
             duration_ms: 1,
-            started_at,
             truncated: false,
             stdout_stderr: "compilation failed".into(),
             stdout: String::new(),
@@ -4248,10 +4242,9 @@ fn parse_rustc_header(line: &str) -> Option<(&'static str, String, Option<String
     let header = line.trim();
     let (severity, rest) = if let Some(rest) = header.strip_prefix("error") {
         ("error", rest)
-    } else if let Some(rest) = header.strip_prefix("warning") {
-        ("warning", rest)
     } else {
-        return None;
+        let rest = header.strip_prefix("warning")?;
+        ("warning", rest)
     };
     let rest = rest.strip_prefix('[').map_or(rest, |with_code| {
         with_code
@@ -4540,7 +4533,7 @@ mod discovery_tests {
 
     #[test]
     fn older_pending_start_is_rejected_after_newer_run_finishes() {
-        let dir = private_temp_dir();
+        let dir = super::tests::private_temp_dir();
         let slot = test_slot(dir.path());
         let newer_cancel = Arc::new(AtomicBool::new(false));
         assert!(register_slot(&slot, 2, Arc::clone(&newer_cancel)));

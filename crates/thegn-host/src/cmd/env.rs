@@ -2931,7 +2931,7 @@ fn repo_root_for_with_db(wt: &str, db: Option<&Db>) -> PathBuf {
 #[cfg(test)]
 mod egress_tests {
     use super::{EgressSteps, admit_egress};
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use thegn_svc::provider::{PolicyRule, rules_from};
 
     struct ScriptedEgress {
@@ -4053,7 +4053,8 @@ mod down_tests {
         let _state = crate::testenv::IsolatedState::new();
         crate::vercel_pull_marker::mark("tg-down");
         assert!(crate::vercel_pull_marker::is_marked("tg-down"));
-        let (pull_report, dirty) = report(PullOutcome::UpToDate);
+        let pull_report = report(PullOutcome::UpToDate);
+        let dirty = Some(0);
         let mut pull = || Ok((pull_report.clone(), dirty));
         let mut teardown = || Ok(());
         let mut suspend = || Ok(());
@@ -4071,7 +4072,7 @@ mod down_tests {
         let result = destroy_provider_sandbox(
             "vx",
             "tg-down",
-            DownOpts { mode: DownMode::Destroy },
+            destroy(),
             DownSteps {
                 pull: &mut pull,
                 teardown: &mut teardown,
@@ -4092,7 +4093,8 @@ mod down_tests {
 
         crate::vercel_pull_marker::mark("tg-failed");
         assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
-        let (pull_report, dirty) = report(PullOutcome::UpToDate);
+        let pull_report = report(PullOutcome::UpToDate);
+        let dirty = Some(0);
         let mut pull = || Ok((pull_report.clone(), dirty));
         let mut teardown = || Ok(());
         let mut suspend = || Ok(());
@@ -4104,7 +4106,10 @@ mod down_tests {
         let result = destroy_provider_sandbox(
             "vx",
             "tg-failed",
-            DownOpts { mode: DownMode::Destroy },
+            DownOpts {
+                mode: DownMode::Destroy,
+                force: false,
+            },
             DownSteps {
                 pull: &mut pull,
                 teardown: &mut teardown,

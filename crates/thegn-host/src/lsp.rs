@@ -3105,9 +3105,10 @@ mod tests {
 
         let (probe_tx, probe_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
         *inner.teardown_probe.lock().unwrap() = Some(Arc::new(move || {
             probe_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
         }));
         let worker_inner = inner.clone();
         let worker = std::thread::spawn(move || {

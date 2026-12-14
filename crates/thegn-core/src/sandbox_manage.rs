@@ -865,7 +865,7 @@ pub fn parse_owned_images(output: &str) -> Vec<OwnedImage> {
             // only the first row for that image while retaining each tag.
             let size_bytes = if image_id
                 .as_ref()
-                .map_or(true, |id| seen_image_ids.insert(id.clone()))
+                .is_none_or(|id| seen_image_ids.insert(id.clone()))
             {
                 size_bytes
             } else {

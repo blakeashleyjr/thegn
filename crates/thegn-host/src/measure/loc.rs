@@ -9,7 +9,7 @@
 //! module is the disk scan's twin: same planner, same lane, same guards.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 
 use termwiz::terminal::TerminalWaker;
@@ -32,10 +32,11 @@ fn select_trigger(
     let mut pending = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if watch && let Some(active) = active {
-        if !pending.iter().any(|path| path == active) {
-            pending.push(active.to_owned());
-        }
+    if watch
+        && let Some(active) = active
+        && !pending.iter().any(|path| path == active)
+    {
+        pending.push(active.to_owned());
     }
     if !pending.is_empty() {
         (RoundTrigger::Watch, Some(pending.remove(0)))
@@ -828,7 +829,7 @@ mod tests {
             &serde_json::to_string(&report).unwrap(),
         )
         .unwrap();
-        db.conn()
+        db.conn_for_test()
             .execute(
                 "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/live'",
                 [],

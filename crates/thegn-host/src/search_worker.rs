@@ -74,7 +74,7 @@ where
         filter,
         on_file,
         cancelled,
-        std::fs::File::open::<&Path>,
+        |path: &Path| std::fs::File::open(path),
     )
 }
 

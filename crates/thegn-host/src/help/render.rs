@@ -7,6 +7,8 @@
 //! (spaces in its label swap to NBSP), so one link maps to one seg on one
 //! known line.
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::chrome::S;
 use crate::seg::{Line, Seg, Tok, Under, seg, sp};
 use thegn_core::help::{Block, Inline, LinkTarget, markdown};
@@ -686,10 +688,9 @@ mod tests {
             }
             Line::Fill { ch, .. } => {
                 let fill_width = crate::seg::fill_char_width(*ch);
-                if fill_width == 0 {
-                    width
-                } else {
-                    (width / fill_width) * fill_width + width % fill_width
+                match width.checked_div(fill_width) {
+                    None => width,
+                    Some(count) => count * fill_width + width % fill_width,
                 }
             }
         }

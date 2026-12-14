@@ -1518,7 +1518,7 @@ mod generation_tests {
         db.put_worktree("repo/live", "/repo", "/wt/live", "live", None, None)
             .unwrap();
         db.put_worktree_disk("/wt/live", 123, 45).unwrap();
-        db.conn()
+        db.conn_for_test()
             .execute(
                 "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/live'",
                 [],

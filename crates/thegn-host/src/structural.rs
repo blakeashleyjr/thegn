@@ -242,7 +242,6 @@ pub fn ast_grep_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use thegn_proc::{Capture, Containment};
 
     fn run_with(end: End, leader: Leader, stderr: &[u8]) -> thegn_proc::Run {

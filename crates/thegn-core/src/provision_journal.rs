@@ -397,7 +397,7 @@ where
     F: FnOnce(&crate::fsperm::PrivateDir, &str, &Journal) -> io::Result<()>,
 {
     let _lock = journal_lock(private, id)?;
-    let mut journal = match load_private(&private, id) {
+    let mut journal = match load_private(private, id) {
         Stored::Absent => return Ok(false),
         Stored::Real(journal) => journal,
         Stored::Unreadable => {
@@ -982,10 +982,7 @@ mod tests {
         std::fs::write(dir.path().join("sandbox-1.json"), b"not json").unwrap();
         let private = crate::fsperm::open_private_dir(dir.path()).unwrap();
         let error = cancel_private_with(&private, "sandbox-1", |_, _, _| {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "injected pre-publication failure",
-            ))
+            Err(io::Error::other("injected pre-publication failure"))
         })
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);

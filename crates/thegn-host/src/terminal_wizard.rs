@@ -653,8 +653,7 @@ pub(crate) fn connection_target(connection: &str) -> Option<String> {
                 index += 1;
             }
         } else {
-            let mut chars = word[1..].char_indices();
-            while let Some((offset, option)) = chars.next() {
+            for (offset, option) in word[1..].char_indices() {
                 let takes_value = match transport {
                     "ssh" => matches!(
                         option,

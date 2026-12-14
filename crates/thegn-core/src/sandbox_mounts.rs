@@ -1513,7 +1513,7 @@ pub(crate) fn path_reaches_protected(path: &Path, protected: &[PathBuf]) -> bool
                 normalize_path_lexically(&entry_canonical),
             ];
             entry_spellings.iter().any(|candidate| {
-                spelling.starts_with(candidate) || candidate.starts_with(&spelling)
+                spelling.starts_with(candidate) || candidate.starts_with(spelling)
             })
         })
     })

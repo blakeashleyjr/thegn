@@ -116,10 +116,12 @@ impl Drop for InFlightGuard<'_> {
 
 fn writer() -> MutexGuard<'static, Writer> {
     static W: OnceLock<Mutex<Writer>> = OnceLock::new();
-    let mut writer = W
+    let writer = W
         .get_or_init(|| Mutex::new(spawn_writer(Db::open)))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    let mut writer = writer;
     #[cfg(test)]
     {
         static STATE_HOME: OnceLock<Mutex<std::path::PathBuf>> = OnceLock::new();
@@ -405,7 +407,7 @@ pub(crate) fn persist_critical(job: impl FnOnce(&Db) + Send + 'static) {
 
 /// Queue a critical job and report whether the writer accepted it.
 pub(crate) fn persist_critical_reported(job: impl FnOnce(&Db) + Send + 'static) -> bool {
-    persist_critical_for(writer(), job)
+    persist_critical_for(&writer(), job)
 }
 
 #[cfg(test)]
@@ -682,8 +684,9 @@ mod tests {
         for value in ["first-root", "second-root"] {
             let _state = crate::testenv::IsolatedState::new();
             let value = value.to_string();
+            let written = value.clone();
             persist(move |db| {
-                db.set_ui_state("sidebar", "writer_isolation", &value)
+                db.set_ui_state("sidebar", "writer_isolation", &written)
                     .unwrap();
             });
             let flushed = shutdown_flush(Duration::from_secs(5));

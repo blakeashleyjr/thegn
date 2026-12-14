@@ -200,6 +200,7 @@ fn probe_project(state_home: &Path, spec: &SandboxSpec, target: &ComposeTarget) 
     })
 }
 
+#[cfg(test)]
 pub(crate) fn teardown_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
     let name = crate::sandbox::container_name(&worktree.to_string_lossy());
     let mut projects = teardown_projects_for(state_home, &name, &[worktree]);
@@ -327,6 +328,7 @@ pub(crate) fn registered_project_records(
         .collect()
 }
 
+#[cfg(test)]
 fn registered_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
     registered_project_records(state_home, worktree)
         .into_iter()

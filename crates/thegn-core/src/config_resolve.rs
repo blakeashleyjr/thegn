@@ -1100,7 +1100,7 @@ fn clamp_limits(
         let trusted_total = base.memory_total.as_deref();
         let trusted_total_is_percentage = trusted_total
             .and_then(crate::sandbox_cpucap::resolve_memory_total)
-            .map_or(false, |value| value.ends_with('%'));
+            .is_some_and(|value| value.ends_with('%'));
         match (
             parse_bytes(total),
             trusted_total.and_then(parse_bytes),

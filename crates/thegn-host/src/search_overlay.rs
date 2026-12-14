@@ -975,7 +975,7 @@ mod tests {
         let rendered: String = surface
             .screen_cells()
             .iter()
-            .flatten()
+            .flat_map(|line| line.iter())
             .map(|cell| cell.str())
             .collect();
         assert!(rendered.contains("2 errors skipped"), "{rendered:?}");

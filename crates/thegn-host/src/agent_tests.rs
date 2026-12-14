@@ -711,7 +711,7 @@ fn prepare_sandbox_env_refuses_unrepresentable_hidden_paths_before_host_fallback
         halt.reason
     );
     assert!(halt.reason.contains("\\u{fffd}"), "{}", halt.reason);
-    crate::sandbox_backend::clear_probe_cache();
+    thegn_core::sandbox_backend::clear_probe_cache();
     crate::sandbox_fallback_memo::clear_all();
 }
 

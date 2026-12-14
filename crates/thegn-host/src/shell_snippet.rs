@@ -189,6 +189,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture runs the generated shell script")]
     fn generated_script_launches_once_after_toolchain_entry_and_failure() {
         let root = tempfile::tempdir().expect("temporary shell fixture");
         let bin = root.path().join(".nix-profile/bin");
@@ -224,6 +225,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture runs the generated shell script")]
     fn generated_script_falls_back_when_loader_fails() {
         let root = tempfile::tempdir().expect("temporary shell fixture");
         let bin = root.path().join(".nix-profile/bin");
@@ -255,6 +257,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture runs the generated shell script")]
     fn generated_script_launches_bare_shell_when_marker_creation_fails() {
         let root = tempfile::tempdir().expect("temporary shell fixture");
         let bin = root.path().join(".nix-profile/bin");

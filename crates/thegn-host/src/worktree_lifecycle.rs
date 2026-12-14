@@ -1223,10 +1223,10 @@ fn close_checkpoint_wanted(placement_is_local: bool, sync_succeeded: bool) -> bo
 }
 
 fn clear_gone_vercel_marker(provider: &str, proven_absent_name: Option<&str>) {
-    if provider.trim() == "vercel" {
-        if let Some(name) = proven_absent_name {
-            crate::vercel_pull_marker::clear(name);
-        }
+    if provider.trim() == "vercel"
+        && let Some(name) = proven_absent_name
+    {
+        crate::vercel_pull_marker::clear(name);
     }
 }
 
@@ -1381,7 +1381,7 @@ fn teardown_runtime(
         sync_failure = None;
         let provider = cfg
             .env
-            .get(&selected)
+            .get(&env.name)
             .map_or("", |selected_env| selected_env.provider.provider.as_str());
         clear_gone_vercel_marker(provider, Some(sandbox));
     }

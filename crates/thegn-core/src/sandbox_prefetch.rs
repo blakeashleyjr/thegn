@@ -162,6 +162,7 @@ fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful:
         ));
     }
     if let Some(err) = child.stderr.take() {
+        let tx = tx.clone();
         readers.push(crate::thread_name::spawn_named(
             "thegn-pull-err",
             move || {

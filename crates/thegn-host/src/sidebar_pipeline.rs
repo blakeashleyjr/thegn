@@ -407,6 +407,7 @@ fn lane_display_key(id: &LaneId, rows: &[&AgentDispatch]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use thegn_core::issue::AgentDispatchStatus;
 
     fn dispatch(
@@ -729,13 +730,13 @@ mod tests {
             )],
             &["/x".to_string()],
         );
-        let durable_key = |lanes: &[Lane]| {
+        fn durable_key(lanes: &[Lane]) -> &str {
             lanes
                 .iter()
                 .find(|lane| lane.worktrees.iter().any(|worktree| worktree.path == "/x"))
                 .map(|lane| lane.key.as_str())
                 .unwrap()
-        };
+        }
         assert_eq!(durable_key(&without_roster), durable_key(&with_unrelated_roster));
     }
 
