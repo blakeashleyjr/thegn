@@ -24503,18 +24503,15 @@ async fn event_loop<T: Terminal>(
                                     continue;
                                 } else if let Some(idx_str) = key.strip_prefix("git-stash:") {
                                     let wt_path = active_tab_path(&session);
-                                    let queued =
-                                        if let Some(focused_pane) = panes.table.get_mut(&focused) {
-                                            let cmd = format!(
-                                                "git -C {} stash pop --index {idx_str}\n",
-                                                thegn_core::util::sh_quote(
-                                                    &wt_path.display().to_string()
-                                                )
-                                            );
+                                    let cmd = crate::search_everywhere::stash_pop_command(
+                                        &wt_path, idx_str,
+                                    );
+                                    let queued = match (cmd, panes.table.get_mut(&focused)) {
+                                        (Some(cmd), Some(focused_pane)) => {
                                             focused_pane.write_input(cmd.as_bytes()).is_ok()
-                                        } else {
-                                            false
-                                        };
+                                        }
+                                        _ => false,
+                                    };
                                     model.status = injected_command_status(
                                         queued,
                                         format!("Popped stash {idx_str}"),
@@ -24535,17 +24532,8 @@ async fn event_loop<T: Terminal>(
                                     if let Some(task) =
                                         model.panel.task_specs.iter().find(|t| t.name == name)
                                     {
-                                        let mut cmd = task.command.clone();
-                                        for a in &task.args {
-                                            cmd.push(' ');
-                                            cmd.push_str(a);
-                                        }
-                                        let line = match &task.cwd {
-                                            Some(cwd) if !cwd.is_empty() => {
-                                                format!("cd {cwd} && {cmd}\n")
-                                            }
-                                            _ => format!("{cmd}\n"),
-                                        };
+                                        // cwd and args are shell-quoted (THE-3535).
+                                        let line = crate::task::palette_task_line(task);
                                         let queued = if let Some(focused_pane) =
                                             panes.table.get_mut(&focused)
                                         {

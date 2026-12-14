@@ -381,6 +381,8 @@ pub struct PaletteSession {
     pub search_gen: u64,
     pub(crate) symbol_search: CancelOnDrop,
     pub(crate) file_search: CancelOnDrop,
+    /// Cancels the in-flight content grep when a newer query supersedes it.
+    pub(crate) content_search: CancelOnDrop,
     pub searching: bool,
     pub(crate) db_pending: bool,
     pub(crate) db_key: Option<String>,
@@ -454,6 +456,7 @@ impl PaletteSession {
             search_gen: 0,
             symbol_search: CancelOnDrop(CancelToken::new()),
             file_search: CancelOnDrop(CancelToken::new()),
+            content_search: CancelOnDrop(CancelToken::new()),
             searching: false,
             db_pending: false,
             db_key: None,
@@ -563,6 +566,8 @@ impl PaletteSession {
             .partial_sources
             .retain(|source| *source != thegn_core::palette_search::Source::Files);
         self.file_search.0.cancel();
+        // Every keystroke supersedes the previous content grep.
+        self.content_search.0.cancel();
         self.file_deadline = None;
         // The spinner is only for the async workers. `All` resolves in-place
         // here; the local providers (tasks/tests/problems) resolve synchronously
@@ -1541,23 +1546,51 @@ where
     });
 }
 
-pub fn spawn_content_search(
-    root: PathBuf,
-    query: String,
-    sg: u64,
-    max_results: usize,
-    include_hidden: bool,
+/// Inputs for one content (grep) query; see `spawn_content_search`.
+pub(crate) struct ContentSearchJob {
+    pub(crate) root: PathBuf,
+    pub(crate) query: String,
+    pub(crate) sg: u64,
+    pub(crate) max_results: usize,
+    /// `[palette] content_search_hidden`: walk dotfiles too.
+    pub(crate) include_hidden: bool,
+    /// Cancelled when a newer query supersedes this one; the walk stops and
+    /// nothing is sent.
+    pub(crate) cancel: CancelToken,
+}
+
+pub(crate) fn spawn_content_search(
+    job: ContentSearchJob,
     tx: UnboundedSender<AsyncSearchResult>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
-    // The content walker applies gitignore rules and includes dotfiles.
-    let _ = include_hidden;
+    let ContentSearchJob {
+        root,
+        query,
+        sg,
+        max_results,
+        include_hidden,
+        cancel,
+    } = job;
     tokio::task::spawn_blocking(move || {
-        if gen_stale(sg) {
+        if cancel.is_cancelled() {
             return;
         }
-        // The bounded grep worker returns its result set in one call.
-        let matches = crate::fff_backend::content_search(&root, &query, max_results)
+        // The bounded grep worker returns its result set in one call, polling
+        // the cancel token between files.
+        let is_cancelled = || cancel.is_cancelled();
+        let hits = crate::fff_backend::content_search(
+            &root,
+            &query,
+            max_results,
+            include_hidden,
+            &is_cancelled,
+        );
+        if cancel.is_cancelled() {
+            // Superseded: drain_results would discard the stale generation.
+            return;
+        }
+        let matches = hits
             .into_iter()
             .map(|hit| ContentMatch {
                 path: hit.path,
@@ -1673,6 +1706,23 @@ pub fn spawn_git_search(
         let _ = tx.send(AsyncSearchResult::GitMatches { sg, matches }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
+}
+
+/// Shell line that pops the stash a `git-stash:<idx>` palette key names.
+///
+/// Plain `pop` (no `--index`): `--index` refuses the whole pop when the
+/// stash's index cannot be reapplied cleanly, where plain `pop` succeeds. The
+/// stash is named explicitly as `stash@{N}`. `None` when `idx` is not a stash
+/// number, so nothing from the key reaches the shell unvalidated.
+pub(crate) fn stash_pop_command(worktree: &std::path::Path, idx: &str) -> Option<String> {
+    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "git -C {} stash pop {}\n",
+        thegn_core::util::sh_quote(&worktree.display().to_string()),
+        thegn_core::util::sh_quote(&format!("stash@{{{idx}}}")),
+    ))
 }
 
 pub(crate) struct SymbolSearchContext {
@@ -1981,6 +2031,9 @@ pub fn kick_palette_search(
     if mode != PaletteMode::Files {
         session.file_search.0.cancel();
     }
+    if mode != PaletteMode::Content {
+        session.content_search.0.cancel();
+    }
 
     match mode {
         PaletteMode::All => {
@@ -2057,12 +2110,16 @@ pub fn kick_palette_search(
             }
             session.async_results.content.clear();
             session.async_results.content_done = false;
+            let cancel = session.content_search.replace();
             spawn_content_search(
-                worktree_root,
-                query,
-                sg,
-                max_content,
-                hidden,
+                ContentSearchJob {
+                    root: worktree_root,
+                    query,
+                    sg,
+                    max_results: max_content,
+                    include_hidden: hidden,
+                    cancel,
+                },
                 tx,
                 waker.clone(),
             );
@@ -2146,13 +2203,6 @@ pub fn kick_palette_search(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Placeholder for a generation staleness check (can't access the gen from
-/// inside a closure without threading it). We always run to completion and
-/// let the session's drain_results discard stale gen results.
-fn gen_stale(_sg: u64) -> bool {
-    false
-}
 
 #[cfg(test)]
 mod tests {
@@ -2468,6 +2518,37 @@ mod tests {
         assert_eq!(session.visible_count(), 7);
         session.move_down();
         assert_eq!(session.selected_key().as_deref(), Some("action-1"));
+    }
+
+    #[test]
+    fn stash_pop_command_names_the_stash_without_index() {
+        // Regression (THE-3535): the stash row ran `git stash pop --index N`,
+        // which refuses stashes whose index can't be reapplied cleanly.
+        let cmd = stash_pop_command(std::path::Path::new("/wt/my repo"), "2").unwrap();
+        assert_eq!(cmd, "git -C '/wt/my repo' stash pop 'stash@{2}'\n");
+        assert!(!cmd.contains("--index"));
+        assert_eq!(
+            stash_pop_command(std::path::Path::new("/wt"), "1; rm -rf ~"),
+            None
+        );
+        assert_eq!(stash_pop_command(std::path::Path::new("/wt"), ""), None);
+    }
+
+    #[test]
+    fn content_keystroke_cancels_the_superseded_grep() {
+        // Regression (THE-3535): content greps had no cancel token, so every
+        // superseded keystroke's walk ran to completion on the blocking pool.
+        let mut session = PaletteSession::new_main(vec![]);
+        for ch in "/ne".chars() {
+            session.push_char(ch);
+        }
+        let in_flight = session.content_search.replace();
+        session.push_char('e');
+        assert!(in_flight.is_cancelled());
+        let next = session.content_search.replace();
+        assert!(!next.is_cancelled());
+        drop(session);
+        assert!(next.is_cancelled());
     }
 
     #[test]

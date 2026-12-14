@@ -784,6 +784,25 @@ pub fn configured_test_tasks(cfg: &Config) -> Vec<TestTask> {
         .collect()
 }
 
+/// The line the Search Everywhere Tasks mode (`run-task:` key) writes into the
+/// focused pane's shell: `command` verbatim (it is a shell command line), each
+/// `args` entry as one shell-quoted argv word, prefixed by `cd <cwd> &&` with
+/// the cwd shell-quoted so spaces and metacharacters in config can't split or
+/// inject commands.
+pub(crate) fn palette_task_line(t: &Task) -> String {
+    let mut cmd = t.command.clone();
+    for a in &t.args {
+        cmd.push(' ');
+        cmd.push_str(&thegn_core::util::sh_quote(a));
+    }
+    match &t.cwd {
+        Some(cwd) if !cwd.is_empty() => {
+            format!("cd {} && {cmd}\n", thegn_core::util::sh_quote(cwd))
+        }
+        _ => format!("{cmd}\n"),
+    }
+}
+
 pub fn test_task_from_config(t: &Task) -> TestTask {
     let mut command = t.command.clone();
     if !t.args.is_empty() {
@@ -1943,6 +1962,31 @@ mod tests {
         let cmd = task_command(&local, &inner, &wt, &uncapped());
         assert_eq!(cmd.get_program().to_string_lossy(), "sh");
         let _ = std::fs::remove_dir_all(&wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn palette_task_line_quotes_cwd_and_args() {
+        // Regression (THE-3535): the Tasks-mode palette wrote
+        // `cd my dir && cmd` unquoted into the pane's shell.
+        let mut task = Task {
+            name: "t".into(),
+            command: "cargo test".into(),
+            args: vec!["--features".into(), "a b".into(), "$(id)".into()],
+            cwd: Some("my dir; $(touch pwned)".into()),
+            env: Default::default(),
+            kind: TaskKind::Custom,
+            matcher: None,
+            scope: None,
+        };
+        assert_eq!(
+            palette_task_line(&task),
+            "cd 'my dir; $(touch pwned)' && cargo test --features 'a b' '$(id)'\n"
+        );
+        task.cwd = Some(String::new());
+        task.args = vec!["plain".into()];
+        assert_eq!(palette_task_line(&task), "cargo test plain\n");
+        task.cwd = None;
+        assert_eq!(palette_task_line(&task), "cargo test plain\n");
     }
 
     #[test]
