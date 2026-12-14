@@ -81,27 +81,55 @@ fn is_in_failure_backoff(worktree: &str) -> bool {
 }
 
 fn healable_destroying_row(rows: Vec<HibernationRow>, now: i64) -> Option<HibernationRow> {
-    for row in rows {
-        let Some(age) = thegn_core::time_policy::age_seconds(now, row.updated_at) else {
+    // Keep the full diagnostic sweep even if an eligible row appears early.
+    // The DB returns newest-first, while recovery historically chose the
+    // oldest eligible row after examining every timestamp.
+    for row in &rows {
+        if thegn_core::time_policy::age_seconds(now, row.updated_at).is_none() {
             tracing::warn!(
                 target: "thegn::hibernate",
                 worktree = %row.worktree_path,
                 "quarantined hibernation state with invalid/future update time; reconcile state; no destructive recovery attempted"
             );
-            continue;
-        };
-        if row.state == "destroying"
-            && age >= HEAL_AFTER_SECS
-            && !is_in_failure_backoff(&row.worktree_path)
-        {
-            return Some(row);
         }
     }
-    None
+    rows.into_iter()
+        .filter(|row| {
+            row.state == "destroying"
+                && thegn_core::time_policy::age_seconds(now, row.updated_at)
+                    .is_some_and(|age| age >= HEAL_AFTER_SECS)
+                && !is_in_failure_backoff(&row.worktree_path)
+        })
+        .min_by_key(|row| row.updated_at)
 }
 
 /// One hibernation cycle at a time, process-wide.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+enum SchedulingDecision {
+    FinishDestroy(HibernationRow),
+    Hibernate(String),
+    None,
+}
+
+fn scheduling_decision(
+    rows: Vec<HibernationRow>,
+    now: i64,
+    has_hibernate_enabled_env: bool,
+    candidates: &[HibernateCandidate],
+) -> SchedulingDecision {
+    if let Some(row) = healable_destroying_row(rows, now) {
+        return SchedulingDecision::FinishDestroy(row);
+    }
+    if !has_hibernate_enabled_env {
+        return SchedulingDecision::None;
+    }
+    decide_hibernate(candidates)
+        .into_iter()
+        .next()
+        .map(SchedulingDecision::Hibernate)
+        .unwrap_or(SchedulingDecision::None)
+}
 
 /// Sidebar cache of worktrees currently in a hibernation cycle (any row
 /// state). Refreshed on the hydration cadence; read at render time (a mutex
@@ -135,7 +163,8 @@ fn refresh_hibernated_from(
                 .clone();
         }
     };
-    let set = rows.into_iter().map(|row| row.worktree_path).collect();
+    let set: std::collections::BTreeSet<String> =
+        rows.into_iter().map(|row| row.worktree_path).collect();
     if let Ok(mut cache) = hibernated_cache().lock() {
         *cache = set.clone();
     }
@@ -176,10 +205,7 @@ pub(crate) fn open_store(cfg: &SnapshotStoreConfig) -> anyhow::Result<Box<dyn Sn
 /// Throttled entry, called from the hydration thread next to the reapers.
 /// Cheap when nothing is eligible; the actual cycle runs on its own thread.
 pub fn tick(session: &crate::session::Session, cfg: &Config) {
-    // A host with no hibernate-eligible env pays nothing here.
-    if !cfg.env.values().any(|e| e.provider.hibernate_enabled()) {
-        return;
-    }
+    let has_hibernate_enabled_env = cfg.env.values().any(|e| e.provider.hibernate_enabled());
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST
@@ -216,9 +242,15 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
             let _ = db.delete_hibernation(&row.worktree_path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
     }
-    let heal = healable_destroying_row(rows, now);
-    if let Some(row) = heal {
-        spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+    // Recovery is independent of whether any current environment can start a
+    // new hibernation. Check only after stale persisted rows have been swept.
+    if !has_hibernate_enabled_env {
+        match scheduling_decision(rows, now, false, &[]) {
+            SchedulingDecision::FinishDestroy(row) => {
+                spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+            }
+            SchedulingDecision::Hibernate(_) | SchedulingDecision::None => {}
+        }
         return;
     }
 
@@ -270,15 +302,15 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
             already_hibernated,
         });
     }
-    if let Some(wt) = decide_hibernate(&cands).into_iter().next() {
-        let env_name = envs.remove(&wt).unwrap_or_default();
-        spawn_cycle(
-            cfg.clone(),
-            Cycle::Hibernate {
-                worktree: wt,
-                env_name,
-            },
-        );
+    match scheduling_decision(rows, now, true, &cands) {
+        SchedulingDecision::FinishDestroy(row) => {
+            spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+        }
+        SchedulingDecision::Hibernate(worktree) => {
+            let env_name = envs.remove(&worktree).unwrap_or_default();
+            spawn_cycle(cfg.clone(), Cycle::Hibernate { worktree, env_name });
+        }
+        SchedulingDecision::None => {}
     }
 }
 
@@ -1331,6 +1363,60 @@ mod tests {
         assert!(healable_destroying_row(vec![backed_off], i64::MAX).is_none());
 
         failures().lock().unwrap().remove(&first);
+    }
+
+    #[test]
+    fn missing_environment_recovery_backs_off_then_scheduling_selects_other_worktree() {
+        let failed_worktree = format!("/wt/hibernator-missing-env-{}", std::process::id());
+        let eligible_worktree = format!("/wt/hibernator-eligible-{}", std::process::id());
+        let mut failed = row("destroying", "snapshot-missing-env");
+        failed.worktree_path = failed_worktree.clone();
+        failed.updated_at = 1;
+
+        let recovery = scheduling_decision(vec![failed.clone()], i64::MAX, false, &[]);
+        assert!(matches!(recovery, SchedulingDecision::FinishDestroy(_)));
+
+        // This is the production recovery path: an absent configured env must
+        // warn and record failure instead of leaving the row silently stuck.
+        finish_destroy(&Config::default(), &failed);
+        assert!(is_in_failure_backoff(&failed_worktree));
+
+        // The next scheduler pass sees the persisted destroying row, skips it
+        // during backoff, and still runs ordinary candidate selection.
+        let decision = scheduling_decision(
+            vec![failed],
+            i64::MAX,
+            true,
+            &[HibernateCandidate {
+                worktree: eligible_worktree.clone(),
+                is_active: false,
+                has_pane: false,
+                busy: false,
+                idle_secs: 60,
+                hibernate_enabled: true,
+                after_secs: 30,
+                already_hibernated: false,
+            }],
+        );
+        assert!(matches!(
+            decision,
+            SchedulingDecision::Hibernate(worktree) if worktree == eligible_worktree
+        ));
+        failures().lock().unwrap().remove(&failed_worktree);
+    }
+
+    #[test]
+    fn heal_selection_keeps_oldest_eligible_row_order() {
+        let mut newer = row("destroying", "snapshot-newer");
+        newer.worktree_path = "/wt/newer".into();
+        newer.updated_at = 20;
+        let mut older = row("destroying", "snapshot-older");
+        older.worktree_path = "/wt/older".into();
+        older.updated_at = 10;
+
+        let selected = healable_destroying_row(vec![newer, older], i64::MAX);
+
+        assert_eq!(selected.map(|row| row.worktree_path), Some("/wt/older".into()));
     }
 
     #[test]

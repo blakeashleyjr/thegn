@@ -17,6 +17,16 @@ new hibernation candidate.
 - **THEN** the host continues to select the eligible worktree
 - **AND** the backed-off row is not retried until its backoff expires
 
+#### Scenario: Recovery runs without a hibernation-enabled environment
+
+- **WHEN** an old `destroying` row remains after its environment is removed or
+  hibernation is disabled for every configured environment
+- **THEN** the host still attempts recovery and reports unavailable environment
+  or provider state
+- **AND** a failed row enters per-worktree backoff
+- **AND** the host skips new candidate selection only when no enabled
+  environment can hibernate a worktree
+
 ### Requirement: Sidebar hibernation cache survives transient database errors
 
 When refreshing the sidebar's hibernation set, the host SHALL log a database
