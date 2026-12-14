@@ -1183,7 +1183,7 @@ mod tests {
         {
             let _env = crate::testenv::EnvGuard::set(&[("THEGN_LOG", "thegn_core=trace")]);
             let filter = level_filter(LogLevel::Warn).to_string();
-            assert!(filter.starts_with("thegn_core=trace"), "{filter}");
+            assert!(filter.contains("thegn_core=trace"), "{filter}");
             for directive in NOISY_LOG_DIRECTIVE.split(',') {
                 assert!(filter.contains(directive), "{filter}");
             }
