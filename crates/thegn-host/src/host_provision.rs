@@ -225,8 +225,8 @@ pub(crate) fn provision_worktree_on_host(
     //    worktree is already there), no provider-only steps.
     let home_cfg = &cfg.sandbox.home;
     let host_home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let (dotfiles, _roots) =
-        crate::agent_home::resolve_personal_dotfiles(&host_home, home_cfg, env_name);
+    let (dotfiles, _roots, selected_dotfiles) =
+        crate::agent_home::resolve_personal_dotfiles_selected(&host_home, home_cfg, env_name);
     // Warned below, only once provisioning actually runs (not on every open).
     let host_dotfiles = if sealed { dotfiles.clone() } else { Vec::new() };
     let dropped_dotfiles = host_dotfiles.len();
@@ -303,7 +303,7 @@ pub(crate) fn provision_worktree_on_host(
         &mut plan,
         sealed,
         home.as_ref().map(String::as_str).map_err(String::as_str),
-        &host_dotfile_digests(&host_home, &host_dotfiles),
+        &host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
     );
 
     let marker_generation = provision_generation(&plan, toolchain_digest.as_deref());
@@ -396,15 +396,10 @@ pub(crate) fn provision_worktree_on_host(
                     Ok(home) => stage_and_push(runner, &container, home, false, |staging| {
                         for name in names {
                             let rel = safe_relative_path(name)?;
-                            let source = host_home.join(&rel);
-                            let mut roots: Vec<&std::path::Path> = vec![host_home.as_path()];
-                            let nix_store = std::path::Path::new("/nix/store");
-                            if nix_store.is_dir() {
-                                roots.push(nix_store);
-                            }
-                            let resolved = resolve_source_beneath(&source, &roots)
-                                .map_err(|e| format!("resolve {}: {e}", source.display()))?;
-                            stage_file(staging, &resolved, &staging.join(rel), false)?;
+                            let resolved = selected_dotfiles.get(name).ok_or_else(|| {
+                                format!("selected dotfile {name:?} could not be verified during scan")
+                            })?;
+                            stage_selected_file(staging, resolved, &staging.join(rel), false)?;
                         }
                         Ok(())
                     }),
@@ -533,19 +528,23 @@ fn sh_single(value: &str) -> String {
 /// `(relative name, sha256 hex)` for each host dotfile an older provision could
 /// have carried into a sealed container. A file that cannot be read or hashed
 /// is left out: nothing can be proven to match it, so it is never removed.
-fn host_dotfile_digests(host_home: &std::path::Path, names: &[String]) -> Vec<(String, String)> {
+fn host_dotfile_digests(
+    host_home: &std::path::Path,
+    names: &[String],
+    selections: &crate::agent_home::SelectedDotfiles,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if host_home.as_os_str().is_empty() {
         // Unknown host home: a relative join would hash files under the cwd.
         return out;
     }
     for name in names {
-        let digest = safe_relative_path(name)
-            .and_then(|rel| {
-                let source = host_home.join(rel);
-                let resolved = std::fs::canonicalize(&source)
-                    .map_err(|e| format!("resolve {}: {e}", source.display()))?;
-                std::fs::read(&resolved).map_err(|e| format!("read {}: {e}", resolved.display()))
+        let digest = selections
+            .get(name)
+            .ok_or_else(|| format!("selected dotfile {name:?} could not be verified during scan"))
+            .and_then(|selected| {
+                read_selected_source(selected)
+                    .map_err(|e| format!("read {}: {e}", name))
             })
             .map(|bytes| {
                 Sha256::digest(&bytes)
@@ -890,8 +889,9 @@ fn fill_atuin_staging(
     // Atuin runs on defaults without config.toml; its encryption key is required.
     let config = safe_relative_path(".config/atuin/config.toml")?;
     let config_source = host_home.join(&config);
-    match resolve_source_beneath(&config_source, &[host_home]) {
-        Ok(resolved) => stage_file(staging, &resolved, &staging.join(config), false)?,
+    match discover_optional_source(&config_source, &[host_home]) {
+        Ok(Some(resolved)) => stage_selected_file(staging, &resolved, &staging.join(config), false)?,
+        Ok(None) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("resolve {}: {error}", config_source.display())),
     }
@@ -900,33 +900,100 @@ fn fill_atuin_staging(
     let key_source = host_home.join(&key);
     let resolved_key = resolve_source_beneath(&key_source, &[host_home])
         .map_err(|error| format!("resolve {}: {error}", key_source.display()))?;
-    stage_file(staging, &resolved_key, &staging.join(key), false)?;
+    stage_selected_file(staging, &resolved_key, &staging.join(key), false)?;
 
     // Session exists only while logged in.
     let session = safe_relative_path(".local/share/atuin/session")?;
     let session_source = host_home.join(&session);
-    match resolve_source_beneath(&session_source, &[host_home]) {
-        Ok(resolved) => stage_file(staging, &resolved, &staging.join(session), false),
+    match discover_optional_source(&session_source, &[host_home]) {
+        Ok(Some(resolved)) => stage_selected_file(staging, &resolved, &staging.join(session), false),
+        Ok(None) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("resolve {}: {error}", session_source.display())),
+    }
+}
+
+fn discover_optional_source(
+    source: &std::path::Path,
+    roots: &[&std::path::Path],
+) -> std::io::Result<Option<crate::platform::open_beneath::SelectedRegularFile>> {
+    match std::fs::symlink_metadata(source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+        Ok(_) => resolve_source_beneath(source, roots)
+            .map(Some)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("candidate disappeared after discovery: {error}"),
+                    )
+                } else {
+                    error
+                }
+            }),
     }
 }
 
 fn resolve_source_beneath(
     source: &std::path::Path,
     roots: &[&std::path::Path],
-) -> std::io::Result<std::path::PathBuf> {
+) -> std::io::Result<crate::platform::open_beneath::SelectedRegularFile> {
     let resolved = std::fs::canonicalize(source)?;
-    let contained = roots.iter().any(|root| {
-        std::fs::canonicalize(root).is_ok_and(|canonical_root| resolved.starts_with(canonical_root))
-    });
-    if !contained {
+    if !std::fs::metadata(&resolved)?.is_file() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "resolved source escapes its allowed roots",
+            std::io::ErrorKind::InvalidInput,
+            "resolved source is not a regular file",
         ));
     }
-    Ok(resolved)
+    for root in roots {
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if let Ok(relative) = resolved.strip_prefix(&canonical_root) {
+            return crate::platform::open_beneath::select_regular_beneath(
+                &canonical_root,
+                relative,
+            );
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "resolved source escapes its allowed roots",
+    ))
+}
+
+fn read_selected_source(
+    selected: &crate::platform::open_beneath::SelectedRegularFile,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = selected.open()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn stage_selected_file(
+    staging_root: &std::path::Path,
+    source: &crate::platform::open_beneath::SelectedRegularFile,
+    dst: &std::path::Path,
+    executable: bool,
+) -> Result<(), String> {
+    let bytes =
+        read_selected_source(source).map_err(|error| format!("read selected source: {error}"))?;
+    create_staging_parents(staging_root, dst)?;
+    let mut output = thegn_core::fsperm::create_owner_only_exclusive(dst)
+        .map_err(|e| format!("create staged file {}: {e}", dst.display()))?;
+    use std::io::Write;
+    output
+        .write_all(&bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|e| format!("write staged file {}: {e}", dst.display()))?;
+    if executable {
+        crate::platform::set_owner_executable(dst)
+            .map_err(|e| format!("set staged mode {}: {e}", dst.display()))?;
+    }
+    Ok(())
 }
 
 fn with_private_staging(
@@ -1004,38 +1071,6 @@ fn safe_relative_path(value: &str) -> Result<std::path::PathBuf, String> {
         return Err(format!("unsafe provisioning path {value:?}"));
     }
     Ok(path.to_path_buf())
-}
-
-/// Read an existing regular file and create its staged copy exclusively with
-/// owner-only permissions. Agent hooks marked executable retain that bit only
-/// for the in-container copy path that depends on it.
-fn stage_file(
-    staging_root: &std::path::Path,
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    executable: bool,
-) -> Result<(), String> {
-    use std::io::{Read, Write};
-    let mut source = match thegn_core::fsperm::open_regular_file_nofollow(src) {
-        Ok(source) => source,
-        Err(error) => return Err(format!("read {}: {error}", src.display())),
-    };
-    let mut bytes = Vec::new();
-    source
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {}: {e}", src.display()))?;
-    create_staging_parents(staging_root, dst)?;
-    let mut output = thegn_core::fsperm::create_owner_only_exclusive(dst)
-        .map_err(|e| format!("create staged file {}: {e}", dst.display()))?;
-    output
-        .write_all(&bytes)
-        .and_then(|()| output.sync_all())
-        .map_err(|e| format!("write staged file {}: {e}", dst.display()))?;
-    if executable {
-        crate::platform::set_owner_executable(dst)
-            .map_err(|e| format!("set staged mode {}: {e}", dst.display()))?;
-    }
-    Ok(())
 }
 
 /// Create each staged directory component without accepting a pre-existing
@@ -1237,9 +1272,12 @@ mod tests {
     fn sealed_scrub_hashes_host_dotfiles_and_skips_unreadable_ones() {
         let host = tempfile::tempdir().unwrap();
         std::fs::write(host.path().join(".zshrc"), "host-zsh").unwrap();
+        let selected = resolve_source_beneath(&host.path().join(".zshrc"), &[host.path()]).unwrap();
+        let selections = std::collections::HashMap::from([(".zshrc".to_string(), selected)]);
         let got = host_dotfile_digests(
             host.path(),
             &[".zshrc".into(), ".missing".into(), "../evil".into()],
+            &selections,
         );
         assert_eq!(got, vec![(".zshrc".to_string(), hex_of("host-zsh"))]);
     }
@@ -1247,7 +1285,12 @@ mod tests {
     #[test]
     fn sealed_scrub_computes_no_digests_for_an_unknown_host_home() {
         // An empty host home must never hash relative names against the current directory.
-        assert!(host_dotfile_digests(std::path::Path::new(""), &["Cargo.toml".into()]).is_empty());
+        assert!(host_dotfile_digests(
+            std::path::Path::new(""),
+            &["Cargo.toml".into()],
+            &std::collections::HashMap::new(),
+        )
+        .is_empty());
     }
 
     fn run_scrub(script: &str, state: &std::path::Path) -> std::process::ExitStatus {
@@ -2047,44 +2090,35 @@ mod tests {
     }
 
     #[test]
-    fn stage_file_is_exclusive_owner_only_and_rejects_symlinks() {
+    #[cfg(target_os = "linux")]
+    fn stage_selected_file_is_exclusive_owner_only_and_rejects_symlinked_parents() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         let destination = root.path().join("staging").join("secret");
         std::fs::write(&source, b"secret bytes").unwrap();
         let staging = root.path().join("staging");
         std::fs::create_dir(&staging).unwrap();
-        stage_file(&staging, &source, &destination, false).unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        stage_selected_file(&staging, &selected, &destination, false).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"secret bytes");
         if let Some(mode) = thegn_core::fsperm::mode_bits(&destination).unwrap() {
             assert_eq!(mode, 0o600);
         }
-        assert!(stage_file(&staging, &source, &destination, false).is_err());
+        assert!(stage_selected_file(&staging, &selected, &destination, false).is_err());
         let executable = staging.join("hook");
-        stage_file(&staging, &source, &executable, true).unwrap();
+        stage_selected_file(&staging, &selected, &executable, true).unwrap();
         if let Some(mode) = thegn_core::fsperm::mode_bits(&executable).unwrap() {
             assert_eq!(mode, 0o700);
         }
 
         if crate::platform::test_symlink_supported() {
-            let link = root.path().join("source-link");
-            crate::platform::test_symlink(&source, &link).unwrap();
-            assert!(
-                stage_file(
-                    &staging,
-                    &link,
-                    &root.path().join("staging/link-copy"),
-                    false
-                )
-                .is_err()
-            );
             let external = root.path().join("external");
             std::fs::create_dir(&external).unwrap();
             crate::platform::test_symlink(&external, &staging.join("linked-parent")).unwrap();
             assert!(
-                stage_file(
+                stage_selected_file(
                     &staging,
-                    &source,
+                    &selected,
                     &staging.join("linked-parent/escaped"),
                     false
                 )
@@ -2099,9 +2133,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging");
         std::fs::create_dir(&staging).unwrap();
-        let error = stage_file(
+        let source = dir.path().join("selected-dotfile");
+        std::fs::write(&source, b"selected").unwrap();
+        let selected = resolve_source_beneath(&source, &[dir.path()]).unwrap();
+        std::fs::remove_file(source).unwrap();
+        let error = stage_selected_file(
             &staging,
-            &dir.path().join("selected-dotfile"),
+            &selected,
             &staging.join("selected-dotfile"),
             false,
         )
@@ -2110,6 +2148,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn resolved_sources_must_remain_under_an_allowed_root() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -2117,16 +2156,74 @@ mod tests {
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, "secret").unwrap();
 
-        assert_eq!(
-            resolve_source_beneath(&source, &[root.path()]).unwrap(),
-            source.canonicalize().unwrap()
-        );
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        assert_eq!(read_selected_source(&selected).unwrap(), b"secret");
         if crate::platform::test_symlink_supported() {
+            let allowed_alias = root.path().join(".config/atuin/allowed-key");
+            crate::platform::test_symlink(&source, &allowed_alias).unwrap();
+            let selected_alias = resolve_source_beneath(&allowed_alias, &[root.path()]).unwrap();
+            assert_eq!(read_selected_source(&selected_alias).unwrap(), b"secret");
+
             let link = root.path().join(".config/atuin/linked-key");
             crate::platform::test_symlink(&outside.path().join("outside-key"), &link).unwrap();
             std::fs::write(outside.path().join("outside-key"), "outside secret").unwrap();
             assert!(resolve_source_beneath(&link, &[root.path()]).is_err());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn selected_source_disappearance_fails_at_open() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected");
+        std::fs::write(&source, b"selected bytes").unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        std::fs::remove_file(source).unwrap();
+        assert!(selected.open().is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn selected_source_identity_change_fails_at_open() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected");
+        std::fs::write(&source, b"original bytes").unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, b"replacement bytes").unwrap();
+        let error = selected.open().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dotfile_replaced_after_scan_is_rejected_by_staging() {
+        use thegn_core::config::{HomeConfig, ShellStrategy};
+
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let source = home.path().join(".gitconfig");
+        std::fs::write(&source, "scanned bytes").unwrap();
+        let config = HomeConfig {
+            strategy: ShellStrategy::HostParity,
+            dotfiles: vec![".gitconfig".into()],
+            ..HomeConfig::default()
+        };
+        let (names, _, selections) =
+            crate::agent_home::resolve_personal_dotfiles_selected(home.path(), &config, "test");
+        assert_eq!(names, vec![".gitconfig"]);
+
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, "replacement bytes").unwrap();
+        let selected = selections.get(".gitconfig").unwrap();
+        let error = stage_selected_file(
+            staging.path(),
+            selected,
+            &staging.path().join(".gitconfig"),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("read selected source"));
     }
 
     #[test]
@@ -2146,6 +2243,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn atuin_session_and_config_are_optional_but_key_is_required() {
         let home = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
@@ -2169,6 +2267,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn atuin_optional_file_discovered_then_disappearing_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/atuin")).unwrap();
+        std::fs::create_dir_all(home.path().join(".config/atuin")).unwrap();
+        std::fs::write(home.path().join(".local/share/atuin/key"), "key").unwrap();
+        let missing_target = home.path().join("vanished-config");
+        if crate::platform::test_symlink_supported() {
+            crate::platform::test_symlink(
+                &missing_target,
+                &home.path().join(".config/atuin/config.toml"),
+            )
+            .unwrap();
+            let error = fill_atuin_staging(staging.path(), home.path()).unwrap_err();
+            assert!(error.contains("config.toml"));
+        }
+        let absent = tempfile::tempdir().unwrap();
+        let absent_staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(absent.path().join(".local/share/atuin")).unwrap();
+        std::fs::write(absent.path().join(".local/share/atuin/key"), "key").unwrap();
+        assert!(fill_atuin_staging(absent_staging.path(), absent.path()).is_ok());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn atuin_config_symlink_is_resolved_and_config_may_be_missing() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".config/atuin")).unwrap();

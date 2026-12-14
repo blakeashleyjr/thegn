@@ -37,8 +37,10 @@ fn resolve_setup_with_home(
             }
             _ => script.to_string(),
         };
-        match std::fs::read_to_string(&host_path) {
-            Ok(body) => cmds.push(body),
+        let canonical_home = host_home.and_then(|home| Path::new(home).canonicalize().ok());
+        match read_host_setup_script(Path::new(&host_path), canonical_home.as_deref()) {
+            Ok(Some(body)) => cmds.push(body),
+            Ok(None) => cmds.push(format!("sh {}", thegn_core::util::sh_quote(script))),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -56,6 +58,37 @@ fn resolve_setup_with_home(
     Ok(cmds)
 }
 
+fn read_host_setup_script(
+    path: &Path,
+    canonical_home: Option<&Path>,
+) -> std::io::Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    match select_dotfile_source(path, canonical_home) {
+        Ok(Some(selected)) => {
+            use std::io::Read;
+            let mut file = selected.open()?;
+            let mut body = String::new();
+            file.read_to_string(&mut body)?;
+            Ok(Some(body))
+        }
+        Ok(None) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("setup script disappeared after discovery: {error}"),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) type SelectedDotfiles = std::collections::HashMap<
+    String,
+    crate::platform::open_beneath::SelectedRegularFile,
+>;
+
 /// Resolve which host dotfiles to upload under the env's `ShellStrategy`, and
 /// (for host-parity) the host `/nix/store` roots they reference.
 ///
@@ -72,6 +105,15 @@ pub(crate) fn resolve_personal_dotfiles(
     home: &thegn_core::config::HomeConfig,
     env_name: &str,
 ) -> (Vec<String>, Vec<String>) {
+    let (dotfiles, roots, _) = resolve_personal_dotfiles_selected(home_dir, home, env_name);
+    (dotfiles, roots)
+}
+
+pub(crate) fn resolve_personal_dotfiles_selected(
+    home_dir: &Path,
+    home: &thegn_core::config::HomeConfig,
+    env_name: &str,
+) -> (Vec<String>, Vec<String>, SelectedDotfiles) {
     use thegn_core::config::ShellStrategy;
     use thegn_core::envplan::{PitfallKind, scan_dotfile, store_roots_in};
 
@@ -82,6 +124,7 @@ pub(crate) fn resolve_personal_dotfiles(
     };
     let mut dotfiles = Vec::new();
     let mut roots: Vec<String> = Vec::new();
+    let mut selections = SelectedDotfiles::new();
     let canonical_home = match home_dir.canonicalize() {
         Ok(home) => Some(home),
         Err(error) => {
@@ -104,19 +147,21 @@ pub(crate) fn resolve_personal_dotfiles(
         let source = home_dir.join(&name);
         // Dotfiles may intentionally link into a package store (for example
         // home-manager); follow the link explicitly and select only files.
-        let source_allowed = match std::fs::canonicalize(&source) {
-            Ok(resolved) if std::fs::metadata(&resolved).is_ok_and(|md| md.is_file()) => {
-                dotfile_source_allowed(&resolved, canonical_home.as_deref())
-            }
-            Ok(_) => continue,
+        let selected = match select_dotfile_source(&source, canonical_home.as_deref()) {
+            Ok(Some(selected)) => Some(selected),
+            Ok(None) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => false, // Keep selected; staging reports the read failure.
+            Err(_) => None, // Keep selected; staging reports the read failure.
         };
-        // Do not read through a symlink outside HOME or the Nix store while
-        // scanning for portability pitfalls. Staging reports the unsafe source.
-        let contents = source_allowed
-            .then(|| std::fs::read_to_string(&source).ok())
-            .flatten();
+        // Read through the permitted canonical root and verify the selected
+        // file identity at open, including for deliberate HOME/store aliases.
+        let contents = selected.as_ref().and_then(|selected| {
+            use std::io::Read;
+            let mut file = selected.open().ok()?;
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).ok()?;
+            Some(contents)
+        });
         match home.strategy {
             ShellStrategy::Clean => {} // nothing personal under clean
             ShellStrategy::HostParity => {
@@ -128,6 +173,9 @@ pub(crate) fn resolve_personal_dotfiles(
                     }
                 }
                 dotfiles.push(name);
+                if let Some(selected) = selected {
+                    selections.insert(name.clone(), selected);
+                }
             }
             ShellStrategy::Portable | ShellStrategy::ToolParity => {
                 if home.portable_dotfiles_only
@@ -151,15 +199,50 @@ pub(crate) fn resolve_personal_dotfiles(
                     }
                 }
                 dotfiles.push(name);
+                if let Some(selected) = selected {
+                    selections.insert(name.clone(), selected);
+                }
             }
         }
     }
-    (dotfiles, roots)
+    (dotfiles, roots, selections)
 }
 
-fn dotfile_source_allowed(resolved: &Path, canonical_home: Option<&Path>) -> bool {
-    canonical_home.is_some_and(|home| resolved.starts_with(home))
-        || resolved.starts_with("/nix/store")
+fn select_dotfile_source(
+    source: &Path,
+    canonical_home: Option<&Path>,
+) -> std::io::Result<Option<crate::platform::open_beneath::SelectedRegularFile>> {
+    select_dotfile_source_with_store(source, canonical_home, Path::new("/nix/store"))
+}
+
+fn select_dotfile_source_with_store(
+    source: &Path,
+    canonical_home: Option<&Path>,
+    nix_store: &Path,
+) -> std::io::Result<Option<crate::platform::open_beneath::SelectedRegularFile>> {
+    let resolved = std::fs::canonicalize(source)?;
+    if !std::fs::metadata(&resolved)?.is_file() {
+        return Ok(None);
+    }
+    let mut roots = Vec::new();
+    if let Some(home) = canonical_home {
+        roots.push(home.to_path_buf());
+    }
+    if nix_store.is_dir()
+        && let Ok(root) = nix_store.canonicalize()
+    {
+        roots.push(root);
+    }
+    let Some(root) = roots.into_iter().find(|root| resolved.starts_with(root)) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resolved source escapes its allowed roots",
+        ));
+    };
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(std::io::Error::other)?;
+    crate::platform::open_beneath::select_regular_beneath(&root, relative).map(Some)
 }
 
 /// Dotfile configuration names represent one item directly under HOME, never
@@ -183,6 +266,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn setup_script_falls_back_only_when_host_candidate_is_missing() {
+        use thegn_core::config::HomeConfig;
+
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let missing = read_host_setup_script(
+            &outside.path().join("missing-script"),
+            Some(&home.path().canonicalize().unwrap()),
+        )
+        .unwrap();
+        assert!(missing.is_none());
+
+        let discovered_path = outside.path().join("setup-script");
+        std::fs::write(&discovered_path, "echo host script").unwrap();
+        let error = read_host_setup_script(
+            &discovered_path,
+            Some(&home.path().canonicalize().unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn configured_dotfiles_must_be_single_safe_components() {
         use thegn_core::config::{HomeConfig, ShellStrategy};
 
@@ -294,20 +401,68 @@ mod tests {
     }
 
     #[test]
-    fn dotfile_source_policy_allows_home_and_nix_store_but_rejects_other_roots() {
-        let home = Path::new("/home/test");
-        assert!(dotfile_source_allowed(
-            Path::new("/home/test/.zshrc"),
-            Some(home)
-        ));
-        assert!(dotfile_source_allowed(
-            Path::new("/nix/store/hash-package/share/zshrc"),
-            Some(home)
-        ));
-        assert!(!dotfile_source_allowed(
-            Path::new("/etc/passwd"),
-            Some(home)
-        ));
-        assert!(!dotfile_source_allowed(Path::new("/tmp/outside"), None));
+    #[cfg(target_os = "linux")]
+    fn dotfile_source_selection_follows_only_allowed_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = home.path().join("actual-config");
+        std::fs::write(&target, "allowed").unwrap();
+        let alias = home.path().join(".zshrc");
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        crate::platform::test_symlink(&target, &alias).unwrap();
+        let canonical_home = home.path().canonicalize().unwrap();
+        let selected = match select_dotfile_source(&alias, Some(&canonical_home)) {
+            Ok(Some(selected)) => selected,
+            Ok(None) => panic!("alias resolving within HOME is permitted"),
+            Err(error) => panic!("could not select HOME alias: {error}"),
+        };
+        use std::io::Read;
+        let mut contents = String::new();
+        selected
+            .open()
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "allowed");
+
+        let outside_file = outside.path().join("private-config");
+        std::fs::write(&outside_file, "not allowed").unwrap();
+        let external_alias = home.path().join(".external");
+        crate::platform::test_symlink(&outside_file, &external_alias).unwrap();
+        let error = match select_dotfile_source(&external_alias, Some(&canonical_home)) {
+            Err(error) => error,
+            Ok(_) => panic!("alias resolving outside HOME must be rejected"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dotfile_source_selection_allows_a_canonical_store_alias() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let canonical_store = store.path().canonicalize().unwrap();
+        let target = canonical_store.join("nix-config");
+        std::fs::write(&target, "store config").unwrap();
+        let alias = home.path().join(".zshrc");
+        crate::platform::test_symlink(&target, &alias).unwrap();
+
+        let canonical_home = home.path().canonicalize().unwrap();
+        let selected = select_dotfile_source_with_store(
+            &alias,
+            Some(&canonical_home),
+            &canonical_store,
+        )
+        .unwrap()
+        .unwrap();
+        use std::io::Read;
+        let mut contents = String::new();
+        selected.open().unwrap().read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "store config");
     }
 }
