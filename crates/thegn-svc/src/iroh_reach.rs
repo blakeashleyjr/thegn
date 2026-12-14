@@ -450,10 +450,7 @@ mod tests {
             Arc::new(FnVerifier(|hello: &Hello| Some(hello.sandbox.clone())));
         let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
         let dialer = local_endpoint().await;
-        let conn = dialer
-            .connect(home.addr(), ALPN)
-            .await
-            .expect("dial home");
+        let conn = dialer.connect(home.addr(), ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open hello stream");
         send.write_all(
             &encode(&Wire::Hello(Hello {

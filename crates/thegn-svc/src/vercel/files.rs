@@ -193,27 +193,39 @@ impl VercelProvider {
     }
 }
 
+impl VercelProvider {
+    /// Read a sandbox file through the fs API, refusing it past `cap` bytes
+    /// (the body streams and the read stops at the cap).
+    async fn read_capped(&self, id: &str, path: &str, cap: usize) -> Result<Vec<u8>> {
+        check_abs_path(path)?;
+        let session = self.session_for(id, Wake::Allow).await?;
+        let data = match self.api().fs_read(&session, path, cap).await {
+            Ok(data) => data,
+            Err(error) if Self::is_session_stopped(&error) => {
+                self.forget_session(id);
+                let session = self.session_for(id, Wake::Allow).await?;
+                self.api().fs_read(&session, path, cap).await?
+            }
+            Err(error) => return Err(error),
+        };
+        data.ok_or_else(|| anyhow!("vercel: sandbox file not found"))
+    }
+}
+
 impl ProviderFiles for VercelProvider {
     fn read<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { self.read_capped(id, path, FILE_TRANSFER_BODY_LIMIT).await })
+    }
+
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            check_abs_path(path)?;
-            let session = self.session_for(id, Wake::Allow).await?;
-            let data = match self
-                .api()
-                .fs_read(&session, path, FILE_TRANSFER_BODY_LIMIT)
+            self.read_capped(id, path, max.min(FILE_TRANSFER_BODY_LIMIT))
                 .await
-            {
-                Ok(data) => data,
-                Err(error) if Self::is_session_stopped(&error) => {
-                    self.forget_session(id);
-                    let session = self.session_for(id, Wake::Allow).await?;
-                    self.api()
-                        .fs_read(&session, path, FILE_TRANSFER_BODY_LIMIT)
-                        .await?
-                }
-                Err(error) => return Err(error),
-            };
-            data.ok_or_else(|| anyhow!("vercel: sandbox file not found"))
         })
     }
 

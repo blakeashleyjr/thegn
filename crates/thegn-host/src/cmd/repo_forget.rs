@@ -418,8 +418,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         let containing = rows
             .iter()
             .filter(|row| {
-                std::fs::canonicalize(&row.repo_path)
-                    .is_ok_and(|root| candidate.starts_with(root))
+                std::fs::canonicalize(&row.repo_path).is_ok_and(|root| candidate.starts_with(root))
             })
             .max_by_key(|row| row.repo_path.len());
         if let Some(row) = containing {

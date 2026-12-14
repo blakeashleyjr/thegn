@@ -455,11 +455,9 @@ pub(crate) fn footer_hints_with_layers(
         ("summon-worktree-1", "jump worktree"),
         ("summon-project-1", "jump project"),
     ] {
-        if let Some(chord) = crate::keymap::chord_hint_for_mode_with_layers(
-            id,
-            crate::keymap::Mode::Normal,
-            layers,
-        ) {
+        if let Some(chord) =
+            crate::keymap::chord_hint_for_mode_with_layers(id, crate::keymap::Mode::Normal, layers)
+        {
             if ctrl_digits_reportable == Some(false) && needs_modified_key_reporting(&chord) {
                 continue;
             }

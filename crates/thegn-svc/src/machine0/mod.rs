@@ -1324,6 +1324,15 @@ impl ProviderFiles for Machine0Provider {
         Box::pin(async move { self.shim(id).await?.read(path).await })
     }
 
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { self.shim(id).await?.read_limited(path, max).await })
+    }
+
     fn write<'a>(
         &'a self,
         id: &'a str,

@@ -2569,6 +2569,27 @@ pub trait ProviderFiles: Send + Sync {
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>>;
     fn delete<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<()>>;
 
+    /// Read a file, refusing one larger than `max` bytes. Providers stream the
+    /// transfer and abort it once it passes `max`, so the host never buffers
+    /// more than about `max` bytes of a file the sandbox controls. The default
+    /// checks after a full [`read`](Self::read): only for providers whose `read`
+    /// is itself bounded (test doubles); every network provider overrides it.
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let data = self.read(id, path).await?;
+            anyhow::ensure!(
+                data.len() <= max,
+                "read {path}: the file exceeds the {max}-byte limit"
+            );
+            Ok(data)
+        })
+    }
+
     /// Write `data` as an **executable** (mode 0755 where the provider's file API
     /// supports a mode). Default delegates to [`write`](Self::write) — the bytes
     /// land, the exec bit is best-effort; providers with a mode override this.
@@ -3162,23 +3183,43 @@ impl SpritesProvider {
     }
 }
 
+impl SpritesProvider {
+    /// `GET /fs/read`, streaming the body and refusing it past `limit` bytes.
+    async fn fs_read_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+        let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
+        let resp = self
+            .client
+            .get(self.fs_op_url(id, "read")?)
+            .bearer_auth(&self.token)
+            .timeout(FILE_TRANSFER_TIMEOUT)
+            .query(&[("path", path), ("workingDir", "/")])
+            .send()
+            .await
+            .context("sprites: GET /fs/read")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("sprites read {path} failed ({})", resp.status()));
+        }
+        response_bytes(resp, "sprites", "GET /fs/read", limit).await
+    }
+}
+
 impl ProviderFiles for SpritesProvider {
     fn read<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
-            let resp = self
-                .client
-                .get(self.fs_op_url(id, "read")?)
-                .bearer_auth(&self.token)
-                .timeout(FILE_TRANSFER_TIMEOUT)
-                .query(&[("path", path), ("workingDir", "/")])
-                .send()
+            self.fs_read_capped(id, path, FILE_TRANSFER_BODY_LIMIT)
                 .await
-                .context("sprites: GET /fs/read")?;
-            if !resp.status().is_success() {
-                return Err(anyhow!("sprites read {path} failed ({})", resp.status()));
-            }
-            response_bytes(resp, "sprites", "GET /fs/read", FILE_TRANSFER_BODY_LIMIT).await
+        })
+    }
+
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            self.fs_read_capped(id, path, max.min(FILE_TRANSFER_BODY_LIMIT))
+                .await
         })
     }
 
@@ -5614,6 +5655,15 @@ impl Provider {
             .await
     }
 
+    /// Read a file from the sandbox fs, refusing (and aborting the transfer of)
+    /// one larger than `max` bytes. Use it for any file sandbox code can grow.
+    pub async fn read_limited(&self, id: &str, path: &str, max: usize) -> Result<Vec<u8>> {
+        self.files_ops()
+            .ok_or_else(|| self.no_files())?
+            .read_limited(id, path, max)
+            .await
+    }
+
     /// Write a file into the sandbox fs.
     pub async fn write(&self, id: &str, path: &str, data: &[u8]) -> Result<()> {
         Box::pin(async move {
@@ -6162,6 +6212,62 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         (format!("http://{address}"), server)
+    }
+
+    /// A server that answers one request with a chunked body that never ends:
+    /// a sandbox file that keeps growing while the host downloads it.
+    async fn endless_body_server() -> (String, tokio::task::JoinHandle<u64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let n = socket.read(&mut request).await.unwrap();
+            assert!(n > 0);
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return 0;
+            }
+            let chunk = vec![b'x'; 16 * 1024];
+            let framed = [
+                format!("{:x}\r\n", chunk.len()).into_bytes(),
+                chunk,
+                b"\r\n".to_vec(),
+            ]
+            .concat();
+            let mut sent = 0_u64;
+            // Stop once the client hangs up (or after 64 MiB, so a client that
+            // never stops still ends the test instead of hanging it).
+            while sent < 64 * 1024 * 1024 {
+                if socket.write_all(&framed).await.is_err() {
+                    break;
+                }
+                sent += 16 * 1024;
+            }
+            sent
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn read_limited_aborts_a_growing_sprites_file_past_the_limit() {
+        let (base, server) = endless_body_server().await;
+        let provider = Provider::Sprites(SpritesProvider::new(&base, "tok", "x"));
+        let error = provider
+            .read_limited("x", "/tmp/stage/pull.bundle", 256 * 1024)
+            .await
+            .expect_err("a file past the limit must be refused");
+        assert!(
+            format!("{error:#}").contains("262144-byte body limit"),
+            "{error:#}"
+        );
+        let sent = server.await.unwrap();
+        assert!(
+            sent < 64 * 1024 * 1024,
+            "the download must stop near the limit, not drain the stream ({sent} bytes sent)"
+        );
     }
 
     async fn paged_list_server(

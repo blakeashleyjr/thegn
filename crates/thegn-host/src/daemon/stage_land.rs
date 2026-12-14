@@ -220,13 +220,8 @@ async fn enqueue(
         );
         Ok((
             thegn_core::automation_control::paused_fail_closed(&db),
-            crate::automation_budget::admit_at(
-                &db,
-                &budgets,
-                budget_clock(),
-                SpawnKind::NextStage,
-            )
-            .map_err(|refusal| refusal.to_string()),
+            crate::automation_budget::admit_at(&db, &budgets, budget_clock(), SpawnKind::NextStage)
+                .map_err(|refusal| refusal.to_string()),
         ))
     })
     .await
@@ -426,13 +421,9 @@ async fn gather_unattended(
             let budgets = thegn_core::automation_budget::Budgets::from_config(
                 &db_cfg.effective_automations(),
             );
-            let budget_ok = crate::automation_budget::admit_at(
-                &db,
-                &budgets,
-                now_ms,
-                SpawnKind::NextStage,
-            )
-            .is_ok();
+            let budget_ok =
+                crate::automation_budget::admit_at(&db, &budgets, now_ms, SpawnKind::NextStage)
+                    .is_ok();
             let passed = {
                 use thegn_core::store::NotificationStore;
                 db.get_dispatch(leaf)

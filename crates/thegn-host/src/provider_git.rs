@@ -387,7 +387,9 @@ fn bundle_branch(worktree: &Path, branch: &str, out: &Path) -> anyhow::Result<()
 
 /// Write a shallow repository's reachable objects as a fetchable pack. Bundles
 /// omit the repository's shallow boundary, so consumers try to read parents
-/// that were never present in the source clone.
+/// that were never present in the source clone. `git pack-objects` streams
+/// straight into `out`: the pack is never held in host memory here, so the
+/// caller can size it on disk before reading it.
 fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
@@ -401,10 +403,12 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
     };
     let boundaries = std::fs::read(&shallow_path)
         .with_context(|| format!("read shallow boundary {}", shallow_path.display()))?;
+    let pack_file = std::fs::File::create(out)
+        .with_context(|| format!("create shallow seed pack {}", out.display()))?;
     let mut child = thegn_core::util::git_cmd(worktree)
         .args(["pack-objects", "--stdout", "--revs", "--shallow"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(pack_file))
         .stderr(Stdio::piped())
         .spawn()
         .context("git pack-objects: could not run git")?;
@@ -429,9 +433,19 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
             crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&output.stderr))
         );
     }
-    std::fs::write(out, &output.stdout)
-        .with_context(|| format!("write shallow seed pack {}", out.display()))?;
     Ok(boundaries)
+}
+
+/// Read a local seed artifact (bundle or pack), sizing it on disk first so one
+/// over `cap` bytes is refused before any of it is loaded into memory.
+fn read_seed_artifact(path: &Path, cap: u64) -> anyhow::Result<Vec<u8>> {
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if size > cap {
+        anyhow::bail!(seed_cap_message(size));
+    }
+    std::fs::read(path).with_context(|| format!("read {}", path.display()))
 }
 
 /// Run one `/bin/sh` script in the sandbox (login PATH, stderr folded).
@@ -590,10 +604,7 @@ pub(crate) fn seed_from_bundle_with(
         if shallow_path.is_file() {
             let pack = tmp.path().join("seed.pack");
             let boundaries = shallow_pack(wt, &tip, &pack)?;
-            let bytes = std::fs::read(&pack).with_context(|| format!("read {}", pack.display()))?;
-            if bytes.len() as u64 > MAX_SEED_BUNDLE_BYTES {
-                anyhow::bail!(seed_cap_message(bytes.len() as u64));
-            }
+            let bytes = read_seed_artifact(&pack, MAX_SEED_BUNDLE_BYTES)?;
             let dir = stage_dir_with(t)?;
             let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
             let staged_shallow = syncstate::staged_artifact_path(&dir, "seed.shallow");
@@ -635,13 +646,7 @@ pub(crate) fn seed_from_bundle_with(
         }
         let bundle = tmp.path().join("seed.bundle");
         bundle_branch(wt, branch, &bundle)?;
-        let size = std::fs::metadata(&bundle)
-            .with_context(|| format!("stat {}", bundle.display()))?
-            .len();
-        if size > MAX_SEED_BUNDLE_BYTES {
-            anyhow::bail!(seed_cap_message(size));
-        }
-        let bytes = std::fs::read(&bundle).with_context(|| format!("read {}", bundle.display()))?;
+        let bytes = read_seed_artifact(&bundle, MAX_SEED_BUNDLE_BYTES)?;
 
         let dir = stage_dir_with(t)?;
         let staged = syncstate::staged_artifact_path(&dir, "seed.bundle");
@@ -1662,6 +1667,31 @@ fn pull_from_sandbox(
     result
 }
 
+/// Download a pull-back bundle the sandbox reported as `size` bytes through
+/// `read(limit)`, which must refuse (and stop transferring) a file over
+/// `limit` bytes. The limit is the reported size, itself within
+/// `MAX_PULL_BUNDLE_BYTES`: sandbox code can grow the file after reporting
+/// it, and the host must not buffer more than it agreed to.
+fn fetch_pull_bundle(
+    size: u64,
+    read: impl FnOnce(usize) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        size <= MAX_PULL_BUNDLE_BYTES,
+        "the sandbox bundle is {} MiB, over the {} MiB pull cap",
+        size.div_ceil(MIB),
+        MAX_PULL_BUNDLE_BYTES / MIB
+    );
+    let limit = usize::try_from(size).context("the sandbox bundle size does not fit in memory")?;
+    let bytes = read(limit)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == size,
+        "the downloaded bundle is {} bytes, the sandbox reported {size}",
+        bytes.len()
+    );
+    Ok(bytes)
+}
+
 fn download_and_apply(
     provider: &Provider,
     id: &str,
@@ -1689,19 +1719,10 @@ fn download_and_apply(
     let Some(size) = markers.bundle_bytes else {
         return Ok((PullOutcome::UpToDate, markers.dirty));
     };
-    anyhow::ensure!(
-        size <= MAX_PULL_BUNDLE_BYTES,
-        "the sandbox bundle is {} MiB, over the {} MiB pull cap",
-        size.div_ceil(MIB),
-        MAX_PULL_BUNDLE_BYTES / MIB
-    );
-    let bytes = block_on_provider(|| async { provider.read(id, &out_path).await })
-        .with_context(|| format!("download {out_path} from the sandbox"))?;
-    anyhow::ensure!(
-        bytes.len() as u64 == size,
-        "the downloaded bundle is {} bytes, the sandbox reported {size}",
-        bytes.len()
-    );
+    let bytes = fetch_pull_bundle(size, |limit| {
+        block_on_provider(|| async { provider.read_limited(id, &out_path, limit).await })
+            .with_context(|| format!("download {out_path} from the sandbox"))
+    })?;
     let tmp = tempfile::Builder::new().prefix("tg-pull-").tempdir()?;
     let local_bundle = tmp.path().join("pull.bundle");
     std::fs::write(&local_bundle, &bytes)
@@ -1713,11 +1734,12 @@ fn download_and_apply(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome, PullReport, SeedTransport,
-        apply_pulled_bundle, branch_tip, bundle_branch, check_pull_policy, check_pull_target,
-        classify_pull, is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh,
-        pull_ref_for, push_decision, seed_cap_message, seed_from_bundle_with, should_pull_on_exit,
-        try_begin_pull,
+        MAX_PULL_BUNDLE_BYTES, MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome,
+        PullReport, SeedTransport, apply_pulled_bundle, branch_tip, bundle_branch,
+        check_pull_policy, check_pull_target, classify_pull, fetch_pull_bundle,
+        is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh, pull_ref_for,
+        push_decision, read_seed_artifact, seed_cap_message, seed_from_bundle_with,
+        should_pull_on_exit, try_begin_pull,
     };
     use std::path::Path;
     use thegn_core::config::{SandboxGitConfig, SandboxGitMode};
@@ -1913,6 +1935,68 @@ mod tests {
             msg,
             "the repository bundle is 513 MiB, over the 512 MiB seed cap; set `[sandbox.git] transport = \"clone\"` (and a credential) for this env"
         );
+    }
+
+    #[test]
+    fn pull_bundle_download_is_bounded_by_the_reported_size() {
+        // The sandbox reported 100 bytes, then grew pull.bundle. The download
+        // must be asked to stop at the reported size, so the host never
+        // buffers the grown file.
+        let grown = vec![0_u8; 10_000];
+        let mut asked = None;
+        let error = fetch_pull_bundle(100, |limit| {
+            asked = Some(limit);
+            anyhow::ensure!(
+                grown.len() <= limit,
+                "the file exceeds the {limit}-byte limit"
+            );
+            Ok(grown.clone())
+        })
+        .expect_err("a bundle grown past its reported size must be refused");
+        assert_eq!(asked, Some(100));
+        assert!(format!("{error:#}").contains("100-byte limit"), "{error:#}");
+
+        let bytes = fetch_pull_bundle(4, |limit| {
+            assert_eq!(limit, 4);
+            Ok(b"PACK".to_vec())
+        })
+        .unwrap();
+        assert_eq!(bytes, b"PACK");
+
+        let short = fetch_pull_bundle(4, |_| Ok(b"PA".to_vec())).unwrap_err();
+        assert!(
+            short.to_string().contains("the sandbox reported 4"),
+            "{short}"
+        );
+    }
+
+    #[test]
+    fn pull_bundle_over_the_cap_is_refused_before_any_download() {
+        let error = fetch_pull_bundle(MAX_PULL_BUNDLE_BYTES + 1, |_| {
+            panic!("an over-cap bundle must not be downloaded")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("pull cap"), "{error}");
+    }
+
+    #[test]
+    fn seed_artifact_is_sized_on_disk_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seed.pack");
+        // Sparse, so the over-cap file costs no disk; the refusal comes from
+        // its size on disk, not from reading it into memory.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_SEED_BUNDLE_BYTES + 1).unwrap();
+        drop(file);
+        let error = read_seed_artifact(&path, MAX_SEED_BUNDLE_BYTES).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            seed_cap_message(MAX_SEED_BUNDLE_BYTES + 1)
+        );
+
+        std::fs::write(&path, b"PACK").unwrap();
+        assert_eq!(read_seed_artifact(&path, 4).unwrap(), b"PACK");
+        assert!(read_seed_artifact(&path, 3).is_err());
     }
 
     struct FakeSeedTransport;
