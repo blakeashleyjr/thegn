@@ -83,6 +83,7 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         case!(Command::Autopilot { .. }, ["autopilot", "status"]);
         case!(Command::Ci { .. }, ["ci", "runs"]);
         case!(Command::Search(..), ["search", "fixture"]);
+        case!(Command::Scrub(..), ["scrub", "--check"]);
         case!(Command::Theme { .. }, ["theme", "list"]);
         case!(Command::Share { .. }, ["share", "list"]);
         case!(Command::Forward { .. }, ["forward", "list"]);

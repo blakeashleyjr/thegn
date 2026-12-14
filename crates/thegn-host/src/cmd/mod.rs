@@ -80,6 +80,7 @@ pub mod release;
 pub mod repo_forget;
 pub mod repos;
 pub mod sandbox;
+pub mod scrub;
 pub mod sandbox_containers;
 pub mod sandbox_profile;
 pub mod search;

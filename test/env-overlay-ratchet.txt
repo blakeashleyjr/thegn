@@ -76,6 +76,8 @@
 
 accounts.dir
 accounts.name
+privacy.guard
+privacy.hooks
 accounts.provider
 actions.action
 actions.close_on_exit

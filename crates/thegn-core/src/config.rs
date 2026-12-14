@@ -5694,6 +5694,8 @@ pub struct Config {
     pub database: DatabaseConfig,
     /// `[client]` — client identity, consent and surface placement policy.
     pub client: ClientConfig,
+    /// `[privacy]` replacement rules and outgoing lane scrub hooks.
+    pub privacy: crate::config_privacy::PrivacyConfig,
     pub sandbox: SandboxConfig,
     /// `[workers]` — routing and budget policy for agent-only providers.
     pub workers: crate::config_workers::WorkersConfig,
@@ -5954,6 +5956,7 @@ impl Default for Config {
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
             client: ClientConfig::default(),
+            privacy: crate::config_privacy::PrivacyConfig::default(),
             sandbox: SandboxConfig::default(),
             workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),

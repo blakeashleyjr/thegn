@@ -505,6 +505,8 @@ pub enum Command {
     /// Workspace-wide search & replace (textual + structural; `--replace`
     /// prints a plan, `--apply` writes through the guarded path).
     Search(cmd::search::Args),
+    /// Check or rewrite private strings in worktree files.
+    Scrub(cmd::scrub::ScrubArgs),
     /// Theme interactive switcher.
     Theme {
         #[command(subcommand)]
@@ -2191,6 +2193,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Autopilot { action } => cmd::autopilot::run(&cfg, action),
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
+        Command::Scrub(args) => cmd::scrub::run(&cfg, args),
         Command::Theme { action } => {
             let p = thegn_core::config::Config::path();
             cmd::theme::run(&cfg, action, p)

@@ -2304,6 +2304,13 @@
       "changes": [
         "lead-macos-keychain-control"
       ]
+    },
+    {
+      "issue": "THE-2976",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2976-privacy-scrub"
+      ]
     }
   ]
 }

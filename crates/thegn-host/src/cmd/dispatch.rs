@@ -464,6 +464,8 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
             let client = crate::cmd::session::connect(cfg).await?;
             match action {
                 Action::Report { id, text, json } => {
+                    let worktree = crate::cmd::resolve_worktree(None);
+                    let text = crate::cmd::scrub::scrub_outgoing(cfg, &worktree, "report", &text)?;
                     let validated = pipeline_report::report_text(&text)
                         .map_err(|error| anyhow::anyhow!("{error}"))?;
                     let reply = client
@@ -741,7 +743,7 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
             msg_file,
             trailer,
             json,
-        } => crate::cmd::dispatch_commit::run(id, &msg_file, &trailer, json),
+        } => crate::cmd::dispatch_commit::run(cfg, id, &msg_file, &trailer, json),
         Action::Gate { id, json } => gate::run(cfg, id, json),
         Action::Wait {
             row,
@@ -749,7 +751,7 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
             timeout,
             json,
         } => wait(cfg, row, any, timeout, json),
-        Action::Report { id, text, json } => report(id, &text, json),
+        Action::Report { id, text, json } => report(cfg, id, &text, json),
         Action::Note { id, text, json } => note(id, &text, json),
         Action::Status {
             row,
@@ -3178,9 +3180,11 @@ fn wait_human_text(stage: &str, report: Option<&str>) -> (String, Option<String>
 /// structured handoff report on a roster row (THE-88). Validates through
 /// `pipeline_report::report_text` (empty/oversize errors surface verbatim),
 /// row must exist, writes via `db.set_dispatch_report`.
-fn report(id: i64, text: &str, json: bool) -> Result<()> {
+fn report(cfg: &Config, id: i64, text: &str, json: bool) -> Result<()> {
     let db = Db::open()?;
-    write_report(&db, id, text, json)
+    let worktree = crate::cmd::resolve_worktree(None);
+    let text = crate::cmd::scrub::scrub_outgoing(cfg, &worktree, "report", text)?;
+    write_report(&db, id, &text, json)
 }
 
 /// THE-88 — the DB-bound half of `dispatch report`. Validated text → row.

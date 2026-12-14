@@ -133,6 +133,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Autopilot { .. }
         | Command::Ci { .. }
         | Command::Search(..)
+        | Command::Scrub(..)
         | Command::Theme { .. }
         | Command::Share { .. }
         | Command::Forward { .. }

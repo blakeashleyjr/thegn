@@ -4182,6 +4182,18 @@
         }
       ],
       "summary": "Configure Lead login-keychain access, preserve opt-outs through Seatbelt grants, and report the setting in doctor."
+    },
+    {
+      "change": "the-2976-privacy-scrub",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2976",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Check and rewrite private literals in worktree files and lane outputs."
     }
   ]
 }
