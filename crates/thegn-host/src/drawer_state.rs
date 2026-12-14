@@ -1771,6 +1771,7 @@ mod tests {
             key,
             FILES_OCCUPANT_ID.to_string(),
             dir,
+            None,
         );
         assert_eq!(runtime.visible.as_ref().map(|visible| visible.pane_id), Some(73));
         assert!(runtime.decode_control(73, &cfg, b"se\x07").is_empty());
