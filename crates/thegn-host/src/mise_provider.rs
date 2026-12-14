@@ -7,7 +7,6 @@
 //! the event loop wait for a child process.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -65,20 +64,12 @@ struct CachedRemote {
     missing_tools: Vec<String>,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    failed: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedLayer {
     path_entries: Vec<String>,
     env: Vec<(String, String)>,
-}
-
-fn remote_cache_failed(cached: &CachedRemote) -> bool {
-    cached.failed.unwrap_or_else(|| {
-        cached.probe.is_empty() && cached.identity.is_none() && cached.reason.is_some()
-    })
 }
 
 impl CachedLayer {
@@ -233,38 +224,23 @@ pub(crate) fn pending_request_for_target(
     loc: &GitLoc,
     approved: &[String],
     refresh: bool,
-) -> Result<Option<GatedRequest>, String> {
+) -> Option<GatedRequest> {
     if !matches!(
         cfg.toolchain.mise.inject,
         MiseInject::Auto | MiseInject::Env
     ) {
-        return Ok(None);
+        return None;
     }
     if !loc.is_remote() {
-        return Ok(pending_request(
-            cfg,
-            Path::new(worktree),
-            repo_root,
-            approved,
-        ));
+        return pending_request(cfg, Path::new(worktree), repo_root, approved);
     }
-    let refreshed_identity = if refresh {
+    if refresh {
         let db_approved = approved.to_vec();
-        Some(refresh_remote_cache(|| {
-            resolve_remote_cache_sync(cfg, worktree, loc, db_approved)
-        })?)
-    } else {
-        None
-    };
-    let identity = match refreshed_identity {
-        Some(identity) => identity,
-        None => read_remote_cache(worktree, loc).and_then(|cache| cache.identity),
-    };
-    let Some(identity) = identity else {
-        return Ok(None);
-    };
-    let request = mise_env_request(&identity);
-    Ok((!repo_trust::is_approved(&request, approved)).then_some(request))
+        resolve_remote_cache_sync(cfg, worktree, loc, db_approved).ok()?;
+    }
+    let identity = read_remote_cache(worktree, loc)?.identity;
+    let request = mise_env_request(&identity?);
+    (!repo_trust::is_approved(&request, approved)).then_some(request)
 }
 
 fn resolve_remote_cache_sync(
@@ -272,7 +248,7 @@ fn resolve_remote_cache_sync(
     worktree: &str,
     loc: &GitLoc,
     approved: Vec<String>,
-) -> Result<Option<ConfigSetIdentity>, String> {
+) -> Result<(), String> {
     let key = remote_cache_key(worktree, loc);
     let (ok, probe) = target_script(
         loc,
@@ -285,7 +261,7 @@ fn resolve_remote_cache_sync(
     }
     let requirements = thegn_core::envplan::detect_from_probe(&probe);
     let binary = remote_binary_available(loc);
-    let identity = remote_identity(loc, worktree, &requirements.toolchain_files)?;
+    let identity = remote_identity(loc, worktree, &requirements.toolchain_files);
     let allowed = approved_identity(identity.as_ref(), &approved);
     let desired = policy(cfg, allowed);
     let layer = if binary && allowed && desired == ActivationPolicy::Environment {
@@ -321,16 +297,14 @@ fn resolve_remote_cache_sync(
         &CachedRemote {
             key,
             probe,
-            identity: identity.clone(),
+            identity,
             binary,
             shims: remote_shims_dir(loc).map(|p| p.to_string_lossy().into_owned()),
             layer: layer.as_ref().map(CachedLayer::from_layer),
             missing_tools,
             reason,
-            failed: Some(false),
         },
-    )?;
-    Ok(identity)
+    )
 }
 
 fn shims_dir() -> Option<PathBuf> {
@@ -453,24 +427,13 @@ fn remote_requirements(loc: &GitLoc) -> Result<EnvRequirements, String> {
         .ok_or_else(|| "remote toolchain detection failed".into())
 }
 
-fn remote_file(loc: &GitLoc, relative: &str) -> Result<Option<Vec<u8>>, String> {
+fn remote_file(loc: &GitLoc, relative: &str) -> Option<Vec<u8>> {
     let quoted = thegn_core::util::sh_quote(relative);
     let script = format!(
-        "no_symlink_components() {{ path=\"$1\"; while [ \"$path\" != . ] && [ \"$path\" != / ] && [ -n \"$path\" ]; do [ ! -L \"$path\" ] || return 1; case \"$path\" in */*) path=\"${{path%/*}}\"; [ -n \"$path\" ] || path=.;; *) path=.;; esac; done; }}; if no_symlink_components {quoted} && [ -f {quoted} ] && [ ! -L {quoted} ]; then printf '\\001'; cat {quoted} || exit 43; else printf '\\002'; fi"
+        "no_symlink_components() {{ path=\"$1\"; while [ \"$path\" != . ] && [ \"$path\" != / ] && [ -n \"$path\" ]; do [ ! -L \"$path\" ] || return 1; case \"$path\" in */*) path=\"${{path%/*}}\"; [ -n \"$path\" ] || path=.;; *) path=.;; esac; done; }}; if no_symlink_components {quoted} && [ -f {quoted} ] && [ ! -L {quoted} ]; then cat {quoted}; else exit 42; fi"
     );
-    let (ok, output) = target_script(loc, &script, TARGET_DETECT_TIMEOUT, MAX_OUTPUT)?;
-    if !ok {
-        return Err(format!("failed to read remote toolchain config {relative}"));
-    }
-    if let Some(contents) = output.strip_prefix('\u{1}') {
-        Ok(Some(contents.as_bytes().to_vec()))
-    } else if output == "\u{2}" {
-        Ok(None)
-    } else {
-        Err(format!(
-            "invalid response reading remote toolchain config {relative}"
-        ))
-    }
+    let (ok, output) = target_script(loc, &script, TARGET_DETECT_TIMEOUT, MAX_OUTPUT).ok()?;
+    ok.then(|| output.into_bytes())
 }
 
 /// Derive trust from the files on the remote target, not from a local
@@ -480,21 +443,16 @@ fn remote_identity(
     loc: &GitLoc,
     worktree_identity: &str,
     detected: &DetectedToolchainFiles,
-) -> Result<Option<ConfigSetIdentity>, String> {
-    let mut contents = Vec::new();
-    for relative in detected.all_files() {
-        let Some(bytes) = remote_file(loc, &relative)? else {
-            return Ok(None);
-        };
-        contents.push((relative, bytes));
-    }
-    if contents.is_empty() {
-        return Ok(None);
-    }
-    if let Some(lock) = remote_file(loc, "mise.lock")? {
+) -> Option<ConfigSetIdentity> {
+    let mut contents = detected
+        .all_files()
+        .into_iter()
+        .map(|relative| Some((relative.clone(), remote_file(loc, &relative)?)))
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(lock) = remote_file(loc, "mise.lock") {
         contents.push(("mise.lock".into(), lock));
     }
-    Ok(config_set_identity_from_bytes(worktree_identity, &contents))
+    config_set_identity_from_bytes(worktree_identity, &contents)
 }
 
 fn approved_identity(identity: Option<&ConfigSetIdentity>, approved: &[String]) -> bool {
@@ -561,24 +519,16 @@ fn read_remote_cache(worktree: &str, loc: &GitLoc) -> Option<CachedRemote> {
     (cached.key == remote_cache_key(worktree, loc)).then_some(cached)
 }
 
-fn write_cache_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| "cache path has no parent directory".to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    tmp.write_all(data).map_err(|e| e.to_string())?;
-    crate::platform::restrict_file_owner_only(tmp.path());
-    tmp.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 fn write_remote_cache(worktree: &str, loc: &GitLoc, cached: &CachedRemote) -> Result<(), String> {
     let dir = cache_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     crate::platform::restrict_dir_owner_only(&dir);
     let path = remote_cache_path(worktree, loc);
+    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
-    write_cache_atomically(&path, &data)
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    crate::platform::restrict_file_owner_only(&tmp);
+    std::fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
 fn remote_cached_activation(
@@ -594,14 +544,6 @@ fn remote_cached_activation(
             reason: "remote toolchain state is resolving; using the safe base environment".into(),
         };
     };
-    if remote_cache_failed(&cached) {
-        return ProviderAnswer::Unavailable {
-            origin: ORIGIN.into(),
-            reason: cached
-                .reason
-                .unwrap_or_else(|| "remote toolchain detection failed".into()),
-        };
-    }
     let requirements = thegn_core::envplan::detect_from_probe(&cached.probe);
     if requirements.toolchain_files.is_empty() {
         return ProviderAnswer::Reserved {
@@ -853,6 +795,7 @@ fn write_cache(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     crate::platform::restrict_dir_owner_only(&dir);
     let path = cache_path(identity);
+    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec(&CachedActivation {
         identity: identity.clone(),
         path_entries: layer
@@ -864,7 +807,9 @@ fn write_cache(
         reason,
     })
     .map_err(|e| e.to_string())?;
-    write_cache_atomically(&path, &data)
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    crate::platform::restrict_file_owner_only(&tmp);
+    std::fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
 fn safe_env_key(key: &str) -> bool {
@@ -1067,7 +1012,7 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
         }
         let requirements = thegn_core::envplan::detect_from_probe(&probe);
         let binary = remote_binary_available(loc);
-        let identity = remote_identity(loc, worktree, &requirements.toolchain_files)?;
+        let identity = remote_identity(loc, worktree, &requirements.toolchain_files);
         let allowed = approved_identity(identity.as_ref(), &approved);
         let desired = policy(cfg, allowed);
         let layer = if binary && allowed && desired == ActivationPolicy::Environment {
@@ -1106,7 +1051,6 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
             layer: layer.as_ref().map(CachedLayer::from_layer),
             missing_tools,
             reason,
-            failed: Some(false),
         };
         Ok((requirements, cached))
     });
@@ -1121,7 +1065,6 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
             layer: None,
             missing_tools: Vec::new(),
             reason: Some(reason),
-            failed: Some(true),
         };
         let _ = write_remote_cache(worktree, loc, &cached);
     }
@@ -1292,52 +1235,6 @@ pub(crate) fn activation_for_launch(
 
 /// The host-visible status is presence-only and cache-only. It is suitable for
 /// hydration, where probing a child process would violate the frame budget.
-fn location_for_worktree(worktree: &Path, db: Option<&thegn_core::db::Db>) -> GitLoc {
-    let path = worktree.to_string_lossy();
-    GitLoc::from_db(
-        &path,
-        db.and_then(|db| {
-            thegn_core::store::WorkspaceStore::location_for(db, &path)
-                .ok()
-                .flatten()
-        })
-        .as_deref(),
-    )
-}
-
-fn remote_status_state(
-    cached: &CachedRemote,
-    requirements: &EnvRequirements,
-    inject: MiseInject,
-    pending: bool,
-) -> &'static str {
-    if remote_cache_failed(cached) {
-        "degraded"
-    } else if requirements.toolchain_files.is_empty() || inject == MiseInject::Off {
-        "off"
-    } else if !cached.binary {
-        "missing-binary"
-    } else if pending || cached.identity.is_none() {
-        "pending-trust"
-    } else if cached.reason.is_some() {
-        "degraded"
-    } else if !cached.missing_tools.is_empty() {
-        "missing-tools"
-    } else if cached.layer.is_some() {
-        "ready"
-    } else {
-        "shims"
-    }
-}
-
-fn should_probe_doctor(loc: &GitLoc, state: &str, binary_available: bool) -> bool {
-    !loc.is_remote() && !matches!(state, "off" | "remote") && binary_available
-}
-
-fn refresh_remote_cache<T>(resolve: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    resolve()
-}
-
 pub(crate) fn status(
     cfg: &Config,
     worktree: &Path,
@@ -1346,19 +1243,18 @@ pub(crate) fn status(
 ) -> ToolchainStatus {
     // Resolve the location from the caller's handle: doctor passes a read-only DB (or None when no DB exists)
     // and must never create one, which `GitLoc::for_worktree`'s creating open would do.
-    let loc = location_for_worktree(worktree, db);
-    status_for_location(cfg, worktree, repo_root, db, &loc)
-}
-
-fn status_for_location(
-    cfg: &Config,
-    worktree: &Path,
-    repo_root: &Path,
-    db: Option<&thegn_core::db::Db>,
-    loc: &GitLoc,
-) -> ToolchainStatus {
+    let path = worktree.to_string_lossy();
+    let loc = GitLoc::from_db(
+        &path,
+        db.and_then(|db| {
+            thegn_core::store::WorkspaceStore::location_for(db, &path)
+                .ok()
+                .flatten()
+        })
+        .as_deref(),
+    );
     if loc.is_remote() {
-        let Some(cached) = read_remote_cache(&worktree.to_string_lossy(), loc) else {
+        let Some(cached) = read_remote_cache(&worktree.to_string_lossy(), &loc) else {
             return ToolchainStatus {
                 provider: ORIGIN.into(),
                 tier: "Reserved".into(),
@@ -1378,8 +1274,23 @@ fn status_for_location(
             .as_ref()
             .map(mise_env_request)
             .is_some_and(|request| !repo_trust::is_approved(&request, &approved));
-        let failed = remote_cache_failed(&cached);
-        let state = remote_status_state(&cached, &requirements, cfg.toolchain.mise.inject, pending);
+        let state = if requirements.toolchain_files.is_empty()
+            || cfg.toolchain.mise.inject == MiseInject::Off
+        {
+            "off"
+        } else if !cached.binary {
+            "missing-binary"
+        } else if pending || cached.identity.is_none() {
+            "pending-trust"
+        } else if cached.reason.is_some() {
+            "degraded"
+        } else if !cached.missing_tools.is_empty() {
+            "missing-tools"
+        } else if cached.layer.is_some() {
+            "ready"
+        } else {
+            "shims"
+        };
         return ToolchainStatus {
             provider: ORIGIN.into(),
             tier: format!("{:?}", requirements.tier()),
@@ -1389,9 +1300,7 @@ fn status_for_location(
             shims: cached.shims,
             reason: cached.reason,
             version: None,
-            trust: if failed {
-                "unknown".into()
-            } else if requirements.toolchain_files.is_empty() {
+            trust: if requirements.toolchain_files.is_empty() {
                 "not-applicable".into()
             } else if pending || cached.identity.is_none() {
                 "pending".into()
@@ -1477,9 +1386,8 @@ pub(crate) fn doctor_status(
     repo_root: &Path,
     db: Option<&thegn_core::db::Db>,
 ) -> ToolchainStatus {
-    let loc = location_for_worktree(worktree, db);
-    let mut status = status_for_location(cfg, worktree, repo_root, db, &loc);
-    if !should_probe_doctor(&loc, &status.state, executable_available()) {
+    let mut status = status(cfg, worktree, repo_root, db);
+    if matches!(status.state.as_str(), "off" | "remote") || !executable_available() {
         return status;
     }
     if let Ok(version) = run_info(worktree, &["--version"], Duration::from_secs(2)) {
@@ -1517,26 +1425,6 @@ pub(crate) struct ToolchainStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::store::{RepoTrustStore, WorkspaceStore};
-
-    fn register_remote_worktree(db: &thegn_core::db::Db, worktree: &str, loc: &GitLoc) {
-        let location = match loc {
-            GitLoc::Provider {
-                control_prefix,
-                path,
-            } => GitLoc::provider_db_string(control_prefix, path),
-            _ => unreachable!("test helper expects a provider location"),
-        };
-        db.put_worktree(
-            "repo/worktree",
-            "/repo",
-            worktree,
-            "branch",
-            Some(&location),
-            None,
-        )
-        .unwrap();
-    }
 
     #[test]
     fn parses_object_and_filters_shell_state() {
@@ -1574,254 +1462,6 @@ mod tests {
         assert_eq!(tools, vec!["node", "python"]);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn doctor_uses_registered_remote_facts_without_invoking_host_mise() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let bin = fixture.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let marker = fixture.path().join("mise-invoked");
-        let mise = bin.join("mise");
-        std::fs::write(
-            &mise,
-            format!(
-                "#!/bin/sh\nprintf invoked > '{}'\necho host\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = format!("{}:/bin:/usr/bin", bin.display());
-        let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
-
-        let worktree = "/host-placeholder";
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(".tool-versions"), "node 20\n").unwrap();
-        let local = GitLoc::Local(root.path().to_path_buf());
-        let (ok, probe) = target_script(
-            &local,
-            thegn_core::envplan::DETECT_PROBE_SCRIPT,
-            TARGET_DETECT_TIMEOUT,
-            64 * 1024,
-        )
-        .unwrap();
-        assert!(ok);
-        let requirements = thegn_core::envplan::detect_from_probe(&probe);
-        let identity = remote_identity(&local, worktree, &requirements.toolchain_files)
-            .unwrap()
-            .unwrap();
-        let loc = GitLoc::provider(vec!["unused-provider-command".into()], "/workspace");
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        register_remote_worktree(&db, worktree, &loc);
-        let request = mise_env_request(&identity);
-        db.repo_trust_decide(
-            "/repo",
-            &repo_trust::request_id(&request.canonical()),
-            &request.canonical(),
-            "approved",
-            thegn_core::util::now(),
-        )
-        .unwrap();
-        write_remote_cache(
-            worktree,
-            &loc,
-            &CachedRemote {
-                key: remote_cache_key(worktree, &loc),
-                probe,
-                identity: Some(identity),
-                binary: true,
-                shims: Some("/target/shims".into()),
-                layer: Some(CachedLayer {
-                    path_entries: vec!["/target/shims".into()],
-                    env: Vec::new(),
-                }),
-                missing_tools: Vec::new(),
-                reason: None,
-                failed: Some(false),
-            },
-        )
-        .unwrap();
-
-        let status = doctor_status(
-            &Config::default(),
-            Path::new(worktree),
-            Path::new("/repo"),
-            Some(&db),
-        );
-        assert_eq!(status.state, "ready");
-        assert_eq!(status.files, vec![".tool-versions"]);
-        assert_eq!(status.shims.as_deref(), Some("/target/shims"));
-        assert!(status.version.is_none());
-        assert!(!marker.exists());
-    }
-
-    #[test]
-    fn repo_trust_refresh_returns_remote_probe_failure() {
-        let _state = crate::testenv::IsolatedState::new();
-        let loc = GitLoc::provider(vec!["no-such-provider-command".into()], "/workspace");
-        let result = pending_request_for_target(
-            &Config::default(),
-            "/host-placeholder",
-            Path::new("/repo"),
-            &loc,
-            &[],
-            true,
-        );
-        assert!(
-            result
-                .unwrap_err()
-                .contains("failed to start target toolchain command")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn repo_trust_refresh_propagates_a_remote_config_read_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _state = crate::testenv::IsolatedState::new();
-        let target = tempfile::tempdir().unwrap();
-        std::fs::write(target.path().join("mise.toml"), "[tools]\nnode='20'\n").unwrap();
-        let wrapper = target.path().join("provider");
-        std::fs::write(
-            &wrapper,
-            "#!/bin/sh\ncase \"$3\" in *\"cat 'mise.toml'\"*) exit 1;; esac\nexec /bin/sh \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let loc = GitLoc::provider(
-            vec![wrapper.to_string_lossy().into_owned()],
-            target.path().to_string_lossy(),
-        );
-
-        let result = pending_request_for_target(
-            &Config::default(),
-            "/host-placeholder",
-            Path::new("/repo"),
-            &loc,
-            &[],
-            true,
-        );
-        assert!(
-            result
-                .unwrap_err()
-                .contains("failed to read remote toolchain config mise.toml")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn successful_empty_remote_probe_is_not_cached_as_a_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _state = crate::testenv::IsolatedState::new();
-        let dir = tempfile::tempdir().unwrap();
-        let wrapper = dir.path().join("provider");
-        std::fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let loc = GitLoc::provider(vec![wrapper.to_string_lossy().into_owned()], "/workspace");
-
-        let request = pending_request_for_target(
-            &Config::default(),
-            "/host-placeholder",
-            Path::new("/repo"),
-            &loc,
-            &[],
-            true,
-        )
-        .unwrap();
-        let cached = read_remote_cache("/host-placeholder", &loc).unwrap();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        register_remote_worktree(&db, "/host-placeholder", &loc);
-        let status = status(
-            &Config::default(),
-            Path::new("/host-placeholder"),
-            Path::new("/repo"),
-            Some(&db),
-        );
-        assert!(request.is_none());
-        assert_eq!(cached.failed, Some(false));
-        assert!(!remote_cache_failed(&cached));
-        assert_eq!(status.state, "off");
-        assert_eq!(status.trust, "not-applicable");
-        assert!(matches!(
-            remote_cached_activation(
-                &Config::default(),
-                "/host-placeholder",
-                Path::new("/repo"),
-                &loc,
-                Some(&db),
-            ),
-            ProviderAnswer::Unavailable { reason, .. }
-                if reason == "remote target has no declared toolchain"
-        ));
-    }
-
-    #[test]
-    fn failed_background_resolution_reaches_status_and_launch_diagnostics() {
-        let _state = crate::testenv::IsolatedState::new();
-        let loc = GitLoc::provider(vec!["no-such-provider-command".into()], "/workspace");
-        let worktree = "/host-placeholder";
-        resolve_remote_cache(&Config::default(), worktree, &loc, Vec::new());
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        register_remote_worktree(&db, worktree, &loc);
-        let status = status(
-            &Config::default(),
-            Path::new(worktree),
-            Path::new("/repo"),
-            Some(&db),
-        );
-        assert_eq!(status.state, "degraded");
-        assert_eq!(status.trust, "unknown");
-        let reason = status.reason.expect("failed refresh has a diagnostic");
-        let answer =
-            remote_cached_activation(&Config::default(), worktree, Path::new("/repo"), &loc, None);
-        assert!(matches!(
-            answer,
-            ProviderAnswer::Unavailable { reason: launch_reason, .. } if launch_reason == reason
-        ));
-    }
-
-    #[test]
-    fn production_cache_writers_preserve_legacy_shared_temp_sentinel() {
-        let _state = crate::testenv::IsolatedState::new();
-        let worktree = "/host-placeholder";
-        let loc = GitLoc::provider(vec!["provider".into()], "/workspace");
-        let identity = ConfigSetIdentity {
-            hash: "legacy-temp-sentinel".into(),
-            files: vec!["mise.toml".into()],
-        };
-        let remote = CachedRemote {
-            key: remote_cache_key(worktree, &loc),
-            probe: "TOOLCHAIN_CONFIG=mise.toml\n".into(),
-            identity: Some(identity.clone()),
-            binary: true,
-            shims: Some("/target/shims".into()),
-            layer: None,
-            missing_tools: Vec::new(),
-            reason: None,
-            failed: Some(false),
-        };
-        let local_path = cache_path(&identity);
-        let remote_path = remote_cache_path(worktree, &loc);
-        let sentinel = b"legacy shared temporary file";
-        let local_tmp = local_path.with_extension("json.tmp");
-        let remote_tmp = remote_path.with_extension("json.tmp");
-        std::fs::create_dir_all(cache_dir()).unwrap();
-        std::fs::write(&local_tmp, sentinel).unwrap();
-        std::fs::write(&remote_tmp, sentinel).unwrap();
-
-        write_cache(&identity, None, Vec::new(), None).unwrap();
-        write_remote_cache(worktree, &loc, &remote).unwrap();
-
-        assert_eq!(std::fs::read(local_tmp).unwrap(), sentinel);
-        assert_eq!(std::fs::read(remote_tmp).unwrap(), sentinel);
-        assert_eq!(read_cache_record(&identity).unwrap().identity, identity);
-        assert_eq!(read_remote_cache(worktree, &loc).unwrap().key, remote.key);
-    }
-
     #[test]
     fn cache_round_trip_is_identity_stamped() {
         let identity = ConfigSetIdentity {
@@ -1851,7 +1491,6 @@ mod tests {
         let requirements = remote_requirements(&loc).unwrap();
         assert_eq!(requirements.toolchain_files.all_files(), vec!["mise.toml"]);
         let identity = remote_identity(&loc, "host-placeholder", &requirements.toolchain_files)
-            .unwrap()
             .expect("target files should produce an identity");
         assert_eq!(identity.files, vec!["mise.toml"]);
         assert!(!identity.hash.is_empty());

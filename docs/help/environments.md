@@ -215,10 +215,6 @@ tools. A `(mise ~)` token means approval is pending, while `(mise !)` means
 the provider or shims are unavailable. Remote worktrees remain responsible
 for installing their tools on the remote target.
 
-Doctor reports cached mise facts for remote worktrees without probing the host
-placeholder. A failed remote probe is reported as degraded; `repo trust` shows
-the refresh error instead of silently hiding the pending request.
-
 Cached flake devShell injection (`[sandbox] inject_devshell`) is off by
 default. Turn it on in your own config (globally, per project or per
 environment), or approve a repository's `.thegn.toml` request with

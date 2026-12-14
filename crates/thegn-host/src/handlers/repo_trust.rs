@@ -182,7 +182,7 @@ pub(crate) fn resolve_env_trusted(
         &approvals,
     );
     let mut pending = resolved.pending.clone();
-    if let Ok(Some(request)) = crate::mise_provider::pending_request_for_target(
+    if let Some(request) = crate::mise_provider::pending_request_for_target(
         cfg,
         worktree,
         repo_root,
