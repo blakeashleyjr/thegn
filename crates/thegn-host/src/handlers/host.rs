@@ -620,6 +620,23 @@ mod tests {
 
     #[test]
     fn menu_interception_refuses_grant_for_never_configured_host() {
+        use thegn_core::store::HostStore as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open().unwrap();
+        let id = thegn_core::host::HostId::named("a");
+        db.host_checkpoint(
+            &id,
+            "a",
+            "ssh",
+            &thegn_core::host_machine::HostState::Unknown,
+            None,
+            1,
+        )
+        .unwrap();
+        db.host_set_consent(&id, false, 2).unwrap();
+        drop(db);
+
         let mut cfg = thegn_core::config::Config::default();
         cfg.host.insert(
             "a".into(),
@@ -644,6 +661,9 @@ mod tests {
         assert!(status.contains("refused"));
         assert!(status.contains("never"));
         assert!(pending.is_none());
+
+        let db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(db.host_get(&id).unwrap().unwrap().install_consent, Some(false));
     }
 
     #[test]

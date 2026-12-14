@@ -173,6 +173,13 @@ of the same name.
 - **THEN** the host is persisted, the wizard re-opens with the new host
   selectable, and provisioning (with the consent flow) starts on selection
 
+#### Scenario: Config shadows a DB-added host
+
+- **WHEN** a `[host.<name>]` exists in config.toml with the same name as a
+  DB-added host
+- **THEN** the config definition wins and `thegn host add`/`rm` refuse to
+  override it
+
 ### Requirement: The Hosts panel renders configured SSH targets unambiguously
 
 The Hosts panel SHALL render a configured IPv6 SSH address with a custom port
@@ -183,13 +190,6 @@ using brackets around the address.
 - **WHEN** a configured SSH host uses an IPv6 literal and a custom port
 - **THEN** the Hosts panel displays the address in brackets before the port,
   such as `[::1]:2222`
-
-#### Scenario: Config shadows a DB-added host
-
-- **WHEN** a `[host.<name>]` exists in config.toml with the same name as a
-  DB-added host
-- **THEN** the config definition wins and `thegn host add`/`rm` refuse to
-  override it
 
 ### Requirement: Repo toolchains materialize automatically on hosts
 
