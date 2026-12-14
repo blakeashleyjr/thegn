@@ -744,7 +744,8 @@ mod signal_identity;
 pub use signal_identity::{ProcStart, SignalError, process_start_ticks, signal_identity};
 mod priority;
 pub(crate) use priority::{
-    IONICE_SUPPORTED, IoClass, PriorityError, get_ioprio, get_nice, set_ioprio, set_nice,
+    IONICE_SUPPORTED, IoClass, PriorityError, current_nice, get_ioprio, get_nice, set_ioprio,
+    set_nice,
 };
 
 /// Bounded, self-process thread attribution for the opt-in perf rollup.

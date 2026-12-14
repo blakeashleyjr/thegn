@@ -438,6 +438,11 @@ pub fn delete_branch(root: &Path, branch: &str) -> Result<(), String> {
     git_destructive(root, &["branch", "-D", branch]).map_err(|error| error.to_string())
 }
 
+/// Delete a local branch only when Git proves it is fully merged.
+pub fn delete_branch_if_merged(root: &Path, branch: &str) -> Result<(), String> {
+    git_destructive(root, &["branch", "-d", branch]).map_err(|error| error.to_string())
+}
+
 /// Every branch name a new branch must avoid: local heads plus branches
 /// checked out in any worktree. Loaded with two git subprocesses total so
 /// collision checks are pure lookups (the old per-candidate probing ran two
@@ -1264,6 +1269,22 @@ pub fn remove_detailed(
     branch: &str,
     delete_branch: bool,
 ) -> Result<(), String> {
+    remove_detailed_inner(root, path, branch, delete_branch, true)
+}
+
+/// Remove a registered worktree without retrying a refused removal with force.
+/// Automatic cleanup uses this after revalidating identity and cleanliness.
+pub fn remove_detailed_no_force(root: &Path, path: &Path) -> Result<(), String> {
+    remove_detailed_inner(root, path, "", false, false)
+}
+
+fn remove_detailed_inner(
+    root: &Path,
+    path: &Path,
+    branch: &str,
+    delete_branch: bool,
+    force_retry: bool,
+) -> Result<(), String> {
     let _lock = acquire_mutation_lock(root).map_err(|error| {
         format!(
             "refusing to remove worktree at {}: could not take the repository mutation lock at {}: {error}; retry",
@@ -1280,23 +1301,29 @@ pub fn remove_detailed(
     ) {
         match first {
             DestructiveError::Refused(first) => {
-                match git_destructive(
-                    root,
-                    &[
-                        std::ffi::OsStr::new("worktree"),
-                        "remove".as_ref(),
-                        "--force".as_ref(),
-                        path_s,
-                    ],
-                ) {
-                    Ok(()) => {}
-                    Err(forced) => {
-                        removed = false;
-                        failure = Some(if forced.to_string().is_empty() {
-                            first
-                        } else {
-                            forced.to_string()
-                        });
+                if !force_retry {
+                    removed = false;
+                    failure = Some(first);
+                    // Keep the ordinary refusal and never retry this automatic removal.
+                } else {
+                    match git_destructive(
+                        root,
+                        &[
+                            std::ffi::OsStr::new("worktree"),
+                            "remove".as_ref(),
+                            "--force".as_ref(),
+                            path_s,
+                        ],
+                    ) {
+                        Ok(()) => {}
+                        Err(forced) => {
+                            removed = false;
+                            failure = Some(if forced.to_string().is_empty() {
+                                first
+                            } else {
+                                forced.to_string()
+                            });
+                        }
                     }
                 }
             }

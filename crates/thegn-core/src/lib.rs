@@ -49,6 +49,7 @@ pub mod calendar;
 pub mod capabilities;
 pub mod capability;
 pub mod capacity;
+pub mod cgroup_placement;
 pub mod channel;
 pub mod ci;
 pub mod ci_log;

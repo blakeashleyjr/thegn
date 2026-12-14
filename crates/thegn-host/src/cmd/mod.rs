@@ -30,6 +30,7 @@ pub mod dispatch_commit;
 pub mod doctor;
 pub(crate) mod doctor_exposure;
 pub(crate) mod doctor_lead;
+pub(crate) mod doctor_placement;
 pub mod doctor_remote;
 pub(crate) mod doctor_share;
 pub mod env;
