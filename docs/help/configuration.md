@@ -41,6 +41,9 @@ CI autofix is only permitted in trusted user configuration:
 `[project.<slug>.ci] mode = "suggest"` or `"auto"`; a repo-authored file
 cannot enable it.
 
+`[worktree] auto_suspend_secs` sets the idle time before automatic worktree
+suspension. It defaults to `300` seconds; set it to `0` to disable.
+
 See [[notifications]] for the inbox, notification routes, and sound settings.
 
 `[project.<slug>]` in your own config refines settings for one repo —

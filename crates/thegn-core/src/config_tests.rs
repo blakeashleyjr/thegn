@@ -1816,6 +1816,10 @@ fn get_dotted_reads_values() {
     let c = Config::default();
     assert_eq!(c.get_dotted("picker").as_deref(), Some("auto"));
     assert_eq!(c.get_dotted("pr.ttl_secs").as_deref(), Some("30"));
+    assert_eq!(
+        c.get_dotted("worktree.auto_suspend_secs").as_deref(),
+        Some("300")
+    );
     assert_eq!(c.get_dotted("sandbox.backend").as_deref(), Some("auto"));
     assert!(c.get_dotted("nope.nope").is_none());
 }
@@ -1828,6 +1832,14 @@ fn effective_config_serializes_to_toml() {
     let back: Config = toml::from_str(&s).expect("reparse");
     assert_eq!(back.picker, c.picker);
     assert_eq!(back.sandbox.backend, c.sandbox.backend);
+    assert_eq!(back.worktree.auto_suspend_secs, 300);
+}
+
+#[test]
+fn auto_suspend_zero_is_a_valid_disable_value() {
+    let env = map_env(&[("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "0")]);
+    let cfg = Config::load_layered(&env, &[], None);
+    assert_eq!(cfg.worktree.auto_suspend_secs, 0);
 }
 
 #[test]
@@ -2005,6 +2017,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_MODE", "in_repo"),
         ("THEGN_NAME_SCHEME", "numbered"),
         ("THEGN_AUTO_REMOVE_WORKTREE", "yes"),
+        ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
@@ -2100,6 +2113,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree_mode, WorktreeMode::InRepo);
     assert_eq!(c.name_scheme, NameScheme::Numbered);
     assert!(c.auto_remove_worktree);
+    assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
     assert_eq!(c.theme.accent, "#abcdef");
@@ -2261,12 +2275,14 @@ fn env_bad_values_warn_and_skip() {
     let env = map_env(&[
         ("THEGN_PR_TTL", "lots"),
         ("THEGN_AUTO_REMOVE_WORKTREE", "maybe"),
+        ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "never"),
         ("THEGN_PICKER", "telescope"),
         ("THEGN_REPO_SCAN_DEPTH", "deep"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.pr_ttl_secs, None);
     assert_eq!(o.auto_remove_worktree, None);
+    assert_eq!(o.worktree_auto_suspend_secs, None);
     assert_eq!(o.picker, None);
     assert_eq!(o.repo_scan_depth, None);
     // parse_bool accepts the documented spellings.
@@ -2278,6 +2294,10 @@ fn env_bad_values_warn_and_skip() {
 #[test]
 fn get_dotted_covers_all_keys() {
     let c = Config::default();
+    assert_eq!(
+        c.get_dotted("worktree.auto_suspend_secs").as_deref(),
+        Some("300")
+    );
     for key in [
         "worktrees_dir",
         "workspaces_dir",
@@ -2288,6 +2308,7 @@ fn get_dotted_covers_all_keys() {
         "worktree_mode",
         "name_scheme",
         "auto_remove_worktree",
+        "worktree.auto_suspend_secs",
         "repo_scan_depth",
         "repo_roots",
         "theme.accent",

@@ -5660,6 +5660,8 @@ pub struct Config {
     // --- sub-tables ---
     #[serde(default)]
     pub ui: UiConfig,
+    /// `[worktree]` automatic idle suspension policy.
+    pub worktree: WorktreeConfig,
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub theme: ThemeConfig,
@@ -5897,6 +5899,23 @@ pub struct Config {
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
+/// `[worktree]` — automatic suspension for idle worktree shells.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct WorktreeConfig {
+    /// Idle seconds before an eligible worktree is suspended; `0` disables it.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub auto_suspend_secs: u64,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            auto_suspend_secs: 300,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let home = util::home();
@@ -5916,6 +5935,7 @@ impl Default for Config {
             worktree_mode: WorktreeMode::Global,
             name_scheme: NameScheme::Words,
             auto_remove_worktree: false,
+            worktree: WorktreeConfig::default(),
             confirm_delete: true,
             repo_roots: Vec::new(),
             repo_scan_depth: 5,
@@ -6063,6 +6083,8 @@ pub struct ConfigOverlay {
     pub worktree_mode: Option<WorktreeMode>,
     pub name_scheme: Option<NameScheme>,
     pub auto_remove_worktree: Option<bool>,
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub worktree_auto_suspend_secs: Option<u64>,
     pub repo_scan_depth: Option<usize>,
     pub profile: Option<String>,
     pub accent: Option<String>,
@@ -6161,6 +6183,10 @@ impl ConfigOverlay {
         set!(base.worktree_mode, self.worktree_mode);
         set!(base.name_scheme, self.name_scheme);
         set!(base.auto_remove_worktree, self.auto_remove_worktree);
+        set!(
+            base.worktree.auto_suspend_secs,
+            self.worktree_auto_suspend_secs
+        );
         set!(base.repo_scan_depth, self.repo_scan_depth);
         set!(base.profile, self.profile);
         set!(base.theme.accent, self.accent);
@@ -6408,6 +6434,9 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     }
     if let Some(v) = env.get("THEGN_AUTO_REMOVE_WORKTREE") {
         o.auto_remove_worktree = parse_bool(&v, "THEGN_AUTO_REMOVE_WORKTREE");
+    }
+    if let Some(v) = env.get("THEGN_WORKTREE_AUTO_SUSPEND_SECS") {
+        o.worktree_auto_suspend_secs = parse_num(v, "THEGN_WORKTREE_AUTO_SUSPEND_SECS");
     }
     if let Some(v) = env.get("THEGN_REPO_SCAN_DEPTH") {
         o.repo_scan_depth = parse_num(v, "THEGN_REPO_SCAN_DEPTH").map(|n| n as usize);
@@ -8059,6 +8088,7 @@ impl Config {
             "worktree_mode" => self.worktree_mode.to_string(),
             "name_scheme" => self.name_scheme.to_string(),
             "auto_remove_worktree" => self.auto_remove_worktree.to_string(),
+            "worktree.auto_suspend_secs" => self.worktree.auto_suspend_secs.to_string(),
             "confirm_delete" => self.confirm_delete.to_string(),
             "repo_scan_depth" => self.repo_scan_depth.to_string(),
             "repo_roots" => self.repo_roots.join("\n"),

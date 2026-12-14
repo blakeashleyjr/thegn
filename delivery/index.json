@@ -3861,6 +3861,18 @@
       "summary": "Durable warm-spare ownership uses canonical scope and attempt identity with versioned mutations."
     },
     {
+      "change": "the-3074-idle-worktree-auto-suspend",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3074",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Specify reversible idle worktree suspension; the live-shell suspend path, host-loop deadline handling and injected-clock regression coverage remain pending."
+    },
+    {
       "change": "the-536d-macos-sandbox-exec",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

@@ -87,6 +87,10 @@ auto_remove_worktree = false
 # Ask before destructive worktree actions (sidebar delete-from-disk).
 confirm_delete = true
 
+[worktree]
+# Suspend a worktree after this many idle seconds; 0 disables auto-suspend.
+auto_suspend_secs = 300
+
 # ── Overriding any setting at runtime ─────────────────────────────────────────
 # Precedence (low → high): built-in defaults < this file < THEGN_* env vars
 #   < CLI flags. Override any key for one run with THEGN_<SECTION>_<KEY>, e.g.
