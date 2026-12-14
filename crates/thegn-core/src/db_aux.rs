@@ -477,7 +477,8 @@ impl Db {
                claim_phase='claimed_no_child',claim_lease_until_ms=?2,claim_owner_hint=?3, \
                claim_diagnostic=NULL,claim_launch_nonce=NULL WHERE worktree=?4 AND branch=?5 \
                AND target_branch=?6 \
-               AND ((claim_phase='unclaimed' AND status=?7) OR \
+               AND ((claim_phase='unclaimed' AND (status=?7 OR \
+                    (?7='queued' AND status IN ('folding','verifying')))) OR \
                     (claim_phase IN ('claimed_no_child','settled') AND claim_lease_until_ms<?9)) \
                AND CASE WHEN COALESCE(location,'') IN ('','local') THEN '' ELSE location END=?8 \
                AND claim_generation<9223372036854775807",
