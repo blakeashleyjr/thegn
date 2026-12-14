@@ -2810,7 +2810,10 @@ fn harness_json() -> serde_json::Value {
 fn codex_cloud_exec_report_text(
     probe: &thegn_svc::codex_cloud_probe::CodexCloudExecProbe,
 ) -> String {
-    format!("Codex Cloud exec resume\n  support       {}", probe.summary())
+    format!(
+        "Codex Cloud exec resume\n  support       {}",
+        probe.summary()
+    )
 }
 
 fn codex_cloud_exec_report() {

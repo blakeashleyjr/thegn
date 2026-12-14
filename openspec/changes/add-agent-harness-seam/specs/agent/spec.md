@@ -39,14 +39,16 @@ found).
 
 `thegn doctor` SHALL probe the local `codex` executable with bounded
 `codex --version` and `codex exec resume --help` commands. It SHALL report
-Cloud exec resume as supported only for version 0.175.0 or newer when the help
-output contains both `--cloud` and `--json`; text and JSON output SHALL expose
-the same support decision and an actionable reason when it is unavailable.
+Cloud exec resume as supported only for stable version 0.175.0 or newer when
+the resume help declares both `--cloud` and `--json` as options. It SHALL parse
+the version from the Codex CLI version line and retain any prerelease suffix in
+the reported version. Text and JSON output SHALL expose the same support
+decision and an actionable reason when it is unavailable.
 
 #### Scenario: Codex Cloud exec resume is available
 
-- **WHEN** the local Codex CLI is at least 0.175.0 and resume help exposes
-  `--cloud` and `--json`
+- **WHEN** the local Codex CLI is a stable version at least 0.175.0 and resume
+  help declares `--cloud` and `--json`
 - **THEN** doctor reports Cloud exec resume as supported
 
 #### Scenario: Codex Cloud exec resume is unavailable

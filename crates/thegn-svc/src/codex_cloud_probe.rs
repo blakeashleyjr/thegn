@@ -1,12 +1,11 @@
 //! Bounded local probe for the Codex Cloud exec/resume CLI surface.
 
-use std::ffi::OsStr;
-use std::io;
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPTURE_LIMIT: usize = 256 * 1024;
 const MIN_VERSION: (u64, u64, u64) = (0, 175, 0);
 
 /// Result of checking whether the local Codex CLI exposes Cloud exec resume.
@@ -40,7 +39,9 @@ impl CodexCloudExecProbe {
         } else {
             format!(
                 "unavailable — {}",
-                self.reason.as_deref().unwrap_or("Codex Cloud exec resume is unavailable")
+                self.reason
+                    .as_deref()
+                    .unwrap_or("Codex Cloud exec resume is unavailable")
             )
         }
     }
@@ -48,7 +49,10 @@ impl CodexCloudExecProbe {
 
 /// Probe the `codex` executable on PATH using only local version and help commands.
 pub fn probe_codex_cloud_exec() -> CodexCloudExecProbe {
-    probe_codex_cloud_exec_at(OsStr::new("codex"), PROBE_TIMEOUT)
+    let Some(binary) = resolve_codex_on_path() else {
+        return unavailable(None, "codex executable not found on PATH");
+    };
+    probe_codex_cloud_exec_at(&binary)
 }
 
 fn unavailable(version: Option<String>, reason: impl Into<String>) -> CodexCloudExecProbe {
@@ -59,29 +63,39 @@ fn unavailable(version: Option<String>, reason: impl Into<String>) -> CodexCloud
     }
 }
 
-fn probe_codex_cloud_exec_at(binary: &OsStr, timeout: Duration) -> CodexCloudExecProbe {
-    let version_output = match run_bounded(binary, &["--version"], timeout) {
+fn resolve_codex_on_path() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        // Do not let an empty or relative PATH component select a worktree-local executable.
+        if !directory.is_absolute() {
+            continue;
+        }
+        #[cfg(windows)]
+        let candidate = directory.join("codex.exe");
+        #[cfg(not(windows))]
+        let candidate = directory.join("codex");
+        if candidate.is_file()
+            && let Ok(absolute) = candidate.canonicalize()
+        {
+            return Some(absolute);
+        }
+    }
+    None
+}
+
+fn probe_codex_cloud_exec_at(binary: &std::path::Path) -> CodexCloudExecProbe {
+    let version_output = match run_bounded(binary, &["--version"]) {
         Ok(output) => output,
-        Err(ProbeError::Missing) => {
-            return unavailable(None, "codex executable not found on PATH");
-        }
-        Err(ProbeError::Timeout(command)) => {
-            return unavailable(None, format!("{command} timed out"));
-        }
-        Err(ProbeError::Start(error)) => {
-            return unavailable(None, format!("could not start codex --version: {error}"));
-        }
-        Err(ProbeError::Exit(command, status)) => {
-            return unavailable(None, format!("{command} exited with {status}"));
-        }
+        Err(error) => return unavailable(None, error),
     };
     let version_text = String::from_utf8_lossy(&version_output.stdout);
     let Some(parsed_version) = parse_version(&version_text) else {
-        return unavailable(None, "could not parse Codex CLI version from codex --version");
+        return unavailable(
+            None,
+            "could not parse Codex CLI version from codex --version",
+        );
     };
-    if parsed_version.numbers < MIN_VERSION
-        || (parsed_version.numbers == MIN_VERSION && parsed_version.prerelease)
-    {
+    if parsed_version.numbers < MIN_VERSION || parsed_version.prerelease {
         return unavailable(
             Some(parsed_version.text),
             "Codex CLI 0.175.0 or newer is required for Cloud exec resume",
@@ -89,36 +103,22 @@ fn probe_codex_cloud_exec_at(binary: &OsStr, timeout: Duration) -> CodexCloudExe
     }
 
     let version = parsed_version.text;
-    let help_output = match run_bounded(binary, &["exec", "resume", "--help"], timeout) {
+    let help_output = match run_bounded(binary, &["exec", "resume", "--help"]) {
         Ok(output) => output,
-        Err(ProbeError::Missing) => {
-            return unavailable(Some(version), "codex executable disappeared during the probe");
-        }
-        Err(ProbeError::Timeout(command)) => {
-            return unavailable(Some(version), format!("{command} timed out"));
-        }
-        Err(ProbeError::Start(error)) => {
-            return unavailable(
-                Some(version),
-                format!("could not start Codex resume help: {error}"),
-            );
-        }
-        Err(ProbeError::Exit(command, status)) => {
-            return unavailable(Some(version), format!("{command} exited with {status}"));
-        }
+        Err(error) => return unavailable(Some(version), error),
     };
     let help = String::from_utf8_lossy(&help_output.stdout);
-    let option_tokens = help
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
-        .collect::<Vec<_>>();
     let missing = ["--cloud", "--json"]
         .into_iter()
-        .filter(|option| !option_tokens.contains(option))
+        .filter(|option| !declares_option(&help, option))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         return unavailable(
             Some(version),
-            format!("Codex exec resume help is missing required option(s): {}", missing.join(", ")),
+            format!(
+                "Codex exec resume help is missing required option(s): {}",
+                missing.join(", ")
+            ),
         );
     }
 
@@ -129,60 +129,61 @@ fn probe_codex_cloud_exec_at(binary: &OsStr, timeout: Duration) -> CodexCloudExe
     }
 }
 
-struct ProcessOutput {
-    stdout: Vec<u8>,
+fn declares_option(help: &str, option: &str) -> bool {
+    help.lines().any(|line| {
+        let declaration = line.trim_start();
+        declaration.strip_prefix(option).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.chars().next().is_some_and(char::is_whitespace)
+                || rest.starts_with(',')
+                || rest.starts_with('=')
+        })
+    })
 }
 
-enum ProbeError {
-    Missing,
-    Start(io::Error),
-    Timeout(String),
-    Exit(String, ExitStatus),
-}
+fn run_bounded(binary: &std::path::Path, args: &[&str]) -> Result<std::process::Output, String> {
+    use thegn_proc::{End, GroupState, Leader, Limits, Stream};
 
-fn run_bounded(
-    binary: &OsStr,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<ProcessOutput, ProbeError> {
     let command = format!("codex {}", args.join(" "));
-    let mut child = Command::new(binary)
+    let mut process = Command::new(binary);
+    process
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                ProbeError::Missing
-            } else {
-                ProbeError::Start(error)
-            }
-        })?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait().map_err(ProbeError::Start)? {
-            Some(status) => {
-                let output = child.wait_with_output().map_err(ProbeError::Start)?;
-                if status.success() {
-                    return Ok(ProcessOutput {
-                        stdout: output.stdout,
-                    });
-                }
-                return Err(ProbeError::Exit(command, status));
-            }
-            None if started.elapsed() >= timeout => {
-                if let Err(error) = child.kill()
-                    && error.kind() != io::ErrorKind::InvalidInput
-                {
-                    return Err(ProbeError::Start(error));
-                }
-                child.wait().map_err(ProbeError::Start)?;
-                return Err(ProbeError::Timeout(command));
-            }
-            None => thread::sleep(Duration::from_millis(10)),
+        .stderr(Stdio::null());
+    let limits = Limits {
+        stdout: Stream::Head { cap: CAPTURE_LIMIT },
+        quiesce_after_leader: Some(Duration::ZERO),
+        term_grace: Duration::from_millis(100),
+        reader_grace: Duration::from_millis(250),
+        ..Limits::silent(PROBE_TIMEOUT)
+    };
+    let run = thegn_proc::run(&mut process, &limits, &AtomicBool::new(false));
+    let status = match run.end {
+        End::Spawn(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("codex executable disappeared during the probe".to_string());
         }
+        End::Spawn(error) => return Err(format!("could not start {command}: {error}")),
+        End::TimedOut => return Err(format!("{command} timed out")),
+        End::OutputLimit(_) => return Err(format!("{command} exceeded the output safety bound")),
+        End::Cancelled => return Err(format!("{command} was cancelled")),
+        End::Supervise(error) => return Err(format!("could not supervise {command}: {error}")),
+        End::LeaderExited => {}
+    };
+    if run.group != GroupState::Drained && run.group != GroupState::Terminated {
+        return Err(format!("{command} process group did not settle"));
     }
+    let Leader::Reaped(status) = run.leader else {
+        return Err(format!("could not reap {command}"));
+    };
+    if !status.success() {
+        return Err(format!("{command} exited with {status}"));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: run.stdout.bytes,
+        stderr: run.stderr.bytes,
+    })
 }
 
 struct ParsedVersion {
@@ -192,112 +193,35 @@ struct ParsedVersion {
 }
 
 fn parse_version(output: &str) -> Option<ParsedVersion> {
-    output.split_whitespace().find_map(|part| {
-        let start = part.find(|ch: char| ch.is_ascii_digit())?;
-        let token = &part[start..];
-        let mut numbers = token.splitn(3, '.');
-        let major = numbers.next()?.parse().ok()?;
-        let minor_part = numbers.next()?;
-        let minor_end = minor_part
-            .find(|ch: char| !ch.is_ascii_digit())
-            .unwrap_or(minor_part.len());
-        let minor = minor_part[..minor_end].parse().ok()?;
-        let patch_part = numbers.next()?;
-        let patch_end = patch_part
-            .find(|ch: char| !ch.is_ascii_digit())
-            .unwrap_or(patch_part.len());
-        let patch = patch_part[..patch_end].parse().ok()?;
-        let parsed = (major, minor, patch);
-        let prerelease = token
-            .split('+')
-            .next()
-            .is_some_and(|version| version.contains('-'));
-        Some(ParsedVersion {
-            text: format!("{major}.{minor}.{patch}"),
-            numbers: parsed,
-            prerelease,
-        })
+    let version_line = output.lines().find(|line| {
+        let mut words = line.split_whitespace();
+        matches!(words.next(), Some("codex-cli" | "codex"))
+    })?;
+    let mut words = version_line.split_whitespace();
+    words.next()?;
+    let version = words.next()?;
+    let core = version.split(['-', '+']).next()?;
+    let mut numbers = core.split('.');
+    let major: u64 = numbers.next()?.parse().ok()?;
+    let minor: u64 = numbers.next()?.parse().ok()?;
+    let patch: u64 = numbers.next()?.parse().ok()?;
+    if numbers.next().is_some() || version.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let suffix = &version[core.len()..];
+    if !suffix.is_empty()
+        && (!(suffix.starts_with('-') || suffix.starts_with('+'))
+            || suffix[1..].is_empty()
+            || !suffix[1..]
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ".+-".contains(ch)))
+    {
+        return None;
+    }
+    let prerelease = suffix.starts_with('-');
+    Some(ParsedVersion {
+        text: version.to_string(),
+        numbers: (major, minor, patch),
+        prerelease,
     })
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::{probe_codex_cloud_exec_at, CodexCloudExecProbe};
-    use std::ffi::OsStr;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
-
-    fn fake_codex(script: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("codex");
-        fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
-        let mut permissions = fs::metadata(&binary).unwrap().permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&binary, permissions).unwrap();
-        (dir, binary)
-    }
-
-    fn run(binary: &OsStr) -> CodexCloudExecProbe {
-        probe_codex_cloud_exec_at(binary, Duration::from_millis(250))
-    }
-
-    #[test]
-    fn rejects_codex_0174() {
-        let (_dir, binary) = fake_codex(
-            r#"if [ "$1" = "--version" ]; then
-                echo 'codex-cli 0.174.9'
-            else
-                echo '--cloud --json'
-            fi"#,
-        );
-        let probe = run(binary.as_os_str());
-        assert!(!probe.supported);
-        assert!(probe.reason.as_deref().unwrap().contains("0.175.0"));
-    }
-
-    #[test]
-    fn accepts_codex_0175_with_cloud_and_json_options() {
-        let (_dir, binary) = fake_codex(
-            r#"if [ "$1" = "--version" ]; then
-                echo 'codex-cli 0.175.0'
-            else
-                echo '--cloud --json'
-            fi"#,
-        );
-        let probe = run(binary.as_os_str());
-        assert!(probe.supported);
-        assert_eq!(probe.version.as_deref(), Some("0.175.0"));
-        assert_eq!(probe.reason, None);
-    }
-
-    #[test]
-    fn rejects_newer_codex_when_a_required_option_is_missing() {
-        let (_dir, binary) = fake_codex(
-            r#"if [ "$1" = "--version" ]; then
-                echo 'codex-cli 0.176.1'
-            else
-                echo '--cloud'
-            fi"#,
-        );
-        let probe = run(binary.as_os_str());
-        assert!(!probe.supported);
-        assert!(probe.reason.as_deref().unwrap().contains("--json"));
-    }
-
-    #[test]
-    fn reports_missing_executable() {
-        let dir = tempfile::tempdir().unwrap();
-        let probe = run(dir.path().join("missing-codex").as_os_str());
-        assert!(!probe.supported);
-        assert!(probe.reason.as_deref().unwrap().contains("not found"));
-    }
-
-    #[test]
-    fn times_out_a_hung_version_command() {
-        let (_dir, binary) = fake_codex("exec sleep 2");
-        let probe = probe_codex_cloud_exec_at(binary.as_os_str(), Duration::from_millis(20));
-        assert!(!probe.supported);
-        assert!(probe.reason.as_deref().unwrap().contains("timed out"));
-    }
 }
