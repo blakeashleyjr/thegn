@@ -230,9 +230,9 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // branch, the pre-`require_enqueue` behavior, without editing config.
     let require_enqueue = mq.require_enqueue && !args.all;
     if require_enqueue && args.order.is_none() {
-        let enqueued = Db::open()
-            .map(|db| integrate::enqueued_worktrees(&db, &target))
-            .unwrap_or_default();
+        let db = Db::open().context("merge queue preparation hold: database could not be opened")?;
+        let enqueued = integrate::enqueued_worktrees(&db, &target)
+            .context("merge queue preparation hold: queue entries could not be read")?;
         let held = integrate::hold_unenqueued(&mut cands, &enqueued);
         if !held.is_empty() {
             outln!(
