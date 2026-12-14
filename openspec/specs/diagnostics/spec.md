@@ -116,7 +116,12 @@ SHALL redact secret-shaped assignments, authorization headers, URL userinfo,
 and PEM private-key blocks. Crash reports and support bundles SHALL apply the
 same redaction to captured and retained text, including multi-line values.
 Merge gate error details persisted in the state DB SHALL apply the same
-redaction before they are written.
+redaction before they are written. The support bundle's redacted config SHALL
+mask values under sensitive key names, values at the canonical
+credential-bearing config paths (calendar account URLs, usernames, `env`
+values and command arguments after `argv[0]`), every value of an `env` map,
+and the userinfo and query/fragment of any URL; the bundle archive SHALL be
+created owner-only.
 
 #### Scenario: A log event contains secret-shaped values
 
@@ -124,6 +129,15 @@ redaction before they are written.
   userinfo, or PEM private key
 - **THEN** persisted logs, crash reports, and support-bundle copies SHALL omit
   each sentinel secret while retaining surrounding safe text
+
+#### Scenario: A support bundle config contains a private calendar feed
+
+- **WHEN** the effective config has a `[[calendar.accounts]]` entry whose URL,
+  username, `env` values and command arguments carry sentinel secrets, or an
+  `env` map holds `DATABASE_URL = "postgres://user:pass@host/db"`
+- **THEN** `thegn doctor bundle` SHALL write an owner-only archive whose
+  `config.redacted.toml` omits each sentinel while keeping the account name,
+  the program name and the env variable names
 
 #### Scenario: A persisted merge diagnostic contains a secret-bearing value
 
