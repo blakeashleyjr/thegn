@@ -210,12 +210,13 @@ fn rollback_registered_creation(
     db: &Db,
     primary: String,
 ) -> String {
-    let error = match crate::worktree_lifecycle::rollback_remove(cfg, repo_root, path, branch) {
-        Ok(()) => primary,
+    match crate::worktree_lifecycle::rollback_remove(cfg, repo_root, path, branch) {
+        Ok(()) => match db.del_worktree(path_s) {
+            Ok(()) => primary,
+            Err(cleanup) => format!("{primary}; registry cleanup failed: {cleanup}"),
+        },
         Err(cleanup) => format!("{primary}; rollback failed: {cleanup}"),
-    };
-    let _ = db.del_worktree(path_s); // best-effort: registry rows are a cache of git worktrees
-    error
+    }
 }
 
 /// The Alt+w modal, a single-plane form: branch name (the configured prefix is
@@ -1253,11 +1254,13 @@ impl CreationProgress {
         for (step, state, detail) in &self.rows {
             let vs = state.to_visual();
             let detail = match (state, detail) {
-                (StepState::Failed(error), _) => Some(error.clone()),
+                (StepState::Failed(error), _) => {
+                    Some(crate::provision_recover::sanitize_detail(error))
+                }
                 (_, detail) => detail.clone(),
             };
             plan = match detail {
-                Some(d) => plan.step_detail(step.label(), vs, d.clone()),
+                Some(d) => plan.step_detail(step.label(), vs, d),
                 None => plan.step(step.label(), vs),
             };
         }
@@ -1522,9 +1525,8 @@ pub fn run_worker(
     step(CreateStep::CreateWorktree, StepState::Done, None);
 
     // --- command loop: the wizard drives the rest.
-    // Keyed on (env, backend): both the host env and the sandbox backend feed
-    // the placement/isolation bring-up, so a change to either invalidates a
-    // prior prep.
+    // Keyed on (env, backend, profile): all three feed placement/isolation
+    // bring-up, so a change to any of them invalidates a prior prep.
     let mut prepped: Option<(
         String,
         String,
@@ -1911,10 +1913,7 @@ pub fn run_worker(
                 &db,
                 format!("sandbox launch refused: {error}"),
             );
-            fail(
-                CreateStep::Register,
-                error,
-            );
+            fail(CreateStep::Register, error);
             return;
         }
     };
@@ -2697,8 +2696,10 @@ mod tests {
         );
         assert_eq!(*cp.state(CreateStep::CreateWorktree), StepState::Done);
         assert!(!cp.failed);
-        cp.apply(CreateStep::Register, StepState::Failed("boom".into()), None);
+        let failure = format!("\x1b[31m{}\x1b[0m", "build stderr ".repeat(50));
+        cp.apply(CreateStep::Register, StepState::Failed(failure), None);
         assert!(cp.failed);
+        let expected = crate::provision_recover::sanitize_detail(&"build stderr ".repeat(50));
         assert_eq!(
             cp.to_load_steps()[CreateStep::ALL
                 .iter()
@@ -2706,8 +2707,9 @@ mod tests {
                 .unwrap()]
                 .detail
                 .as_deref(),
-            Some("boom")
+            Some(expected.as_str())
         );
+        assert!(expected.chars().count() <= 201);
     }
 
     #[test]
@@ -2771,10 +2773,132 @@ mod tests {
                 ..
             } if error.contains("sandbox launch refused")
         )));
-        assert!(!repo.join(".worktrees/tg-compose-refused").exists());
+        let opened_path = events
+            .iter()
+            .find_map(|event| match event {
+                CreateEvent::TabOpened { path, .. } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+            .expect("worker opens the final checkout path before launch composition");
+        assert!(!opened_path.exists());
         assert!(!worktree::BranchSet::load(&repo).taken("tg/compose-refused"));
         let db = Db::open_at(&db_path).unwrap();
         assert!(db.worktrees().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
+    }
+
+    #[test]
+    fn worker_second_registration_failure_rolls_back_checkout_branch_and_registry_row() {
+        let state = crate::testenv::IsolatedState::new();
+        let repo = temp_repo("register-second-failure");
+        let db_path = repo.join("state/thegn.db");
+        let db = Db::open_at(&db_path).unwrap();
+        db.conn_for_test()
+            .execute_batch(
+                "CREATE TRIGGER fail_location_upsert BEFORE UPDATE OF location ON worktrees
+                 BEGIN SELECT RAISE(ABORT, 'injected location upsert failure'); END;",
+            )
+            .unwrap();
+        drop(db);
+
+        let events = drive_worker_in_state(
+            &state,
+            test_cfg(),
+            &repo,
+            "tg/register-second-failure",
+            (false, None),
+            vec![
+                WizardCmd::PrepChosen {
+                    env: "default".into(),
+                    sandbox: "host".into(),
+                    profile: None,
+                },
+                WizardCmd::Submit(WizardChoices {
+                    name: NameChoice::Generated,
+                    env: "default".into(),
+                    sandbox: "host".into(),
+                    profile: None,
+                    agent: "shell".into(),
+                }),
+            ],
+            &db_path,
+        );
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CreateEvent::Failed {
+                step: CreateStep::Register,
+                error,
+                ..
+            } if error.contains("injected location upsert failure")
+        )));
+        let opened_path = events
+            .iter()
+            .find_map(|event| match event {
+                CreateEvent::TabOpened { path, .. } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+            .expect("worker opens the final checkout path before registration");
+        assert!(!opened_path.exists());
+        assert!(!worktree::BranchSet::load(&repo).taken("tg/register-second-failure"));
+        let db = Db::open_at(&db_path).unwrap();
+        assert!(db.worktrees().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
+    }
+
+    #[test]
+    fn refused_registered_creation_rollback_preserves_registry_row() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = temp_repo("register-refused-rollback");
+        let path = repo.join(".worktrees/tg-register-refused-rollback");
+        let path_s = path.to_string_lossy().into_owned();
+        let branch = "tg/register-refused-rollback";
+        let cfg = test_cfg();
+        worktree::add_checked_with_state(&repo, branch, "main", &path, &cfg).unwrap();
+        let db_path = repo.join("state/thegn.db");
+        let db = Db::open_at(&db_path).unwrap();
+        let choices = WizardChoices {
+            name: NameChoice::Generated,
+            env: "selected-env".into(),
+            sandbox: "podman".into(),
+            profile: Some(thegn_core::config::SandboxProfile::Sealed),
+            agent: "shell".into(),
+        };
+        register_worktree_row(
+            &db,
+            &cfg,
+            &repo,
+            "tab",
+            branch,
+            &path_s,
+            &choices,
+            None,
+        )
+        .unwrap();
+        let _admission = crate::worktree_admission::DestroyLock::try_acquire(&[&path]).unwrap();
+
+        let error = rollback_registered_creation(
+            &cfg,
+            &repo,
+            &path,
+            branch,
+            &path_s,
+            &db,
+            "second registration failed".into(),
+        );
+
+        assert!(error.contains("rollback failed: a pane is opening in this worktree"));
+        assert!(path.exists());
+        assert!(worktree::BranchSet::load(&repo).taken(branch));
+        assert_eq!(db.worktrees().unwrap().len(), 1);
+        assert_eq!(db.worktree_env(&path_s).unwrap().as_deref(), Some("selected-env"));
+        assert_eq!(db.worktree_sandbox(&path_s).unwrap().as_deref(), Some("podman"));
+        assert_eq!(
+            db.worktree_sandbox_profile(&path_s).unwrap(),
+            choices.profile
+        );
+        assert_eq!(db.worktree_agent(&path_s).unwrap().as_deref(), Some("shell"));
+        drop(_admission);
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
     }
 
@@ -2830,7 +2954,10 @@ mod tests {
         let repo = temp_repo("profile-prep-reuse");
         let db_path = repo.join("state/thegn.db");
         let profile = thegn_core::config::SandboxProfile::Hardened;
-        let events = drive_worker(
+        let mut cfg = test_cfg();
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Sealed;
+        let events = drive_worker_cfg(
+            cfg,
             &repo,
             "tg/profile-prep-reuse",
             vec![

@@ -42,11 +42,15 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
-#### Scenario: A terminal creation failure leaves no worktree row
+#### Scenario: A terminal creation failure retires its worktree row after cleanup
 
 - **WHEN** registration or launch-spec composition fails after the checkout
   was registered
-- **THEN** the wizard rolls back the checkout and removes its registry row
+- **THEN** the wizard removes its registry row after successful checkout
+  rollback, preserves the row if rollback is refused before removal so the live
+  checkout retains its selected environment, backend, isolation profile, and
+  agent, and reports a registry cleanup failure if row deletion fails after
+  successful checkout rollback
 
 ### Requirement: Missing local worktree folders remain recoverable
 
