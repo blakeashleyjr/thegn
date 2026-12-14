@@ -7611,6 +7611,8 @@ async fn event_loop<T: Terminal>(
     // THE-661: a bounded latest-per-key slot (key and byte caps), waking the
     // loop only on empty-to-non-empty.
     let (provision_tx, mut provision_inbox) = ProvisionTx::channel(waker.clone());
+    let (sandbox_start_tx, mut sandbox_start_rx) =
+        tokio_mpsc::unbounded_channel::<crate::handlers::provision::SandboxStartOutcome>();
     // Drawer cold-spawn pipeline: policy resolution and PATH/filesystem work
     // run off-loop; the registry channel is the only result boundary.
     let (drawer_registry_tx, mut drawer_registry_rx) =
@@ -13252,6 +13254,12 @@ async fn event_loop<T: Terminal>(
             &mut loading_remote,
             &loading_retired,
             &mut loop_perf,
+        ) {
+            dirty = true;
+        }
+        if crate::handlers::provision::drain_sandbox_start_outcomes(
+            &mut sandbox_start_rx,
+            &mut model.status,
         ) {
             dirty = true;
         }
@@ -23140,6 +23148,16 @@ async fn event_loop<T: Terminal>(
                                     &mut halt_dismissed,
                                     &mut center_dormant,
                                     &mut model.status,
+                                    &sandbox_start_tx,
+                                    std::sync::Arc::new({
+                                        let waker = waker.clone();
+                                        move || {
+                                            if let Err(error) = waker.wake() {
+                                                tracing::debug!(target: "thegn::ingress", "runtime start outcome wake failed: {error}");
+                                            }
+                                        }
+                                    }),
+                                    std::sync::Arc::new(crate::sandbox_start::run),
                                 ) {
                                     dirty = true;
                                     continue;

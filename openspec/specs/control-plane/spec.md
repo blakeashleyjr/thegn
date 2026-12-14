@@ -679,7 +679,8 @@ The compositor SHALL surface the persistent lifecycle: a statusbar chip MUST ind
 
 #### Scenario: A different quit kind gets its own confirmation
 
-- **WHEN** a quit confirmation for detaching is open and the user requests quit-and-kill
+- **WHEN** quit confirmation is enabled, a detach confirmation is open, and the confirmation
+  handler receives a quit-and-kill request
 - **THEN** the kill confirmation is shown before any sessions are killed
 
 #### Scenario: Exit reports kept sessions
