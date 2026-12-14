@@ -6,6 +6,7 @@
 //! XML dependency — robust to the small, well-known shapes these tools produce.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::panel::{self, TestNode, TestNodeKind, TestState};
 
@@ -13,8 +14,28 @@ use crate::panel::{self, TestNode, TestNodeKind, TestState};
 /// `glob` is a simple `dir/.../*.ext` (optionally with `**`); that's all the
 /// JVM/.NET tools need.
 pub fn parse_glob(worktree: &Path, glob: &str) -> Vec<TestNode> {
+    parse_glob_matching(worktree, glob, |_| true)
+}
+
+/// Read reports matching `glob` that were modified at or after the run start.
+pub fn parse_glob_since(worktree: &Path, glob: &str, started_at: SystemTime) -> Vec<TestNode> {
+    parse_glob_matching(worktree, glob, |path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified >= started_at)
+    })
+}
+
+fn parse_glob_matching(
+    worktree: &Path,
+    glob: &str,
+    mut include: impl FnMut(&Path) -> bool,
+) -> Vec<TestNode> {
     let mut nodes = Vec::new();
     for path in glob_files(worktree, glob) {
+        if !include(&path) {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };

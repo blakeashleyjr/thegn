@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use thegn_core::config::{Config, LimitsConfig, Task, TaskKind};
 use thegn_core::remote::GitLoc;
@@ -108,22 +108,16 @@ struct CapRun {
 
 #[derive(Default)]
 struct ReaderState {
-    stdout_capture: Vec<u8>,
-    stderr_capture: Vec<u8>,
+    capture: Vec<u8>,
     produced: usize,
     live_tail: Vec<u8>,
 }
 
 impl ReaderState {
-    fn push(&mut self, bytes: &[u8], with_live: bool, stdout: bool) {
+    fn push(&mut self, bytes: &[u8], with_live: bool) {
         self.produced = self.produced.saturating_add(bytes.len());
-        let capture = if stdout {
-            &mut self.stdout_capture
-        } else {
-            &mut self.stderr_capture
-        };
-        let remaining = MAX_CAPTURE_BYTES.saturating_sub(capture.len());
-        capture.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(self.capture.len());
+        self.capture.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
         if with_live {
             self.live_tail.extend_from_slice(bytes);
             if self.live_tail.len() > LIVE_TAIL_BYTES {
@@ -545,8 +539,6 @@ fn run_capped_argv(
     limits: &LimitsConfig,
     run: CapRun,
 ) -> CapOutput {
-    // Supersede any older job in this slot.
-    cancel_slot(&run.slot);
     let keep_end = run.keep_end;
     let live = run.live.is_some();
     let with_tail = live || keep_end;
@@ -559,8 +551,14 @@ fn run_capped_argv(
     // needs the agent socket.
     scrub_credentials(&mut cmd, &run.label.1, loc.is_remote());
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = registry().lock() {
-        map.insert(run.slot.clone(), (run.generation, Arc::clone(&cancel)));
+    if !register_slot(&run.slot, run.generation, Arc::clone(&cancel)) {
+        return CapOutput {
+            exit_code: None,
+            truncated: false,
+            timed_out: false,
+            stopped: true,
+            text: "superseded by a newer run".into(),
+        };
     }
 
     // Retained capture and live tail stay bounded even while every byte is
@@ -611,9 +609,9 @@ fn run_capped_argv(
         &mut cmd,
         &proc_limits,
         &cancel,
-        &mut |which: thegn_proc::Which, bytes: &[u8]| {
+        &mut |_which: thegn_proc::Which, bytes: &[u8]| {
             if let Ok(mut state) = state.lock() {
-                state.push(bytes, with_tail, which == thegn_proc::Which::Stdout);
+                state.push(bytes, with_tail);
             }
             if live {
                 match signal_tx.try_send(()) {
@@ -651,11 +649,7 @@ fn run_capped_argv(
 
     let (mut buf, truncated) = match state.lock() {
         Ok(state) => {
-            let mut capture = state.stdout_capture.clone();
-            let remaining = MAX_CAPTURE_BYTES.saturating_sub(capture.len());
-            capture.extend_from_slice(
-                &state.stderr_capture[..state.stderr_capture.len().min(remaining)],
-            );
+            let capture = state.capture.clone();
             let truncated = state.produced > capture.len();
             let text = if keep_end && truncated {
                 head_and_end(capture, &state.live_tail, state.produced)
@@ -680,6 +674,25 @@ fn run_capped_argv(
         stopped,
         text: String::from_utf8_lossy(&buf).into_owned(),
     }
+}
+
+/// Register a run atomically with superseding the previous generation.
+fn register_slot(slot: &str, generation: u64, cancel: Arc<AtomicBool>) -> bool {
+    let Ok(mut map) = registry().lock() else {
+        cancel.store(true, Ordering::Release);
+        return false;
+    };
+    if let Some((current, _)) = map.get(slot)
+        && *current > generation
+    {
+        cancel.store(true, Ordering::Release);
+        return false;
+    }
+    if let Some((_, previous)) = map.remove(slot) {
+        previous.store(true, Ordering::Release);
+    }
+    map.insert(slot.to_string(), (generation, cancel));
+    true
 }
 
 /// Consume this run's stop mark while holding the registry lock used to decide
@@ -729,6 +742,7 @@ pub struct TaskOutcome {
     pub task: TestTask,
     pub exit_code: Option<i32>,
     pub duration_ms: u128,
+    pub started_at: SystemTime,
     pub truncated: bool,
     pub stdout_stderr: String,
     pub end: RunEnd,
@@ -746,6 +760,7 @@ pub fn failed_test_run_outcome(
         task,
         exit_code: None,
         duration_ms: 0,
+        started_at: SystemTime::now(),
         truncated: false,
         stdout_stderr: format!("test run did not complete: {error}"),
         end: RunEnd::Exited,
@@ -1093,7 +1108,16 @@ fn has_just_test(worktree: &Path) -> bool {
     for name in ["justfile", "Justfile", ".justfile"] {
         let path = worktree.join(name);
         if let Ok(s) = std::fs::read_to_string(path)
-            && s.lines().any(|l| l.trim_start().starts_with("test:"))
+            && s.lines().any(|line| {
+                if line.chars().next().is_some_and(|ch| ch.is_whitespace()) {
+                    return false;
+                }
+                let Some(token) = line.split_whitespace().next() else {
+                    return false;
+                };
+                let recipe = token.strip_prefix('@').unwrap_or(token);
+                recipe == "test" || recipe.strip_suffix(':') == Some("test")
+            })
         {
             return true;
         }
@@ -1272,6 +1296,7 @@ fn run_task_in(
     run: CapRun,
 ) -> TaskOutcome {
     let started = Instant::now();
+    let started_at = SystemTime::now();
     let out = run_capped(&task.command, loc, &worktree, limits, run);
     let end = if out.timed_out {
         RunEnd::TimedOut {
@@ -1293,6 +1318,7 @@ fn run_task_in(
             out.exit_code
         },
         duration_ms: started.elapsed().as_millis(),
+        started_at,
         truncated: out.truncated,
         stdout_stderr: out.text,
         end,
@@ -1780,7 +1806,11 @@ pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
         // otherwise the runner wrote the report to stdout (e.g. deno --reporter
         // junit), so parse the captured output directly.
         let nodes = match &outcome.task.report_glob {
-            Some(glob) => crate::testkit::report::parse_glob(Path::new(&outcome.worktree), glob),
+            Some(glob) => crate::testkit::report::parse_glob_since(
+                Path::new(&outcome.worktree),
+                glob,
+                outcome.started_at,
+            ),
             None => crate::testkit::report::parse_report(&outcome.stdout_stderr),
         };
         if !nodes.is_empty() {
@@ -2117,6 +2147,7 @@ mod tests {
             task: TestTask::new("unit", "false", "generic"),
             exit_code: Some(1),
             duration_ms: 1,
+            started_at: SystemTime::now(),
             truncated: false,
             stdout_stderr: "error at src/lib.rs:7:1".into(),
             end: RunEnd::Exited,
@@ -2342,6 +2373,7 @@ mod tests {
             task,
             exit_code: Some(1),
             duration_ms: 1,
+            started_at: SystemTime::UNIX_EPOCH,
             truncated: false,
             stdout_stderr: String::new(),
             end: RunEnd::Exited,
@@ -2355,6 +2387,36 @@ mod tests {
         let f = nodes.iter().find(|n| n.id == "com.x.M::broken").unwrap();
         assert_eq!(f.state, TestState::Fail);
         assert_eq!(f.location.as_ref().unwrap().line, 9);
+        let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn report_ingestion_ignores_reports_older_than_the_run() {
+        let wt = temp_dir("stale-report");
+        let reports = wt.join("target/surefire-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(
+            reports.join("TEST-OldTests.xml"),
+            r#"<testsuite><testcase name="stale" classname="Old"/></testsuite>"#,
+        )
+        .unwrap();
+        let task = TestTask::new("maven", "mvn -q test", "junit")
+            .with_ingestion(crate::panel::Ingestion::Report)
+            .with_report_glob("target/surefire-reports/*.xml");
+        let outcome = TaskOutcome {
+            worktree: wt.to_string_lossy().into_owned(),
+            generation: 1,
+            task,
+            exit_code: Some(1),
+            duration_ms: 1,
+            started_at: SystemTime::now() + Duration::from_secs(1),
+            truncated: false,
+            stdout_stderr: "compilation failed".into(),
+            end: RunEnd::Exited,
+        };
+        let nodes = parse_task_outcome(&outcome);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "maven");
         let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
@@ -3060,6 +3122,18 @@ mod tests {
             output.starts_with("head\n[output truncated: 14 bytes not shown; the end follows]\n")
         );
         assert!(output.ends_with("xy"));
+    }
+
+    #[test]
+    fn interleaved_capture_suffix_follows_the_actual_stream_tail() {
+        let mut state = ReaderState::default();
+        state.push(&vec![b'o'; 200 * 1024], true);
+        state.push(&vec![b'e'; 60 * 1024], true);
+        state.push(&vec![b'z'; 4 * 1024], true);
+        let output = head_and_end(state.capture.clone(), &state.live_tail, state.produced);
+        let expected: Vec<u8> = [vec![b'e'; 4 * 1024], vec![b'z'; 4 * 1024]].concat();
+        assert!(output.ends_with(&expected));
+        assert_eq!(state.capture.len(), MAX_CAPTURE_BYTES);
     }
 
     #[test]
@@ -3815,9 +3889,13 @@ fn discover_cargo_toml(worktree: &Path) -> Vec<Task> {
         make_task("cargo fmt", "cargo fmt --all", TaskKind::Lint),
         make_task("cargo check", "cargo check --workspace", TaskKind::Lint),
     ];
-    // Parse [alias] section
+    // Cargo aliases belong to .cargo/config.toml or the legacy .cargo/config.
+    let alias_text = [".cargo/config.toml", ".cargo/config"]
+        .into_iter()
+        .find_map(|name| std::fs::read_to_string(worktree.join(name)).ok())
+        .unwrap_or_default();
     let mut in_alias = false;
-    for line in text.lines() {
+    for line in alias_text.lines() {
         let trimmed = line.trim();
         if trimmed == "[alias]" {
             in_alias = true;
@@ -4005,24 +4083,55 @@ fn diag_severity(word: &str) -> Option<DiagSeverity> {
     }
 }
 
-/// Extract structured diagnostics from task output. Pattern matches GCC/clang/
-/// rustc, Go, Python/pytest, and a generic fallback. Results are capped at 500
-/// and deduplicated by (file, line, message).
+/// Extract structured diagnostics from GCC/clang, rustc, Go, and Python/pytest
+/// task output. Results are capped at 500 and deduplicated by (file, line,
+/// message).
 pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
     let mut out: Vec<ExtractedDiag> = Vec::new();
     let mut seen: std::collections::HashSet<(String, u64, String)> =
         std::collections::HashSet::new();
 
-    for line in output.lines() {
+    let lines: Vec<&str> = output.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
         if out.len() >= 500 {
             break;
         }
-        // GCC/clang/rustc/cargo: file:line:col: severity: message
+        // rustc/cargo: severity header followed by `--> path:line:col`.
+        if let Some((severity_word, message, code)) = parse_rustc_header(line)
+            && let Some(location_line) = lines[index + 1..]
+                .iter()
+                .find(|candidate| candidate.trim_start().starts_with("--> "))
+            && let Some(mut diagnostic) =
+                parse_rustc_location(location_line, severity_word, message, source)
+        {
+            diagnostic.code = code;
+            let key = (
+                diagnostic.file.clone(),
+                diagnostic.line,
+                diagnostic.message.clone(),
+            );
+            if seen.insert(key) {
+                out.push(diagnostic);
+            }
+            continue;
+        }
+        // GCC/clang: file:line:col: severity: message
         // Also handles: file:line: severity: message (no col)
         if let Some(d) = parse_gcc_line(line, source) {
             let key = (d.file.clone(), d.line, d.message.clone());
             if seen.insert(key) {
                 out.push(d);
+            }
+            continue;
+        }
+        if let Some(diagnostic) = parse_go_line(line, source) {
+            let key = (
+                diagnostic.file.clone(),
+                diagnostic.line,
+                diagnostic.message.clone(),
+            );
+            if seen.insert(key) {
+                out.push(diagnostic);
             }
             continue;
         }
@@ -4037,6 +4146,61 @@ pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
 
     out.sort_by_key(|d| d.severity as u8);
     out
+}
+
+fn parse_rustc_header(line: &str) -> Option<(&'static str, String, Option<String>)> {
+    let header = line.trim();
+    let (severity, rest) = if let Some(rest) = header.strip_prefix("error") {
+        ("error", rest)
+    } else if let Some(rest) = header.strip_prefix("warning") {
+        ("warning", rest)
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix('[').map_or(rest, |with_code| {
+        with_code
+            .split_once(']')
+            .map_or(rest, |(_, suffix)| suffix)
+    });
+    let rest = rest.strip_prefix(": ")?;
+    let code = header
+        .strip_prefix("error[")
+        .or_else(|| header.strip_prefix("warning["))
+        .and_then(|value| value.split_once(']'))
+        .map(|(code, _)| code.to_string());
+    Some((severity, rest.to_string(), code))
+}
+
+fn parse_rustc_location(
+    line: &str,
+    severity_word: &str,
+    message: &str,
+    source: &str,
+) -> Option<ExtractedDiag> {
+    let location = line.trim().strip_prefix("--> ")?;
+    parse_gcc_line(&format!("{location}: {severity_word}: {message}"), source)
+}
+
+fn parse_go_line(line: &str, source: &str) -> Option<ExtractedDiag> {
+    let line = line.trim();
+    let mut parts = line.rsplitn(3, ':');
+    let message = parts.next()?.trim();
+    let col = parts.next()?.trim().parse::<u64>().ok()?;
+    let line_and_path = parts.next()?.trim();
+    let (file, line_no) = line_and_path.rsplit_once(':')?;
+    let line_no = line_no.parse::<u64>().ok()?;
+    if file.is_empty() || message.is_empty() || file.contains("://") {
+        return None;
+    }
+    Some(ExtractedDiag {
+        file: file.to_string(),
+        line: line_no,
+        col: Some(col),
+        severity: DiagSeverity::Error,
+        message: message.to_string(),
+        source: source.to_string(),
+        code: None,
+    })
 }
 
 fn parse_gcc_line(line: &str, source: &str) -> Option<ExtractedDiag> {
@@ -4197,6 +4361,55 @@ mod discovery_tests {
     }
 
     #[test]
+    fn discover_cargo_aliases_from_config_not_manifest() {
+        let dir = temp_dir2("cargo-alias");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\n[alias]\nwrong = \"test\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[alias]\nci = \"test --workspace\"\n",
+        )
+        .unwrap();
+        let tasks = discover_cargo_toml(&dir);
+        let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+        assert!(names.contains(&"cargo ci"), "{names:?}");
+        assert!(!names.contains(&"cargo wrong"), "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn has_just_test_accepts_parameterized_and_quiet_headers() {
+        let dir = temp_dir2("just-test-header");
+        std::fs::write(dir.join("justfile"), "@test filter='':\n    echo ok\n").unwrap();
+        assert!(has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "test:=value\n").unwrap();
+        assert!(!has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "    test:\n").unwrap();
+        assert!(!has_just_test(&dir));
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn older_generation_cannot_replace_newer_registered_slot() {
+        let slot = "test-generation-race";
+        let newer_cancel = Arc::new(AtomicBool::new(false));
+        assert!(register_slot(slot, 2, Arc::clone(&newer_cancel)));
+        let older_cancel = Arc::new(AtomicBool::new(false));
+        assert!(!register_slot(slot, 1, Arc::clone(&older_cancel)));
+        assert!(older_cancel.load(Ordering::Acquire));
+        assert!(!newer_cancel.load(Ordering::Acquire));
+        assert_eq!(
+            registry().lock().unwrap().get(slot).map(|entry| entry.0),
+            Some(2)
+        );
+        cancel_slot(slot);
+    }
+
+    #[test]
     fn extract_diagnostics_gcc_style() {
         let output = "src/main.rs:10:5: error: unused variable `x`\n\
                       src/lib.rs:20:3: warning: deprecated function\n\
@@ -4207,6 +4420,24 @@ mod discovery_tests {
         assert_eq!(diags[0].file, "src/main.rs");
         assert_eq!(diags[0].line, 10);
         assert_eq!(diags[1].severity, DiagSeverity::Warning);
+    }
+
+    #[test]
+    fn extract_diagnostics_rustc_and_go_styles() {
+        let output = "error[E0308]: mismatched types\n\
+                      --> src/main.rs:4:5\n\
+                      warning: unused variable\n\
+                       --> src/lib.rs:8:3\n\
+                      ./x.go:10:2: undefined: y\n";
+        let diagnostics = extract_diagnostics(output, "compiler");
+        assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+        let rust = diagnostics.iter().find(|diag| diag.file == "src/main.rs").unwrap();
+        assert_eq!(rust.code.as_deref(), Some("E0308"));
+        assert_eq!(rust.message, "mismatched types");
+        assert!(diagnostics.iter().any(|diag| diag.file == "./x.go"
+            && diag.line == 10
+            && diag.col == Some(2)
+            && diag.message == "undefined: y"));
     }
 
     #[test]

@@ -43,6 +43,22 @@ Test runs SHALL be explicit (run selected / all / failed); a file change MUST on
 - **WHEN** a new run starts for a worktree while one is in flight
 - **THEN** the prior run's process group is killed and the new run proceeds
 
+#### Scenario: An older generation cannot supersede a newer run
+
+- **WHEN** an older generation reaches the slot registry after a newer run
+- **THEN** the older run is cancelled and the newer run remains registered
+
+#### Scenario: Old report files do not become current test results
+
+- **WHEN** a test run fails before writing a report file
+- **THEN** report files modified before that run are ignored and its failure remains visible
+
+#### Scenario: Compiler diagnostics include supported output formats
+
+- **WHEN** task output contains rustc's header and arrow location, a Go compiler location,
+  or a GCC/clang location
+- **THEN** the host extracts the file, line, severity, message, and rustc code when present
+
 ### Requirement: Latest results persist for rollups
 
 The latest per-target results and rollups SHALL persist per worktree so sidebar/statusbar status survives tab switches and restarts; full historical runs are not persisted.

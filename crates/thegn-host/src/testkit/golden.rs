@@ -169,6 +169,7 @@ fn synthetic(matcher: &str, fixture: &str) -> Vec<panel::TestNode> {
         task: panel::TestTask::new("t", "t", matcher),
         exit_code: Some(1), // a real failing run
         duration_ms: 1,
+        started_at: std::time::SystemTime::UNIX_EPOCH,
         truncated: false,
         stdout_stderr: fixture.to_string(),
         end: task::RunEnd::Exited,
