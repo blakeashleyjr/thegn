@@ -5,7 +5,7 @@
 //! `ast-grep`/`sg` **argv-only** (never a shell), with `--json` output parsed
 //! by the defensive core parser, and — critically — **never** with a write flag
 //! (`--update-all`): ast-grep only *computes* matches and replacement text; the
-//! guarded apply path in [`crate::search_apply`] is the sole writer.
+//! guarded apply path in `crate::search_apply` is the sole writer.
 //!
 //! The subprocess is memory-capped via [`thegn_core::sandbox_cpucap::wrap_background_argv`]
 //! (the shared `thegn.slice` ceiling) and must run off the event loop — the
@@ -13,6 +13,8 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use thegn_core::config::StructuralKind;
 use thegn_core::sandbox_cpucap::wrap_background_argv;
@@ -20,10 +22,15 @@ use thegn_core::search_replace::{
     StructuralCaps, StructuralError, StructuralMatch, StructuralSearch, StructuralSpec,
     parse_ast_grep_json,
 };
+use thegn_proc::{End, GroupState, Leader, Limits, Stream, Which};
 
 /// Upper bound on structural matches parsed from one invocation — bounds memory
 /// against a pathological pattern.
 pub(crate) const MAX_STRUCTURAL_MATCHES: usize = 5_000;
+const AST_GREP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AST_GREP_STDOUT: usize = 8 * 1024 * 1024;
+const MAX_AST_GREP_STDERR_TAIL: usize = 16 * 1024;
+const AST_GREP_READER_GRACE: Duration = Duration::from_millis(500);
 
 /// The ast-grep provider. Resolves the vendor binary (`ast-grep`, else `sg`) at
 /// call time so a mid-session install is picked up without a restart.
@@ -78,29 +85,103 @@ impl AstGrep {
         let (prog, rest) = argv
             .split_first()
             .ok_or_else(|| StructuralError::other("empty argv"))?;
-        // off-loop: a blocking subprocess, always spawned from spawn_blocking.
-        #[expect(clippy::disallowed_methods)]
-        let out = Command::new(prog)
-            .args(rest)
-            .current_dir(root)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| StructuralError::other(format!("ast-grep failed to launch: {e}")))?;
-        if !out.status.success() {
-            // ast-grep exits non-zero on a bad pattern / unsupported lang; a
-            // no-match run exits 0 with an empty array. Surface the stderr tail.
-            let msg = String::from_utf8_lossy(&out.stderr);
-            let tail: String = msg.lines().take(3).collect::<Vec<_>>().join("; ");
-            return Err(StructuralError::other(if tail.is_empty() {
-                format!("ast-grep exited with status {}", out.status)
-            } else {
-                tail
-            }));
-        }
+        // Off-loop: bounded subprocess supervision, always spawned from
+        // spawn_blocking.
+        let mut cmd = Command::new(prog);
+        cmd.args(rest).current_dir(root);
+        let out = run_capture(&mut cmd, AST_GREP_TIMEOUT)?;
         // Keep one sentinel beyond the retained bound so callers can tell
         // whether the parser stopped because it discarded an actual hit.
-        parse_ast_grep_json(&out.stdout, MAX_STRUCTURAL_MATCHES + 1)
+        parse_ast_grep_json(&out, MAX_STRUCTURAL_MATCHES + 1)
             .map_err(StructuralError::other)
+    }
+}
+
+/// Run ast-grep with fixed wall-clock and output bounds. The vendor receives
+/// stdin from null, and a descendant cannot keep either capture pipe open.
+fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<String, StructuralError> {
+    let limits = Limits {
+        quiesce_after_leader: Some(Duration::ZERO),
+        term_grace: Duration::from_millis(200),
+        reader_grace: AST_GREP_READER_GRACE,
+        stdout: Stream::HeadOrFail {
+            cap: MAX_AST_GREP_STDOUT,
+        },
+        stderr: Stream::Tail {
+            cap: MAX_AST_GREP_STDERR_TAIL,
+        },
+        ..Limits::silent(timeout)
+    };
+    map_run(
+        thegn_proc::run(cmd, &limits, &AtomicBool::new(false)),
+        timeout,
+    )
+}
+
+/// Map every bounded-run outcome to a provider error or successful JSON.
+fn map_run(run: thegn_proc::Run, timeout: Duration) -> Result<String, StructuralError> {
+    match run.end {
+        End::Spawn(error) => {
+            return Err(StructuralError::other(format!("ast-grep failed to launch: {error}")));
+        }
+        End::Supervise(error) => {
+            return Err(StructuralError::other(format!("ast-grep supervision failed: {error}")));
+        }
+        End::Cancelled => return Err(StructuralError::other("ast-grep was cancelled")),
+        End::TimedOut => {
+            return Err(StructuralError::other(format!(
+                "ast-grep timed out after {:.3}s",
+                timeout.as_secs_f64()
+            )));
+        }
+        End::OutputLimit(Which::Stdout) => {
+            return Err(StructuralError::other("ast-grep output exceeded 8 MiB"));
+        }
+        End::OutputLimit(Which::Stderr) => {
+            return Err(StructuralError::other("ast-grep stderr exceeded its limit"));
+        }
+        End::LeaderExited => {}
+    }
+    if run.group == GroupState::Survivors {
+        return Err(StructuralError::other(
+            "ast-grep descendants survived termination",
+        ));
+    }
+    match run.leader {
+        Leader::Reaped(status) if status.success() => {
+            if !run.stdout.eof {
+                return Err(StructuralError::other(
+                    "ast-grep output incomplete: a descendant held the pipe open",
+                ));
+            }
+            Ok(String::from_utf8_lossy(&run.stdout.bytes).into_owned())
+        }
+        Leader::Reaped(status) => {
+            // ast-grep exits non-zero on a bad pattern / unsupported lang; a
+            // no-match run exits 0 with an empty array. Preserve the actual tail.
+            let stderr = String::from_utf8_lossy(&run.stderr.bytes);
+            let tail = stderr
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(StructuralError::other(if tail.is_empty() {
+                format!("ast-grep exited with status {status}")
+            } else {
+                tail
+            }))
+        }
+        Leader::ReapFailed(error) => Err(StructuralError::other(format!(
+            "ast-grep could not be reaped: {error}"
+        ))),
+        Leader::Detached | Leader::NotSpawned => Err(StructuralError::other(
+            "ast-grep process was not reaped",
+        )),
     }
 }
 
@@ -161,6 +242,81 @@ pub fn ast_grep_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use thegn_proc::{Capture, Containment};
+
+    fn run_with(end: End, leader: Leader, stderr: &[u8]) -> thegn_proc::Run {
+        thegn_proc::Run {
+            end,
+            group: GroupState::Drained,
+            leader,
+            leader_exited_first: true,
+            stdout: Capture {
+                eof: true,
+                ..Capture::default()
+            },
+            stderr: Capture {
+                bytes: stderr.to_vec(),
+                eof: true,
+                ..Capture::default()
+            },
+            containment: Containment::ProcessGroup,
+            idle_expired: false,
+        }
+    }
+
+    #[test]
+    fn bounded_run_maps_timeout_and_output_limit() {
+        let timeout = Duration::from_secs(10);
+        let timed_out = map_run(
+            run_with(End::TimedOut, Leader::NotSpawned, b""),
+            timeout,
+        )
+        .unwrap_err();
+        assert!(timed_out.message.contains("timed out after 10.000s"));
+
+        let capped = map_run(
+            run_with(
+                End::OutputLimit(Which::Stdout),
+                Leader::NotSpawned,
+                b"",
+            ),
+            timeout,
+        )
+        .unwrap_err();
+        assert!(capped.message.contains("output exceeded 8 MiB"));
+    }
+
+    #[test]
+    fn bounded_run_times_out_a_hung_vendor_process() {
+        let Some(mut command) = crate::platform::gate_test_shell("sleep 30") else {
+            return;
+        };
+        let error = run_capture(&mut command, Duration::from_millis(100)).unwrap_err();
+        assert!(error.message.contains("timed out after 0.100s"), "{error}");
+    }
+
+    #[test]
+    fn nonzero_run_reports_last_three_nonempty_stderr_lines() {
+        let status = crate::platform::gate_test_shell("exit 1").and_then(|mut command| {
+            thegn_proc::run(
+                &mut command,
+                &Limits::silent(Duration::from_secs(1)),
+                &AtomicBool::new(false),
+            )
+            .exit_status()
+        });
+        let Some(status) = status else {
+            return;
+        };
+        let run = run_with(
+            End::LeaderExited,
+            Leader::Reaped(status),
+            b"first\nsecond\n\nthird\nfourth\n",
+        );
+        let error = map_run(run, Duration::from_secs(10)).unwrap_err();
+        assert_eq!(error.message, "second; third; fourth");
+    }
 
     #[test]
     fn argv_is_argv_only_and_never_writes() {

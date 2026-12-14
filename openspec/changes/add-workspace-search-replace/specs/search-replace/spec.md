@@ -84,9 +84,11 @@ support, a `SeamError`-classified error type, and a cheap offline `Probe` in
 `thegn doctor`. The ast-grep implementation MUST invoke the vendor CLI
 argv-only from its implementation file, fold JSON results into the same match
 model, and MUST NOT let the vendor tool write files — structural rewrites
-apply only through the guarded write path. An absent binary MUST degrade as
-`NotInstalled`: the structural mode explains what is missing while the
-textual tiers keep working.
+apply only through the guarded write path. Each invocation MUST have a wall
+clock timeout, a failing stdout byte cap, and a bounded stderr tail; timeout,
+output-limit, and process-supervision failures MUST surface as structural
+provider errors. An absent binary MUST degrade as `NotInstalled`: the
+structural mode explains what is missing while the textual tiers keep working.
 
 #### Scenario: Structural rewrite goes through the guarded path
 
@@ -99,6 +101,12 @@ textual tiers keep working.
 - **WHEN** `[search] structural = "ast-grep"` but the binary is not on PATH
 - **THEN** structural mode reports the missing binary, literal/regex search
   is unaffected, and `thegn doctor` shows the probe as unavailable
+
+#### Scenario: Structural vendor output is bounded
+
+- **WHEN** ast-grep hangs or emits more JSON than the configured process cap
+- **THEN** the invocation is terminated and structural search returns an
+  explanatory provider error without retaining unbounded output
 
 ### Requirement: Search and replace project the capability catalog
 
