@@ -419,6 +419,13 @@ it is drawn.
 - **WHEN** no pane is between its spawn and its first output
 - **THEN** no sampler thread exists and no descendant sampling occurs
 
+#### Scenario: A waiting pane keeps its ticker through an exit race
+
+- **WHEN** a pane becomes visible for spawn progress while the ticker thread
+  is releasing ownership to exit
+- **THEN** the ticker remains active or a replacement starts, so the card
+  continues updating without unrelated input
+
 ### Requirement: Tabs reorder and panes move between tabs
 
 thegn SHALL provide `move-tab-left` / `move-tab-right` (default

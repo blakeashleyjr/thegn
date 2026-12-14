@@ -481,3 +481,41 @@ fn ticker_never_spawns_when_invisible() {
     assert_eq!(count.load(Ordering::Relaxed), 0);
     assert!(!t.running.load(Ordering::Relaxed));
 }
+
+#[test]
+fn ticker_exit_reclaims_ownership_when_visibility_returns() {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    let exit_barrier = Arc::new(std::sync::Barrier::new(2));
+    let hook_barrier = exit_barrier.clone();
+    let hooked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_once = hooked.clone();
+    let t = SpawnTicker::with_period(
+        move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        },
+        Duration::from_millis(5),
+    )
+    .with_exit_hook(move || {
+        if !hook_once.swap(true, Ordering::SeqCst) {
+            hook_barrier.wait();
+            hook_barrier.wait();
+        }
+    });
+
+    t.set_visible(true);
+    wait_for("initial tick", || count.load(Ordering::Relaxed) > 0);
+    t.set_visible(false);
+    // The ticker has observed inactive but has not released running yet.
+    exit_barrier.wait();
+    t.set_visible(true);
+    let before_resume = count.load(Ordering::Relaxed);
+    exit_barrier.wait();
+
+    wait_for("tick after exit race", || {
+        count.load(Ordering::Relaxed) > before_resume
+    });
+    assert!(t.running.load(Ordering::SeqCst));
+    t.set_visible(false);
+    wait_for("thread exits", || !t.running.load(Ordering::SeqCst));
+}
