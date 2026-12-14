@@ -43,6 +43,25 @@ the internal cherry-pick clipboard.
 - **WHEN** the user presses `Y` with one or more commits selected
 - **THEN** their subjects are copied to the system clipboard in display order
 
+### Requirement: Page older commits from a pinned history tip
+
+The Git Commits view SHALL load history in bounded pages. Each older page
+SHALL be read from the starting tip and appended in order without duplicate
+commits. A page result SHALL be discarded when its worktree, selected ref,
+starting tip, or append position no longer matches the current list.
+
+#### Scenario: Load older commits
+
+- **WHEN** the user requests older commits from a history with more than 80
+  entries
+- **THEN** the next bounded page appears after the current rows without
+  duplicates
+
+#### Scenario: Ref changes while an older page is loading
+
+- **WHEN** the selected ref changes before an older page returns
+- **THEN** the page from the previous ref is discarded
+
 ### Requirement: Tabbed panel with switchable sections
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.

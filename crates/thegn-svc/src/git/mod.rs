@@ -654,9 +654,40 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
+            ],
+        )?;
+        thegn_core::gitrefs::parse_commits(&out)
+    }
+
+    /// One bounded page of commits reachable from the captured `tip`.
+    /// Pinning the revision keeps later ref movement from shifting page
+    /// boundaries while the caller loads older history.
+    fn log_commits_page(
+        &self,
+        loc: &GitLoc,
+        tip: &str,
+        offset: usize,
+        n: usize,
+    ) -> Result<Vec<Commit>> {
+        let tip = op::revision(tip)?;
+        let offset = offset.to_string();
+        let n = n.min(80).to_string();
+        let out = run(
+            loc,
+            &[
+                "log",
+                "-z",
+                "--no-show-signature",
+                "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
+                "-n",
+                &n,
+                "--skip",
+                &offset,
+                tip,
             ],
         )?;
         thegn_core::gitrefs::parse_commits(&out)
@@ -3846,6 +3877,8 @@ mod tests {
         );
         let loc = GitLoc::for_worktree(dir.path());
 
+        assert_eq!(super::CliGit.log_commits(&loc, 2).unwrap().len(), 2);
+        assert_eq!(super::CliGit.log_commits_page(&loc, "HEAD", 0, 2).unwrap().len(), 2);
         let entries = super::CliGit.reflog(&loc, 10).unwrap();
         let head = super::run(&loc, &["rev-parse", "HEAD"]).unwrap();
         let previous = super::run(&loc, &["rev-parse", "HEAD~1"]).unwrap();
@@ -5870,6 +5903,40 @@ mod tests {
         assert_eq!(commits[0].email, "control@example.test");
         assert!(commits[0].date > 0);
         assert_eq!(commits[1].subject, "first");
+    }
+
+    #[test]
+    fn commit_log_pages_are_bounded_ordered_and_pinned_to_the_starting_tip() {
+        let repo = testutil::TestRepo::new("commit-log-pages");
+        for i in 0..165 {
+            repo.commit_file("history.txt", &format!("{i}\n"), &format!("commit {i}"));
+        }
+        let tip = repo.loc().git_out(&["rev-parse", "HEAD"]).unwrap();
+        let tip = tip.trim();
+        let first = CliGit.log_commits_page(&repo.loc(), tip, 0, 200).unwrap();
+        repo.commit_file("history.txt", "after captured tip\n", "new HEAD");
+        let second = CliGit.log_commits_page(&repo.loc(), tip, 80, 80).unwrap();
+        let third = CliGit.log_commits_page(&repo.loc(), tip, 160, 80).unwrap();
+        assert_eq!(first.len(), 80);
+        assert_eq!(second.len(), 80);
+        assert_eq!(third.len(), 5);
+        assert_ne!(first.last().unwrap().sha, second.first().unwrap().sha);
+        assert_eq!(first[0].sha, tip);
+        let all: Vec<_> = first.iter().chain(&second).chain(&third).collect();
+        assert_eq!(all.len(), 165);
+        assert_eq!(
+            all.iter()
+                .map(|commit| &commit.sha)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            165
+        );
+        let full = CliGit.log_commits_ref(&repo.loc(), tip, 165).unwrap();
+        assert_eq!(
+            all.iter().map(|commit| &commit.sha).collect::<Vec<_>>(),
+            full.iter().map(|commit| &commit.sha).collect::<Vec<_>>()
+        );
+        assert_ne!(CliGit.log_commits(&repo.loc(), 1).unwrap()[0].sha, tip);
     }
 
     #[test]

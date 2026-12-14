@@ -453,6 +453,12 @@ pub struct GitUi {
     pub commit_show_key: Option<CommitDetailKey>,
     /// Selection used solely to reset the cursor-follow detail scroll.
     pub commit_scroll_key: Option<CommitDetailKey>,
+    /// Tip identifying the history currently being paged in the Commits list.
+    pub commit_page_tip: Option<String>,
+    pub commit_page_selection: Option<String>,
+    pub commit_page_loading: bool,
+    /// Whether the current tip's last requested older page was short.
+    pub commit_pages_exhausted: bool,
     /// Acceptance cutoff for arriving git-op results (same idiom as
     /// `hunks_gen`).
     pub op_gen: u64,
@@ -478,6 +484,21 @@ pub struct GitUi {
         String,
         std::result::Result<Vec<crate::panel::CommitRow>, String>,
     )>,
+}
+
+/// A commit page is valid only while both its starting tip and append position
+/// still describe the visible cache.
+pub(crate) fn commit_page_is_current(
+    requested_tip: &str,
+    cache_tip: Option<&str>,
+    requested_selection: &str,
+    current_selection: &str,
+    requested_offset: usize,
+    cache_len: usize,
+) -> bool {
+    cache_tip == Some(requested_tip)
+        && requested_selection == current_selection
+        && requested_offset == cache_len
 }
 
 /// Select the operation for the branch-panel pull shortcut. A missing row is
@@ -1071,6 +1092,8 @@ pub enum GitMsg {
     MoveDown,
     AmendStaged,
     CopyCommits,
+    /// Load the next bounded page of commits from the current history tip.
+    LoadMoreCommits,
     /// Copy the selected commit sha(s) to the system clipboard (OSC 52).
     CopySha,
     /// Copy the selected commit subject(s) to the system clipboard (OSC 52).
@@ -1174,6 +1197,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Commits => vec![
+            k("L", "older commits", GitMsg::LoadMoreCommits),
             k("enter", "diff", GitMsg::Drill),
             k("s", "squash", GitMsg::Squash),
             k("f", "fixup", GitMsg::Fixup),
@@ -1858,6 +1882,7 @@ impl GitMsg {
             GitMsg::CopySha => "copy sha",
             GitMsg::CopySubject => "copy subject",
             GitMsg::CopyCommits => "copy (pick)",
+            GitMsg::LoadMoreCommits => "older commits",
             GitMsg::PasteCommits => "paste (pick)",
             GitMsg::MarkBase => "mark base",
             GitMsg::ToggleDiffMark => "diff mark",
@@ -3131,6 +3156,22 @@ mod tests {
         };
         assert!(!git.accept_blame("old.rs", Ok(Vec::new())));
         assert!(git.blame_rows.is_empty());
+    }
+
+    #[test]
+    fn commit_page_from_old_ref_is_dropped_while_loading() {
+        assert!(!commit_page_is_current(
+            "old-tip", Some("new-tip"), "main", "main", 80, 80
+        ));
+        assert!(!commit_page_is_current(
+            "old-tip", Some("old-tip"), "main", "topic", 80, 80
+        ));
+        assert!(!commit_page_is_current(
+            "old-tip", Some("old-tip"), "main", "main", 80, 81
+        ));
+        assert!(commit_page_is_current(
+            "old-tip", Some("old-tip"), "main", "main", 80, 80
+        ));
     }
 
     #[test]

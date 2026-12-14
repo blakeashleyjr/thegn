@@ -3712,6 +3712,15 @@ enum GitDoc {
         tip: String,
         result: std::result::Result<Vec<crate::panel::CommitRow>, String>,
     },
+    /// A bounded older-commit page, keyed by its starting tip and offset.
+    CommitPage {
+        worktree: std::path::PathBuf,
+        hydration_generation: u64,
+        tip: String,
+        selection: String,
+        offset: usize,
+        result: std::result::Result<Vec<crate::panel::CommitRow>, String>,
+    },
 }
 
 fn apply_rebase_doc(
@@ -3854,6 +3863,101 @@ fn spawn_branch_log_fetch(
             .is_ok()
         {
             let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        }
+    });
+}
+
+const COMMIT_PAGE_SIZE: usize = 80;
+
+fn spawn_commit_page_fetch(
+    generation: u64,
+    hydration_generation: u64,
+    session: &crate::session::Session,
+    tip: String,
+    selection: String,
+    offset: usize,
+    tx: &tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
+    waker: &TerminalWaker,
+) {
+    let wt = active_tab_path(session);
+    let tx = tx.clone();
+    let wk = waker.clone();
+    tokio::task::spawn_blocking(move || {
+        use thegn_svc::git::GitBackend;
+        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
+        let result = thegn_svc::git::CliGit
+            .log_commits_page(&loc, &tip, offset, COMMIT_PAGE_SIZE)
+            .map(|commits| {
+                commits
+                    .into_iter()
+                    .map(|c| crate::panel::CommitRow {
+                        sha: c.sha,
+                        short: c.short,
+                        subject: c.subject,
+                        author: c.author,
+                        date: c.date,
+                        refs: c.refs,
+                        parents: c.parents,
+                    })
+                    .collect()
+            })
+            .and_then(|page| {
+                let checkout = loc
+                    .git_out(&["status", "--porcelain=v2", "--branch"])
+                    .ok()
+                    .and_then(|status| parse_commit_checkout(&status));
+                anyhow::ensure!(
+                    checkout.as_ref().is_some_and(|(head, branch)| {
+                        head == &tip && branch == &selection
+                    }),
+                    "ref changed while loading"
+                );
+                Ok(page)
+            })
+            .map_err(|error| error.to_string());
+        if tx
+            .send((
+                generation,
+                GitDoc::CommitPage {
+                    worktree: wt,
+                    hydration_generation,
+                    tip,
+                    selection,
+                    offset,
+                    result,
+                },
+            ))
+            .is_ok()
+        {
+            let _ = wk.wake();
+        }
+    });
+}
+
+fn parse_commit_checkout(status: &str) -> Option<(String, String)> {
+    let mut head = None;
+    let mut branch = None;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            head = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("# branch.head ") {
+            branch = Some(value.to_string());
+        }
+    }
+    Some((head?, branch?))
+}
+
+fn spawn_commit_cache_write(db_path: std::path::PathBuf, worktree: String, json: String) {
+    tokio::task::spawn_blocking(move || {
+        match thegn_core::db::Db::open_at(&db_path)
+            .and_then(|db| db.put_commit_cache(&worktree, &json))
+        {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(
+                target: "thegn::git",
+                %error,
+                "could not cache older commits"
+            ),
         }
     });
 }
@@ -4122,6 +4226,7 @@ fn spawn_commit_show_fetch(
 /// The read-only wiring `handle_git_msg` / `dispatch_menu_choice` need.
 struct GitWires<'a> {
     session: &'a crate::session::Session,
+    hydration_generation: u64,
     cfg: &'a thegn_core::config::Config,
     op_tx: &'a tokio_mpsc::UnboundedSender<GitOpDone>,
     doc_tx: &'a tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
@@ -4697,6 +4802,36 @@ fn handle_git_msg(
         // ---- navigation -------------------------------------------------
         GitMsg::CursorDown | GitMsg::CursorUp => {
             panel_ui.git.step_view_cursor(msg == GitMsg::CursorDown);
+        }
+        GitMsg::LoadMoreCommits => {
+            if panel_ui.git.focus == GitView::Commits {
+                let tip = model.panel.commits.first().map(|row| row.sha.clone());
+                let selection = model.panel.branch.clone();
+                if panel_ui.git.commit_page_tip.as_ref() != tip.as_ref()
+                    || panel_ui.git.commit_page_selection.as_deref()
+                        != Some(selection.as_str())
+                {
+                    panel_ui.git.commit_page_tip = tip.clone();
+                    panel_ui.git.commit_page_selection = Some(selection.clone());
+                    panel_ui.git.commit_pages_exhausted = false;
+                }
+                if let Some(tip) = tip
+                    && !panel_ui.git.commit_page_loading
+                    && !panel_ui.git.commit_pages_exhausted
+                {
+                    panel_ui.git.commit_page_loading = true;
+                    spawn_commit_page_fetch(
+                        panel_ui.git.op_gen,
+                        wires.hydration_generation,
+                        wires.session,
+                        tip,
+                        selection,
+                        model.panel.commits.len(),
+                        wires.doc_tx,
+                        wires.waker,
+                    );
+                }
+            }
         }
         GitMsg::OpenFile => {
             if let Some((path, ..)) = panel_ui.git.commit_files.get(panel_ui.git.cur.commit_files) {
@@ -10111,6 +10246,7 @@ async fn event_loop<T: Terminal>(
     let mut reminder_cursor =
         crate::hydrate_calendar::ReminderCursor::new(chrono::Utc::now().timestamp_millis());
 
+    let commit_cache_db_path = startup_db.as_ref().and_then(|db| db.file_path());
     drop(startup_db);
     loop_perf.take(); // loop metrics start here; startup has its own waterfall
     let mut active_clock = crate::perf_timing::ActiveClock::default();
@@ -13391,6 +13527,61 @@ async fn event_loop<T: Terminal>(
                     branch_log_inflight = None;
                     panel_ui.git.branch_log = Some((name, tip, result));
                 }
+                GitDoc::CommitPage {
+                    worktree,
+                    hydration_generation,
+                    tip,
+                    selection,
+                    offset,
+                    result,
+                } => {
+                    panel_ui.git.commit_page_loading = false;
+                    let current_worktree = active_tab_path(&session);
+                    let current_tip = model.panel.commits.first().map(|row| row.sha.as_str());
+                    if hydration_generation != hydration_gen
+                        || model_refresh_pending
+                        || switch_refresh_pending
+                        || worktree != current_worktree
+                        || !gitui::commit_page_is_current(
+                            &tip,
+                            current_tip,
+                            &selection,
+                            &model.panel.branch,
+                            offset,
+                            model.panel.commits.len(),
+                        )
+                    {
+                        tracing::debug!(target: "thegn::git", %tip, "dropping stale commit page");
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let mut commits = model.panel.commits.clone();
+                            let mut known: std::collections::HashSet<String> = commits
+                                .iter()
+                                .map(|row| row.sha.clone())
+                                .collect();
+                            let count = page.len();
+                            commits.extend(
+                                page.into_iter().filter(|row| known.insert(row.sha.clone())),
+                            );
+                            let appended = commits.len().saturating_sub(model.panel.commits.len());
+                            panel_ui.git.commit_pages_exhausted =
+                                count < COMMIT_PAGE_SIZE && appended < COMMIT_PAGE_SIZE;
+                            if let Ok(json) = serde_json::to_string(&commits) {
+                                if let Some(db_path) = commit_cache_db_path.clone() {
+                                    let cache_key =
+                                        thegn_core::remote::GitLoc::worktree_cache_key(&worktree);
+                                    spawn_commit_cache_write(db_path, cache_key, json);
+                                }
+                                model.panel.commits = commits;
+                            }
+                        }
+                        Err(error) => {
+                            model.status = format!("could not load older commits: {error}");
+                        }
+                    }
+                }
             }
             dirty = true;
         }
@@ -13692,6 +13883,7 @@ async fn event_loop<T: Terminal>(
                     .acked
                     .extend(model.sidebar_status.acked.iter().cloned());
             }
+            next_model.panel.reconcile_commit_page(&model.panel);
             // A failed hydration is a completion signal, not a replacement
             // model. Keep the last good sidebar/panel and stamp its typed DB
             // availability. In particular, a later generic outage cannot
@@ -20890,6 +21082,7 @@ async fn event_loop<T: Terminal>(
                                             panel_ui.sync_section_cursors();
                                             let wires = GitWires {
                                                 session: &session,
+                                                hydration_generation: hydration_gen,
                                                 cfg: keymap.config(),
                                                 op_tx: &gitop_tx,
                                                 doc_tx: &gitdoc_tx,
@@ -23921,6 +24114,7 @@ async fn event_loop<T: Terminal>(
                             }
                             let wires = GitWires {
                                 session: &session,
+                                hydration_generation: hydration_gen,
                                 cfg: keymap.config(),
                                 op_tx: &gitop_tx,
                                 doc_tx: &gitdoc_tx,
@@ -24006,6 +24200,7 @@ async fn event_loop<T: Terminal>(
                                 let commit_toggles = overlay.commit_toggles();
                                 let wires = GitWires {
                                     session: &session,
+                                    hydration_generation: hydration_gen,
                                     cfg: keymap.config(),
                                     op_tx: &gitop_tx,
                                     doc_tx: &gitdoc_tx,
@@ -25734,6 +25929,7 @@ async fn event_loop<T: Terminal>(
                     }
                     let wires = GitWires {
                         session: &session,
+                        hydration_generation: hydration_gen,
                         cfg: keymap.config(),
                         op_tx: &gitop_tx,
                         doc_tx: &gitdoc_tx,

@@ -1078,6 +1078,26 @@ impl PanelData {
         has_uncovered
     }
 
+    /// Keep pages accepted by the event loop when a hydration captured the
+    /// same checkout before those rows were appended.
+    pub(crate) fn reconcile_commit_page(&mut self, prev: &PanelData) -> bool {
+        let same_checkout = self.branch == prev.branch
+            && self.commits.first().map(|row| &row.sha)
+                == prev.commits.first().map(|row| &row.sha);
+        if !same_checkout || prev.commits.len() <= self.commits.len() {
+            return false;
+        }
+        let mut known: std::collections::HashSet<String> =
+            self.commits.iter().map(|row| row.sha.clone()).collect();
+        self.commits.extend(
+            prev.commits
+                .iter()
+                .filter(|row| known.insert(row.sha.clone()))
+                .cloned(),
+        );
+        true
+    }
+
     /// Recompute `alert_notifications` / `unread_notifications` from the rows
     /// in hand (the hydration path computes them over the full scoped set
     /// before capping the list; after a clear the two agree).
@@ -2007,6 +2027,30 @@ pub fn accordion_key(key: &KeyCode, mods: Modifiers, ui: &PanelUi) -> Option<Pan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hydration_keeps_short_page_appended_after_its_snapshot() {
+        let row = |sha: &str| CommitRow {
+            sha: sha.into(),
+            ..Default::default()
+        };
+        let mut hydrated = PanelData {
+            branch: "main".into(),
+            commits: vec![row("tip"), row("middle")],
+            ..Default::default()
+        };
+        let accepted = PanelData {
+            branch: "main".into(),
+            commits: vec![row("tip"), row("middle"), row("older")],
+            ..Default::default()
+        };
+
+        assert!(hydrated.reconcile_commit_page(&accepted));
+        assert_eq!(
+            hydrated.commits.iter().map(|row| row.sha.as_str()).collect::<Vec<_>>(),
+            ["tip", "middle", "older"]
+        );
+    }
 
     #[test]
     fn section_order_jump_and_cycle() {

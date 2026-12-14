@@ -2965,7 +2965,7 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
             return false;
         }
     };
-    let rows: Vec<crate::panel::CommitRow> = rows
+    let mut rows: Vec<crate::panel::CommitRow> = rows
         .into_iter()
         .map(|c| crate::panel::CommitRow {
             sha: c.sha,
@@ -2977,6 +2977,15 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
             parents: c.parents,
         })
         .collect();
+    if let Ok(Some((json, _))) = db.get_commit_cache(&GitLoc::worktree_cache_key(&cwd))
+        && let Ok(cached) = serde_json::from_str::<Vec<crate::panel::CommitRow>>(&json)
+        && cached.first().map(|row| &row.sha) == rows.first().map(|row| &row.sha)
+        && cached.len() > rows.len()
+    {
+        let mut known: std::collections::HashSet<String> =
+            rows.iter().map(|row| row.sha.clone()).collect();
+        rows.extend(cached.into_iter().filter(|row| known.insert(row.sha.clone())));
+    }
     serde_json::to_string(&rows)
         .ok()
         .and_then(|json| {
