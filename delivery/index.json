@@ -2121,6 +2121,18 @@
       "summary": "THE-397 lane change."
     },
     {
+      "change": "group-harness-worktrees",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3035",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Recognize and group harness-owned worktrees, protect work that needs attention, and add branch-preserving cleanup; sidebar and prune integration remain open."
+    },
+    {
       "change": "harden-git-control-pins",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

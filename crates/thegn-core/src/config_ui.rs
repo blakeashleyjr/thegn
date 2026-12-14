@@ -9,6 +9,29 @@ use crate::config::{config_enum, config_warn};
 use serde::{Deserialize, Serialize};
 
 config_enum! {
+    /// Placement of detected harness-owned worktrees in the sidebar.
+    pub enum HarnessWorktrees: "harness worktrees" {
+        Group = "group", Hide = "hide", Show = "show",
+    } default = Group;
+}
+
+/// Settings for the top-level `[sidebar]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct SidebarConfig {
+    /// Group detected harness worktrees, hide them, or show them inline.
+    pub harness_worktrees: HarnessWorktrees,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            harness_worktrees: HarnessWorktrees::default(),
+        }
+    }
+}
+
+config_enum! {
     /// How workspaces (repos) order in the sidebar. "manual" preserves the
     /// user's persisted order (`workspaces.position`, Ctrl+Alt+↑/↓);
     /// "attention" bubbles the workspace whose worktrees are most urgent to
@@ -376,6 +399,10 @@ pub struct UiConfig {
     /// Whether the "Other" group starts collapsed. Expanding or collapsing it
     /// is remembered per project.
     pub sidebar_other_group_collapsed: bool,
+    /// Additional harness-owned worktree globs. Each entry is `path:<glob>` or
+    /// `branch:<glob>`; Claude Code's `.claude/worktrees/agent-*` path and
+    /// `worktree-agent-*` branch are always recognized.
+    pub sidebar_harness_worktree_patterns: Vec<String>,
     /// Rows a sidebar group shows before a "show more" affordance (default
     /// 7); `0` = no limit.
     pub sidebar_group_row_limit: usize,
@@ -435,6 +462,7 @@ impl Default for UiConfig {
             sidebar_external_worktrees: ExternalWorktrees::default(),
             sidebar_other_group_label: "Other".to_string(),
             sidebar_other_group_collapsed: true,
+            sidebar_harness_worktree_patterns: Vec::new(),
             sidebar_group_row_limit: 7,
             sidebar_group_row_limits: std::collections::BTreeMap::new(),
             sidebar_batch_group_min: 2,
@@ -822,6 +850,7 @@ mod tests {
         assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Group);
         assert_eq!(cfg.sidebar_other_group_label, "Other");
         assert!(cfg.sidebar_other_group_collapsed);
+        assert!(cfg.sidebar_harness_worktree_patterns.is_empty());
         assert_eq!(cfg.sidebar_group_row_limit, 7);
         assert!(cfg.sidebar_group_row_limits.is_empty());
         // Defaults survive an empty table.
@@ -846,6 +875,7 @@ mod tests {
 sidebar_external_worktrees = "hide"
 sidebar_other_group_label = "Elsewhere"
 sidebar_other_group_collapsed = false
+sidebar_harness_worktree_patterns = ["path:**/.codex/lanes/worker-*", "branch:agent/pi-*"]
 sidebar_group_row_limit = 0
 
 [sidebar_group_row_limits]
@@ -855,6 +885,7 @@ Other = 5
         let minified = r#"sidebar_external_worktrees="hide"
 sidebar_other_group_label="Elsewhere"
 sidebar_other_group_collapsed=false
+sidebar_harness_worktree_patterns=["path:**/.codex/lanes/worker-*","branch:agent/pi-*"]
 sidebar_group_row_limit=0
 sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
         for src in [pretty, minified] {
@@ -862,6 +893,7 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
             assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Hide);
             assert_eq!(cfg.sidebar_other_group_label, "Elsewhere");
             assert!(!cfg.sidebar_other_group_collapsed);
+            assert_eq!(cfg.sidebar_harness_worktree_patterns.len(), 2);
             assert_eq!(cfg.sidebar_group_row_limit, 0);
             assert_eq!(cfg.sidebar_group_row_limits.get("Other"), Some(&5));
             assert_eq!(cfg.sidebar_group_row_limits.get("agents wip"), Some(&0));
@@ -869,6 +901,22 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
         // Unknown enum value degrades to the default with a warning.
         let cfg: UiConfig = toml::from_str("sidebar_external_worktrees = \"zzz\"").unwrap();
         assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Group);
+    }
+
+    #[test]
+    fn sidebar_harness_worktrees_defaults_and_loads_each_mode() {
+        use crate::config::{Config, HarnessWorktrees};
+
+        assert_eq!(Config::default().sidebar.harness_worktrees, HarnessWorktrees::Group);
+        for (raw, expected) in [
+            ("group", HarnessWorktrees::Group),
+            ("hide", HarnessWorktrees::Hide),
+            ("show", HarnessWorktrees::Show),
+        ] {
+            let source = format!("[sidebar]\nharness_worktrees = {raw:?}\n");
+            let cfg: Config = toml::from_str(&source).unwrap();
+            assert_eq!(cfg.sidebar.harness_worktrees, expected);
+        }
     }
 
     /// An `[ui]` table serialized before `sidebar_batch_group_min` existed keeps
