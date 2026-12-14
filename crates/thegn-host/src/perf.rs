@@ -49,9 +49,26 @@ pub fn init() {
         }
         Err(_) => false,
     } || std::env::var("THEGN_LOG")
-        .map(|s| s.contains("thegn::perf"))
+        .map(|s| log_spec_selects_perf(&s))
         .unwrap_or(false);
     set_enabled(on);
+}
+
+/// True when a `THEGN_LOG` directive list names the `thegn::perf` target (or a
+/// child such as `thegn::perf::rt`) at a level other than `off`. A bare target
+/// with no `=level` enables every level, as in `tracing`'s `EnvFilter`.
+fn log_spec_selects_perf(spec: &str) -> bool {
+    spec.split(',').any(|directive| {
+        let directive = directive.trim();
+        let (target, level) = match directive.split_once('=') {
+            Some((target, level)) => (target.trim(), Some(level.trim())),
+            None => (directive, None),
+        };
+        // Drop an optional `[span{field}]` filter from the target.
+        let target = target.split('[').next().unwrap_or(target).trim();
+        let is_perf = target == "thegn::perf" || target.starts_with("thegn::perf::");
+        is_perf && !level.is_some_and(|level| level.eq_ignore_ascii_case("off"))
+    })
 }
 
 /// The rollup cadence (`THEGN_PERF_INTERVAL_MS`, default 10s). The loop emits
@@ -1373,6 +1390,18 @@ mod tests {
     // Fixed limits matching the production defaults so the cases read clearly.
     const WAKE: f64 = 20.0;
     const PTY: f64 = 200.0;
+
+    #[test]
+    fn thegn_log_enables_perf_only_for_a_live_perf_directive() {
+        assert!(log_spec_selects_perf("info,thegn::perf=info"));
+        assert!(log_spec_selects_perf("thegn::perf"));
+        assert!(log_spec_selects_perf("warn, thegn::perf::rt = debug"));
+        assert!(!log_spec_selects_perf("info,thegn::perf=off"));
+        assert!(!log_spec_selects_perf("info,thegn::perf=OFF"));
+        assert!(!log_spec_selects_perf("info"));
+        assert!(!log_spec_selects_perf("thegn::perfetto=info"));
+        assert!(!log_spec_selects_perf(""));
+    }
 
     #[test]
     fn db_open_top_sites_text_returns_an_owned_string() {

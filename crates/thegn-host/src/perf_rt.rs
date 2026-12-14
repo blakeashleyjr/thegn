@@ -140,11 +140,10 @@ pub(crate) fn on_thread_stop() {
 }
 
 pub(crate) fn on_thread_park() {
-    let enabled = crate::perf::enabled();
-    if enabled {
-        IS_WORKER.with(|is_worker| is_worker.set(true));
-        record_worker_park(true);
-    }
+    // Mark worker identity even while perf is off: a live re-enable must still
+    // attribute this worker's eventual stop correctly if it never parks again.
+    IS_WORKER.with(|is_worker| is_worker.set(true));
+    record_worker_park(crate::perf::enabled());
 }
 
 pub(crate) fn on_thread_unpark() {
@@ -270,7 +269,7 @@ fn rank_thread_deltas(
         let wakes = voluntary
             .saturating_sub(old_voluntary)
             .saturating_add(nonvoluntary.saturating_sub(old_nonvoluntary));
-        let cpu_ticks = match (sample.utime_ticks, old.utime_ticks) {
+        let cpu_ticks = match (sample.cpu_ticks, old.cpu_ticks) {
             (Some(current), Some(previous)) => current.saturating_sub(previous),
             _ => 0,
         };
@@ -350,12 +349,12 @@ mod tests {
         let _counts = take_counts();
     }
 
-    fn sample(tid: u32, comm: &str, voluntary: u64, nonvoluntary: u64, utime: u64) -> ThreadSample {
+    fn sample(tid: u32, comm: &str, voluntary: u64, nonvoluntary: u64, cpu: u64) -> ThreadSample {
         let mut sample = ThreadSample {
             tid,
             voluntary: Some(voluntary),
             nonvoluntary: Some(nonvoluntary),
-            utime_ticks: Some(utime),
+            cpu_ticks: Some(cpu),
             ..ThreadSample::default()
         };
         sample.comm_len = comm.len() as u8;
@@ -445,6 +444,32 @@ mod tests {
         on_thread_unpark();
 
         assert_eq!(take_counts(), Counts::default());
+    }
+
+    #[test]
+    fn worker_parked_while_perf_off_stops_as_a_worker_after_live_enable() {
+        let _guard = TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_counts();
+        crate::perf::set_enabled(false);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (enabled_tx, enabled_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            on_thread_park();
+            parked_tx.send(()).expect("test waits for the park");
+            enabled_rx.recv().expect("test enables perf");
+            on_thread_stop();
+        });
+        parked_rx.recv().expect("worker parked");
+        crate::perf::set_enabled(true);
+        enabled_tx.send(()).expect("worker waits for enable");
+        worker.join().expect("worker thread");
+        crate::perf::set_enabled(false);
+
+        let counts = take_counts();
+        assert_eq!(counts.worker_thread_stops, 1);
+        assert_eq!(counts.blocking_thread_stops, 0);
     }
 
     #[test]

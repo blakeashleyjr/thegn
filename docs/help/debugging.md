@@ -216,8 +216,9 @@ excluded from the input and writer input latency percentiles.
 
 With `THEGN_PERF` enabled, each runtime rollup also writes a thread census to
 `thegn::perf::rt`: a summary reports thread and runtime-thread counts plus wake
-rates, and up to 12 ranked lines show each thread's id, name, wake and CPU
-rates, current syscall, its file-descriptor target, and wait channel. On Linux,
+rates, and up to 12 ranked lines show each thread's id, name, wake rate, CPU
+rate (user plus system time), current syscall, its file-descriptor target, and
+wait channel. On Linux,
 a background thread reads at most 256 entries from `/proc/self/task`; this
 bounded read burst runs once per rollup. Other platforms log an empty census.
 The rollup also carries `git_spawn_top`, the top source-site, thread, and Git

@@ -1153,7 +1153,11 @@ that worktree are refused until a later provision applies parity cleanly;
 interactive panes can still open. Parity capture checks HEAD, tracked diff
 bytes, untracked paths, bytes and archive-relevant file modes, and Git status
 before publishing; a changing worktree is retried once, then reported as a
-failure. Host-parity closure pushes use a per-installation signing key and are
+failure. A worktree with no commits yet carries its staged and untracked files.
+Each parity artifact (commit bundle, tracked patch, untracked-file tar) is
+capped at 512 MiB; a larger one is refused before upload and the warning names
+it, so commit, push, ignore or remove the large files and re-open the worktree.
+Host-parity closure pushes use a per-installation signing key and are
 skipped with a warning rather than sent unsigned when signing is unavailable.
 The iroh call-home reach is available only in builds with the `iroh` feature;
 `thegn doctor` reports whether it is built in.
