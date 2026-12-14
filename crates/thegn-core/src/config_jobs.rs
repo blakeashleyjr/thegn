@@ -1,9 +1,8 @@
 //! `[jobs]` — which configured env runs `thegn job run`.
 //!
-//! The selected runner is an explicit owner choice, never a placement
-//! decision: it names an `[env.<name>]` whose provider is `sprites` or
-//! `vercel`. The same env's token reference, account, project binding and
-//! region are used; nothing here holds a credential.
+//! The selected runner is an explicit owner choice: it names an `[env.<name>]`
+//! with a Sprites or Vercel provider, or an SSH placement. Nothing here holds
+//! a credential.
 
 use std::collections::BTreeMap;
 
@@ -15,8 +14,8 @@ use crate::config::{EnvConfig, EnvProviderKind};
 #[serde(default)]
 pub struct JobsConfig {
     /// The `[env.<name>]` that runs `thegn job run`. Its provider must be
-    /// `sprites` or `vercel`. Empty = no runner selected (`job run` then needs
-    /// `--runner <env>`).
+    /// `sprites` or `vercel`, or an SSH placement with a host. Empty = no runner
+    /// selected (`job run` then needs `--runner <env>`).
     pub runner: String,
     /// Seconds a routed job waits for the runner to admit it before failing
     /// closed (a runner that is transiently unavailable). 0 = do not wait.
@@ -36,8 +35,8 @@ impl Default for JobsConfig {
 pub const DEFAULT_ADMISSION_TIMEOUT_SECS: u64 = 30;
 
 impl JobsConfig {
-    /// Semantic checks: a selected runner must be a configured Sprites or Vercel
-    /// env, so a typo fails at `config validate` and not at the first job.
+    /// Semantic checks: a selected runner must be a configured Sprites, Vercel,
+    /// or SSH env, so a typo fails at `config validate` and not at the first job.
     pub fn validate(&self, prefix: &str, envs: &BTreeMap<String, EnvConfig>) -> Vec<String> {
         let name = self.runner.trim();
         if name.is_empty() {
@@ -46,10 +45,17 @@ impl JobsConfig {
         let key = format!("{prefix}.runner");
         match envs.get(name) {
             None => vec![format!("{key}: no [env.{name}] is configured")],
+            Some(env)
+                if env.placement == crate::config::PlacementMode::Ssh
+                    && (!env.ssh.host.trim().is_empty() || !env.host.trim().is_empty()) =>
+            {
+                Vec::new()
+            }
             Some(env) => match EnvProviderKind::of(&env.provider.provider) {
                 EnvProviderKind::Sprites | EnvProviderKind::Vercel => Vec::new(),
                 _ => vec![format!(
-                    "{key}: [env.{name}] must use provider \"sprites\" or \"vercel\""
+                    "{key}: [env.{name}] must use provider \"sprites\" or \"vercel\", \
+                     or be an SSH placement with a host"
                 )],
             },
         }
@@ -237,12 +243,19 @@ mod tests {
         envs.insert("sp".to_string(), env("sprites"));
         envs.insert("vx".to_string(), env("vercel"));
         envs.insert("fl".to_string(), env("fly"));
+        let mut ssh = EnvConfig {
+            placement: crate::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
+        ssh.ssh.host = "build-host-1".into();
+        envs.insert("builder".to_string(), ssh);
         let jobs = |runner: &str| JobsConfig {
             runner: runner.into(),
             ..JobsConfig::default()
         };
         assert!(jobs("sp").validate("jobs", &envs).is_empty());
         assert!(jobs("vx").validate("jobs", &envs).is_empty());
+        assert!(jobs("builder").validate("jobs", &envs).is_empty());
         let wrong = jobs("fl").validate("jobs", &envs);
         assert_eq!(wrong.len(), 1);
         assert!(wrong[0].contains("jobs.runner"), "{wrong:?}");

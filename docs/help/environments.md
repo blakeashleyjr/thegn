@@ -750,16 +750,19 @@ lists the sandbox. A partial listing proves nothing.
   rather than calling every sandbox unbound), and which env var names, git token and agent logins go
   into the sandbox. Sprites credential forwarding itself is unchanged.
 
-### Build and test jobs on a Sprite
+### Build and test jobs on a Sprite or SSH builder
 
-A project can bind one Sprite as the runner for pinned `cargo build` and
+A project can bind one Sprite or an SSH builder as the runner for pinned `cargo build` and
 `cargo test` jobs. Set `[jobs] runner = "<env name>"` and run
 `thegn job run cargo-test` (both channels; see [[cli]]). Each attempt runs in a
 scrubbed environment with a private home, one dispatch per attempt. A deadline
 kills the remote process group, and secrets stay out of the uploaded snapshot.
 Ctrl-C cancels the attempt. If thegn dies mid-job, the daemon reattaches the
 attempt on its next start and never re-runs a command whose dispatch it cannot
-prove. One project may use one Sprite. For Vercel, see [[vercel-sandbox]].
+prove. One project may use one Sprite. An SSH runner stages the pinned commit
+on the builder and checks `[env.<name>.builder]` RAM, disk and load floors after
+queue admission. It refuses to launch when an enabled measurement is low or
+unavailable. For Vercel, see [[vercel-sandbox]].
 
 ## Interactive remote panes
 

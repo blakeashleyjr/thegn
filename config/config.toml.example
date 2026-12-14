@@ -5057,11 +5057,11 @@ failed_folder = "Needs attention"  # folder for a PR that needs a human ("" ⇒ 
 # ── Selected job runner ─────────────────────────────────────────────────────
 # `thegn job run <cargo-build|cargo-test>` snapshots the current worktree, pins
 # its digest, and runs the recipe on ONE explicitly selected runner: an
-# [env.<name>] whose provider is "sprites" or "vercel". It uses that env's own
-# token reference, region and project binding (sprites: `id` = the bound Sprite
-# name; vercel: `team_id` + `project_id`); there is no placement fallback and
-# no credential ever reaches the recipe. Empty = none selected (pass
-# `--runner <env>`). `config validate` refuses a name that is not such an env.
+# [env.<name>] whose provider is "sprites" or "vercel", or whose placement is
+# "ssh". Provider runners use their env's token reference and project binding;
+# SSH runners use the host-side SSH connection and builder capacity floors.
+# Empty = none selected (pass `--runner <env>`). `config validate` refuses an
+# unsupported runner.
 # [jobs]
 # runner = ""
 # admission_timeout_secs = 30   # a routed job waits this long for the runner to admit it,
