@@ -121,7 +121,9 @@ impl GridSnapshot {
         if row >= self.rows || left >= self.cols || right < left {
             0
         } else {
-            right - left + 1
+            // A damage span can reach past the last column (seen live: right == cols after a
+            // resize); clamp it to the grid so packing and painting never index past a row.
+            right.min(self.cols - 1) - left + 1
         }
     }
 }
@@ -708,10 +710,11 @@ impl PaneEmulator for AlacrittyEmulator {
         self.snap_cursor_shape
             .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         for &(row, left, right) in &out.damaged_rows {
-            if out.damaged_row_width((row, left, right)) == 0 {
+            let width = out.damaged_row_width((row, left, right));
+            if width == 0 {
                 continue;
             }
-            for col in left..=right {
+            for col in left..left + width {
                 use alacritty_terminal::term::cell::Flags;
                 let point = alacritty_terminal::index::Point::new(
                     alacritty_terminal::index::Line(row as i32 - display_offset),
