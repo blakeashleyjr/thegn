@@ -212,9 +212,11 @@ fn battery_eta_smoothing_resets_when_charging_direction_changes() {
     model.absorb_frame(&frame);
 
     assert_eq!(model.ewma.watts(), Some(30.0));
-    assert!(model
-        .eta_hours
-        .is_some_and(|eta| (eta - 14.6 / 30.0).abs() < 0.0001));
+    assert!(
+        model
+            .eta_hours
+            .is_some_and(|eta| (eta - 14.6 / 30.0).abs() < 0.0001)
+    );
 }
 
 #[test]
