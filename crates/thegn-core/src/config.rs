@@ -2029,8 +2029,9 @@ pub struct NamedCommand {
     /// Role-level backend failover policy (`[agents.failover]`).
     #[serde(default)]
     pub failover: AgentFailoverConfig,
-    /// Role launch parameters used when no backend-specific value overrides it.
-    #[serde(default)]
+    /// Internal launch parameters carried after selecting a named backend.
+    /// This is not a config key; effort is configured only on `AgentBackend`.
+    #[serde(skip)]
     pub params: AgentBackendParams,
     /// Optional list of hint overrides for the statusbar when this tool is focused.
     #[serde(default)]

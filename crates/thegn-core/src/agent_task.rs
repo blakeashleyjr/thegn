@@ -833,9 +833,10 @@ impl EffectiveAgent {
     /// The command to launch interactively: the entry's command plus the model
     /// flag when a model is set, plus the command-scoped permission grant.
     pub fn interactive_command(&self) -> Result<String, String> {
-        let cmd = with_effort(
+        let cmd = with_model_effort(
             &with_model(&self.command, &self.harness, self.model.as_deref())?,
             &self.harness,
+            self.model.as_deref(),
             self.params.effort,
         )?;
         Ok(format!("{cmd}{}", self.permission_args()?))
@@ -846,11 +847,16 @@ impl EffectiveAgent {
     /// model flag and the command-scoped permission grant. Substitute with
     /// [`substitute_command`].
     pub fn headless_template(&self) -> Result<String, String> {
-        let cmd = with_effort(&with_model(
-            &headless_command(&self.harness, &self.command),
+        let cmd = with_model_effort(
+            &with_model(
+                &headless_command(&self.harness, &self.command),
+                &self.harness,
+                self.model.as_deref(),
+            )?,
             &self.harness,
             self.model.as_deref(),
-        )?, &self.harness, self.params.effort)?;
+            self.params.effort,
+        )?;
         // The grant is literal text in a template: escape its braces (a JSON
         // object) so substitution renders it verbatim instead of reading a
         // placeholder out of it.
@@ -942,20 +948,31 @@ pub fn with_effort(
     harness: &str,
     effort: Option<crate::config::AgentEffort>,
 ) -> Result<String, String> {
+    with_model_effort(command, harness, None, effort)
+}
+
+/// Append an effort setting after checking compatibility with the selected
+/// harness and model.
+pub fn with_model_effort(
+    command: &str,
+    harness: &str,
+    model: Option<&str>,
+    effort: Option<crate::config::AgentEffort>,
+) -> Result<String, String> {
     let Some(effort) = effort else {
         return Ok(command.to_string());
     };
     let value = effort.as_str();
-    let suffix = match harness {
-        "codex" => format!("-c model_reasoning_effort={}", util::sh_quote(value)),
-        "pi" => format!("--thinking {}", util::sh_quote(value)),
-        _ => {
-            return Err(format!(
-                "harness {harness:?} does not support effort {value:?}"
-            ));
-        }
-    };
-    Ok(format!("{command} {suffix}"))
+    let args = crate::harness::harness(harness)
+        .and_then(|h| h.effort_args(effort, model))
+        .ok_or_else(|| {
+            format!("harness {harness:?} or model {model:?} does not support effort {value:?}")
+        })?;
+    let suffix = args
+        .iter()
+        .map(|arg| format!(" {}", util::sh_quote(arg)))
+        .collect::<String>();
+    Ok(format!("{command}{suffix}"))
 }
 
 /// Render `allow` for `harness` as a shell-quoted command-line suffix (see
@@ -1083,7 +1100,12 @@ pub fn effective_agent_with(
     // Fail here, not at spawn: a model the harness cannot take is a config
     // error the caller should see before a session exists.
     with_model(&eff.command, &eff.harness, eff.model.as_deref())?;
-    with_effort(&eff.command, &eff.harness, eff.params.effort)?;
+    with_model_effort(
+        &eff.command,
+        &eff.harness,
+        eff.model.as_deref(),
+        eff.params.effort,
+    )?;
     if !launch_permissions.is_empty() {
         permission_suffix(&eff.harness, &eff.permissions)?;
     }
@@ -1372,17 +1394,36 @@ mod tests {
     #[test]
     fn effort_uses_native_codex_and_pi_flags_and_refuses_unsupported_values() {
         assert_eq!(
-            with_effort("codex exec", "codex", Some(crate::config::AgentEffort::High))
-                .unwrap(),
+            with_effort(
+                "codex exec",
+                "codex",
+                Some(crate::config::AgentEffort::High)
+            )
+            .unwrap(),
             "codex exec -c model_reasoning_effort=high"
         );
         assert_eq!(
             with_effort("pi -p", "pi", Some(crate::config::AgentEffort::Medium)).unwrap(),
             "pi -p --thinking medium"
         );
-        assert!(with_effort("claude -p", "claude", Some(crate::config::AgentEffort::High))
+        assert!(
+            with_effort(
+                "claude -p",
+                "claude",
+                Some(crate::config::AgentEffort::High)
+            )
             .unwrap_err()
-            .contains("claude"));
+            .contains("claude")
+        );
+        let unsupported = with_model_effort(
+            "pi --model local/model",
+            "pi",
+            Some("local/model"),
+            Some(crate::config::AgentEffort::Xhigh),
+        )
+        .unwrap_err();
+        assert!(unsupported.contains("xhigh"), "{unsupported}");
+        assert!(unsupported.contains("local/model"), "{unsupported}");
     }
 
     #[test]

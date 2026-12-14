@@ -255,6 +255,15 @@ pub trait Harness: Send + Sync {
     fn model_flag(&self) -> Option<&'static str> {
         None
     }
+    /// Native argument tokens for an effort setting supported by this harness
+    /// and selected model. `None` means support cannot be established.
+    fn effort_args(
+        &self,
+        _effort: crate::config::AgentEffort,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        None
+    }
     /// The advertised optional-operation bits.
     fn caps(&self) -> HarnessCaps;
 
@@ -410,6 +419,16 @@ impl Harness for Codex {
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("-m {model}")
+    }
+    fn effort_args(
+        &self,
+        effort: crate::config::AgentEffort,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        Some(vec![
+            "-c".into(),
+            format!("model_reasoning_effort={}", effort.as_str()),
+        ])
     }
     fn caps(&self) -> HarnessCaps {
         HarnessCaps::of(&[
@@ -634,6 +653,19 @@ impl Harness for Pi {
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
+    }
+    fn effort_args(
+        &self,
+        effort: crate::config::AgentEffort,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        // Pi's `xhigh` is opt-in through model metadata. Thegn has no catalog
+        // metadata for the selected Pi model, so refuse it rather than let Pi
+        // clamp the request to a different level.
+        if effort == crate::config::AgentEffort::Xhigh {
+            return None;
+        }
+        Some(vec!["--thinking".into(), effort.as_str().into()])
     }
     fn caps(&self) -> HarnessCaps {
         HarnessCaps::of(&[HarnessCaps::CONTINUE])

@@ -823,9 +823,19 @@ fn command_for_with(
                 "agent `{agent}` takes its task by {{prompt_file}}: launch it headless to hand it a prompt"
             );
         }
-        let cmd =
-            thegn_core::agent_task::with_model(&eff.command, &eff.harness, eff.model.as_deref())
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cmd = thegn_core::agent_task::with_model(
+            &eff.command,
+            &eff.harness,
+            eff.model.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cmd = thegn_core::agent_task::with_model_effort(
+            &cmd,
+            &eff.harness,
+            eff.model.as_deref(),
+            eff.params.effort,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let autonomous = if stage.is_some() {
             eff.autonomous_args()
         } else {
@@ -1440,7 +1450,9 @@ mod tests {
             drawer_cwd: None,
             hints: Vec::new(),
             backends: vec![thegn_core::config::AgentBackend {
-                params: Default::default(),
+                params: thegn_core::config::AgentBackendParams {
+                    effort: Some(thegn_core::config::AgentEffort::High),
+                },
                 headroom: Default::default(),
                 timeout_secs: None,
                 cost_class: Default::default(),
@@ -1466,6 +1478,40 @@ mod tests {
         assert_eq!(
             role.env.get("CODEX_HOME").map(String::as_str),
             Some("/tmp/codex-home")
+        );
+        let interactive = command_for_with(
+            &cfg,
+            "pipeline-coder",
+            "start work",
+            false,
+            None,
+            false,
+            None,
+            &[],
+            false,
+            None,
+        )
+        .expect("fresh interactive command");
+        assert_eq!(
+            interactive.cmd,
+            "codex -m gpt-6-luna -c model_reasoning_effort=high 'start work'"
+        );
+        let headless = command_for_with(
+            &cfg,
+            "pipeline-coder",
+            "start work",
+            true,
+            None,
+            false,
+            None,
+            &[],
+            false,
+            None,
+        )
+        .expect("fresh headless command");
+        assert_eq!(
+            headless.cmd,
+            "codex exec --json 'start work' -m gpt-6-luna -c model_reasoning_effort=high"
         );
     }
 

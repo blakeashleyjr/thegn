@@ -1383,15 +1383,19 @@ command = "claude"
 # Start its drawer pane relative to the scope root (or absolute/~); unset uses the root.
 # drawer_cwd = "."
 
-# A role may offer ordered harness/account/model alternatives. `agent run`
-# selects the first one with known usage headroom; `--backend <name>` pins one.
+# A role may offer ordered harness/account/model alternatives. The backend
+# selector is responsible for headroom and metered eligibility; `--backend
+# <name>` pins one.
 # Credentials stay in each harness home (the account path is only a selector).
 # A backend may also set params.effort, headroom (require | unknown_ok | ignore),
-# timeout_secs, cost_class (subscription | metered), and allow_metered. Metered
-# entries require their own allow_metered = true before they can be selected.
+# timeout_secs, cost_class (subscription | metered), and allow_metered. This
+# lane only records these policies; the selector lane must enforce them before
+# the settings can be treated as launch guarantees.
 # The role's [agents.failover] policy defaults to disabled, with quota,
 # rate_limit, auth_expired, and model_unavailable triggers. `timeout` is opt-in.
 # Stage-level `failover_triggers` replaces this list when set.
+# A workflow step can use the same optional trigger override when step launch
+# configuration is added; an explicit empty list disables failover.
 # [agents.failover]
 # enabled = true
 # triggers = ["quota", "rate_limit", "auth_expired", "model_unavailable"]
@@ -1406,15 +1410,42 @@ command = "claude"
 # harness = "pi"
 # model = "opencode-go/sonnet"
 # headroom = "unknown_ok"   # default for untracked harness usage
-# params = { effort = "high" }
+# timeout_secs = 600
+# cost_class = "subscription"
+# allow_metered = false
 # env = { PI_CODING_AGENT_DIR = "~/.pi" }
 # account = "~/.pi"
+# [agents.backends.params]
+# effort = "high"
 # [[agents.backends]]
 # name = "codex-pro"
 # harness = "codex"
 # model = "gpt-6-luna"
 # env = { CODEX_HOME = "~/.codex-pro" }
 # account = "~/.codex-pro"
+# The same shared NamedCommand schema retains [tools.failover] and
+# [[tools.backends]]; backend effort and metered policy are config-only here.
+# [tools.failover]
+# enabled = false
+# triggers = ["quota", "rate_limit", "auth_expired", "model_unavailable"]
+# max_switches = 1
+# cooldown = "provider_reset"
+# cooldown_secs = 300
+# recover = "after_cooldown"
+# carry_context = false
+# signatures = true
+# [[tools.backends]]
+# name = "codex-work"
+# harness = "codex"
+# model = "gpt-6-luna"
+# headroom = "unknown_ok"
+# timeout_secs = 600
+# cost_class = "subscription"
+# allow_metered = false
+# env = { CODEX_HOME = "~/.codex-work" }
+# account = "~/.codex-work"
+# [tools.backends.params]
+# effort = "high"
 
 [[agents]]
 name = "aider"
@@ -1973,6 +2004,7 @@ command = "git diff"
 # [[pipeline.stages]]
 # name = "review"
 # agent = "reviewer"
+# failover_triggers = ["timeout"]
 # prompt = """
 # Review stage {stage} for issue {issue_number}: correctness, tests, security.
 # Read {parent_artifact}; write your verdict to {artifact} and commit it.

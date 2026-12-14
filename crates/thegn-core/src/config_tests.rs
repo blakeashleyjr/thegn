@@ -40,13 +40,16 @@ fn agent_backends_parse_in_order_without_changing_single_backend_defaults() {
 
 #[test]
 fn backend_params_and_role_failover_default_and_round_trip() {
-    let plain: Config =
-        toml::from_str("[[agents]]\nname='legacy'\ncommand='claude'\n").unwrap();
+    let plain: Config = toml::from_str("[[agents]]\nname='legacy'\ncommand='claude'\n").unwrap();
     let role = &plain.agents[0];
     assert!(role.backends.is_empty());
     assert!(!role.failover.enabled);
     assert_eq!(role.failover.max_switches, 1);
+    assert_eq!(role.failover.cooldown, AgentFailoverCooldown::ProviderReset);
+    assert_eq!(role.failover.cooldown_secs, 300);
     assert_eq!(role.failover.recover, AgentFailoverRecover::AfterCooldown);
+    assert!(!role.failover.carry_context);
+    assert!(role.failover.signatures);
     assert_eq!(
         role.failover.triggers,
         vec![
@@ -56,6 +59,18 @@ fn backend_params_and_role_failover_default_and_round_trip() {
             AgentFailoverTrigger::ModelUnavailable,
         ]
     );
+
+    let pi_legacy: Config = toml::from_str(
+        "[[agents]]\nname='pi-role'\ncommand='pi'\n\
+         [[agents.backends]]\nname='pi-defaults'\nharness='pi'\n",
+    )
+    .unwrap();
+    let pi_backend = &pi_legacy.agents[0].backends[0];
+    assert_eq!(pi_backend.headroom, BackendHeadroomPolicy::UnknownOk);
+    assert!(!pi_backend.allow_metered);
+    assert_eq!(pi_backend.cost_class, BackendCostClass::Subscription);
+    assert_eq!(pi_backend.params.effort, None);
+    assert_eq!(pi_backend.timeout_secs, None);
 
     let configured: Config = toml::from_str(
         "[[agents]]\nname='coder'\ncommand='codex'\n\
@@ -95,16 +110,33 @@ fn backend_and_failover_enum_typos_are_rejected_by_config_validation() {
 
 #[test]
 fn failover_stage_trigger_override_replaces_role_triggers_and_timeout_is_opt_in() {
-    let role = AgentFailoverConfig::default();
+    use crate::config_pipeline::resolve_failover_triggers;
+
+    let mut role = AgentFailoverConfig::default();
+    role.triggers.push(AgentFailoverTrigger::Timeout);
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, None),
+        role.triggers
+    );
+    assert!(resolve_failover_triggers(&role.triggers, Some(&[])).is_empty());
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, Some(&[AgentFailoverTrigger::Timeout])),
+        vec![AgentFailoverTrigger::Timeout]
+    );
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, Some(&[AgentFailoverTrigger::Quota])),
+        vec![AgentFailoverTrigger::Quota]
+    );
+
     let cfg: Config = toml::from_str(
         "[[pipeline.stages]]\nname='slow'\nagent='coder'\nprompt='work'\n\
-         failover_triggers=['timeout']\n",
+         failover_triggers=['quota']\n",
     )
     .unwrap();
     let stage = cfg.pipeline.stages[0].clone();
     assert_eq!(
         stage.effective_failover_triggers(&role),
-        vec![AgentFailoverTrigger::Timeout]
+        vec![AgentFailoverTrigger::Quota]
     );
 
     let mut stage = crate::config_pipeline::PipelineStage::default();

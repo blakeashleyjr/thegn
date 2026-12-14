@@ -229,9 +229,7 @@ impl PipelineStage {
         &self,
         role: &crate::config::AgentFailoverConfig,
     ) -> Vec<crate::config::AgentFailoverTrigger> {
-        self.failover_triggers
-            .clone()
-            .unwrap_or_else(|| role.triggers.clone())
+        resolve_failover_triggers(&role.triggers, self.failover_triggers.as_deref())
     }
 
     /// This stage's parsed requirements, dropping anything unrecognised.
@@ -264,6 +262,15 @@ impl PipelineStage {
             .filter(|t| !t.is_empty())
             .collect()
     }
+}
+
+/// Resolve an optional stage or step trigger override over the role policy.
+/// `Some(&[])` deliberately disables every trigger for that stage or step.
+pub fn resolve_failover_triggers(
+    role_triggers: &[crate::config::AgentFailoverTrigger],
+    trigger_override: Option<&[crate::config::AgentFailoverTrigger]>,
+) -> Vec<crate::config::AgentFailoverTrigger> {
+    trigger_override.unwrap_or(role_triggers).to_vec()
 }
 
 /// One worker at a time — the conservative default for a stage that forgets to
@@ -1041,7 +1048,7 @@ mod tests {
         }
     }
 
-       const TASK_PROMPT: &str = "Complete the configured task.";
+    const TASK_PROMPT: &str = "Complete the configured task.";
 
     #[test]
     fn defaults_are_one_worker_and_an_hour_parked() {
