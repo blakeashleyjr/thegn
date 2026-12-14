@@ -15,7 +15,7 @@
 #![allow(dead_code)] // the full mockup style vocabulary (italic/strike/Rgb/underline) — kept whole even where chrome hasn't adopted a token yet
 
 use finl_unicode::grapheme_clusters::Graphemes;
-use termwiz::cell::{CellAttributes, Intensity, Underline};
+use termwiz::cell::{Cell, CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
 use unicode_width::UnicodeWidthChar;
@@ -203,6 +203,13 @@ pub fn seg(fg: Tok, text: impl Into<String>) -> Seg {
         under: Under::None,
         caret: false,
     }
+}
+
+/// Width termwiz assigns to a sanitized fill character when it paints it as a
+/// grapheme cell.
+pub(crate) fn fill_char_width(ch: char) -> usize {
+    let sanitized = seg(Tok::Slot(S::Text), ch.to_string());
+    Cell::new_grapheme(&sanitized.text, CellAttributes::default(), None).width()
 }
 
 /// The caret for a focused text field — the `▏` bar, plus a claim on the real
@@ -616,7 +623,7 @@ pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Lin
         let fitted: Vec<Seg> = match line {
             Line::Blank => vec![pad(w)],
             Line::Fill { ch, fg } => {
-                let ch_width = UnicodeWidthChar::width(*ch).unwrap_or(0);
+                let ch_width = fill_char_width(*ch);
                 if ch_width == 0 {
                     vec![pad(w)]
                 } else {
@@ -994,6 +1001,29 @@ mod tests {
         assert_eq!(cells[0][4].str(), " ", "odd remainder is padded");
         assert_eq!(cells[0][5].str(), " ", "fill does not overrun its width");
         assert_eq!(cells[0][6].str(), " ", "the following column is untouched");
+    }
+
+    #[test]
+    fn fill_line_emoji_presentation_does_not_overwrite_adjacent_cell() {
+        let mut s = Surface::new(4, 1);
+        draw_line(
+            &mut s,
+            1,
+            0,
+            1,
+            &Line::segs(vec![seg(Tok::Slot(S::Text), "x")]),
+            PAD,
+        );
+        let line = Line::Fill {
+            ch: '\u{1F1E6}',
+            fg: Tok::Slot(S::Ghost3),
+        };
+
+        draw_line(&mut s, 0, 0, 1, &line, PAD);
+
+        let cells = s.screen_cells();
+        assert_eq!(cells[0][0].str(), " ", "the two-cell fill cannot fit");
+        assert_eq!(cells[0][1].str(), "x", "the adjacent column survives");
     }
 
     #[test]
