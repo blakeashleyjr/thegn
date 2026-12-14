@@ -18,12 +18,13 @@ pub const PLAN_PROVIDER_ID: &str = "openai_chatgpt_plan";
 
 /// The environment variable the provider's `env_key` reads.
 pub const ACCESS_TOKEN_ENV: &str = "ACCESS_TOKEN";
+/// The only supported Responses API destination for plan tokens.
+pub const PLAN_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Settings for the box-side app-server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanProviderConfig {
-    /// The Responses endpoint the plan-usage program issues for the app.
-    /// Deliberately has no default: it comes from the app's registration.
+    /// OpenAI's Responses API endpoint for plan usage.
     pub base_url: String,
     /// Display name for the provider entry.
     pub name: String,
@@ -32,8 +33,8 @@ pub struct PlanProviderConfig {
 /// Why a box config could not be rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchConfigError {
-    /// `base_url` is not an `https://` URL.
-    BaseUrlNotHttps,
+    /// `base_url` is not the fixed OpenAI Responses endpoint.
+    UnsupportedBaseUrl,
     /// A value contains a character that would break out of a TOML string.
     UnsafeValue(&'static str),
 }
@@ -41,7 +42,9 @@ pub enum LaunchConfigError {
 impl std::fmt::Display for LaunchConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BaseUrlNotHttps => f.write_str("plan provider base_url must be https"),
+            Self::UnsupportedBaseUrl => {
+                f.write_str("plan provider base_url must be https://api.openai.com/v1")
+            }
             Self::UnsafeValue(field) => write!(f, "plan provider {field} has unsafe characters"),
         }
     }
@@ -63,8 +66,8 @@ fn toml_safe(value: &str, field: &'static str) -> Result<(), LaunchConfigError> 
 /// The `config.toml` the box's Codex home carries. Responses wire API only:
 /// the plan-usage program serves no Chat Completions endpoint.
 pub fn box_config_toml(config: &PlanProviderConfig) -> Result<String, LaunchConfigError> {
-    if !config.base_url.starts_with("https://") {
-        return Err(LaunchConfigError::BaseUrlNotHttps);
+    if config.base_url != PLAN_BASE_URL {
+        return Err(LaunchConfigError::UnsupportedBaseUrl);
     }
     toml_safe(&config.base_url, "base_url")?;
     toml_safe(&config.name, "name")?;
@@ -75,7 +78,9 @@ pub fn box_config_toml(config: &PlanProviderConfig) -> Result<String, LaunchConf
          name = \"{name}\"\n\
          base_url = \"{base_url}\"\n\
          env_key = \"{ACCESS_TOKEN_ENV}\"\n\
-         wire_api = \"responses\"\n",
+         wire_api = \"responses\"\n\
+         requires_openai_auth = false\n\
+         supports_websockets = false\n",
         name = config.name,
         base_url = config.base_url,
     ))

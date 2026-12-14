@@ -192,11 +192,36 @@ async fn send_steers_the_active_turn_and_starts_a_new_turn_after_interrupt() {
         Err(ProviderError::Refused(_))
     ));
     let result = p.collect(&worker).await.unwrap();
-    assert_eq!(
-        result.artifacts[0].uri,
-        format!("codex-app-server://thread/{}", worker.0)
+    assert_eq!(result.artifacts[0].media_type, "application/json");
+    assert!(
+        result.artifacts[0]
+            .uri
+            .starts_with("data:application/json,")
     );
+    assert!(result.artifacts[0].uri.contains("done"));
     assert!(result.bundle.is_none());
+}
+
+#[tokio::test]
+async fn rejected_steer_does_not_start_a_turn_after_the_worker_finishes() {
+    let server = FakeAppServer::default();
+    let p = Arc::new(provider(&server));
+    let worker = p.spawn(&request("wk-1")).await.unwrap();
+    let (release, started) = server.defer_next_steer();
+    let sending = {
+        let p = p.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move { p.send(&worker, "during turn").await })
+    };
+    started.await.unwrap();
+    server.lock().end_turn(&worker.0, "completed", None);
+    p.pump().await;
+    release.send(()).unwrap();
+    assert!(matches!(
+        sending.await.unwrap(),
+        Err(ProviderError::Refused(_))
+    ));
+    assert_eq!(server.lock().threads[&worker.0].turns.len(), 1);
 }
 
 #[tokio::test]
@@ -217,22 +242,16 @@ async fn approvals_round_trip_accept_and_decline() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        requested,
-        [
-            (
-                "7".to_string(),
-                "run `cargo test` (needs network)".to_string()
-            ),
-            (
-                "s-2".to_string(),
-                "run `cargo test` (needs network)".to_string()
-            ),
-        ]
-    );
+    assert_eq!(requested.len(), 2);
+    assert!(requested[0].0.ends_with(":7"));
+    assert!(requested[1].0.ends_with(":s-2"));
+    assert_eq!(requested[0].1, "run `cargo test` (needs network)");
+    assert_eq!(requested[1].1, "run `cargo test` (needs network)");
 
-    p.approve(&worker, "7", true).await.unwrap();
-    p.approve(&worker, "s-2", false).await.unwrap();
+    let numeric_request = requested[0].0.clone();
+    let string_request = requested[1].0.clone();
+    p.approve(&worker, &numeric_request, true).await.unwrap();
+    p.approve(&worker, &string_request, false).await.unwrap();
     {
         let s = server.lock();
         let reply = |id: &str| s.server_requests[id].1.clone().expect("answered");
@@ -254,14 +273,26 @@ async fn approvals_round_trip_accept_and_decline() {
         .count();
     assert_eq!(resolved, 2);
     assert!(matches!(
-        p.approve(&worker, "7", true).await,
+        p.approve(&worker, &numeric_request, true).await,
         Err(ProviderError::NotFound)
     ));
     let other = p.spawn(&request("wk-2")).await.unwrap();
     server.lock().request_approval(&worker.0, json!(9));
+    let other_request = p
+        .events(&worker, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event.kind {
+            EventKind::ApprovalRequested { request_id, .. } if request_id.ends_with(":9") => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .unwrap();
     assert!(
         matches!(
-            p.approve(&other, "9", true).await,
+            p.approve(&other, &other_request, true).await,
             Err(ProviderError::NotFound)
         ),
         "an approval is answered only through its own worker"
@@ -429,6 +460,16 @@ async fn token_renewal_reconnects_and_resumes_live_threads() {
     server.lock().request_approval(&live.0, json!(5));
     p.status(&live).await.unwrap();
     p.status(&done).await.unwrap();
+    let old_approval = p
+        .events(&live, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event.kind {
+            EventKind::ApprovalRequested { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
 
     // The old process dies with its pending request; a new one starts with
     // the renewed token.
@@ -448,12 +489,218 @@ async fn token_renewal_reconnects_and_resumes_live_threads() {
     assert!(
         events.iter().any(|e| matches!(
             &e.kind,
-            EventKind::ApprovalResolved { request_id } if request_id == "5"
+        EventKind::ApprovalResolved { request_id } if request_id == &old_approval
         )),
         "the dead process's approval is closed in the log"
     );
     p.send(&live, "continue").await.unwrap();
     assert_eq!(server.lock().threads[&live.0].steers, ["continue"]);
+    assert!(matches!(
+        p.approve(&live, &old_approval, true).await,
+        Err(ProviderError::NotFound)
+    ));
+    server.lock().request_approval(&live.0, json!(5));
+    let renewed_events = p.events(&live, None).await.unwrap();
+    let new_approval = renewed_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ApprovalRequested { request_id, .. } if request_id.ends_with(":5") => {
+                Some(request_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(new_approval, old_approval);
+    p.approve(&live, &new_approval, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_spawn_acknowledgments_do_not_adopt_empty_tagged_threads() {
+    let server = FakeAppServer::default();
+    let p = provider(&server);
+    server.lose_next_thread_start_ack();
+    assert!(matches!(
+        p.spawn(&request("wk-start-lost")).await,
+        Err(ProviderError::Transient(_))
+    ));
+    assert!(p.inventory().await.unwrap().entries.is_empty());
+    assert!(
+        server
+            .lock()
+            .threads
+            .values()
+            .all(|thread| thread.name.is_none())
+    );
+
+    server.lose_next_name_set_ack();
+    let worker = p.spawn(&request("wk-name-lost")).await.unwrap();
+    let s = server.lock();
+    let thread = &s.threads[&worker.0];
+    assert_eq!(thread.name.as_deref(), Some("thegn-worker:wk-name-lost"));
+    assert_eq!(
+        thread.turns.len(),
+        1,
+        "verified tagging is followed by the first turn"
+    );
+}
+
+#[tokio::test]
+async fn live_agent_message_deltas_are_visible_before_turn_completion() {
+    let server = FakeAppServer::default();
+    let p = provider(&server);
+    let worker = p.spawn(&request("wk-1")).await.unwrap();
+    server
+        .lock()
+        .agent_delta(&worker.0, "msg-1", "partial reply");
+    let events = p.events(&worker, None).await.unwrap();
+    assert!(outputs(&events).iter().any(|text| text == "partial reply"));
+    assert_eq!(
+        server.lock().threads[&worker.0].turns[0].status,
+        "inProgress"
+    );
+}
+
+#[tokio::test]
+async fn collect_after_reconnect_returns_readable_transcript_and_truncation_status() {
+    let server = FakeAppServer::default();
+    let p = provider(&server);
+    let worker = p.spawn(&request("wk-1")).await.unwrap();
+    server.lock().end_turn(&worker.0, "completed", None);
+    p.reconnect(Arc::new(FakeTransport::new(server.clone())))
+        .await
+        .unwrap();
+    let artifact = p.collect(&worker).await.unwrap().artifacts.remove(0);
+    assert_eq!(artifact.media_type, "application/json");
+    assert!(artifact.uri.starts_with("data:application/json,"));
+    assert!(artifact.uri.contains("done"));
+    assert!(artifact.uri.contains("truncated%22%3Afalse"));
+
+    let another = p.spawn(&request("wk-2")).await.unwrap();
+    server.lock().end_turn(&another.0, "completed", None);
+    server.repeat_item_cursor();
+    let truncated = p.collect(&another).await.unwrap().artifacts.remove(0);
+    assert!(truncated.uri.contains("truncated%22%3Atrue"));
+}
+
+#[tokio::test]
+async fn missing_rollout_is_not_found_for_cancel_and_polling() {
+    let server = FakeAppServer::default();
+    let ledger = WorkerLedger::in_memory().unwrap();
+    let first = Arc::new(provider(&server));
+    let runtime = WorkerRuntime::new(ledger.clone(), first.clone());
+    let id = runtime
+        .spawn("build-host-1", spec("go"), "wt/one", "0123abc", "THE-2899")
+        .await
+        .unwrap();
+    let reference = ProviderRef(
+        ledger
+            .get(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .provider_ref
+            .unwrap(),
+    );
+    server.lock().threads.remove(&reference.0);
+
+    let fresh = Arc::new(provider(&server));
+    assert!(matches!(
+        fresh.cancel(&reference).await,
+        Err(ProviderError::NotFound)
+    ));
+    let recovering = WorkerRuntime::new(ledger.clone(), fresh);
+    recovering.poll_once(&id).await.unwrap();
+    assert_eq!(
+        ledger.get(&id).await.unwrap().unwrap().state,
+        WorkerState::Failed
+    );
+}
+
+#[tokio::test]
+async fn renewal_keeps_the_new_connection_when_one_thread_cannot_resume() {
+    let server = FakeAppServer::default();
+    let p = provider(&server);
+    let lost = p.spawn(&request("wk-1")).await.unwrap();
+    let live = p.spawn(&request("wk-2")).await.unwrap();
+    server.fail_resume(&lost.0);
+
+    let result = p
+        .reconnect(Arc::new(FakeTransport::new(server.clone())))
+        .await;
+    assert!(matches!(result, Err(ProviderError::NotFound)));
+    assert_eq!(
+        server
+            .lock()
+            .calls
+            .iter()
+            .filter(|call| *call == "thread/resume")
+            .count(),
+        2,
+        "a failed resume does not prevent later threads from resuming"
+    );
+    assert!(matches!(
+        p.status(&lost).await,
+        Err(ProviderError::NotFound)
+    ));
+    assert_eq!(p.status(&live).await.unwrap().state, WorkerState::Running);
+}
+
+#[tokio::test]
+async fn failed_reconnect_handshake_keeps_the_previous_connection() {
+    let old_server = FakeAppServer::default();
+    let p = provider(&old_server);
+    let worker = p.spawn(&request("wk-1")).await.unwrap();
+    let rejected = FakeAppServer::default();
+    rejected.fail_next_initialize();
+
+    assert!(matches!(
+        p.reconnect(Arc::new(FakeTransport::new(rejected))).await,
+        Err(ProviderError::Refused(_))
+    ));
+    p.send(&worker, "still connected").await.unwrap();
+    assert_eq!(
+        old_server.lock().threads[&worker.0].steers,
+        ["still connected"]
+    );
+}
+
+#[tokio::test]
+async fn approval_identity_is_scoped_to_the_connection_generation() {
+    let server = FakeAppServer::default();
+    let p = provider(&server);
+    let worker = p.spawn(&request("wk-1")).await.unwrap();
+    server.lock().request_approval(&worker.0, json!(0));
+    let original = p
+        .events(&worker, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event.kind {
+            EventKind::ApprovalRequested { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    p.reconnect(Arc::new(FakeTransport::new(server.clone())))
+        .await
+        .unwrap();
+    server.lock().request_approval(&worker.0, json!(0));
+    let renewed = p
+        .events(&worker, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event.kind {
+            EventKind::ApprovalRequested { request_id, .. } if request_id != original => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        p.approve(&worker, &original, true).await,
+        Err(ProviderError::NotFound)
+    ));
+    p.approve(&worker, &renewed, true).await.unwrap();
 }
 
 #[tokio::test]
@@ -482,11 +729,9 @@ async fn runtime_drives_a_worker_end_to_end() {
     subject.script_approval(&reference, "r-1");
     rt.poll_once(&id).await.unwrap();
     let open = rt.ledger().open_approvals(&id).await.unwrap();
-    assert_eq!(
-        open.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-        ["r-1"]
-    );
-    rt.approve(&id, "r-1", true).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].0.ends_with(":r-1"));
+    rt.approve(&id, &open[0].0, true).await.unwrap();
     subject.finish(&reference);
     rt.poll_once(&id).await.unwrap();
     let row = rt.ledger().get(&id).await.unwrap().unwrap();
@@ -521,13 +766,16 @@ async fn json_line_transport_speaks_to_an_app_server_over_bytes() {
     // and the reader has queued every line before that call's response.
     p.inventory().await.unwrap();
     let events = p.events(&worker, None).await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(&e.kind, EventKind::ApprovalRequested { request_id, .. } if request_id == "21")),
-        "{events:?}"
-    );
-    p.approve(&worker, "21", true).await.unwrap();
+    let approval_id = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ApprovalRequested { request_id, .. } if request_id.ends_with(":21") => {
+                Some(request_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    p.approve(&worker, &approval_id, true).await.unwrap();
     // Lines are handled in order, so the reply landed before this call.
     p.inventory().await.unwrap();
     assert_eq!(
@@ -545,9 +793,56 @@ async fn json_line_transport_speaks_to_an_app_server_over_bytes() {
     let closed = transport.call("thread/list", json!({})).await;
     assert!(matches!(closed, Err(RpcError::Transport(_))), "{closed:?}");
     assert!(matches!(
-        p.status(&ProviderRef("thr-x".into())).await,
+        p.status(&worker).await,
         Err(ProviderError::Transient(_))
     ));
+}
+
+#[tokio::test]
+async fn json_line_write_deadline_and_cancellation_retire_partial_frames() {
+    let (client, _peer) = tokio::io::duplex(1);
+    let (read, write) = tokio::io::split(client);
+    let transport = Arc::new(JsonLineTransport::new(
+        read,
+        write,
+        Duration::from_millis(20),
+    ));
+    let error = transport
+        .call("test/large", json!({ "payload": "x".repeat(64 * 1024) }))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::Transport(_)));
+    assert!(
+        !transport.is_healthy(),
+        "a timed out partial frame retires the connection"
+    );
+
+    let (client, mut peer) = tokio::io::duplex(1);
+    let (read, write) = tokio::io::split(client);
+    let transport = Arc::new(JsonLineTransport::new(read, write, Duration::from_secs(5)));
+    let (written, first_byte) = tokio::sync::oneshot::channel();
+    let reader = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0];
+        peer.read_exact(&mut byte).await.unwrap();
+        written.send(()).unwrap();
+    });
+    let call = {
+        let transport = transport.clone();
+        tokio::spawn(async move {
+            transport
+                .call("test/large", json!({ "payload": "x".repeat(64 * 1024) }))
+                .await
+        })
+    };
+    first_byte.await.unwrap();
+    call.abort();
+    assert!(call.await.is_err_and(|error| error.is_cancelled()));
+    reader.abort();
+    assert!(
+        !transport.is_healthy(),
+        "cancellation during a partial frame retires the connection"
+    );
 }
 
 #[test]
@@ -588,7 +883,7 @@ fn server_lines_decode_responses_notifications_and_requests() {
 #[test]
 fn box_config_names_the_plan_provider_and_reads_the_token_from_env() {
     let config = PlanProviderConfig {
-        base_url: "https://plan.example.test/v1".into(),
+        base_url: launch::PLAN_BASE_URL.into(),
         name: "ChatGPT plan".into(),
     };
     let toml = launch::box_config_toml(&config).unwrap();
@@ -598,9 +893,11 @@ fn box_config_names_the_plan_provider_and_reads_the_token_from_env() {
          \n\
          [model_providers.openai_chatgpt_plan]\n\
          name = \"ChatGPT plan\"\n\
-         base_url = \"https://plan.example.test/v1\"\n\
+         base_url = \"https://api.openai.com/v1\"\n\
          env_key = \"ACCESS_TOKEN\"\n\
-         wire_api = \"responses\"\n"
+         wire_api = \"responses\"\n\
+         requires_openai_auth = false\n\
+         supports_websockets = false\n"
     );
     let http = PlanProviderConfig {
         base_url: "http://plan.example.test".into(),
@@ -608,7 +905,15 @@ fn box_config_names_the_plan_provider_and_reads_the_token_from_env() {
     };
     assert_eq!(
         launch::box_config_toml(&http),
-        Err(LaunchConfigError::BaseUrlNotHttps)
+        Err(LaunchConfigError::UnsupportedBaseUrl)
+    );
+    let alternate = PlanProviderConfig {
+        base_url: "https://plan.example.test/v1".into(),
+        ..config.clone()
+    };
+    assert_eq!(
+        launch::box_config_toml(&alternate),
+        Err(LaunchConfigError::UnsupportedBaseUrl)
     );
     let injected = PlanProviderConfig {
         name: "x\"\nenv_key = \"OTHER".into(),

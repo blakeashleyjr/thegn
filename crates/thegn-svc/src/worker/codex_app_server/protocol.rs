@@ -207,7 +207,10 @@ pub fn classify(error: RpcError) -> ProviderError {
                     .and_then(Value::as_u64)
                     .map_or(PLAN_LIMIT_BACKOFF, Duration::from_secs);
                 ProviderError::RateLimited { retry_after }
-            } else if lower.contains("not found") || lower.contains("no such thread") {
+            } else if lower.contains("not found")
+                || lower.contains("no such thread")
+                || lower.contains("no rollout found for thread id")
+            {
                 ProviderError::NotFound
             } else if code == 401 || lower.contains("unauthorized") {
                 ProviderError::Refused(

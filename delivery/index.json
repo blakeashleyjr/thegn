@@ -197,7 +197,7 @@
           "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Interactive codex-app-server worker provider over the app-server JSON-RPC, billed to the ChatGPT plan, with the box config and token-renewal design. Eligibility and registration, the OAuth client, box launchers and the live proof remain open."
+      "summary": "Hermetic codex-app-server adapter and fixed plan-provider config are implemented, but normal runtime routing remains unavailable. Owner registration and eligibility evidence, SIWC credential storage and refresh, express background consent, an exclusively user-controlled box launcher with recovery, normal runtime integration, and the owner's live Sprites proof remain open; THE-2899 stays active."
     },
     {
       "change": "add-command-authority",

@@ -4,7 +4,7 @@
 //! text) or on a byte stream via [`serve_lines`], which drives the real
 //! [`JsonLineTransport`](super::transport::JsonLineTransport).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
@@ -58,6 +58,13 @@ pub struct Server {
     pub list_partial: bool,
     /// The next `turn/start` fails as the plan-limit 429.
     pub plan_limit_next_turn: bool,
+    pub fail_thread_start_ack: bool,
+    pub fail_name_set_ack: bool,
+    pub fail_initialize: bool,
+    pub fail_resume_threads: HashSet<String>,
+    pub repeat_item_cursor: bool,
+    pub deferred_steer: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub steer_started: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Server {
@@ -174,6 +181,13 @@ impl Server {
         }));
     }
 
+    pub fn agent_delta(&mut self, thread: &str, item_id: &str, delta: &str) {
+        self.notify(
+            "item/agentMessage/delta",
+            json!({ "threadId": thread, "itemId": item_id, "delta": delta }),
+        );
+    }
+
     pub fn handle(&mut self, message: &Value) -> Answer {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             // A client reply to one of our requests.
@@ -196,7 +210,13 @@ impl Server {
             .map(str::to_string);
         let missing = |id: &str| Answer::Error(-32600, format!("thread not found: {id}"), None);
         match method {
-            "initialize" => Answer::Result(json!({ "userAgent": "fake/0.177.4" })),
+            "initialize" => {
+                if std::mem::take(&mut self.fail_initialize) {
+                    Answer::Error(-32603, "initialize failed".into(), None)
+                } else {
+                    Answer::Result(json!({ "userAgent": "fake/0.177.4" }))
+                }
+            }
             "initialized" => {
                 self.initialized = true;
                 Answer::None
@@ -211,6 +231,9 @@ impl Server {
                 self.threads.insert(id.clone(), FakeThread::default());
                 let thread = Self::thread_json(&id, &self.threads[&id]);
                 self.notify("thread/started", json!({ "thread": thread }));
+                if std::mem::take(&mut self.fail_thread_start_ack) {
+                    return Answer::Drop;
+                }
                 Answer::Result(json!({
                     "thread": thread, "model": "gpt-test", "modelProvider": "openai_chatgpt_plan",
                     "cwd": "/work", "approvalPolicy": "on-request", "approvalsReviewer": "user",
@@ -226,6 +249,9 @@ impl Server {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                if std::mem::take(&mut self.fail_name_set_ack) {
+                    return Answer::Drop;
+                }
                 Answer::Result(json!({}))
             }
             "turn/start" => {
@@ -298,6 +324,13 @@ impl Server {
             }
             "thread/resume" => {
                 let id = thread_id.unwrap_or_default();
+                if self.fail_resume_threads.contains(&id) {
+                    return Answer::Error(
+                        -32600,
+                        format!("no rollout found for thread id {id}"),
+                        None,
+                    );
+                }
                 match self.threads.get(&id) {
                     Some(thread) => Answer::Result(json!({
                         "thread": Self::thread_json(&id, thread), "model": "gpt-test",
@@ -305,7 +338,9 @@ impl Server {
                         "approvalPolicy": "on-request", "approvalsReviewer": "user",
                         "sandbox": { "type": "workspaceWrite" },
                     })),
-                    None => missing(&id),
+                    None => {
+                        Answer::Error(-32600, format!("no rollout found for thread id {id}"), None)
+                    }
                 }
             }
             "thread/items/list" => {
@@ -315,7 +350,11 @@ impl Server {
                         "data": thread.items.iter().map(|(turn, item)| json!({
                             "turnId": turn, "item": item, "completedAtMs": 1,
                         })).collect::<Vec<_>>(),
-                        "nextCursor": null,
+                        "nextCursor": if self.repeat_item_cursor {
+                            json!("next")
+                        } else {
+                            Value::Null
+                        },
                     })),
                     None => missing(&id),
                 }
@@ -375,9 +414,43 @@ impl FakeAppServer {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The next create is lost after (`created`) or before it lands.
+    /// Lose a launch response before thread creation (`false`) or after the
+    /// thread is tagged and its first turn has started (`true`).
     pub fn lose_next_create(&self, created: bool) {
         self.lock().lose_next = Some(created);
+    }
+
+    pub fn lose_next_thread_start_ack(&self) {
+        self.lock().fail_thread_start_ack = true;
+    }
+
+    pub fn lose_next_name_set_ack(&self) {
+        self.lock().fail_name_set_ack = true;
+    }
+
+    pub fn fail_resume(&self, thread: &str) {
+        self.lock().fail_resume_threads.insert(thread.to_string());
+    }
+
+    pub fn fail_next_initialize(&self) {
+        self.lock().fail_initialize = true;
+    }
+
+    pub fn repeat_item_cursor(&self) {
+        self.lock().repeat_item_cursor = true;
+    }
+
+    pub fn defer_next_steer(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        self.lock().deferred_steer = Some(wait);
+        self.lock().steer_started = Some(started);
+        (release, started_rx)
     }
 
     /// Drop every queued server message (the process died).
@@ -408,6 +481,21 @@ impl FakeTransport {
 impl Transport for FakeTransport {
     fn call<'a>(&'a self, method: &'a str, params: Value) -> RFuture<'a, Value> {
         Box::pin(async move {
+            if method == "turn/steer" {
+                let (wait, started) = {
+                    let mut server = self.server.lock();
+                    (server.deferred_steer.take(), server.steer_started.take())
+                };
+                if let Some(started) = started {
+                    started
+                        .send(())
+                        .map_err(|()| RpcError::Transport("steer gate receiver closed".into()))?;
+                }
+                if let Some(wait) = wait {
+                    wait.await
+                        .map_err(|_| RpcError::Transport("steer gate sender closed".into()))?;
+                }
+            }
             let line = super::transport::request_line(&json!(1), method, &params);
             match self.exchange(line) {
                 Answer::Result(value) => Ok(value),

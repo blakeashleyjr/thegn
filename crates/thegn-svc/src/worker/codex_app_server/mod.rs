@@ -18,8 +18,8 @@
 //! terminal); follow-up work is a new worker.
 //!
 //! Event ids are derived from app-server ids (`item:<id>`, `turn:<id>:<phase>`,
-//! `approval:<request id>`), so a reconnect that replays history produces the
-//! same ids and the event log dedupes it.
+//! `approval:<connection generation>:<request id>`). Replay dedupes stable
+//! history ids while a renewed process cannot reuse an old approval identity.
 //!
 //! The billing class is `Included`: the model is paid by the plan. The box
 //! itself is metered compute and is accounted by its substrate.
@@ -34,7 +34,9 @@ mod fake;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use thegn_core::worker::{BillingClass, ResultArtifact, WorkerCaps, WorkerSpec, WorkerState};
@@ -57,6 +59,34 @@ const MAX_LIST_PAGES: usize = 20;
 const LIST_PAGE: u64 = 100;
 /// Pages of `thread/items/list` read when rebuilding a transcript.
 const MAX_ITEM_PAGES: usize = 50;
+static CONNECTION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn new_connection_generation() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}:{now}:{}",
+        std::process::id(),
+        CONNECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn uri_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[(byte >> 4) as usize]));
+            encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+        }
+    }
+    encoded
+}
 
 /// Every capability this provider implements. Not claimed: bundle input,
 /// branch output and egress control, which belong to the box substrate.
@@ -103,6 +133,7 @@ struct Track {
     active_turn: Option<String>,
     log: Vec<ProviderEvent>,
     seen: HashSet<String>,
+    delta_counts: HashMap<String, usize>,
 }
 
 impl Track {
@@ -112,6 +143,7 @@ impl Track {
             active_turn: None,
             log: Vec::new(),
             seen: HashSet::new(),
+            delta_counts: HashMap::new(),
         }
     }
 
@@ -145,22 +177,34 @@ impl Track {
 struct Approval {
     thread: String,
     rpc_id: Value,
+    generation: String,
 }
 
 #[derive(Default)]
 struct State {
     threads: HashMap<String, Track>,
     approvals: HashMap<String, Approval>,
+    unavailable: HashMap<String, ProviderError>,
     #[cfg(test)]
     replay_all: bool,
 }
 
 /// The provider over one app-server connection.
 pub struct CodexAppServerProvider {
-    transport: RwLock<Arc<dyn Transport>>,
+    transport: RwLock<Connection>,
     settings: ThreadSettings,
     caps: Mutex<WorkerCaps>,
     state: Mutex<State>,
+}
+
+struct Connection {
+    transport: Arc<dyn Transport>,
+    generation: String,
+}
+
+struct ThreadHistory {
+    items: Vec<(String, Option<i64>, EventKind)>,
+    truncated: bool,
 }
 
 impl CodexAppServerProvider {
@@ -168,7 +212,10 @@ impl CodexAppServerProvider {
     /// before use.
     pub fn new(transport: Arc<dyn Transport>, settings: ThreadSettings) -> Self {
         Self {
-            transport: RwLock::new(transport),
+            transport: RwLock::new(Connection {
+                transport,
+                generation: new_connection_generation(),
+            }),
             settings,
             caps: Mutex::new(caps()),
             state: Mutex::new(State::default()),
@@ -183,7 +230,13 @@ impl CodexAppServerProvider {
         self.transport
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .transport
             .clone()
+    }
+
+    fn connection(&self) -> (Arc<dyn Transport>, String) {
+        let connection = self.transport.read().unwrap_or_else(|e| e.into_inner());
+        (connection.transport.clone(), connection.generation)
     }
 
     async fn call(&self, name: &str, params: Value) -> Result<Value, ProviderError> {
@@ -208,17 +261,36 @@ impl CodexAppServerProvider {
     /// Open approval requests died with the old process and are resolved in
     /// the log; the turn state is re-read from the resumed thread.
     pub async fn reconnect(&self, transport: Arc<dyn Transport>) -> Result<(), ProviderError> {
-        *self.transport.write().unwrap_or_else(|e| e.into_inner()) = transport;
-        self.connect().await?;
+        transport
+            .call(
+                method::INITIALIZE,
+                protocol::initialize_params(env!("CARGO_PKG_VERSION")),
+            )
+            .await
+            .map_err(classify)?;
+        transport
+            .notify(method::INITIALIZED, json!({}))
+            .await
+            .map_err(classify)?;
+        let generation = new_connection_generation();
+        {
+            let mut connection = self.transport.write().unwrap_or_else(|e| e.into_inner());
+            *connection = Connection {
+                transport,
+                generation: generation.clone(),
+            };
+        }
         let live: Vec<String> = {
             let mut state = self.lock();
             let stale: Vec<(String, String)> = state
                 .approvals
-                .drain()
-                .map(|(id, approval)| (id, approval.thread))
+                .iter()
+                .filter(|(_, approval)| approval.generation.as_str() != generation.as_str())
+                .map(|(id, approval)| (id.clone(), approval.thread.clone()))
                 .collect();
             let now = thegn_core::util::now_ms();
             for (request_id, thread) in stale {
+                state.approvals.remove(&request_id);
                 if let Some(track) = state.threads.get_mut(&thread) {
                     track.push(
                         format!("approval:{request_id}:resolved"),
@@ -234,21 +306,38 @@ impl CodexAppServerProvider {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
+        let mut first_error = None;
         for thread in live {
-            self.resume(&thread).await?;
+            match self.resume(&thread).await {
+                Ok(()) => {
+                    self.lock().unavailable.remove(&thread);
+                }
+                Err(error) => {
+                    let unavailable = match &error {
+                        ProviderError::NotFound => ProviderError::NotFound,
+                        other => ProviderError::Transient(format!(
+                            "resume after reconnect failed: {other}"
+                        )),
+                    };
+                    self.lock().unavailable.insert(thread, unavailable);
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Fold everything the server sent since the last pump into the tracks,
     /// and refuse server requests the worker does not handle.
     async fn pump(&self) {
-        let transport = self.transport();
+        let (transport, generation) = self.connection();
         let mut refusals = Vec::new();
         {
             let mut state = self.lock();
             for message in transport.drain() {
-                if let Some(id) = fold(&mut state, message) {
+                if let Some(id) = fold(&mut state, message, &generation) {
                     refusals.push(id);
                 }
             }
@@ -270,9 +359,19 @@ impl CodexAppServerProvider {
     /// the app-server was restarted): `thread/resume` re-subscribes and
     /// returns its turns; `thread/items/list` rebuilds the transcript.
     async fn ensure(&self, thread: &str) -> Result<(), ProviderError> {
-        if self.lock().threads.contains_key(thread) {
+        let state = self.lock();
+        if let Some(error) = state.unavailable.get(thread) {
+            return Err(error.clone());
+        }
+        if let Some(track) = state.threads.get(thread) {
+            if !track.state.is_terminal() && !self.transport().is_healthy() {
+                return Err(ProviderError::Transient(
+                    "app-server connection is closed".into(),
+                ));
+            }
             return Ok(());
         }
+        drop(state);
         self.resume(thread).await
     }
 
@@ -286,7 +385,7 @@ impl CodexAppServerProvider {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let items = self.thread_items(thread).await?;
+        let history = self.thread_items(thread).await?;
         let now = thegn_core::util::now_ms();
         let mut state = self.lock();
         let track = state
@@ -314,19 +413,24 @@ impl CodexAppServerProvider {
         if str_at(&listed, "/status/type") == Some("systemError") {
             track.transition(format!("thread:{thread}:error"), now, WorkerState::Failed);
         }
-        for (item_id, at_ms, kind) in items {
+        for (item_id, at_ms, kind) in history.items {
             track.push(format!("item:{item_id}"), at_ms.unwrap_or(now), kind);
+        }
+        if history.truncated {
+            track.push(
+                format!("thread:{thread}:history-truncated"),
+                now,
+                EventKind::Output("transcript history truncated after 50 pages".into()),
+            );
         }
         Ok(())
     }
 
-    async fn thread_items(
-        &self,
-        thread: &str,
-    ) -> Result<Vec<(String, Option<i64>, EventKind)>, ProviderError> {
+    async fn thread_items(&self, thread: &str) -> Result<ThreadHistory, ProviderError> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..MAX_ITEM_PAGES {
+        let mut truncated = false;
+        for page_index in 0..MAX_ITEM_PAGES {
             let page = self
                 .call(
                     method::THREAD_ITEMS_LIST,
@@ -349,8 +453,14 @@ impl CodexAppServerProvider {
             if cursor.is_none() {
                 break;
             }
+            if page_index + 1 == MAX_ITEM_PAGES {
+                truncated = true;
+            }
         }
-        Ok(out)
+        Ok(ThreadHistory {
+            items: out,
+            truncated,
+        })
     }
 
     async fn start_turn(
@@ -400,12 +510,27 @@ impl CodexAppServerProvider {
 
 /// Fold one server message into the tracks. Returns the id of a server
 /// request that must be refused.
-fn fold(state: &mut State, message: Incoming) -> Option<Value> {
+fn fold(state: &mut State, message: Incoming, generation: &str) -> Option<Value> {
     let now = thegn_core::util::now_ms();
     match message {
         Incoming::Notification { method, params } => {
             let thread = str_at(&params, "/threadId")?.to_string();
             match method.as_str() {
+                "item/agentMessage/delta" => {
+                    let track = state.threads.get_mut(&thread)?;
+                    let item_id = str_at(&params, "/itemId")?;
+                    let delta = str_at(&params, "/delta")?;
+                    let sequence = {
+                        let sequence = track.delta_counts.entry(item_id.to_string()).or_default();
+                        *sequence += 1;
+                        *sequence
+                    };
+                    track.push(
+                        format!("item:{item_id}:delta:{sequence}"),
+                        now,
+                        EventKind::Output(delta.to_string()),
+                    );
+                }
                 method::TURN_STARTED => {
                     let track = state.threads.get_mut(&thread)?;
                     let turn = str_at(&params, "/turn/id")?;
@@ -457,7 +582,7 @@ fn fold(state: &mut State, message: Incoming) -> Option<Value> {
                     );
                 }
                 method::SERVER_REQUEST_RESOLVED => {
-                    let request_id = id_text(params.get("requestId")?);
+                    let request_id = format!("{generation}:{}", id_text(params.get("requestId")?));
                     state.approvals.remove(&request_id);
                     let track = state.threads.get_mut(&thread)?;
                     track.push(
@@ -485,13 +610,14 @@ fn fold(state: &mut State, message: Incoming) -> Option<Value> {
                 return Some(id);
             }
             let thread = thread?;
-            let request_id = id_text(&id);
+            let request_id = format!("{generation}:{}", id_text(&id));
             let summary = protocol::approval_summary(&method, &params);
             state.approvals.insert(
                 request_id.clone(),
                 Approval {
                     thread: thread.clone(),
                     rpc_id: id,
+                    generation: generation.to_string(),
                 },
             );
             let track = state.threads.get_mut(&thread)?;
@@ -557,14 +683,27 @@ impl WorkerProvider for CodexAppServerProvider {
                 .threads
                 .entry(thread.clone())
                 .or_insert_with(|| Track::new(WorkerState::Starting));
-            // Tag before any work starts, so `inventory` can match a create
-            // whose response is lost from here on.
+            // Tag before any work starts. Inventory adopts the thread only
+            // after a turn exists, so an empty partial launch is never adopted.
             let tag = format!("{THREAD_TAG_PREFIX}{}", request.worker_id);
-            self.call(
-                method::THREAD_NAME_SET,
-                json!({ "threadId": thread, "name": tag }),
-            )
-            .await?;
+            match self
+                .call(
+                    method::THREAD_NAME_SET,
+                    json!({ "threadId": thread, "name": tag }),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error @ ProviderError::Transient(_)) => {
+                    let resumed = self
+                        .call(method::THREAD_RESUME, json!({ "threadId": thread }))
+                        .await?;
+                    if str_at(&resumed, "/thread/name") != Some(tag.as_str()) {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
             self.start_turn(&thread, &request.spec.prompt, Some(&request.spec))
                 .await?;
             self.pump().await;
@@ -641,10 +780,15 @@ impl WorkerProvider for CodexAppServerProvider {
                     // the next turn instead.
                     Err(ProviderError::Refused(_)) => {
                         self.pump().await;
-                        let still_active = self
-                            .snapshot(&worker.0)
-                            .is_some_and(|(_, active)| active.is_some());
-                        if still_active {
+                        let Some((state, active)) = self.snapshot(&worker.0) else {
+                            return Err(ProviderError::NotFound);
+                        };
+                        if state.is_terminal() {
+                            return Err(ProviderError::Refused(
+                                "the worker finished while steering was in flight".into(),
+                            ));
+                        }
+                        if active.is_some() {
                             return Err(ProviderError::Refused(
                                 "the active turn does not accept steering".into(),
                             ));
@@ -686,14 +830,20 @@ impl WorkerProvider for CodexAppServerProvider {
     ) -> PFuture<'a, ()> {
         Box::pin(async move {
             self.pump().await;
-            let rpc_id = {
+            let (rpc_id, approval_generation) = {
                 let state = self.lock();
                 match state.approvals.get(request_id) {
-                    Some(approval) if approval.thread == worker.0 => approval.rpc_id.clone(),
+                    Some(approval) if approval.thread == worker.0 => {
+                        (approval.rpc_id.clone(), approval.generation.clone())
+                    }
                     _ => return Err(ProviderError::NotFound),
                 }
             };
-            self.transport()
+            let (transport, generation) = self.connection();
+            if generation != approval_generation {
+                return Err(ProviderError::NotFound);
+            }
+            transport
                 .reply(rpc_id, Ok(protocol::approval_reply(allow)))
                 .await
                 .map_err(classify)?;
@@ -780,11 +930,26 @@ impl WorkerProvider for CodexAppServerProvider {
             if state != WorkerState::Completed {
                 return Err(ProviderError::Refused("worker has no result".into()));
             }
+            let history = self.thread_items(&worker.0).await?;
+            let messages: Vec<String> = history
+                .items
+                .into_iter()
+                .filter_map(|(_, _, kind)| match kind {
+                    EventKind::Output(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            let document = json!({
+                "thread_id": worker.0,
+                "messages": messages,
+                "truncated": history.truncated,
+            })
+            .to_string();
             Ok(CollectResult {
                 artifacts: vec![ResultArtifact {
                     name: "transcript".into(),
-                    media_type: "application/vnd.codex.thread+json".into(),
-                    uri: format!("codex-app-server://thread/{}", worker.0),
+                    media_type: "application/json".into(),
+                    uri: format!("data:application/json,{}", uri_component(&document)),
                 }],
                 bundle: None,
             })
@@ -821,6 +986,13 @@ impl WorkerProvider for CodexAppServerProvider {
                     let Some(token) = name.strip_prefix(THREAD_TAG_PREFIX) else {
                         continue;
                     };
+                    let has_turns = thread
+                        .get("turns")
+                        .and_then(Value::as_array)
+                        .is_some_and(|turns| !turns.is_empty());
+                    if !has_turns {
+                        continue;
+                    }
                     let state = self
                         .snapshot(id)
                         .map_or_else(|| protocol::listed_thread_state(thread), |(s, _)| s);

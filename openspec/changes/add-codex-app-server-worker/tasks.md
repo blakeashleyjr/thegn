@@ -1,16 +1,23 @@
 # Tasks — Codex app-server worker (THE-2899)
 
-- [ ] 1. Confirm eligibility for ChatGPT plan usage and register thegn
-  (`ext_agent_host_id`, loopback OAuth with PKCE, plan-usage scope). Owner
-  action. The programme docs were unreachable from the implementing
-  environment.
-- [x] 2. Design: token custody, box config, renewal by restart and
-  `thread/resume`, and limits (`design.md`).
+- [ ] 1. Owner: confirm thegn's eligibility, complete dynamic registration,
+  and record the issued `client_id`, the persisted runtime `ext_agent_host_id`,
+  and granted `chatgpt.tokens.use.direct` scope. Repository and public docs do
+  not prove owner registration or eligibility.
+- [x] 2. Document the published registration flow, protected credential
+  transfer and VM-owned refresh, endpoint settings, limits, and the conditions
+  that keep routing disabled until user control and consent are implemented
+  (`design.md`).
 - [x] 3. `codex-app-server` `WorkerProvider` over the app-server JSON-RPC, with
   a fake app-server, the conformance suite and transport tests.
 - [x] 4. Render the box `config.toml` for the `openai_chatgpt_plan` provider.
-- [ ] 5. Local OAuth client and token storage (needs task 1).
-- [ ] 6. Sprites and Vercel launchers that start `codex app-server` with
-  `ACCESS_TOKEN` and connect `JsonLineTransport::spawn_child`. Then add the
-  `provider_for` routing entry and its config and help.
-- [ ] 7. Live proof: one Sprites run on the owner's plan.
+- [ ] 5. Implement SIWC OAuth, issued-client registration, per-runtime host
+  IDs, protected credential storage, token refresh, and express background
+  consent (after task 1).
+- [ ] 6. Establish exclusive user control of the chosen provider box; transfer
+  the protected refresh-capable credential record securely, then implement
+  the authorized launcher and normal runtime integration. `provider_for`
+  currently exposes only `fake-worker`, so configured environments cannot
+  start or recover this adapter.
+- [ ] 7. Live proof: one Sprites run on the owner's plan after tasks 1, 5, and
+  6 are complete.

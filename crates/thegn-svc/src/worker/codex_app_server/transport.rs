@@ -66,6 +66,10 @@ pub trait Transport: Send + Sync {
     /// Every notification and server request received since the last drain,
     /// in arrival order.
     fn drain(&self) -> Vec<Incoming>;
+    /// Whether the underlying connection can still carry requests.
+    fn is_healthy(&self) -> bool {
+        true
+    }
 }
 
 /// Encode a client request line.
@@ -136,6 +140,32 @@ pub fn parse_server_line(line: &str) -> Option<ServerLine> {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
 type Writer = tokio::sync::Mutex<Pin<Box<dyn AsyncWrite + Send>>>;
+
+struct PendingCleanup {
+    pending: Pending,
+    id: u64,
+}
+
+impl Drop for PendingCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+struct WriteCleanup<'a> {
+    closed: &'a AtomicBool,
+    complete: bool,
+}
+
+impl Drop for WriteCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 /// [`Transport`] over an async reader/writer pair speaking JSON lines.
 pub struct JsonLineTransport {
@@ -214,15 +244,31 @@ impl JsonLineTransport {
         if self.is_closed() {
             return Err(RpcError::Transport("app-server connection closed".into()));
         }
-        let mut writer = self.writer.lock().await;
         let write = async {
+            let mut writer = self.writer.lock().await;
+            let mut cleanup = WriteCleanup {
+                closed: &self.closed,
+                complete: false,
+            };
             writer.write_all(line.as_bytes()).await?;
             writer.write_all(b"\n").await?;
-            writer.flush().await
+            writer.flush().await?;
+            cleanup.complete = true;
+            Ok::<(), std::io::Error>(())
         };
-        write
-            .await
-            .map_err(|error| RpcError::Transport(format!("app-server write failed: {error}")))
+        match tokio::time::timeout(self.timeout, write).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.closed.store(true, Ordering::SeqCst);
+                Err(RpcError::Transport(format!(
+                    "app-server write failed: {error}"
+                )))
+            }
+            Err(_) => {
+                self.closed.store(true, Ordering::SeqCst);
+                Err(RpcError::Transport("app-server write timed out".into()))
+            }
+        }
     }
 }
 
@@ -272,6 +318,10 @@ impl Transport for JsonLineTransport {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.insert(id, tx);
             }
+            let _cleanup = PendingCleanup {
+                pending: self.pending.clone(),
+                id,
+            };
             let sent = self
                 .write_line(request_line(&json!(id), method, &params))
                 .await;
@@ -307,5 +357,9 @@ impl Transport for JsonLineTransport {
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default()
+    }
+
+    fn is_healthy(&self) -> bool {
+        !self.is_closed()
     }
 }
