@@ -51,6 +51,7 @@ pub mod capacity;
 pub mod channel;
 pub mod ci;
 pub mod ci_log;
+pub mod claude_cloud;
 pub mod client_scope;
 // Shared MCP/native-shell command admission and receipt policy (THE-2336).
 pub mod command_authority;
@@ -156,6 +157,7 @@ pub mod db_pr_agent_outcome;
 pub mod db_producer_lease;
 mod db_projects;
 pub mod db_remote_health;
+pub mod db_sandbox_backend_hint;
 mod db_review_tasks;
 mod db_semantic;
 mod db_session_migration;

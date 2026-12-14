@@ -333,6 +333,7 @@ pub fn tick(cfg: &Config) {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
             EnvProviderKind::Custom
+                | EnvProviderKind::ClaudeManaged
         ) && !envc.provider.provider.trim().is_empty()
     }) {
         return;

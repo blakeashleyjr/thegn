@@ -115,6 +115,17 @@ fn nonempty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn private_capture_dir() -> anyhow::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("tg-parity-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
+}
+
 fn output_tail(output: &str) -> &str {
     const MAX_BYTES: usize = 2 * 1024;
     let mut start = output.len().saturating_sub(MAX_BYTES);
@@ -122,6 +133,23 @@ fn output_tail(output: &str) -> &str {
         start += 1;
     }
     &output[start..]
+}
+
+fn verify_uploaded_artifact(
+    name: &str,
+    expected: &thegn_core::syncstate::CaptureArtifact,
+    uploaded: &[u8],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected.name == name,
+        "local parity manifest order mismatch for {name}"
+    );
+    anyhow::ensure!(
+        expected.bytes == uploaded.len() as u64
+            && expected.sha256 == lower_hex(&Sha256::digest(uploaded)),
+        "uploaded local parity artifact {name} does not match its capture manifest"
+    );
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -436,7 +464,7 @@ pub(crate) fn apply_local_parity_mode(
         // No git metadata (a bare directory) — nothing to mirror.
         return Ok(());
     }
-    let tmp = tempfile::Builder::new().prefix("tg-parity-").tempdir()?;
+    let tmp = private_capture_dir()?;
     let captured = capture_coherent(|| fingerprint(wt), || capture(wt, tmp.path(), mode))?;
     if !captured.has_bundle && captured.patch.is_none() && !captured.has_tar {
         // Clean working tree with nothing unpushed — the origin clone is parity.
@@ -468,10 +496,14 @@ pub(crate) fn apply_local_parity_mode(
     }
 
     let manifest = manifest_for_artifacts(&captured.artifacts);
-    for (name, bytes) in &captured.artifacts {
+    for ((name, bytes), expected) in captured.artifacts.iter().zip(&manifest) {
         let dst = staged_artifact_path(&dir, name);
-        block_on_provider(|| async { provider.write(id, &dst, bytes).await })
-            .with_context(|| format!("upload to staging directory {dir} failed"))?;
+        block_on_provider(|| async { provider.write_private(id, &dst, bytes).await })
+            .with_context(|| format!("private upload to staging directory {dir} failed"))?;
+        let uploaded = block_on_provider(|| async { provider.read(id, &dst).await })
+            .with_context(|| format!("read-back from staging directory {dir} failed"))?;
+        verify_uploaded_artifact(name, expected, &uploaded)
+            .with_context(|| format!("verification in staging directory {dir} failed"))?;
     }
 
     // Replay over the clone, in the workdir. Failed stages preserve remote artifacts.
@@ -525,7 +557,8 @@ mod tests {
     use super::{
         CaptureIncoherent, ReplayFailure, ReplayStage, WorktreeFingerprint, autonomous_refusal,
         capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
-        nonempty, random_staging_dir, record_outcome_in,
+        nonempty, private_capture_dir, random_staging_dir, record_outcome_in,
+        verify_uploaded_artifact,
     };
     use thegn_core::db::Db;
 
@@ -709,6 +742,34 @@ mod tests {
             failure_note(&anyhow::anyhow!("upload failed")),
             "the sandbox keeps the origin checkout"
         );
+    }
+
+    #[test]
+    fn uploaded_artifact_must_match_its_capture_manifest() {
+        let bytes = b"private parity artifact";
+        let manifest = manifest_for_artifacts(&[("patch".to_string(), bytes.to_vec())]);
+        assert!(verify_uploaded_artifact("patch", &manifest[0], bytes).is_ok());
+        let same_length_mismatch = b"PRIVATE parity artifact";
+        assert_eq!(same_length_mismatch.len(), bytes.len());
+        assert!(
+            verify_uploaded_artifact("patch", &manifest[0], same_length_mismatch).is_err(),
+            "same-length content changes must fail the digest check"
+        );
+        assert!(verify_uploaded_artifact("tar", &manifest[0], bytes).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_capture_directory_is_owner_only_when_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = private_capture_dir().unwrap();
+        let mode = std::fs::metadata(directory.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

@@ -176,3 +176,8 @@ mcp_proxy/context.rs
 # TEST-ONLY cfg (cmd/session_track.rs, THE-3310): the whitespace-basename tracking
 # regression also creates a basename ending in `:`, which Windows cannot name.
 cmd/session_track.rs
+# TEST-ONLY cfg (dint-2 integration, THE-514-S1): a symlinked drawer worktree identity test.
+drawer_state.rs
+# hibernator.rs (dint-2 integration, THE-442): path_authority encodes raw Unix path bytes
+# for snapshot authority keys; move behind a platform:: helper.
+hibernator.rs

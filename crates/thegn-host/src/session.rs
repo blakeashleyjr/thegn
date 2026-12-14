@@ -396,6 +396,9 @@ pub struct WorktreeGroup {
     pub kind: GroupKind,
     /// Worktree dir on disk.
     pub path: String,
+    /// Exact Git registration captured during off-loop session hydration.
+    /// `None` means this group is not a verified local Git worktree.
+    pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     /// Process-local identity of this live group: assigned once when the group is created or
@@ -427,6 +430,7 @@ impl WorktreeGroup {
             name: name.into(),
             kind,
             path: path.into(),
+            git_identity: None,
             tabs: vec![Tab::new("1")],
             active_tab: 0,
             epoch: next_group_epoch(),
@@ -440,6 +444,7 @@ impl WorktreeGroup {
             name: name.into(),
             kind: GroupKind::Terminal,
             path: String::new(),
+            git_identity: None,
             tabs: vec![Tab::new("main")],
             active_tab: 0,
             epoch: next_group_epoch(),
@@ -645,6 +650,7 @@ impl Session {
                     name: g.name.clone(),
                     kind: GroupKind::parse(&g.kind),
                     path: g.worktree.clone(),
+                    git_identity: None,
                     tabs,
                     active_tab,
                     epoch: next_group_epoch(),
@@ -776,6 +782,8 @@ impl Session {
                 }
             }
         });
+
+        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
 
         let active = db
             .active_tab(session)?
@@ -1006,6 +1014,7 @@ impl Session {
                     name: g.name.clone(),
                     kind: g.kind,
                     path: g.path.clone(),
+                    git_identity: g.git_identity.clone(),
                     active_tab: g.active_tab,
                     epoch: g.epoch,
                     tabs: g
@@ -1176,6 +1185,7 @@ impl Session {
             registry_rows.as_deref(),
             &mut worktrees,
         );
+        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
         worktrees.split_off(before)
     }
 
@@ -1279,6 +1289,7 @@ impl Session {
                 GroupKind::Home,
                 repo_path,
             ));
+            crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
             // A path that resolves to a git main-worktree is a "repo"
             // workspace; anything else is a plain "dir" workspace.
             let kind = if thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some()

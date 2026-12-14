@@ -1013,6 +1013,7 @@ pub(crate) fn load_or_seed_session_with_db(
             GroupKind::Home,
             home_path,
         ));
+        crate::drawer_state::capture_group_identities(&db, cfg, &mut session.worktrees);
         session.active = 0;
         seeded = true;
         let _ = session.persist(&db, &session_name, now_secs()); // best-effort: cache write: the DB is a cache; the session rows are resurrection state
@@ -2783,6 +2784,50 @@ fn clear_branch_failure(root: &Path) {
         .remove(root);
 }
 
+fn branch_refs_failure_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Instant>> {
+    static FAILURES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Instant>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn branch_refs_in_backoff(root: &Path, now: Instant) -> bool {
+    branch_refs_failure_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .is_some_and(|failed_at| {
+            now.saturating_duration_since(*failed_at) < crate::branch_cache::BRANCH_CACHE_TTL
+        })
+}
+
+fn record_branch_refs_failure(root: &Path, now: Instant) {
+    let mut failures = branch_refs_failure_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    failures.retain(|_, failed_at| {
+        now.saturating_duration_since(*failed_at) < crate::branch_cache::BRANCH_CACHE_TTL
+    });
+    if failures.len() >= BRANCH_FAILURE_CACHE_CAPACITY
+        && !failures.contains_key(root)
+        && let Some(oldest) = failures
+            .iter()
+            .min_by_key(|(_, failed_at)| **failed_at)
+            .map(|(path, _)| path.clone())
+    {
+        failures.remove(&oldest);
+    }
+    failures.insert(root.to_path_buf(), now);
+}
+
+fn clear_branch_refs_failure(root: &Path) {
+    branch_refs_failure_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(root);
+}
+
 /// Resolve the visible load state for the demand-fetched branch list.
 pub(crate) fn branch_list_load(
     need_fetch: bool,
@@ -2807,6 +2852,18 @@ pub(crate) fn branch_list_load(
     } else {
         DocLoad::Pending
     }
+}
+
+pub(crate) fn branch_refs_load(failed: Option<&String>) -> Option<crate::panel::gitui::DocLoad> {
+    failed.map(|error| {
+        crate::panel::gitui::DocLoad::Failed(
+            error
+                .lines()
+                .next()
+                .unwrap_or("typed ref list failed")
+                .to_string(),
+        )
+    })
 }
 
 /// Apply a repo-wide branch refresh, preserving last-known-good shared cache
@@ -3707,10 +3764,11 @@ fn build_panel_with_loc(
     // heavy `branches_full` subprocess runs at most once per repo and is shared
     // across every tab via `branch_cache`. Only compute the repo root / consult
     // the cache when a section actually needs the list. The one per-worktree
-    // field, `is_head`, is recomputed below from this worktree's `branch`.
+    // field, `is_head`, is recomputed below from this worktree's canonical HEAD ref.
     let repo_root = want_branches
         .then(|| thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf()));
     let cached_branches = repo_root.as_deref().and_then(crate::branch_cache::get);
+    let cached_branch_refs = repo_root.as_deref().and_then(crate::branch_cache::get_refs);
     let failure_age = repo_root
         .as_deref()
         .and_then(|root| branch_failure_age(root, Instant::now()));
@@ -3721,6 +3779,14 @@ fn build_panel_with_loc(
         crate::branch_cache::BRANCH_CACHE_TTL,
         failure_age,
     );
+    let need_branch_refs_fetch = branches_open
+        && crate::branch_cache::should_refetch(
+            cached_branch_refs.as_ref().map(|(_, age)| *age),
+            crate::branch_cache::BRANCH_CACHE_TTL,
+        )
+        && repo_root
+            .as_deref()
+            .is_none_or(|root| !branch_refs_in_backoff(root, Instant::now()));
 
     // THE-718: `status`, `diff HEAD` (+ its entity summary) and the stash count
     // are a pure function of the worktree and its git dir. While a live diff
@@ -3750,6 +3816,7 @@ fn build_panel_with_loc(
     let t_git = std::time::Instant::now();
     let (
         branch,
+        head_ref,
         diff_entries,
         diff_ok,
         entities,
@@ -3759,6 +3826,7 @@ fn build_panel_with_loc(
         stash_count,
         log,
         fetched_branches,
+        fetched_branch_refs,
         stashes_raw,
         ls_files,
         incoming,
@@ -3766,7 +3834,13 @@ fn build_panel_with_loc(
         // Raw `Result`s (branch/ahead/merge) merged post-scope: `panel_header_cache`.
         let h_branch = s.spawn(|| {
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            crate::git_handle::get().current_branch(loc).map_err(|_| ())
+            let git = crate::git_handle::get();
+            (
+                git.current_branch(loc).map_err(|_| ()),
+                want_branches
+                    .then(|| git.current_branch_ref(loc).ok().flatten())
+                    .flatten(),
+            )
         });
         // diff + the semantic entity summary share the diff result and need only
         // `loc`, so they ride one thread (entity parsing is CPU, kept off the rest).
@@ -3860,6 +3934,14 @@ fn build_panel_with_loc(
                     .map_err(|error| error.to_string())
             })
         });
+        let h_branch_refs = need_branch_refs_fetch.then(|| {
+            s.spawn(|| {
+                let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
+                crate::git_handle::get()
+                    .branch_refs(loc)
+                    .map_err(|error| error.to_string())
+            })
+        });
         let h_stashes = want_stashes.then(|| {
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
@@ -3891,8 +3973,10 @@ fn build_panel_with_loc(
 
         let (diff_entries, entities, diff_ok) = h_diff.join().unwrap();
         let (merge_res, incoming_set) = h_merge.join().unwrap();
+        let (branch, head_ref) = h_branch.join().unwrap();
         (
-            h_branch.join().unwrap(),
+            branch,
+            head_ref,
             diff_entries,
             diff_ok,
             entities,
@@ -3902,6 +3986,7 @@ fn build_panel_with_loc(
             h_stash_count.join().unwrap(),
             h_log.map(|h| h.join().unwrap()),
             h_branches.map(|h| h.join().unwrap()),
+            h_branch_refs.map(|h| h.join().unwrap()),
             h_stashes
                 .map(|h| h.join().unwrap())
                 .unwrap_or(Ok(Vec::new())),
@@ -3938,7 +4023,7 @@ fn build_panel_with_loc(
 
     // Resolve the branch list: a fresh fetch refreshes the shared repo cache;
     // otherwise reuse the warm entry populated by this (or a sibling) worktree.
-    let branches_load = branch_list_load(
+    let mut branches_load = branch_list_load(
         need_branch_fetch,
         fetched_branches.as_ref(),
         cached_branches.is_some(),
@@ -3950,6 +4035,39 @@ fn build_panel_with_loc(
         fetched_branches,
         cached_branches.map(|(branches, _)| branches),
     );
+    let branch_refs_raw = match fetched_branch_refs {
+        Some(Ok(refs)) => {
+            if let Some(root) = repo_root.as_deref() {
+                crate::branch_cache::put_refs(root, refs.clone());
+                clear_branch_refs_failure(root);
+            }
+            refs
+        }
+        Some(Err(error)) => {
+            if let Some(root) = repo_root.as_deref() {
+                record_branch_refs_failure(root, Instant::now());
+            }
+            branches_load = branch_refs_load(Some(&error)).unwrap_or(branches_load);
+            cached_branch_refs
+                .map(|(refs, _)| refs)
+                .unwrap_or_default()
+        }
+        _ => cached_branch_refs
+            .map(|(refs, _)| refs)
+            .unwrap_or_else(|| {
+                branches_raw
+                    .iter()
+                    .map(|branch| thegn_svc::git::BranchRef {
+                        kind: thegn_svc::git::BranchRefKind::Local,
+                        full_ref: format!("refs/heads/{}", branch.name),
+                        name: branch.name.clone(),
+                        sha: branch.sha.clone(),
+                        date: branch.date,
+                        subject: branch.subject.clone(),
+                    })
+                    .collect()
+            }),
+    };
 
     // Per-worktree cache key: the HOST path, never `loc.path()` (which
     // collides across sandboxed worktrees — see `worktree_cache_key`).
@@ -4250,7 +4368,6 @@ fn build_panel_with_loc(
     if want_branches {
         panel.branches_load = branches_load;
         let badges = panel.open_prs.clone();
-        let head_branch = panel.branch.clone();
         // Sibling holders feed only the OPEN branch list (merge/delete gating),
         // so the `git worktree list` runs only then, never on the ticker's warm
         // pass that merely wants the closed summary's count and PR badges.
@@ -4303,36 +4420,48 @@ fn build_panel_with_loc(
                     map
                 },
             );
-        panel.branches =
-            branches_raw
-                .into_iter()
-                .map(|b| {
-                    let pr = badges.iter().find(|p| p.head_ref == b.name).map(|p| {
-                        crate::panel::PrBadge {
-                            number: p.number,
-                            state: p.state.clone(),
-                            is_draft: p.is_draft,
-                            url: p.url.clone(),
-                        }
+        panel.branches = branch_refs_raw
+            .into_iter()
+            .map(|reference| {
+                let local = (reference.kind == thegn_svc::git::BranchRefKind::Local)
+                    .then(|| {
+                        branches_raw.iter().find(|b| {
+                            reference.full_ref == format!("refs/heads/{}", b.name)
+                        })
+                    })
+                    .flatten();
+                let is_head = reference.kind == thegn_svc::git::BranchRefKind::Local
+                    && head_ref.as_deref() == Some(reference.full_ref.as_str());
+                let pr = (reference.kind == thegn_svc::git::BranchRefKind::Local)
+                    .then(|| badges.iter().find(|p| p.head_ref == reference.name))
+                    .flatten()
+                    .map(|p| crate::panel::PrBadge {
+                        number: p.number,
+                        state: p.state.clone(),
+                        is_draft: p.is_draft,
+                        url: p.url.clone(),
                     });
-                    crate::panel::BranchRow {
-                        // Recompute the HEAD marker for THIS worktree — the
-                        // cached list is repo-global and its `is_head` reflects
-                        // whichever worktree last fetched it.
-                        is_head: b.name == head_branch,
-                        held_by: holders.get(&b.name).cloned().unwrap_or_default(),
-                        name: b.name,
-                        upstream: b.upstream,
-                        ahead: b.ahead,
-                        behind: b.behind,
-                        upstream_gone: b.upstream_gone,
-                        sha: b.sha,
-                        date: b.date,
-                        subject: b.subject,
-                        pr,
-                    }
-                })
-                .collect();
+                crate::panel::BranchRow {
+                    kind: reference.kind,
+                    full_ref: reference.full_ref,
+                    name: reference.name.clone(),
+                    is_head,
+                    held_by: if reference.kind == thegn_svc::git::BranchRefKind::Local {
+                        holders.get(&reference.name).cloned().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    upstream: local.and_then(|b| b.upstream.clone()),
+                    ahead: local.map_or(0, |b| b.ahead),
+                    behind: local.map_or(0, |b| b.behind),
+                    upstream_gone: local.is_some_and(|b| b.upstream_gone),
+                    sha: local.map_or(reference.sha, |b| b.sha.clone()),
+                    date: local.map_or(reference.date, |b| b.date),
+                    subject: local.map_or(reference.subject, |b| b.subject.clone()),
+                    pr,
+                }
+            })
+            .collect();
     }
     if want_stashes {
         match stashes_raw {

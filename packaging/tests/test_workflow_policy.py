@@ -112,6 +112,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertLess(identity_index, key_index)
                 self.assertEqual("read", job.get("permissions", {}).get("actions"))
+                self.assertEqual("write", job.get("permissions", {}).get("contents"))
                 self.assertIn(".github/scripts/verify-release-publication-identity.sh", step_script)
                 for required in (
                     "actions/runs/$run_id",
@@ -156,11 +157,9 @@ class WorkflowPolicyTests(unittest.TestCase):
     def test_homebrew_publication_follows_verified_release(self) -> None:
         workflow = read_workflow("release.yml")
         homebrew = workflow["jobs"]["publish-homebrew"]
-        self.assertEqual("publish-release", homebrew["needs"])
-        self.assertIn("always()", homebrew["if"])
-        self.assertIn("inputs.operation == 'publish-release'", homebrew["if"])
-        self.assertIn("needs.publish-release.result == 'success'", homebrew["if"])
         self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
+        self.assertNotIn("needs", homebrew)
+        self.assertEqual(homebrew["if"], workflow["jobs"]["aur-srcinfo"]["if"])
         dispatch_guard = next(
             step for step in homebrew["steps"] if step.get("name") == "Require a main-branch dispatch"
         )
@@ -843,6 +842,20 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("--force-with-lease=", script)
                 self.assertIn("ls-remote", script)
                 self.assertIn("GITHUB_OUTPUT", script)
+                self.assertIn("publication-ledger-intent", script)
+                self.assertIn("publication-ledger-ready", script)
+                self.assertIn("publication-ledger-outcome", script)
+                self.assertIn("--target-repository", script)
+                self.assertIn("--target-ref", script)
+                self.assertIn("--candidate-bundle", script)
+                self.assertLess(
+                    script.index("cat-file blob HEAD:"),
+                    script.index("publication-ledger-intent"),
+                )
+                self.assertIn(
+                    "Verify the active publication ledger ruleset",
+                    "\n".join(item.get("name", "") for item in steps),
+                )
                 self.assertNotRegex(script, r"(?m)^\s*git .*push origin HEAD\s*$")
                 self.assertIn('[ -z "$BRANCH" ]', summary_script)
                 self.assertIn(
@@ -1059,13 +1072,43 @@ class WorkflowPolicyTests(unittest.TestCase):
             *,
             content: str,
             wrapper_path: Path | None = None,
-        ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], dict[str, object]]:
             root = parent / f"run-{len(list(parent.glob('run-*')))}"
             publish_root = root / "root"
             (publish_root / "metadata").mkdir(parents=True)
             (publish_root / "keys").mkdir()
             runner_temp = root / "runner"
             (runner_temp / "aur-metadata").mkdir(parents=True)
+            manifest = {
+                "tag_object": "c" * 40,
+                "commit": "d" * 40,
+                "workflow_sha": "e" * 40,
+                "run_id": "12345",
+            }
+            manifest_path = publish_root / "metadata" / "thegn-v1.2.3-manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            (runner_temp / "release-workflow-run.json").write_text(
+                '{"run_attempt":1}', encoding="utf-8"
+            )
+            ledger = root / "ledger.git"
+            subprocess.run([real_git, "init", "--bare", str(ledger)], check=True, capture_output=True)
+            companion = "aur" if "homebrew" in url else "homebrew"
+            companion_bundle = root / "companion.bundle"
+            companion_bundle.write_bytes(b"companion candidate")
+            companion_args = [
+                "python3", str(ROOT / "packaging/release.py"), "publication-ledger-intent",
+                "--remote", str(ledger), "--tag", "v1.2.3",
+                "--manifest-sha256", hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                "--tag-object", manifest["tag_object"], "--source-commit", manifest["commit"],
+                "--workflow-sha", manifest["workflow_sha"], "--release-run-id", "12345",
+                "--release-run-attempt", "1", "--repository", "fixture/thegn",
+                "--target", companion, "--old-oid", "a" * 40,
+                "--candidate-oid", ("1" if companion == "aur" else "2") * 40,
+                "--target-repository", ("archlinux/thegn-bin" if companion == "aur" else "o/homebrew-thegn"),
+                "--target-ref", ("refs/heads/master" if companion == "aur" else "refs/heads/main"),
+                "--candidate-bundle", str(companion_bundle),
+            ]
+            subprocess.run(companion_args, check=True, capture_output=True, text=True)
             (publish_root / "metadata" / "thegn-v1.2.3-homebrew.rb").write_text(
                 content, encoding="utf-8"
             )
@@ -1078,11 +1121,13 @@ class WorkflowPolicyTests(unittest.TestCase):
             output = root / "github-output"
             output.parent.mkdir(parents=True, exist_ok=True)
             git_config = {
-                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_COUNT": "3",
                 "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf",
                 "GIT_CONFIG_VALUE_0": url,
                 "GIT_CONFIG_KEY_1": "commit.gpgsign",
                 "GIT_CONFIG_VALUE_1": "false",
+                "GIT_CONFIG_KEY_2": f"url.file://{ledger}.insteadOf",
+                "GIT_CONFIG_VALUE_2": "https://x-access-token:fixture-token@github.com/fixture/thegn.git",
                 "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "PUBLISH_ROOT": str(publish_root),
@@ -1091,6 +1136,10 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "GITHUB_OUTPUT": str(output),
                 "TAG": "v1.2.3",
                 "TAP_REPOSITORY": "o/homebrew-thegn",
+                "GITHUB_TOKEN": "fixture-token",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "fixture/thegn",
+                "GITHUB_TOKEN": "fixture-token",
             }
             environment = os.environ.copy()
             environment.update(git_config)
@@ -1099,6 +1148,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 environment["REAL_GIT"] = real_git or "git"
                 environment["BARE_REPO"] = str(bare)
                 environment["CONCURRENT_CLONE"] = str(parent / "concurrent")
+                environment["TARGET_BRANCH"] = "main" if "homebrew" in url else "master"
             completed = subprocess.run(
                 ["bash", "-c", script],
                 check=False,
@@ -1113,7 +1163,12 @@ class WorkflowPolicyTests(unittest.TestCase):
                     for line in output.read_text(encoding="utf-8").splitlines()
                     if "=" in line
                 )
-            return completed, values
+            readback = subprocess.run(
+                ["python3", str(ROOT / "packaging/release.py"), "publication-ledger-read",
+                 "--remote", str(ledger), "--tag", "v1.2.3"],
+                check=True, capture_output=True, text=True,
+            )
+            return completed, values, json.loads(readback.stdout)
 
         for job_name, step_name, branch in publishers:
             url = (
@@ -1129,22 +1184,25 @@ class WorkflowPolicyTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as temporary:
                     parent = Path(temporary)
                     bare, initial = make_remote(parent, branch)
-                    changed, changed_values = run_publisher(
+                    changed, changed_values, changed_ledger = run_publisher(
                         parent, step["run"], url, bare, content="changed\n"
                     )
                     self.assertEqual(0, changed.returncode, changed.stderr)
                     self.assertEqual("committed", changed_values.get("outcome"))
+                    own_target = "homebrew" if job_name == "publish-homebrew" else "aur"
+                    self.assertEqual("committed", changed_ledger["targets"][own_target]["outcome"])
                     self.assertEqual(initial, changed_values.get("old"))
                     self.assertEqual(
                         changed_values.get("new"),
                         git("--git-dir", str(bare), "rev-parse", f"refs/heads/{branch}"),
                     )
 
-                    unchanged, unchanged_values = run_publisher(
+                    unchanged, unchanged_values, unchanged_ledger = run_publisher(
                         parent, step["run"], url, bare, content="changed\n"
                     )
                     self.assertEqual(0, unchanged.returncode, unchanged.stderr)
                     self.assertEqual("unchanged", unchanged_values.get("outcome"))
+                    self.assertEqual("unchanged", unchanged_ledger["targets"][own_target]["outcome"])
                     self.assertEqual(
                         changed_values.get("new"),
                         git("--git-dir", str(bare), "rev-parse", f"refs/heads/{branch}"),
@@ -1158,7 +1216,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         "import os, pathlib, subprocess, sys\n"
                         "real = os.environ['REAL_GIT']\n"
                         "args = sys.argv[1:]\n"
-                        "if 'push' in args:\n"
+                        "if 'push' in args and f\"refs/heads/{os.environ['TARGET_BRANCH']}\" in args:\n"
                         "    clone = pathlib.Path(os.environ['CONCURRENT_CLONE'])\n"
                         "    subprocess.run([real, '-c', 'commit.gpgsign=false', 'clone', os.environ['BARE_REPO'], str(clone)], check=True)\n"
                         "    subprocess.run([real, '-c', 'commit.gpgsign=false', '-C', str(clone), 'config', 'user.name', 'Maintainer'], check=True)\n"
@@ -1171,7 +1229,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                     wrapper.chmod(0o755)
-                    concurrent, concurrent_values = run_publisher(
+                    concurrent, concurrent_values, concurrent_ledger = run_publisher(
                         parent,
                         step["run"],
                         url,
@@ -1185,6 +1243,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertNotEqual(0, concurrent.returncode)
                     self.assertEqual(changed_values.get("new"), concurrent_values.get("old"))
                     self.assertEqual(concurrent_values.get("observed"), remote_tip)
+                    self.assertEqual("conflict", concurrent_ledger["targets"][own_target]["outcome"])
                     self.assertNotEqual(concurrent_values.get("old"), remote_tip)
                     self.assertNotEqual(concurrent_values.get("new"), remote_tip)
 

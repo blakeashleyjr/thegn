@@ -683,10 +683,21 @@ impl ComposeSpec {
 pub(crate) struct ComposeTarget {
     engine: Vec<String>,
     placement: Placement,
+    profiles: Vec<String>,
 }
 
 impl ComposeTarget {
     pub(crate) fn for_spec(spec: &SandboxSpec) -> Result<Self, ComposeError> {
+        Self::for_spec_with_profiles(
+            spec,
+            parse_compose_profiles(std::env::var("COMPOSE_PROFILES").ok().as_deref()),
+        )
+    }
+
+    pub(crate) fn for_spec_with_profiles(
+        spec: &SandboxSpec,
+        profiles: Vec<String>,
+    ) -> Result<Self, ComposeError> {
         if !matches!(
             spec.backend,
             Backend::Docker | Backend::Podman | Backend::PodmanRootful
@@ -700,11 +711,32 @@ impl ComposeTarget {
         Ok(Self {
             engine,
             placement: spec.placement.clone(),
+            profiles,
         })
     }
 
     pub(crate) fn control_argv(&self, argv: &[String]) -> Vec<String> {
         self.placement.control_argv(argv)
+    }
+}
+
+fn parse_compose_profiles(value: Option<&str>) -> Vec<String> {
+    let mut profiles = value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    profiles.sort_unstable();
+    profiles.dedup();
+    profiles
+}
+
+fn append_profiles(argv: &mut Vec<String>, profiles: &[String]) {
+    for profile in profiles {
+        argv.push("--profile".into());
+        argv.push(profile.clone());
     }
 }
 
@@ -717,13 +749,13 @@ fn project_prefix(target: &ComposeTarget, project: &str, c: &ComposeSpec) -> Vec
     }
     v.push("-p".into());
     v.push(project.to_string());
+    append_profiles(&mut v, &target.profiles);
     v
 }
 
 /// `docker compose … config --services`. Pure; used to enumerate services
-/// that receive the owner-label override. Compose omits profile-gated services
-/// unless profiles are enabled, so services started by profile remain
-/// unlabelled and are kept by GC as unverified.
+/// that receive the owner-label override. Enabled profiles are passed
+/// explicitly so profile-gated services appear in the launch model.
 pub(crate) fn services_argv(target: &ComposeTarget, project: &str, c: &ComposeSpec) -> Vec<String> {
     let mut argv = project_prefix(target, project, c);
     argv.extend(["config".into(), "--services".into()]);
@@ -732,6 +764,7 @@ pub(crate) fn services_argv(target: &ComposeTarget, project: &str, c: &ComposeSp
 
 /// `docker compose … config --format json`. This uses the final file list,
 /// including the owner-label override, and the same project and engine as up.
+#[cfg(test)]
 pub(crate) fn config_json_argv(
     target: &ComposeTarget,
     project: &str,
@@ -739,6 +772,25 @@ pub(crate) fn config_json_argv(
 ) -> Vec<String> {
     let mut argv = project_prefix(target, project, c);
     argv.extend(["config".into(), "--format".into(), "json".into()]);
+    argv.extend(c.service.iter().cloned());
+    argv.extend(c.run_services.iter().cloned());
+    argv
+}
+
+fn config_json_argv_in_dir(
+    target: &ComposeTarget,
+    project: &str,
+    c: &ComposeSpec,
+    project_dir: &Path,
+) -> Vec<String> {
+    let mut argv = project_prefix(target, project, c);
+    argv.extend([
+        "--project-directory".into(),
+        project_dir.to_string_lossy().into_owned(),
+        "config".into(),
+        "--format".into(),
+        "json".into(),
+    ]);
     argv.extend(c.service.iter().cloned());
     argv.extend(c.run_services.iter().cloned());
     argv
@@ -986,6 +1038,15 @@ fn adoption_record_is_stale(body: &str, live_slugs: &[String]) -> bool {
     !live_slugs.iter().any(|slug| body.ends_with(slug))
 }
 
+fn remote_environment_policy_refusal(blocked_env: &[String]) -> Option<String> {
+    (!blocked_env.is_empty()).then(|| {
+        format!(
+            "Compose environment policy cannot be verified for a remote placement; refusing to launch while blocked environment keys are configured: {}",
+            blocked_env.join(", ")
+        )
+    })
+}
+
 /// `docker compose … up -d [service runServices…]`. Pure.
 pub(crate) fn up_argv(target: &ComposeTarget, project: &str, c: &ComposeSpec) -> Vec<String> {
     let mut v = project_prefix(target, project, c);
@@ -1028,6 +1089,7 @@ fn inspect_argv(engine_prefix: &[String], ids: &[String]) -> Vec<String> {
     argv
 }
 
+#[cfg(test)]
 fn runtime_down_argv(
     target: &ComposeTarget,
     backend: Backend,
@@ -1276,7 +1338,6 @@ fn with_force_recreate(mut argv: Vec<String>) -> Vec<String> {
 
 fn inspect_project(
     target: &ComposeTarget,
-    spec: &SandboxSpec,
     compose: &ComposeSpec,
     project: &str,
 ) -> ProjectInspection {
@@ -1309,7 +1370,7 @@ fn inspect_project(
     let inspect = if ids.is_empty() {
         None
     } else {
-        let prefix = oci_prefix(spec);
+        let prefix = target.engine[..target.engine.len() - 1].to_vec();
         let outcome = run_bounded(
             &target.control_argv(&inspect_argv(&prefix, &ids)),
             COMPOSE_CONFIG_TIMEOUT,
@@ -1333,14 +1394,13 @@ fn inspect_project(
 
 fn attest_runtime(
     target: &ComposeTarget,
-    spec: &SandboxSpec,
     compose: &ComposeSpec,
     project: &str,
     guard: &ComposeGuard,
     mut report: EnsureReport,
 ) -> anyhow::Result<EnsureReport> {
     use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
-    let inspection = inspect_project(target, spec, compose, project);
+    let inspection = inspect_project(target, compose, project);
     match runtime_attestation(inspection.ps, inspection.inspect, guard) {
         RuntimeAttestation::Clean => Ok(report),
         RuntimeAttestation::Unverified(reason) => {
@@ -1350,8 +1410,14 @@ fn attest_runtime(
             Ok(report)
         }
         RuntimeAttestation::Refused(refusal) => {
-            if let Some(argv) =
-                runtime_down_argv(target, spec.backend, spec.oci_host.as_deref(), project)
+            let mut argv = target.engine.clone();
+            argv.extend([
+                "-p".into(),
+                project.to_owned(),
+                "down".into(),
+                "--remove-orphans".into(),
+            ]);
+            let argv = target.control_argv(&argv);
             {
                 let outcome = run_bounded(
                     &argv,
@@ -1386,6 +1452,7 @@ fn pinned_prefix(
         "-p".into(),
         project.to_string(),
     ]);
+    append_profiles(&mut v, &target.profiles);
     v
 }
 
@@ -1433,6 +1500,202 @@ struct PinnedLaunch {
     file: Option<PathBuf>,
 }
 
+fn compose_project_dir(compose: &ComposeSpec) -> anyhow::Result<PathBuf> {
+    let first_file = compose
+        .files
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Compose config has no source file"))?;
+    if first_file.contains("://") {
+        anyhow::bail!("remote Compose file references have unverifiable project directories");
+    }
+    let absolute_file = std::path::absolute(first_file)?;
+    absolute_file
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow::anyhow!("Compose source file has no project directory"))
+}
+
+fn compose_hardening_required(spec: &SandboxSpec) -> bool {
+    spec.read_only_root
+        || spec.no_new_privileges
+        || spec.pids_limit.is_some()
+        || !spec.drop_capabilities.is_empty()
+        || !spec.add_capabilities.is_empty()
+        || !matches!(&spec.network, crate::config::Network::Nat)
+        || spec.seal_home.is_some()
+        || !spec.ports.is_empty()
+        || spec.gpu.is_some()
+        || spec.oci_runtime.is_some()
+        || spec.vpn.is_some()
+}
+
+fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
+    if let Some(host) = spec
+        .oci_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        && !(host.starts_with("unix://") || host.starts_with("npipe://"))
+    {
+        return Some("sandbox.oci_host selects a non-local endpoint".into());
+    }
+    if spec.backend == Backend::Docker
+        && spec.oci_host.is_none()
+        && std::env::var("DOCKER_CONTEXT").is_err()
+        && let Ok(host) = std::env::var("DOCKER_HOST")
+    {
+        let endpoint = host.trim();
+        if !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")) {
+            return Some("DOCKER_HOST selects a non-local or unverifiable endpoint".into());
+        }
+    }
+    None
+}
+
+fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
+    let context = std::env::var("DOCKER_CONTEXT").ok();
+    let host = match std::env::var("DOCKER_HOST") {
+        Ok(host) if !host.trim().is_empty() => Some(host),
+        Ok(_) | Err(_) => None,
+    };
+    resolve_docker_target_with(target, spec, host, context, |argv| {
+        use crate::sandbox::proc::{Capture, run_bounded};
+        run_bounded(
+            argv,
+            COMPOSE_CONFIG_TIMEOUT,
+            Capture {
+                stdout: Some(4096),
+                stderr: Some(4096),
+            },
+        )
+        .into_stdout()
+    })
+}
+
+fn resolve_docker_target_with(
+    target: &mut ComposeTarget,
+    spec: &SandboxSpec,
+    host: Option<String>,
+    context: Option<String>,
+    mut run: impl FnMut(&[String]) -> Option<(bool, String)>,
+) -> anyhow::Result<()> {
+    if spec.backend != Backend::Docker {
+        return Ok(());
+    }
+    if spec.oci_host.is_some() {
+        return Ok(());
+    }
+    let hardening_required = compose_hardening_required(spec);
+    let no_explicit_host = match host.as_deref() {
+        Some(host) => host.trim().is_empty(),
+        None => true,
+    };
+    let context_name = if let Some(context) = context {
+        Some(context)
+    } else if no_explicit_host {
+        let show = run(&["docker".into(), "context".into(), "show".into()]);
+        let Some((true, selected)) = show else {
+            if hardening_required {
+                anyhow::bail!("Docker context could not be resolved before Compose inspection");
+            }
+            return Ok(());
+        };
+        let discovered = selected.trim();
+        if discovered.is_empty() {
+            if hardening_required {
+                anyhow::bail!("Docker context resolution returned an empty context name");
+            }
+            return Ok(());
+        }
+        Some(discovered.to_owned())
+    } else {
+        None
+    };
+    let endpoint = if let Some(selected) = context_name.as_deref() {
+        let argv = vec![
+            "docker".into(),
+            "context".into(),
+            "inspect".into(),
+            "--format".into(),
+            "{{.Endpoints.docker.Host}}".into(),
+            selected.to_owned(),
+        ];
+        let inspected = run(&argv);
+        let Some((true, endpoint)) = inspected else {
+            if hardening_required {
+                anyhow::bail!(
+                    "Docker daemon endpoint could not be resolved before Compose inspection"
+                );
+            }
+            return Ok(());
+        };
+        endpoint.trim().to_owned()
+    } else if let Some(host) = host.as_deref().filter(|host| !host.trim().is_empty()) {
+        host.trim().to_owned()
+    } else {
+        if hardening_required {
+            anyhow::bail!("Docker daemon endpoint could not be resolved before Compose inspection");
+        }
+        return Ok(());
+    };
+    if !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")) {
+        if hardening_required {
+            anyhow::bail!(
+                "Compose hardening requires a verifiable local Docker endpoint; resolved {endpoint}"
+            );
+        }
+        if let Some(context) = context_name {
+            target.engine.insert(1, "--context".into());
+            target.engine.insert(2, context);
+        } else {
+            target.engine.insert(1, "-H".into());
+            target.engine.insert(2, endpoint);
+        }
+        return Ok(());
+    }
+    if let Some(context) = context_name {
+        target.engine.insert(1, "--context".into());
+        target.engine.insert(2, context);
+    } else {
+        target.engine.insert(1, "-H".into());
+        target.engine.insert(2, endpoint);
+    }
+    Ok(())
+}
+
+fn unresolved_launch_inputs(config: &str) -> anyhow::Result<Option<String>> {
+    let value: serde_json::Value = serde_json::from_str(config)?;
+    if value
+        .get("services")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|services| {
+            services.values().any(|service| {
+                service
+                    .get("env_file")
+                    .is_some_and(|files| !files.is_null())
+            })
+        })
+    {
+        return Ok(Some("service env_file values remain late-bound".into()));
+    }
+    if value
+        .get("secrets")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|secrets| {
+            secrets.values().any(|secret| {
+                secret
+                    .get("environment")
+                    .is_some_and(|environment| !environment.is_null())
+            })
+        })
+    {
+        return Ok(Some(
+            "environment-backed Compose secrets remain late-bound".into(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Persist Compose's effective JSON and build the launch commands from it.
 /// Compose config JSON doubles literal `$` as `$$`, so parsing the pinned file
 /// preserves escaped bind sources and command strings instead of interpolating
@@ -1442,20 +1705,18 @@ fn pin_inspected_config(
     project: &str,
     target: &ComposeTarget,
     compose: &ComposeSpec,
+    project_dir: &Path,
     output: &str,
 ) -> anyhow::Result<PinnedLaunch> {
-    let first_file = compose
-        .files
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("Compose config has no source file"))?;
-    let absolute_file = std::path::absolute(first_file)?;
-    let project_dir = absolute_file
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Compose source file has no project directory"))?;
+    if compose.files.is_empty() {
+        anyhow::bail!("Compose config has no source file");
+    }
+    static PIN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let directory =
         crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-labels"))?;
-    let pinned =
-        directory.write_owner_only_atomic(&format!("{project}.pinned.json"), output.as_bytes())?;
+    let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pinned_name = format!("{project}.{}.{}.pinned.json", std::process::id(), sequence);
+    let pinned = directory.write_owner_only_atomic(&pinned_name, output.as_bytes())?;
     let up = target.control_argv(&pinned_up_argv(
         target,
         project,
@@ -1554,7 +1815,7 @@ fn up_attested(
     up: &[String],
     ps: &[String],
     guard: &ComposeGuard,
-    blocked_env: &[String],
+    blocked_env: Option<&[String]>,
     timeouts: (Duration, Duration, Duration),
     pin: impl FnOnce(&str) -> anyhow::Result<PinnedLaunch>,
 ) -> anyhow::Result<EnsureReport> {
@@ -1572,7 +1833,9 @@ fn up_attested(
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
         ProcOutcome::Timeout | ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => None,
     };
-    if !blocked_env.is_empty() && !matches!(status, Some((true, _))) {
+    let require_verified = blocked_env.is_some();
+    let blocked_env = blocked_env.unwrap_or_default();
+    if require_verified && !matches!(status, Some((true, _))) {
         return Err(anyhow::anyhow!(
             "Compose environment policy could not be verified; refusing to launch while blocked environment keys are configured"
         ));
@@ -1602,6 +1865,15 @@ fn up_attested(
                             "effective Compose environment could not be verified: {error}"
                         ));
                     }
+                }
+                if require_verified
+                    && let Some(reason) = unresolved_launch_inputs(&output).map_err(|error| {
+                        anyhow::anyhow!("effective Compose config could not be verified: {error}")
+                    })?
+                {
+                    return Err(anyhow::anyhow!(
+                        "effective Compose launch inputs could not be pinned: {reason}"
+                    ));
                 }
                 inspected_config = Some(output);
                 None
@@ -1648,7 +1920,28 @@ pub(crate) fn up_and_verify(
     compose: &ComposeSpec,
     guard: &ComposeGuard,
 ) -> anyhow::Result<EnsureReport> {
-    let target = ComposeTarget::for_spec(spec)?;
+    let mut target = ComposeTarget::for_spec(spec)?;
+    let hardening_required = compose_hardening_required(spec);
+    if hardening_required
+        && matches!(&spec.placement, Placement::Local)
+        && let Some(reason) = remote_docker_endpoint(spec)
+    {
+        anyhow::bail!("{reason}; refusing hardened Compose launch");
+    }
+    if hardening_required && !matches!(&spec.placement, Placement::Local) {
+        anyhow::bail!(
+            "remote Compose placements cannot verify hardened launch inputs; refusing launch"
+        );
+    }
+    if matches!(&spec.placement, Placement::Local) {
+        resolve_docker_target(&mut target, spec)?;
+    }
+    let project_dir = compose_project_dir(compose)?;
+    if hardening_required && project_dir.join(".env").exists() {
+        anyhow::bail!(
+            "project .env may change between Compose inspection and launch; refusing hardened Compose launch"
+        );
+    }
     let state_home = crate::util::xdg_state_home();
     let project = probe_project(&state_home, spec, &target);
     let labelled = if matches!(&spec.placement, Placement::Local) {
@@ -1685,22 +1978,34 @@ pub(crate) fn up_and_verify(
     };
     if !matches!(&spec.placement, Placement::Local) {
         // Deferred: remote Compose placements do not receive local policy labels.
+        if hardening_required
+            && let Some(reason) = remote_environment_policy_refusal(&spec.env_block)
+        {
+            return Err(anyhow::anyhow!(reason));
+        }
         let up = target.control_argv(&up_argv(&target, &project, &labelled));
         let ps = target.control_argv(&ps_argv(&target, &project, &labelled));
         run_up_checked(&up, &ps, COMPOSE_UP_TIMEOUT, COMPOSE_PS_TIMEOUT)?;
         return Ok(EnsureReport {
-            compose_unverified: Some(
-                "Compose placement is remote; local protected paths were not checked".into(),
-            ),
+            compose_unverified: Some(if hardening_required {
+                "Compose placement is remote; local protected paths were not checked".into()
+            } else {
+                "open Compose profile uses user supplied policy at lower trust on a remote placement".into()
+            }),
         });
     }
     let policy = crate::sandbox::expected_policy(spec);
-    let pre = inspect_project(&target, spec, &labelled, &project);
+    let pre = inspect_project(&target, &labelled, &project);
     let force = recreate_for_policy(&pre.ids, pre.inspect.as_deref(), &policy);
     if force {
         tracing::info!(target: "thegn::sandbox", project, "Compose services carry a stale sandbox policy; recreating");
     }
-    let config = target.control_argv(&config_json_argv(&target, &project, &labelled));
+    let config = target.control_argv(&config_json_argv_in_dir(
+        &target,
+        &project,
+        &labelled,
+        &project_dir,
+    ));
     let up = target.control_argv(&up_argv(&target, &project, &labelled));
     let up = if force { with_force_recreate(up) } else { up };
     let ps = target.control_argv(&ps_argv(&target, &project, &labelled));
@@ -1709,26 +2014,45 @@ pub(crate) fn up_and_verify(
         &up,
         &ps,
         guard,
-        &spec.env_block,
+        if hardening_required {
+            Some(spec.env_block.as_slice())
+        } else {
+            None
+        },
         (
             COMPOSE_CONFIG_TIMEOUT,
             COMPOSE_UP_TIMEOUT,
             COMPOSE_PS_TIMEOUT,
         ),
         |output| {
-            pin_inspected_config(&state_home, &project, &target, compose, output).map(|pinned| {
-                PinnedLaunch {
-                    up: if force {
-                        with_force_recreate(pinned.up)
-                    } else {
-                        pinned.up
-                    },
-                    ..pinned
-                }
+            pin_inspected_config(
+                &state_home,
+                &project,
+                &target,
+                compose,
+                &project_dir,
+                output,
+            )
+            .map(|pinned| PinnedLaunch {
+                up: if force {
+                    with_force_recreate(pinned.up)
+                } else {
+                    pinned.up
+                },
+                ..pinned
             })
         },
     )?;
-    attest_runtime(&target, spec, &labelled, &project, guard, report)
+    let report = if hardening_required {
+        report
+    } else {
+        EnsureReport {
+            compose_unverified: Some(
+                "open Compose profile uses user supplied policy at lower trust".into(),
+            ),
+        }
+    };
+    attest_runtime(&target, &labelled, &project, guard, report)
 }
 
 /// `docker compose … exec [-it] --index 1 [--workdir wd] <service> /bin/sh -lc <script>`.
@@ -1887,10 +2211,93 @@ mod tests {
     }
 
     #[test]
+    fn compose_profiles_are_resolved_once_and_deduplicated() {
+        assert_eq!(parse_compose_profiles(None), Vec::<String>::new());
+        assert_eq!(
+            parse_compose_profiles(Some("dev, test,dev")),
+            vec!["dev".to_owned(), "test".to_owned()]
+        );
+    }
+
+    #[test]
+    fn unresolved_compose_launch_inputs_are_detected() {
+        let env_file = r#"{"services":{"worker":{"env_file":"worker.env"}}}"#;
+        assert!(
+            unresolved_launch_inputs(env_file)
+                .unwrap()
+                .is_some_and(|reason| reason.contains("env_file"))
+        );
+        let secret = r#"{"secrets":{"token":{"environment":"TOKEN"}}}"#;
+        assert!(
+            unresolved_launch_inputs(secret)
+                .unwrap()
+                .is_some_and(|reason| reason.contains("secrets"))
+        );
+        assert_eq!(
+            unresolved_launch_inputs(r#"{"services":{"worker":{}}}"#).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn docker_context_is_resolved_once_and_remote_hardening_is_refused() {
+        let mut spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            ..SandboxSpec::default()
+        };
+        let mut target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        let mut active_context = "workbox";
+        resolve_docker_target_with(&mut target, &spec, None, None, |argv| {
+            match argv.get(2).map(String::as_str) {
+                Some("show") => Some((true, active_context.to_owned())),
+                Some("inspect") => {
+                    active_context = "other-context";
+                    Some((true, "unix:///run/docker.sock".into()))
+                }
+                _ => None,
+            }
+        })
+        .expect("local endpoint resolves");
+        assert_eq!(active_context, "other-context");
+        assert!(
+            target
+                .engine
+                .windows(2)
+                .any(|args| { args == ["--context", "workbox"] })
+        );
+
+        spec.read_only_root = true;
+        let mut remote_target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        let refusal = resolve_docker_target_with(
+            &mut remote_target,
+            &spec,
+            Some("tcp://example-host:2376".into()),
+            None,
+            |_| panic!("explicit DOCKER_HOST needs no context inspection"),
+        )
+        .expect_err("hardened launch must reject remote Docker daemon");
+        assert!(
+            refusal
+                .to_string()
+                .contains("verifiable local Docker endpoint")
+        );
+    }
+
+    #[test]
     fn up_argv_includes_files_project_and_services() {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let c = ComposeSpec {
             files: vec!["/a/c.yml".into(), "/a/o.yml".into()],
@@ -1900,8 +2307,20 @@ mod tests {
         assert_eq!(
             up_argv(&target, "proj", &c),
             vec![
-                "docker", "compose", "-f", "/a/c.yml", "-f", "/a/o.yml", "-p", "proj", "up", "-d",
-                "app", "db",
+                "docker",
+                "compose",
+                "-f",
+                "/a/c.yml",
+                "-f",
+                "/a/o.yml",
+                "-p",
+                "proj",
+                "--profile",
+                "dev",
+                "up",
+                "-d",
+                "app",
+                "db",
             ]
         );
     }
@@ -1933,6 +2352,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec!["base.yml".into(), "dev.yml".into()],
@@ -1949,6 +2369,8 @@ mod tests {
                 "dev.yml",
                 "-p",
                 "proj",
+                "--profile",
+                "dev",
                 "config",
                 "--services"
             ]
@@ -1960,6 +2382,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec!["base.yml".into(), "labels.json".into()],
@@ -1977,6 +2400,8 @@ mod tests {
                 "labels.json",
                 "-p",
                 "proj",
+                "--profile",
+                "dev",
                 "config",
                 "--format",
                 "json",
@@ -1991,6 +2416,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["base.yml".into(), "dev.yml".into()],
@@ -2120,6 +2546,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["compose.yml".into()],
@@ -2194,6 +2621,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             files: vec!["/a/c.yml".into(), "/a/o.yml".into()],
@@ -2506,6 +2934,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             files: vec!["/a/c.yml".into()],
@@ -2541,6 +2970,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             files: vec!["c.yml".into()],
@@ -2554,6 +2984,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             service: Some("app".into()),
@@ -2724,7 +3155,7 @@ mod tests {
             &shell(&up_script),
             &ps,
             &guard,
-            &[],
+            None,
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2743,7 +3174,7 @@ mod tests {
             &shell(&up_script),
             &ps,
             &guard,
-            &[],
+            None,
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2761,7 +3192,7 @@ mod tests {
             &shell(&up_script),
             &ps,
             &guard,
-            &[],
+            None,
             (
                 Duration::from_millis(200),
                 Duration::from_secs(2),
@@ -2800,7 +3231,7 @@ mod tests {
                 &shell(&up_script),
                 &ps,
                 &guard,
-                &[],
+                None,
                 (
                     Duration::from_secs(2),
                     Duration::from_secs(2),
@@ -2833,7 +3264,7 @@ mod tests {
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
-            &["GIT_DIR".into()],
+            Some(&["GIT_DIR".into()]),
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2856,7 +3287,7 @@ mod tests {
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
-            &["GIT_DIR".into()],
+            Some(&["GIT_DIR".into()]),
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2870,6 +3301,15 @@ mod tests {
             !marker.exists(),
             "up must not run without environment attestation"
         );
+    }
+
+    #[test]
+    fn remote_blocked_compose_environment_refuses_without_local_inspection() {
+        assert_eq!(remote_environment_policy_refusal(&[]), None);
+        let refusal = remote_environment_policy_refusal(&["GIT_DIR".into()])
+            .expect("remote blocked environment must refuse");
+        assert!(refusal.contains("remote placement"));
+        assert!(refusal.contains("GIT_DIR"));
     }
 
     #[test]
@@ -3027,6 +3467,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["/a/c.yml".into()],
@@ -3068,8 +3509,14 @@ mod tests {
     #[test]
     fn pinned_up_and_ps_argv_use_only_the_pinned_file_and_project_directory() {
         let target = ComposeTarget {
-            engine: vec!["docker".into(), "compose".into()],
+            engine: vec![
+                "docker".into(),
+                "--context".into(),
+                "build-host-1".into(),
+                "compose".into(),
+            ],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec!["/a/base.yml".into(), "/a/override.yml".into()],
@@ -3091,6 +3538,11 @@ mod tests {
                     .any(|args| args == ["--project-directory", "/a"])
             );
             assert!(argv.windows(2).any(|args| args == ["-p", "proj"]));
+            assert!(argv.windows(2).any(|args| args == ["--profile", "dev"]));
+            assert!(
+                argv.windows(2)
+                    .any(|args| args == ["--context", "build-host-1"])
+            );
             assert!(
                 !argv
                     .iter()
@@ -3125,7 +3577,7 @@ mod tests {
             &shell("false"),
             &shell("false"),
             &guard,
-            &[],
+            None,
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -3177,7 +3629,7 @@ mod tests {
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
-            &[],
+            None,
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -3207,7 +3659,7 @@ mod tests {
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
-            &[],
+            None,
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -3236,6 +3688,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec![
@@ -3245,11 +3698,13 @@ mod tests {
             service: Some("app".into()),
             run_services: vec!["db".into()],
         };
-        let output = r#"{"services":{"app":{"volumes":[{"source":"$${X}"}]}}}"#;
+        let output = r#"{"services":{"app":{"environment":{"FROM_HOST":"resolved"},"profiles":["dev"],"volumes":[{"source":"$${X}"}]}}}"#;
         let state_home = state.state_home();
         std::fs::create_dir_all(&state_home).expect("isolated state home exists");
-        let pinned = pin_inspected_config(&state_home, "proj", &target, &compose, output)
-            .expect("effective config is pinned");
+        let project_dir = Path::new("/workspace/project");
+        let pinned =
+            pin_inspected_config(&state_home, "proj", &target, &compose, project_dir, output)
+                .expect("effective config is pinned");
         let file = pinned.file.as_ref().expect("pinned file is returned");
         assert_eq!(std::fs::read_to_string(file).unwrap(), output);
         assert_eq!(
@@ -3266,10 +3721,28 @@ mod tests {
                     .any(|args| args == ["-f", file.to_str().unwrap()])
             );
             assert_eq!(argv.iter().filter(|arg| arg.as_str() == "-f").count(), 1);
+            assert!(argv.windows(2).any(|args| args == ["--profile", "dev"]));
         }
 
+        let second = pin_inspected_config(
+            &state_home,
+            "proj",
+            &target,
+            &compose,
+            project_dir,
+            "{\"services\":{\"second\":{}}}",
+        )
+        .expect("concurrent invocation receives a separate pinned file");
+        assert_ne!(pinned.file, second.file);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), output);
+        assert_eq!(
+            std::fs::read_to_string(second.file.as_ref().unwrap()).unwrap(),
+            "{\"services\":{\"second\":{}}}"
+        );
+
         let empty = ComposeSpec::default();
-        let result = pin_inspected_config(&state_home, "empty", &target, &empty, output);
+        let result =
+            pin_inspected_config(&state_home, "empty", &target, &empty, project_dir, output);
         match result {
             Err(error) => assert!(error.to_string().contains("no source file")),
             Ok(_) => panic!("missing Compose source file must refuse pinning"),

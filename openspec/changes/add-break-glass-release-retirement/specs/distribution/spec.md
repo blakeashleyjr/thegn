@@ -23,3 +23,33 @@ release.
 - **WHEN** confirmation is missing or mismatched, the release is a draft, or
   the release does not match the requested tag
 - **THEN** the workflow fails before deleting the release
+
+### Requirement: External publication uses a durable generation ledger
+
+The Homebrew and AUR publication brokers SHALL persist the verified release
+manifest identity and both targets' approved old and candidate tips to a
+dedicated protected Git ref before either target is updated. Each immutable
+intent SHALL bind the exact target repository and full branch ref and retain a
+recoverable candidate Git bundle. Ledger writes SHALL compare-and-swap the ref,
+preserve approved intents, and reject a conflicting manifest identity for the
+same tag. Each broker SHALL append observed target outcomes to the same ref so
+a later workflow run can recover state without Actions artifacts.
+
+#### Scenario: Concurrent brokers approve their target intents
+
+- **WHEN** Homebrew and AUR brokers record intents concurrently for one
+  verified manifest
+- **THEN** compare-and-swap retries preserve both target intents before either
+  broker pushes
+
+#### Scenario: A workflow stops before the first target push
+
+- **WHEN** both intents are approved and a workflow stops before publication
+- **THEN** a later workflow reads the protected ref and recovers the approved
+  tips without relying on prior workflow artifacts
+
+#### Scenario: A different manifest is dispatched for an approved tag
+
+- **WHEN** a workflow presents a conflicting manifest identity for a tag with
+  an existing ledger
+- **THEN** the broker refuses to replace the approved generation

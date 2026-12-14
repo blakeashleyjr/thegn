@@ -207,6 +207,14 @@ impl std::error::Error for IssueError {
     }
 }
 
+/// One provider page of issues and the opaque continuation for the next page.
+/// A missing continuation means the provider reported that the listing is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuePage {
+    pub issues: Vec<Issue>,
+    pub next_cursor: Option<String>,
+}
+
 impl IssueError {
     /// Construct the typed error returned by an absent optional operation.
     pub fn unsupported(op: &'static str) -> Self {
@@ -414,6 +422,19 @@ pub trait IssueBackend: Send + Sync {
         &'a self,
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>>;
+    /// Fetch one provider page. For this operation, a positive `filter.limit`
+    /// bounds rows in each page; callers continuing through pages should set it
+    /// to zero or their desired page size. Linear detects an immediate cursor
+    /// repeat; callers draining multiple pages own detection of longer cycles.
+    /// Providers must opt in when they can guarantee that the legacy list result
+    /// is a complete page.
+    fn list_issues_page<'a>(
+        &'a self,
+        _filter: &'a IssueFilter,
+        _continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<IssuePage, IssueError>> {
+        Box::pin(async { Err(IssueError::unsupported("issue list pagination")) })
+    }
     fn get_issue<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>>;
     fn create_issue<'a>(
         &'a self,
@@ -2491,6 +2512,22 @@ mod tests {
         assert!(matches!(&results[0].1, Ok(7)));
         assert_eq!(results[1].0, "B");
         assert!(matches!(&results[1].1, Err(IssueError::Timeout(_))));
+    }
+
+    #[test]
+    fn providers_without_page_support_return_typed_unsupported() {
+        let backend = FixedBackend {
+            id: "fixed".into(),
+            issues: vec![fixed_issue("one")],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(backend.list_issues_page(&IssueFilter::default(), None)),
+            Err(IssueError::Unsupported("issue list pagination"))
+        ));
     }
 
     #[test]

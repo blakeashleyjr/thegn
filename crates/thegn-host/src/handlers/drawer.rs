@@ -45,10 +45,11 @@ pub(crate) fn toggle_files(
     cfg: &Config,
     scope: DrawerScope,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     panes: &mut Panes,
     rect: Rect,
 ) {
-    runtime.toggle(cfg, scope, dir, panes, rect);
+    runtime.toggle(cfg, scope, dir, git_identity, panes, rect);
 }
 
 pub(crate) fn cycle(
@@ -56,22 +57,25 @@ pub(crate) fn cycle(
     cfg: &Config,
     scope: DrawerScope,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     panes: &mut Panes,
     rect: Rect,
 ) -> Option<String> {
-    runtime.cycle(cfg, scope, dir, panes, rect)
+    runtime.cycle(cfg, scope, dir, git_identity, panes, rect)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select(
     runtime: &mut DrawerRuntime,
     cfg: &Config,
     scope: DrawerScope,
     occupant_id: &str,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     panes: &mut Panes,
     rect: Rect,
 ) -> bool {
-    runtime.select(cfg, scope, occupant_id, dir, panes, rect)
+    runtime.select(cfg, scope, occupant_id, dir, git_identity, panes, rect)
 }
 
 #[cfg(test)]

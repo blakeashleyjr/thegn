@@ -877,19 +877,39 @@ impl Machine0Provider {
             .await?
             .filter(|vm| !vm.id.is_empty())
             .ok_or_else(|| anyhow!("machine0: vm {name} vanished before provisioning"))?;
+        let endpoint = self.spec.endpoint.trim();
+        let endpoint = if endpoint.is_empty() {
+            mcp::DEFAULT_ENDPOINT
+        } else {
+            endpoint
+        };
+        let provider_authority = crate::provider::authority_key(endpoint)
+            .context("machine0: canonicalize provisioning provider authority")?;
+        let controller_id = tokio::task::spawn_blocking(crate::vps::controller::controller_id)
+            .await
+            .context("machine0: controller identity worker failed")?
+            .context("machine0: load controller identity for provisioning attestation")?;
         let vm_name = name.to_string();
         let record =
             tokio::task::spawn_blocking(move || attest::load_in(&attest::state_root(), &vm_name))
                 .await
                 .context("machine0: attestation read worker failed")?;
-        if attest::attested(record.as_ref(), &vm.id, &plan.identity) {
+        if attest::attested(
+            record.as_ref(),
+            &vm.id,
+            &controller_id,
+            &provider_authority,
+            &plan.identity,
+        ) {
             return Ok(());
         }
         self.provision_nixos_with(name, &plan).await?;
         let attestation = attest::Attestation {
-            version: 1,
+            version: 2,
             vm_name: name.to_string(),
             vm_id: vm.id,
+            controller_id,
+            provider_authority,
             flake_identity: plan.identity,
             attested_at: match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                 Ok(duration) => duration.as_secs() as i64,
@@ -3100,9 +3120,11 @@ mod tests {
         attest::store_in(
             root.path(),
             &attest::Attestation {
-                version: 1,
+                version: 2,
                 vm_name: "dev".into(),
                 vm_id: "vm-1".into(),
+                controller_id: "controller-1".into(),
+                provider_authority: "https://app.machine0.io:443".into(),
                 flake_identity: "ref:x".into(),
                 attested_at: 1,
             },

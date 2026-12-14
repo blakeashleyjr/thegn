@@ -339,6 +339,11 @@ pub(crate) fn persist_critical(job: impl FnOnce(&Db) + Send + 'static) {
     persist_critical_for(writer(), job);
 }
 
+/// Queue a critical job and report whether the writer accepted it.
+pub(crate) fn persist_critical_reported(job: impl FnOnce(&Db) + Send + 'static) -> bool {
+    persist_critical_for(writer(), job)
+}
+
 #[cfg(test)]
 pub(crate) fn persist_critical_to_closed_writer_for_test(
     job: impl FnOnce(&Db) + Send + 'static,

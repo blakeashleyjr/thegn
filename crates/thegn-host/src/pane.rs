@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use portable_pty::{MasterPty, PtySize};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use termwiz::terminal::TerminalWaker;
@@ -30,6 +31,226 @@ const REPLAY_STAMP_WINDOW: std::time::Duration = std::time::Duration::from_milli
 
 const STREAM_STDIN_CHUNK: usize = 32 << 10;
 const STREAM_STDIN_MAX_CHUNKS: usize = 64;
+const COMMAND_HISTORY_CAPACITY: usize = 1_000;
+const MAX_CAPTURED_COMMAND_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc133Mark {
+    PromptStart,
+    PromptEnd,
+    CommandStart,
+    CommandFinished,
+    SecondaryPrompt,
+}
+
+#[derive(Default)]
+struct Osc133Parser {
+    state: u8,
+    payload: Vec<u8>,
+    overflow: bool,
+}
+
+impl Osc133Parser {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<(usize, Osc133Mark)> {
+        let mut marks = Vec::new();
+        for (index, &byte) in bytes.iter().enumerate() {
+            match self.state {
+                0 => {
+                    if byte == 0x1b {
+                        self.state = 1;
+                    }
+                }
+                1 => match byte {
+                    b']' => {
+                        self.state = 2;
+                        self.payload.clear();
+                        self.overflow = false;
+                    }
+                    _ => self.state = if byte == 0x1b { 1 } else { 0 },
+                },
+                2 => match byte {
+                    0x18 | 0x1a => self.reset(),
+                    0x07 => {
+                        if !self.overflow
+                            && let Some(mark) = parse_osc133(&self.payload)
+                        {
+                            marks.push((index + 1, mark));
+                        }
+                        self.state = 0;
+                    }
+                    0x1b => self.state = 3,
+                    _ => self.push_payload(byte),
+                },
+                3 => match byte {
+                    0x18 | 0x1a => self.reset(),
+                    b'\\' => {
+                        if !self.overflow
+                            && let Some(mark) = parse_osc133(&self.payload)
+                        {
+                            marks.push((index + 1, mark));
+                        }
+                        self.state = 0;
+                    }
+                    _ => {
+                        self.push_payload(0x1b);
+                        self.push_payload(byte);
+                        self.state = 2;
+                    }
+                },
+                _ => self.reset(),
+            }
+        }
+        marks
+    }
+
+    fn reset(&mut self) {
+        self.state = 0;
+        self.payload.clear();
+        self.overflow = false;
+    }
+
+    fn push_payload(&mut self, byte: u8) {
+        if self.payload.len() < 128 {
+            self.payload.push(byte);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
+fn parse_osc133(payload: &[u8]) -> Option<Osc133Mark> {
+    if payload.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return None;
+    }
+    let fields: Vec<_> = payload.split(|byte| *byte == b';').collect();
+    if *fields.first()? != b"133" || fields.len() < 2 {
+        return None;
+    }
+    let marker = fields[1];
+    let mut has_kind = false;
+    let mut has_aid = false;
+    let mut has_status = false;
+    let valid = match marker {
+        b"A" | b"N" => fields[2..].iter().all(|field| {
+            if field.starts_with(b"k=") {
+                let kind = &field[2..];
+                if has_kind
+                    || !(kind == b"i" || kind == b"s" || kind == b"c" || kind == b"r")
+                {
+                    return false;
+                }
+                has_kind = true;
+                true
+            } else if valid_aid(field) && !has_aid {
+                has_aid = true;
+                true
+            } else {
+                false
+            }
+        }),
+        b"B" | b"C" => fields[2..].iter().all(|field| {
+            if valid_aid(field) && !has_aid {
+                has_aid = true;
+                true
+            } else {
+                false
+            }
+        }),
+        b"D" => fields[2..].iter().all(|field| {
+            if valid_aid(field) && !has_aid {
+                has_aid = true;
+                true
+            } else if !has_status
+                && !field.is_empty()
+                && field.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(field)
+                    .ok()
+                    .and_then(|status| status.parse::<u16>().ok())
+                    .is_some_and(|status| status <= 255)
+            {
+                has_status = true;
+                true
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    match marker {
+        b"A" | b"N"
+            if fields[2..]
+                .iter()
+                .any(|field| *field == b"k=s" || *field == b"k=c" || *field == b"k=r") =>
+        {
+            Some(Osc133Mark::SecondaryPrompt)
+        }
+        b"A" | b"N" => Some(Osc133Mark::PromptStart),
+        b"B" => Some(Osc133Mark::PromptEnd),
+        b"C" => Some(Osc133Mark::CommandStart),
+        b"D" => Some(Osc133Mark::CommandFinished),
+        _ => None,
+    }
+}
+
+fn valid_aid(field: &[u8]) -> bool {
+    field.strip_prefix(b"aid=").is_some_and(|value| {
+        !value.is_empty()
+            && value
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte))
+    })
+}
+
+fn decode_edited_command(bytes: &[u8]) -> String {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\x08' | b'\x7f' => {
+                if output.last().is_some_and(|byte| *byte != b'\n') {
+                    output.pop();
+                }
+                // Common terminal echo for erase is BS, space, BS.
+                if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08') {
+                    index += 2;
+                }
+            }
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                output.push(b'\n');
+                index += 1;
+            }
+            b'\r' => {
+                let line_start = output.iter().rposition(|byte| *byte == b'\n').map_or(0, |i| i + 1);
+                output.truncate(line_start);
+            }
+            byte => output.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).trim().to_string()
+}
+
+/// One completed command captured between OSC 133 prompt-end and command-start
+/// marks. `history_position` is the absolute line count at B.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRecord {
+    #[allow(dead_code)]
+    pub command: String,
+    pub history_position: u64,
+    /// True when capture stopped at the configured byte limit.
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+struct CommandCapture {
+    history_position: u64,
+    bytes: Vec<u8>,
+    truncated: bool,
+    ignore_prompt: bool,
+}
 
 #[cfg(test)]
 #[path = "platform/pty_drop_witness.rs"]
@@ -66,13 +287,28 @@ pub enum ExecOpen {
         session: String,
         cols: u16,
         rows: u16,
-        /// Fresh-open spec to RE-OPEN the exec if the reattach is a dead/stale
-        /// session — e.g. one that didn't survive a thegn restart or a sandbox
-        /// suspend. Without it a stale reattach can only re-attach to the corpse:
-        /// a broken/frozen shell that flaps back to the loading splash. With it,
-        /// the reconnect loop opens a fresh working shell (fs/cwd preserved).
-        fallback: thegn_svc::provider::ExecSpec,
+        /// Fresh launch configuration used only after authoritative absence.
+        /// Deferred resolvers run in the relay task, off the event loop.
+        fallback: ExecFallback,
     },
+}
+
+/// The replacement launch configuration for an attach.
+///
+/// `Prepared` keeps existing callers working while launch preparation moves
+/// behind the exact-session check. `Deferred` is consumed at most once and
+/// only after absence is proven.
+pub enum ExecFallback {
+    Prepared(thegn_svc::provider::ExecSpec),
+    // Existing production attach callers still pass prepared specs while they
+    // migrate to deferred resolution.
+    #[allow(dead_code)]
+    Deferred(
+        Box<
+            dyn FnOnce() -> futures::future::BoxFuture<'static, Result<thegn_svc::provider::ExecSpec>>
+                + Send,
+        >,
+    ),
 }
 
 /// What a pane's reader thread emits (tagged with the pane id so one shared
@@ -128,6 +364,11 @@ pub struct PtyPane {
     /// Stateful ANSI stripper carried across PTY read chunks so sequences that
     /// arrive split at a chunk boundary are handled correctly.
     history_stripper: AnsiStripper,
+    command_mark_parser: Osc133Parser,
+    command_capture_stripper: AnsiStripper,
+    command_capture: Option<CommandCapture>,
+    command_history: VecDeque<CommandRecord>,
+    command_integration_seen: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
     /// [`crate::platform::proc::cwd_of`]) at persist time so a resurrected pane
@@ -421,6 +662,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: pty.pid,
             child_process: Some(pty.process),
             pending_relaunch: None,
@@ -511,6 +757,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -715,6 +966,10 @@ impl PtyPane {
     /// the plain-text history ring. Drain-without-render is just this without
     /// a subsequent compose.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_generation(bytes, true);
+    }
+
+    pub(crate) fn feed_generation(&mut self, bytes: &[u8], admit_capture: bool) {
         self.last_output_at = Some(std::time::Instant::now());
         if self.loop_fed.load(std::sync::atomic::Ordering::Relaxed) {
             self.emulator.advance(bytes);
@@ -732,6 +987,65 @@ impl PtyPane {
         self.predictor
             .on_server_output(now, (cursor.0 as usize, cursor.1 as usize), &cell);
         let stamp = self.capture_stamp();
+        if !admit_capture {
+            self.feed_history_segment(bytes, stamp);
+            self.prune_command_history();
+            if let Some(rec) = &mut self.record {
+                rec.push_bytes(bytes, std::time::Instant::now());
+            }
+            return;
+        }
+        let marks = self.command_mark_parser.feed(bytes);
+        let mut start = 0;
+        for (end, mark) in marks {
+            self.feed_history_segment(&bytes[start..end], stamp);
+            self.handle_command_mark(mark);
+            start = end;
+        }
+        self.feed_history_segment(&bytes[start..], stamp);
+        self.prune_command_history();
+        // Time-travel recording tap: a third sink beside the emulator and the
+        // history ring. `None` (replay disabled) ⇒ one null check, zero alloc.
+        if let Some(rec) = &mut self.record {
+            rec.push_bytes(bytes, std::time::Instant::now());
+        }
+    }
+
+    fn feed_history_segment(&mut self, bytes: &[u8], stamp: std::time::SystemTime) {
+        if let Some(capture) = &mut self.command_capture
+            && !capture.ignore_prompt
+            && !capture.truncated
+        {
+            // Decode a byte at a time so cursor-forward operations cannot
+            // expand a single PTY slice into an unbounded temporary buffer.
+            let mut decoded = Vec::with_capacity(256);
+            let mut index = 0;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if byte == b'\x08' || byte == b'\x7f' {
+                    if capture.bytes.last().is_some_and(|previous| *previous != b'\n') {
+                        capture.bytes.pop();
+                    }
+                    if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08') {
+                        index += 2;
+                    }
+                    index += 1;
+                    continue;
+                }
+                let before = capture.bytes.len();
+                decoded.clear();
+                self.command_capture_stripper
+                    .strip_into(std::slice::from_ref(&byte), &mut decoded);
+                let remaining = MAX_CAPTURED_COMMAND_BYTES.saturating_sub(before);
+                let copied = decoded.len().min(remaining);
+                capture.bytes.extend_from_slice(&decoded[..copied]);
+                if copied < decoded.len() {
+                    capture.truncated = true;
+                    break;
+                }
+                index += 1;
+            }
+        }
         feed_bytes_to_history_at(
             bytes,
             &mut self.history,
@@ -739,11 +1053,86 @@ impl PtyPane {
             &mut self.history_stripper,
             stamp,
         );
-        // Time-travel recording tap: a third sink beside the emulator and the
-        // history ring. `None` (replay disabled) ⇒ one null check, zero alloc.
-        if let Some(rec) = &mut self.record {
-            rec.push_bytes(bytes, std::time::Instant::now());
+    }
+
+    fn handle_command_mark(&mut self, mark: Osc133Mark) {
+        match mark {
+            Osc133Mark::PromptEnd => {
+                self.command_integration_seen = true;
+                let continuation = self
+                    .command_capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.ignore_prompt);
+                if continuation {
+                    if let Some(capture) = self.command_capture.as_mut() {
+                        capture.ignore_prompt = false;
+                    }
+                } else {
+                    self.command_capture = Some(CommandCapture {
+                        history_position: self
+                            .history_stripper
+                            .current_line_position(&self.history),
+                        ..CommandCapture::default()
+                    });
+                    self.command_capture_stripper = AnsiStripper::default();
+                }
+            }
+            Osc133Mark::CommandStart => {
+                if let Some(capture) = self.command_capture.take() {
+                    let command = decode_edited_command(&capture.bytes);
+                    if !command.is_empty() {
+                        if self.command_history.len() == COMMAND_HISTORY_CAPACITY {
+                            self.command_history.pop_front();
+                        }
+                        self.command_history.push_back(CommandRecord {
+                            command,
+                            history_position: capture.history_position,
+                            truncated: capture.truncated,
+                        });
+                    }
+                }
+            }
+            Osc133Mark::SecondaryPrompt => {
+                if let Some(capture) = &mut self.command_capture {
+                    capture.ignore_prompt = true;
+                }
+            }
+            Osc133Mark::PromptStart | Osc133Mark::CommandFinished => {
+                self.command_capture = None;
+            }
         }
+    }
+
+    pub(crate) fn reset_command_capture(&mut self, reset_availability: bool) {
+        self.command_mark_parser.reset();
+        self.command_capture = None;
+        self.command_capture_stripper = AnsiStripper::default();
+        if reset_availability {
+            self.command_integration_seen = false;
+        }
+    }
+
+    fn prune_command_history(&mut self) {
+        let oldest_history_position = self.history.oldest_line_position();
+        while self
+            .command_history
+            .front()
+            .is_some_and(|record| record.history_position < oldest_history_position)
+        {
+            self.command_history.pop_front();
+        }
+    }
+
+    /// Whether this pane has received a valid OSC 133 shell-integration mark.
+    #[allow(dead_code)]
+    pub fn command_capture_available(&self) -> bool {
+        self.command_integration_seen
+    }
+
+    /// Completed command records still covered by the pane's retained history.
+    #[allow(dead_code)]
+    pub fn command_history(&self) -> &VecDeque<CommandRecord> {
+        &self.command_history
     }
 
     /// Route this pane's grid parsing back onto the event loop (the corner
@@ -1034,6 +1423,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -1245,32 +1639,41 @@ async fn relay_exec_owned(
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     };
-    let (cols, rows) = match &open {
-        ExecOpen::Open(spec) => (spec.cols, spec.rows),
-        ExecOpen::Attach { cols, rows, .. } => (*cols, *rows),
-    };
-    // Keep the open spec so a permanently-dropped session can be RE-OPENED fresh
-    // (not just reattached) — opening a new exec resumes a suspended/restarted
-    // sandbox and restores input. Restored panes carry the same fallback spec.
-    let reopen_spec = match &open {
-        ExecOpen::Open(spec) => Some(spec.clone()),
-        ExecOpen::Attach { fallback, .. } => Some(fallback.clone()),
-    };
+    let (initial_open, initial_attach, cols, rows, mut reopen_spec, mut deferred_fallback) =
+        match open {
+            ExecOpen::Open(spec) => (
+                Some(spec.clone()),
+                None,
+                spec.cols,
+                spec.rows,
+                Some(spec),
+                None,
+            ),
+            ExecOpen::Attach {
+                session,
+                cols,
+                rows,
+                fallback,
+            } => {
+                let (prepared, deferred) = match fallback {
+                    ExecFallback::Prepared(spec) => (Some(spec), None),
+                    ExecFallback::Deferred(resolve) => (None, Some(resolve)),
+                };
+                (None, Some(session), cols, rows, prepared, deferred)
+            }
+        };
+    let is_attach = initial_attach.is_some();
     tracing::debug!(
         target: "thegn::sandbox",
         provider = %provider_name, sandbox = %sandbox_id, %cols, %rows,
-        attach = matches!(open, ExecOpen::Attach { .. }),
+        attach = is_attach,
         "native exec: opening interactive session"
     );
     let mut fell_back = false;
-    let opened = match open {
-        ExecOpen::Open(spec) => source.open(&spec).await,
-        ExecOpen::Attach {
-            session,
-            cols,
-            rows,
-            fallback,
-        } => match crate::pane_recovery::recover(
+    let opened = if let Some(spec) = initial_open {
+        source.open(&spec).await
+    } else if let Some(session) = initial_attach {
+        match crate::pane_recovery::recover(
             source.as_ref(),
             &session,
             cols,
@@ -1286,10 +1689,35 @@ async fn relay_exec_owned(
                     target: "thegn::sandbox", pane = id, sandbox = %sandbox_id, session = %session,
                     "persisted session is authoritatively absent; opening a FRESH session (the previous shell's state is gone)"
                 );
-                match source.open(&fallback).await {
-                    Ok(session) => {
-                        fell_back = true;
-                        Ok(session)
+                // Prepare a replacement only after this exact session is known absent.
+                let spec = if let Some(spec) = reopen_spec.as_ref() {
+                    Ok(spec.clone())
+                } else if let Some(resolve) = deferred_fallback.take() {
+                    match crate::pane_recovery::cancellable(resolve(), &ctrl_rx).await {
+                        Some(result) => result,
+                        None => {
+                            crate::pane_recovery::close_owned(
+                                source.as_ref(),
+                                Some(session),
+                                detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                } else {
+                    Err(anyhow::anyhow!("attach fallback was already consumed"))
+                };
+                match spec {
+                    Ok(spec) => {
+                        reopen_spec = Some(spec.clone());
+                        match source.open(&spec).await {
+                            Ok(session) => {
+                                fell_back = true;
+                                Ok(session)
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     Err(error) => Err(error),
                 }
@@ -1308,7 +1736,9 @@ async fn relay_exec_owned(
                     "session recovery exhausted without authoritative absence; refusing to open a duplicate shell");
                 Err(error)
             }
-        },
+        }
+    } else {
+        Err(anyhow::anyhow!("pane open state was empty"))
     };
     let mut session = match opened {
         Ok(s) => {
@@ -1470,6 +1900,28 @@ async fn relay_exec_owned(
                     //    shell process; fs/cwd preserved). This is the
                     //    "suspend-idle, recover-on-return" path so a backgrounded
                     //    remote pane never becomes a permanently dead shell.
+                    if may_reopen && reopen_spec.is_none()
+                        && let Some(resolve) = deferred_fallback.take()
+                    {
+                        match crate::pane_recovery::cancellable(resolve(), &ctrl_rx).await {
+                            Some(Ok(spec)) => reopen_spec = Some(spec),
+                            Some(Err(error)) => tracing::warn!(
+                                target: "thegn::sandbox",
+                                pane = id,
+                                %error,
+                                "could not resolve fresh exec fallback"
+                            ),
+                            None => {
+                                crate::pane_recovery::close_owned(
+                                    source.as_ref(),
+                                    sid.clone(),
+                                    detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
                     if may_reopen && let Some(spec) = &reopen_spec {
                         let mut spec = spec.clone();
                         spec.cols = current_size.0;
@@ -1992,6 +2444,138 @@ mod tests {
     }
 
     #[test]
+    fn osc_133_captures_only_completed_command_spans() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"cargo test\r\n");
+        assert!(!pane.command_capture_available());
+        pane.feed(
+            b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07build output cargo test\r\n",
+        );
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history().len(), 2);
+        assert!(
+            pane.command_history()
+                .iter()
+                .all(|record| record.command == "cargo test")
+        );
+        assert_eq!(pane.command_history()[0].history_position, 1);
+    }
+
+    #[test]
+    fn osc_133_scanner_handles_fragments_invalid_fields_and_cancellation() {
+        let mut parser = Osc133Parser::default();
+        assert!(parser.feed(b"\x1b]13").is_empty());
+        assert_eq!(parser.feed(b"3;B\x07"), vec![(4, Osc133Mark::PromptEnd)]);
+        assert!(parser.feed(b"\x1b]133;D;256\x07").is_empty());
+        assert!(parser.feed(b"\x1b]133;B;aid=ok\x18").is_empty());
+        assert_eq!(
+            parser.feed(b"\x1b]133;D;255;aid=zsh\x07"),
+            vec![(20, Osc133Mark::CommandFinished)]
+        );
+        assert_eq!(
+            parser.feed(b"\x1b]133;A;k=s;aid=zsh\x1b\\"),
+            vec![(21, Osc133Mark::SecondaryPrompt)]
+        );
+    }
+
+    #[test]
+    fn osc_133_captures_multiline_commands_and_prunes_evicted_positions() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(2);
+        pane.feed(b"before\n");
+        pane.feed(b"\x1b]133;B\x07cargo test \\\n--lib\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command, "cargo test \\\n--lib");
+        pane.feed(b"one\ntwo\nthree\n");
+        assert!(pane.command_history().is_empty());
+    }
+
+    #[test]
+    fn osc_133_capture_uses_edited_input_and_skips_zsh_secondary_prompt() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07echo a\x08b\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command, "echo b");
+
+        pane.feed(b"\x1b]133;B\x07echo one\n");
+        pane.feed(b"\x1b]133;A;k=s\x07% ");
+        pane.feed(b"\x1b]133;B\x07echo two\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[1].command, "echo one\necho two");
+    }
+
+    #[test]
+    fn osc_133_cancelled_input_and_new_prompt_discard_open_capture() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07cancel this\x1b]133;D\x07ordinary\x1b]133;C\x07");
+        assert!(pane.command_history().is_empty());
+        pane.feed(b"\x1b]133;B\x07fresh command\x1b]133;C\x07");
+        assert_eq!(pane.command_history().len(), 1);
+        assert_eq!(pane.command_history()[0].command, "fresh command");
+    }
+
+    #[test]
+    fn osc_133_requires_input_boundary_and_recovers_from_bad_or_cancelled_marks() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;D;bad\x07");
+        assert!(!pane.command_capture_available());
+        assert!(pane.command_history().is_empty());
+
+        pane.feed(b"\x1b]133;B;bad=field\x07\x1b]133;B;0\x01\x07\x1b]133;B\x18");
+        assert!(!pane.command_capture_available());
+        pane.feed(b"\x1b]133;");
+        pane.feed(b"B\x07valid input\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history()[0].command, "valid input");
+    }
+
+    #[test]
+    fn osc_133_uses_rewritten_row_position_and_prunes_on_next_append() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(1);
+        pane.feed(b"old row\n");
+        pane.feed(b"\x1b[1A\x1b[2K\x1b]133;B\x07rewritten command\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].history_position, 0);
+        pane.feed(b"next append\n");
+        assert!(pane.command_history().is_empty());
+    }
+
+    #[test]
+    fn osc_133_capture_marks_command_truncated_at_byte_limit() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(8);
+        pane.feed(b"\x1b]133;B\x07");
+        pane.feed(&vec![b'x'; MAX_CAPTURED_COMMAND_BYTES + 128]);
+        pane.feed(b"\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command.len(), MAX_CAPTURED_COMMAND_BYTES);
+        assert!(pane.command_history()[0].truncated);
+        assert!(!pane.history.is_empty());
+        assert!(pane.command_history()[0].history_position >= pane.history.oldest_line_position());
+    }
+
+    #[test]
+    fn osc_133_state_does_not_cross_stream_generation_boundary() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07old input\x1b]133;");
+        pane.reset_command_capture(true);
+        // Chunks still queued from the old generation update history but do not
+        // feed the reset scanner or capture state.
+        pane.feed_generation(b"B\x07\x1b]133;C\x07", false);
+        assert!(!pane.command_capture_available());
+        assert!(pane.command_history().is_empty());
+        pane.feed(b"\x1b]133;B\x07fresh input\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history().len(), 1);
+        assert_eq!(pane.command_history()[0].command, "fresh input");
+    }
+
+    #[test]
     fn stream_large_input_is_sent_as_ordered_chunks() {
         let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel(4);
         let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
@@ -2429,6 +3013,7 @@ mod tests {
     struct TestSource {
         session: Mutex<Option<ExecSession>>,
         kills: Arc<Mutex<Vec<String>>>,
+        opens: Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl crate::pane_source::ExecSource for TestSource {
@@ -2436,6 +3021,8 @@ mod tests {
             &'a self,
             _spec: &'a thegn_svc::provider::ExecSpec,
         ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            self.opens
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 self.session
                     .lock()
@@ -2469,6 +3056,97 @@ mod tests {
         }
     }
 
+    struct ReplayAttachSource(Mutex<Option<ExecSession>>);
+
+    impl crate::pane_source::ExecSource for ReplayAttachSource {
+        fn open<'a>(
+            &'a self,
+            _: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("live attach must not open")) })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            session: &'a str,
+            _: u16,
+            _: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                assert_eq!(session, "live-sid");
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("attach exhausted"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_attach_replays_without_resolving_fallback() {
+        let (frames_tx, frames) = tokio_mpsc::channel(8);
+        frames_tx
+            .send(ExecFrame::Stdout(b"replay".to_vec()))
+            .await
+            .unwrap();
+        let (control, _downstream) = tokio_mpsc::channel(8);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("live-sid".into()));
+        let source = Arc::new(ReplayAttachSource(Mutex::new(Some(ExecSession {
+            frames,
+            control,
+            session_id,
+        }))));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, mut event_rx) = tokio_mpsc::channel(8);
+        let (controls, control_rx) = tokio_mpsc::channel(8);
+        let relay = tokio::spawn(relay_exec_owned(
+            4,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "live-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async {
+                        Ok(thegn_svc::provider::ExecSpec {
+                            argv: vec!["/bin/sh".into()],
+                            tty: true,
+                            cols: 80,
+                            rows: 24,
+                            env: vec![],
+                            cwd: None,
+                        })
+                    })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
+        ));
+
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PaneEvent::Output(4, bytes)) if bytes == b"replay"
+        ));
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(controls);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn blocked_control_owner_close_kills_once_and_detach_preserves_session() {
         for detached in [false, true] {
@@ -2486,6 +3164,7 @@ mod tests {
                     session_id,
                 })),
                 kills: kills.clone(),
+                opens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             });
             let (input, controls) = tokio_mpsc::channel(1);
             input
@@ -2559,6 +3238,7 @@ mod tests {
         // The daemon adapter's shape: the sid is announced at construction.
         let (_sid_tx, sid_rx) = tokio::sync::watch::channel(Some("fresh-sid".to_string()));
         let kills = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let source = Arc::new(TestSource {
             session: Mutex::new(Some(ExecSession {
                 frames: frames_rx,
@@ -2566,6 +3246,7 @@ mod tests {
                 session_id: sid_rx,
             })),
             kills: kills.clone(),
+            opens: opens.clone(),
         });
 
         let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
@@ -2573,6 +3254,8 @@ mod tests {
         let cell = Arc::new(Mutex::new(None));
         let detach = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
         let spec = thegn_svc::provider::ExecSpec {
             argv: vec!["/bin/sh".into()],
             tty: true,
@@ -2590,7 +3273,10 @@ mod tests {
                 session: "dead-sid".into(),
                 cols: 80,
                 rows: 24,
-                fallback: spec,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move { Ok(spec) })
+                })),
             },
             tx,
             None,
@@ -2620,6 +3306,8 @@ mod tests {
             Some("fresh-sid"),
             "sid must seed from the watch's initial value"
         );
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         // 4. Dropping the pane WITHOUT a detach mark = explicit close: the
         //    relay kills the server-side session.
         drop(ctrl_tx);
@@ -2666,6 +3354,8 @@ mod tests {
             .build()
             .unwrap();
         let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
         let source = Arc::new(TransientAttachSource {
             opens: opens.clone(),
         });
@@ -2680,14 +3370,19 @@ mod tests {
                 session: "still-live".into(),
                 cols: 80,
                 rows: 24,
-                fallback: thegn_svc::provider::ExecSpec {
-                    argv: vec!["/bin/sh".into()],
-                    tty: true,
-                    cols: 80,
-                    rows: 24,
-                    env: vec![],
-                    cwd: None,
-                },
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async {
+                        Ok(thegn_svc::provider::ExecSpec {
+                            argv: vec!["/bin/sh".into()],
+                            tty: true,
+                            cols: 80,
+                            rows: 24,
+                            env: vec![],
+                            cwd: None,
+                        })
+                    })
+                })),
             },
             tx,
             None,
@@ -2697,11 +3392,329 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
         ));
         assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(matches!(rx.blocking_recv(), Some(PaneEvent::Output(9, _))));
         assert!(matches!(
             rx.blocking_recv(),
             Some(PaneEvent::Exit(9, Some(1)))
         ));
+    }
+
+    #[tokio::test]
+    async fn fallback_resolver_failure_does_not_open() {
+        let (_frames_tx, frames) = tokio_mpsc::channel(1);
+        let (control, _downstream) = tokio_mpsc::channel(1);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("replacement".into()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Arc::new(TestSource {
+            session: Mutex::new(Some(ExecSession {
+                frames,
+                control,
+                session_id,
+            })),
+            kills: Arc::new(Mutex::new(Vec::new())),
+            opens: opens.clone(),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, mut event_rx) = tokio_mpsc::channel(8);
+        let (_controls, control_rx) = tokio_mpsc::channel(1);
+        relay_exec(
+            5,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "dead-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Err(anyhow::anyhow!("launch resolution failed")) })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(matches!(event_rx.recv().await, Some(PaneEvent::Output(5, _))));
+        assert!(matches!(event_rx.recv().await, Some(PaneEvent::Exit(5, Some(1)))));
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_fallback_resolution_discards_result() {
+        let (_frames_tx, frames) = tokio_mpsc::channel(1);
+        let (control, _downstream) = tokio_mpsc::channel(1);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("replacement".into()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Arc::new(TestSource {
+            session: Mutex::new(Some(ExecSession {
+                frames,
+                control,
+                session_id,
+            })),
+            kills: Arc::new(Mutex::new(Vec::new())),
+            opens: opens.clone(),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let resolver_started = Arc::new(tokio::sync::Notify::new());
+        let started = resolver_started.clone();
+        let (events, _event_rx) = tokio_mpsc::channel(8);
+        let (controls, control_rx) = tokio_mpsc::channel(1);
+        let relay = tokio::spawn(relay_exec_owned(
+            6,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "dead-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    started.notify_one();
+                    Box::pin(std::future::pending::<anyhow::Result<
+                        thegn_svc::provider::ExecSpec,
+                    >>())
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            resolver_started.notified(),
+        )
+        .await
+        .unwrap();
+        drop(controls);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn owner_close_immediately_before_fallback_resolution_completes_discards_result() {
+        let (_frames_tx, frames) = tokio_mpsc::channel(1);
+        let (control, _downstream) = tokio_mpsc::channel(1);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("replacement".into()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Arc::new(TestSource {
+            session: Mutex::new(Some(ExecSession {
+                frames,
+                control,
+                session_id,
+            })),
+            kills: Arc::new(Mutex::new(Vec::new())),
+            opens: opens.clone(),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, _event_rx) = tokio_mpsc::channel(8);
+        let (controls, control_rx) = tokio_mpsc::channel(1);
+        relay_exec(
+            7,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "dead-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        drop(controls);
+                        Ok(thegn_svc::provider::ExecSpec {
+                            argv: vec!["/bin/sh".into()],
+                            tty: true,
+                            cols: 80,
+                            rows: 24,
+                            env: vec![],
+                            cwd: None,
+                        })
+                    })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    struct DeferredReconnectSource {
+        attached: Mutex<Option<ExecSession>>,
+        replacement: Mutex<Option<ExecSession>>,
+        opened_specs: Mutex<Vec<thegn_svc::provider::ExecSpec>>,
+    }
+
+    impl crate::pane_source::ExecSource for DeferredReconnectSource {
+        fn open<'a>(
+            &'a self,
+            spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                self.opened_specs.lock().unwrap().push(spec.clone());
+                self.replacement
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("replacement exhausted"))
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            session: &'a str,
+            _: u16,
+            _: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                assert_eq!(session, "deferred-reconnect-sid");
+                self.attached
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("session gone (reaped)"))
+            })
+        }
+
+        fn session_absent<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_reconnect_replays_then_opens_once_with_resolved_configuration() {
+        let (replay_tx, replay_frames) = tokio_mpsc::channel(8);
+        replay_tx
+            .send(ExecFrame::Stdout(b"replayed".to_vec()))
+            .await
+            .unwrap();
+        let (replay_control, mut replay_control_rx) = tokio_mpsc::channel(8);
+        let (_replay_sid_tx, replay_sid) =
+            tokio::sync::watch::channel(Some("deferred-reconnect-sid".into()));
+        let (replacement_frames_tx, replacement_frames) = tokio_mpsc::channel(8);
+        let (replacement_control, _replacement_control_rx) = tokio_mpsc::channel(8);
+        let (_replacement_sid_tx, replacement_sid) =
+            tokio::sync::watch::channel(Some("replacement-sid".into()));
+        let source = Arc::new(DeferredReconnectSource {
+            attached: Mutex::new(Some(ExecSession {
+                frames: replay_frames,
+                control: replay_control,
+                session_id: replay_sid,
+            })),
+            replacement: Mutex::new(Some(ExecSession {
+                frames: replacement_frames,
+                control: replacement_control,
+                session_id: replacement_sid,
+            })),
+            opened_specs: Mutex::new(Vec::new()),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, mut event_rx) = tokio_mpsc::channel(16);
+        let (controls, control_rx) = tokio_mpsc::channel(8);
+        let resolved = thegn_svc::provider::ExecSpec {
+            argv: vec!["/bin/custom-shell".into(), "--login".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![("TASK_MODE".into(), "review".into())],
+            cwd: Some("/workspace/project".into()),
+        };
+        let resolver_spec = resolved.clone();
+        let relay = tokio::spawn(relay_exec_owned(
+            8,
+            source.clone(),
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "deferred-reconnect-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move { Ok(resolver_spec) })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
+        ));
+
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PaneEvent::Output(8, bytes)) if bytes == b"replayed"
+        ));
+        controls
+            .send(ExecControl::Resize { cols: 101, rows: 37 })
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                replay_control_rx.recv(),
+            )
+            .await
+            .unwrap(),
+            Some(ExecControl::Resize { cols: 101, rows: 37 })
+        );
+        drop(replay_tx);
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PaneEvent::SessionFallback(8))
+        ));
+        {
+            let opened = source.opened_specs.lock().unwrap();
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0].argv, resolved.argv);
+            assert_eq!(opened[0].tty, resolved.tty);
+            assert_eq!(opened[0].env, resolved.env);
+            assert_eq!(opened[0].cwd, resolved.cwd);
+            assert_eq!((opened[0].cols, opened[0].rows), (101, 37));
+        }
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(controls);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(replacement_frames_tx);
     }
 
     /// The reconnect ladder's silent reopen is a DEGRADE, not a resume: the
@@ -2728,6 +3741,7 @@ mod tests {
                 session_id: sid_rx,
             })),
             kills: kills.clone(),
+            opens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
 
         let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
@@ -2825,6 +3839,7 @@ mod tests {
                 session_id: sid_rx,
             })),
             kills: kills.clone(),
+            opens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
         let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(8);
@@ -3129,14 +4144,14 @@ mod tests {
                 session: "live-sid".into(),
                 cols: 80,
                 rows: 24,
-                fallback: thegn_svc::provider::ExecSpec {
+                fallback: ExecFallback::Prepared(thegn_svc::provider::ExecSpec {
                     argv: vec!["/bin/sh".into()],
                     tty: true,
                     cols: 80,
                     rows: 24,
                     env: vec![],
                     cwd: None,
-                },
+                }),
             },
             "pi".into(),
             24,

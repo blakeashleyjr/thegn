@@ -57,6 +57,20 @@ entered, never what was requested.
 - **WHEN** podman is not installed but docker is
 - **THEN** the worktree process launches under docker
 
+#### Scenario: Standalone terminal retries a runtime that stopped after selection
+
+- **WHEN** an automatic standalone terminal selection chooses an OCI runtime
+  daemon or namespace backend that becomes unavailable before launch
+- **THEN** launch preparation invalidates that backend's cached availability,
+  retries the configured backend chain once, and applies the same home and
+  isolation-floor admission to the retry
+- **AND** an explicit backend choice is not retried, and a second unavailable
+  candidate halts launch
+- **AND** OCI preflight checks the daemon target in the resolved sandbox spec,
+  while bwrap preflight checks every namespace required by the selected network
+- **AND** an indeterminate preflight error halts launch without automatic
+  fallback
+
 #### Scenario: No runtime available
 
 - **WHEN** no runtime is available, `backend_chain` names `host`, and
@@ -439,8 +453,9 @@ identities, profile credential mounts, agent provider homes, cache injectors),
 and a mount whose host path is or contains a protected path SHALL refuse the
 launch. A sealed compose-backed spec SHALL be refused (compose volumes cannot be
 verified). A non-sealed local compose spec SHALL be refused before `up` when its
-effective config binds a protected host path; an uninspectable config SHALL
-launch with a warning and report host-process isolation. Compose-backed OCI
+effective config binds a protected host path. An uninspectable config SHALL
+refuse hardened or sealed launch; open launch SHALL report lower trust.
+Compose-backed OCI
 launches SHALL also be refused before Compose inspection or
 launch side effects whenever the resolved spec requests restrictions Compose
 does not apply: read-only root, no-new-privileges, PID or per-pane resource
@@ -453,12 +468,25 @@ recipe that requests capability additions, port mappings, GPU access, or
 those resolved `SandboxSpec` fields. These refusals apply before Compose
 inspection or launch side effects. A Compose recipe with none of those
 unsupported requests remains launchable as an explicit lower-trust escape
-hatch. For a local Compose placement, before `up` thegn SHALL also refuse an
-effective service environment that restores a key in the resolved
-`SandboxSpec::env_block`; the check SHALL use the same resolved Compose model
-that is pinned for launch. If that model cannot be inspected while blocked
-keys are configured, launch SHALL be refused. Remote Compose placements remain
-unverified and SHALL be reported as host-process isolation. For local Compose,
+hatch. Open launches SHALL be reported at lower trust even when Compose
+inspection succeeds. For a local Compose placement, before `up` thegn SHALL
+also refuse an effective service environment that restores a key in the
+resolved `SandboxSpec::env_block`; the check SHALL use the same resolved
+Compose model that is pinned for launch. Hardened or sealed launch SHALL be
+refused when inspection is unavailable, the daemon endpoint cannot be resolved
+and held constant, a remote Compose source prevents project-directory
+verification, a project `.env` can be reloaded, or an effective model contains
+late-bound environment inputs. A local Docker CLI targeting a remote daemon
+through `oci_host`, `DOCKER_HOST`, or a Docker context SHALL be refused before
+`up` for hardened or sealed policy. Remote Compose placements SHALL be refused
+for hardened or sealed policy; an open placement may run only with an explicit
+lower-trust report. Compose inspection and launch SHALL use the same resolved
+engine endpoint, source and override files, project directory, and profile
+set. The enabled profiles from `COMPOSE_PROFILES` SHALL be captured once,
+comma-separated, trimmed, deduplicated, and passed explicitly to inspection
+and launch. The inspected JSON model SHALL be written to a private
+invocation-owned snapshot and used for launch so interpolation values resolved
+during inspection cannot drift before startup. For local Compose,
 runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or
 mismatched inspected IDs SHALL downgrade the report to host-process isolation.
@@ -1221,21 +1249,10 @@ setup when it declares versions, else a synthesized nix devshell warmed into
 the host's shared /nix volume — with `[toolchain]` config controlling the
 mode and per-language package sets.
 
-Synthesized devshell materialization SHALL acquire an exclusive per-digest
-lease before inspecting or publishing cache contents. Lease acquisition SHALL
-be bounded and portable across supported host shells; a busy, invalid, or
-symlinked lease SHALL fail provisioning rather than permit an unserialized
-build. The lease SHALL be released on normal exit and handled signals.
-The ready marker SHALL bind the exact synthesized `flake.nix` and
-`flake.lock` bytes as well as the content digest. Pane-entry reuse checks SHALL
-fail closed when either file is missing, symlinked, or changed since the
-generation was warmed.
-
-The synthesized-cache identity SHALL be versioned and hash the exact generated
-flake bytes together with the package-admission policy and Nix invocation
-choices. The flake bytes SHALL continue to bind the nixpkgs input and supported
-system matrix. Identity fields SHALL be length-delimited before hashing so
-different field boundaries cannot produce the same encoded input.
+Admission, cache identity, lease, publication, readiness, and retention
+requirements for synthesized devshells are superseded by the
+`Synthesized toolchains use admitted immutable generations` requirement in the
+active `make-synth-toolchain-transactional` change.
 
 #### Scenario: A python repo without nix gets a devshell
 
@@ -1680,7 +1697,16 @@ resolved to its canonical root, and be uploaded to the VM before rebuilding.
 Remote refs SHALL use a supported `github:`, `gitlab:`, or `sourcehut:` source
 with a 40- or 64-digit hexadecimal revision; mutable branches, tags, and
 unrecognized ref forms SHALL be rejected before deployment. A failed apply
-SHALL fail create loudly and leave the VM for debugging.
+SHALL fail create loudly and leave the VM for debugging. A cached host-side
+provisioning attestation SHALL match the vendor VM ID, canonical MCP provider
+authority, controller ID, and immutable flake identity before provisioning is
+skipped. Older attestation records without all of these identities SHALL be
+treated as unattested and SHALL NOT authorize skipping provisioning. Legacy
+markers and fixed upload trees SHALL be treated only as untrusted hints. If a
+prior deployment may still be active or its outcome is unknown, thegn SHALL
+reconcile that operation before starting another deployment or allowing
+attach/resume; it MUST NOT assume a fresh apply is safe merely because the
+legacy record is absent or invalid.
 
 #### Scenario: A NixOS env applies its flake on create
 
@@ -2099,6 +2125,29 @@ runtime's verbs in order to clear the mark.
 
 - **WHEN** a backend whose runtime has been verified is reported
 - **THEN** no verification caveat appears and no warning is emitted
+
+### Requirement: SSH worktree sync failures retain transport outcomes
+
+Remote OCI worktree synchronization SHALL preserve SSH transport failure
+classification through the streaming boundary. Unreachable hosts, rejected
+authentication, deadlines, and interrupted transfers SHALL produce distinct
+redacted outcomes with retryability derived from the shared transport
+classifier. An unreachable host SHALL be surfaced through the environment
+warning path as degraded, and the SSH status cache used by `env status` SHALL
+record the environment as unreachable until its normal refresh interval expires.
+
+#### Scenario: SSH transfer is unreachable
+
+- **WHEN** the SSH host cannot be reached during a worktree transfer
+- **THEN** the warning identifies the environment as degraded and says whether
+  the failure is retryable, and `env status` reports the SSH environment as
+  unreachable
+
+#### Scenario: SSH authentication is rejected
+
+- **WHEN** SSH rejects authentication during a worktree transfer
+- **THEN** the warning reports authentication rejection as a non-retryable
+  failure without exposing raw SSH stderr
 
 ### Requirement: Host-sourced secrets never ride a command line
 

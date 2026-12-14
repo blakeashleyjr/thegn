@@ -185,6 +185,7 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     out.push(hint_row(&[
         ("↵", "go"),
+        ("s", "start"),
         ("b", "branch"),
         ("o", "browser"),
         ("a", if all { "this repo" } else { "all repos" }),

@@ -20,3 +20,6 @@ merge_ops.rs
 platform/sandbox_floor_preflight_tests.rs
 platform/startup_watchdog_tests.rs
 run_tests.rs
+# dint-2 integration (THE-2909-S1): fake-ssh sync tests set PATH/HOME through EnvGuard;
+# migrate to testenv::IsolatedState.
+remote_sync.rs

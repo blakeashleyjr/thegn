@@ -2,6 +2,40 @@ use super::*;
 use crate::hydrate::load_or_seed_session;
 
 #[test]
+fn selected_local_branch_template_vars_are_scoped_to_local_rows() {
+    let row = |kind| crate::panel::BranchRow {
+        kind,
+        full_ref: "refs/heads/release".into(),
+        name: "release".into(),
+        is_head: false,
+        held_by: Vec::new(),
+        upstream: Some("origin/release".into()),
+        ahead: 0,
+        behind: 0,
+        upstream_gone: false,
+        sha: "a".repeat(40),
+        date: 0,
+        subject: String::new(),
+        pr: None,
+    };
+    assert!(super::selected_local_branch_vars(Some(row(
+        thegn_svc::git::BranchRefKind::Tag
+    )))
+    .is_none());
+    assert!(super::selected_local_branch_vars(Some(row(
+        thegn_svc::git::BranchRefKind::RemoteTracking
+    )))
+    .is_none());
+    assert_eq!(
+        super::selected_local_branch_vars(Some(row(
+            thegn_svc::git::BranchRefKind::Local
+        )))
+        .map(|vars| vars.name),
+        Some("release".into())
+    );
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));

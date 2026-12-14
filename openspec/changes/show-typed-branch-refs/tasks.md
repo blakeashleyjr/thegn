@@ -1,0 +1,5 @@
+- [x] 1.1 Query typed local, remote-tracking, and tag refs and preserve full ref identity.
+- [x] 1.2 Restrict local actions and custom-command branch variables to local rows.
+- [x] 1.3 Bound and strictly decode ref metadata; preserve typed-list failure state.
+- [x] 1.4 Render ref type labels and omit unavailable tag ages.
+- [x] 1.5 Record THE-787 ownership in the delivery ledgers.

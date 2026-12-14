@@ -69,9 +69,11 @@ const fn nav(chord: &'static str, label: &'static str) -> SectionKey {
     }
 }
 
+// The strip fits six: `s` (start) took the `j/k` row hint, which every
+// list section shares and the body never needed spelled out.
 const MINE: &[SectionKey] = &[
-    nav("j/k", "row"),
     nav("↵", "go"),
+    k('s', "s", "start"),
     k('b', "b", "branch"),
     k('o', "o", "browser"),
     k('a', "a", "all repos"),
@@ -132,13 +134,13 @@ const FILES: &[SectionKey] = &[
     k('O', "O", "editor"),
     k('y', "y", "yazi"),
 ];
-// The strip fits six. Keep board selection and all task mutations visible;
-// the Issues body's hint row also lists the existing navigation actions.
+// Keep both `s` (start) and `L` (label) visible in the shared strip. The
+// Issues body's hint row continues to advertise the remaining actions.
 const ISSUES: &[SectionKey] = &[
+    k('s', "s", "start"),
+    k('L', "L", "label"),
     k('p', "p", "project/board"),
     k('n', "n", "new task"),
-    k('c', "c", "comment"),
-    k('L', "L", "label"),
     k('m', "m", "move"),
     nav("↵", "details"),
 ];
@@ -577,6 +579,18 @@ mod tests {
             3,
             "Forward's empty, compact, and full hints all advertise add"
         );
+    }
+
+    #[test]
+    fn issues_advertises_start_and_label_in_the_shared_and_body_hints() {
+        for (key, label) in [('s', "start"), ('L', "label")] {
+            assert!(section_keys(Section::Issues)
+                .iter()
+                .any(|entry| entry.key == Some(key) && entry.label == label));
+            assert!(include_str!("sections/issues.rs")
+                .contains(&format!("(\"{key}\", \"{label}\")")));
+        }
+        assert!(include_str!("sections/issues.rs").contains("(\"s\", \"start\")"));
     }
 
     /// The strip is one line — keep every section skimmable.

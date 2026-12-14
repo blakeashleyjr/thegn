@@ -1442,6 +1442,8 @@ mod spec {
             parents: vec![],
         }];
         m.panel.branches = vec![crate::panel::BranchRow {
+            kind: thegn_svc::git::BranchRefKind::Local,
+            full_ref: "refs/heads/feat/views".into(),
             name: "feat/views".into(),
             is_head: true,
             held_by: vec![],

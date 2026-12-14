@@ -662,6 +662,10 @@ pub struct CalEvent {
     pub url: String,
     #[serde(default)]
     pub status: EventStatus,
+    /// RFC 5545 `SEQUENCE`, when supplied by the source. Missing sequence is
+    /// retained as `None`; parser precedence treats it as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u32>,
     #[serde(default)]
     pub busy: Busy,
     /// Which calendar within the account (a CalDAV collection, an ICS
@@ -715,6 +719,7 @@ impl CalEvent {
             location: String::new(),
             url: String::new(),
             status: EventStatus::default(),
+            sequence: None,
             busy: Busy::default(),
             calendar: String::new(),
             category: String::new(),
@@ -827,6 +832,7 @@ impl CalEvent {
             location: self.location.clone(),
             url: self.url.clone(),
             status: self.status,
+            sequence: self.sequence,
             busy: self.busy,
             calendar: self.calendar.clone(),
             category: self.category.clone(),

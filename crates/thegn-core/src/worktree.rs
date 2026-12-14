@@ -558,6 +558,80 @@ pub fn human_base(human: &str, cfg: &Config) -> String {
     format!("{}{}", cfg.branch_prefix, util::slugify(human))
 }
 
+/// The default `[issues.start] session_name_template`: the issue key then a
+/// slug of its title, e.g. `eng-42-fix-the-login-race`.
+pub const DEFAULT_ISSUE_BRANCH_TEMPLATE: &str = "{identifier}-{slug}";
+
+/// Longest branch tail [`issue_branch_name`] produces (before the configured
+/// prefix and any collision suffix).
+pub const ISSUE_BRANCH_MAX_CHARS: usize = 48;
+
+/// Expand a session-name template into a sanitized branch tail for an issue.
+///
+/// Tokens: `{identifier}` (the tracker key, e.g. `ENG-42` or `#42`),
+/// `{slug}` (the title) and `{provider}` (e.g. `linear`). A blank template
+/// uses [`DEFAULT_ISSUE_BRANCH_TEMPLATE`]. Missing fields are defaulted: an
+/// empty identifier becomes `issue`, an empty provider `tracker`, and an
+/// empty title simply drops out. The expansion is lowercased, every run of
+/// characters outside `[a-z0-9]` (including `/`, braces and non-ASCII)
+/// collapses to one `-`, leading and trailing dashes are trimmed, and the
+/// result is capped at [`ISSUE_BRANCH_MAX_CHARS`]; a name that sanitizes to
+/// nothing becomes `issue`. Pure: collision avoidance is the caller's
+/// [`dedupe`] against the live [`BranchSet`] (the worktree worker does this
+/// for every human-named creation via [`human_base`]).
+pub fn issue_branch_name(template: &str, provider: &str, identifier: &str, title: &str) -> String {
+    let template = if template.trim().is_empty() {
+        DEFAULT_ISSUE_BRANCH_TEMPLATE
+    } else {
+        template
+    };
+    let identifier = if identifier.trim().is_empty() {
+        "issue"
+    } else {
+        identifier
+    };
+    let provider = if provider.trim().is_empty() {
+        "tracker"
+    } else {
+        provider
+    };
+    let mut expanded = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        expanded.push_str(&rest[..open]);
+        let token_start = open + 1;
+        let Some(close_offset) = rest[token_start..].find('}') else {
+            expanded.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let close = token_start + close_offset;
+        let value = match &rest[token_start..close] {
+            "identifier" => Some(identifier),
+            "slug" => Some(title),
+            "provider" => Some(provider),
+            _ => None,
+        };
+        if let Some(value) = value {
+            expanded.push_str(value);
+        } else {
+            expanded.push_str(&rest[open..=close]);
+        }
+        rest = &rest[close + 1..];
+    }
+    expanded.push_str(rest);
+    let slug: String = util::slugify(&expanded)
+        .chars()
+        .take(ISSUE_BRANCH_MAX_CHARS)
+        .collect();
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "issue".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
 pub fn dedupe(base: &str, taken: &BranchSet) -> String {
     let mut candidate = base.to_string();
@@ -2341,6 +2415,89 @@ mod tests {
     }
 
     #[test]
+    fn issue_branch_name_expands_every_token() {
+        assert_eq!(
+            issue_branch_name(
+                DEFAULT_ISSUE_BRANCH_TEMPLATE,
+                "linear",
+                "ENG-42",
+                "Fix the login race"
+            ),
+            "eng-42-fix-the-login-race"
+        );
+        assert_eq!(
+            issue_branch_name("{provider}/{identifier}", "github", "#7", "ignored"),
+            "github-7"
+        );
+        // A blank template falls back to the default.
+        assert_eq!(issue_branch_name("  ", "linear", "ENG-1", "Hi"), "eng-1-hi");
+        // Literal text and unknown tokens are kept, sanitized.
+        assert_eq!(
+            issue_branch_name("wip {identifier} {owner}", "jira", "OPS-3", "x"),
+            "wip-ops-3-owner"
+        );
+    }
+
+    #[test]
+    fn issue_title_tokens_are_not_reinterpreted_as_template_directives() {
+        assert_eq!(
+            issue_branch_name("{identifier}-{slug}", "linear", "ENG-42", "fix {provider}"),
+            "eng-42-fix-provider"
+        );
+    }
+
+    #[test]
+    fn issue_branch_name_defaults_missing_fields() {
+        assert_eq!(
+            issue_branch_name("{identifier}-{slug}", "", "", ""),
+            "issue"
+        );
+        assert_eq!(
+            issue_branch_name("{provider}-{identifier}", "", "", "t"),
+            "tracker-issue"
+        );
+        // An empty title drops out instead of leaving a dangling dash.
+        assert_eq!(
+            issue_branch_name(DEFAULT_ISSUE_BRANCH_TEMPLATE, "linear", "ENG-9", ""),
+            "eng-9"
+        );
+        // A template that sanitizes to nothing still yields a usable name.
+        assert_eq!(issue_branch_name("!!!", "linear", "ENG-9", "t"), "issue");
+    }
+
+    #[test]
+    fn issue_branch_name_sanitizes_hostile_and_long_titles() {
+        let name = issue_branch_name(
+            DEFAULT_ISSUE_BRANCH_TEMPLATE,
+            "linear",
+            "ENG-5",
+            "../../etc/passwd; rm -rf ~ `x` café: ~^:?*[\\",
+        );
+        assert_eq!(name, "eng-5-etc-passwd-rm-rf-x-caf");
+        assert!(crate::git_operand::branch_name(&name).is_ok());
+
+        let long = issue_branch_name(
+            DEFAULT_ISSUE_BRANCH_TEMPLATE,
+            "linear",
+            "ENG-5",
+            &"word ".repeat(40),
+        );
+        assert!(long.chars().count() <= ISSUE_BRANCH_MAX_CHARS);
+        assert!(!long.ends_with('-'), "{long}");
+    }
+
+    #[test]
+    fn issue_branch_name_collisions_are_suffixed_by_dedupe() {
+        let cfg = Config::default();
+        let tail = issue_branch_name(DEFAULT_ISSUE_BRANCH_TEMPLATE, "linear", "ENG-42", "Fix");
+        let base = human_base(&tail, &cfg);
+        let taken = BranchSet::from_names([base.clone(), format!("{base}-1")]);
+        assert_eq!(dedupe(&base, &taken), format!("{base}-2"));
+        // A free name is used as-is.
+        assert_eq!(dedupe(&base, &BranchSet::from_names([])), base);
+    }
+
+    #[test]
     fn dedupe_suffixes_until_free() {
         let taken = BranchSet::from_names(["a".into(), "a-1".into()]);
         assert_eq!(dedupe("a", &taken), "a-2");
@@ -2708,6 +2865,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn inspect_registered_aliases_share_identity_for_case_punctuation_and_unicode_branch() {
+        use std::os::unix::fs::symlink;
+
+        let repo = temp_repo("identity-aliases");
+        let cfg = scratch_cfg(&repo);
+        let branch = "MiXeD/punct+λ";
+        let path = allocate_worktree_path(&repo, branch, &cfg).unwrap();
+        add_checked(&repo, branch, "main", &path, &cfg).unwrap();
+        let canonical = inspect_registered(&repo, &path).unwrap();
+        assert_eq!(canonical.branch().unwrap().raw(), branch.as_bytes());
+
+        let alias = repo.join("linked-alias");
+        symlink(&path, &alias).unwrap();
+        assert_eq!(inspect_registered(&repo, &alias).unwrap(), canonical);
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target = std::fs::canonicalize(&path).unwrap();
+        let cwd_components: Vec<_> = cwd.components().collect();
+        let target_components: Vec<_> = target.components().collect();
+        let shared = cwd_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in &cwd_components[shared..] {
+            relative.push("..");
+        }
+        for component in &target_components[shared..] {
+            relative.push(component.as_os_str());
+        }
+        assert!(!relative.is_absolute());
+        assert_eq!(inspect_registered(&repo, &relative).unwrap(), canonical);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn inspection_preserves_newline_and_non_utf8_paths_and_detached_state() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -3010,6 +3205,10 @@ mod tests {
             "the readable per-repo parent is kept"
         );
         assert_ne!(pa, pb, "distinct repositories get distinct checkouts");
+        let identity_a = inspect_registered(&a, &a).unwrap();
+        let identity_b = inspect_registered(&b, &b).unwrap();
+        assert_ne!(identity_a.common_dir(), identity_b.common_dir());
+        assert_ne!(identity_a, identity_b);
         // A provisional placeholder never names the real checkout.
         assert_ne!(provisional_worktree_path(&a, "feat/a", &cfg), pa);
         let _ = std::fs::remove_dir_all(a.parent().unwrap());

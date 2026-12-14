@@ -42,6 +42,8 @@ pub struct IssuesConfig {
     pub github_issues: GitHubIssuesConfig,
     pub jira: JiraConfig,
     pub kaneo: KaneoConfig,
+    /// `[issues.start]` — what the work panel's `s` (start) key does.
+    pub start: IssueStartConfig,
     /// Set by a repo `[issues]` overlay that supplies an explicit `accounts`
     /// restriction (including `accounts = []`): once a repo has restricted its
     /// accounts, the legacy single-provider synthesis in `active_accounts` is
@@ -65,7 +67,38 @@ impl Default for IssuesConfig {
             github_issues: GitHubIssuesConfig::default(),
             jira: JiraConfig::default(),
             kaneo: KaneoConfig::default(),
+            start: IssueStartConfig::default(),
             accounts_restricted: false,
+        }
+    }
+}
+
+/// `[issues.start]` — the Issues/Mine `s` (start) action: create or focus the
+/// issue's linked worktree, and optionally launch an agent in it. The defaults
+/// are AI-free: start creates the worktree and launches no agent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct IssueStartConfig {
+    /// Create a worktree when the issue has no linked worktree yet. Off: start
+    /// only focuses an already-linked worktree and otherwise refuses.
+    pub auto_create_worktree: bool,
+    /// Launch the first configured `[[agents]]` entry as a visible pane in the
+    /// new worktree, seeded with the issue's title, body and URL. Off by
+    /// default; skipped when no agent besides the shell is configured.
+    pub auto_launch_agent: bool,
+    /// Branch-name template for a started issue. Tokens: `{identifier}` (the
+    /// tracker key), `{slug}` (the title) and `{provider}`. The result is
+    /// sanitized to `[a-z0-9-]`, capped at 48 characters, prefixed with
+    /// `branch_prefix` and suffixed `-1`, `-2`, … on collision.
+    pub session_name_template: String,
+}
+
+impl Default for IssueStartConfig {
+    fn default() -> Self {
+        IssueStartConfig {
+            auto_create_worktree: true,
+            auto_launch_agent: false,
+            session_name_template: crate::worktree::DEFAULT_ISSUE_BRANCH_TEMPLATE.to_string(),
         }
     }
 }
