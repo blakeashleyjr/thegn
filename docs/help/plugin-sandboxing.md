@@ -61,9 +61,10 @@ plugin network access; the sandbox cannot restrict it to selected hosts.
   grants a read-only path; `fs:rw:/absolute/path` grants a writable path.
   Ordinary subpaths of your home may be granted. The sandbox refuses a grant
   covering all of home or an ancestor of home, and rejects overlap in either
-  direction with protected thegn and control directories. On Linux, the host
-  root is read-only by default, so readable host paths do not all need an
-  explicit grant.
+  direction with protected thegn and control directories or masked host
+  sockets. A plugin's own paths cannot overlap a masked host socket either. On
+  Linux, the host root is read-only by default, so readable host paths do not
+  all need an explicit grant.
 - **Network:** Network is denied by default. `network:any` enables it; there
   are no destination allowlists for plugin sandboxes.
 - **Processes:** Child processes remain inside the plugin sandbox. There is no

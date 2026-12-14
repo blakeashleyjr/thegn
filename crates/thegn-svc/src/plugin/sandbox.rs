@@ -336,6 +336,11 @@ pub fn mount_plan(
     };
     let control = existing_dirs(&host.control);
     let private = existing_dirs(&host.private);
+    let masked_files: Vec<PathBuf> = host
+        .masked_files
+        .iter()
+        .filter_map(|p| existing(p))
+        .collect();
     let mut tmpfs_roots = vec![PathBuf::from("/tmp"), host.home.clone(), home.clone()];
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
     tmpfs_roots.extend(control.iter().chain(&private).cloned());
@@ -345,13 +350,17 @@ pub fn mount_plan(
         let Some(path) = existing(given) else {
             return Err(format!("plugin path {} does not exist", given.display()));
         };
-        let hidden = control.iter().find(|c| path.starts_with(c)).or_else(|| {
-            control
-                .iter()
-                .chain(&private)
-                .chain(std::iter::once(&home))
-                .find(|c| c.starts_with(&path))
-        });
+        let hidden = control
+            .iter()
+            .find(|c| path.starts_with(c))
+            .or_else(|| {
+                control
+                    .iter()
+                    .chain(&private)
+                    .chain(std::iter::once(&home))
+                    .find(|c| c.starts_with(&path))
+            })
+            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "plugin path {} would expose {}, which the plugin sandbox hides",
@@ -379,7 +388,8 @@ pub fn mount_plan(
             .iter()
             .chain(&private)
             .find(|c| overlaps(&path, c))
-            .or_else(|| home.starts_with(&path).then_some(&home));
+            .or_else(|| home.starts_with(&path).then_some(&home))
+            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "capability fs: path {} would expose {}, which the plugin sandbox always hides",

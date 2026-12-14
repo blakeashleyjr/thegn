@@ -171,9 +171,12 @@ the sandbox; and no sockets unless `network:any`, which grants IP traffic and
 name resolution but never Unix-domain sockets. On Linux bwrap presents the
 host read-only; `$HOME`, thegn's own config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
-control-socket dirs hidden; only the plugin's own directory and program
-(read-only), its private state directory (read-write) and the paths named by
-its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
+control-socket dirs hidden; host sockets that grant host command authority
+hidden behind `/dev/null`, with `fs:` grants and plugin-owned paths refused
+when they equal, contain or lie beneath one of those masked sockets; only the
+plugin's own directory and program (read-only), its private state directory
+(read-write) and the paths named by its `fs:/path` / `fs:rw:/path`
+capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
 session, dying with its launcher. Admission and launch SHALL refuse such a
 plugin, naming the missing piece and the `trusted_native = true` escape hatch,

@@ -422,6 +422,40 @@ fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
 }
 
 #[test]
+fn plan_refuses_fs_grants_and_plugin_paths_that_overlap_masked_files() {
+    let mut fx = fixture();
+    let sockets = fx._root.path().join("run/dbus");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let socket = sockets.join("system_bus_socket");
+    std::fs::write(&socket, "masked socket placeholder").unwrap();
+    fx.host.masked_files = vec![socket.clone()];
+
+    for path in [&socket, &sockets] {
+        for writable in [false, true] {
+            let needs = SandboxNeeds {
+                fs: vec![FsGrant {
+                    path: path.to_path_buf(),
+                    writable,
+                }],
+                network: false,
+            };
+            let why = mount_plan(&fx.host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+            assert!(why.contains("always hides"), "{}: {why}", path.display());
+        }
+    }
+
+    let why = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&sockets),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[test]
 fn sandboxed_plugin_without_fs_cannot_read_a_file_in_home() {
     let Some(backend) = live_backend() else {
         return;
