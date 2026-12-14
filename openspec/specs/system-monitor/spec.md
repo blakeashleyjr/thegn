@@ -274,6 +274,14 @@ sampled snapshots, unit-tested in the metrics crate.
 - **THEN** the corresponding masthead widget and monitor tab are also absent
   for the same reason
 
+#### Scenario: Linux doctor treats zero SMART power-on time as unknown
+
+- **WHEN** UDisks2 reports zero power-on hours or seconds for a disk
+- **THEN** Linux doctor reports `power n/a h` for that reading instead of
+  `power 0 h`
+- **AND** a zero reading from one disk interface does not hide a known reading
+  from another interface
+
 ### Requirement: The process table is filterable, groupable, and can signal a process
 
 The monitor's Processes tab SHALL support an incremental filter over process
