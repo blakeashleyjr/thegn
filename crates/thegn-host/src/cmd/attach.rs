@@ -168,8 +168,13 @@ async fn pump<W: std::io::Write>(
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
-                Some(EventFrame::PaneSnapshot { bytes, .. })
-                | Some(EventFrame::PaneDelta { bytes, .. }) => {
+                Some(EventFrame::PaneSnapshot { bytes, .. }) => {
+                    let bytes = without_modify_other_keys_mode(&bytes);
+                    if let Err(error) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                        return PumpEnd { note: None, write_error: Some(error) };
+                    }
+                }
+                Some(EventFrame::PaneDelta { bytes, .. }) => {
                     if let Err(error) = out.write_all(&bytes).and_then(|()| out.flush()) {
                         return PumpEnd { note: None, write_error: Some(error) };
                     }
@@ -206,6 +211,40 @@ async fn pump<W: std::io::Write>(
             },
         }
     }
+}
+
+/// Keep daemon pane keyboard modes from changing the interactive CLI's own
+/// terminal when its snapshot is replayed. The CLI decodes input locally, so
+/// it must retain the mode selected by termwiz when raw mode was entered.
+fn without_modify_other_keys_mode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"\x1b[") {
+            let start = index;
+            let body_start = index + 2;
+            if let Some(relative_end) = bytes[body_start..]
+                .iter()
+                .position(|byte| (0x40..=0x7e).contains(byte))
+            {
+                let end = body_start + relative_end;
+                let body = &bytes[body_start..end];
+                let mode = bytes[end] == b'm'
+                    && (body == b">4" || body.starts_with(b">4;"));
+                index = end + 1;
+                if !mode {
+                    out.extend_from_slice(&bytes[start..index]);
+                }
+            } else {
+                out.extend_from_slice(&bytes[index..]);
+                break;
+            }
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// Blocking input reader: owns the terminal, forwards decoded keystrokes /
@@ -365,6 +404,35 @@ mod tests {
         assert_eq!(out, b"hi");
         assert!(end.write_error.is_none());
         assert_eq!(end.note.as_deref(), Some("[session exited: 0]"));
+    }
+
+    #[tokio::test]
+    async fn pump_snapshot_preserves_cli_terminal_keyboard_mode() {
+        let (frame_tx, mut frames) = tokio::sync::mpsc::channel(4);
+        let (_tty_tx, mut tty_rx) = tokio::sync::mpsc::channel::<FromTty>(4);
+        let (control, _control_rx) = tokio::sync::mpsc::channel(4);
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "s1".into(),
+                seq: 1,
+                cols: 4,
+                rows: 1,
+                bytes: b"\x1b[>4;0mhello\x1b[>4;2m".to_vec(),
+            })
+            .await
+            .expect("queue snapshot");
+        frame_tx
+            .send(EventFrame::SessionExit {
+                session: "s1".into(),
+                code: Some(0),
+            })
+            .await
+            .expect("queue exit");
+
+        let mut out = Vec::new();
+        let end = pump(&mut frames, &mut tty_rx, &control, &mut out).await;
+        assert_eq!(out, b"hello");
+        assert!(end.write_error.is_none());
     }
 
     #[test]

@@ -267,7 +267,9 @@ mod tests {
         // skipped, row closed with a reset.
         assert_eq!(
             out,
-            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mhi\x1b[0m\x1b[1;3H\x1b[?25h\x1b[0m"
+            // Snapshot mode restoration deliberately emits the level-0
+            // sequence even when the pane has no modifyOtherKeys mode enabled.
+            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mhi\x1b[0m\x1b[>4;0m\x1b[1;3H\x1b[?25h\x1b[0m"
         );
     }
 
@@ -375,7 +377,7 @@ mod tests {
 
         assert_eq!(
             ansi(&s),
-            "\x1b[0m\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
+            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
         );
     }
 

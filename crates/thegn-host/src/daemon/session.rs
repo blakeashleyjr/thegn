@@ -1933,6 +1933,24 @@ mod tests {
         assert!(second_snapshot.contains("\x1b[>4;2m"));
     }
 
+    #[test]
+    fn daemon_snapshot_keeps_screen_and_keyboard_mode_at_applied_boundary() {
+        let BuiltActor { actor: mut actor, .. } =
+            build_actor_cfg("cat", None, "sh", Config::default());
+
+        actor.on_output(b"\x1b[?2026hnew\x1b[>4;2m");
+        let (before_seq, before) = snapshot_parts(&actor.snapshot_frame(false));
+        assert_eq!(before_seq, 1);
+        assert!(!before.contains("new"), "synchronized text is not applied yet");
+        assert!(before.contains("\x1b[>4;0m"));
+
+        actor.on_output(b"\x1b[?2026l");
+        let (after_seq, after) = snapshot_parts(&actor.snapshot_frame(false));
+        assert_eq!(after_seq, 2);
+        assert!(after.contains("new"), "text is applied when synchronization ends");
+        assert!(after.contains("\x1b[>4;2m"));
+    }
+
     /// `on_resize` clamps a geometry past the shared bound instead of letting
     /// the emulator allocate it.
     #[tokio::test]
