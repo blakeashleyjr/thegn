@@ -29,6 +29,18 @@ Test results SHALL be ingested via text, JSON, and report (JUnit XML / TRX) pars
 - **WHEN** a test fails and its output yields a file and line
 - **THEN** the failure can be opened at that `file:line` in the editor
 
+#### Scenario: Just test recipes take precedence over runner fallback
+
+- **WHEN** a justfile has a column-zero `test` recipe with parameters or an optional `@`
+- **THEN** test selection uses `just test` instead of the ecosystem fallback
+- **AND** a `test := "value"` assignment does not count as a recipe
+
+#### Scenario: Cargo aliases come from Cargo configuration
+
+- **WHEN** a workspace has aliases in `.cargo/config` or `.cargo/config.toml`
+- **THEN** only valid alias names from the Cargo configuration are offered as jobs
+- **AND** `.cargo/config` takes precedence when both files exist
+
 ### Requirement: Tests never auto-run and are resource-capped
 
 Test runs SHALL be explicit (run selected / all / failed); a file change MUST only mark results stale, never trigger a run; and each discovery/run child MUST be wrapped in a CPU/memory cap with single-flight per-worktree cancellation of a superseded run.
@@ -42,6 +54,28 @@ Test runs SHALL be explicit (run selected / all / failed); a file change MUST on
 
 - **WHEN** a new run starts for a worktree while one is in flight
 - **THEN** the prior run's process group is killed and the new run proceeds
+
+#### Scenario: An older generation cannot supersede a newer run
+
+- **WHEN** an older generation reaches the slot registry after a newer run
+- **THEN** the older run is cancelled and the newer run remains registered
+
+#### Scenario: Old report files do not become current test results
+
+- **WHEN** a test run fails before writing a report file
+- **THEN** report files modified before that run are ignored and its failure remains visible
+
+#### Scenario: Compiler diagnostics include supported output formats
+
+- **WHEN** task output contains rustc's header and arrow location, a Go compiler location,
+  or a GCC/clang location
+- **THEN** the host extracts the file, line, severity, message, and rustc code when present
+
+#### Scenario: Finished job output preserves the actual combined tail
+
+- **WHEN** a job exceeds its capture limit while writing to stdout and stderr
+- **THEN** its displayed head and tail follow the streams' arrival order without repeating captured bytes
+- **AND** stderr cannot evict or corrupt structured test records captured from stdout
 
 ### Requirement: Latest results persist for rollups
 
