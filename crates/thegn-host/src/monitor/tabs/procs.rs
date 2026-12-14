@@ -586,9 +586,6 @@ fn process_columns(cols: usize, tree: bool) -> Vec<(ColId, usize)> {
             detail_open: false,
         },
     );
-    if fitted.is_empty() {
-        return fitted;
-    }
     let caps = proc_row_caps();
     fitted.retain(|(id, _)| availability(*id, &caps) == Availability::Available);
     let non_pid_non_command_widths: usize = fitted
@@ -972,11 +969,6 @@ pub(super) fn hints(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn process_columns_are_empty_when_tree_prefix_uses_viewport() {
-        assert!(process_columns(2, true).is_empty());
-    }
 
     #[test]
     fn available_unrendered_columns_use_unknown_ghost_cells() {

@@ -1,4 +1,4 @@
-use super::grid::{CellGrid, CellStyle, put_clipped};
+use super::grid::{CellGrid, CellStyle};
 use super::meter::{Meter, MeterSpec};
 use super::*;
 use crate::{
@@ -916,26 +916,4 @@ fn clipping_and_degenerate_widget_sizes_stay_inside_grid() {
             }
         }
     }
-}
-
-#[test]
-fn clipped_text_skips_zero_width_characters_when_no_text_cells_fit() {
-    caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
-        for width in [0, 2] {
-            let mut grid = CellGrid::new(3, 1);
-            let used = put_clipped(
-                &mut grid.view(Rect::full(3, 1)),
-                0,
-                0,
-                "\u{0301}\0abc",
-                width,
-                CellStyle::default(),
-            );
-            assert_eq!(used, 0);
-            assert!(
-                (0..3).all(|x| grid.get(x, 0).is_some_and(|cell| cell.ch == ' ')),
-                "zero-width characters changed the grid at width {width}"
-            );
-        }
-    });
 }

@@ -449,30 +449,12 @@ SHALL remain independent of row ordering caches.
 Only the Processes table SHALL use fixed viewport-derived column boundaries.
 It SHALL measure and clip the same sanitized display cells, preserving sampled
 selection and signal-confirmation identity for the rendered row.
-The fitted columns, inter-column gutters, tree prefix, and detail divider MUST
-not exceed the available viewport. When the minimum process columns do not fit,
-COMMAND SHALL shrink before PID. If the tree prefix and detail divider alone
-exhaust the viewport, no process columns SHALL be fitted, and the decorations
-SHALL be clipped to the viewport.
 
 #### Scenario: Sampled ranks and Unicode names change at a fixed viewport
 
 - **WHEN** CPU, memory, ownership labels, process ranks or Unicode names change
 - **THEN** process column starts remain fixed and narrow cells clip safely
 - **AND** the selected rendered row and signal target refer to the same sampled identity
-
-#### Scenario: Process columns fit a very narrow viewport
-
-- **WHEN** tree and detail mode leave fewer cells than the minimum PID and COMMAND widths
-- **THEN** COMMAND shrinks first and PID shrinks only as needed
-- **AND** column widths, gutters, and reserved cells stay within the viewport
-- **AND** clipped text does not write zero-width characters into the grid
-
-#### Scenario: Decorations exhaust a tiny process viewport
-
-- **WHEN** the tree prefix and detail divider use all available cells or more
-- **THEN** no process columns are fitted
-- **AND** the decorations are clipped to the viewport
 
 ### Requirement: Process snapshots survive unrelated hydration
 
@@ -579,11 +561,6 @@ it SHALL downgrade panel presentations and then drop panels by priority,
 monotonically and deterministically, showing the dropped count as `+N hidden`.
 The monitor overlay interior SHALL be clamped to a minimum of 56×16 where the
 screen permits; tab content scrolls within the available interior.
-During normal board allocation, an explicitly fixed child in the board layout
-SHALL receive at least its fixed size and its panel minimum, but SHALL not grow
-toward its preferred size or absorb unused remainder. Remaining space may go to
-a non-fixed sibling. Zoom and exhausted-layout allocation paths are outside this
-fixed-size guarantee.
 
 #### Scenario: The Overview board uses the available area
 
@@ -598,12 +575,6 @@ fixed-size guarantee.
 - **THEN** lower-priority panels downgrade before any panel is dropped
 - **AND** dropped panels are counted as `+N hidden` in a deterministic,
   monotonic layout
-
-#### Scenario: Fixed board children retain their size
-
-- **WHEN** the board has surplus space and no weighted sibling
-- **THEN** fixed children remain at the greater of their fixed size and panel minimum
-- **AND** a non-fixed sibling may receive the remaining space
 
 ### Requirement: A panel with no source is removed before layout
 

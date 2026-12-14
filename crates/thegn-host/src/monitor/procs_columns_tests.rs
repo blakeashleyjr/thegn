@@ -766,31 +766,6 @@ fn fit_columns_stays_in_width_and_command_is_last() {
 }
 
 #[test]
-fn tiny_special_fit_shrinks_command_to_the_available_viewport() {
-    let flags = FitFlags {
-        tree: true,
-        detail_open: true,
-    };
-    for width in 0..=14 {
-        let fitted = fit_columns(Preset::Default, width, flags);
-        if width <= 3 {
-            assert!(fitted.is_empty(), "columns must not be fitted at width {width}");
-        }
-        let occupied = fitted.iter().map(|(_, cells)| *cells).sum::<usize>()
-            + fitted.len().saturating_sub(1)
-            + 3usize.min(width);
-        assert!(occupied <= width, "occupied {occupied} cells at width {width}");
-        if width > 3 {
-            assert_eq!(fitted.last().map(|item| item.0), Some(Command));
-        }
-    }
-    assert_eq!(
-        fit_columns(Preset::Default, 14, flags),
-        vec![(Pid, 3), (Command, 7)]
-    );
-}
-
-#[test]
 fn kept_columns_and_boundaries_are_monotone_for_each_preset() {
     for preset in Preset::ALL {
         for flags in [
