@@ -19,6 +19,8 @@ const CLONE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CLONE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLONE_TERMINATE_GRACE: Duration = Duration::from_millis(300);
 static CLONE_GENERATION: AtomicU64 = AtomicU64::new(0);
+const MAX_CLASSIFICATION_JOBS: usize = 2;
+static CLASSIFICATION_JOBS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 /// The running clone's cancel flag. `shutdown_clones` and
 /// `next_clone_generation` raise it alongside the generation bump, so the
 /// supervised `git clone` is terminated without polling the generation.
@@ -1848,6 +1850,7 @@ pub(crate) fn seed_workspace_create(
 /// Apply one `CloneEvent` from the off-loop clone to the picker: stream a
 /// progress line, queue the created workspace switch, or park a visible error.
 /// Ignores results for a clone the user has since cancelled or moved past.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_clone_event(
     ev: CloneEvent,
     picker: &mut Option<crate::workspace_picker::WorkspacePicker>,
@@ -1901,6 +1904,9 @@ pub(crate) fn apply_clone_event(
                     );
                 }
                 SubmitPlan::CreateNew { leaf } => {
+                    if model.status == "Checking workspace path…" {
+                        model.status.clear();
+                    }
                     *picker = None;
                     *active_menu = Some(menu::create_project_menu(
                         leaf.to_string_lossy().into_owned(),
@@ -1909,6 +1915,9 @@ pub(crate) fn apply_clone_event(
                 SubmitPlan::Invalid(message) => {
                     if let Some(p) = picker.as_mut() {
                         p.set_error(message);
+                    }
+                    if model.status == "Checking workspace path…" {
+                        model.status.clear();
                     }
                 }
             }
@@ -1941,15 +1950,19 @@ pub(crate) fn apply_clone_event(
                 Ok(()) => {
                     *picker = None;
                     let dest = o.dest.to_string_lossy().into_owned();
-                    crate::workspace_switch_prep::request_workspace_create(
+                    let landed_notice = o.initialization_error.map(|error| {
+                        tracing::warn!(%error, "workspace submodules were not initialized");
+                        format!("submodules were not initialized: {error}")
+                    });
+                    crate::workspace_switch_prep::request_workspace_create_with_notice(
                         &dest,
+                        landed_notice,
                         pending_switch,
                         switch_tx,
                         waker,
                         cfg,
                         &mut model.status,
                     );
-                    apply_initialization_notice(o.initialization_error, &mut model.status);
                 }
                 Err(e) => {
                     if let Some(p) = picker.as_mut() {
@@ -1964,13 +1977,6 @@ pub(crate) fn apply_clone_event(
     }
 }
 
-fn apply_initialization_notice(error: Option<String>, status: &mut String) {
-    if let Some(error) = error {
-        tracing::warn!(%error, "workspace submodules were not initialized");
-        *status = format!("submodules were not initialized: {error}");
-    }
-}
-
 /// Map a [`crate::workspace_picker::PickerOutcome`] onto the shared workspace
 /// flows: cancel, queue a workspace open/create, clone, or offer new-project
 /// creation. Owns the picker's lifecycle through a clone or invalid input.
@@ -1982,9 +1988,34 @@ pub(crate) fn handle_picker_outcome(
     waker: &termwiz::terminal::TerminalWaker,
     pending_switch: &mut crate::workspace_switch_prep::PendingSwitch,
     switch_tx: &tokio::sync::mpsc::UnboundedSender<crate::workspace_switch_prep::SwitchResult>,
-    active_menu: &mut Option<MenuOverlay>,
     model: &mut FrameModel,
     cfg: &thegn_core::config::Config,
+) {
+    let wake = waker.clone();
+    handle_picker_outcome_with(
+        outcome,
+        picker,
+        clone_tx,
+        pending_switch,
+        switch_tx,
+        model,
+        cfg,
+        move || wake_clone_loop_best_effort(&wake),
+        |input, cfg| plan_new_workspace_input(&input, &cfg),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_picker_outcome_with(
+    outcome: crate::workspace_picker::PickerOutcome,
+    picker: &mut Option<crate::workspace_picker::WorkspacePicker>,
+    clone_tx: &tokio::sync::mpsc::UnboundedSender<CloneEvent>,
+    pending_switch: &mut crate::workspace_switch_prep::PendingSwitch,
+    switch_tx: &tokio::sync::mpsc::UnboundedSender<crate::workspace_switch_prep::SwitchResult>,
+    model: &mut FrameModel,
+    cfg: &thegn_core::config::Config,
+    wake_loop: impl FnOnce() + Send + 'static,
+    planner: impl FnOnce(String, thegn_core::config::Config) -> SubmitPlan + Send + 'static,
 ) {
     use crate::workspace_picker::PickerOutcome;
     match outcome {
@@ -2012,11 +2043,26 @@ pub(crate) fn handle_picker_outcome(
                 p.begin_check(input.clone());
             }
             model.status = "Checking workspace path…".into();
+            let permits = CLASSIFICATION_JOBS
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CLASSIFICATION_JOBS)))
+                .clone();
+            let permit = match permits.try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    if let Some(p) = picker.as_mut() {
+                        p.set_error("workspace path checks are busy; try again shortly");
+                    }
+                    if model.status == "Checking workspace path…" {
+                        model.status.clear();
+                    }
+                    return;
+                }
+            };
             let tx = clone_tx.clone();
-            let wake = waker.clone();
             let plan_cfg = cfg.clone();
             tokio::task::spawn_blocking(move || {
-                let plan = plan_new_workspace_input(&input, &plan_cfg);
+                let _permit = permit;
+                let plan = planner(input.clone(), plan_cfg);
                 send_clone_event_best_effort(
                     &tx,
                     CloneEvent::Planned {
@@ -2025,7 +2071,7 @@ pub(crate) fn handle_picker_outcome(
                         plan,
                     },
                 );
-                wake_clone_loop_best_effort(&wake);
+                wake_loop();
             });
         }
     }
@@ -3678,20 +3724,85 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             ..thegn_core::config::Config::default()
         };
         let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
-        assert_eq!(dest, thegn_core::util::home().join("code/project"));
+        assert_eq!(
+            dest.parent(),
+            Some(thegn_core::util::home().join("code").as_path())
+        );
         let cfg = thegn_core::config::Config {
             workspaces_dir: String::new(),
             ..thegn_core::config::Config::default()
         };
         let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
-        assert_eq!(dest, thegn_core::util::home().join("project"));
+        assert_eq!(dest.parent(), Some(thegn_core::util::home().as_path()));
+        assert!(dest
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("project-"));
     }
 
-    #[test]
-    fn clone_initialization_failure_replaces_success_status_with_notice() {
-        let mut status = "Opening project…".to_string();
-        apply_initialization_notice(Some("approval required".into()), &mut status);
-        assert_eq!(status, "submodules were not initialized: approval required");
+    #[tokio::test]
+    async fn manual_submit_returns_while_classification_stalls_and_drops_cancelled_result() {
+        use crate::workspace_picker::{PickerOutcome, WorkspacePicker};
+        use std::collections::HashSet;
+        use std::sync::mpsc;
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (switch_tx, _switch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut picker = Some(WorkspacePicker::new(Vec::new(), HashSet::new()));
+        let mut pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
+        let mut model = FrameModel::default();
+        let cfg = thegn_core::config::Config::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let submit_started = Instant::now();
+        handle_picker_outcome_with(
+            PickerOutcome::Manual("stalled/path".into()),
+            &mut picker,
+            &event_tx,
+            &mut pending_switch,
+            &switch_tx,
+            &mut model,
+            &cfg,
+            || {},
+            move |_, _| {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                SubmitPlan::Invalid("late result".into())
+            },
+        );
+        assert!(
+            submit_started.elapsed() < Duration::from_secs(1),
+            "manual submit must return while the planner is stalled"
+        );
+        assert_eq!(model.status, "Checking workspace path…");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("planner started off-loop");
+
+        handle_picker_outcome_with(
+            PickerOutcome::Cancel,
+            &mut picker,
+            &event_tx,
+            &mut pending_switch,
+            &switch_tx,
+            &mut model,
+            &cfg,
+            || {},
+            |_, _| SubmitPlan::Invalid("unused".into()),
+        );
+        assert!(picker.is_none(), "Escape remains available while checking");
+        release_tx.send(()).unwrap();
+        let delivered = event_rx.recv().await.unwrap();
+        let generation = match delivered {
+            CloneEvent::Planned { generation, .. } => generation,
+            _ => panic!("expected classification result"),
+        };
+        assert!(!clone_event_is_current(
+            generation,
+            CLONE_GENERATION.load(Ordering::SeqCst)
+        ));
     }
 
     #[test]

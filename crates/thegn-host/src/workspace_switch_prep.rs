@@ -10,6 +10,7 @@ type ConnectRegistry = (Vec<WorktreeRegistryRow>, Vec<String>);
 pub(crate) struct AfterSwitch {
     pub(crate) focus_center: bool,
     pub(crate) landed_status: Option<String>,
+    pub(crate) landed_notice: Option<String>,
     /// The DB-shaped sidebar entry `(slug, name, kind, repo_path)` of a project
     /// just created, so its row shows the display name at once instead of the
     /// slug until hydration.
@@ -106,6 +107,17 @@ impl PendingSwitch {
     }
 }
 
+pub(crate) fn apply_landed_status(after: &AfterSwitch, status: &mut String) {
+    if let Some(landed) = &after.landed_status {
+        status.clone_from(landed);
+    } else {
+        status.clear();
+    }
+    if let Some(notice) = &after.landed_notice {
+        status.clone_from(notice);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SwitchResult {
     /// THE-2463: a project create resolved its repo; show its row now.
@@ -173,7 +185,21 @@ pub(crate) fn request_workspace_create(
     cfg: &thegn_core::config::Config,
     status: &mut String,
 ) {
-    let request = pending.begin(workspace_create_spec(input));
+    request_workspace_create_with_notice(input, None, pending, tx, waker, cfg, status);
+}
+
+pub(crate) fn request_workspace_create_with_notice(
+    input: &str,
+    landed_notice: Option<String>,
+    pending: &mut PendingSwitch,
+    tx: &tokio::sync::mpsc::UnboundedSender<SwitchResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+    cfg: &thegn_core::config::Config,
+    status: &mut String,
+) {
+    let mut spec = workspace_create_spec(input);
+    spec.after.landed_notice = landed_notice;
+    let request = pending.begin(spec);
     let name = std::path::Path::new(&request.target)
         .file_name()
         .map(|part| part.to_string_lossy().into_owned())
@@ -928,7 +954,9 @@ mod tests {
     #[test]
     fn created_repo_carries_its_sidebar_entry_into_the_cold_apply() {
         let mut pending = PendingSwitch::default();
-        let request = pending.begin(workspace_create_spec("~/typed"));
+        let mut spec = workspace_create_spec("~/typed");
+        spec.after.landed_notice = Some("submodules were not initialized: approval required".into());
+        let request = pending.begin(spec);
         let prepared = PreparedWorkspaceSwitch {
             worktrees: vec![crate::session::WorktreeGroup::new(
                 "new/home",
@@ -975,6 +1003,13 @@ mod tests {
             cold.after.landed_status.as_deref(),
             Some("project created: /r/new")
         );
+        assert_eq!(
+            cold.after.landed_notice.as_deref(),
+            Some("submodules were not initialized: approval required")
+        );
+        let mut status = "Opening project…".to_string();
+        apply_landed_status(&cold.after, &mut status);
+        assert_eq!(status, "submodules were not initialized: approval required");
         assert_eq!(prepared.worktrees.len(), 1);
         assert_eq!(
             cold_result_decision(cold.seq, pending.seq(), "/r/old", &cold.target, true),
@@ -1071,6 +1106,7 @@ mod tests {
         let after = AfterSwitch {
             focus_center: true,
             landed_status: None,
+            landed_notice: None,
             sidebar_entry: None,
             set_region_last_w: true,
             reveal_active: true,

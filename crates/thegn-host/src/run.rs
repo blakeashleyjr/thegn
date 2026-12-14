@@ -11559,11 +11559,10 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                     Ok(prepared) => {
-                        if let Some(status) = &request.after.landed_status {
-                            model.status.clone_from(status);
-                        } else {
-                            model.status.clear();
-                        }
+                        crate::workspace_switch_prep::apply_landed_status(
+                            &request.after,
+                            &mut model.status,
+                        );
                         if std::env::var_os("THEGN_WS_CLEAR").is_some() {
                             clear_on_next_frame = true;
                         }
@@ -22214,7 +22213,6 @@ async fn event_loop<T: Terminal>(
                         &waker,
                         &mut pending_switch,
                         &switch_result_tx,
-                        &mut active_menu,
                         &mut model,
                         &current_config,
                     );
