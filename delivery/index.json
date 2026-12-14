@@ -35,15 +35,19 @@
     },
     {
       "change": "add-agent-harness-seam",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "residual-split",
       "owners": [
         {
           "issue": "THE-117",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2456",
+          "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Broad cross-harness adapter and session-resume work remains deferred."
+      "summary": "Harness registry, session discovery, native resume and scoped MCP implementation shipped under closed THE-117; bounded discovery, launch validation, scope wiring, surface diagnostics and archive qualification remain open under THE-2456."
     },
     {
       "change": "add-agent-model-env-selection",

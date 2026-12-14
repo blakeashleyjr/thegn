@@ -984,6 +984,13 @@
       ]
     },
     {
+      "issue": "THE-2456",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-agent-harness-seam"
+      ]
+    },
+    {
       "issue": "THE-2467",
       "project": "Client API & Remote Access",
       "changes": [],
