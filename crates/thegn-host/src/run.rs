@@ -11424,17 +11424,19 @@ async fn event_loop<T: Terminal>(
             playback_clock.set(ov.is_playing(), crate::replay_overlay::REPLAY_FRAME_DT_MS);
         }
 
-        // Replay search results arrive only after the worker pulses the waker;
-        // this drain therefore adds no idle polling. Pane close drops the
-        // overlay (and cancels its worker), while recording replacement
-        // invalidates the captured generation.
+        // Replay search and backward-seek rebuild results arrive only after a
+        // worker pulses the waker; these drains therefore add no idle polling.
+        // Pane close drops the overlay (and stops its workers), while recording
+        // replacement invalidates the captured generation.
         if let Some(pane_id) = replay.as_ref().map(|ov| ov.pane_id()) {
             if let Some(rec) = panes.table.get(&pane_id).and_then(|p| p.recording()) {
                 let ov = replay.as_mut().expect("replay pane id came from overlay");
-                if ov.invalidate_changed_config(&current_config.replay)
-                    || ov.invalidate_changed_recording(rec)
-                    || ov.drain_search_result(rec)
-                {
+                // Drained unconditionally: its wake is already spent.
+                let config_changed = ov.invalidate_changed_config(&current_config.replay);
+                let recording_changed = ov.invalidate_changed_recording(rec);
+                let rebuilt = ov.drain_rebuild_result(rec);
+                let searched = ov.drain_search_result(rec);
+                if config_changed || recording_changed || rebuilt || searched {
                     dirty = true;
                 }
             } else {

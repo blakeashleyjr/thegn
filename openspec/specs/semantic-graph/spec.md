@@ -208,6 +208,26 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
 - **THEN** its recorded `source_hash` skips the re-parse and the crawl does
   not report a change for it
 
+#### Scenario: A failed git listing is retried, not recorded as crawled
+
+- **WHEN** `git ls-files` runs but exits nonzero (dubious ownership, a corrupt
+  index)
+- **THEN** the pass is not recorded as a completed crawl, so the root is
+  crawled again on the next debounced refresh even with an unchanged watcher
+  generation
+
+#### Scenario: Non-UTF-8 tracked paths are indexed
+
+- **WHEN** the git listing contains a tracked path that is not valid UTF-8
+- **THEN** the crawl reads the file through its raw path bytes and stores a
+  reversible escaped path key so filesystem sweeps and distinct native paths
+  retain their identity; renderers may use a lossy spelling for display
+
+#### Scenario: One crawl per root at a time
+
+- **WHEN** a crawl of a root is still running when its debounce elapses
+- **THEN** no second crawl of that root starts until the first one ends
+
 #### Scenario: Sweeps keep files whose existence cannot be determined
 
 - **WHEN** a missing-file sweep cannot stat an indexed file (a permission or

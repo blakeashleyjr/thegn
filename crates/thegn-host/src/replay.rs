@@ -22,6 +22,7 @@
 //! writes a `.cast` file for external playback.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -72,8 +73,9 @@ struct Event {
 
 #[derive(Debug, Clone)]
 enum EventKind {
-    /// Raw PTY output bytes fed to the emulator.
-    Bytes(Box<[u8]>),
+    /// Raw PTY output bytes fed to the emulator. Shared, so an off-loop
+    /// rebuild or search snapshot copies a pointer rather than the payload.
+    Bytes(Arc<[u8]>),
     /// A resize, replayed so the scratch emulator matches the pane's geometry.
     Resize { rows: u16, cols: u16 },
 }
@@ -135,6 +137,40 @@ pub(crate) enum SearchResult {
     PartialNoMatch,
     Incomplete,
     Cancelled,
+}
+
+/// Owned input for rebuilding a scratch emulator off the event loop: the
+/// retained prefix through a target time, plus the geometry and sequence floor
+/// it starts from. Rebuilding is the full re-feed a backward seek needs, so it
+/// must never run on the loop for a large ring.
+pub(crate) struct RebuildSnapshot {
+    events: Vec<Event>,
+    base_rows: u16,
+    base_cols: u16,
+    floor_seq: u64,
+}
+
+impl RebuildSnapshot {
+    /// The retained front the snapshot was taken from; a result is stale once
+    /// eviction moves the recording's floor past it.
+    pub(crate) fn floor_seq(&self) -> u64 {
+        self.floor_seq
+    }
+
+    /// Re-feed the captured prefix into a fresh emulator, returning it with the
+    /// next sequence to apply (the same pair `reconstruct_with_cursor` yields).
+    pub(crate) fn rebuild(&self) -> (AlacrittyEmulator, u64) {
+        let mut emu = AlacrittyEmulator::new(self.base_rows, self.base_cols, REPLAY_SCROLLBACK);
+        let mut next_seq = self.floor_seq;
+        for ev in &self.events {
+            match &ev.kind {
+                EventKind::Bytes(b) => emu.advance(b),
+                EventKind::Resize { rows, cols } => emu.resize(*rows, *cols),
+            }
+            next_seq = ev.seq + 1;
+        }
+        (emu, next_seq)
+    }
 }
 
 impl SearchSnapshot {
@@ -560,6 +596,26 @@ impl Recording {
 
     pub(crate) fn first_sequence(&self) -> u64 {
         self.evicted
+    }
+
+    /// The sequence a scratch emulator holds once every retained event at or
+    /// before `at_ms` is applied — what [`Self::feed_from_sequence`] returns for
+    /// that target. Equal sequences mean an identical grid, so a seek that
+    /// does not cross an event needs no re-feed at all.
+    pub(crate) fn sequence_through(&self, at_ms: u64) -> u64 {
+        self.evicted + self.events.partition_point(|ev| ev.at_ms <= at_ms) as u64
+    }
+
+    /// Capture the retained prefix through `at_ms` for an off-loop rebuild.
+    /// Payloads are shared, so this copies event headers only.
+    pub(crate) fn rebuild_snapshot(&self, at_ms: u64) -> RebuildSnapshot {
+        let end = self.events.partition_point(|ev| ev.at_ms <= at_ms);
+        RebuildSnapshot {
+            events: self.events.range(..end).cloned().collect(),
+            base_rows: self.base_rows,
+            base_cols: self.base_cols,
+            floor_seq: self.evicted,
+        }
     }
 
     /// The next event timestamp strictly after `at_ms` (for single-step scrubbing).
