@@ -1684,6 +1684,7 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         adopt: false,
         already_capped: false,
         automation_origin: None,
+        pane_request_id: None,
     })
 }
 

@@ -62,6 +62,7 @@ pub(crate) struct MaterializeCtx<'a> {
     /// Fast pane failures whose off-loop health report must finish before their
     /// matching respawn worker checks whether to halt.
     pub pending_connect_failures: &'a mut HashMap<u32, crate::pty_drain::PendingConnectFailure>,
+    pub leaf_request_ids: &'a HashMap<u32, crate::perf_timing::PaneRequestId>,
     pub dirty: &'a mut bool,
 }
 
@@ -96,7 +97,7 @@ pub(crate) fn maybe_materialize(
     is_terminal: bool,
     quiet: bool,
     sandbox_override: Option<&str>,
-) {
+) -> Option<crate::perf_timing::PaneRequestId> {
     let key = (name.to_string(), ti);
     if missing.is_empty()
         || ctx.materialize_inflight.contains(&key)
@@ -104,7 +105,7 @@ pub(crate) fn maybe_materialize(
         // A worktree mid-creation owns its splash; don't race it.
         || ctx.creating_tabs.contains(&key)
     {
-        return;
+        return None;
     }
     let connect_failures: Vec<_> = missing
         .iter()
@@ -112,6 +113,17 @@ pub(crate) fn maybe_materialize(
         .filter(|failure| failure.worktree == path)
         .collect();
     ctx.materialize_inflight.insert(key.clone());
+    let request_ids: Vec<_> = missing
+        .iter()
+        .filter_map(|leaf| ctx.leaf_request_ids.get(leaf).copied().map(|id| (*leaf, id)))
+        .collect();
+    let request_id = request_ids
+        .first()
+        .map(|(_, request_id)| *request_id)
+        .unwrap_or_else(crate::perf_timing::PaneRequestId::next);
+    if request_ids.is_empty() {
+        crate::perf_timing::pane_request_phase(request_id, "gesture_materialize", None);
+    }
     // A `quiet` materialize is a split/add into a tab that already has a live
     // pane: the sandbox is already up, so raising the fullscreen provisioning
     // splash would only flash over the existing pane(s). Skip every
@@ -166,6 +178,13 @@ pub(crate) fn maybe_materialize(
     let wt = path.to_string();
     let gname = name.to_string();
     task::spawn_blocking(move || {
+        if request_ids.is_empty() {
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
+        } else {
+            for (_, request_id) in &request_ids {
+                crate::perf_timing::pane_request_phase(*request_id, "spec_worker_start", None);
+            }
+        }
         let MaterializeTx {
             spec_tx,
             provision_tx: ptx,
@@ -425,8 +444,17 @@ pub(crate) fn maybe_materialize(
         // provider native-exec/ssh restore relaunches.
         let remote = crate::handlers::provision::worktree_is_remote(&wt);
         let remembered_agent = crate::handlers::provision::remembered_agent_row(&cfg, &wt);
+        if request_ids.is_empty() {
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
+        } else {
+            for (_, request_id) in &request_ids {
+                crate::perf_timing::pane_request_phase(*request_id, "spec_worker_complete", None);
+            }
+        }
         if spec_tx
             .send(SpecBatch {
+                request_id,
+                request_ids: request_ids.iter().map(|(_, request_id)| *request_id).collect(),
                 group: gname,
                 worktree: wt.clone(),
                 tab: ti,
@@ -439,14 +467,16 @@ pub(crate) fn maybe_materialize(
                 remembered_agent,
             })
             .is_ok()
-            && wk.wake().is_err()
         {
-            tracing::debug!(target: "thegn::loading", "materialize spec wake failed");
+            if wk.wake().is_err() {
+                tracing::debug!(target: "thegn::loading", "materialize spec wake failed");
+            }
         }
         if let Some(handoff) = handoff {
             crate::provision_bg::finish_in_background(&cfg, &wt, handoff);
         }
     });
+    Some(request_id)
 }
 
 #[cfg(test)]

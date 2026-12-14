@@ -286,6 +286,9 @@ pub struct OpenSpec {
     /// leaves this `false` and gets the cap applied for them.
     #[serde(default)]
     pub already_capped: bool,
+    /// Optional compositor correlation token for pane launch telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_request_id: Option<u64>,
     /// Automation ancestry for sessions opened by a rule. Daemons preserve
     /// this on activity/exit facts so generated sessions cannot re-trigger
     /// their own rule chain.

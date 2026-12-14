@@ -1120,6 +1120,8 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
         spec_tx
             .send(crate::handlers::provision::SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/wt".into(),
                 worktree: wt,
                 tab: 0,
