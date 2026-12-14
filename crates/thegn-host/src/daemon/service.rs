@@ -1970,6 +1970,16 @@ fn merge_issue_accounts(
                 });
             }
             Err(error) => {
+                if matches!(
+                    &error,
+                    thegn_svc::issue::IssueError::Unsupported(_)
+                        | thegn_svc::issue::IssueError::UnsupportedPatchFields(_)
+                        | thegn_svc::issue::IssueError::EmptyPatch
+                        | thegn_svc::issue::IssueError::Parse(_)
+                        | thegn_svc::issue::IssueError::UnknownAccount { .. }
+                ) {
+                    return Err(issue_router_control_error("list", "filters", error));
+                }
                 let reason = error.to_string();
                 tracing::warn!(account = %account, provider, error = %reason, "issues.list account failed");
                 failed.push(format!("{provider}/{account}: {reason}"));
@@ -1994,6 +2004,7 @@ fn merge_issue_accounts(
     Ok(IssueListing {
         complete: incomplete.is_empty(),
         issues,
+        cursor: None,
         incomplete,
     })
 }
@@ -4901,6 +4912,16 @@ impl ControlApi for DaemonService {
         repo: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<IssueListing>> {
         Box::pin(async move {
+            if filter.assignee_me || filter.repo.is_some() {
+                return Err(ControlError::InvalidArgument(
+                    "issues.list does not support assignee_me or the IssueFilter repository field; use the separate repo argument for configuration scope".into(),
+                ));
+            }
+            if filter.cursor.as_deref() == Some("") {
+                return Err(ControlError::InvalidArgument(
+                    "issues.list cursor must not be empty".into(),
+                ));
+            }
             let issues_cfg = self.issue_config_for_repo(repo).await?;
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             if !router.is_configured() {

@@ -1060,6 +1060,9 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::IssuesListReply>, Status> {
         self.authed(&req, Verb::IssuesList)?;
         let request = req.into_inner();
+        if request.cursor.as_deref() == Some("") {
+            return Err(Status::invalid_argument("cursor must not be empty"));
+        }
         let statuses = request
             .status
             .iter()
@@ -1074,6 +1077,7 @@ impl Control for GrpcControl {
             project_id: (!request.project.is_empty()).then_some(request.project),
             query: (!request.query.is_empty()).then_some(request.query),
             limit: request.limit as usize,
+            cursor: request.cursor,
             ..Default::default()
         };
         let listing = self

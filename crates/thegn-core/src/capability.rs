@@ -911,7 +911,10 @@ pub const CATALOG: &[HostCapability] = &[
         "issues.list",
         Verb::IssuesList,
         SurfaceSet::ALL,
-        "List tracker issues (filter by status/limit) from the configured provider",
+        concat!(
+            "List tracker issues (filter by status/limit/project/query/cursor) ",
+            "from the configured provider"
+        ),
     ),
     cap(
         "issues.get",

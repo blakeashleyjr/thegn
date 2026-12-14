@@ -1032,7 +1032,14 @@ async fn fetch_state(
                 "worktree".into(),
                 json!(worktree.to_string_lossy().to_string()),
             );
-            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| {
+                    if cap == "issues.list" {
+                        format!("\0jsonrpc:-32602:{error}")
+                    } else {
+                        error
+                    }
+                })?;
             c.call_raw(method, &path, body)
                 .await
                 .map_err(|e| e.to_string())
@@ -1047,7 +1054,14 @@ async fn fetch_state(
             if cap == "merge.add" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
             }
-            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| {
+                    if cap == "issues.list" {
+                        format!("\0jsonrpc:-32602:{error}")
+                    } else {
+                        error
+                    }
+                })?;
             c.call_raw(method, &path, body)
                 .await
                 .map_err(|e| e.to_string())
@@ -1152,7 +1166,7 @@ async fn fetch_state(
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
             let mut result = c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(state_control_error_message)?;
             if cap == "workers.list"
                 && let Some(workers) = result["workers"].as_array_mut()
             {
@@ -1526,6 +1540,7 @@ fn state_control_error_message(error: anyhow::Error) -> String {
         .and_then(|request| match request.code() {
             Some(thegn_svc::control::ControlErrorCode::NotFound) => Some(-32004),
             Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
             _ => None,
         });
     let is_transport_unavailable = error

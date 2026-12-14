@@ -430,6 +430,25 @@ pub fn build_call(
     cap: &str,
     mut params: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(&'static str, String, Option<serde_json::Value>), String> {
+    if cap == "issues.list" {
+        const FIELDS: &[&str] = &["status", "limit", "project", "query", "cursor", "repo"];
+        for key in params.keys() {
+            if !FIELDS.contains(&key.as_str()) {
+                return Err(format!("unknown issues.list filter `{key}`"));
+            }
+        }
+        for key in ["status", "project", "query", "cursor", "repo"] {
+            if params.get(key).is_some_and(|value| !value.is_string()) {
+                return Err(format!("issues.list filter `{key}` must be a string"));
+            }
+        }
+        if params.get("limit").is_some_and(|value| value.as_u64().is_none()) {
+            return Err("issues.list filter `limit` must be a non-negative integer".into());
+        }
+        if params.get("cursor").and_then(serde_json::Value::as_str) == Some("") {
+            return Err("issues.list filter `cursor` must not be empty".into());
+        }
+    }
     if thegn_core::capability::lookup(cap).is_none() {
         return Err(format!("unknown capability {cap} — see `thegn api list`"));
     }
@@ -1025,6 +1044,18 @@ mod tests {
         // Missing path placeholder names the key.
         let err = build_call("sessions.snapshot", Default::default()).unwrap_err();
         assert!(err.contains("path parameter"), "{err}");
+    }
+
+    #[test]
+    fn issues_list_build_call_rejects_unknown_and_mistyped_filters() {
+        for params in [
+            serde_json::json!({"unknown": "value"}),
+            serde_json::json!({"cursor": false}),
+            serde_json::json!({"limit": "abc"}),
+            serde_json::json!({"cursor": ""}),
+        ] {
+            assert!(build_call("issues.list", params.as_object().unwrap().clone()).is_err());
+        }
     }
 
     #[test]

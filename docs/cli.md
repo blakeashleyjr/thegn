@@ -706,7 +706,7 @@ until its scope is granted.
 | `pr_status`                 | `read`        | read cached pull-request status, one row per worktree                     |
 | `calendar_events`           | `read`        | merged calendar events in an inclusive ISO-date window                    |
 | `calendar_clocks`           | `read`        | resolved home and world clocks                                            |
-| `issues_list`               | `read`        | list tracker issues (status/limit/project/query, registered repo)         |
+| `issues_list`               | `read`        | list tracker issues (status/limit/project/query/cursor, registered repo)  |
 | `issues_get`                | `read`        | one tracker issue with detail and comments                                |
 | `dispatches_list`           | `read`        | the agent-dispatch roster, newest first (limit/before paging)             |
 | `merge_add`                 | `git`         | enqueue a worktree's branch on the merge queue                            |

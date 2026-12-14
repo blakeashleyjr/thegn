@@ -144,3 +144,21 @@ the failure detail.
 
 - **WHEN** the label action receives `-` or `- `
 - **THEN** it reports that the label is empty without calling the provider
+
+### Requirement: Issue list control surfaces share a cursor contract
+
+The HTTP, gRPC, CLI/API, MCP, and plugin surfaces SHALL accept an optional
+opaque cursor and return a cursor when another page is available. Replies
+SHALL preserve the shared `complete` state. Omitting a cursor SHALL retain the
+first-page behavior for existing callers.
+
+#### Scenario: A caller continues an issue listing
+
+- **WHEN** a caller supplies the cursor from an `issues.list` reply
+- **THEN** the next page uses the same filter and returns its cursor and
+  completeness state through the same surface
+
+#### Scenario: An explicitly empty cursor is rejected
+
+- **WHEN** a caller supplies `cursor=` instead of omitting the cursor
+- **THEN** the request returns the typed bad-request error
