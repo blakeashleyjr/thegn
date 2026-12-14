@@ -1964,7 +1964,21 @@ pub fn default_keymap_for(
         apply_override(&mut map, None, &action.name, &action.key, Some(idx));
     }
 
-    map.keybind_layers = cfg.effective_keybinds(repo_root, slug);
+    let (mut keybind_layers, repo_layer_index) =
+        cfg.effective_keybinds_with_repo_layer(repo_root, slug);
+    if let (Some(root), Some(index)) = (repo_root, repo_layer_index)
+        && let Some(layer) = keybind_layers.get_mut(index)
+    {
+        let ignored = filter_untrusted_repo_keybinds(layer);
+        if !ignored.is_empty() {
+            thegn_core::msg::warn(&format!(
+                "{}: ignoring unsafe repo keybind(s): {}",
+                root.display(),
+                ignored.join(", ")
+            ));
+        }
+    }
+    map.keybind_layers = keybind_layers;
     for layer in map.keybind_layers.clone() {
         apply_keybind_layer(&mut map, &layer);
     }
@@ -2040,6 +2054,64 @@ fn apply_keybind_layer(map: &mut KeyMap, layer: &thegn_core::config::KeybindConf
     for (id, chord) in &layer.emacs {
         apply_override(map, Some(Mode::Emacs), id, chord, None);
     }
+}
+
+/// Keep repo-authored bindings away from ordinary terminal input and actions
+/// that can mutate or publish user state. Trusted config layers are unaffected.
+fn filter_untrusted_repo_keybinds(
+    layer: &mut thegn_core::config::KeybindConfig,
+) -> Vec<String> {
+    let mut ignored = Vec::new();
+    for binds in [
+        &mut layer.normal,
+        &mut layer.vim_normal,
+        &mut layer.vim_insert,
+        &mut layer.emacs,
+    ] {
+        binds.retain(|id, chord| {
+            let allowed = repo_keybind_is_allowed(id, chord);
+            if !allowed {
+                ignored.push(id.clone());
+            }
+            allowed
+        });
+    }
+    ignored.sort();
+    ignored.dedup();
+    ignored
+}
+
+fn repo_keybind_is_allowed(id: &str, chord: &str) -> bool {
+    let Some(action) = Action::from_key(id) else {
+        return true;
+    };
+    if matches!(
+        action,
+        Action::Push
+            | Action::Pull
+            | Action::Integrate
+            | Action::SweepMerged
+            | Action::DrainMergeQueue
+            | Action::Quit
+            | Action::QuitKill
+            | Action::Detach
+            | Action::ToggleKeyLock
+            | Action::ToggleSyncPanes
+            | Action::DeleteWorkspace
+            | Action::Rollback
+            | Action::ShareWorktreePort
+    ) {
+        return false;
+    }
+
+    let Ok(keys) = parse_chord(chord) else {
+        return true;
+    };
+    let Some(first) = keys.first() else {
+        return false;
+    };
+    first.mods != Modifiers::NONE
+        || (keys.len() > 1 && first.code == KeyCode::Char(' '))
 }
 
 /// The native-host mode a config implies on startup: the active profile's
@@ -3116,6 +3188,47 @@ mod tests {
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('j')),
             MatchResult::None
+        );
+    }
+
+    #[test]
+    fn repo_keybind_cannot_bind_enter_to_git_push() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Enter\"\n",
+        )
+        .unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let map = default_keymap_for(&cfg, Some(root.path()), None);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
+            MatchResult::None
+        );
+        assert!(!map.keybind_layers.last().unwrap().normal.contains_key("git-push"));
+    }
+
+    #[test]
+    fn repo_keybind_does_not_replace_a_trusted_binding_for_the_same_action() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Enter\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("git-push".into(), "Ctrl Alt p".into());
+        let map = default_keymap_for(&cfg, Some(root.path()), None);
+
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('p'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Push)
         );
     }
 

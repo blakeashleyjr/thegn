@@ -41,6 +41,20 @@ Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` �
 - **WHEN** a workspace defines a keybind that differs from the user default
 - **THEN** the workspace binding takes effect in that workspace
 
+Repo-root `.thegn.*` keybinds SHALL be treated as untrusted. They MUST NOT
+bind actions that can push, pull, integrate, drain or sweep the merge queue,
+quit, detach, lock the keymap, synchronize panes, delete a workspace, roll
+back changes, or share a worktree port. Other repo bindings MUST begin with a
+modifier or use Space as a multi-key leader. Each ignored binding MUST produce
+a user-visible warning, and rejected repo bindings MUST NOT remove bindings
+from trusted layers.
+
+#### Scenario: Repo overlay cannot bind Enter to push
+
+- **WHEN** a repo `.thegn.toml` binds `git-push = "Enter"`
+- **THEN** the host keymap does not bind Enter to push and warns that the repo
+  binding was ignored
+
 #### Scenario: Inspection surfaces see the same layers as the host
 
 - **WHEN** the active profile's `[profiles.<name>.keybinds]` rebinds an action

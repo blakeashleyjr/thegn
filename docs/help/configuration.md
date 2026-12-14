@@ -17,6 +17,11 @@ path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 `env` selector, and metrics detection/refusal data. TOML wins, then YAML, YML,
 and JSON; if multiple readable candidates exist, thegn warns which path won
 and which paths were ignored.
+Repo keybinds are restricted because the overlay is untrusted: they cannot
+bind push, pull, queue operations, quit, detach, key lock, pane sync, workspace
+deletion, rollback, or port sharing. Other repo bindings must start with a
+modifier or use `Space` as a multi-key leader. The host warns when it ignores
+a repo binding.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 Observe, plugin app tabs, issue trackers, and opt-in voice. Admission preserves
@@ -130,8 +135,9 @@ missing or unavailable; presence checks do not cache that result as absent.
 
 - `[theme]` — `accent` recolors every surface; presets cycle with
   `Ctrl-Alt-t`; color/glyph fidelity degrade automatically per terminal.
-- `[keybinds]` (+ `[keybinds.vim_normal]`, `[keybinds.emacs]`) — rebind
-  anything; the [[keybindings]] page always shows the _effective_ result.
+- `[keybinds]` (+ `[keybinds.vim_normal]`, `[keybinds.emacs]`) — trusted
+  config can rebind any action; the [[keybindings]] page shows the _effective_
+  result. Repo overlays have the restrictions described above.
 - **Keymap modes**: Normal (default), VimNormal (with a `Space` leader
   layer, plus a vim-insert passthrough mode), and Emacs. Switch live with
   `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =
