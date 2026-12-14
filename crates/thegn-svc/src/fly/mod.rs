@@ -43,6 +43,13 @@ const FLY_USER: &str = "root";
 const FLY_DESTROY_CONFIRM_BUDGET: Duration = Duration::from_secs(30);
 const FLY_DESTROY_CONFIRM_POLL: Duration = Duration::from_secs(2);
 
+fn may_write_resolve_cache(existing: Option<&registry::VpsRecord>, account: &str) -> bool {
+    existing.is_none_or(|record| {
+        record.provider == LEDGER_PROVIDER
+            && (record.account.is_empty() || record.account == account)
+    })
+}
+
 pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -558,7 +565,7 @@ impl FlyProvider {
             .collect()
     }
 
-    /// Resolve the sandbox's public IPv4: cache → ledger → the app's IP via API.
+    /// Resolve the sandbox's public IPv4: cache → ledger → API (then persist).
     pub async fn resolve_ip(&self, name: &str) -> Result<String> {
         registry::checked_name(name)?;
         if let Some(ip) = self
@@ -590,6 +597,47 @@ impl FlyProvider {
         let app = app_name(name);
         let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)
             .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))?;
+        let account = match self.account() {
+            Ok(account) => account,
+            Err(error) => {
+                tracing::debug!(target: "thegn::fly", %error, "registry cache account unavailable");
+                String::new()
+            }
+        };
+        let owner = self.owner.clone().unwrap_or_default();
+        let cache_name = name.to_string();
+        let cache_ip = ip.clone();
+        let cache_account = account;
+        if let Err(error) = off_runtime("resolve cache write", move || {
+            note_ledger_io(&cache_name, "resolve_cache_write");
+            registry::update_locked_at(&registry::dir(), &cache_name, |existing| {
+                if !may_write_resolve_cache(existing.as_ref(), &cache_account) {
+                    return Ok(None);
+                }
+                let mut record = existing.unwrap_or_else(|| registry::VpsRecord {
+                    name: cache_name.clone(),
+                    provider: LEDGER_PROVIDER.into(),
+                    state: "ready".into(),
+                    instance_id: String::new(),
+                    ip: cache_ip.clone(),
+                    created_at: thegn_core::util::now(),
+                    owner: owner.clone(),
+                    account: cache_account.clone(),
+                    worktree: String::new(),
+                });
+                record.provider = LEDGER_PROVIDER.into();
+                record.state = "ready".into();
+                record.ip = cache_ip.clone();
+                if record.account.is_empty() {
+                    record.account = cache_account.clone();
+                }
+                Ok(Some(record))
+            })
+        })
+        .await
+        {
+            tracing::debug!(target: "thegn::fly", %error, name, "registry cache write failed");
+        }
         self.ips
             .lock()
             .unwrap()
@@ -1401,6 +1449,55 @@ mod tests {
             provider.resolve_ip("tg-fly-b").await.unwrap(),
             "198.51.100.2"
         );
+    }
+
+    #[tokio::test]
+    async fn resolved_graphql_ip_is_persisted_as_ready_in_the_ledger() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits, |method, path, _| {
+            if method == "POST" && path == "/" {
+                (
+                    200,
+                    r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"203.0.113.7","type":"v4"}]}}}}"#.into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            graphql_url: format!("{base}/"),
+            ..spec()
+        });
+
+        assert_eq!(provider.resolve_ip("tg-fly-cache").await.unwrap(), "203.0.113.7");
+        let record = registry::read("tg-fly-cache").expect("resolved record is persisted");
+        assert_eq!(record.provider, LEDGER_PROVIDER);
+        assert_eq!(record.state, "ready");
+        assert_eq!(record.ip, "203.0.113.7");
+    }
+
+    #[test]
+    fn resolve_cache_write_refuses_foreign_provider_and_account_records() {
+        let mut existing = registry::VpsRecord {
+            name: "tg-fly-cache-guard".into(),
+            provider: "hetzner".into(),
+            state: "ready".into(),
+            instance_id: "foreign-instance".into(),
+            ip: "192.0.2.4".into(),
+            created_at: 1,
+            owner: String::new(),
+            account: "acct-current".into(),
+            worktree: String::new(),
+        };
+        assert!(!may_write_resolve_cache(Some(&existing), "acct-current"));
+        existing.provider = LEDGER_PROVIDER.into();
+        existing.account = "acct-other".into();
+        assert!(!may_write_resolve_cache(Some(&existing), "acct-current"));
+        existing.account.clear();
+        assert!(may_write_resolve_cache(Some(&existing), "acct-current"));
+        assert!(may_write_resolve_cache(None, "acct-current"));
     }
 
     #[tokio::test]
