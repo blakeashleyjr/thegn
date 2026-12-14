@@ -106,6 +106,13 @@ below do not cover in detail:
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
 
+The profile switcher starts a new process with the target profile's own state,
+identity, and credentials. The terminal's current directory is inherited, so an
+empty target may seed that shared checkout during startup and startup healing
+may modify it before panes launch. Repo-authored sandbox requests use the
+target profile's approvals when panes launch; an unapproved request stays
+clamped, while the checkout itself remains available.
+
 `thegn db vacuum` is now an escape hatch: the database maintains itself (see
 [[configuration]]). It takes the same maintenance lock as the UI, waiting at
 most 30 seconds, and refuses with `LowDisk` when the disk lacks room for the
