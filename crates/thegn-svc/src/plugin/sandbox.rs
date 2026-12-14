@@ -258,7 +258,8 @@ impl SandboxHost {
 #[derive(Clone)]
 pub struct PluginLaunch {
     pub argv: Vec<String>,
-    /// The resolved environment; values may be resolved secrets.
+    /// The outer process environment; sandboxed manifest values are applied
+    /// only after the sandbox boundary starts.
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
     /// [`CONTAINMENT_BWRAP`], [`CONTAINMENT_SANDBOX_EXEC`] or [`CONTAINMENT_NONE`].
@@ -595,12 +596,15 @@ fn sandbox_exec_argv(
     profile: &str,
     program: Option<&Path>,
     inner: &[String],
+    env: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut argv = vec![
         executable.display().to_string(),
         "-p".to_string(),
         profile.to_string(),
+        "/usr/bin/env".to_string(),
     ];
+    argv.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
     let mut inner = inner.iter().cloned();
     if let Some(given) = inner.next() {
         argv.push(program.map_or(given, |path| path.display().to_string()));
@@ -699,7 +703,12 @@ pub fn resolve_launch_in(
         .clone()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
-    let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    let mut plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir)
+        .map_err(refuse)?;
+    plan.set_env = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
             wrap_argv(launcher, &plan, &plugin.spec.command).map_err(refuse)?,
@@ -712,6 +721,7 @@ pub fn resolve_launch_in(
                     .map_err(refuse)?,
                 resolve_program(plugin, cwd.as_deref()).as_deref(),
                 &plugin.spec.command,
+                &env,
             ),
             CONTAINMENT_SANDBOX_EXEC,
         ),
@@ -724,7 +734,10 @@ pub fn resolve_launch_in(
     };
     Ok(PluginLaunch {
         argv,
-        env,
+        // Manifest variables belong to the inner process. Applying them to
+        // bwrap or sandbox-exec would let loader variables affect the host
+        // launcher before containment starts.
+        env: BTreeMap::new(),
         cwd: launch_cwd,
         containment,
     })

@@ -185,6 +185,13 @@ back to an unsandboxed process. Invalid plugin specifications SHALL retain
 their validation diagnostics. A `trusted_native` value from a plugin directory
 manifest SHALL NOT grant trust.
 
+For sandboxed plugins, manifest environment variables SHALL be applied only
+inside the operating-system sandbox. The outer launcher SHALL receive only the
+fixed ambient environment allowlist; Linux bwrap SHALL set manifest values
+inside the namespace, and macOS SHALL apply them from a helper process started
+inside the Seatbelt profile. Sandboxed manifests SHALL reject `LD_*` and
+`DYLD_*` environment keys because they configure dynamic loaders.
+
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
@@ -192,6 +199,14 @@ manifest SHALL NOT grant trust.
 - **THEN** admission accepts it and it launches under bwrap or sandbox-exec
 - **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
   a host binary the sandbox hides
+
+#### Scenario: Plugin environment does not affect the outer launcher
+
+- **WHEN** a sandboxed plugin declares environment variables in its manifest
+- **THEN** the bwrap or `sandbox-exec` launcher does not receive those values
+- **AND** the plugin receives them only after the sandbox boundary is active
+- **AND** a sandboxed manifest with an `LD_*` or `DYLD_*` key is refused by
+  specification validation
 
 #### Scenario: A missing backend refuses with the escape hatch
 

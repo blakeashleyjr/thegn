@@ -229,7 +229,17 @@ fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
         "{}",
         launch.argv[2]
     );
-    assert_eq!(&launch.argv[3..], ["/bin/sh", "-c", "true"]);
+    assert_eq!(launch.argv[3], "/usr/bin/env");
+    assert!(
+        launch.argv[4..]
+            .iter()
+            .any(|arg| arg.starts_with("THEGN_PLUGIN_STATE_DIR="))
+    );
+    assert_eq!(
+        &launch.argv[launch.argv.len() - 3..],
+        ["/bin/sh", "-c", "true"]
+    );
+    assert!(launch.env.is_empty());
     // The plugin starts in its state directory, which the profile grants.
     let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
     assert!(cwd.ends_with("plugins/p"), "{}", cwd.display());
@@ -392,6 +402,36 @@ fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
     assert_eq!(argv[0], "/opt/bwrap");
     assert!(!argv.iter().any(|a| a == "--share-net"));
     assert!(argv.iter().any(|a| a == "--new-session"));
+}
+
+#[test]
+fn sandboxed_plugin_env_is_applied_after_bwrap_containment() {
+    let fx = fixture();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let mut plugin = loaded(spec("loader-env", &["/bin/true"], &[]));
+    plugin
+        .spec
+        .env
+        .insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+
+    assert!(launch.env.is_empty());
+    let setenv = launch
+        .argv
+        .windows(3)
+        .position(|args| {
+            args[0] == "--setenv"
+                && args[1] == "LD_PRELOAD"
+                && args[2] == "/tmp/hook.so"
+        })
+        .expect("plugin loader variable is set inside bwrap");
+    let delimiter = launch
+        .argv
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("bwrap separates its arguments from the plugin command");
+    assert!(setenv < delimiter, "--setenv must precede the inner command");
 }
 
 #[test]
