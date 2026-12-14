@@ -258,6 +258,8 @@ fn observe_attestation_context(
         .to_string();
     let dirty = git_text(&worktree, &["status", "--porcelain"])
         .map_err(|error| format!("worktree status could not be observed: {error}"))?;
+    let has_gitlinks = has_gitlinks(&worktree)
+        .map_err(|error| format!("worktree gitlinks could not be observed: {error}"))?;
     let log_present = std::fs::metadata(&attestation.log_path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
     Ok(AttestationContext {
@@ -267,7 +269,7 @@ fn observe_attestation_context(
         branch_ref,
         head_oid,
         head_tree_oid,
-        tree_dirty: !dirty.is_empty(),
+        tree_dirty: !dirty.is_empty() || has_gitlinks,
         log_present,
     })
 }
@@ -291,6 +293,13 @@ fn git_text(
     args: &[&str],
 ) -> std::result::Result<String, thegn_core::git_run::GitTextError> {
     super::git_text_local(worktree, args)
+}
+
+fn has_gitlinks(worktree: &Path) -> std::result::Result<bool, thegn_core::git_run::GitTextError> {
+    let entries = git_text(worktree, &["ls-files", "--stage", "-z", "--"])?;
+    Ok(entries
+        .split('\0')
+        .any(|entry| entry.starts_with("160000 ")))
 }
 
 fn observed_text(
@@ -505,10 +514,12 @@ fn gate_row(
         .to_string();
     let dirty = git_text(&worktree, &["status", "--porcelain"])
         .map_err(|error| refusal(id, format!("could not inspect worktree status: {error}")))?;
-    if !dirty.is_empty() {
+    let has_gitlinks = has_gitlinks(&worktree)
+        .map_err(|error| refusal(id, format!("could not inspect worktree gitlinks: {error}")))?;
+    if !dirty.is_empty() || has_gitlinks {
         return Err(refusal(
             id,
-            "worktree is dirty; commit or stash first: the gate runs the committed tree, not your working files",
+            "worktree is dirty or contains uninspected gitlinks; commit, stash, or inspect submodules first: the gate runs the committed tree, not your working files",
         ));
     }
 

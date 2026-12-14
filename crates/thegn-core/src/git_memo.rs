@@ -701,29 +701,24 @@ struct GitDiscoveryInput {
 
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
-    let dot_git_meta = match std::fs::metadata(&dot_git) {
-        Ok(metadata) => Some(metadata),
-        Err(_) => None,
+    let dot_git_meta = std::fs::metadata(&dot_git);
+    let dot_git_content = if dot_git_meta.as_ref().is_ok_and(|meta| !meta.is_dir()) {
+        std::fs::read_to_string(&dot_git).ok()
+    } else {
+        None
     };
-    let dot_git_content = dot_git_meta
-        .as_ref()
-        .filter(|meta| !meta.is_dir())
-        .and_then(|_| std::fs::read_to_string(&dot_git).ok());
-    let gitdir_target = if dot_git_meta.as_ref().is_some_and(|meta| meta.is_dir()) {
+    let gitdir_target = if dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         Some(dot_git.clone())
     } else {
         dot_git_content
             .as_deref()
             .and_then(|content| gitdir_from_dot_git_file(dir, content))
     };
-    let gitdir = gitdir_target
-        .as_ref()
-        .filter(|path| path.is_dir())
-        .cloned();
+    let gitdir = gitdir_target.as_ref().filter(|path| path.is_dir()).cloned();
     let commondir_content = gitdir_target
         .as_ref()
         .and_then(|gitdir| std::fs::read_to_string(gitdir.join("commondir")).ok());
-    let common = if dot_git_meta.as_ref().is_some_and(|meta| meta.is_dir()) {
+    let common = if dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         dot_git.clone()
     } else if let (Some(gitdir), Some(commondir)) = (&gitdir_target, &commondir_content) {
         let commondir = commondir.trim();
@@ -744,7 +739,7 @@ fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscov
         dot_git.clone()
     };
     let mut paths = Vec::new();
-    if dot_git_meta.as_ref().is_none_or(|meta| !meta.is_dir()) {
+    if !dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         paths.push((dot_git.clone(), dot_git_content));
     }
     if let Some(gitdir) = &gitdir_target {
@@ -2338,7 +2333,11 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd_b.display())).unwrap();
         let fresh = global_git_print_with(Some(&wt), &env).unwrap();
         assert_ne!(a, fresh, "the other repository's configs print differently");
-        assert_eq!(run_counted(), Some(fresh), "a rewritten .git file invalidates");
+        assert_eq!(
+            run_counted(),
+            Some(fresh),
+            "a rewritten .git file invalidates"
+        );
         assert_eq!(calls.get(), 2, "retarget recomputed the print");
         // A rewritten commondir (same .git file) invalidates too.
         let b = fresh;

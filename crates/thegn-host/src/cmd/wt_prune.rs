@@ -305,7 +305,10 @@ fn facts_for_classified(
         .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
         .map_err(|error| anyhow!("git status --porcelain: {error}"))?;
     let dirty_path = wt_prune::status_dirty_path(&status);
-    let tree_clean = dirty_path.is_none();
+    let gitlinks = GitLoc::Local(dir.to_path_buf())
+        .git_text(&["ls-files", "--stage", "-z", "--"])
+        .map_err(|error| anyhow!("git ls-files --stage: {error}"))?;
+    let tree_clean = status_tree_is_clean(&status, &gitlinks);
     let target_tip = GitLoc::Local(dir.to_path_buf())
         .git_text(&["rev-parse", "--verify", "-q", target])
         .map_err(|error| anyhow!("git rev-parse --verify -q {target}: {error}"))
@@ -330,6 +333,16 @@ fn facts_for_classified(
         held_by_session: false,
         provider_sandbox,
     })
+}
+
+fn has_gitlink_entry(entries: &str) -> bool {
+    entries
+        .split('\0')
+        .any(|entry| entry.starts_with("160000 "))
+}
+
+fn status_tree_is_clean(status: &str, gitlinks: &str) -> bool {
+    wt_prune::status_dirty_path(status).is_none() && !has_gitlink_entry(gitlinks)
 }
 
 /// Gather one registered worktree without letting a damaged checkout abort the
@@ -525,9 +538,10 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 let git = GitLoc::Local(Path::new(path).to_path_buf());
                 let status =
                     git.git_text(&["status", "--porcelain=v1", "--untracked-files=all"])?;
+                let gitlinks = git.git_text(&["ls-files", "--stage", "-z", "--"])?;
                 anyhow::ensure!(
-                    wt_prune::status_dirty_path(&status).is_none(),
-                    "user changes appeared immediately before worktree teardown"
+                    status_tree_is_clean(&status, &gitlinks),
+                    "user changes or uninspected gitlinks appeared immediately before worktree teardown"
                 );
                 super::wt::rm_with(cfg, path, del, true, true, true, !args.json)
             },
@@ -1055,6 +1069,7 @@ fn apply_plan_with_options(
                 .as_deref()
                 .is_some_and(|line| line.split_whitespace().nth(1) == planned_tip.as_deref());
             let status = git.git_text(&["status", "--porcelain=v1", "--untracked-files=all"]);
+            let gitlinks = git.git_text(&["ls-files", "--stage", "-z", "--"]);
             if !matches!(head.as_deref(), Ok(head) if head == expected_head)
                 || new_tip.as_ref().ok().and_then(Option::as_deref) == planned_tip.as_deref()
                 || head_tip.as_ref().ok().and_then(|tip| {
@@ -1066,9 +1081,10 @@ fn apply_plan_with_options(
                 }) != Some(true)
                 || !has_expected_parent
                 || common_git_dir(Path::new(path)).ok() != common_git_dir(root).ok()
-                || status
-                    .map(|s| wt_prune::status_dirty_path(&s).is_some())
-                    .unwrap_or(true)
+                || match (status, gitlinks) {
+                    (Ok(status), Ok(gitlinks)) => !status_tree_is_clean(&status, &gitlinks),
+                    _ => true,
+                }
             {
                 out.skipped.push((
                     path.clone(),
@@ -1111,6 +1127,16 @@ fn apply_plan_with_options(
 mod tests {
     use super::*;
     use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+
+    #[test]
+    fn gitlink_entries_keep_prune_cleanliness_unknown() {
+        assert!(has_gitlink_entry("160000 abcdef0123456789\tmodules/lib\0"));
+        assert!(!has_gitlink_entry("100644 abcdef0123456789\tREADME.md\0"));
+        assert!(!status_tree_is_clean(
+            "",
+            "160000 abcdef0123456789 0\tmodules/lib\0"
+        ));
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         assert!(
