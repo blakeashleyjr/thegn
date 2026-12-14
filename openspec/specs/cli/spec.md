@@ -248,6 +248,14 @@ MUST list candidates and exit 3.
 - **WHEN** the compositor hydrates against a DB lacking the `intents` table
 - **THEN** hydration proceeds normally with no intents consumed
 
+#### Scenario: Unreadable mailbox rows remain available for recovery
+
+- **WHEN** the compositor claims intents of one kind and the mailbox contains
+  both readable and unreadable rows
+- **THEN** readable intents are returned in FIFO order and deleted in the same
+  transaction, while unreadable rows remain in the mailbox for a later binary
+  that can decode them
+
 ### Requirement: Machine-readable output goes through one emitter
 
 `--json` output SHALL be printed through `cmd::emit_json` (one compact document per invocation); files that print JSON any other way are pinned in `test/json-emit-ratchet.txt` (shrink-only) until routed through it or through a deliberate pretty emitter.
