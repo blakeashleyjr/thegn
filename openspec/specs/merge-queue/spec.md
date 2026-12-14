@@ -1042,6 +1042,12 @@ configuration.
   earlier inbox notice was read
 - **THEN** the failure is recorded as a new unread inbox notice
 
+#### Scenario: Distinct unread persistence messages remain distinct
+
+- **WHEN** two persistence failures have messages where one is a prefix of the other
+- **THEN** each exact message is recorded once while unread, and reading one allows
+  that exact message to be recorded again
+
 ### Requirement: Only target advancement authorizes a landed outcome
 
 The system MUST distinguish prepared fold objects from successfully CAS-landed

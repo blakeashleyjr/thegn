@@ -170,7 +170,8 @@ fn drive_blocking(cfg: &Config, any_path: &std::path::Path, send: impl Fn(DriveM
         };
         // The fold runs in the target repo's object store; a remote target must
         // be drained on its own host (see the guidance).
-        match crate::merge_ops::remote_target_guard(&db, &root) {
+        let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+        match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
             Ok(Some(msg)) => {
                 send(DriveMsg::Failed(msg));
                 return;
@@ -515,11 +516,7 @@ pub(crate) fn drain_drive_msgs(
                         notify_queue_hold(ctx, kind, "", Some(message.clone()), message);
                         continue;
                     }
-                    let state = if key.starts_with("bookkeeping:") {
-                        "bookkeeping_failed"
-                    } else {
-                        "persistence_failed"
-                    };
+                    let state = "bookkeeping_failed";
                     if ctx.notify_state.latch_queue_hold(&key, Some(state)) {
                         notify_queue_hold(ctx, kind, "", None, message);
                     }
@@ -754,26 +751,41 @@ fn notify_queue_hold(
     tokio::task::spawn_blocking(move || match Db::open() {
         Ok(db) if dec.record => {
             if let Some(signature) = signature.as_deref() {
-                match hold_already_unread(&db, kind, &wt, signature) {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => tracing::debug!(
-                        target: "thegn::merge",
-                        %error,
-                        "could not check unread merge queue hold; recording notice"
-                    ),
+                if signature != message {
+                    match hold_already_unread(&db, kind, &wt, signature) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => tracing::debug!(
+                            target: "thegn::merge",
+                            %error,
+                            "could not check unread merge queue hold; recording notice"
+                        ),
+                    }
                 }
             }
-            if let Err(error) = crate::automation_events::insert_routed(
-                &db,
-                &kind_name,
-                &wt,
-                &message,
-                &wt,
-                Default::default(),
-                &dec,
-                signature.is_none(),
-            ) {
+            let inserted = if signature.as_deref() == Some(message.as_str()) {
+                crate::automation_events::insert_routed_if_unread_absent(
+                    &db,
+                    &kind_name,
+                    &wt,
+                    &message,
+                    &wt,
+                    Default::default(),
+                    &dec,
+                )
+            } else {
+                crate::automation_events::insert_routed(
+                    &db,
+                    &kind_name,
+                    &wt,
+                    &message,
+                    &wt,
+                    Default::default(),
+                    &dec,
+                    signature.is_none(),
+                )
+            };
+            if let Err(error) = inserted {
                 tracing::debug!(target: "thegn::merge", %error, "could not record merge queue hold notification");
             }
         }
@@ -802,51 +814,100 @@ fn notify_queue_hold_with_unread_dedupe(
             Ok(db) => db,
             Err(error) => {
                 tracing::debug!(target: "thegn::merge", %error, "could not open inbox DB for merge queue persistence notice");
+                if let Some(state) = crate::notify::global() {
+                    deliver_persistence_transient(
+                        &state,
+                        &event_bus,
+                        kind,
+                        &source_ref,
+                        &message,
+                        &worktree,
+                    );
+                }
                 return;
             }
         };
-        match crate::merge_notify::notice_already_unread(&db, kind, &source_ref, &message) {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => tracing::debug!(
-                target: "thegn::merge",
-                %error,
-                "could not check unread merge queue persistence notice"
-            ),
-        }
-        let decision = crate::notify::global().map_or(dec, |state| {
-            crate::notify::route(&state, &kind_name, &source_ref, &message, &worktree)
+        let state = crate::notify::global();
+        let decision = state.as_ref().map_or(dec, |state| {
+            state.decide(&kind_name, &source_ref, &message, &worktree)
         });
-        if decision.desktop {
-            let notification = thegn_core::notification::Notification {
-                id: 0,
-                kind,
-                source_ref: source_ref.clone(),
-                message: message.clone(),
-                created_at_ms: util::now(),
-                read: false,
-                worktree_path: worktree.clone(),
-            };
-            event_bus.publish_with_notification(
-                &thegn_core::event_bus::Event::NotificationReceived { notification },
-            );
-        }
         if !decision.record {
             return;
         }
-        if let Err(error) = crate::automation_events::insert_routed(
-            &db,
-            &kind_name,
-            &source_ref,
-            &message,
-            &worktree,
-            Default::default(),
-            &decision,
-            false,
-        ) {
-            tracing::debug!(target: "thegn::merge", %error, "could not record merge queue persistence notice");
+        match record_tui_persistence_notice(&db, kind, &source_ref, &message, &worktree, &decision)
+        {
+            Ok(Some(_)) => {
+                if let Some(state) = state.as_ref() {
+                    deliver_persistence_transient(
+                        state,
+                        &event_bus,
+                        kind,
+                        &source_ref,
+                        &message,
+                        &worktree,
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(target: "thegn::merge", %error, "could not record merge queue persistence notice");
+                if let Some(state) = state.as_ref() {
+                    deliver_persistence_transient(
+                        state,
+                        &event_bus,
+                        kind,
+                        &source_ref,
+                        &message,
+                        &worktree,
+                    );
+                }
+            }
         }
     });
+}
+
+fn deliver_persistence_transient(
+    state: &crate::notify::NotifyState,
+    event_bus: &thegn_core::event_bus::EventBus,
+    kind: NotificationKind,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) {
+    let decision = crate::notify::route(state, kind.as_str(), source_ref, message, worktree);
+    if decision.desktop {
+        let notification = thegn_core::notification::Notification {
+            id: 0,
+            kind,
+            source_ref: source_ref.to_string(),
+            message: message.to_string(),
+            created_at_ms: util::now(),
+            read: false,
+            worktree_path: worktree.to_string(),
+        };
+        event_bus.publish_with_notification(&thegn_core::event_bus::Event::NotificationReceived {
+            notification,
+        });
+    }
+}
+
+fn record_tui_persistence_notice(
+    db: &Db,
+    kind: NotificationKind,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    decision: &thegn_core::notification_route::RouteDecision,
+) -> anyhow::Result<Option<i64>> {
+    crate::automation_events::insert_routed_if_unread_absent(
+        db,
+        kind.as_str(),
+        source_ref,
+        message,
+        worktree,
+        Default::default(),
+        decision,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,6 +1492,19 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
         Ok(admission) => admission,
         Err(error) => return DriveMsg::Failed(format!("land: {error}")),
     };
+    let root = match integrate::main_checkout(Path::new(wt)) {
+        Some(root) => root,
+        None => return DriveMsg::Failed("land: repository root unavailable".into()),
+    };
+    let push_mode =
+        cfg.repo_merge_queue(&root).remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    match crate::merge_ops::target_guard_for_mode(db_ref, &root, push_mode) {
+        Ok(Some(message)) => {
+            return DriveMsg::Failed(format!("land: {message}"));
+        }
+        Ok(_) => {}
+        Err(error) => return DriveMsg::Failed(format!("land: {error}")),
+    }
     let pulled = match crate::cmd::land::land_branch_pinned_pulled(
         cfg,
         Path::new(wt),
@@ -1970,6 +2044,92 @@ mod tests {
         assert_eq!(notifications[1].0, NotificationKind::QueueNeedsHuman);
         assert_eq!(notifications[1].1, "persistence:status write failed");
         assert!(notifications[1].2.contains("status write failed"));
+    }
+
+    #[test]
+    fn tui_persistence_notice_dedupes_exact_unread_messages_and_rearms_after_read() {
+        let db = Db::open_memory().unwrap();
+        let decision = thegn_core::notification_route::RouteDecision {
+            record: true,
+            effective_priority: thegn_core::notification::Priority::Notice,
+            desktop: false,
+            toast: false,
+            push_sinks: Vec::new(),
+            sound: None,
+        };
+        let kind = NotificationKind::QueueNeedsHuman;
+        let source = "";
+        let first = "merge queue state write failed: database is locked (retrying)";
+        let second = "merge queue state write failed: database is locked";
+
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, first, "", &decision)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, second, "", &decision)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, first, "", &decision)
+                .unwrap()
+                .is_none()
+        );
+        let unread = db.get_unread_notifications().unwrap();
+        assert_eq!(unread.len(), 2);
+        db.mark_notification_read(unread[0].id).unwrap();
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, first, "", &decision)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_persistence_notice_routes_transient_channels_without_an_inbox_db() {
+        let mut config = thegn_core::config::NotificationsConfig::default();
+        config.rules.push(thegn_core::config::NotificationRule {
+            kind: Some("queue_needs_human".into()),
+            route: Some(vec![
+                "inbox".into(),
+                "desktop".into(),
+                "toast".into(),
+                "sound".into(),
+            ]),
+            sound: Some("bell".into()),
+            stop: true,
+            ..Default::default()
+        });
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let state = crate::notify::NotifyState::new(config, String::new(), waker);
+        let event_bus = thegn_core::event_bus::EventBus::new();
+        let events = event_bus.subscribe();
+        let (toast_tx, mut toast_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_toast_tx(toast_tx);
+
+        deliver_persistence_transient(
+            &state,
+            &event_bus,
+            NotificationKind::QueueNeedsHuman,
+            "",
+            "merge queue state write failed: database is locked",
+            "",
+        );
+
+        assert!(matches!(
+            toast_rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast { message, .. })
+                if message == "merge queue state write failed: database is locked"
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Some(thegn_core::event_bus::Event::NotificationReceived { .. })
+        ));
     }
 
     /// THE-515 fixture: a real git repo named `acme` plus an isolated state

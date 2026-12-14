@@ -260,6 +260,25 @@ impl NotificationStore for Db {
         Ok(inserted.then(|| self.conn().last_insert_rowid()))
     }
 
+    fn put_notification_if_unread_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<Option<i64>> {
+        let inserted = self.conn().execute(
+            r#"INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
+               SELECT ?1,?2,?3,?4,0,?5
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM notifications
+                   WHERE kind=?1 AND issue_id=?2 AND message=?3 AND read=0
+               )"#,
+            params![kind, source_ref, message, util::now(), worktree_path],
+        )?;
+        Ok((inserted > 0).then(|| self.conn().last_insert_rowid()))
+    }
+
     fn has_notification(&self, kind: &str, issue_id: &str) -> Result<bool> {
         let n: i64 = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM notifications WHERE kind=?1 AND issue_id=?2)",

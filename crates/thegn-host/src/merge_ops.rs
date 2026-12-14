@@ -208,13 +208,23 @@ pub fn target_loc(db: &Db, repo_root: &Path) -> Result<GitLoc> {
         .map(str::trim)
         .is_some_and(|stored| !stored.is_empty() && stored != "local")
     {
-        anyhow::ensure!(
-            loc.is_remote(),
-            "target repository {root_s} has an invalid or stale location descriptor"
-        );
+        if !loc.is_remote() {
+            return Err(anyhow::Error::new(InvalidTargetLocation));
+        }
     }
     Ok(loc)
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InvalidTargetLocation;
+
+impl fmt::Display for InvalidTargetLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid or stale location descriptor")
+    }
+}
+
+impl std::error::Error for InvalidTargetLocation {}
 
 /// A short human label for a target store's host (ssh host / provider prefix),
 /// or `None` when it's local. For the "run the drain on that host" guidance.
@@ -249,6 +259,17 @@ pub fn remote_target_guard(db: &Db, repo_root: &Path) -> Result<Option<String>> 
          running `thegn merge drain`: automatic remote/provider source fetching \
          is currently unsupported by canonical-history admission."
     )))
+}
+
+/// Validate the stored descriptor in every fold mode, while allowing push
+/// mode to retain its configured local-fold-and-push behavior for valid hosts.
+pub(crate) fn target_guard_for_mode(
+    db: &Db,
+    repo_root: &Path,
+    push_mode: bool,
+) -> Result<Option<String>> {
+    let guard = remote_target_guard(db, repo_root)?;
+    Ok(if push_mode { None } else { guard })
 }
 
 /// Push the advanced target branch to `origin` — the `push` `remote_mode`'s
@@ -2114,8 +2135,7 @@ mod tests {
         ];
         let error = clear_rows(&rows, |row| match row.branch.as_str() {
             "claimed" => Err(anyhow::Error::new(thegn_core::store::MergeClaimActive)),
-            "third" => Err(anyhow::Error::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            "third" => Err(anyhow::Error::new(std::io::Error::other(
                 "database failure",
             ))),
             _ => Ok(()),
@@ -2143,6 +2163,15 @@ mod tests {
             error
                 .to_string()
                 .contains("invalid or stale location descriptor")
+        );
+        assert!(target_guard_for_mode(&db, Path::new("/repo"), true).is_err());
+
+        let location = GitLoc::provider_db_string(&["example-provider".into()], "/remote/repo");
+        db.set_worktree_location("/repo", &location).unwrap();
+        assert!(
+            target_guard_for_mode(&db, Path::new("/repo"), true)
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -204,13 +204,8 @@ pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], ou
             continue;
         }
         let result = if source_ref.starts_with("persistence:") {
-            match notice_already_unread(db, kind, "", &message) {
-                Ok(true) => Ok(false),
-                Ok(false) => db
-                    .put_notification(kind.as_str(), "", &message, "")
-                    .map(|_| true),
-                Err(error) => Err(error),
-            }
+            db.put_notification_if_unread_absent(kind.as_str(), "", &message, "")
+                .map(|id| id.is_some())
         } else {
             db.put_notification_once(kind.as_str(), "", &message, "")
         };
@@ -218,19 +213,6 @@ pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], ou
             tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue completion notification");
         }
     }
-}
-
-pub(crate) fn notice_already_unread(
-    db: &Db,
-    kind: NotificationKind,
-    source_ref: &str,
-    message: &str,
-) -> anyhow::Result<bool> {
-    Ok(db.get_unread_notifications()?.iter().any(|notification| {
-        notification.kind == kind
-            && notification.source_ref == source_ref
-            && notification.message == message
-    }))
 }
 
 pub(crate) fn hold_already_unread(

@@ -5845,18 +5845,26 @@ impl ControlApi for DaemonService {
 }
 
 fn merge_queue_control_error(error: anyhow::Error) -> ControlError {
-    let partial_clear_kept_claim = error
+    let partial_clear = error
         .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
-        .is_some_and(|partial| !partial.kept.is_empty());
+        .filter(|partial| !partial.kept.is_empty());
     if error
         .chain()
         .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>())
         || error
             .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
             .is_some()
-        || partial_clear_kept_claim
+        || partial_clear.is_some()
     {
-        ControlError::Conflict(format!("{error:#}"))
+        if let Some(partial) = partial_clear {
+            ControlError::Conflict(format!(
+                "queue clear removed {} row(s), kept {} claimed row(s), then a later queue operation failed",
+                partial.removed,
+                partial.kept.len()
+            ))
+        } else {
+            ControlError::Conflict(format!("{error:#}"))
+        }
     } else {
         ControlError::Internal(error)
     }
@@ -14840,6 +14848,27 @@ mod merge_claim_conflict_tests {
                 kept: vec!["/r/a".into()],
             }));
         assert!(matches!(&kept, ControlError::Conflict(_)));
+
+        let partial = anyhow::Error::new(crate::merge_ops::ClearPartialFailure {
+            removed: 2,
+            kept: vec!["/repo/claimed".into()],
+            cause: anyhow::Error::new(std::io::Error::other("database failure /private/db")),
+        });
+        assert!(
+            partial
+                .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
+                .is_some()
+        );
+        let classified = merge_queue_control_error(partial);
+        match classified {
+            ControlError::Conflict(message) => {
+                assert!(message.contains("removed 2 row(s)"));
+                assert!(message.contains("kept 1 claimed row(s)"));
+                assert!(!message.contains("database failure"));
+                assert!(!message.contains("/private"));
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
 
         let internal = merge_queue_control_error(anyhow::anyhow!("x"));
         assert!(matches!(&internal, ControlError::Internal(_)));

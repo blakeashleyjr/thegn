@@ -1607,6 +1607,11 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
     let mq = &cfg.repo_merge_queue(&repo_root);
+    let db = Db::open().context("target location database unavailable")?;
+    let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    if let Some(message) = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)? {
+        anyhow::bail!("{message}");
+    }
     let target = resolve_target_checked(mq, &repo_root).map_err(anyhow::Error::msg)?;
     let override_gpg = cfg.repo_git(&repo_root).override_gpg;
     let mut cands = candidate_branches(mq, &repo_root, &target)?;
@@ -1615,9 +1620,7 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        let enqueued = Db::open()
-            .map(|db| enqueued_worktrees(&db, &target))
-            .unwrap_or_default();
+        let enqueued = enqueued_worktrees(&db, &target);
         hold_unenqueued(&mut cands, &enqueued);
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
@@ -3432,6 +3435,7 @@ mod enqueue_guard_tests {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use thegn_core::store::WorkspaceStore;
 
     #[test]
     fn host_gate_result_label_is_untrusted_and_sealed_gate_is_not() {
@@ -3473,6 +3477,32 @@ mod tests {
         assert!(
             !skip_gate_if_tree_unchanged(dir.path(), "main", "HEAD", "HEAD", Some("other"))
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn fold_entry_rejects_malformed_target_metadata_before_folding() {
+        let repo = Repo::new("malformed-target-location");
+        repo.feature("feature", "feature.txt", "feature\n");
+        let db = Db::open().unwrap();
+        let root = repo.dir.to_string_lossy();
+        db.put_worktree("main", &root, &root, "main", Some("not-json"), None)
+            .unwrap();
+        let main_before = repo.out(&["rev-parse", "refs/heads/main"]);
+        let feature_before = repo.out(&["rev-parse", "refs/heads/feature"]);
+
+        let error =
+            fold_active_repo(&thegn_core::config::Config::default(), &repo.dir).unwrap_err();
+
+        assert!(
+            error
+                .chain()
+                .any(|cause| { cause.is::<crate::merge_ops::InvalidTargetLocation>() })
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), main_before);
+        assert_eq!(
+            repo.out(&["rev-parse", "refs/heads/feature"]),
+            feature_before
         );
     }
 
