@@ -170,8 +170,10 @@ On a genuine first launch or fresh workspace the center SHALL start dormant — 
 
 Compact loading progress SHALL clamp reported completion to 100%, matching
 the full progress bar. Wrapped loading hints and details SHALL end the last
-visible line with the active caps ellipsis when content exceeds the line
-limit.
+line permitted by the configured sub-line reserve with the active caps
+ellipsis when the wrapper drops content beyond its `max_lines` limit.
+Viewport clipping after wrapping does not imply that the retained line gains
+an ellipsis.
 
 #### Scenario: An underestimated total does not show over-completion
 
@@ -180,8 +182,8 @@ limit.
 
 #### Scenario: A capped loading detail marks omitted content
 
-- **WHEN** a loading hint or detail exceeds its available wrapped lines
-- **THEN** the last visible line ends with the active caps ellipsis
+- **WHEN** a loading hint or detail exceeds the configured wrapped-line limit
+- **THEN** the last line permitted by that limit ends with the active caps ellipsis
 
 ### Requirement: No stale cells survive a geometry change
 

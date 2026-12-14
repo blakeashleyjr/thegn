@@ -374,6 +374,9 @@ fn truncate(s: &str, width: usize) -> String {
 fn ellipsize(s: &str, width: usize) -> String {
     let ell = crate::caps::active_glyphs().ellipsis;
     let ell_w = UnicodeWidthStr::width(ell);
+    if width < ell_w {
+        return ell.chars().take(width).collect();
+    }
     let mut out = String::new();
     let mut w = 0;
     for c in s.chars() {
@@ -707,14 +710,20 @@ mod tests {
         assert_eq!(wrapped.len(), 2);
         assert_eq!(wrapped[0], "one two");
         assert!(wrapped[1].ends_with(ellipsis), "{wrapped:?}");
-        assert!(wrapped
-            .iter()
-            .all(|line| UnicodeWidthStr::width(line.as_str()) <= 7));
+        assert!(
+            wrapped
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 7)
+        );
 
         let split_word = wrap("abcdefghij", 4, 1);
         assert_eq!(split_word.len(), 1);
         assert!(split_word[0].ends_with(ellipsis), "{split_word:?}");
         assert!(UnicodeWidthStr::width(split_word[0].as_str()) <= 4);
+
+        let narrow = wrap("a b", 1, 1);
+        assert_eq!(narrow, vec![ellipsis.chars().take(1).collect::<String>()]);
+        assert!(UnicodeWidthStr::width(narrow[0].as_str()) <= 1);
     }
 
     #[test]

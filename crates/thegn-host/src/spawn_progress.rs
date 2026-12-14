@@ -502,6 +502,8 @@ pub(crate) struct SpawnTicker {
     running: Arc<AtomicBool>,
     tick: Arc<dyn Fn() + Send + Sync>,
     period: Duration,
+    #[cfg(test)]
+    exit_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SpawnTicker {
@@ -516,6 +518,8 @@ impl SpawnTicker {
             running: Arc::default(),
             tick: Arc::new(tick),
             period: Self::PERIOD,
+            #[cfg(test)]
+            exit_hook: None,
         }
     }
 
@@ -525,6 +529,12 @@ impl SpawnTicker {
             period,
             ..Self::new(tick)
         }
+    }
+
+    #[cfg(test)]
+    fn with_exit_hook(mut self, exit_hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.exit_hook = Some(Arc::new(exit_hook));
+        self
     }
 
     /// Declare whether any pane is still waiting for its first prompt.
@@ -544,11 +554,17 @@ impl SpawnTicker {
             let running = self.running.clone();
             let tick = self.tick.clone();
             let period = self.period;
+            #[cfg(test)]
+            let exit_hook = self.exit_hook.clone();
             thegn_core::thread_name::try_spawn_named("thegn-spawn", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
                 loop {
                     std::thread::sleep(period);
                     if !active.load(Ordering::SeqCst) {
+                        #[cfg(test)]
+                        if let Some(exit_hook) = &exit_hook {
+                            exit_hook();
+                        }
                         if crate::loading::ticker::release_or_reclaim(&active, &running) {
                             continue;
                         }
