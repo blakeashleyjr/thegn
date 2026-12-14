@@ -434,6 +434,9 @@ pub struct PtyPane {
     /// go through [`Self::write_reply`] and deliberately don't stamp, so an app's
     /// answer to a DA/DSR query isn't masked as echo.
     last_input_at: Option<std::time::Instant>,
+    /// Last input that came from the user. Unlike `last_input_at`, this excludes
+    /// host relaunch writes and resize/replay repaint stamps.
+    last_user_input_at: Option<std::time::Instant>,
     /// End of the window in which fed output is a scrollback replay (set by a
     /// daemon reattach). Lines completed inside it are stamped with
     /// [`UNKNOWN_CAPTURE`] rather than the replay moment (THE-2241).
@@ -683,6 +686,7 @@ impl PtyPane {
             loop_fed,
             last_output_at: None,
             last_input_at: None,
+            last_user_input_at: None,
             replay_until: None,
             pending_resize: None,
         })
@@ -782,6 +786,7 @@ impl PtyPane {
             loop_fed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             last_output_at: None,
             last_input_at: None,
+            last_user_input_at: None,
             replay_until: None,
             pending_resize: None,
         }
@@ -1241,7 +1246,9 @@ impl PtyPane {
     /// builds one large chunk ([`crate::pane_writer::build_paste_bytes`]) and
     /// must not copy it a second time on the way into the queue.
     pub fn write_input_owned(&mut self, bytes: Vec<u8>) -> Result<(), StdinSendError> {
-        self.last_input_at = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.last_input_at = Some(now);
+        self.last_user_input_at = Some(now);
         if self.emulator.scrollback() > 0 {
             self.emulator.scroll_reset();
         }
@@ -1259,6 +1266,16 @@ impl PtyPane {
     /// `(last_output_at, last_input_at)` for the activity output-hint publisher.
     pub fn output_stamps(&self) -> (Option<std::time::Instant>, Option<std::time::Instant>) {
         (self.last_output_at, self.last_input_at)
+    }
+
+    /// Last actual user input, excluding host writes and resize-generated redraws.
+    pub fn user_input_stamp(&self) -> Option<std::time::Instant> {
+        self.last_user_input_at
+    }
+
+    /// Write host-generated input without treating it as user activity.
+    pub fn write_host_input(&mut self, bytes: &[u8]) -> Result<(), StdinSendError> {
+        self.write_bytes(bytes.to_vec())
     }
 
     /// Queue `bytes` toward the child. Both transports are non-blocking and
@@ -1446,6 +1463,7 @@ impl PtyPane {
             loop_fed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             last_output_at: None,
             last_input_at: None,
+            last_user_input_at: None,
             replay_until: None,
             pending_resize: None,
         }
@@ -2403,6 +2421,11 @@ mod tests {
         // mask the querying app's own output as keystroke echo.
         pane.write_reply(b"\x1b[?6c").unwrap();
         assert_eq!(pane.output_stamps(), (None, None));
+        assert_eq!(pane.user_input_stamp(), None);
+        pane.write_host_input(b"host relaunch\r").unwrap();
+        assert_eq!(pane.user_input_stamp(), None);
+        pane.resize(25, 81).unwrap();
+        assert_eq!(pane.user_input_stamp(), None);
         // Restore-time scrollback repaint bypasses `feed`: not live output.
         pane.repaint_scrollback("old history");
         assert_eq!(pane.output_stamps(), (None, None));
@@ -2413,6 +2436,7 @@ mod tests {
         // User input stamps the input side.
         pane.write_input(b"y").unwrap();
         assert!(pane.output_stamps().1.is_some());
+        assert!(pane.user_input_stamp().is_some());
     }
 
     #[test]

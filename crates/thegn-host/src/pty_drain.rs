@@ -1151,7 +1151,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         .panes
         .table
         .get(&id)
-        .and_then(|pane| pane.output_stamps().1);
+        .and_then(crate::pane::PtyPane::user_input_stamp);
     let (oom_verdict, oom_ran) = crate::mem_watch::on_pane_exit(id, exit_code, last_input);
     let oom_restart = oom_verdict == thegn_core::pane_memwatch::RestartVerdict::Restart;
     let oom_status = crate::mem_watch::exit_status(oom_verdict, oom_ran.as_deref());
