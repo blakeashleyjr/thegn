@@ -67,66 +67,27 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
         .audit_name()
 }
 
-/// The provider kind name custody, managed key files and service-side lookups
-/// are keyed by: the canonical lowercase kind (`"Fly"` and `"fly"` are one
-/// provider), or the trimmed raw name for a custom kind.
-pub(crate) fn canonical_provider_name(pc: &thegn_core::config::EnvProviderConfig) -> &str {
-    use thegn_core::config::EnvProviderKind as K;
-    match K::of(&pc.provider) {
-        K::Custom => pc.provider.trim(),
-        kind => kind.as_str(),
-    }
-}
-
-/// The provider spellings an existing custody record may be keyed by: the
-/// canonical kind, then the raw configured casing older hosts wrote.
-fn custody_provider_names(pc: &thegn_core::config::EnvProviderConfig) -> Vec<&str> {
-    let mut names = vec![canonical_provider_name(pc)];
-    if !names.contains(&pc.provider.trim()) {
-        names.push(pc.provider.trim());
-    }
-    names
-}
-
-fn custody_account_alias_eq(left: &str, right: &str) -> bool {
-    fn readable_prefix(account: &str) -> &str {
-        match account.rsplit_once('-') {
-            Some((prefix, hash))
-                if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                prefix
-            }
-            _ => account,
-        }
-    }
-    readable_prefix(left).eq_ignore_ascii_case(readable_prefix(right))
-}
-
 /// Exact value-free custody namespace written by the service layer. This is
 /// derived from the managed private-key basename so host lookups and provider
 /// teardown always agree even when the configured account ref contains path
 /// separators or other characters normalized for filesystem custody.
 pub(crate) fn managed_custody_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
-    let basename = managed_key_scope()
-        .managed_key_basename(canonical_provider_name(pc), &managed_key_account(pc));
+    let basename =
+        managed_key_scope().managed_key_basename(pc.provider.trim(), &managed_key_account(pc));
     thegn_core::managed_ssh::account_label(std::path::Path::new(&basename))
 }
 
 /// Candidate custody namespaces for an existing instance. The configured scope
 /// controls new provisioning, but changing it must not strand a ledger-recorded
-/// instance on the other namespace, and neither may a record whose key was
-/// named from the raw configured provider casing before it was canonicalized.
+/// instance on the other namespace.
 pub(crate) fn managed_custody_accounts(pc: &thegn_core::config::EnvProviderConfig) -> Vec<String> {
     let raw = managed_key_account(pc);
-    let per_account = |provider: &str| {
-        thegn_core::managed_ssh::account_label(std::path::Path::new(
-            &thegn_core::config::ManagedKeyScope::PerAccount.managed_key_basename(provider, &raw),
-        ))
-    };
     let candidates = [
         managed_custody_account(pc),
-        per_account(canonical_provider_name(pc)),
-        per_account(pc.provider.trim()),
+        thegn_core::managed_ssh::account_label(std::path::Path::new(
+            &thegn_core::config::ManagedKeyScope::PerAccount
+                .managed_key_basename(pc.provider.trim(), &raw),
+        )),
         "shared".to_string(),
     ];
     let mut accounts = Vec::new();
@@ -143,26 +104,8 @@ pub(crate) fn managed_custody_record(
     name: &str,
 ) -> anyhow::Result<Option<thegn_core::managed_ssh::AuthorizedKeyRecord>> {
     let mut matches = Vec::new();
-    for provider in custody_provider_names(pc) {
-        for account in managed_custody_accounts(pc) {
-            if let Some(record) = thegn_core::managed_ssh::read(provider, &account, name)? {
-                matches.push(record);
-            }
-        }
-    }
-    // Earlier hosts used the configured provider spelling both in the
-    // provider column and in the per-account key basename. A casing-only
-    // config edit changes both strings, so include equivalent legacy tuples
-    // from the ledger while retaining the usual ambiguity refusal.
-    let accounts = managed_custody_accounts(pc);
-    for record in thegn_core::managed_ssh::list()?.into_iter().filter(|record| {
-        record.instance == name
-            && record.provider.eq_ignore_ascii_case(canonical_provider_name(pc))
-            && accounts
-                .iter()
-                .any(|account| custody_account_alias_eq(&record.account, account))
-    }) {
-        if !matches.iter().any(|found| found == &record) {
+    for account in managed_custody_accounts(pc) {
+        if let Some(record) = thegn_core::managed_ssh::read(pc.provider.trim(), &account, name)? {
             matches.push(record);
         }
     }
@@ -178,7 +121,7 @@ fn managed_keypair(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
 ) -> anyhow::Result<(std::path::PathBuf, String)> {
-    let provider = canonical_provider_name(pc);
+    let provider = pc.provider.trim();
     if let Some(record) = managed_custody_record(pc, name)? {
         return crate::agent_ssh::existing_managed_ssh_keypair(&record.key_path);
     }
@@ -207,7 +150,7 @@ pub(crate) fn provider_for(pc: &thegn_core::config::EnvProviderConfig) -> Option
     provider_for_named(pc, &pc.id)
 }
 
-/// Like `provider_for` but bakes an explicit sandbox **name** into the provider
+/// Like [`provider_for`] but bakes an explicit sandbox **name** into the provider
 /// instead of the raw configured `pc.id`. This matters for `create()`/
 /// `ensure_exists()`, which name the new sandbox from the provider's own baked
 /// name (not a call argument): the raw `pc.id` may be a per-worktree template
@@ -251,7 +194,7 @@ pub(crate) fn provider_for_named_owned(
 /// Build an account-level provider for fleet INVENTORY reads only: no
 /// per-sandbox name, no managed ssh key (empty key path / pubkey placeholders)
 /// and no iroh injection. Never use the result to exec or create: those paths
-/// need `provider_for_named`. Unlike it, the error names the real cause and
+/// need [`provider_for_named`]. Unlike it, the error names the real cause and
 /// nothing is warned.
 pub(crate) fn provider_for_inventory(
     pc: &thegn_core::config::EnvProviderConfig,
@@ -276,9 +219,6 @@ pub(crate) fn provider_for_inventory(
         }
         K::Daytona => {
             let key = pc.api_key_env.trim();
-            if key.is_empty() {
-                return Err(NO_TOKEN_REF.to_string());
-            }
             let token = crate::secret::resolve_for(key, "provider:daytona")
                 .ok_or_else(|| format!("API token {key} could not be resolved"))?;
             Ok(Provider::Daytona(DaytonaProvider::new(
@@ -448,7 +388,7 @@ pub(crate) fn sprites_policy(
     }
 }
 
-/// The exact token ref string `provider_for_named_with_key` resolves for
+/// The exact token ref string [`provider_for_named_with_key`] resolves for
 /// `pc`: the trimmed `api_key_env`, else the kind's default. Daytona has no
 /// default there, so an empty `api_key_env` yields `Some("")`. `None` for kinds
 /// that need no token (custom, or an unknown kind).
@@ -477,106 +417,23 @@ pub(crate) fn token_ref(pc: &thegn_core::config::EnvProviderConfig) -> Option<St
     )
 }
 
-/// The inventory/factory error for a kind that needs a token but has no ref.
-const NO_TOKEN_REF: &str = "no API token reference configured (set api_key_env)";
-
-/// Like `provider_for_named`, but the error says why no provider was built
-/// (an unresolved token, a managed SSH key that could not be produced, a
-/// refused Vercel spec, or a kind with no API) instead of collapsing to
-/// `None`. Nothing is warned; the caller reports the error.
-pub(crate) fn try_provider_for_named(
-    pc: &thegn_core::config::EnvProviderConfig,
-    name: &str,
-) -> Result<Provider, String> {
-    use thegn_core::config::EnvProviderKind as K;
-    match K::of(&pc.provider) {
-        K::Sprites | K::Daytona => {
-            let key = token_ref(pc).unwrap_or_default();
-            if key.is_empty() {
-                return Err(NO_TOKEN_REF.to_string());
-            }
-            provider_for_named_with_key(pc, name, None)
-                .ok_or_else(|| format!("API token {key} could not be resolved"))
-        }
-        K::Hetzner | K::DigitalOcean => {
-            try_vps_provider_for_with_key(pc, name, None).map(Provider::Vps)
-        }
-        K::Fly => try_fly_provider_for_with_key(pc, name, None).map(Provider::Fly),
-        K::Machine0 => try_machine0_provider_for_with_key(pc, name, None).map(Provider::Machine0),
-        K::Vercel => try_vercel_provider_for(pc, name).map(Provider::Vercel),
-        K::Custom => Err("custom provider has no API provider".to_string()),
-        K::ClaudeManaged => Err("claude-managed provider has no API provider".to_string()),
-    }
-}
-
-/// The CLI error for env `name` after `try_provider_for_named` failed with
-/// `factory_error`. When the token ref does not resolve, the message names the
-/// ref and the paths/variables tried (THE-2016); when the token did resolve,
-/// it is the factory's own reason (THE-3503), never a blame on the token.
-/// Never a secret value.
+/// Why [`provider_for_named`] returned `None` for env `name`, for a CLI error.
+/// When the token ref does not resolve, the message names the ref and the
+/// paths/variables tried (THE-2016); never a secret value.
 pub(crate) fn provider_unavailable_reason(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
-    factory_error: &str,
 ) -> String {
     match token_ref(pc) {
         Some(r) if r.is_empty() => format!(
             "env '{name}': no API token reference configured (set api_key_env in [env.{name}.provider])"
         ),
-        Some(r)
-            if factory_error.ends_with(&format!("API token {r} could not be resolved")) =>
-        format!(
+        Some(r) if crate::secret::resolve_for(&r, "explain").is_none() => format!(
             "env '{name}': API token {r} could not be resolved: {}",
             crate::secret::explain_unresolved(&r)
         ),
-        Some(_) => format!("env '{name}': {factory_error}"),
-        None => format!("env '{name}' has no API provider or its token could not be resolved"),
+        _ => format!("env '{name}' has no API provider or its token could not be resolved"),
     }
-}
-
-/// Publish new custody for a sandbox and retire casing-only legacy aliases.
-/// A pending rotation remains authoritative and blocks reprovisioning.
-pub(crate) fn record_managed_ssh_custody(
-    pc: &thegn_core::config::EnvProviderConfig,
-    account: &str,
-    instance: &str,
-    key_path: &std::path::Path,
-    public_key: &str,
-    proxy_worktree: Option<&str>,
-) -> anyhow::Result<()> {
-    let provider = canonical_provider_name(pc);
-    let accounts = managed_custody_accounts(pc);
-    let aliases = thegn_core::managed_ssh::list()?
-        .into_iter()
-        .filter(|record| {
-            record.instance == instance
-                && record.provider.eq_ignore_ascii_case(provider)
-                && accounts
-                    .iter()
-                    .any(|candidate| custody_account_alias_eq(&record.account, candidate))
-                && (record.provider != provider || record.account != account)
-        })
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        aliases.iter().all(|record| record.rotation_recovery.is_none()),
-        "managed SSH custody for {provider}/{instance} has an unfinished key rotation; finish recovery before reprovisioning"
-    );
-    thegn_core::managed_ssh::record_authorized_with_proxy_worktree(
-        provider,
-        account,
-        instance,
-        key_path,
-        public_key,
-        proxy_worktree,
-    )?;
-    for record in aliases {
-        thegn_core::managed_ssh::record_revoked(
-            &record.provider,
-            &record.account,
-            &record.instance,
-        )?;
-    }
-    Ok(())
 }
 
 /// Build the [`Machine0Provider`](thegn_svc::machine0::Machine0Provider) for a
@@ -636,19 +493,15 @@ pub(crate) fn vercel_provider_for(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
 ) -> Option<thegn_svc::vercel::VercelProvider> {
-    try_vercel_provider_for(pc, name)
-        .map_err(|why| thegn_core::msg::warn(&format!("{why}; cannot drive vercel")))
-        .ok()
-}
-
-/// `vercel_provider_for` with the reason it could not build one.
-fn try_vercel_provider_for(
-    pc: &thegn_core::config::EnvProviderConfig,
-    name: &str,
-) -> Result<thegn_svc::vercel::VercelProvider, String> {
-    vercel_token(pc)
-        .and_then(|(key, token)| vercel_provider_from(pc, name, &key, token))
-        .map_err(|why| format!("vercel: {why}"))
+    let built =
+        vercel_token(pc).and_then(|(key, token)| vercel_provider_from(pc, name, &key, token));
+    match built {
+        Ok(provider) => Some(provider),
+        Err(why) => {
+            thegn_core::msg::warn(&format!("vercel: {why}; cannot drive vercel"));
+            None
+        }
+    }
 }
 
 /// The `VercelSpec` for `pc` with an already-resolved token. Errors name a
@@ -685,9 +538,7 @@ fn vercel_provider_from(
         egress: thegn_core::vercel::egress::resolve(pc.egress, &pc.egress_allow)
             .map_err(|e| format!("provider.{}: {}", e.field, e.reason))?,
     })
-    // Admission and client errors are fixed, value-free strings (a field and a
-    // reason), so they name the real cause without exposing the token.
-    .map_err(|e| format!("the vercel provider could not be built ({e:#})"))
+    .map_err(|_| "the vercel provider could not be built (check api_base)".to_string())
 }
 
 /// Resolve a VPS-kind API token: `(kind, env ref, secret)`.
@@ -712,23 +563,26 @@ fn machine0_provider_for_with_key(
     name: &str,
     managed_key: Option<(std::path::PathBuf, String)>,
 ) -> Option<thegn_svc::machine0::Machine0Provider> {
-    try_machine0_provider_for_with_key(pc, name, managed_key)
-        .map_err(|why| thegn_core::msg::warn(&format!("{why}; cannot drive machine0")))
-        .ok()
-}
-
-/// `machine0_provider_for_with_key` with the reason it could not build one.
-fn try_machine0_provider_for_with_key(
-    pc: &thegn_core::config::EnvProviderConfig,
-    name: &str,
-    managed_key: Option<(std::path::PathBuf, String)>,
-) -> Result<thegn_svc::machine0::Machine0Provider, String> {
-    let (_, api_key) = machine0_token(pc).map_err(|why| format!("machine0: {why}"))?;
-    let (key_path, pubkey) = managed_key
+    let api_key = match machine0_token(pc) {
+        Ok((_, api_key)) => api_key,
+        Err(why) => {
+            thegn_core::msg::warn(&format!("machine0: {why}; cannot drive machine0"));
+            return None;
+        }
+    };
+    let (key_path, pubkey) = match managed_key
         .map(Ok)
         .unwrap_or_else(|| managed_keypair(pc, name))
-        .map_err(|e| format!("machine0: managed ssh key generation failed ({e})"))?;
-    Ok(thegn_svc::machine0::Machine0Provider::new(
+    {
+        Ok(k) => k,
+        Err(e) => {
+            thegn_core::msg::warn(&format!(
+                "machine0: managed ssh key generation failed ({e}); cannot drive machine0"
+            ));
+            return None;
+        }
+    };
+    Some(thegn_svc::machine0::Machine0Provider::new(
         thegn_svc::machine0::Machine0Spec {
             endpoint: pc.api_base.clone(),
             api_key,
@@ -769,46 +623,51 @@ fn fly_provider_for_with_key(
     name: &str,
     managed_key: Option<(std::path::PathBuf, String)>,
 ) -> Option<FlyProvider> {
-    try_fly_provider_for_with_key(pc, name, managed_key)
-        .map_err(|why| thegn_core::msg::warn(&format!("{why}; cannot drive fly")))
-        .ok()
-}
-
-/// `fly_provider_for_with_key` with the reason it could not build one.
-fn try_fly_provider_for_with_key(
-    pc: &thegn_core::config::EnvProviderConfig,
-    name: &str,
-    managed_key: Option<(std::path::PathBuf, String)>,
-) -> Result<FlyProvider, String> {
-    let (key, token) = fly_token(pc).map_err(|why| format!("fly: {why}"))?;
-    let (key_path, pubkey) = managed_key
+    let (key, token) = match fly_token(pc) {
+        Ok(t) => t,
+        Err(why) => {
+            thegn_core::msg::warn(&format!("fly: {why}; cannot drive fly"));
+            return None;
+        }
+    };
+    let (key_path, pubkey) = match managed_key
         .map(Ok)
         .unwrap_or_else(|| managed_keypair(pc, name))
-        .map_err(|e| format!("fly: managed ssh key generation failed ({e})"))?;
+    {
+        Ok(k) => k,
+        Err(e) => {
+            thegn_core::msg::warn(&format!(
+                "fly: managed ssh key generation failed ({e}); cannot drive fly"
+            ));
+            return None;
+        }
+    };
     // org defaults to "personal"; template ⇒ image. A stopped Fly machine is
     // near-free, so it's scale-to-zero.
-    Ok(FlyProvider::new(FlySpec {
-        api_base: pc.api_base.clone(),
-        graphql_url: String::new(),
-        token,
-        org_slug: String::new(),
-        name: name.to_string(),
-        region: pc.region.clone(),
-        size: pc.size.clone(),
-        image: pc.template.clone(),
-        max_instances: pc.max_instances,
-        max_lifetime_secs: pc.max_lifetime_secs,
-        key_path,
-        pubkey,
-        // iroh call-home: when the reach is enabled, start the home endpoint, mint
-        // this sandbox's auth token, and inject the three `THEGN_*` vars the
-        // baked `tg-agent` reads on boot to dial home. `None` (disabled) keeps the
-        // reaper/launch construction on today's ssh/IPv4-only path — additive, so
-        // ssh readiness/provisioning is unchanged and iroh only carries panes.
-        iroh: crate::iroh_home::injection_for(name),
-        skip_ready_wait: false,
-    })
-    .with_credential_ref(&key))
+    Some(
+        FlyProvider::new(FlySpec {
+            api_base: pc.api_base.clone(),
+            graphql_url: String::new(),
+            token,
+            org_slug: String::new(),
+            name: name.to_string(),
+            region: pc.region.clone(),
+            size: pc.size.clone(),
+            image: pc.template.clone(),
+            max_instances: pc.max_instances,
+            max_lifetime_secs: pc.max_lifetime_secs,
+            key_path,
+            pubkey,
+            // iroh call-home: when the reach is enabled, start the home endpoint, mint
+            // this sandbox's auth token, and inject the three `THEGN_*` vars the
+            // baked `tg-agent` reads on boot to dial home. `None` (disabled) keeps the
+            // reaper/launch construction on today's ssh/IPv4-only path — additive, so
+            // ssh readiness/provisioning is unchanged and iroh only carries panes.
+            iroh: crate::iroh_home::injection_for(name),
+            skip_ready_wait: false,
+        })
+        .with_credential_ref(&key),
+    )
 }
 
 /// Build the [`VpsProvider`](thegn_svc::vps::VpsProvider) for a VPS-kind
@@ -827,37 +686,46 @@ fn vps_provider_for_with_key(
     name: &str,
     managed_key: Option<(std::path::PathBuf, String)>,
 ) -> Option<thegn_svc::vps::VpsProvider> {
-    try_vps_provider_for_with_key(pc, name, managed_key)
-        .map_err(|why| thegn_core::msg::warn(&format!("{why}; cannot drive {}", pc.provider)))
-        .ok()
-}
-
-/// `vps_provider_for_with_key` with the reason it could not build one.
-fn try_vps_provider_for_with_key(
-    pc: &thegn_core::config::EnvProviderConfig,
-    name: &str,
-    managed_key: Option<(std::path::PathBuf, String)>,
-) -> Result<thegn_svc::vps::VpsProvider, String> {
-    let (kind, key_env, token) = vps_token(pc).map_err(|why| format!("{}: {why}", pc.provider))?;
-    let (key_path, pubkey) = managed_key
+    let (kind, key_env, token) = match vps_token(pc) {
+        Ok(t) => t,
+        Err(why) => {
+            thegn_core::msg::warn(&format!(
+                "{}: {why}; cannot drive {}",
+                pc.provider, pc.provider
+            ));
+            return None;
+        }
+    };
+    let (key_path, pubkey) = match managed_key
         .map(Ok)
         .unwrap_or_else(|| managed_keypair(pc, name))
-        .map_err(|e| format!("vps: managed ssh key generation failed ({e})"))?;
-    Ok(thegn_svc::vps::VpsProvider::new(thegn_svc::vps::VpsSpec {
-        kind,
-        api_base: pc.api_base.clone(),
-        token,
-        name: name.to_string(),
-        region: pc.region.clone(),
-        size: pc.size.clone(),
-        image: pc.template.clone(),
-        max_instances: pc.max_instances,
-        max_lifetime_secs: pc.max_lifetime_secs,
-        key_path,
-        pubkey,
-        skip_ready_wait: false,
-    })
-    .with_credential_ref(&key_env))
+    {
+        Ok(k) => k,
+        Err(e) => {
+            thegn_core::msg::warn(&format!(
+                "vps: managed ssh key generation failed ({e}); cannot drive {}",
+                pc.provider
+            ));
+            return None;
+        }
+    };
+    Some(
+        thegn_svc::vps::VpsProvider::new(thegn_svc::vps::VpsSpec {
+            kind,
+            api_base: pc.api_base.clone(),
+            token,
+            name: name.to_string(),
+            region: pc.region.clone(),
+            size: pc.size.clone(),
+            image: pc.template.clone(),
+            max_instances: pc.max_instances,
+            max_lifetime_secs: pc.max_lifetime_secs,
+            key_path,
+            pubkey,
+            skip_ready_wait: false,
+        })
+        .with_credential_ref(&key_env),
+    )
 }
 
 /// The resolved provider sandbox NAME for a worktree's env — the single source of
@@ -966,9 +834,7 @@ pub(crate) fn provider_sandbox_name_for_path(
     use thegn_core::store::PoolStore;
 
     let Some(envc) = cfg.env.get(env_name) else {
-        return Err(anyhow::anyhow!(
-            "provider env '{env_name}' has no provider config"
-        ));
+        return Err(anyhow::anyhow!("provider env '{env_name}' has no provider config"));
     };
     if let Some(worktree_key) = worktree.to_str() {
         let db = thegn_core::db::Db::open()
@@ -1015,15 +881,24 @@ pub(crate) fn provider_sandbox_name_for_path(
         worktree_path: legacy_worktree_path,
         ..key.clone()
     };
-    let verify =
-        |candidate: &str| verify_generated_candidate(provider_kind, &account, candidate, worktree);
+    let verify = |candidate: &str| {
+        verify_generated_candidate(provider_kind, &account, candidate, worktree)
+    };
     if worktree.to_str().is_none() {
         crate::provider_identity_marker::resolve_or_reserve_native(
-            key, legacy_key, derived, &legacy_id, verify,
+            key,
+            legacy_key,
+            derived,
+            &legacy_id,
+            verify,
         )
     } else {
         crate::provider_identity_marker::resolve_or_reserve(
-            key, legacy_key, derived, &legacy_id, verify,
+            key,
+            legacy_key,
+            derived,
+            &legacy_id,
+            verify,
         )
     }
 }
@@ -1423,8 +1298,7 @@ mod tests {
             api_key_env: "file:~/.secrets/tg-b145-none".into(),
             ..Default::default()
         };
-        let factory_error = try_provider_for_named(&pc, "sprites").err().unwrap();
-        let reason = provider_unavailable_reason(&pc, "sprites", &factory_error);
+        let reason = provider_unavailable_reason(&pc, "sprites");
         let expanded = state.root().join(".secrets/tg-b145-none");
         assert!(
             reason.starts_with(
@@ -1439,9 +1313,8 @@ mod tests {
             api_key_env: "TG_B145_NO_SUCH_FLY_TOKEN".into(),
             ..Default::default()
         };
-        let factory_error = try_provider_for_named(&env, "f").err().unwrap();
         assert_eq!(
-            provider_unavailable_reason(&env, "f", &factory_error),
+            provider_unavailable_reason(&env, "f"),
             "env 'f': API token TG_B145_NO_SUCH_FLY_TOKEN could not be resolved: environment variable TG_B145_NO_SUCH_FLY_TOKEN is not set in this process"
         );
         let daytona = thegn_core::config::EnvProviderConfig {
@@ -1449,271 +1322,16 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            provider_unavailable_reason(&daytona, "d", "no API token reference configured (set api_key_env)")
+            provider_unavailable_reason(&daytona, "d")
                 .contains("no API token reference configured"),
         );
         let custom = thegn_core::config::EnvProviderConfig {
             provider: "custom".into(),
             ..Default::default()
         };
-        let why = try_provider_for_named(&custom, "c").err().expect("custom");
         assert_eq!(
-            provider_unavailable_reason(&custom, "c", &why),
+            provider_unavailable_reason(&custom, "c"),
             "env 'c' has no API provider or its token could not be resolved"
-        );
-    }
-
-    /// THE-3503: a token that resolved must not be blamed when the factory
-    /// refused for another reason (here a Vercel spec without team/project
-    /// ids); the CLI error carries the factory's own reason instead.
-    #[test]
-    fn provider_unavailable_reason_surfaces_the_factory_cause_when_the_token_resolved() {
-        let _state =
-            crate::testenv::IsolatedState::with_env(&[("TG_TEST_3503_VERCEL_TOKEN", "tok")]);
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "vercel".into(),
-            api_key_env: "TG_TEST_3503_VERCEL_TOKEN".into(),
-            ..Default::default()
-        };
-        let why = try_provider_for_named(&pc, "v")
-            .err()
-            .expect("spec refused");
-        let reason = provider_unavailable_reason(&pc, "v", &why);
-        assert!(reason.starts_with("env 'v': vercel: "), "{reason}");
-        assert!(reason.contains("team_id"), "{reason}");
-        assert!(!reason.contains("could not be resolved"), "{reason}");
-        assert!(!reason.contains("tok"), "never the token value: {reason}");
-
-        // An unresolved token still gets the detailed explanation.
-        let unresolved = thegn_core::config::EnvProviderConfig {
-            provider: "fly".into(),
-            api_key_env: "TG_TEST_3503_NO_SUCH_FLY_TOKEN".into(),
-            ..Default::default()
-        };
-        let why = try_provider_for_named(&unresolved, "f")
-            .err()
-            .expect("no token");
-        assert!(why.contains("TG_TEST_3503_NO_SUCH_FLY_TOKEN"), "{why}");
-        assert!(
-            provider_unavailable_reason(&unresolved, "f", &why)
-                .contains("environment variable TG_TEST_3503_NO_SUCH_FLY_TOKEN is not set"),
-        );
-    }
-
-    /// THE-3503: daytona has no default token ref, so an empty `api_key_env`
-    /// is reported as such instead of "API token  could not be resolved".
-    #[test]
-    fn daytona_inventory_without_api_key_env_says_no_ref_is_configured() {
-        let _state = crate::testenv::IsolatedState::new();
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "daytona".into(),
-            ..Default::default()
-        };
-        let err = provider_for_inventory(&pc).err().expect("no ref");
-        assert_eq!(err, "no API token reference configured (set api_key_env)");
-        assert_eq!(
-            try_provider_for_named(&pc, "d").err().as_deref(),
-            Some(err.as_str())
-        );
-    }
-
-    /// THE-3503: provider casing must not change the managed key, the custody
-    /// label, or the provider name custody is keyed by; the service layer reads
-    /// custody under the canonical kind.
-    #[test]
-    fn provider_casing_does_not_change_managed_key_or_custody_namespace() {
-        let pc = |provider: &str| thegn_core::config::EnvProviderConfig {
-            provider: provider.into(),
-            api_key_env: "FLY_WORK".into(),
-            ..Default::default()
-        };
-        assert_eq!(canonical_provider_name(&pc(" Fly ")), "fly");
-        assert_eq!(canonical_provider_name(&pc("SPRITES")), "sprites");
-        assert_eq!(canonical_provider_name(&pc(" my-cloud ")), "my-cloud");
-        assert_eq!(
-            managed_custody_account(&pc("Fly")),
-            managed_custody_account(&pc("fly"))
-        );
-        // Records written under the raw casing stay reachable.
-        let raw_label = thegn_core::managed_ssh::account_label(std::path::Path::new(
-            &thegn_core::config::ManagedKeyScope::PerAccount
-                .managed_key_basename("Fly", &managed_key_account(&pc("Fly"))),
-        ));
-        assert!(raw_label.starts_with("Fly-"), "{raw_label}");
-        assert!(managed_custody_accounts(&pc("Fly")).contains(&raw_label));
-    }
-
-    #[test]
-    fn custody_lookup_finds_canonical_and_legacy_raw_cased_records() {
-        let _state = crate::testenv::IsolatedState::new();
-        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "Sprites".into(),
-            ..Default::default()
-        };
-        let account = managed_custody_account(&pc);
-        // What the host now writes is what the service reads.
-        thegn_core::managed_ssh::record_authorized(
-            canonical_provider_name(&pc),
-            &account,
-            "sprite-new",
-            std::path::Path::new("/nonexistent/key"),
-            PUB,
-        )
-        .unwrap();
-        assert!(
-            thegn_core::managed_ssh::read("sprites", &account, "sprite-new")
-                .unwrap()
-                .is_some()
-        );
-        let found = managed_custody_record(&pc, "sprite-new").unwrap().unwrap();
-        assert_eq!(found.provider, "sprites");
-        // A row an older host wrote under the raw casing is still found.
-        thegn_core::managed_ssh::record_authorized(
-            "Sprites",
-            &account,
-            "sprite-old",
-            std::path::Path::new("/nonexistent/key"),
-            PUB,
-        )
-        .unwrap();
-        let found = managed_custody_record(&pc, "sprite-old").unwrap().unwrap();
-        assert_eq!(found.provider, "Sprites");
-    }
-
-    #[test]
-    fn custody_lookup_and_key_selection_survive_provider_casing_edit() {
-        let _state = crate::testenv::IsolatedState::new();
-        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "fly".into(),
-            api_key_env: "FLY_WORK".into(),
-            ..Default::default()
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_key = dir.path().join("legacy.key");
-        std::fs::write(&legacy_key, "private").unwrap();
-        std::fs::write(format!("{}.pub", legacy_key.display()), PUB).unwrap();
-        let legacy_account = thegn_core::managed_ssh::account_label(std::path::Path::new(
-            &thegn_core::config::ManagedKeyScope::PerAccount
-                .managed_key_basename("Fly", &managed_key_account(&pc)),
-        ));
-        thegn_core::managed_ssh::record_authorized(
-            "Fly",
-            &legacy_account,
-            "fly-box",
-            &legacy_key,
-            PUB,
-        )
-        .unwrap();
-
-        let found = managed_custody_record(&pc, "fly-box").unwrap().unwrap();
-        assert_eq!(found.provider, "Fly");
-        assert_eq!(managed_keypair(&pc, "fly-box").unwrap().0, legacy_key);
-    }
-
-    #[test]
-    fn production_custody_writer_reconciles_legacy_tuple_for_recreated_id() {
-        let _state = crate::testenv::IsolatedState::new();
-        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "sprites".into(),
-            api_key_env: "SPRITES_WORK".into(),
-            ..Default::default()
-        };
-        let legacy_account = thegn_core::managed_ssh::account_label(std::path::Path::new(
-            &thegn_core::config::ManagedKeyScope::PerAccount
-                .managed_key_basename("Sprites", &managed_key_account(&pc)),
-        ));
-        thegn_core::managed_ssh::record_authorized(
-            "Sprites",
-            &legacy_account,
-            "same-sandbox",
-            std::path::Path::new("/old/key"),
-            PUB,
-        )
-        .unwrap();
-
-        let key_path = std::path::Path::new("/new/key");
-        record_managed_ssh_custody(
-            &pc,
-            &managed_custody_account(&pc),
-            "same-sandbox",
-            key_path,
-            PUB,
-            Some("/worktree"),
-        )
-        .unwrap();
-        let rows = thegn_core::managed_ssh::list().unwrap();
-        assert_eq!(rows.len(), 1, "legacy alias was retired after publication");
-        assert_eq!(rows[0].provider, "sprites");
-        assert_eq!(rows[0].key_path.as_path(), key_path);
-        assert!(thegn_core::managed_ssh::read(
-            "sprites",
-            &managed_custody_account(&pc),
-            "same-sandbox"
-        )
-        .unwrap()
-        .is_some());
-    }
-
-    #[test]
-    fn custody_writer_keeps_pending_legacy_rotation_recovery() {
-        let _state = crate::testenv::IsolatedState::new();
-        const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "sprites".into(),
-            api_key_env: "SPRITES_WORK".into(),
-            ..Default::default()
-        };
-        let legacy_account = thegn_core::managed_ssh::account_label(std::path::Path::new(
-            &thegn_core::config::ManagedKeyScope::PerAccount
-                .managed_key_basename("Sprites", &managed_key_account(&pc)),
-        ));
-        thegn_core::managed_ssh::record_authorized(
-            "Sprites",
-            &legacy_account,
-            "recovering-sandbox",
-            std::path::Path::new("/old/key"),
-            PUB,
-        )
-        .unwrap();
-        let record = thegn_core::managed_ssh::read(
-            "Sprites",
-            &legacy_account,
-            "recovering-sandbox",
-        )
-        .unwrap()
-        .unwrap();
-        thegn_core::managed_ssh::record_rotation_recovery(
-            &record,
-            Some(thegn_core::managed_ssh::RotationRecovery {
-                key_path: std::path::PathBuf::from("/replacement/key"),
-                key_fingerprint: "SHA256:replacement".into(),
-                backup_key_path: None,
-                authorized: true,
-                verified: false,
-                retiring_started: false,
-                retiring_completed: false,
-            }),
-        )
-        .unwrap();
-
-        let error = record_managed_ssh_custody(
-            &pc,
-            &managed_custody_account(&pc),
-            "recovering-sandbox",
-            std::path::Path::new("/new/key"),
-            PUB,
-            Some("/worktree"),
-        )
-        .expect_err("rotation recovery blocks alias retirement");
-        assert!(error.to_string().contains("unfinished key rotation"));
-        assert!(
-            thegn_core::managed_ssh::list().unwrap()[0]
-                .rotation_recovery
-                .is_some(),
-            "pending recovery remains recorded"
         );
     }
 

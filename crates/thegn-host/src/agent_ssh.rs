@@ -69,10 +69,6 @@ pub fn existing_managed_ssh_keypair(key: &Path) -> anyhow::Result<(PathBuf, Stri
     Ok((key.to_path_buf(), public_key))
 }
 
-fn managed_key_provider(pc: &thegn_core::config::EnvProviderConfig) -> &str {
-    crate::provider_factory::canonical_provider_name(pc)
-}
-
 /// Generate a no-passphrase ed25519 pair at an exact path. Existing complete
 /// pairs are reused; a half-pair is rejected instead of silently overwriting
 /// custody material. Used by initial provisioning and rotation staging.
@@ -226,7 +222,7 @@ pub fn sprite_ssh_connect(cfg: &Config, worktree: &str) -> Option<(PathBuf, Stri
     } else {
         managed_ssh_keypair(
             cfg.credentials.ssh.managed_key_scope,
-            managed_key_provider(pc),
+            &pc.provider,
             &account,
         )
     };
@@ -405,21 +401,5 @@ mod tests {
             Some(Some("box".into()))
         );
         assert_eq!(ssh_connect_selection("/wt", Ok(None)), Some(None));
-    }
-
-    #[test]
-    fn pre_custody_connection_uses_the_canonical_setup_key_identity() {
-        let pc = thegn_core::config::EnvProviderConfig {
-            provider: "Sprites".into(),
-            ..Default::default()
-        };
-        let provider = managed_key_provider(&pc);
-        assert_eq!(provider, "sprites");
-        let account = crate::provider_factory::managed_key_account(&pc);
-        let selected = thegn_core::config::ManagedKeyScope::PerAccount
-            .managed_key_basename(provider, &account);
-        let setup_authorized = thegn_core::config::ManagedKeyScope::PerAccount
-            .managed_key_basename("sprites", &account);
-        assert_eq!(selected, setup_authorized);
     }
 }
