@@ -966,18 +966,6 @@
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
     },
     {
-      "change": "add-session-list-live-state",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3144",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
-    },
-    {
       "change": "add-session-input-idempotency",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -988,6 +976,18 @@
         }
       ],
       "summary": "Add bounded in-memory Idempotency-Key replay protection to HTTP sessions.input."
+    },
+    {
+      "change": "add-session-list-live-state",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3144",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
     },
     {
       "change": "add-skills-registry",
@@ -3797,6 +3797,18 @@
         }
       ],
       "summary": "Resolve relative local snapshot paths from stable absolute state and skip stray files when listing snapshots."
+    },
+    {
+      "change": "the-527-s1-s1-version-warm-spares",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-527",
+          "project": "Thegn hosted execution — pools and recovery"
+        }
+      ],
+      "summary": "Durable warm-spare ownership uses canonical scope and attempt identity with versioned mutations."
     },
     {
       "change": "the-536d-macos-sandbox-exec",

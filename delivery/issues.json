@@ -497,6 +497,13 @@
       ]
     },
     {
+      "issue": "THE-527",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "the-527-s1-s1-version-warm-spares"
+      ]
+    },
+    {
       "issue": "THE-530",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -1693,6 +1700,13 @@
       ]
     },
     {
+      "issue": "THE-3109",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "remember-sandbox-backend-hints"
+      ]
+    },
+    {
       "issue": "THE-3128",
       "project": "Cross-Platform Support & Verification",
       "changes": [
@@ -2173,13 +2187,6 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "fix-git-svc-hunt-followups"
-      ]
-    },
-    {
-      "issue": "THE-3109",
-      "project": "Sandbox & Remote 00: Shared contracts",
-      "changes": [
-        "remember-sandbox-backend-hints"
       ]
     }
   ]

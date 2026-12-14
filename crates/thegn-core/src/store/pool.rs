@@ -31,6 +31,50 @@ pub trait PoolStore {
     /// Refuses an existing sandbox name so ownership rows are never replaced.
     fn insert_pool_spare(&self, name: &str, repo: &str, env: &str) -> Result<()>;
 
+    /// Insert a generation-authoritative ownership row at version zero. The
+    /// scope is the canonical provider owner identity, not a display label.
+    fn insert_owned_pool_spare(
+        &self,
+        name: &str,
+        repo: &str,
+        env: &str,
+        provider_scope: &str,
+        attempt_id: &str,
+        resource_generation: i64,
+    ) -> Result<()>;
+
+    /// Mark an owned provisioning row ready only when its identity and version match.
+    fn set_owned_pool_spare_ready(
+        &self,
+        name: &str,
+        attempt_id: &str,
+        resource_generation: i64,
+        expected_version: i64,
+        checkpoint_id: Option<&str>,
+        lock_hash: &str,
+    ) -> Result<i64>;
+
+    /// Apply one exact state transition to an owned row and return its new version.
+    fn transition_owned_pool_spare(
+        &self,
+        name: &str,
+        attempt_id: &str,
+        resource_generation: i64,
+        expected_version: i64,
+        expected_state: &str,
+        next_state: &str,
+    ) -> Result<i64>;
+
+    /// Remove an owned row only after matching its attempt, resource generation,
+    /// and version.
+    fn delete_owned_pool_spare(
+        &self,
+        name: &str,
+        attempt_id: &str,
+        resource_generation: i64,
+        expected_version: i64,
+    ) -> Result<()>;
+
     /// Mark a spare `ready` with its checkpoint id + the `flake.lock` hash it was
     /// built against (for staleness checks). Refuses when no ledger row exists.
     fn set_pool_spare_ready(
