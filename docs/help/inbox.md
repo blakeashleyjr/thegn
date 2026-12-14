@@ -48,8 +48,9 @@ bot_user_id = "U123456"
 allowed_workspaces = ["T123456"]
 ```
 
-Store the app-level token with `thegn secret set slack-app`. The token value
-must not appear in config.
+`thegn secret set slack-app` reads the token from stdin and prints a SecretRef.
+Use that reference as `app_token`; it may be a `keyring:` or `file:` reference.
+The token value must not appear in config.
 
 ## Accounts
 

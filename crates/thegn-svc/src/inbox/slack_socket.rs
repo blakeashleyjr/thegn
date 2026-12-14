@@ -5,6 +5,7 @@
 //! emits normalized mention/reply events without starting work.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::time::Duration;
 
 use futures_util::{future::BoxFuture, SinkExt, StreamExt};
@@ -19,7 +20,7 @@ const MAX_OPEN_BODY: usize = 64 * 1024;
 /// A normalized Slack message admitted for the configured workspaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackEvent {
-    /// Slack's stable event id, or the envelope id when absent.
+    /// Slack's stable Events API event id.
     pub delivery_id: String,
     /// `mention` for an app mention, `reply` for a threaded reply.
     pub kind: SlackEventKind,
@@ -38,6 +39,17 @@ pub struct SlackEvent {
 pub enum SlackEventKind {
     Mention,
     Reply,
+}
+
+/// Result of consuming one Socket Mode frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlackReceiveOutcome {
+    /// The frame was a hello, rejected event, duplicate, or otherwise skipped.
+    Skipped,
+    /// Slack requested a connection refresh, or the socket reached EOF.
+    Reconnect,
+    /// A new normalized event was admitted.
+    Event(SlackEvent),
 }
 
 /// A Socket Mode frame source with envelope acknowledgement.
@@ -71,7 +83,39 @@ pub struct SlackWebSocket {
 /// Resolve the app token and open a Socket Mode websocket. The Slack-provided
 /// URL is restricted to secure Slack hosts before it is used.
 pub async fn connect(config: &SlackSocketConfig) -> Result<SlackWebSocket, SlackSocketError> {
-    if !config.enabled {
+    connect_with(
+        config,
+        |raw| {
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::secret::resolve(
+                        &raw,
+                        thegn_core::secretref::BareAs::Literal,
+                        "inbox:slack_socket",
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        },
+        |token| Box::pin(open_socket(token)),
+    )
+    .await
+}
+
+async fn connect_with<R, RFut, O, OFut>(
+    config: &SlackSocketConfig,
+    resolve_token: R,
+    open_transport: O,
+) -> Result<SlackWebSocket, SlackSocketError>
+where
+    R: FnOnce(String) -> RFut,
+    RFut: Future<Output = Option<String>>,
+    O: FnOnce(String) -> OFut,
+    OFut: Future<Output = Result<SlackWebSocket, SlackSocketError>>,
+{
+    if !config.enabled || config.allowed_workspaces.is_empty() {
         return Err(SlackSocketError("Slack Socket Mode is disabled".into()));
     }
     let reference = thegn_core::secretref::SecretRef::parse(
@@ -81,13 +125,14 @@ pub async fn connect(config: &SlackSocketConfig) -> Result<SlackWebSocket, Slack
     if reference.is_literal() || !reference.is_configured() {
         return Err(SlackSocketError("Slack app token must be a SecretRef".into()));
     }
-    let token = crate::secret::resolve(
-        &config.app_token,
-        thegn_core::secretref::BareAs::Literal,
-        "inbox:slack_socket",
-    )
-    .filter(|token| !token.trim().is_empty())
-    .ok_or_else(|| SlackSocketError("Slack app token could not be resolved".into()))?;
+    let token = resolve_token(config.app_token.clone())
+        .await
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| SlackSocketError("Slack app token could not be resolved".into()))?;
+    open_transport(token).await
+}
+
+async fn open_socket(token: String) -> Result<SlackWebSocket, SlackSocketError> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -216,44 +261,47 @@ impl SlackSocketAdapter {
         connect(&self.config).await
     }
 
-    /// Read one frame, acknowledge its envelope, and return a new admitted
-    /// event. Rejected and duplicate envelopes are acknowledged and return
-    /// `None`. A closed socket also returns `None`; callers may reconnect and
-    /// reuse this adapter to retain delivery history.
+    /// Read and acknowledge one frame. Rejected and duplicate frames return
+    /// [`SlackReceiveOutcome::Skipped`]. Slack refresh requests and EOF return
+    /// [`SlackReceiveOutcome::Reconnect`]. Reuse this adapter after reconnecting
+    /// to retain delivery history.
     pub async fn receive_event<S: SlackSocket>(
         &mut self,
         socket: &mut S,
-    ) -> Result<Option<SlackEvent>, SlackSocketError> {
+    ) -> Result<SlackReceiveOutcome, SlackSocketError> {
         let Some(frame) = socket.receive().await? else {
-            return Ok(None);
+            return Ok(SlackReceiveOutcome::Reconnect);
         };
         let envelope: serde_json::Value = match serde_json::from_str(&frame) {
             Ok(envelope) => envelope,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(SlackReceiveOutcome::Skipped),
         };
         let envelope_id = envelope.get("envelope_id").and_then(serde_json::Value::as_str);
         if let Some(envelope_id) = envelope_id {
             socket.acknowledge(envelope_id).await?;
         }
         if !self.config.enabled {
-            return Ok(None);
+            return Ok(SlackReceiveOutcome::Skipped);
         }
-        let Some(envelope_id) = envelope_id else {
-            return Ok(None);
-        };
+        if envelope_id.is_none() {
+            return Ok(SlackReceiveOutcome::Skipped);
+        }
+        if envelope.get("type").and_then(serde_json::Value::as_str) == Some("disconnect") {
+            return Ok(SlackReceiveOutcome::Reconnect);
+        }
         let Some(raw_payload) = envelope.get("payload") else {
-            return Ok(None);
+            return Ok(SlackReceiveOutcome::Skipped);
         };
         let Ok(payload) = serde_json::from_value::<Payload>(raw_payload.clone()) else {
-            return Ok(None);
+            return Ok(SlackReceiveOutcome::Skipped);
         };
-        let Some(event) = normalize(payload, envelope_id, &self.config) else {
-            return Ok(None);
+        let Some(event) = normalize(payload, &self.config) else {
+            return Ok(SlackReceiveOutcome::Skipped);
         };
         if !self.remember(event.delivery_id.clone()) {
-            return Ok(None);
+            return Ok(SlackReceiveOutcome::Skipped);
         }
-        Ok(Some(event))
+        Ok(SlackReceiveOutcome::Event(event))
     }
 
     fn remember(&mut self, delivery_id: String) -> bool {
@@ -262,10 +310,8 @@ impl SlackSocketAdapter {
         }
         self.seen.insert(delivery_id.clone());
         self.order.push_back(delivery_id);
-        if self.order.len() > MAX_DELIVERIES {
-            if let Some(expired) = self.order.pop_front() {
-                self.seen.remove(&expired);
-            }
+        if self.order.len() > MAX_DELIVERIES && let Some(expired) = self.order.pop_front() {
+            self.seen.remove(&expired);
         }
         true
     }
@@ -277,6 +323,8 @@ struct Payload {
     event_id: Option<String>,
     #[serde(default)]
     team_id: Option<String>,
+    #[serde(default)]
+    is_ext_shared_channel: bool,
     #[serde(default)]
     event: Option<SlackMessage>,
 }
@@ -292,6 +340,10 @@ struct SlackMessage {
     #[serde(default)]
     user: Option<String>,
     #[serde(default)]
+    user_team: Option<String>,
+    #[serde(default)]
+    team: Option<String>,
+    #[serde(default)]
     channel: Option<String>,
     #[serde(default)]
     ts: Option<String>,
@@ -301,11 +353,7 @@ struct SlackMessage {
     text: Option<String>,
 }
 
-fn normalize(
-    payload: Payload,
-    envelope_id: &str,
-    config: &SlackSocketConfig,
-) -> Option<SlackEvent> {
+fn normalize(payload: Payload, config: &SlackSocketConfig) -> Option<SlackEvent> {
     let event = payload.event?;
     let workspace = payload.team_id?;
     if !config.allowed_workspaces.iter().any(|allowed| allowed == &workspace) {
@@ -315,6 +363,19 @@ fn normalize(
     let user = event.user?;
     let timestamp = event.ts?;
     let text = event.text?;
+    let actor_workspace = match event.user_team.as_deref().or(event.team.as_deref()) {
+        Some(team) if team.starts_with('T') => team,
+        Some(_) => return None,
+        None if payload.is_ext_shared_channel => return None,
+        None => workspace.as_str(),
+    };
+    if !config
+        .allowed_workspaces
+        .iter()
+        .any(|allowed| allowed == actor_workspace)
+    {
+        return None;
+    }
     if event.bot_id.is_some()
         || event.subtype.as_deref().is_some_and(|subtype| subtype.starts_with("bot_"))
         || config.bot_user_id == user
@@ -332,15 +393,13 @@ fn normalize(
     } else {
         return None;
     };
+    let delivery_id = payload.event_id.filter(|id| !id.trim().is_empty())?;
     Some(SlackEvent {
-        delivery_id: payload
-            .event_id
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| envelope_id.to_owned()),
+        delivery_id,
         kind,
         channel_id: format!("slack:{workspace}:{channel}"),
         thread_id: format!("slack:{workspace}:{channel}:{thread_root}"),
-        actor_id: format!("slack:{workspace}:{user}"),
+        actor_id: format!("slack:{actor_workspace}:{user}"),
         text,
     })
 }
@@ -406,11 +465,20 @@ mod tests {
         }
     }"#;
 
+    const HELLO: &str = r#"{"type":"hello"}"#;
+    const SKIPPED: &str =
+        r#"{"envelope_id":"env-skip","type":"events_api","payload":{}}"#;
+    const REFRESH: &str =
+        r#"{"envelope_id":"env-refresh","type":"disconnect","reason":"refresh_requested"}"#;
+
     #[tokio::test]
     async fn disabled_config_acknowledges_without_emitting_or_resolving_token() {
         let mut adapter = SlackSocketAdapter::new(config(false));
         let mut socket = FakeSocket::new(&[MENTION]);
-        assert_eq!(adapter.receive_event(&mut socket).await.unwrap(), None);
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
         assert_eq!(socket.acknowledgements, ["env-1"]);
     }
 
@@ -418,8 +486,15 @@ mod tests {
     async fn normalizes_mentions_and_thread_replies_with_stable_identities() {
         let mut adapter = SlackSocketAdapter::new(config(true));
         let mut socket = FakeSocket::new(&[MENTION, REPLY]);
-        let mention = adapter.receive_event(&mut socket).await.unwrap().unwrap();
-        let reply = adapter.receive_event(&mut socket).await.unwrap().unwrap();
+        let SlackReceiveOutcome::Event(mention) =
+            adapter.receive_event(&mut socket).await.unwrap()
+        else {
+            panic!("mention should be admitted");
+        };
+        let SlackReceiveOutcome::Event(reply) = adapter.receive_event(&mut socket).await.unwrap()
+        else {
+            panic!("reply should be admitted");
+        };
         assert_eq!(mention.kind, SlackEventKind::Mention);
         assert_eq!(mention.delivery_id, "Ev1");
         assert_eq!(mention.channel_id, "slack:T1:C1");
@@ -436,8 +511,14 @@ mod tests {
         let echo = MENTION.replace("\"U1\"", "\"UBOT\"");
         let mut adapter = SlackSocketAdapter::new(config(true));
         let mut socket = FakeSocket::new(&[&other, &echo]);
-        assert_eq!(adapter.receive_event(&mut socket).await.unwrap(), None);
-        assert_eq!(adapter.receive_event(&mut socket).await.unwrap(), None);
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
         assert_eq!(socket.acknowledgements, ["env-1", "env-1"]);
     }
 
@@ -445,9 +526,135 @@ mod tests {
     async fn duplicate_delivery_is_suppressed_across_reconnects() {
         let mut adapter = SlackSocketAdapter::new(config(true));
         let mut first = FakeSocket::new(&[MENTION]);
-        assert!(adapter.receive_event(&mut first).await.unwrap().is_some());
+        assert!(matches!(
+            adapter.receive_event(&mut first).await.unwrap(),
+            SlackReceiveOutcome::Event(_)
+        ));
         let mut reconnected = FakeSocket::new(&[MENTION]);
-        assert_eq!(adapter.receive_event(&mut reconnected).await.unwrap(), None);
+        assert_eq!(
+            adapter.receive_event(&mut reconnected).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
         assert_eq!(reconnected.acknowledgements, ["env-1"]);
+    }
+
+    #[tokio::test]
+    async fn skips_hello_and_envelopes_and_reconnects_on_refresh_or_eof() {
+        let mut adapter = SlackSocketAdapter::new(config(true));
+        let mut socket = FakeSocket::new(&[HELLO, SKIPPED, REFRESH]);
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Reconnect
+        );
+        assert_eq!(socket.acknowledgements, ["env-skip", "env-refresh"]);
+
+        let mut closed = FakeSocket::new(&[]);
+        assert_eq!(
+            adapter.receive_event(&mut closed).await.unwrap(),
+            SlackReceiveOutcome::Reconnect
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_redelivery_with_new_envelope_id_is_acknowledged_and_suppressed() {
+        let redelivery = MENTION
+            .replace("env-1", "env-2")
+            .replace("Ev1", "Ev-redelivered");
+        let original = MENTION.replace("Ev1", "Ev-redelivered");
+        let mut adapter = SlackSocketAdapter::new(config(true));
+        let mut first = FakeSocket::new(&[&original, REFRESH]);
+        assert!(matches!(
+            adapter.receive_event(&mut first).await.unwrap(),
+            SlackReceiveOutcome::Event(_)
+        ));
+        assert_eq!(
+            adapter.receive_event(&mut first).await.unwrap(),
+            SlackReceiveOutcome::Reconnect
+        );
+        let mut replacement = FakeSocket::new(&[&redelivery]);
+        assert_eq!(
+            adapter.receive_event(&mut replacement).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(first.acknowledgements, ["env-1", "env-refresh"]);
+        assert_eq!(replacement.acknowledgements, ["env-2"]);
+    }
+
+    #[tokio::test]
+    async fn shared_channel_external_author_is_acknowledged_without_emission() {
+        let shared = MENTION
+            .replace(
+                "\"event_id\":\"Ev1\",\"team_id\":\"T1\",",
+                "\"event_id\":\"Ev1\",\"team_id\":\"T1\",\"is_ext_shared_channel\":true,",
+            )
+            .replace("\"user\":\"U1\",", "\"user\":\"U1\",\"user_team\":\"T2\",");
+        let mut adapter = SlackSocketAdapter::new(config(true));
+        let mut socket = FakeSocket::new(&[&shared]);
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(socket.acknowledgements, ["env-1"]);
+    }
+
+    #[tokio::test]
+    async fn missing_or_empty_event_id_is_acknowledged_and_skipped() {
+        let missing = MENTION.replace("\"event_id\":\"Ev1\",", "");
+        let empty = MENTION.replace("\"event_id\":\"Ev1\"", "\"event_id\":\" \"");
+        let mut adapter = SlackSocketAdapter::new(config(true));
+        let mut socket = FakeSocket::new(&[&missing, &empty]);
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(
+            adapter.receive_event(&mut socket).await.unwrap(),
+            SlackReceiveOutcome::Skipped
+        );
+        assert_eq!(socket.acknowledgements, ["env-1", "env-1"]);
+    }
+
+    #[tokio::test]
+    async fn disabled_or_unscoped_connection_skips_resolver_and_transport() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        for cfg in [
+            config(false),
+            SlackSocketConfig {
+                allowed_workspaces: Vec::new(),
+                ..config(true)
+            },
+        ] {
+            let resolver_calls = Arc::new(AtomicUsize::new(0));
+            let transport_calls = Arc::new(AtomicUsize::new(0));
+            let resolver_count = Arc::clone(&resolver_calls);
+            let transport_count = Arc::clone(&transport_calls);
+            let result = connect_with(
+                &cfg,
+                move |_| {
+                    resolver_count.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(None)
+                },
+                move |_| {
+                    transport_count.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err(SlackSocketError("unexpected transport".into())))
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(transport_calls.load(Ordering::SeqCst), 0);
+        }
     }
 }

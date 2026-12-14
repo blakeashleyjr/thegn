@@ -58,7 +58,7 @@ pub struct InboxConfig {
 }
 
 /// Slack Socket Mode credentials and workspace admission policy.
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SlackSocketConfig {
     /// Explicit consent switch. No socket is opened when false.
@@ -79,17 +79,6 @@ impl std::fmt::Debug for SlackSocketConfig {
             .field("bot_user_id", &self.bot_user_id)
             .field("allowed_workspaces", &self.allowed_workspaces)
             .finish()
-    }
-}
-
-impl Default for SlackSocketConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            app_token: String::new(),
-            bot_user_id: String::new(),
-            allowed_workspaces: Vec::new(),
-        }
     }
 }
 

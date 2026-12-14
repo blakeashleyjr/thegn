@@ -13,6 +13,8 @@
 # lead.* — Lead is configured per machine; no CI job flips it.
 # inbox.* — global-only config (THE-2214): the switch that lets the daemon poll
 # third-party accounts is a reviewed file setting, never an ambient launcher knob.
+# inbox.slack_socket.* — the token is a SecretRef and the workspace allowlist is
+# reviewed file-only admission policy, never an ambient launcher override.
 # autopilot.* — issue pickup is a trusted file/workspace policy, not a
 # launcher/environment switch; enabling it can run commands and make forge
 # writes, so every key stays file-only.
@@ -236,6 +238,10 @@ hooks.session_start
 host_discovery.kind
 inbox.enabled
 inbox.poll_interval_secs
+inbox.slack_socket.enabled
+inbox.slack_socket.app_token
+inbox.slack_socket.bot_user_id
+inbox.slack_socket.allowed_workspaces
 issues.filter_assignee_me
 issues.max_issues
 issues.move_on_merge
