@@ -10,7 +10,8 @@
 
 use std::fmt::Write as _;
 use thegn_core::control::{
-    ScopeSet, TOKEN_ID_HEX, TOKEN_SECRET_HEX, TokenKind, format_token, parse_token,
+    ROUTE_TO_HOST_TOKEN_LABEL_PREFIX, ScopeSet, TOKEN_ID_HEX, TOKEN_SECRET_HEX, TokenKind,
+    format_token, parse_token,
 };
 use thegn_core::store::{ControlStore, PairingRow};
 
@@ -267,6 +268,15 @@ pub fn redeem(
     let Some(code_row) = store.redeem_pairing_code(&parts.id, now_ms)? else {
         return Ok(None);
     };
+    // These labels carry host-minted identities elsewhere. A pairing-code
+    // holder may choose a display label, but must not mint either identity.
+    let label = if thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
+    {
+        "paired device"
+    } else {
+        label
+    };
     let mut minted = mint(
         TokenKind::Control,
         ScopeSet::parse(&code_row.scope),
@@ -491,6 +501,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn redeem_does_not_grant_reserved_labels_from_pairing_code() {
+        for requested_label in ["lead", "lead:g/0", "route-to-host:forged"] {
+            let db = Db::open_memory().unwrap();
+            let code = mint(
+                TokenKind::PairingCode,
+                ScopeSet::parse("read"),
+                "",
+                None,
+                None,
+                1_000,
+            );
+            db.put_pairing(&code.row).unwrap();
+
+            let minted = redeem(&db, &code.token, requested_label, false, 2_000)
+                .unwrap()
+                .expect("valid pairing code redeems");
+            let ctx = verify(&db, &minted.token, 3_000).expect("minted token verifies");
+
+            assert_eq!(ctx.label, "paired device");
+            assert!(!ctx.lead_confined);
+            assert!(
+                thegn_core::control::RouteToHostTokenBinding::parse_label(&ctx.label).is_none()
+            );
+        }
     }
 
     #[test]

@@ -81,6 +81,9 @@ fn authorize(
 mod tests {
     use super::{authorize, validate_profile_name};
     use thegn_core::config::Config;
+    use thegn_core::control::{Scope, ScopeSet, TokenKind};
+    use thegn_core::db::Db;
+    use thegn_core::store::ControlStore;
     use thegn_svc::control::{ControlError, ProfileEnvCaller};
 
     fn cfg_with_lead() -> Config {
@@ -146,6 +149,32 @@ mod tests {
             &caller(Some("lead"), false),
             "lead"
         )));
+    }
+
+    #[test]
+    fn pairing_code_cannot_redeem_a_token_that_reads_the_lead_profile_env() {
+        let db = Db::open_memory().unwrap();
+        let code = thegn_svc::control::auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&code.row).unwrap();
+
+        let minted = thegn_svc::control::auth::redeem(&db, &code.token, "lead", false, 2_000)
+            .unwrap()
+            .expect("valid pairing code redeems");
+        let ctx = thegn_svc::control::auth::verify(&db, &minted.token, 3_000)
+            .expect("redeemed token verifies");
+        let caller = ProfileEnvCaller {
+            lead_label: ctx.lead_confined.then(|| ctx.label.clone()),
+            admin: !ctx.lead_confined && ctx.scopes.allows(Scope::Admin),
+        };
+
+        assert!(refused(authorize(&cfg_with_lead(), &caller, "lead")));
     }
 
     #[test]
