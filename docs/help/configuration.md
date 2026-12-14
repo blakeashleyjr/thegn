@@ -257,6 +257,14 @@ build or test recipe. It must name an `[env.<name>]` whose provider is
 empty by default, and `thegn job run --runner <env>` overrides it for one run.
 The choice is explicit: there is no placement fallback to another runner.
 
+An SSH environment can declare build-host capacity floors in its trusted
+`[env.<name>.builder]` table. `min_free_ram_mib` and `min_free_disk_mib` are
+minimum free RAM and disk in MiB; `max_load` is the maximum one-minute load
+average. Each value defaults to zero, which disables that floor. When enabled,
+an unavailable measurement or a sample below a minimum (or at or above the load
+maximum) refuses admission. The SSH runner does not consume this policy until
+its integration lands.
+
 `[jobs] admission_timeout_secs` (default 30, `0` = no wait) bounds how long a
 routed job waits for an unavailable runner to admit it; after that it fails
 closed and names `THEGN_JOB_LOCAL=1` as the explicit local escape.
