@@ -318,6 +318,14 @@ notifications or status text.
 - **THEN** the PR is not merged, the row returns to watching, and thegn reports
   that the head moved before the merge and is refreshing
 
+#### Scenario: An agent admitted mid-pass is not reported as needing a human
+
+- **WHEN** another dispatcher (for example CI autofix) admits a PR agent after
+  the pass's lease check and before the merge, CI rerun or agent dispatch
+- **THEN** the effect is skipped, no status is written under the live lease, and
+  the pass reports the row as blocked with an `agent_running` step rather than
+  `needs_human`
+
 #### Scenario: Server merge queue accepts the reviewed head
 
 - **WHEN** a merge request is accepted and the same PR still reports the

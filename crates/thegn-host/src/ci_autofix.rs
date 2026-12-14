@@ -675,9 +675,9 @@ fn consider_candidate_with_forge(
         notify(reason.into());
         return;
     }
-    if let Err(reason) = crate::pr_driver::reattest(db, provider, &loc, &item, &fetched) {
-        let detail = reason.replace("before effect", "before agent dispatch");
-        let moved = detail.contains("head moved before agent dispatch");
+    if let Err(refusal) = crate::pr_driver::reattest(db, provider, &loc, &item, &fetched) {
+        let detail = refusal.detail("agent dispatch");
+        let moved = matches!(refusal, crate::pr_driver::ReattestRefusal::HeadMoved);
         let status = if moved {
             PrqStatus::Watching
         } else {
