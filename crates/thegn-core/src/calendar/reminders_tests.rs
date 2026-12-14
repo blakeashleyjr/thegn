@@ -1,5 +1,5 @@
 use super::*;
-use crate::calendar::{EventStatus, EventTime, Reminder, SourceId, TzRef};
+use crate::calendar::{EventStatus, EventTime, Recurrence, Reminder, RRule, SourceId, TzRef};
 use chrono::TimeZone;
 
 fn at(y: i32, m: u32, d: u32, h: u32, mi: u32) -> i64 {
@@ -229,7 +229,7 @@ fn source_ref_is_unique_per_event_occurrence_and_lead_time() {
         at(2026, 8, 21, 9, 21),
     );
     let key = d[0].source_ref();
-    assert!(key.starts_with("cal:ics:work/standup@"));
+    assert!(key.starts_with("cal:8:ics:work"));
     assert!(key.ends_with("+10"));
 
     let other = DueReminder {
@@ -242,6 +242,57 @@ fn source_ref_is_unique_per_event_occurrence_and_lead_time() {
         ..d[0].clone()
     };
     assert_ne!(key, later.source_ref(), "occurrence is part of identity");
+}
+
+#[test]
+fn generated_occurrence_keeps_its_identity_when_a_text_override_is_added() {
+    let mut master = ev("standup", 9, 30, &[10]);
+    master.resource_id = Some("/private/path?token=secret".into());
+    master.recurrence = Some(Recurrence {
+        rules: vec![RRule::parse("FREQ=DAILY;COUNT=2").unwrap()],
+        ..Default::default()
+    });
+    let range_from = chrono::NaiveDate::from_ymd_opt(2026, 8, 21).unwrap();
+    let range_to = chrono::NaiveDate::from_ymd_opt(2026, 8, 22).unwrap();
+    let before = crate::calendar::expand_calendar(&[master.clone()], range_from, range_to, UTC)
+        .unwrap();
+    let before_due = due_shared(
+        &before.occurrences,
+        UTC,
+        &[],
+        at(2026, 8, 21, 9, 19),
+        at(2026, 8, 21, 9, 21),
+    );
+
+    let mut override_event = ev("standup", 9, 30, &[10]);
+    override_event.title = "Standup in room 3".into();
+    override_event.recurrence_id = Some(EventTime::Zoned {
+        local: chrono::NaiveDate::from_ymd_opt(2026, 8, 21)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap(),
+        zone: TzRef::new("UTC"),
+    });
+    let after = crate::calendar::expand_calendar(
+        &[master, override_event],
+        range_from,
+        range_to,
+        UTC,
+    )
+    .unwrap();
+    let after_due = due_shared(
+        &after.occurrences,
+        UTC,
+        &[],
+        at(2026, 8, 21, 9, 19),
+        at(2026, 8, 21, 9, 21),
+    );
+
+    assert_eq!(before_due.len(), 1);
+    assert_eq!(after_due.len(), 1);
+    assert_eq!(before_due[0].source_ref(), after_due[0].source_ref());
+    assert_eq!(after_due[0].title, "Standup in room 3");
+    assert_eq!(after_due[0].notification_source, "ics:work");
 }
 
 #[test]

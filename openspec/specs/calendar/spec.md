@@ -494,14 +494,21 @@ cause a backlog of reminders to be raised at once.
 
 The firing identity MUST include the calendar source/account, series and
 recurrence instance, occurrence start, and trigger lead, independent of event
-text and inbox rows. A durable claim MUST be committed before routing; a failed
-claim MUST suppress delivery. Claims are retained for 30 days, longer than the
-maximum supported lead and catch-up window. Delivery is at-most-once: a crash
-after claim commit can lose the reminder, and a crash during multi-channel
-delivery can leave only some channels notified. A committed claim is not
-retried, even when routing suppresses inbox recording. Claim, inbox insertion,
-automation submission, and transient channel delivery are not yet one
-recoverable transaction; adding a durable outbox is a follow-up requirement.
+text and inbox rows. The claim, any routed inbox row, and a durable delivery
+record MUST commit together or be represented by a recoverable outbox. Failed
+database operations MUST leave the firing retryable. Pending and completed
+claims MUST be retained for at least 30 days, longer than the maximum supported
+lead and catch-up window; pruning or dismissing inbox rows MUST NOT remove a
+claim. The outbox MUST persist a normalized automation event keyed by the
+canonical firing identity, including routes that suppress inbox recording.
+
+Each channel handoff MUST record progress for the exact claim generation.
+Before a handoff, a crash leaves that channel pending for recovery. After a
+handoff, recovery MUST NOT repeat an at-most-once channel; channels whose
+provider supports idempotency MAY retry at-least-once using the firing identity.
+The implementation MUST document which guarantee applies to desktop, sound,
+in-app toast, push, and automation delivery. A superseded schedule generation
+MUST NOT claim or publish a reminder.
 
 The due check MUST NOT require its own timer and MUST NOT run at all when no
 account is configured or reminders are disabled.
@@ -518,12 +525,32 @@ account is configured or reminders are disabled.
   occurrence
 - **THEN** no duplicate notification is raised
 
-#### Scenario: A crash after claim commit
+#### Scenario: Recovering a committed reminder after restart
 
-- **WHEN** the process stops after committing a reminder claim and before
-  completing routing or channel delivery
-- **THEN** a later check does not retry that reminder; delivery is at-most-once
-  and may be lost or partially delivered
+- **WHEN** the process stops after committing the firing and its pending outbox
+  state but before a channel handoff
+- **THEN** startup recovery resumes the pending handoff without creating a
+  second firing or automation event
+
+#### Scenario: Crash around a channel handoff
+
+- **WHEN** the process stops immediately before or after an enabled channel
+  handoff
+- **THEN** recovery follows that channel's documented at-most-once or
+  idempotent at-least-once guarantee and records progress against the winning
+  claim generation
+
+#### Scenario: Inbox lifecycle does not clear reminder history
+
+- **WHEN** a reminder inbox row is dismissed or pruned
+- **THEN** its pending or completed firing claim remains available for recovery
+  or duplicate suppression
+
+#### Scenario: A crash before the durable firing commit
+
+- **WHEN** the process stops before the claim, inbox row, and pending delivery
+  state commit
+- **THEN** no completed claim blocks the firing, and a later check can retry it
 
 #### Scenario: Reminders are disabled
 

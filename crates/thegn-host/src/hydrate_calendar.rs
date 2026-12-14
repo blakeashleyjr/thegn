@@ -1326,12 +1326,17 @@ pub(crate) fn spawn_reminder_check_with_generation(
             Err(_) => ReminderOutcome::Failed(CalendarViewError::CacheUnavailable),
             Ok(db) => match due_reminders(&db, &cfg, window) {
                 Ok(due) => {
+                    let mut failed_reminders = 0usize;
                     for r in &due.reminders {
                         // Fence at the notification boundary: in-flight DB
                         // work may finish, but replaced schedules never raise
                         // stale reminders.
                         if crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
-                            crate::handlers::calendar::raise_reminder(r, &waker);
+                            if crate::handlers::calendar::raise_reminder(r, &waker)
+                                == crate::handlers::calendar::ReminderClaim::Failed
+                            {
+                                failed_reminders += 1;
+                            }
                         }
                     }
                     if due.unsupported_leads > 0 {
@@ -1341,7 +1346,9 @@ pub(crate) fn spawn_reminder_check_with_generation(
                             "cached calendar reminders exceed the supported 28-day lead"
                         );
                     }
-                    if due.skipped == 0 {
+                    if failed_reminders > 0 {
+                        ReminderOutcome::Failed(CalendarViewError::CacheUnavailable)
+                    } else if due.skipped == 0 {
                         ReminderOutcome::Complete
                     } else {
                         ReminderOutcome::Incomplete(CalendarViewError::MalformedCache(due.skips))

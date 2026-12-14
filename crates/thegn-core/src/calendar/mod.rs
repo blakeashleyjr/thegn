@@ -837,6 +837,9 @@ impl CalEvent {
     /// Built field by field so a (possibly large) recurrence is never cloned
     /// just to be thrown away.
     fn materialize(&self, start: EventTime, end: EventTime) -> CalEvent {
+        let recurrence_id = self.recurrence_id.clone().or_else(|| {
+            self.recurrence.as_ref().map(|_| start.clone())
+        });
         CalEvent {
             uid: self.uid.clone(),
             title: self.title.clone(),
@@ -854,7 +857,7 @@ impl CalEvent {
             color: self.color,
             organizer: self.organizer.clone(),
             recurrence: None,
-            recurrence_id: self.recurrence_id.clone(),
+            recurrence_id,
             resource_id: self.resource_id.clone(),
             reminders: self.reminders.clone(),
             etag: self.etag.clone(),

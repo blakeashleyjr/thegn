@@ -804,6 +804,7 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         let r = DueReminder {
             event_id: "ics:work/e1".into(),
+            notification_source: "ics:work".into(),
             title: "standup".into(),
             location: String::new(),
             url: String::new(),
@@ -900,6 +901,7 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         let r = DueReminder {
             event_id: "ics:work/e1".into(),
+            notification_source: "ics:work".into(),
             title: "standup".into(),
             location: String::new(),
             url: String::new(),
@@ -988,6 +990,7 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         let r = DueReminder {
             event_id: "ics:work/e1".into(),
+            notification_source: "ics:work".into(),
             title: "standup".into(),
             location: String::new(),
             url: String::new(),

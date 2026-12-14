@@ -46,7 +46,7 @@ fn claim_reminder(db: &Db, source_ref: &str, now_ms: i64) -> ReminderClaim {
 /// Idempotence comes from the durable claim ledger, independent of inbox
 /// lifecycle. Delivery is at-most-once: a crash after claiming but before
 /// delivery drops that one reminder rather than risking a duplicate alert.
-pub(crate) fn raise_reminder(r: &DueReminder, waker: &TerminalWaker) {
+pub(crate) fn raise_reminder(r: &DueReminder, waker: &TerminalWaker) -> ReminderClaim {
     // Already on the background lane (see
     // `hydrate_calendar::spawn_reminder_check`), so this runs inline — nesting
     // another `spawn_bg` would take a second permit from the eight-permit lane
@@ -55,19 +55,19 @@ pub(crate) fn raise_reminder(r: &DueReminder, waker: &TerminalWaker) {
         Ok(db) => db,
         Err(error) => {
             tracing::warn!(target: "thegn::calendar", %error, "calendar reminder database open failed; not delivering");
-            return;
+            return ReminderClaim::Failed;
         }
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    raise_reminder_on(&db, r, now_ms, |db, source_ref, message| {
+    raise_reminder_on(&db, r, now_ms, |db, _source_ref, message| {
         deliver_reminder(
             db,
             crate::notify::global().as_deref(),
             waker,
-            source_ref,
+            &r.notification_source,
             message,
         );
-    });
+    })
 }
 
 /// Route and record a claimed reminder.
@@ -80,12 +80,19 @@ pub(crate) fn deliver_reminder(
     db: &Db,
     state: Option<&crate::notify::NotifyState>,
     waker: &TerminalWaker,
-    source_ref: &str,
+    notification_source: &str,
     message: &str,
 ) -> ReminderDelivery {
     let kind = NotificationKind::CalendarReminder.as_str();
     if let Some(state) = state {
-        let (decision, row) = crate::notify::record(db, state, kind, source_ref, message, "");
+        let (decision, row) = crate::notify::record(
+            db,
+            state,
+            kind,
+            notification_source,
+            message,
+            "",
+        );
         let _ = waker.wake(); // best-effort: waker pulse: a routed reminder must repaint the inbox
         let delivery = match row {
             Some(row) => ReminderDelivery::Recorded { row },
@@ -108,7 +115,7 @@ pub(crate) fn deliver_reminder(
         }
         delivery
     } else {
-        match crate::automation_events::emit(db, kind, source_ref, message, "") {
+        match crate::automation_events::emit(db, kind, notification_source, message, "") {
             Ok(row) => {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 ReminderDelivery::Recorded { row }
@@ -176,6 +183,7 @@ mod tests {
     fn rem(title: &str, starts_in: i64, location: &str, url: &str) -> DueReminder {
         DueReminder {
             event_id: "ics:work/e1".into(),
+            notification_source: "ics:work".into(),
             title: title.into(),
             location: location.into(),
             url: url.into(),
