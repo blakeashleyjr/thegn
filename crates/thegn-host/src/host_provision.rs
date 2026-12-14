@@ -2090,6 +2090,36 @@ mod tests {
         file.write_all(bytes).map_err(|e| e.to_string())
     }
 
+    /// THE-441: assert staging modes while called from a child with umask 0.
+    pub(crate) fn assert_private_staging_modes_under_test_umask() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::write(&source, b"secret").unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let nested = staging.join("a").join("b").join("key");
+        stage_file(&staging, &source, &nested, false).unwrap();
+        let mode = |path: &std::path::Path| {
+            thegn_core::fsperm::mode_bits(path)
+                .unwrap()
+                .expect("Unix mode bits are available")
+        };
+        assert_eq!(mode(&nested), 0o600);
+        assert_eq!(mode(&staging.join("a")), 0o700);
+        assert_eq!(mode(&staging.join("a").join("b")), 0o700);
+        let seen = std::cell::RefCell::new(None);
+        with_private_staging(
+            |dir| {
+                *seen.borrow_mut() = Some(mode(dir));
+                stage_file_from_bytes_for_test(dir, "k", b"x")
+            },
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(seen.borrow().unwrap(), 0o700);
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn stage_selected_file_is_exclusive_owner_only_and_rejects_symlinked_parents() {
@@ -2405,3 +2435,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::assert_private_staging_modes_under_test_umask;
