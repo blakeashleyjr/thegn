@@ -263,6 +263,13 @@ fn map_clone_run(
     }
 }
 
+fn clone_group_is_confirmed_reaped(run: &thegn_proc::Run) -> bool {
+    matches!(
+        run.group,
+        thegn_proc::GroupState::Drained | thegn_proc::GroupState::Terminated
+    ) && matches!(&run.leader, thegn_proc::Leader::Reaped(_))
+}
+
 struct ProgressThrottle {
     min_interval: Duration,
     last_emit: Option<Instant>,
@@ -318,6 +325,10 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
         !input.chars().any(char::is_control) && !input.contains('\\'),
         "git URL contains a control character or platform separator"
     );
+    anyhow::ensure!(
+        !input.contains(['?', '#']),
+        "git URL query and fragment are not supported"
+    );
     let raw_path = if input.starts_with("git@") && !input.contains("://") {
         input
             .split_once(':')
@@ -361,13 +372,17 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
             .strip_prefix("git@")
             .context("invalid scp-style git URL")?;
         anyhow::ensure!(
-            !host.is_empty() && !host.chars().any(|c| matches!(c, '/' | '\\' | '@')),
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| { c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') }),
             "invalid git host"
         );
+        anyhow::ensure!(!path.starts_with('/'), "ambiguous scp-style git URL path");
         (
             input.to_string(),
             format!(
-                "ssh://{}/{}",
+                "scp://{}/{}",
                 host.to_lowercase(),
                 path.trim_end_matches('/')
             ),
@@ -385,8 +400,8 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
             "embedded URL credentials are not supported; use a git credential helper"
         );
         anyhow::ensure!(
-            parsed.scheme() == "ssh" || parsed.username().is_empty(),
-            "embedded URL credentials are not supported; use a git credential helper"
+            parsed.username().is_empty(),
+            "SSH account names are not supported"
         );
         anyhow::ensure!(
             parsed.query().is_none() && parsed.fragment().is_none(),
@@ -421,10 +436,7 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
             && repo.len() <= 128,
         "unsafe or overlong repository name in git URL"
     );
-    let canonical_origin = canonical_origin
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .to_owned();
+    let canonical_origin = canonical_origin.trim_end_matches('/').to_owned();
     let slug: String = repo
         .chars()
         .map(|c| {
@@ -539,7 +551,10 @@ fn map_probe(run: thegn_proc::Run, what: &str) -> Result<(ExitStatus, String)> {
     }
 }
 
-fn configured_clone_remote_name(dest: &std::path::Path) -> Result<String> {
+pub(crate) fn configured_clone_remote_name(dest: &std::path::Path) -> Result<String> {
+    if let Some(name) = clone_completion_remote_name(dest) {
+        return Ok(name);
+    }
     clone_remote_name_with(thegn_core::util::git_cmd(dest))
 }
 
@@ -572,15 +587,122 @@ fn existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
     let config = git_dir.join("config");
     let head = git_dir.join("HEAD");
     let objects = git_dir.join("objects");
-    std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_dir())
+    candidate_git_storage_is_contained(dest)
+        && std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_dir())
         && std::fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.file_type().is_dir())
         && std::fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.file_type().is_file())
         && std::fs::symlink_metadata(&head).is_ok_and(|metadata| metadata.file_type().is_file())
         && std::fs::symlink_metadata(&objects).is_ok_and(|metadata| metadata.file_type().is_dir())
-        && configured_origin(dest, "origin")
+        && configured_clone_remote_name(dest)
+            .and_then(|name| configured_origin(dest, &name))
             .ok()
             .flatten()
             .is_some_and(|origin| origin == expected)
+}
+
+fn owned_path(path: &std::path::Path, directory: bool) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+        !metadata.file_type().is_symlink()
+            && (if directory {
+                metadata.file_type().is_dir()
+            } else {
+                metadata.file_type().is_file()
+            })
+            && thegn_core::fsperm::owned_by_current_user(&metadata)
+    })
+}
+
+fn candidate_git_storage_is_contained(dest: &std::path::Path) -> bool {
+    let Ok(canonical_dest) = std::fs::canonicalize(dest) else {
+        return false;
+    };
+    let git_dir = dest.join(".git");
+    if !owned_path(dest, true)
+        || !owned_path(&git_dir, true)
+        || !owned_path(&git_dir.join("config"), false)
+        || !owned_path(&git_dir.join("HEAD"), false)
+        || !owned_path(&git_dir.join("objects"), true)
+    {
+        return false;
+    }
+    let Ok(canonical_git) = std::fs::canonicalize(&git_dir) else {
+        return false;
+    };
+    let Ok(canonical_objects) = std::fs::canonicalize(git_dir.join("objects")) else {
+        return false;
+    };
+    let alternates = git_dir.join("objects/info/alternates");
+    let alternates_absent = matches!(
+        std::fs::symlink_metadata(alternates),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    canonical_git.starts_with(&canonical_dest)
+        && canonical_objects.starts_with(&canonical_git)
+        && git_objects_path_is_contained(dest, &canonical_git)
+        && object_tree_is_owned_and_link_free(&git_dir.join("objects"))
+        && alternates_absent
+}
+
+fn git_objects_path_is_contained(dest: &std::path::Path, canonical_git: &std::path::Path) -> bool {
+    let mut command = thegn_core::util::git_cmd(dest);
+    command.args(["rev-parse", "--git-path", "objects"]);
+    let Ok((status, output)) = run_git_probe(
+        &mut command,
+        "verify workspace object store path",
+        PROBE_TIMEOUT,
+    ) else {
+        return false;
+    };
+    if !status.success() {
+        return false;
+    }
+    let path = std::path::PathBuf::from(output.trim());
+    let path = if path.is_absolute() {
+        path
+    } else {
+        dest.join(path)
+    };
+    std::fs::canonicalize(path).is_ok_and(|objects| objects.starts_with(canonical_git))
+}
+
+fn object_tree_is_owned_and_link_free(root: &std::path::Path) -> bool {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink()
+                || !thegn_core::fsperm::owned_by_current_user(&metadata)
+            {
+                return false;
+            }
+            if metadata.file_type().is_dir() {
+                pending.push(entry.path());
+            } else if !metadata.file_type().is_file() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn git_top_level_is_candidate(dest: &std::path::Path) -> bool {
+    let mut command = thegn_core::util::git_cmd(dest);
+    command.args(["rev-parse", "--show-toplevel"]);
+    let Ok((status, output)) =
+        run_git_probe(&mut command, "verify workspace top-level", PROBE_TIMEOUT)
+    else {
+        return false;
+    };
+    status.success()
+        && std::fs::canonicalize(output.trim()).ok() == std::fs::canonicalize(dest).ok()
 }
 
 /// The picker can cheaply recognize a likely existing clone, but resolution
@@ -588,7 +710,18 @@ fn existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
 /// it as a workspace. `fsck` catches interrupted clones that left config and
 /// HEAD behind but did not finish writing the referenced objects.
 fn verified_existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
-    if !existing_origin_matches(dest, expected) {
+    if !existing_origin_matches(dest, expected) || !git_top_level_is_candidate(dest) {
+        return false;
+    }
+    let mut head_command = thegn_core::util::git_cmd(dest);
+    head_command.args(["rev-parse", "--verify", "HEAD"]);
+    let has_head = run_git_probe(
+        &mut head_command,
+        "verify existing workspace HEAD",
+        PROBE_TIMEOUT,
+    )
+    .is_ok_and(|(status, _)| status.success());
+    if !has_head && !clone_completion_marker_matches(dest, expected) {
         return false;
     }
     let mut command = thegn_core::util::git_cmd(dest);
@@ -612,13 +745,93 @@ fn verified_existing_origin_matches(dest: &std::path::Path, expected: &str) -> b
     .is_ok_and(|(status, _)| status.success())
 }
 
+fn clone_completion_marker_path(dest: &std::path::Path) -> std::path::PathBuf {
+    dest.join(".git").join("thegn-clone-complete")
+}
+
+fn clone_completion_marker_contents(dest: &std::path::Path) -> Option<(String, String)> {
+    use std::io::Read as _;
+    let Ok(mut file) =
+        thegn_core::fsperm::open_regular_file_nofollow(&clone_completion_marker_path(dest))
+    else {
+        return None;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return None;
+    };
+    if metadata.len() > 256 || !thegn_core::fsperm::owned_by_current_user(&metadata) {
+        return None;
+    }
+    let mut contents = String::new();
+    if file.take(4096).read_to_string(&mut contents).is_err() {
+        return None;
+    }
+    let mut lines = contents.lines();
+    if lines.next() != Some("thegn-clone-v1") {
+        return None;
+    }
+    let origin = lines.next()?.to_string();
+    let generation = lines.next()?;
+    let remote_name = lines.next()?.to_string();
+    if !generation.is_empty()
+        && generation.bytes().all(|byte| byte.is_ascii_digit())
+        && !remote_name.is_empty()
+        && !remote_name.contains(['[', ']', '\n', '\r'])
+        && lines.next().is_none()
+    {
+        Some((origin, remote_name))
+    } else {
+        None
+    }
+}
+
+fn clone_completion_remote_name(dest: &std::path::Path) -> Option<String> {
+    clone_completion_marker_contents(dest).map(|(_, remote_name)| remote_name)
+}
+
+fn clone_completion_marker_matches(dest: &std::path::Path, expected_origin: &str) -> bool {
+    clone_completion_marker_contents(dest).is_some_and(|(origin, _)| origin == expected_origin)
+}
+
+fn write_clone_completion_marker_at(
+    staging: &thegn_core::fsperm::RootedDir,
+    expected_origin: &str,
+    generation: u64,
+    remote_name: &str,
+) -> Result<()> {
+    use std::io::Write as _;
+    let git_dir = staging
+        .open_child_dir(".git")?
+        .context("staged clone has no held .git directory")?;
+    let mut file = git_dir
+        .create_owner_only_exclusive("thegn-clone-complete")
+        .context("create clone completion marker")?;
+    writeln!(file, "thegn-clone-v1")?;
+    writeln!(file, "{expected_origin}")?;
+    writeln!(file, "{generation}")?;
+    writeln!(file, "{remote_name}")?;
+    file.sync_all().context("sync clone completion marker")
+}
+
+#[cfg(test)]
+fn write_clone_completion_marker(
+    staging: &std::path::Path,
+    expected_origin: &str,
+    generation: u64,
+    remote_name: &str,
+) -> Result<()> {
+    let staging = thegn_core::fsperm::open_rooted_dir(staging)?;
+    write_clone_completion_marker_at(&staging, expected_origin, generation, remote_name)
+}
+
 fn has_expected_origin_without_head(dest: &std::path::Path, expected: &str) -> bool {
     let git_dir = dest.join(".git");
     let config = git_dir.join("config");
     std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_dir())
         && std::fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.file_type().is_dir())
         && std::fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.file_type().is_file())
-        && configured_origin(dest, "origin")
+        && configured_clone_remote_name(dest)
+            .and_then(|name| configured_origin(dest, &name))
             .ok()
             .flatten()
             .is_some_and(|origin| origin == expected)
@@ -671,8 +884,11 @@ fn clone_workspace_repo_with_deadline(
     mut on_progress: impl FnMut(String),
 ) -> Result<()> {
     let mut staging = None;
+    let mut staging_pin = None;
     let mut parent_pin = None;
     let mut claim = None;
+    let mut cleanup_safe = true;
+    let mut provenance = None;
     let result = (|| {
         anyhow::ensure!(!cancel.load(Ordering::Acquire), "git clone cancelled");
         if let Some(parent) = dest.parent() {
@@ -696,47 +912,51 @@ fn clone_workspace_repo_with_deadline(
             .to_str()
             .context("workspace destination name must be valid UTF-8")?;
         let name = dest_name;
-        let reclaimed = reclaim_stale_clone_staging(
-            &parent,
-            name,
-            std::process::id(),
-            crate::platform::pid_alive,
-        );
-        if reclaimed > 0 {
-            tracing::debug!(reclaimed, path = %parent.display(), "reclaimed stale workspace clone staging");
-        }
-        claim = Some(claim_clone_destination(
-            &parent,
+        claim = Some(claim_clone_destination_through_pin(
+            pin,
             name,
             generation,
             std::process::id(),
             crate::platform::pid_alive,
         )?);
-        // Leftovers from a crashed run are reclaimed here before staging is checked.
-        let staging_name = format!(".{name}.clone-{generation}-{}", std::process::id());
-        let staging_path = parent.join(&staging_name);
-        match std::fs::symlink_metadata(&staging_path) {
-            Ok(_) => anyhow::bail!(
-                "workspace clone staging path already exists: {}",
-                staging_path.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "inspect workspace clone staging path {}",
-                        staging_path.display()
-                    )
-                });
-            }
+        if let Some(expected) = expected_origin {
+            let parsed = parse_workspace_url(url)?;
+            anyhow::ensure!(
+                parsed.canonical_origin == expected,
+                "clone origin changed before transaction claim"
+            );
+            let db = open_provenance_db().context("clone provenance database is unavailable")?;
+            let dest_key = provenance_dest_key(dest).context("clone destination key is invalid")?;
+            anyhow::ensure!(
+                record_clone_started(&db, &parsed, &dest_key, std::process::id(), &|owner| {
+                    crate::platform::pid_alive(i64::from(owner))
+                },),
+                "workspace clone provenance is owned by another generation"
+            );
+            provenance = Some((db, dest_key, std::process::id()));
         }
-        thegn_core::fsperm::ensure_private_dir(&staging_path).with_context(|| {
-            format!(
-                "create private workspace clone staging directory {}",
-                staging_path.display()
-            )
-        })?;
+        // Staging names include this clone generation and are created exclusively.
+        let staging_nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let staging_name = format!(
+            ".{name}.clone-{generation}-{}-{staging_nonce}",
+            std::process::id()
+        );
+        let staging_handle = pin
+            .create_child_dir_exclusive(&staging_name)
+            .with_context(|| format!("create exclusive staging directory {staging_name}"))?;
+        let staging_path = staging_handle.path().to_path_buf();
+        staging_pin = Some(staging_handle);
         staging = Some(staging_path.clone());
+        let staging_handle = staging_pin
+            .as_ref()
+            .context("staging directory handle was lost")?;
+        anyhow::ensure!(
+            clone_transaction_paths_match(pin, &parent, &staging_name, staging_handle)?,
+            "workspace parent or staging directory changed before Git started"
+        );
         // Via the scrubbed git_cmd so a stray GIT_DIR can't redirect the
         // clone; the staging path is absolute, so the `-C` only sets the working dir.
         let cwd = &parent;
@@ -772,60 +992,70 @@ fn clone_workspace_repo_with_deadline(
                 }
             },
         );
+        cleanup_safe = clone_group_is_confirmed_reaped(&run);
         progress.finish(&mut on_progress);
         map_clone_run(run, activity_seen, &staging_path)?;
-        validate_staged_clone(&staging_path, expected_origin)?;
+        anyhow::ensure!(
+            clone_transaction_paths_match(pin, &parent, &staging_name, staging_handle)?,
+            "workspace parent or staging directory changed during Git clone"
+        );
+        let clone_remote_name = validate_staged_clone(&staging_path, expected_origin)?;
+        if let Some(expected_origin) = expected_origin {
+            let remote_name = clone_remote_name
+                .as_deref()
+                .context("validated clone has no configured remote name")?;
+            write_clone_completion_marker_at(
+                staging_handle,
+                expected_origin,
+                generation,
+                remote_name,
+            )?;
+        }
+        promote_staged_clone(pin, &staging_name, name, staging_handle)?;
         staging = None;
-        promote_staged_clone(pin, &staging_name, name)?;
         Ok(())
     })();
     if result.is_err()
+        && cleanup_safe
         && let Some(staging) = staging
         && let Some(pin) = parent_pin.as_ref()
     {
-        match pin.same_dir_as(pin.path()) {
-            Ok(true) => remove_partial_clone_dest(&staging, false),
-            Ok(false) => {
-                if let Some(staging_name) = staging.file_name().and_then(|name| name.to_str()) {
-                    remove_staging_through_pin(pin, staging_name);
-                    tracing::debug!(
-                        path = %staging.display(),
-                        "workspace clone parent was replaced; staging removed through held parent"
-                    );
-                } else {
-                    tracing::warn!(
-                        path = %staging.display(),
-                        "could not name workspace clone staging for removal through held parent"
-                    );
-                }
-            }
-            Err(error) => {
-                if let Some(staging_name) = staging.file_name().and_then(|name| name.to_str()) {
-                    remove_staging_through_pin(pin, staging_name);
-                    tracing::warn!(
-                        path = %staging.display(),
-                        %error,
-                        "could not verify workspace clone parent; staging removed through held parent"
-                    );
-                } else {
-                    tracing::warn!(
-                        path = %staging.display(),
-                        %error,
-                        "could not verify workspace clone parent or name staging for removal"
-                    );
-                }
-            }
+        if let (Some(staging_name), Some(staging_handle)) = (
+            staging.file_name().and_then(|name| name.to_str()),
+            staging_pin.as_ref(),
+        ) && pin
+            .child_is_same_dir(staging_name, staging_handle)
+            .unwrap_or(false)
+        {
+            remove_staging_through_pin(pin, staging_name);
         }
+    }
+    if let Some((db, dest_key, pid)) = &provenance {
+        record_clone_finished(db, dest_key, *pid, result.is_ok());
     }
     drop(claim);
     result
 }
 
-fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str>) -> Result<()> {
+fn clone_transaction_paths_match(
+    parent: &thegn_core::fsperm::RootedDir,
+    parent_path: &std::path::Path,
+    staging_name: &str,
+    staging: &thegn_core::fsperm::RootedDir,
+) -> std::io::Result<bool> {
+    Ok(parent.same_dir_as(parent_path)? && parent.child_is_same_dir(staging_name, staging)?)
+}
+
+fn validate_staged_clone(
+    staging: &std::path::Path,
+    expected_origin: Option<&str>,
+) -> Result<Option<String>> {
     let head = std::fs::symlink_metadata(staging.join(".git/HEAD"))
         .with_context(|| format!("staged clone has no .git/HEAD: {}", staging.display()))?;
     anyhow::ensure!(
-        head.file_type().is_file(),
+        head.file_type().is_file()
+            && candidate_git_storage_is_contained(staging)
+            && git_top_level_is_candidate(staging),
         "staged clone .git/HEAD is not a regular file: {}",
         staging.display()
     );
@@ -849,29 +1079,39 @@ fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str
         "staged clone has missing or invalid reachable objects: {}",
         staging.display()
     );
-    if let Some(expected) = expected_origin {
+    let remote_name = if let Some(expected) = expected_origin {
         let remote_name = configured_clone_remote_name(staging)?;
         anyhow::ensure!(
             configured_origin(staging, &remote_name)?.as_deref() == Some(expected),
             "staged clone origin does not match the requested origin: {}",
             staging.display()
         );
-    }
-    Ok(())
+        Some(remote_name)
+    } else {
+        None
+    };
+    Ok(remote_name)
 }
 
 fn promote_staged_clone(
     pin: &thegn_core::fsperm::RootedDir,
     staging_name: &str,
     dest_name: &str,
+    staging_handle: &thegn_core::fsperm::RootedDir,
 ) -> Result<()> {
     let staging = pin.path().join(staging_name);
     let dest = pin.path().join(dest_name);
     let result = (|| {
         anyhow::ensure!(
-            pin.same_dir_as(pin.path())?,
-            "workspace parent {} was replaced while cloning; not promoted",
-            pin.path().display()
+            clone_transaction_paths_match(pin, pin.path(), staging_name, staging_handle)?,
+            "workspace parent or staging directory changed while cloning; not promoted"
+        );
+        staging_handle
+            .set_mode(0o755)
+            .with_context(|| format!("restore workspace directory mode {}", staging.display()))?;
+        anyhow::ensure!(
+            pin.child_is_same_dir(staging_name, staging_handle)?,
+            "staging directory changed before promotion"
         );
         match std::fs::symlink_metadata(&dest) {
             Ok(_) => anyhow::bail!(
@@ -884,10 +1124,11 @@ fn promote_staged_clone(
                     .with_context(|| format!("inspect workspace destination {}", dest.display()));
             }
         }
-        thegn_core::fsperm::restore_normal_directory_mode(&staging)
-            .with_context(|| format!("restore workspace directory mode {}", staging.display()))?;
         match pin.rename_child_noreplace(staging_name, dest_name) {
-            Ok(()) => Ok(()),
+            Ok(()) => anyhow::ensure!(
+                pin.child_is_same_dir(dest_name, staging_handle)?,
+                "promoted workspace is not the validated staging directory"
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::bail!(
                     "workspace destination appeared while cloning: {}; not replaced",
@@ -899,26 +1140,6 @@ fn promote_staged_clone(
             }
         }
     })();
-    if result.is_err() {
-        match pin.same_dir_as(pin.path()) {
-            Ok(true) => remove_partial_clone_dest(&staging, false),
-            Ok(false) => {
-                remove_staging_through_pin(pin, staging_name);
-                tracing::debug!(
-                    path = %staging.display(),
-                    "workspace clone parent was replaced; staging removed through held parent"
-                );
-            }
-            Err(error) => {
-                remove_staging_through_pin(pin, staging_name);
-                tracing::warn!(
-                    path = %staging.display(),
-                    %error,
-                    "could not verify workspace clone parent; staging removed through held parent"
-                );
-            }
-        }
-    }
     result
 }
 
@@ -936,137 +1157,47 @@ fn remove_staging_through_pin(pin: &thegn_core::fsperm::RootedDir, staging_name:
     }
 }
 
-/// Reclaim exact-name staging directories from dead clone processes, but only
-/// when they are real directories owned by the current user. A live or reused
-/// pid is kept because deleting another active clone is unsafe.
+/// Staging is retained until recovery can prove that the exact Git process
+/// group is gone. A host PID or a name-shaped directory is not that proof.
 fn reclaim_stale_clone_staging(
-    parent: &std::path::Path,
-    name: &str,
-    own_pid: u32,
-    pid_alive: impl Fn(i64) -> bool,
+    _parent: &std::path::Path,
+    _name: &str,
+    _own_pid: u32,
+    _pid_alive: impl Fn(i64) -> bool,
 ) -> usize {
-    reclaim_clone_staging(parent, Some(name), own_pid, pid_alive)
+    0
 }
 
-/// Reclaim dead-pid clone staging directories for every workspace name.
+/// Startup cannot infer clone ownership from a staging-looking name.
 pub(crate) fn sweep_stale_clone_staging(
-    workspaces_dir: &std::path::Path,
-    own_pid: u32,
-    pid_alive: impl Fn(i64) -> bool,
+    _workspaces_dir: &std::path::Path,
+    _own_pid: u32,
+    _pid_alive: impl Fn(i64) -> bool,
 ) -> usize {
-    reclaim_clone_staging(workspaces_dir, None, own_pid, pid_alive)
-}
-
-fn reclaim_clone_staging(
-    parent: &std::path::Path,
-    name: Option<&str>,
-    own_pid: u32,
-    pid_alive: impl Fn(i64) -> bool,
-) -> usize {
-    let entries = match std::fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(error) => {
-            tracing::debug!(%error, path = %parent.display(), "reclaim stale workspace clone staging");
-            return 0;
-        }
-    };
-    let mut removed = 0;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::debug!(%error, path = %parent.display(), "reclaim stale workspace clone staging");
-                continue;
-            }
-        };
-        let file_name = entry.file_name();
-        let Some(file_name) = file_name.to_str() else {
-            continue;
-        };
-        let Some(pid) = stale_staging_pid(file_name, name) else {
-            continue;
-        };
-        if pid == own_pid || pid_alive(i64::from(pid)) {
-            continue;
-        }
-        let path = entry.path();
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                tracing::debug!(%error, path = %path.display(), "reclaim stale workspace clone staging");
-                continue;
-            }
-        };
-        let file_type = metadata.file_type();
-        if !file_type.is_dir()
-            || file_type.is_symlink()
-            || !thegn_core::fsperm::owned_by_current_user(&metadata)
-        {
-            continue;
-        }
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => removed += 1,
-            Err(error) => {
-                tracing::debug!(%error, path = %path.display(), "reclaim stale workspace clone staging");
-            }
-        }
-    }
-    removed
-}
-
-fn stale_staging_pid(file_name: &str, name: Option<&str>) -> Option<u32> {
-    let remainder = if let Some(name) = name {
-        file_name.strip_prefix(&format!(".{name}.clone-"))?
-    } else {
-        let marker = file_name.rfind(".clone-")?;
-        if !file_name.starts_with('.') || marker <= 1 {
-            return None;
-        }
-        &file_name[marker + ".clone-".len()..]
-    };
-    let (generation, pid) = remainder.rsplit_once('-')?;
-    if generation.is_empty()
-        || pid.is_empty()
-        || !generation.bytes().all(|byte| byte.is_ascii_digit())
-        || !pid.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    if generation.parse::<u64>().is_err() {
-        return None;
-    }
-    pid.parse::<u32>().ok()
+    0
 }
 
 const CLONE_CLAIM_SUFFIX: &str = ".clone-claim";
 const CLONE_CLAIM_READ_LIMIT: u64 = 64;
-static CLONE_CLAIM_RECLAIM_SEQUENCE: std::sync::atomic::AtomicU64 =
+static CLONE_CLAIM_WRITE_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 struct CloneClaim {
-    // This path is resolved through the parent name. If that directory is replaced while a clone
-    // runs, Drop may leave the old parent's claim behind; a later clone reclaims its dead token.
+    pin: thegn_core::fsperm::RootedDir,
+    name: String,
     path: std::path::PathBuf,
     token: String,
 }
 
 impl Drop for CloneClaim {
     fn drop(&mut self) {
-        use std::io::Read as _;
-
-        let contents =
-            thegn_core::fsperm::open_regular_file_nofollow(&self.path).and_then(|file| {
-                let mut contents = Vec::new();
-                file.take(CLONE_CLAIM_READ_LIMIT)
-                    .read_to_end(&mut contents)
-                    .map(|_| contents)
-            });
+        let contents = self.pin.read_regular(&self.name, CLONE_CLAIM_READ_LIMIT);
         match contents {
-            Ok(contents)
+            Ok(Some(contents))
                 if contents.len() < CLONE_CLAIM_READ_LIMIT as usize
                     && String::from_utf8_lossy(&contents).trim() == self.token.as_str() =>
             {
-                if let Err(error) = std::fs::remove_file(&self.path) {
+                if let Err(error) = self.pin.remove_file(&self.name) {
                     tracing::debug!(%error, path = %self.path.display(), "release workspace clone claim");
                 }
             }
@@ -1078,6 +1209,59 @@ impl Drop for CloneClaim {
     }
 }
 
+fn claim_clone_destination_through_pin(
+    parent: &thegn_core::fsperm::RootedDir,
+    name: &str,
+    generation: u64,
+    own_pid: u32,
+    pid_alive: impl Fn(i64) -> bool,
+) -> Result<CloneClaim> {
+    let claim_name = format!(".{name}{CLONE_CLAIM_SUFFIX}");
+    let path = parent.path().join(&claim_name);
+    let token = format!("{own_pid} {generation}");
+    match create_clone_claim_atomically(parent, &claim_name, &token, generation) {
+        Ok(()) => Ok(CloneClaim {
+            pin: parent.try_clone()?,
+            name: claim_name,
+            path,
+            token,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = parent
+                .metadata_nofollow(&claim_name)
+                .with_context(|| format!("inspect workspace clone claim {}", path.display()))?
+                .context("workspace clone claim disappeared while being inspected")?;
+            if metadata.file_type().is_symlink()
+                || !metadata.file_type().is_file()
+                || !thegn_core::fsperm::owned_by_current_user(&metadata)
+            {
+                anyhow::bail!(
+                    "workspace clone claim {} is not a regular file you own; inspect it before retrying",
+                    path.display()
+                );
+            }
+            let holder = read_clone_claim(parent, &claim_name).with_context(|| {
+                format!("workspace clone claim {} is unreadable or malformed; inspect it before retrying", path.display())
+            })?;
+            if holder.0 == own_pid || pid_alive(i64::from(holder.0)) {
+                anyhow::bail!(
+                    "another thegn clone (pid {}) is already cloning into {}; wait for it to finish",
+                    holder.0,
+                    parent.path().join(name).display()
+                );
+            }
+            anyhow::bail!(
+                "workspace clone claim {} belongs to a stopped host; exact clone process-group exit is unconfirmed, so inspect it before retrying",
+                path.display()
+            );
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("create workspace clone claim {}", path.display()))
+        }
+    }
+}
+
+#[cfg(test)]
 fn claim_clone_destination(
     parent: &std::path::Path,
     name: &str,
@@ -1085,138 +1269,53 @@ fn claim_clone_destination(
     own_pid: u32,
     pid_alive: impl Fn(i64) -> bool,
 ) -> Result<CloneClaim> {
-    let path = parent.join(format!(".{name}{CLONE_CLAIM_SUFFIX}"));
-    let token = format!("{own_pid} {generation}");
-    let mut reclaimed = false;
-    for _ in 0..2 {
-        match thegn_core::fsperm::create_owner_only_exclusive(&path) {
-            Ok(mut file) => {
-                use std::io::Write as _;
-                let result = file
-                    .write_all(format!("{token}\n").as_bytes())
-                    .and_then(|()| file.sync_all());
-                if let Err(error) = result {
-                    if let Err(remove_error) = std::fs::remove_file(&path) {
-                        tracing::debug!(%remove_error, path = %path.display(), "remove incomplete workspace clone claim");
-                    }
-                    return Err(error).with_context(|| {
-                        format!("write workspace clone claim {}", path.display())
-                    });
-                }
-                return Ok(CloneClaim { path, token });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if reclaimed {
-                    anyhow::bail!(
-                        "workspace clone claim {} was taken by another clone; retry",
-                        path.display()
-                    );
-                }
-                let metadata = std::fs::symlink_metadata(&path)
-                    .with_context(|| format!("inspect workspace clone claim {}", path.display()))?;
-                if metadata.file_type().is_symlink()
-                    || !metadata.file_type().is_file()
-                    || !thegn_core::fsperm::owned_by_current_user(&metadata)
-                {
-                    anyhow::bail!(
-                        "workspace clone claim {} is not a regular file you own; remove it if no clone is running",
-                        path.display()
-                    );
-                }
-                let holder = read_clone_claim(&path).with_context(|| {
-                    format!(
-                        "workspace clone claim {} is unreadable or malformed; remove it if no clone is running",
-                        path.display()
-                    )
-                })?;
-                if holder.0 == own_pid || pid_alive(i64::from(holder.0)) {
-                    anyhow::bail!(
-                        "another thegn clone (pid {}) is already cloning into {}; wait for it to finish",
-                        holder.0,
-                        parent.join(name).display()
-                    );
-                }
-                if !reclaim_dead_clone_claim(&path, holder)? {
-                    anyhow::bail!(
-                        "workspace clone claim {} changed while it was being reclaimed; retry",
-                        path.display()
-                    );
-                }
-                reclaimed = true;
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("create workspace clone claim {}", path.display()));
-            }
-        }
-    }
-    anyhow::bail!(
-        "workspace clone claim {} was taken by another clone; retry",
-        path.display()
-    )
+    let pin = thegn_core::fsperm::open_rooted_dir(parent)?;
+    claim_clone_destination_through_pin(&pin, name, generation, own_pid, pid_alive)
 }
 
-fn reclaim_dead_clone_claim(path: &std::path::Path, expected: (u32, u64)) -> Result<bool> {
-    let sequence = CLONE_CLAIM_RECLAIM_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let parent = path
-        .parent()
-        .context("clone claim has no parent directory")?;
-    let file_name = path
-        .file_name()
-        .context("clone claim has no file name")?
-        .to_string_lossy();
-    let aside = parent.join(format!(
-        ".{file_name}.reclaim-{}-{}-{timestamp}-{sequence}",
+fn create_clone_claim_atomically(
+    parent: &thegn_core::fsperm::RootedDir,
+    claim_name: &str,
+    token: &str,
+    generation: u64,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let sequence = CLONE_CLAIM_WRITE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_name = format!(
+        ".{claim_name}.write-{}-{generation}-{sequence}-{}",
         std::process::id(),
-        expected.1
-    ));
-    match std::fs::rename(path, &aside) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("move dead workspace clone claim {} aside", path.display())
-            });
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let mut file = parent.create_owner_only_exclusive(&temp_name)?;
+    let result = file
+        .write_all(format!("{token}\n").as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(error) = result {
+        if let Err(remove_error) = parent.remove_file(&temp_name) {
+            tracing::debug!(%remove_error, staging = temp_name, "remove incomplete workspace claim temp file");
         }
+        return Err(error);
     }
-
-    if read_clone_claim(&aside).is_ok_and(|holder| holder == expected) {
-        std::fs::remove_file(&aside).with_context(|| {
-            format!("remove reclaimed workspace clone claim {}", aside.display())
-        })?;
-        return Ok(true);
+    let result = parent.rename_child_noreplace(&temp_name, claim_name);
+    if result.is_err()
+        && let Err(error) = parent.remove_file(&temp_name)
+    {
+        tracing::debug!(%error, staging = temp_name, "remove workspace claim temp file");
     }
-
-    // Restore without replacing a claim another process may have created at the original path.
-    // If that path is occupied, retain the aside file rather than deleting a possibly-live token.
-    std::fs::hard_link(&aside, path).with_context(|| {
-        format!(
-            "restore changed workspace clone claim {} from {}",
-            path.display(),
-            aside.display()
-        )
-    })?;
-    std::fs::remove_file(&aside)
-        .with_context(|| format!("remove restored workspace clone claim {}", aside.display()))?;
-    Ok(false)
+    result
 }
 
-fn read_clone_claim(path: &std::path::Path) -> Result<(u32, u64)> {
-    use std::io::Read as _;
-
-    let mut contents = Vec::new();
-    let file = thegn_core::fsperm::open_regular_file_nofollow(path)?;
-    let metadata = file.metadata()?;
+fn read_clone_claim(parent: &thegn_core::fsperm::RootedDir, name: &str) -> Result<(u32, u64)> {
+    let (contents, metadata) = parent
+        .read_regular_entry(name, CLONE_CLAIM_READ_LIMIT)?
+        .context("clone claim is missing")?;
     anyhow::ensure!(
         thegn_core::fsperm::owned_by_current_user(&metadata),
         "clone claim is not owned by the current user"
     );
-    file.take(CLONE_CLAIM_READ_LIMIT)
-        .read_to_end(&mut contents)?;
     anyhow::ensure!(
         contents.len() < CLONE_CLAIM_READ_LIMIT as usize,
         "clone claim exceeds the read limit"
@@ -1393,12 +1492,12 @@ pub(crate) fn plan_new_workspace_input(
         };
         let dest = workspace_clone_dest(input, cfg).expect("validated URL has a clone destination");
         if dest.exists() {
-            if existing_origin_matches(&dest, &parsed.canonical_origin) {
+            if verified_existing_origin_matches(&dest, &parsed.canonical_origin) {
                 return SubmitPlan::Local(input.to_string());
             }
             if has_expected_origin_without_head(&dest, &parsed.canonical_origin) {
                 return SubmitPlan::Invalid(format!(
-                    "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
+                    "workspace destination has no verifiable clone completion record: {}; choose it explicitly as a local path or remove it and retry",
                     dest.display()
                 ));
             }
@@ -1412,12 +1511,12 @@ pub(crate) fn plan_new_workspace_input(
             .unwrap_or_else(|| std::path::Path::new("."))
             .join(&parsed.label);
         if legacy.exists() {
-            if existing_origin_matches(&legacy, &parsed.canonical_origin) {
+            if verified_existing_origin_matches(&legacy, &parsed.canonical_origin) {
                 return SubmitPlan::Local(input.to_string());
             }
             if has_expected_origin_without_head(&legacy, &parsed.canonical_origin) {
                 return SubmitPlan::Invalid(format!(
-                    "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
+                    "workspace destination has no verifiable clone completion record: {}; choose it explicitly as a local path or remove it and retry",
                     legacy.display()
                 ));
             }
@@ -1619,6 +1718,24 @@ fn reconcile_clone_provenance(
     own_pid: u32,
     pid_alive: impl Fn(i64) -> bool,
 ) -> usize {
+    if let Ok(rows) = db.recent_clone_provenance(50) {
+        for row in rows {
+            if row.state == thegn_core::db_clone_provenance::CloneProvenanceState::Cloning
+                && let Some(pid) = row.clone_pid
+                && verified_existing_origin_matches(
+                    std::path::Path::new(&row.dest),
+                    &row.canonical_origin,
+                )
+                && let Err(error) = db.finish_clone_provenance(
+                    &row.dest,
+                    pid,
+                    thegn_core::db_clone_provenance::CloneProvenanceState::Complete,
+                )
+            {
+                tracing::warn!(%error, dest = row.dest, "could not recover promoted workspace clone provenance");
+            }
+        }
+    }
     match db.abandon_dead_clone_provenance(own_pid, &|pid| pid_alive(i64::from(pid))) {
         Ok(reconciled) => reconciled,
         Err(error) => {
@@ -1659,15 +1776,8 @@ fn run_clone_job(job: CloneJob) {
     let reader_tx = progress_tx.clone();
     let reader_waker = progress_waker.clone();
     let result = parse_workspace_url(&url).and_then(|parsed| {
-        let pid = std::process::id();
-        let provenance = provenance_dest_key(&dest).zip(open_provenance_db());
-        let owns_row = provenance.as_ref().is_some_and(|(key, db)| {
-            record_clone_started(db, &parsed, key, pid, &|owner| {
-                crate::platform::pid_alive(i64::from(owner))
-            })
-        });
         let cancel = CloneCancelRegistration::register(generation);
-        let cloned = clone_workspace_repo_with_deadline(
+        clone_workspace_repo_with_deadline(
             &url,
             &dest,
             generation,
@@ -1694,11 +1804,7 @@ fn run_clone_job(job: CloneJob) {
                     wake_clone_loop_best_effort(&reader_waker);
                 }
             },
-        );
-        if owns_row && let Some((key, db)) = &provenance {
-            record_clone_finished(db, key, pid, cloned.is_ok());
-        }
-        cloned
+        )
     });
     let pending = throttle
         .lock()
@@ -1752,7 +1858,9 @@ pub(crate) fn resolve_workspace_input(
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join(&parsed.label);
-        let dest = if !dest.exists() && existing_origin_matches(&legacy, &parsed.canonical_origin) {
+        let dest = if !dest.exists()
+            && verified_existing_origin_matches(&legacy, &parsed.canonical_origin)
+        {
             legacy
         } else {
             dest
@@ -2669,6 +2777,33 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
+    fn clone_staging_cleanup_requires_a_confirmed_reap_and_empty_group() {
+        use thegn_proc::{End, GroupState, Leader};
+        let Some(status) = probe_status("exit 0") else {
+            return;
+        };
+        assert!(clone_group_is_confirmed_reaped(&probe_run(
+            End::LeaderExited,
+            GroupState::Drained,
+            Leader::Reaped(status)
+        )));
+
+        let Some(status) = probe_status("exit 0") else {
+            return;
+        };
+        assert!(!clone_group_is_confirmed_reaped(&probe_run(
+            End::LeaderExited,
+            GroupState::Survivors,
+            Leader::Reaped(status)
+        )));
+        assert!(!clone_group_is_confirmed_reaped(&probe_run(
+            End::Supervise(std::io::Error::other("group status unknown")),
+            GroupState::Unknown,
+            Leader::ReapFailed(std::io::Error::other("reap unconfirmed"))
+        )));
+    }
+
+    #[test]
     fn clone_cancel_registration_is_raised_by_a_generation_bump() {
         let _guard = CLONE_GENERATION_TEST_LOCK.lock().unwrap();
         let current = CLONE_GENERATION.load(Ordering::SeqCst);
@@ -2953,6 +3088,8 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             "https://github.com/acme/repo.".to_owned(),
             "https://github.com/acme/.git".to_owned(),
             "https://github.com/acme/repo.git#frag".to_owned(),
+            "git@github.com:acme/repo?token=secret".to_owned(),
+            "git@github.com:acme/repo#frag".to_owned(),
             "ftp://host/acme/repo.git".to_owned(),
             "git@:acme/repo.git".to_owned(),
             "git@host@evil:acme/repo.git".to_owned(),
@@ -2992,7 +3129,6 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let accepted = vec![
             "https://github.com/acme/repo.git".to_owned(),
             "git@github.com:acme/repo.git".to_owned(),
-            "ssh://deploy@host.example/acme/repo.git".to_owned(),
             "git://example.org/a/b/c/repo".to_owned(),
             format!("https://github.com/acme/{}", "a".repeat(128)),
         ];
@@ -3042,18 +3178,53 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
                 "destination name escaped the workspace root: {}",
                 destination.display()
             );
-            if input == "ssh://deploy@host.example/acme/repo.git" {
-                assert!(parsed.clone_url.contains("deploy@"));
-                assert!(!parsed.canonical_origin.contains("deploy"));
-                assert!(!parsed.label.contains("deploy"));
-                assert!(!parsed.destination_name.contains("deploy"));
-            }
+        }
+
+        assert!(parse_workspace_url("ssh://deploy@host.example/acme/repo.git").is_err());
+        let scp = parse_workspace_url("git@github.com:acme/repo.git").unwrap();
+        let ssh = parse_workspace_url("ssh://github.com/acme/repo.git").unwrap();
+        assert_ne!(scp.canonical_origin, ssh.canonical_origin);
+        assert_ne!(scp.destination_name, ssh.destination_name);
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: temp.path().to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        let scp_dest = workspace_clone_dest("git@github.com:acme/repo.git", &cfg).unwrap();
+        let ssh_dest = workspace_clone_dest("ssh://github.com/acme/repo.git", &cfg).unwrap();
+        assert_ne!(scp_dest, ssh_dest);
+        let scp_repo = committed_fixture_repo(temp.path());
+        assert!(
+            fixture_git(
+                &scp_repo,
+                &["remote", "add", "origin", "git@github.com:acme/repo.git"]
+            )
+            .status
+            .success()
+        );
+        write_clone_completion_marker(&scp_repo, &scp.canonical_origin, 1, "origin").unwrap();
+        std::fs::rename(&scp_repo, &scp_dest).unwrap();
+        assert!(matches!(
+            plan_new_workspace_input("ssh://github.com/acme/repo.git", &cfg),
+            SubmitPlan::Clone { .. }
+        ));
+        for input in [
+            "git@github.com:acme/repo?token=secret",
+            "git@github.com:acme/repo#secret",
+        ] {
+            assert!(parse_workspace_url(input).is_err());
+            assert_eq!(workspace_repo_display(input), "repository");
+            let message =
+                match plan_new_workspace_input(input, &thegn_core::config::Config::default()) {
+                    SubmitPlan::Invalid(message) => message,
+                    other => panic!("unsafe SCP URL was not rejected: {other:?}"),
+                };
+            assert!(!message.contains("secret"));
         }
 
         let canonical = parse_workspace_url("https://github.com/acme/repo.git").unwrap();
         for alias in [
             "https://GitHub.com/acme/repo.git/",
-            "https://github.com/acme/repo",
             "https://github.com:443/acme/repo.git",
         ] {
             let parsed_alias = parse_workspace_url(alias).unwrap();
@@ -3062,6 +3233,11 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
                 "spelling alias changed the destination: {alias}"
             );
         }
+        let suffix_variant = parse_workspace_url("https://github.com/acme/repo").unwrap();
+        assert_ne!(
+            suffix_variant.destination_name, canonical.destination_name,
+            "a .git suffix is not proof that two repository paths are aliases"
+        );
     }
 
     #[test]
@@ -3080,6 +3256,18 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
                 .status
                 .success()
         );
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Invalid(_)
+        ));
+        assert!(resolve_workspace_input(url, &cfg).is_err());
+        write_clone_completion_marker(
+            &dest,
+            &parse_workspace_url(url).unwrap().canonical_origin,
+            3,
+            "origin",
+        )
+        .unwrap();
         assert!(matches!(
             plan_new_workspace_input(url, &cfg),
             SubmitPlan::Local(ref path) if path == url
@@ -3107,9 +3295,64 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         );
         assert!(matches!(
             plan_new_workspace_input(url, &cfg),
-            SubmitPlan::Local(ref path) if path == url
+            SubmitPlan::Invalid(_)
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn custom_clone_remote_name_is_used_for_url_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.workspaces_dir = temp.path().to_string_lossy().into_owned();
+        let url = "https://github.com/acme/custom-remote.git";
+        let dest = workspace_clone_dest(url, &cfg).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(fixture_git(&dest, &["init", "-q"]).status.success());
+        assert!(
+            fixture_git(&dest, &["config", "user.name", "Test User"])
+                .status
+                .success()
+        );
+        assert!(
+            fixture_git(&dest, &["config", "user.email", "test@example.invalid"])
+                .status
+                .success()
+        );
+        std::fs::write(dest.join("tracked"), b"tracked\n").unwrap();
+        assert!(fixture_git(&dest, &["add", "tracked"]).status.success());
+        assert!(
+            fixture_git(
+                &dest,
+                &["-c", "commit.gpgsign=false", "commit", "-m", "fixture"]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            fixture_git(&dest, &["config", "clone.defaultRemoteName", "upstream"])
+                .status
+                .success()
+        );
+        assert!(
+            fixture_git(&dest, &["remote", "add", "upstream", url])
+                .status
+                .success()
+        );
+        write_clone_completion_marker(
+            &dest,
+            &parse_workspace_url(url).unwrap().canonical_origin,
+            9,
+            "upstream",
+        )
+        .unwrap();
+
+        assert_eq!(configured_clone_remote_name(&dest).unwrap(), "upstream");
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Local(_)
+        ));
+        assert!(resolve_workspace_input(url, &cfg).is_ok());
     }
 
     #[test]
@@ -3181,6 +3424,84 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         std::fs::remove_dir_all(&outside).unwrap();
     }
 
+    #[test]
+    fn existing_url_destination_with_redirected_git_metadata_is_not_reused() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let temp = tempfile::tempdir().unwrap();
+            let cfg = thegn_core::config::Config {
+                workspaces_dir: temp.path().to_string_lossy().into_owned(),
+                ..thegn_core::config::Config::default()
+            };
+            let url = "https://github.com/acme/redirected.git";
+            let dest = workspace_clone_dest(url, &cfg).unwrap();
+            let outside = temp.path().join("outside.git");
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            assert!(
+                fixture_git(&outside, &["init", "--bare", "-q"])
+                    .status
+                    .success()
+            );
+            symlink(&outside, dest.join(".git")).unwrap();
+
+            assert!(matches!(
+                plan_new_workspace_input(url, &cfg),
+                SubmitPlan::Invalid(_)
+            ));
+            assert!(resolve_workspace_input(url, &cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn existing_url_destination_with_external_object_alternates_is_not_reused() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: temp.path().to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        let url = "https://github.com/acme/alternate.git";
+        let dest = workspace_clone_dest(url, &cfg).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(fixture_git(&dest, &["init", "-q"]).status.success());
+        assert!(
+            fixture_git(&dest, &["config", "user.name", "Test User"])
+                .status
+                .success()
+        );
+        assert!(
+            fixture_git(&dest, &["config", "user.email", "test@example.invalid"])
+                .status
+                .success()
+        );
+        std::fs::write(dest.join("tracked"), b"tracked\n").unwrap();
+        assert!(fixture_git(&dest, &["add", "tracked"]).status.success());
+        assert!(
+            fixture_git(
+                &dest,
+                &["-c", "commit.gpgsign=false", "commit", "-m", "fixture"]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            fixture_git(&dest, &["remote", "add", "origin", url])
+                .status
+                .success()
+        );
+        let external = temp.path().join("external-objects");
+        std::fs::create_dir(&external).unwrap();
+        let alternates = dest.join(".git/objects/info/alternates");
+        std::fs::write(alternates, external.to_string_lossy().as_bytes()).unwrap();
+
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Invalid(_)
+        ));
+        assert!(resolve_workspace_input(url, &cfg).is_err());
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "run git commands in isolated temporary fixture repositories"
@@ -3232,7 +3553,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
-    fn stale_staging_from_a_dead_pid_is_reclaimed() {
+    fn stale_staging_is_retained_without_exact_process_group_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let stale = temp.path().join(".ws.clone-7-4242");
         std::fs::create_dir(&stale).unwrap();
@@ -3240,9 +3561,9 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
 
         assert_eq!(
             reclaim_stale_clone_staging(temp.path(), "ws", 1, |_| false),
-            1
+            0
         );
-        assert!(!stale.exists());
+        assert!(stale.join("partial").is_file());
     }
 
     #[test]
@@ -3297,7 +3618,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
-    fn startup_sweep_reclaims_dead_staging_for_every_workspace_name() {
+    fn startup_sweep_preserves_name_matching_directories_without_generation_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let stale = [".a.clone-7-4242", ".b-c.clone-8-4243", ".d.e.clone-9-4244"];
         for name in stale {
@@ -3306,14 +3627,11 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             std::fs::write(path.join("partial"), b"interrupted clone").unwrap();
         }
 
-        assert_eq!(
-            sweep_stale_clone_staging(temp.path(), 1, |_| false),
-            stale.len()
-        );
+        assert_eq!(sweep_stale_clone_staging(temp.path(), 1, |_| false), 0);
         for name in stale {
             assert!(
-                !temp.path().join(name).exists(),
-                "{name} should be reclaimed"
+                temp.path().join(name).join("partial").is_file(),
+                "{name} must not be deleted from its name alone"
             );
         }
     }
@@ -3392,7 +3710,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
-    fn stale_staging_is_reclaimed_before_a_new_clone() {
+    fn stale_staging_is_not_reclaimed_before_a_new_clone() {
         let temp = tempfile::tempdir().unwrap();
         let source = committed_fixture_repo(temp.path());
         let source_url = source.to_string_lossy().into_owned();
@@ -3416,7 +3734,17 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         .unwrap();
 
         assert!(dest.join("tracked.txt").is_file());
-        assert_no_clone_staging(temp.path());
+        assert!(stale.join("partial").is_file());
+        let staging_leftovers = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".clone-"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            staging_leftovers,
+            vec![stale.file_name().unwrap().to_os_string()]
+        );
     }
 
     #[test]
@@ -3478,12 +3806,64 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("from-stage"), b"staged").unwrap();
         std::fs::create_dir(&dest).unwrap();
-        std::fs::write(dest.join("keep"), b"existing").unwrap();
         let pin = thegn_core::fsperm::open_rooted_dir(temp.path()).unwrap();
-        let result = promote_staged_clone(&pin, "staging", "dest");
+        let staging_handle = pin.open_child_dir("staging").unwrap().unwrap();
+        let result = promote_staged_clone(&pin, "staging", "dest", &staging_handle);
         assert!(result.is_err());
-        assert_eq!(std::fs::read(dest.join("keep")).unwrap(), b"existing");
-        assert!(!staging.exists());
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        assert!(staging.join("from-stage").is_file());
+    }
+
+    #[test]
+    fn parent_swap_before_git_start_fails_the_pinned_transaction_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent_path = temp.path().join("parent");
+        let moved = temp.path().join("moved");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&parent_path).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(parent_path.join(".workspace.clone-1-7")).unwrap();
+        let parent = thegn_core::fsperm::open_rooted_dir(&parent_path).unwrap();
+        let staging = parent
+            .open_child_dir(".workspace.clone-1-7")
+            .unwrap()
+            .unwrap();
+
+        std::fs::rename(&parent_path, &moved).unwrap();
+        if let Err(error) = crate::platform::symlink_file_for_test(&outside, &parent_path) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) {
+                return;
+            }
+            panic!("create swapped workspace parent: {error}");
+        }
+
+        assert!(
+            !clone_transaction_paths_match(&parent, &parent_path, ".workspace.clone-1-7", &staging)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn staging_swap_after_validation_fails_the_pinned_transaction_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = thegn_core::fsperm::open_rooted_dir(temp.path()).unwrap();
+        let stage_name = ".workspace.clone-2-7";
+        std::fs::create_dir(temp.path().join(stage_name)).unwrap();
+        let validated = parent.open_child_dir(stage_name).unwrap().unwrap();
+        std::fs::rename(
+            temp.path().join(stage_name),
+            temp.path().join("validated-moved"),
+        )
+        .unwrap();
+        std::fs::create_dir(temp.path().join(stage_name)).unwrap();
+
+        assert!(
+            !clone_transaction_paths_match(&parent, temp.path(), stage_name, &validated).unwrap()
+        );
     }
 
     #[test]
@@ -3541,13 +3921,14 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             panic!("create swapped workspace parent symlink: {error}");
         }
 
-        let result = promote_staged_clone(&pin, ".x.clone-1-1", "x");
+        let staging_handle = pin.open_child_dir(".x.clone-1-1").unwrap().unwrap();
+        let result = promote_staged_clone(&pin, ".x.clone-1-1", "x", &staging_handle);
         assert!(matches!(
             result,
-            Err(error) if error.to_string().contains("replaced while cloning")
+            Err(error) if error.to_string().contains("parent or staging directory changed")
         ));
         assert!(!elsewhere.join("x").exists());
-        assert!(!moved.join(".x.clone-1-1").exists());
+        assert!(moved.join(".x.clone-1-1").is_dir());
         assert_eq!(
             std::fs::read(elsewhere.join(".x.clone-1-1/marker")).unwrap(),
             b"other"
@@ -3657,7 +4038,9 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         )
         .unwrap();
         match plan_new_workspace_input(url, &cfg) {
-            SubmitPlan::Invalid(message) => assert!(message.contains("incomplete clone")),
+            SubmitPlan::Invalid(message) => {
+                assert!(message.contains("no verifiable clone completion record"))
+            }
             other => panic!("expected incomplete clone refusal, got {other:?}"),
         }
         std::fs::remove_dir_all(&dest).unwrap();
@@ -3669,7 +4052,9 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         )
         .unwrap();
         match plan_new_workspace_input(url, &cfg) {
-            SubmitPlan::Invalid(message) => assert!(message.contains("incomplete clone")),
+            SubmitPlan::Invalid(message) => {
+                assert!(message.contains("no verifiable clone completion record"))
+            }
             other => panic!("expected incomplete legacy clone refusal, got {other:?}"),
         }
     }
@@ -3832,28 +4217,45 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
-    fn clone_claim_reclaims_a_dead_holder_and_releases_on_drop() {
+    fn clone_claim_does_not_reclaim_a_dead_host_without_group_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(".ws.clone-claim");
         std::fs::write(&path, "4242 7\n").unwrap();
 
-        let claim = claim_clone_destination(temp.path(), "ws", 9, 1, |_| false).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "1 9");
-        drop(claim);
-        assert!(!path.exists());
+        let result = claim_clone_destination(temp.path(), "ws", 9, 1, |_| false);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242 7\n");
     }
 
     #[test]
-    fn clone_claim_reclaim_preserves_a_replacement_token() {
+    fn competing_dead_claim_retries_cannot_move_a_replacement_token() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(".ws.clone-claim");
-        // Models a fresh holder replacing the dead token after the first contender read it but
-        // before that contender renames the path aside. Reclaim must verify the moved token.
         std::fs::write(&path, "5151 8\n").unwrap();
 
-        assert!(!reclaim_dead_clone_claim(&path, (4242, 7)).unwrap());
+        assert!(claim_clone_destination(temp.path(), "ws", 9, 1, |_| false).is_err());
+        assert!(claim_clone_destination(temp.path(), "ws", 10, 2, |_| false).is_err());
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "5151 8\n");
+        let entries = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from(".ws.clone-claim")]);
+    }
+
+    #[test]
+    fn clone_claim_is_published_only_after_its_complete_token_is_synced() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".ws.clone-claim");
+
+        let pin = thegn_core::fsperm::open_rooted_dir(temp.path()).unwrap();
+        create_clone_claim_atomically(&pin, ".ws.clone-claim", "4242 7", 7).unwrap();
+
+        assert_eq!(
+            read_clone_claim(&pin, ".ws.clone-claim").unwrap(),
+            (4242, 7)
+        );
         let entries = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -3960,13 +4362,13 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             row.state,
             thegn_core::db_clone_provenance::CloneProvenanceState::Cloning
         );
-        assert_eq!(row.canonical_origin, "https://example.com/o/r");
+        assert_eq!(row.canonical_origin, "https://example.com/o/r.git");
         assert_eq!(row.label, "r");
         assert_eq!(row.clone_pid, Some(4242));
         assert_eq!(row.thegn_version, env!("CARGO_PKG_VERSION"));
 
         let ssh_db = thegn_core::db::Db::open_memory().unwrap();
-        let ssh = parse_workspace_url("ssh://git@example.com/o/r.git").unwrap();
+        let ssh = parse_workspace_url("ssh://example.com/o/r.git").unwrap();
         assert!(record_clone_started(
             &ssh_db,
             &ssh,
@@ -3975,7 +4377,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             &|_| false
         ));
         let ssh_row = ssh_db.clone_provenance("/ws/ssh-r").unwrap().unwrap();
-        assert_eq!(ssh_row.canonical_origin, "ssh://example.com/o/r");
+        assert_eq!(ssh_row.canonical_origin, "ssh://example.com/o/r.git");
         assert!(!ssh_row.canonical_origin.contains("git@"));
     }
 
@@ -4092,6 +4494,31 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         assert_eq!(
             db.clone_provenance("/ws/b").unwrap().unwrap().state,
             thegn_core::db_clone_provenance::CloneProvenanceState::Abandoned
+        );
+    }
+
+    #[test]
+    fn reconcile_clone_provenance_recovers_a_promoted_destination_before_abandoning() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dest = committed_fixture_repo(temp.path());
+        let url = "https://example.com/team/repo.git";
+        assert!(
+            fixture_git(&dest, &["remote", "add", "origin", url])
+                .status
+                .success()
+        );
+        let parsed = parse_workspace_url(url).unwrap();
+        let dest_key = dest.to_string_lossy().into_owned();
+        assert!(record_clone_started(&db, &parsed, &dest_key, 5151, &|_| {
+            false
+        }));
+
+        assert_eq!(reconcile_clone_provenance(&db, 1, |_| false), 0);
+        let row = db.clone_provenance(&dest_key).unwrap().unwrap();
+        assert_eq!(
+            row.state,
+            thegn_core::db_clone_provenance::CloneProvenanceState::Complete
         );
     }
 }
