@@ -524,9 +524,9 @@ The flat layout has no project rows to nest under and SHALL therefore emit no
 pipeline rows.
 
 Durable registered worktree paths that have no roster lane SHALL retain a
-path-keyed lane identity. That identity SHALL be independent of the order and
-spelling of equivalent persisted path aliases, and SHALL NOT collide with a
-canonical issue lane key.
+path-keyed lane identity derived from the normalized path identity. That
+identity SHALL be independent of persisted-path input order and equivalent
+path spellings, and SHALL NOT collide with any roster lane key.
 
 The pipeline board SHALL remain reachable independently of any sidebar row, via
 `Action::OpenPipelineBoard`.
@@ -573,12 +573,12 @@ The pipeline board SHALL remain reachable independently of any sidebar row, via
 - **WHEN** the sidebar renders no pipeline rows at all
 - **THEN** `Action::OpenPipelineBoard` still opens the board
 
-#### Scenario: Durable path lane identity is stable and distinct
+#### Scenario: Durable path lane identity is normalized and distinct
 
 - **WHEN** durable registered paths include aliases of one path, or a roster
-  issue id could spell a durable path lane's old key
+  lane key matches a durable path lane identity
 - **THEN** the sidebar emits one lane per path identity with an order-stable
-  key distinct from every roster lane key
+  normalized key distinct from every roster lane key
 
 ### Requirement: The row-drag drop target covers the sidebar's rect
 

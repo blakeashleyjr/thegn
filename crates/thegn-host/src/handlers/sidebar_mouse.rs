@@ -4,14 +4,14 @@
 //! pinned) to thin dispatch arms.
 //!
 //! The gesture state machine is pure over the model + hit geometry
-//! ([`crate::sidebar_view::hit_rows`], the same `build_sidebar` pass the
+//! (`crate::sidebar_view::hit_rows`, the same `build_sidebar` pass the
 //! renderer painted), so transitions are unit-testable without a terminal.
 //! Drag feedback rides `FrameModel::sidebar_drag`; drops reuse the keyboard
 //! paths (`apply_order_plan` / `apply_folder_order` / `move_workspace_by_slug` —
 //! inheriting the computed-sort→Manual flip and home anchoring — and
 //! `file_worktree_path` / `unfile_worktree_path`).
 //!
-//! Worktree drops resolve through [`crate::sidebar_order`], so a release
+//! Worktree drops resolve through `crate::sidebar_order`, so a release
 //! *between two rows inside a folder* files the worktree into that folder and
 //! positions it there in one write. The drop is a single resolved plan, not the
 //! bounded step-swap loop this used to run — that loop stepped through a flat,
@@ -75,7 +75,7 @@ pub(crate) enum Spot {
     /// deliberately no "at the tail" variant: under displacement the tail is
     /// just the last row's slot, so every reorder names a row. Only the header
     /// affordances mean "land last", and they say so with
-    /// [`crate::sidebar_order::Landing::Tail`].
+    /// `crate::sidebar_order::Landing::Tail`.
     ///
     /// `folder` is the **destination run** for a worktree drag — `None` for the
     /// loose list, `Some(id)` for a folder. Carrying it here is what lets a drop
@@ -523,7 +523,7 @@ pub(crate) fn autoscroll_step(my: usize, rect: crate::compositor::Rect) -> isize
 }
 
 /// What a button release resolved to. Pure: the caller executes any drop via
-/// [`perform_drop`] (which owns the persistence side effects), keeping this
+/// `perform_drop` (which owns the persistence side effects), keeping this
 /// state machine testable without a terminal.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReleaseOut {
@@ -611,23 +611,23 @@ fn drag_src_for(
 }
 
 /// Resolve the pointer's drop spot for `src` — the thin geometry adapter over
-/// [`spot_for_hover`], which owns the actual rule.
+/// `spot_for_hover`, which owns the actual rule.
 ///
 /// **The drag path clamps; the click path does not.** Inside the sidebar's rect
-/// a sample resolves to the NEAREST painted row ([`row_at_clamped`]), so the
+/// a sample resolves to the NEAREST painted row (`row_at_clamped`), so the
 /// blank tail below the last row — and the gap above the first — are not dead
 /// drop zones: they are inside the surface the gesture owns and they look like
-/// part of the list, but a strict [`row_at`] resolved them to `Invalid` and a
+/// part of the list, but a strict `row_at` resolved them to `Invalid` and a
 /// release there silently did nothing. `on_left_press` / `on_right_press` keep
-/// the strict [`row_at`], because clicking blank space below the list must not
+/// the strict `row_at`, because clicking blank space below the list must not
 /// select the last row.
 ///
-/// Outside the rect stays [`Spot::Invalid`]: the surface keeps a boundary, so a
+/// Outside the rect stays `Spot::Invalid`: the surface keeps a boundary, so a
 /// drag that wanders onto the masthead or the panel still resolves to nothing
 /// and releases harmlessly.
 ///
-/// Safe by construction — the clamp only CHOOSES a row; [`spot_for_hover`]
-/// still validates it and returns [`Spot::Invalid`] for a cross-workspace row,
+/// Safe by construction — the clamp only CHOOSES a row; `spot_for_hover`
+/// still validates it and returns `Spot::Invalid` for a cross-workspace row,
 /// for home's anchored slot, and for the source row itself. So this turns
 /// "nothing happens" into "the nearest row", never into a wrong drop.
 fn spot_at(model: &FrameModel, rect: crate::compositor::Rect, src: &DragSrc, my: usize) -> Spot {
@@ -648,7 +648,7 @@ fn spot_at(model: &FrameModel, rect: crate::compositor::Rect, src: &DragSrc, my:
 /// cell tall, so there is no sub-row resolution to base a "top half / bottom
 /// half" on: the hovered row's SLOT is the destination, and the row it displaces
 /// shifts one step toward where the source came from (see
-/// [`crate::sidebar_order::place_at`]).
+/// `crate::sidebar_order::place_at`).
 ///
 /// The previous rule split each row at `hit.height.div_ceil(2)`, which for a
 /// 1-cell row is always the top half — so every drop meant "insert before the
@@ -803,7 +803,7 @@ pub(crate) fn spot_for_hover(
 
 /// A drop resolved to the new order it implies, before anything is applied.
 ///
-/// Split out of [`perform_drop`] so the ordering half of a drop is testable:
+/// Split out of `perform_drop` so the ordering half of a drop is testable:
 /// the `Spot::Reorder` arms need neither a `TerminalWaker` nor a refresh
 /// channel (`apply_order_plan` / `apply_folder_order` take only
 /// `(model, session)`), but `TerminalWaker` has a private field and no public
@@ -862,7 +862,7 @@ pub(crate) fn resolve_reorder(model: &FrameModel, src: &DragSrc, spot: &Spot) ->
     }
 }
 
-/// Apply a resolved reorder drop. The waker-free half of [`perform_drop`].
+/// Apply a resolved reorder drop. The waker-free half of `perform_drop`.
 pub(crate) fn apply_reorder_drop(
     sb: &mut SidebarState,
     model: &mut FrameModel,

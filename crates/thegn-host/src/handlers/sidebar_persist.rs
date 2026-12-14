@@ -1,9 +1,9 @@
-//! The sidebar's interaction state ([`SidebarState`]) and its persisted view
+//! The sidebar's interaction state (`SidebarState`) and its persisted view
 //! state. Extracted from ratchet-pinned `run.rs`; loop-coupled methods
 //! (`rebuild`/`sync`/`effective_cols`) stay in `run.rs` impl blocks, key
-//! handling lives in [`crate::handlers::sidebar_keys`].
+//! handling lives in `crate::handlers::sidebar_keys`.
 //!
-//! ## Persisted key inventory (`ui_state`, scope [`SIDEBAR_SCOPE`])
+//! ## Persisted key inventory (`ui_state`, scope `SIDEBAR_SCOPE`)
 //!
 //! | key                  | value                | written by                        |
 //! |----------------------|----------------------|-----------------------------------|
@@ -303,7 +303,7 @@ impl SidebarState {
             .unwrap_or(self.view.display.focus_detail)
     }
 
-    /// Persist a single `ui_state` key in the global [`SIDEBAR_SCOPE`].
+    /// Persist a single `ui_state` key in the global `SIDEBAR_SCOPE`.
     ///
     /// Queue this best-effort cache write on the FIFO DB writer. The startup
     /// loader is the only production reader, and queued writes preserve the
@@ -318,8 +318,8 @@ impl SidebarState {
         });
     }
 
-    /// Delete a single `ui_state` key in the global [`SIDEBAR_SCOPE`] — the
-    /// counterpart of [`Self::persist`] for boolean keys returning to their
+    /// Delete a single `ui_state` key in the global `SIDEBAR_SCOPE` — the
+    /// counterpart of `Self::persist` for boolean keys returning to their
     /// default (unpinned / expanded), which are removed rather than tombstoned.
     pub(crate) fn unpersist(&self, key: &str) {
         let key = key.to_string();
@@ -377,11 +377,14 @@ pub(crate) struct SidebarWriterTestGuard {
 #[cfg(test)]
 impl SidebarWriterTestGuard {
     pub(crate) fn new() -> Self {
-        Self {
-            _lock: SIDEBAR_WRITER_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        }
+        let lock = SIDEBAR_WRITER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            crate::db_task::reset_for_test(std::time::Duration::from_secs(10)),
+            "sidebar test writer must drain and close before changing state roots"
+        );
+        Self { _lock: lock }
     }
 
     pub(crate) fn flush(&self) {
@@ -395,7 +398,11 @@ impl SidebarWriterTestGuard {
 #[cfg(test)]
 impl Drop for SidebarWriterTestGuard {
     fn drop(&mut self) {
-        self.flush();
+        // Never assert while unwinding: a second panic in Drop aborts the test
+        // process. Tests that need a checked drain call `flush` explicitly.
+        if !std::thread::panicking() {
+            self.flush();
+        }
     }
 }
 
@@ -495,6 +502,36 @@ mod tests {
 
         let rows = read_sidebar_state_from_writer().unwrap();
         assert!(!rows.iter().any(|(key, _)| key == "pin:ordered"));
+    }
+
+    #[test]
+    fn writer_switches_between_isolated_state_roots() {
+        let first = crate::testenv::IsolatedState::new();
+        let first_path = first.state_home().join("thegn/thegn.db");
+        let first_writer = SidebarWriterTestGuard::new();
+        SidebarState::default().persist("root_marker", "first");
+        first_writer.flush();
+        let first_db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(
+            first_db.ui_state_in_scope(SIDEBAR_SCOPE).unwrap(),
+            vec![("root_marker".to_string(), "first".to_string())]
+        );
+        drop(first_db);
+        drop(first_writer);
+        drop(first);
+
+        let second = crate::testenv::IsolatedState::new();
+        let second_path = second.state_home().join("thegn/thegn.db");
+        assert_ne!(first_path, second_path);
+        let second_writer = SidebarWriterTestGuard::new();
+        SidebarState::default().persist("root_marker", "second");
+        second_writer.flush();
+        let second_db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(
+            second_db.ui_state_in_scope(SIDEBAR_SCOPE).unwrap(),
+            vec![("root_marker".to_string(), "second".to_string())]
+        );
+        assert_ne!(first_path, second_path);
     }
 
     #[test]
