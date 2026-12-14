@@ -1221,7 +1221,9 @@ const SEALED_HOME_DENY: &[&str] = &[
     ".claude-profiles",
     ".codex",
     ".gemini",
+    ".gitconfig",
     ".git-credentials",
+    ".config/git/config",
     ".config/git/credentials",
     ".npmrc",
     ".pypirc",
@@ -1462,11 +1464,33 @@ fn resolve_lenient(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {
+                rooted = true;
+                normalized.push(std::path::MAIN_SEPARATOR_STR);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() && !rooted {
+                    normalized.push("..");
+                }
+            }
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
 /// Each spelling of a mount path (lexical and canonicalized) for deny checks.
 fn spellings(p: &str) -> [PathBuf; 2] {
     let raw = PathBuf::from(p);
     let resolved = resolve_lenient(&raw);
-    [raw, resolved]
+    [normalize_path_lexically(&raw), normalize_path_lexically(&resolved)]
 }
 
 /// Whether a path reaches any protected host path, either by residing inside
@@ -1474,34 +1498,16 @@ fn spellings(p: &str) -> [PathBuf; 2] {
 /// spelling and the lenient canonical spelling so dangling tails cannot hide a
 /// symlinked parent.
 pub(crate) fn path_reaches_protected(path: &Path, protected: &[PathBuf]) -> bool {
-    let normalize = |path: &Path| {
-        let mut normalized = PathBuf::new();
-        let mut rooted = false;
-        for component in path.components() {
-            match component {
-                std::path::Component::RootDir => {
-                    rooted = true;
-                    normalized.push(std::path::MAIN_SEPARATOR_STR);
-                }
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    if !normalized.pop() && !rooted {
-                        normalized.push("..");
-                    }
-                }
-                std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-                std::path::Component::Normal(part) => normalized.push(part),
-            }
-        }
-        normalized
-    };
     let path = path.to_string_lossy();
     let source_spellings = spellings(&path);
     source_spellings.iter().any(|spelling| {
-        let spelling = normalize(spelling);
+        let spelling = normalize_path_lexically(spelling);
         protected.iter().any(|entry| {
             let entry_canonical = resolve_lenient(entry);
-            let entry_spellings = [normalize(entry), normalize(&entry_canonical)];
+            let entry_spellings = [
+                normalize_path_lexically(entry),
+                normalize_path_lexically(&entry_canonical),
+            ];
             entry_spellings.iter().any(|candidate| {
                 spelling.starts_with(candidate) || candidate.starts_with(&spelling)
             })
@@ -2806,6 +2812,38 @@ mod tests {
                 mount.dest
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_deny_covers_default_git_configuration_mounts() {
+        let home = private_tempdir();
+        for rel in [".gitconfig", ".config/git/config"] {
+            let path = home.path().join(rel);
+            let mount = Mount {
+                host: path.to_string_lossy().into_owned(),
+                dest: path.to_string_lossy().into_owned(),
+                ro: true,
+                cache: false,
+            };
+            assert!(sealed_denies_mount(&mount, home.path()), "{rel}");
+            assert!(!sealed_mount_still_ok(&mount, home.path()), "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_deny_normalizes_missing_destination_parent_components() {
+        let home = private_tempdir();
+        let destination = home.path().join("missing/../.ssh");
+        let mount = Mount {
+            host: "/srv/x".into(),
+            dest: destination.to_string_lossy().into_owned(),
+            ro: true,
+            cache: false,
+        };
+        assert!(sealed_denies_mount(&mount, home.path()));
+        assert!(!sealed_mount_still_ok(&mount, home.path()));
     }
 
     #[cfg(unix)]

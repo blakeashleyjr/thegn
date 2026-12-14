@@ -436,8 +436,11 @@ The deny list SHALL be enforced at the single launch chokepoint
 mount whose host path or destination lies inside the deny list SHALL be dropped
 regardless of who added it (`[sandbox] mounts` including the defaults, bound
 identities, profile credential mounts, agent provider homes, cache injectors),
-and a mount whose host path is or contains a protected path SHALL refuse the
-launch. A sealed compose-backed spec SHALL be refused (compose volumes cannot be
+and path checks SHALL normalize `.` and `..` components even in missing path
+tails. The deny list includes `~/.gitconfig` and `~/.config/git/config`, because
+Git configuration can load credential helpers or other host configuration. A
+mount whose host path is or contains a protected path SHALL refuse the launch.
+A sealed compose-backed spec SHALL be refused (compose volumes cannot be
 verified). A non-sealed local compose spec SHALL be refused before `up` when its
 effective config binds a protected host path; an uninspectable config SHALL
 launch with a warning and report host-process isolation. Compose-backed OCI
@@ -496,6 +499,13 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 - **THEN** none are readable or copyable into the worktree, the host Git
   configuration remains hidden, and the worktree is usable with repo-local Git
   configuration
+
+#### Scenario: Host Git configuration mounts are dropped in sealed profiles
+
+- **WHEN** a sealed pane resolves the default `~/.gitconfig:ro` mount or a
+  configured `~/.config/git/config` mount
+- **THEN** neither host Git configuration file is mounted, including when its
+  destination contains a missing path followed by `..` and a protected path
 
 #### Scenario: Standard panes hide credentials and sibling repositories
 
@@ -1427,6 +1437,18 @@ Every runtime `Backend` SHALL have a `BackendProfile` (label, binary, family, ro
 
 - **WHEN** `Backend::parse("wsl")` is called
 - **THEN** it returns `None`
+
+### Requirement: OCI pull deadlines stop the runtime process tree
+
+When an OCI image prefetch exceeds its deadline, thegn SHALL terminate and
+reap the pull process and its descendants before returning failure, including
+when rootful Podman is invoked through sudo.
+
+#### Scenario: A rootful pull exceeds its deadline
+
+- **WHEN** `sudo -n podman pull` exceeds the prefetch deadline
+- **THEN** the pull process and its descendants are terminated before the
+  prefetch returns
 
 ### Requirement: Containment is derived from the executed argv
 

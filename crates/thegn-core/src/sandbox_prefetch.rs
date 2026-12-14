@@ -123,13 +123,19 @@ pub fn prefetch_image(spec: &SandboxSpec) -> anyhow::Result<()> {
 fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    let Ok(mut child) = std::process::Command::new(&argv[0])
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+        .stderr(Stdio::piped());
+    // Own the pull's process group so timeout cleanup reaches the runtime and
+    // any helper it starts, including sudo's podman child.
+    #[cfg(unix)]
+    command.process_group(0);
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     // Forward both pipes line-by-line over one channel: podman prints progress
@@ -181,12 +187,16 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
                 break status.success();
             }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill(); // best-effort: probe teardown: force-kill the child at the deadline
+                kill_pull_process_tree(&mut child);
                 let _ = child.wait(); // best-effort: probe teardown: force-kill the child at the deadline
                 break false;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break false,
+            Err(_) => {
+                kill_pull_process_tree(&mut child);
+                let _ = child.wait();
+                break false;
+            }
         }
     };
     // Reap any remaining reader threads (timeout/error paths; EOF follows the
@@ -195,6 +205,16 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
         let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
     }
     ok
+}
+
+fn kill_pull_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
+        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+    }
+    let _ = child.kill(); // best-effort: the leader may have exited already
 }
 
 #[cfg(test)]
@@ -278,5 +298,17 @@ mod tests {
             &["/nonexistent-runtime-zz".to_string()],
             Duration::from_secs(1)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_streaming_timeout_kills_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("descendant-finished");
+        let script = format!("sleep 0.3 & wait; touch '{}'", marker.to_string_lossy());
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        assert!(!pull_streaming(&argv, Duration::from_millis(50)));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!marker.exists(), "a pull descendant survived the deadline");
     }
 }
