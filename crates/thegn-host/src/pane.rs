@@ -977,8 +977,13 @@ impl PtyPane {
         self.feed_generation(bytes, true);
     }
 
+    /// Feed bytes; `admit_capture == false` marks bytes retained across a
+    /// session-generation barrier: they stay visible in the pane but neither
+    /// count as output from the new session nor feed command capture.
     pub(crate) fn feed_generation(&mut self, bytes: &[u8], admit_capture: bool) {
-        self.last_output_at = Some(std::time::Instant::now());
+        if admit_capture {
+            self.last_output_at = Some(std::time::Instant::now());
+        }
         if self.loop_fed.load(std::sync::atomic::Ordering::Relaxed) {
             self.emulator.advance(bytes);
         }
