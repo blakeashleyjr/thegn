@@ -594,11 +594,8 @@ mod tests {
         assert_ne!(configured.image_key, updated.image_key);
     }
 
-    #[cfg(unix)]
     #[test]
     fn nix_lockfile_symlink_keys_ignore_target_presence() {
-        use std::os::unix::fs::symlink;
-
         let flake = tempfile::tempdir().unwrap();
         let devenv = tempfile::tempdir().unwrap();
         let targets = tempfile::tempdir().unwrap();
@@ -608,21 +605,28 @@ mod tests {
             "{ outputs = { self }: { devShells.default = {}; }; }",
         );
         write(devenv.path(), "devenv.nix", "{ pkgs, ... }: { }\n");
-        symlink(
-            targets.path().join("flake-target"),
-            flake.path().join("flake.lock"),
+        if !crate::testenv::symlink_file(
+            &targets.path().join("flake-target"),
+            &flake.path().join("flake.lock"),
         )
-        .unwrap();
-        symlink(
-            targets.path().join("devenv-lock-target"),
-            devenv.path().join("devenv.lock"),
-        )
-        .unwrap();
-        symlink(
-            targets.path().join("devenv-yaml-target"),
-            devenv.path().join("devenv.yaml"),
-        )
-        .unwrap();
+        .unwrap()
+        {
+            return; // no unprivileged symlinks on this platform
+        }
+        assert!(
+            crate::testenv::symlink_file(
+                &targets.path().join("devenv-lock-target"),
+                &devenv.path().join("devenv.lock"),
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::testenv::symlink_file(
+                &targets.path().join("devenv-yaml-target"),
+                &devenv.path().join("devenv.yaml"),
+            )
+            .unwrap()
+        );
 
         let dangling_flake = detect_root(flake.path()).unwrap();
         let dangling_devenv = detect_root(devenv.path()).unwrap();
