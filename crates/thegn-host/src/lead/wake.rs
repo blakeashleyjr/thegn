@@ -147,18 +147,20 @@ async fn deliver(
     text: String,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    // A missing notes dir means no tab can be open there.
-    let notes = tokio::task::spawn_blocking(move || std::fs::canonicalize(notes).ok())
+    // A missing notes dir means no tab can be open there. Resolve paths and
+    // build the process marker off the async executor; the marker needs no
+    // control directory to exist.
+    let (notes, marker) = tokio::task::spawn_blocking(move || {
+        (
+            std::fs::canonicalize(notes).ok(),
+            marker_prefix(&thegn_core::util::xdg_state_home()),
+        )
+    })
         .await
-        .context("resolving the Lead notes dir")?;
+        .context("resolving the Lead wake paths")?;
 
     let client = crate::automation_executor::client().await?;
-    if let Some(notes) = notes.as_deref().and_then(|n| n.to_str()) {
-        let marker = crate::lead::mcp::control_dir_in(&thegn_core::util::xdg_state_home())?
-            .path()
-            .join("mcp-lead_")
-            .to_string_lossy()
-            .into_owned();
+    if let Some(notes) = notes.as_deref() {
         let sessions = client.sessions().await?;
         let sessions = tokio::task::spawn_blocking(move || {
             sessions
@@ -221,6 +223,14 @@ async fn deliver(
     })
     .await
     .context("joining the headless Lead turn")?
+}
+
+fn marker_prefix(state_home: &std::path::Path) -> String {
+    state_home
+        .join(crate::lead::mcp::CONTROL_DIR_REL)
+        .join("mcp-lead_")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The Lead's notes dir and the wake envelope, or the fail-closed refusal
@@ -288,6 +298,15 @@ fn cmd_from(spec: &crate::agent::LaunchSpec) -> anyhow::Result<std::process::Com
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_prefix_does_not_create_the_control_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_home = temp.path().join("missing-state-home");
+        let prefix = marker_prefix(&state_home);
+        assert!(prefix.ends_with("thegn/lead-control/mcp-lead_"));
+        assert!(!state_home.exists());
+    }
 
     #[test]
     fn single_flight_refuses_a_second_turn_until_the_first_ends() {

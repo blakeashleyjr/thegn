@@ -777,10 +777,10 @@ impl Host for RealHost<'_> {
     }
 
     fn write_config(&mut self, plan: &Plan, f: &Facts) -> Result<(), String> {
-        use thegn_core::config_write::set_key;
+        use thegn_core::config_write::{set_key, set_key_string};
         let path = thegn_core::config::Config::path();
         let run = || -> anyhow::Result<()> {
-            set_key(&path, "lead.agent", &plan.agent)?;
+            set_key_string(&path, "lead.agent", &plan.agent)?;
             // The marker the stable-channel clamp honours (preview).
             set_key(&path, "lead.preview", "true")?;
             if f.file_host_network {

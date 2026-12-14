@@ -116,6 +116,36 @@ compose its sandbox-wrapped argv + env and spawn it as the pane's own process.
   `__shell__`)
 - **THEN** the pane runs a plain login shell rather than an agent
 
+### Requirement: Lead setup preserves the selected agent name as a string
+
+Lead setup SHALL write `lead.agent` as a TOML string, including when the
+configured agent name could otherwise be parsed as a boolean, integer, or
+float.
+
+#### Scenario: A numeric-looking agent name survives Lead setup
+
+- **WHEN** Lead setup selects an agent named `2`, `1.5`, or `true`
+- **THEN** `lead.agent` is stored as a string and remains valid configuration
+
+### Requirement: Lead wakes select matching tabs without creating control state
+
+A Lead wake SHALL paste into the newest live tab whose cwd and optional
+worktree match the canonical notes path, including paths that are not UTF-8.
+Checking for a tab SHALL derive the process marker from the state-home path
+without creating the Lead control directory.
+
+#### Scenario: A non-UTF-8 notes path matches its open Lead tab
+
+- **WHEN** an open Lead tab reports the canonical notes path through the
+  daemon's path string representation
+- **THEN** the wake selects that tab instead of starting a headless turn
+
+#### Scenario: A wake checks for tabs before control state exists
+
+- **WHEN** a wake checks for an open Lead tab and the control directory is
+  absent
+- **THEN** the check does not create the state home or control directory
+
 ### Requirement: The worktree remembers its agent
 
 thegn SHALL record which agent a worktree runs (the DB `worktrees.agent`

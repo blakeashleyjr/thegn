@@ -257,29 +257,28 @@ pub type SessionRow = (String, Option<String>, Option<String>, bool, i64);
 /// canonical notes dir and whose worktree, if any, is that same dir (a
 /// compositor pane reports its cwd as its worktree). `None` means no tab is
 /// open (the host runs a headless turn instead).
-pub fn pick_lead_session(sessions: &[SessionRow], notes_dir: &str) -> Option<String> {
-    let want = trim_slash(notes_dir);
-    if want.is_empty() {
+pub fn pick_lead_session(sessions: &[SessionRow], notes_dir: &std::path::Path) -> Option<String> {
+    if notes_dir.as_os_str().is_empty() {
         return None;
     }
+    // Session cwd is transmitted as a string by the daemon. Its path encoding
+    // is lossy on Unix, so use the same display form for the canonical notes
+    // path while retaining path-based comparison semantics.
+    let want = notes_dir.to_string_lossy();
+    let want = std::path::Path::new(want.as_ref());
     sessions
         .iter()
         .filter(|(_, cwd, worktree, live, _)| {
             *live
-                && worktree.as_deref().is_none_or(|w| trim_slash(w) == want)
-                && cwd.as_deref().map(trim_slash) == Some(want)
+                && worktree
+                    .as_deref()
+                    .is_none_or(|w| std::path::Path::new(w) == want)
+                && cwd
+                    .as_deref()
+                    .is_some_and(|cwd| std::path::Path::new(cwd) == want)
         })
         .max_by_key(|(id, .., created)| (*created, id.clone()))
         .map(|(id, ..)| id.clone())
-}
-
-fn trim_slash(p: &str) -> &str {
-    let t = p.trim_end_matches('/');
-    if t.is_empty() && p.starts_with('/') {
-        "/"
-    } else {
-        t
-    }
 }
 
 #[cfg(test)]
@@ -439,7 +438,7 @@ mod tests {
 
     #[test]
     fn pick_lead_session_takes_the_newest_live_notes_session() {
-        let notes = "/home/u/.local/state/thegn/lead";
+        let notes = std::path::Path::new("/home/u/.local/state/thegn/lead");
         let rows = vec![
             row("old", Some(notes), None, true, 10),
             row(
@@ -456,8 +455,8 @@ mod tests {
             row("nocwd", None, None, true, 60),
         ];
         assert_eq!(pick_lead_session(&rows, notes).as_deref(), Some("tabwt"));
-        assert_eq!(pick_lead_session(&rows, "/nowhere"), None);
-        assert_eq!(pick_lead_session(&rows, ""), None);
+        assert_eq!(pick_lead_session(&rows, std::path::Path::new("/nowhere")), None);
+        assert_eq!(pick_lead_session(&rows, std::path::Path::new("")), None);
         assert_eq!(pick_lead_session(&[], notes), None);
         let prefix = vec![row(
             "p",
@@ -467,5 +466,18 @@ mod tests {
             1,
         )];
         assert_eq!(pick_lead_session(&prefix, notes), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pick_lead_session_matches_a_non_utf8_notes_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let notes = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            b"/home/u/.local/state/thegn/lead-\xff".to_vec(),
+        ));
+        let cwd = notes.to_string_lossy().into_owned();
+        let rows = vec![row("tab", Some(&cwd), None, true, 1)];
+        assert_eq!(pick_lead_session(&rows, &notes).as_deref(), Some("tab"));
     }
 }

@@ -477,6 +477,28 @@ pub fn set_key(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
     set_key_checked(config_path, dotted, val, |_, _| Ok(()))
 }
 
+/// Set one dotted key to a string, even when its contents look like a TOML
+/// boolean, integer, or float.
+pub fn set_key_string(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
+    let dotted = crate::config_compat::canonical_key(dotted);
+    let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
+    anyhow::ensure!(!parts.is_empty(), "empty key");
+    if dotted == "worktrees_dir" {
+        crate::config_validate::validate_path_setting(&dotted, val).map_err(anyhow::Error::msg)?;
+    }
+    if parts.len() == 4 && parts[0] == "host" && parts[2..] == ["ssh", "host"] {
+        let key = format!("host.{}.ssh.host", parts[1]);
+        crate::config_validate::validate_ssh_host_setting(&key, val).map_err(anyhow::Error::msg)?;
+    }
+    let (mut doc, expected) = read_doc(config_path)?;
+    let mut tbl = doc.as_table_mut();
+    for seg in &parts[..parts.len() - 1] {
+        tbl = subtable(tbl, seg);
+    }
+    tbl.insert(parts[parts.len() - 1], value(val));
+    write_document_fenced_checked(config_path, &doc, expected.as_deref(), |_, _| Ok(()))
+}
+
 /// Remove one dotted key or whole table (`lead`, `daemon.enabled`). Ok and
 /// untouched when absent, so it is safe to repeat. The counterpart of
 /// [`set_key`] for reversible in-app setup.
@@ -1055,6 +1077,18 @@ mod tests {
             upsert_host(&path, "sample", &format!("example.invalid\n{payload}")).unwrap_err();
         assert!(error.to_string().contains("host.sample.ssh.host"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "");
+    }
+
+    #[test]
+    fn set_key_string_keeps_boolean_integer_and_float_names_as_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for name in ["true", "2", "1.5"] {
+            set_key_string(&path, "lead.agent", name).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let parsed: toml::Value = toml::from_str(&text).unwrap();
+            assert_eq!(parsed["lead"]["agent"].as_str(), Some(name), "{text}");
+        }
     }
 
     #[test]
