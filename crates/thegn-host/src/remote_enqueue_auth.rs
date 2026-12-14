@@ -56,17 +56,31 @@ fn ssh_owner_label(target: &SshTarget, worktree: &str) -> String {
         "ssh",
         target.host.trim(),
         target.port,
-        &digest[..16],
-        worktree,
+        digest,
+        canonical_worktree_identity(worktree),
     ))
     .expect("ssh route owner tuple serializes")
+}
+
+/// Bind local worktree aliases to the same credential name, while making a
+/// delete/recreate at the same path a new identity on filesystems with inode
+/// identities. Remote-only paths retain their exact spelling; remote
+/// canonicalization must be supplied by the remote operation.
+fn canonical_worktree_identity(worktree: &str) -> String {
+    let path = std::path::Path::new(worktree);
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return worktree.to_string();
+    };
+    let generation = thegn_core::util::file_identity(&canonical).unwrap_or_default();
+    format!("{}\0{generation}", canonical.to_string_lossy())
 }
 
 pub(crate) fn credential_path(worktree: &str) -> String {
     // An unmanaged SSH account can host many thegn worktrees in one $HOME.
     // One global file would make the last launch steal every other worktree's
     // credential, so use a stable opaque per-worktree name.
-    let digest = thegn_core::util::hex_lower(Sha256::digest(worktree.as_bytes()));
+    let identity = canonical_worktree_identity(worktree);
+    let digest = thegn_core::util::hex_lower(Sha256::digest(identity.as_bytes()));
     format!("{CREDENTIAL_DIR}/{digest}.env")
 }
 
@@ -84,19 +98,50 @@ fn credential_lock_keys(owner: Option<&str>, worktree: Option<&str>) -> Vec<Stri
 }
 
 fn credential_locks(owner: Option<&str>, worktree: Option<&str>) -> Result<Vec<std::fs::File>> {
-    let dir = thegn_core::util::thegn_dir().join("run/route-credential-locks");
-    std::fs::create_dir_all(&dir).context("create SSH route-credential lock directory")?;
+    credential_locks_at(&thegn_core::util::thegn_dir(), owner, worktree)
+}
+
+fn credential_locks_at(
+    root: &std::path::Path,
+    owner: Option<&str>,
+    worktree: Option<&str>,
+) -> Result<Vec<std::fs::File>> {
+    thegn_core::fsperm::ensure_private_dir(root)
+        .context("initialize private route-credential lock anchor")?;
+    let dir = thegn_core::fsperm::ensure_private_dir_beneath(
+        root,
+        std::path::Path::new("run/route-credential-locks"),
+    )
+    .context("open private SSH route-credential lock directory")?;
     credential_lock_keys(owner, worktree)
         .into_iter()
         .map(|stable_key| {
             let digest = thegn_core::util::hex_lower(Sha256::digest(stable_key.as_bytes()));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(dir.join(format!("{digest}.lock")))
+            let file = dir
+                .open_or_create_regular_nofollow(&format!("{digest}.lock"))
                 .context("open route-credential lifecycle lock")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let mut metadata = file.metadata().context("inspect route-credential lock")?;
+                anyhow::ensure!(
+                    metadata.is_file() && metadata.uid() == nix::unistd::geteuid().as_raw(),
+                    "route-credential lock is not an owner-owned regular file"
+                );
+                // The prior implementation created lock files under the
+                // process umask, so eligible locks may be 0644. Tighten the
+                // already-open inode in place; never replace it while another
+                // process may still hold its advisory lock.
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .context("restrict legacy route-credential lock")?;
+                    metadata = file.metadata().context("recheck route-credential lock")?;
+                }
+                anyhow::ensure!(
+                    metadata.permissions().mode() & 0o077 == 0,
+                    "route-credential lock is not owner-only"
+                );
+            }
             match file.try_lock() {
                 Ok(()) => Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
@@ -535,6 +580,10 @@ fn read_provider_credential(
 }
 
 fn parse_credential_response(text: &str) -> Result<Option<(String, String)>> {
+    anyhow::ensure!(
+        text.len() <= CREDENTIAL_READ_CAP + 64,
+        "route-to-host credential response exceeded its output bound"
+    );
     let Some((_, tail)) = text.split_once("__THEGN_ROUTE_V1__\n") else {
         anyhow::bail!("route-to-host credential response was missing its protocol marker");
     };
@@ -1162,6 +1211,126 @@ mod tests {
             vec!["owner:same".to_string(), "worktree:same".to_string()],
             "namespacing prevents an owner label and worktree path from aliasing"
         );
+    }
+
+    #[test]
+    fn credential_response_rejects_output_beyond_the_read_bound() {
+        let oversized = format!(
+            "__THEGN_ROUTE_V1__\nhttps://o\n{}\n__THEGN_ROUTE_END__\n{}",
+            "x".repeat(CREDENTIAL_LINE_MAX),
+            "warning".repeat(CREDENTIAL_READ_CAP)
+        );
+        assert!(
+            parse_credential_response(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("output bound")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_worktree_aliases_share_storage_but_replacement_gets_a_new_name() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("checkout");
+        std::fs::create_dir(&worktree).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&worktree, &alias).unwrap();
+
+        let original = credential_path(worktree.to_str().unwrap());
+        assert_eq!(original, credential_path(alias.to_str().unwrap()));
+        let retired = temp.path().join("retired-checkout");
+        std::fs::rename(&worktree, &retired).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        assert_ne!(original, credential_path(worktree.to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_root_is_private_and_released_locks_can_be_recovered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let locks = credential_locks_at(temp.path(), Some("owner"), Some("worktree")).unwrap();
+        let lock_path = temp
+            .path()
+            .join("run/route-credential-locks")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::metadata(lock_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(
+            locks
+                .iter()
+                .all(|file| { file.metadata().unwrap().permissions().mode() & 0o077 == 0 })
+        );
+        drop(locks);
+
+        let recovered = credential_locks_at(temp.path(), Some("owner"), Some("worktree"));
+        assert!(
+            recovered.is_ok(),
+            "the OS lock is recoverable after its descriptor is released"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_lock_contention_fails_bounded_and_then_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let held =
+            credential_locks_at(temp.path(), Some("same-owner"), Some("same-worktree")).unwrap();
+        assert!(
+            credential_locks_at(temp.path(), Some("same-owner"), Some("same-worktree")).is_err()
+        );
+        drop(held);
+        assert!(
+            credential_locks_at(temp.path(), Some("same-owner"), Some("same-worktree")).is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_lock_initializes_missing_anchor_and_tightens_legacy_inode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("new-thegn-root");
+        let initial = credential_locks_at(&root, Some("upgrade-owner"), None).unwrap();
+        drop(initial);
+        let stable_key = "owner:upgrade-owner";
+        let digest = thegn_core::util::hex_lower(Sha256::digest(stable_key.as_bytes()));
+        let legacy = root
+            .join("run/route-credential-locks")
+            .join(format!("{digest}.lock"));
+        let original_inode = std::fs::metadata(&legacy).unwrap().ino();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let locks = credential_locks_at(&root, Some("upgrade-owner"), None).unwrap();
+        assert_eq!(
+            std::fs::metadata(root.join("run/route-credential-locks"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            locks[0].metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(locks[0].metadata().unwrap().ino(), original_inode);
     }
 
     #[test]
