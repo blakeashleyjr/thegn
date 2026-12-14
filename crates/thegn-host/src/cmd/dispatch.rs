@@ -606,7 +606,7 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
                 }
             };
             check_parent_stage_before_admission(
-                &db,
+                db,
                 &cfg.pipeline.stage_names(),
                 parent,
                 stage.as_deref(),
@@ -626,7 +626,7 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
                     anyhow::anyhow!("unknown pipeline stage {name:?}; configure it before putting a chunk dispatch")
                 })?;
                 let row = match claim_chunk_put(
-                    &db,
+                    db,
                     NewDispatch {
                         issue_id: &issue_id,
                         worktree_path: &worktree_path,
@@ -678,7 +678,7 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
                 return Ok(());
             }
             let row = match put_led(
-                &db,
+                db,
                 NewDispatch {
                     issue_id: &issue_id,
                     worktree_path: &worktree_path,
@@ -2627,6 +2627,21 @@ fn worktree_state_from_status(status: Option<&str>) -> pipeline_run::WorktreeSta
     }
 }
 
+/// A reap plan: the reaps, each row's run reference, and its evidence.
+pub(crate) type ReapPlan = (
+    Vec<pipeline_reap::Reap>,
+    HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, ReapRowEvidence>,
+);
+
+/// A [`ReapPlan`] plus whether the row limit truncated it.
+type LimitedReapPlan = (
+    Vec<pipeline_reap::Reap>,
+    HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, ReapRowEvidence>,
+    bool,
+);
+
 /// `dispatch reap` — reconcile active rows against the daemon and git.
 ///
 /// Plan a reap of every active row against the daemon's live session snapshot
@@ -2641,14 +2656,7 @@ fn worktree_state_from_status(status: Option<&str>) -> pipeline_run::WorktreeSta
 ///
 /// Blocking: reads each row's worktree and shells out to `git`, so a caller on
 /// an async runtime must run this inside `spawn_blocking`.
-pub(crate) fn reap_plan(
-    db: &Db,
-    live_ids: Option<&[String]>,
-) -> Result<(
-    Vec<pipeline_reap::Reap>,
-    HashMap<i64, thegn_core::issue::DispatchRunRef>,
-    HashMap<i64, ReapRowEvidence>,
-)> {
+pub(crate) fn reap_plan(db: &Db, live_ids: Option<&[String]>) -> Result<ReapPlan> {
     let (plan, run_refs, evidence, truncated) =
         reap_plan_limited(db, live_ids, CLI_REAP_ROW_LIMIT)?;
     if truncated {
@@ -2663,12 +2671,7 @@ fn reap_plan_limited(
     db: &Db,
     live_ids: Option<&[String]>,
     limit: usize,
-) -> Result<(
-    Vec<pipeline_reap::Reap>,
-    HashMap<i64, thegn_core::issue::DispatchRunRef>,
-    HashMap<i64, ReapRowEvidence>,
-    bool,
-)> {
+) -> Result<LimitedReapPlan> {
     let (rows, truncated) = db.reap_dispatches_with_status(
         &[AgentDispatchStatus::Spawning, AgentDispatchStatus::Running],
         limit,
@@ -2961,7 +2964,8 @@ fn apply_reap_plan(
                     );
                     continue;
                 };
-                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref()) else {
+                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
+                else {
                     outln!(
                         "dispatch {} skipped (done-gate evidence changed or unavailable)",
                         r.id

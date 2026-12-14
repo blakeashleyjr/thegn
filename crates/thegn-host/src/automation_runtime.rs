@@ -922,8 +922,7 @@ pub struct SessionExitFacts {
 }
 
 /// Asynchronous source of the daemon's session lifecycle state.
-pub type LiveSessions =
-    Arc<dyn Fn() -> BoxFuture<'static, SessionLifecycle> + Send + Sync>;
+pub type LiveSessions = Arc<dyn Fn() -> BoxFuture<'static, SessionLifecycle> + Send + Sync>;
 
 /// The subscriber's view of one session: worktree, error flag, last state.
 type SessionView = (Option<String>, bool, String);
@@ -994,7 +993,7 @@ fn on_session_exit(
     let order = session_exit_fact_order(code, &final_state, error_was_active);
     if let Some(kind) = order.first() {
         crate::automation_events::submit_fact(
-            kind.clone(),
+            *kind,
             format!("session:{session}:exit"),
             worktree.clone(),
             Some(format!(
@@ -1916,6 +1915,10 @@ mod tests {
     /// rule's schedule is `skipped_live` until restart. A session that is
     /// still spawning (origin registered, not yet in the live list) keeps it.
     #[tokio::test(start_paused = true)]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the std lock only serializes tests sharing the origin registry"
+    )]
     async fn lagged_event_feed_drops_origins_of_exited_sessions() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use thegn_core::control_wire::EventFrame;
@@ -1991,6 +1994,10 @@ mod tests {
     /// table. Its tombstone appears only after teardown, so the scheduled
     /// lifecycle re-check must recover it without requiring another lag.
     #[tokio::test(start_paused = true)]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the std lock only serializes tests sharing the origin registry"
+    )]
     async fn lag_rechecks_a_live_session_after_teardown_without_another_lag() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use thegn_core::control_wire::EventFrame;

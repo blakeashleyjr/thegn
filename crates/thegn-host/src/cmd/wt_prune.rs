@@ -1028,8 +1028,8 @@ fn apply_plan_with_options(
                 continue;
             }
         };
-        fresh.is_target_branch = fresh.is_target_branch
-            || is_target_branch(root, branch, target_ref);
+        fresh.is_target_branch =
+            fresh.is_target_branch || is_target_branch(root, branch, target_ref);
         if preserving_wip {
             fresh.tree_clean = true;
         }
@@ -1558,7 +1558,11 @@ mod tests {
         git(root, &["config", "branch.tg/local-upstream.remote", "."]);
         git(
             root,
-            &["config", "branch.tg/local-upstream.merge", "refs/heads/main"],
+            &[
+                "config",
+                "branch.tg/local-upstream.merge",
+                "refs/heads/main",
+            ],
         );
         let remote = target_full_ref(root, "origin/main");
         let local = target_full_ref(root, "main");
@@ -1568,7 +1572,11 @@ mod tests {
         assert!(is_target_branch(root, "main", local.as_deref()));
         assert!(!is_target_branch(root, "tg/lane", remote.as_deref()));
         assert!(!is_target_branch(root, "tg/lane", local.as_deref()));
-        assert!(!is_target_branch(root, "tg/local-upstream", local.as_deref()));
+        assert!(!is_target_branch(
+            root,
+            "tg/local-upstream",
+            local.as_deref()
+        ));
         assert!(!is_target_branch(root, "trunk", local.as_deref()));
         let oid = GitLoc::Local(root.to_path_buf())
             .git_text(&["rev-parse", "main"])
@@ -1582,9 +1590,17 @@ mod tests {
         let root = main.path();
         git(
             root,
-            &["remote", "add", "team/upstream", "/nonexistent/team-upstream.git"],
+            &[
+                "remote",
+                "add",
+                "team/upstream",
+                "/nonexistent/team-upstream.git",
+            ],
         );
-        git(root, &["update-ref", "refs/remotes/team/upstream/main", "main"]);
+        git(
+            root,
+            &["update-ref", "refs/remotes/team/upstream/main", "main"],
+        );
         git(root, &["branch", "upstream/main", "main"]);
         let target = target_full_ref(root, "team/upstream/main");
 
@@ -1602,7 +1618,10 @@ mod tests {
             main.path(),
             &["remote", "add", "origin", "/nonexistent/origin.git"],
         );
-        git(main.path(), &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(
+            main.path(),
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
         let target_ref = target_full_ref(main.path(), "origin/main");
         let (plan, tips, branch) = one(main.path(), &wt, "upstream-late");
         assert!(matches!(plan[0].1, PruneDecision::Remove { .. }));
@@ -1612,11 +1631,7 @@ mod tests {
         );
         git(
             main.path(),
-            &[
-                "config",
-                "branch.tg/upstream-late.merge",
-                "refs/heads/main",
-            ],
+            &["config", "branch.tg/upstream-late.merge", "refs/heads/main"],
         );
 
         let path = wt.to_string_lossy().into_owned();
@@ -1661,7 +1676,10 @@ mod tests {
         git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
         let wt = root.join(".worktrees/wt-main");
         std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-        git(root, &["worktree", "add", "-q", wt.to_str().unwrap(), "main"]);
+        git(
+            root,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
 
         let db = Db::open().unwrap();
         let repo_path = root.to_string_lossy().into_owned();
@@ -1669,8 +1687,10 @@ mod tests {
         db.put_workspace(&repo_path, "repo", "repo").unwrap();
         db.put_worktree("repo/main", &repo_path, &wt_path, "main", None, None)
             .unwrap();
-        let mut cfg = Config::default();
-        cfg.worktrees_dir = root.join(".worktrees").to_string_lossy().into_owned();
+        let cfg = Config {
+            worktrees_dir: root.join(".worktrees").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
 
         run_at(
             &cfg,

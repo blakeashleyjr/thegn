@@ -2234,12 +2234,11 @@ async fn with_daemon_teardown(
     // On Unix, unlink only our socket inode while holding the same lock as
     // binders. On Windows `sock` is a path seed, not a filesystem entry.
     #[cfg(unix)]
-    if let Some((dev, ino)) = _socket_identity {
-        if let Err(error) =
+    if let Some((dev, ino)) = _socket_identity
+        && let Err(error) =
             thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(_sock, dev, ino).await
-        {
-            tracing::warn!(target: "thegn::daemon", %error, path = %_sock.display(), "could not remove bound control socket during teardown");
-        }
+    {
+        tracing::warn!(target: "thegn::daemon", %error, path = %_sock.display(), "could not remove bound control socket during teardown");
     }
     result
 }

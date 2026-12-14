@@ -491,7 +491,10 @@ fn run_with_writer<'a>(
 }
 
 #[cfg(test)]
-static TEST_HANDOFF_WRITER: Mutex<Option<fn(&str, &str) -> Result<PathBuf>>> = Mutex::new(None);
+type HandoffWriter = fn(&str, &str) -> Result<PathBuf>;
+
+#[cfg(test)]
+static TEST_HANDOFF_WRITER: Mutex<Option<HandoffWriter>> = Mutex::new(None);
 
 #[cfg(test)]
 pub(crate) fn set_test_handoff_writer(writer: Option<fn(&str, &str) -> Result<PathBuf>>) {

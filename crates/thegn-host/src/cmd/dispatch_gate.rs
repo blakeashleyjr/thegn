@@ -643,8 +643,8 @@ fn valid_oid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        branch_ref_refusal, classify_branch_ref, gate_row, observed_branch_ref, pipeline_merge_admission,
-        trusted_gate_for, trusted_land_gate, trusted_land_gate_id,
+        branch_ref_refusal, classify_branch_ref, gate_row, observed_branch_ref,
+        pipeline_merge_admission, trusted_gate_for, trusted_land_gate, trusted_land_gate_id,
     };
     use crate::integrate::{GateErrorClass, GatePhase, GateVerdict};
     use std::path::{Path, PathBuf};
@@ -998,11 +998,17 @@ mod tests {
         let refusal = error.downcast_ref::<super::GateRunRefusal>().unwrap();
         assert_eq!(refusal.id, id);
         assert!(
-            refusal.message.starts_with("could not read the worktree's branch: "),
+            refusal
+                .message
+                .starts_with("could not read the worktree's branch: "),
             "{}",
             refusal.message
         );
-        assert!(refusal.message.contains("not valid UTF-8"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("not valid UTF-8"),
+            "{}",
+            refusal.message
+        );
     }
 
     #[test]

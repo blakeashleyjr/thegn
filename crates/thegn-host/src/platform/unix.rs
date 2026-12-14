@@ -1758,6 +1758,7 @@ mod autopilot_status_path_tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test fixture git")]
     fn status_rejects_non_utf8_path_from_a_real_git_checkout() {
         let temp = tempfile::tempdir().expect("tempdir");
         let checkout = temp

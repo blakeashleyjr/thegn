@@ -83,10 +83,6 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI/shim path (`thegn mcp proxy`, `mcp status`, doctor) — never the event loop; see the module doc"
-)]
 fn git_path(cwd: &Path, args: &[&str]) -> Option<std::path::PathBuf> {
     thegn_core::util::git_out_path(cwd, args).ok()
 }
