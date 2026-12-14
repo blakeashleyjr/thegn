@@ -1157,7 +1157,7 @@ raise SystemExit(3)
         assert_eq!(accepted, (0..32).collect::<Vec<_>>());
         assert_eq!(pending, VecDeque::from_iter(32..70));
 
-        available = 32;
+        available = 38; // exactly the 38 requests still pending
         admit_denials(&mut pending, |response| {
             if available == 0 {
                 return Err(thegn_svc::plugin::session::SessionFailure::Full);
