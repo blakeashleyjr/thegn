@@ -296,7 +296,7 @@ impl Db {
     ) -> Result<usize> {
         // A crawl root spelled with a trailing slash (or other non-canonical
         // separators) must still match its files and its registered owner.
-        let root_identity = path_identity(&path_from_index_key(trim_root(root)));
+        let root_identity = path_identity(Path::new(trim_root(root)));
         let files = {
             let mut stmt = self.conn().prepare("SELECT DISTINCT file FROM sem_entity")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -311,24 +311,21 @@ impl Db {
         };
         let listed: HashSet<std::path::PathBuf> = listed
             .iter()
-            .map(|path| path_identity(&path_from_index_key(path)))
+            .map(|path| path_identity(Path::new(path)))
             .collect();
         let stale: Vec<String> = files
             .into_iter()
             .filter(|file| {
-                let native_path = path_from_index_key(file);
-                let identity = path_identity(&native_path);
+                let identity = path_identity(Path::new(file));
                 identity.starts_with(&root_identity)
                     && !listed.contains(&identity)
-                    && file_is_gone(&native_path)
+                    && file_is_gone(Path::new(file))
             })
             .filter(|file| {
                 roots
                     .iter()
                     .map(|registered| path_identity(Path::new(trim_root(registered))))
-                    .filter(|registered| {
-                        path_identity(&path_from_index_key(file)).starts_with(registered)
-                    })
+                    .filter(|registered| path_identity(Path::new(file)).starts_with(registered))
                     .max_by_key(|registered| registered.as_os_str().len())
                     .is_none_or(|owner| owner == root_identity)
             })
@@ -394,8 +391,7 @@ impl Db {
         let stale_files: Vec<&str> = candidate_files
             .into_iter()
             .filter(|file| {
-                let native_path = path_from_index_key(file);
-                let path = native_path.as_path();
+                let path = Path::new(file);
                 if !file_is_gone(path) {
                     return false;
                 }
@@ -439,36 +435,6 @@ impl Db {
 /// temporarily unreadable directory; an undeterminable path keeps its rows.
 fn file_is_gone(path: &Path) -> bool {
     matches!(path.try_exists(), Ok(false))
-}
-
-/// Decode the semantic index's reversible percent-escaped native path key.
-fn path_from_index_key(key: &str) -> std::path::PathBuf {
-    let bytes = key.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'%'
-            && cursor + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[cursor + 1]), hex_value(bytes[cursor + 2]))
-        {
-            decoded.push((high << 4) | low);
-            cursor += 3;
-        } else {
-            decoded.push(bytes[cursor]);
-            cursor += 1;
-        }
-    }
-    crate::util::path_from_git_bytes(&decoded).unwrap_or_else(|| Path::new(key).to_path_buf())
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Resolve existing ancestors so absent files reached through a symlink share

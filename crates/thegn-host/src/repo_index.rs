@@ -49,13 +49,9 @@ pub struct CrawlOutcome {
     pub indexed: usize,
     /// The listing exceeded the cap: the index is honestly partial.
     pub partial: bool,
-    /// `git ls-files` ran (even if it exited nonzero).
+    /// `git ls-files` ran (even if it listed nothing): the pass is complete, as
+    /// opposed to a git that could not be run, which must be retried.
     pub listed: bool,
-    /// `git ls-files` exited zero, so the listing (possibly empty) is the
-    /// worktree's real file set. Only such a pass is a completed crawl; a git
-    /// that failed (dubious ownership, corrupt index) indexed nothing and must
-    /// be retried.
-    pub succeeded: bool,
 }
 
 /// The git-listed, tree-sitter-served files under `root`, as paths relative to
@@ -81,12 +77,11 @@ fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
         });
     }
     Some(GitTsFiles {
-        files: out
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|raw| !raw.is_empty())
-            .filter_map(|raw| crate::platform::path_from_git_bytes(raw).ok())
-            .filter(|rel| Lang::from_path(&rel.to_string_lossy()).is_some())
+        files: String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .filter(|rel| Lang::from_path(rel).is_some())
+            .map(PathBuf::from)
             .collect(),
         succeeded: true,
     })
@@ -98,7 +93,7 @@ fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
 /// unreadable file is skipped, never fatal.
 pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
     let cap = cap.max(1);
-    let root_s = crate::platform::path_index_key(root);
+    let root_s = root.to_string_lossy().into_owned();
     let listing = git_ts_files(root);
     let listed = listing.is_some();
     let succeeded = listing.as_ref().is_some_and(|listing| listing.succeeded);
@@ -107,7 +102,7 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
     let partial = ts_files > cap;
     let whole_listing: HashSet<String> = files
         .iter()
-        .map(|rel| crate::platform::path_index_key(&root.join(rel)))
+        .map(|rel| root.join(rel).to_string_lossy().into_owned())
         .collect();
 
     let mut outcome = CrawlOutcome {
@@ -116,7 +111,6 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         indexed: 0,
         partial,
         listed,
-        succeeded,
     };
 
     for rel in files.into_iter().take(cap) {
@@ -124,7 +118,7 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
             continue;
         };
         let abs = root.join(&rel);
-        let abs_s = crate::platform::path_index_key(&abs);
+        let abs_s = abs.to_string_lossy().into_owned();
         let Ok(src) = std::fs::read_to_string(&abs) else {
             continue;
         };
@@ -189,7 +183,7 @@ pub struct MapLoad {
 }
 
 pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>) -> MapLoad {
-    let root_s = crate::platform::path_index_key(root);
+    let root_s = root.to_string_lossy().into_owned();
 
     // Inline first-use crawl when the index is empty for this worktree.
     let mut rows = db.entities_under(&root_s).unwrap_or_default();
@@ -212,7 +206,7 @@ pub fn load_repo_map_read_only(
     file_filter: Option<&str>,
 ) -> anyhow::Result<MapLoad> {
     if let Some(db) = db {
-        match db.entities_under(&crate::platform::path_index_key(root)) {
+        match db.entities_under(&root.to_string_lossy()) {
             Ok(rows) if !rows.is_empty() => {
                 return Ok(load_map_from_rows(root, cap, db, file_filter, rows, None));
             }
@@ -224,7 +218,7 @@ pub fn load_repo_map_read_only(
 
     let scratch = Db::open_memory()?;
     let outcome = crawl_worktree(root, cap, &scratch);
-    let rows = scratch.entities_under(&crate::platform::path_index_key(root))?;
+    let rows = scratch.entities_under(&root.to_string_lossy())?;
     Ok(load_map_from_rows(
         root,
         cap,
@@ -256,6 +250,7 @@ fn load_map_from_rows(
     rows: Vec<SemEntityRow>,
     listed_ts_files: Option<usize>,
 ) -> MapLoad {
+    let root_s = root.to_string_lossy().into_owned();
     let ts_files = listed_ts_files
         .unwrap_or_else(|| git_ts_files(root).map_or(0, |listing| listing.files.len()));
     let partial = ts_files > cap.max(1);
@@ -265,17 +260,14 @@ fn load_map_from_rows(
         .into_iter()
         .collect();
 
-    let root_display = root.to_string_lossy();
-    let root_prefix = format!("{}/", root_display.trim_end_matches('/'));
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let want_file = file_filter.map(|f| f.trim_start_matches("./").to_string());
     let mut entities: Vec<MapEntity> = Vec::new();
     for r in rows {
-        let display_file = crate::platform::path_from_index_key(&r.file)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| r.file.clone());
-        let rel = display_file
+        let rel = r
+            .file
             .strip_prefix(&root_prefix)
-            .unwrap_or(&display_file)
+            .unwrap_or(&r.file)
             .to_string();
         if let Some(want) = &want_file
             && &rel != want
@@ -311,10 +303,6 @@ thread_local! {
     /// so the loop hook is one call.
     static LAST_CRAWL: std::cell::RefCell<std::collections::HashMap<PathBuf, std::time::Instant>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    /// Print captured by the latest attempt, including failed attempts. This
-    /// distinguishes a print-less startup attempt from a failed live attempt.
-    static LAST_ATTEMPT_PRINT: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<crate::diff_watch::WatchPrint>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// The change print at which each root's crawl last COMPLETED. The crawl reads
@@ -324,57 +312,6 @@ thread_local! {
 /// live watcher the 20 s debounce is the only gate, as before.
 static CRAWLED: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 
-/// Whether a pass may be recorded as the root's completed crawl: only one whose
-/// git listing succeeded (an empty listing included).
-fn completed_crawl(outcome: &CrawlOutcome) -> bool {
-    outcome.succeeded
-}
-
-/// Roots with a crawl task running. Inserted on the loop, cleared by the
-/// blocking task, so it is shared rather than thread-local.
-static IN_FLIGHT: std::sync::Mutex<Option<HashSet<PathBuf>>> = std::sync::Mutex::new(None);
-
-fn crawl_in_flight(root: &Path) -> bool {
-    IN_FLIGHT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|set| set.contains(root))
-}
-
-/// Holds `root` in [`IN_FLIGHT`] for the life of one crawl task; dropping it
-/// (task end or panic) releases the root.
-struct InFlightCrawl {
-    root: PathBuf,
-}
-
-impl InFlightCrawl {
-    /// `None` when a crawl of `root` is already in flight.
-    fn begin(root: &Path) -> Option<Self> {
-        let mut guard = IN_FLIGHT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .get_or_insert_with(HashSet::new)
-            .insert(root.to_path_buf())
-            .then(|| Self {
-                root: root.to_path_buf(),
-            })
-    }
-}
-
-impl Drop for InFlightCrawl {
-    fn drop(&mut self) {
-        if let Some(set) = IN_FLIGHT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            set.remove(&self.root);
-        }
-    }
-}
-
 /// Whether the active root is due for a crawl: never crawled this session, or
 /// its debounce elapsed (and, under a live watcher, something changed since the
 /// last completed crawl). Records the decision (marks it crawled now) so the same
@@ -382,22 +319,12 @@ impl Drop for InFlightCrawl {
 /// the crawl completes.
 fn due(root: &Path) -> Option<Option<crate::diff_watch::WatchPrint>> {
     let (print, unchanged) = CRAWLED.check(root);
-    due_for_print(root, print, unchanged)
-}
-
-fn due_for_print(
-    root: &Path,
-    print: Option<crate::diff_watch::WatchPrint>,
-    unchanged: bool,
-) -> Option<Option<crate::diff_watch::WatchPrint>> {
     if unchanged {
         return None;
     }
-    // Catch up immediately only when transitioning from a print-less attempt
-    // to the first live watcher print. Failed attempts under that live print
-    // still respect the normal retry debounce.
-    let catch_up = print.is_some()
-        && LAST_ATTEMPT_PRINT.with(|m| m.borrow().get(root).is_some_and(Option::is_none));
+    // The first crawl under a live print is the catch-up for the print-less
+    // startup crawl (see `Seen::marked`): due now, whatever the debounce says.
+    let catch_up = print.is_some() && !CRAWLED.marked(root);
     let due_by_clock = LAST_CRAWL.with(|m| {
         let mut m = m.borrow_mut();
         let now = std::time::Instant::now();
@@ -418,9 +345,6 @@ fn due_for_print(
                 .insert(root.to_path_buf(), std::time::Instant::now());
         });
     }
-    LAST_ATTEMPT_PRINT.with(|m| {
-        m.borrow_mut().insert(root.to_path_buf(), print);
-    });
     Some(print)
 }
 
@@ -442,30 +366,19 @@ pub(crate) fn maybe_spawn_crawl(
     let Some(cwd) = cwd else {
         return;
     };
-    // A crawl of this root is still running (a huge worktree can outlast the
-    // debounce): starting another would write and prune the same rows twice.
-    if crawl_in_flight(&cwd) {
-        return;
-    }
     let Some(print) = due(&cwd) else {
-        return;
-    };
-    let Some(in_flight) = InFlightCrawl::begin(&cwd) else {
         return;
     };
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        // Cleared when the task ends, however it ends.
-        let _in_flight = in_flight;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         let Ok(db) = Db::open() else {
             return;
         };
         let outcome = crawl_worktree(&cwd, cap, &db);
-        // A listing that could not be read, or a git that exited nonzero,
-        // yields an empty pass, which is not a completed crawl: leave it
-        // unrecorded so the next due tick (the debounce throttles it) retries.
-        if completed_crawl(&outcome) {
+        // A listing that could not be read yields an empty pass, which is not a
+        // completed crawl: leave it unrecorded so the next due tick retries.
+        if outcome.listed {
             CRAWLED.mark(&cwd, print);
         }
         if outcome.changed {
@@ -484,9 +397,8 @@ pub fn index_symbol_matches(
     max: usize,
     db: &Db,
 ) -> Vec<(String, u64, String, &'static str)> {
-    let root_s = crate::platform::path_index_key(root);
-    let root_display = root.to_string_lossy();
-    let root_prefix = format!("{}/", root_display.trim_end_matches('/'));
+    let root_s = root.to_string_lossy().into_owned();
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let needle = query.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
@@ -497,12 +409,10 @@ pub fn index_symbol_matches(
         if !needle.is_empty() && !r.name.to_ascii_lowercase().contains(&needle) {
             continue;
         }
-        let display_file = crate::platform::path_from_index_key(&r.file)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| r.file.clone());
-        let rel = display_file
+        let rel = r
+            .file
             .strip_prefix(&root_prefix)
-            .unwrap_or(&display_file)
+            .unwrap_or(&r.file)
             .to_string();
         if seen.insert((rel.clone(), r.start_line)) {
             out.push((rel, r.start_line as u64, r.name, r.kind.label()));
@@ -542,7 +452,6 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let first = crawl_worktree(&root, 100, &db);
         assert!(first.listed);
-        assert!(completed_crawl(&first));
         assert_eq!(first.indexed, 2);
         let initial = db.entities_under(&root.to_string_lossy()).unwrap();
         assert!(initial.iter().any(|entity| entity.file.ends_with("/a.rs")));
@@ -650,146 +559,6 @@ mod tests {
             !second.changed,
             "an unchanged zero-entity file must not wake the UI on every crawl"
         );
-    }
-
-    /// THE-3520: a git that runs but exits nonzero (here: not a repository)
-    /// must not count as a completed crawl, or a live watcher would skip the
-    /// root as unchanged though nothing was indexed.
-    #[test]
-    fn failed_listing_is_not_a_completed_crawl() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        fs::write(root.join("lib.rs"), "pub fn orphan() {}\n").unwrap();
-
-        let db = Db::open_memory().unwrap();
-        let outcome = crawl_worktree(&root, 100, &db);
-        assert!(outcome.listed, "git itself ran");
-        assert!(
-            !completed_crawl(&outcome),
-            "a nonzero ls-files is not a completed crawl"
-        );
-        assert_eq!(outcome.indexed, 0);
-    }
-
-    #[test]
-    fn failed_live_attempt_retries_after_debounce_not_on_every_refresh() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let print = crate::diff_watch::WatchPrint::for_test(17, 3);
-        LAST_CRAWL.with(|times| {
-            times
-                .borrow_mut()
-                .insert(root.clone(), std::time::Instant::now());
-        });
-        LAST_ATTEMPT_PRINT.with(|prints| {
-            prints.borrow_mut().insert(root.clone(), None);
-        });
-
-        assert_eq!(due_for_print(&root, Some(print), false), Some(Some(print)));
-        assert_eq!(
-            due_for_print(&root, Some(print), false),
-            None,
-            "a failed attempt under this live print remains debounced"
-        );
-        LAST_CRAWL.with(|times| {
-            times.borrow_mut().insert(
-                root.clone(),
-                std::time::Instant::now() - CRAWL_DEBOUNCE - std::time::Duration::from_secs(1),
-            );
-        });
-        assert_eq!(
-            due_for_print(&root, Some(print), false),
-            Some(Some(print)),
-            "the same print becomes retryable after the throttle"
-        );
-    }
-
-    /// THE-3520: a tracked non-UTF-8 path is read through its raw bytes rather
-    /// than a lossy U+FFFD name that does not exist on disk.
-    #[test]
-    fn crawl_indexes_non_utf8_tracked_path() {
-        if !crate::platform::sound_process::test_support::UNIX {
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        assert!(git(temp.path(), &["init", "-q"]).success());
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let name = crate::platform::path_from_git_bytes(b"\xff.rs").unwrap();
-        fs::write(root.join(&name), "pub fn latin1_named() {}\n").unwrap();
-        #[expect(clippy::disallowed_methods)]
-        let added = thegn_core::util::git_cmd(&root)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("add")
-            .arg(&name)
-            .status()
-            .unwrap();
-        assert!(added.success());
-
-        let db = Db::open_memory().unwrap();
-        let outcome = crawl_worktree(&root, 100, &db);
-        assert!(outcome.succeeded);
-        assert_eq!(outcome.ts_files, 1);
-        assert_eq!(outcome.indexed, 1, "the non-UTF-8 file was read");
-        let rows = db.entities_under(&root.to_string_lossy()).unwrap();
-        assert!(rows.iter().any(|row| row.name == "latin1_named"));
-    }
-
-    #[test]
-    fn crawl_keeps_distinct_non_utf8_paths_through_the_missing_file_sweep() {
-        if !crate::platform::sound_process::test_support::UNIX {
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        assert!(git(temp.path(), &["init", "-q"]).success());
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let first = crate::platform::path_from_git_bytes(b"\xff.rs").unwrap();
-        let second = crate::platform::path_from_git_bytes(b"\xfe.rs").unwrap();
-        fs::write(root.join(&first), "pub fn first_path() {}\n").unwrap();
-        fs::write(root.join(&second), "pub fn second_path() {}\n").unwrap();
-        #[expect(clippy::disallowed_methods)]
-        let added = thegn_core::util::git_cmd(&root)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("add")
-            .arg(&first)
-            .arg(&second)
-            .status()
-            .unwrap();
-        assert!(added.success());
-
-        let db = Db::open_memory().unwrap();
-        use thegn_core::store::WorkspaceStore;
-        let root_text = root.to_string_lossy().into_owned();
-        db.put_worktree("test", &root_text, &root_text, "main", None, None)
-            .unwrap();
-        let first_pass = crawl_worktree(&root, 100, &db);
-        assert_eq!(first_pass.indexed, 2);
-        db.prune_stale_cache_slice(0, 512).unwrap();
-        let rows = db
-            .entities_under(&crate::platform::path_index_key(&root))
-            .unwrap();
-        assert!(rows.iter().any(|row| row.name == "first_path"));
-        assert!(rows.iter().any(|row| row.name == "second_path"));
-        assert_eq!(rows.len(), 2);
-    }
-
-    /// THE-3520: a crawl longer than the debounce must not let a second crawl
-    /// of the same root start until the first one's task ends.
-    #[test]
-    fn production_trigger_refuses_an_in_flight_root() {
-        let root = PathBuf::from("/build-host-1/in-flight-root");
-        let other = PathBuf::from("/build-host-1/other-root");
-        let first = InFlightCrawl::begin(&root).expect("first crawl starts");
-        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
-        maybe_spawn_crawl(true, Some(root.clone()), 100, &waker);
-        assert!(
-            crawl_in_flight(&root),
-            "the production trigger did not release it"
-        );
-        let unrelated = InFlightCrawl::begin(&other).expect("other roots are independent");
-        drop(first);
-        assert!(!crawl_in_flight(&root));
-        assert!(InFlightCrawl::begin(&root).is_some());
-        drop(unrelated);
     }
 
     #[test]
