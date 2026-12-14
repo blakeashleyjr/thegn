@@ -3208,6 +3208,107 @@ pub(crate) fn verify_v126_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v127: a bounded cache of the last successful sandbox backend per local
+/// host/config/runtime identity.
+pub(crate) fn migrate_v127(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_hints (
+           host_identity TEXT NOT NULL
+             CHECK(length(CAST(host_identity AS BLOB)) BETWEEN 1 AND 256),
+           config_fingerprint TEXT NOT NULL
+             CHECK(length(CAST(config_fingerprint AS BLOB)) BETWEEN 1 AND 128),
+           binary_identity TEXT NOT NULL
+             CHECK(length(CAST(binary_identity AS BLOB)) BETWEEN 1 AND 256),
+           backend TEXT NOT NULL
+             CHECK(length(CAST(backend AS BLOB)) BETWEEN 1 AND 32),
+           succeeded_at_ms INTEGER NOT NULL CHECK(succeeded_at_ms >= 0),
+           generation INTEGER NOT NULL CHECK(generation > 0),
+           PRIMARY KEY(host_identity, config_fingerprint, binary_identity)
+         );
+         CREATE INDEX IF NOT EXISTS idx_sandbox_backend_hints_age
+           ON sandbox_backend_hints(succeeded_at_ms DESC, generation DESC);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v127_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT host_identity, config_fingerprint, binary_identity, backend,
+                succeeded_at_ms, generation FROM sandbox_backend_hints LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v127 sandbox_backend_hints is unusable ({error})"))?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master
+         WHERE type='index' AND name='idx_sandbox_backend_hints_age'",
+        [],
+        |_| Ok(()),
+    )?;
+    let mut has_primary_key = false;
+    for (index_name, origin) in {
+        let mut statement = conn.prepare(
+            "SELECT name, origin FROM pragma_index_list('sandbox_backend_hints') ORDER BY seq",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } {
+        if origin != "pk" {
+            continue;
+        }
+        let columns = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([index_name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if columns
+            == vec![
+                "host_identity".to_string(),
+                "config_fingerprint".to_string(),
+                "binary_identity".to_string(),
+            ]
+        {
+            has_primary_key = true;
+            break;
+        }
+    }
+    if !has_primary_key {
+        bail!("schema v127 sandbox_backend_hints is missing its composite primary key");
+    }
+    Ok(())
+}
+
+/// v128: retain the global sandbox hint generation fence after bounded-row
+/// eviction.
+pub(crate) fn migrate_v128(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_hint_fence (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           last_generation INTEGER NOT NULL CHECK(last_generation >= 0)
+         );
+         INSERT OR IGNORE INTO sandbox_backend_hint_fence (id, last_generation)
+           SELECT 1, COALESCE(MAX(generation), 0) FROM sandbox_backend_hints;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v128_schema(conn: &Connection) -> Result<()> {
+    let generation: i64 = conn
+        .query_row(
+            "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("schema v128 sandbox backend hint fence is unusable ({error})")
+        })?;
+    if generation < 0 {
+        bail!("schema v128 sandbox backend hint fence has a negative generation");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);

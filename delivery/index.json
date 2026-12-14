@@ -2961,6 +2961,18 @@
       "summary": "Worker-authored overlap waivers are rejected, and landed prerequisites remain successful; immutable chunk identity, dependency generations, and pair-bound approvals remain follow-up work."
     },
     {
+      "change": "remember-sandbox-backend-hints",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3109",
+          "project": "Sandbox & Remote 00: Shared contracts"
+        }
+      ],
+      "summary": "Persist bounded, advisory sandbox backend proofs with refreshable misses and generation fencing across eviction."
+    },
+    {
       "change": "remote-daily-loop",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
