@@ -201,6 +201,23 @@ fn register_worktree_row(
     .map_err(|e| anyhow::anyhow!("persist worktree launch intent: {e}"))
 }
 
+fn rollback_registered_creation(
+    cfg: &Config,
+    repo_root: &Path,
+    path: &Path,
+    branch: &str,
+    path_s: &str,
+    db: &Db,
+    primary: String,
+) -> String {
+    let error = match crate::worktree_lifecycle::rollback_remove(cfg, repo_root, path, branch) {
+        Ok(()) => primary,
+        Err(cleanup) => format!("{primary}; rollback failed: {cleanup}"),
+    };
+    let _ = db.del_worktree(path_s); // best-effort: registry rows are a cache of git worktrees
+    error
+}
+
 /// The Alt+w modal, a single-plane form: branch name (the configured prefix is
 /// fixed chrome, the tail is editable), host (execution env), sandbox backend,
 /// and program. All render at once; focus starts on the program list. Pure over
@@ -1235,6 +1252,10 @@ impl CreationProgress {
         let mut plan = crate::loading::plan::LoadPlan::new();
         for (step, state, detail) in &self.rows {
             let vs = state.to_visual();
+            let detail = match (state, detail) {
+                (StepState::Failed(error), _) => Some(error.clone()),
+                (_, detail) => detail.clone(),
+            };
             plan = match detail {
                 Some(d) => plan.step_detail(step.label(), vs, d.clone()),
                 None => plan.step(step.label(), vs),
@@ -1248,8 +1269,9 @@ impl CreationProgress {
             self.failed = true;
         }
         if let Some(row) = self.rows.iter_mut().find(|(s, _, _)| *s == step) {
+            let state_changed = row.1 != state;
             row.1 = state;
-            if detail.is_some() {
+            if detail.is_some() || state_changed {
                 row.2 = detail;
             }
         }
@@ -1767,13 +1789,12 @@ pub fn run_worker(
     // Reuse the speculative prep only when it matches the submitted (env,
     // backend); otherwise (no prep, or the user changed host/sandbox after the
     // last PrepChosen) prepare now with the submitted choice.
-    let reuse = choices.profile.is_none()
-        && prepped
-            .as_ref()
-            .map(|(e, b, profile, _)| {
-                *e == choices.env && *b == choices.sandbox && *profile == choices.profile
-            })
-            .unwrap_or(false);
+    let reuse = prepped
+        .as_ref()
+        .map(|(e, b, profile, _)| {
+            *e == choices.env && *b == choices.sandbox && *profile == choices.profile
+        })
+        .unwrap_or(false);
     let (_env_used, _backend_label, sandbox) = if reuse {
         {
             let (env, backend, _profile, outcome) = prepped.expect("reuse implies prepped is Some");
@@ -1819,38 +1840,29 @@ pub fn run_worker(
     // sandbox via `GitLoc::Provider`. The row + env/sandbox/agent pins were
     // already written before prep; this upsert just fills in `location`.
     step(CreateStep::Register, StepState::Running, None);
-    match open_db() {
-        Ok(db) => {
-            if let Err(e) = register_worktree_row(
-                &db,
-                cfg,
-                root,
-                &tab,
-                &branch,
-                &path_s,
-                &choices,
-                sandbox.location.as_deref(),
-            ) {
-                let error =
-                    match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, &branch) {
-                        Ok(()) => e.to_string(),
-                        Err(cleanup) => format!("{e}; rollback failed: {cleanup}"),
-                    };
-                fail(CreateStep::Register, error);
-                return;
-            }
-            step(CreateStep::Register, StepState::Done, None);
-        }
-        Err(e) => {
-            let error = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, &branch)
-            {
-                Ok(()) => format!("db: {e}"),
-                Err(cleanup) => format!("db: {e}; rollback failed: {cleanup}"),
-            };
-            fail(CreateStep::Register, error);
-            return;
-        }
+    if let Err(e) = register_worktree_row(
+        &db,
+        cfg,
+        root,
+        &tab,
+        &branch,
+        &path_s,
+        &choices,
+        sandbox.location.as_deref(),
+    ) {
+        let error = rollback_registered_creation(
+            cfg,
+            root,
+            &path,
+            &branch,
+            &path_s,
+            &db,
+            e.to_string(),
+        );
+        fail(CreateStep::Register, error);
+        return;
     }
+    step(CreateStep::Register, StepState::Done, None);
 
     // Lifecycle post-create owns the legacy sandbox.prepare alias too. It runs
     // after the existing built-in provisioning and before the first pane is
@@ -1890,9 +1902,18 @@ pub fn run_worker(
     ) {
         Ok(spec) => spec,
         Err(error) => {
+            let error = rollback_registered_creation(
+                cfg,
+                root,
+                &path,
+                &branch,
+                &path_s,
+                &db,
+                format!("sandbox launch refused: {error}"),
+            );
             fail(
                 CreateStep::Register,
-                format!("sandbox launch refused: {error}"),
+                error,
             );
             return;
         }
@@ -2678,6 +2699,171 @@ mod tests {
         assert!(!cp.failed);
         cp.apply(CreateStep::Register, StepState::Failed("boom".into()), None);
         assert!(cp.failed);
+        assert_eq!(
+            cp.to_load_steps()[CreateStep::ALL
+                .iter()
+                .position(|step| *step == CreateStep::Register)
+                .unwrap()]
+                .detail
+                .as_deref(),
+            Some("boom")
+        );
+    }
+
+    #[test]
+    fn progress_clears_stale_detail_when_state_changes_without_detail() {
+        let mut cp = CreationProgress::new("tg/x".into());
+        cp.apply(
+            CreateStep::SandboxPrep,
+            StepState::Done,
+            Some("podman".into()),
+        );
+        cp.apply(CreateStep::SandboxPrep, StepState::Running, None);
+
+        let step = CreateStep::ALL
+            .iter()
+            .position(|step| *step == CreateStep::SandboxPrep)
+            .unwrap();
+        assert_eq!(cp.to_load_steps()[step].detail, None);
+        cp.apply(CreateStep::SandboxPrep, StepState::Failed("unavailable".into()), None);
+        assert_eq!(
+            cp.to_load_steps()[step].detail.as_deref(),
+            Some("unavailable")
+        );
+    }
+
+    #[test]
+    fn worker_rolls_back_worktree_and_registry_when_launch_spec_is_refused() {
+        let repo = temp_repo("compose-refused");
+        let db_path = repo.join("state/thegn.db");
+        let mut cfg = test_cfg();
+        Config::apply_toml_overlay(
+            &mut cfg,
+            "[[agents]]\nname = 'held'\ncommand = 'pi'\nharness = 'pi'\npermissions = ['Read']\n",
+        )
+        .unwrap();
+        let events = drive_worker_cfg(
+            cfg,
+            &repo,
+            "tg/compose-refused",
+            vec![
+                WizardCmd::PrepChosen {
+                    env: "default".into(),
+                    sandbox: "host".into(),
+                    profile: None,
+                },
+                WizardCmd::Submit(WizardChoices {
+                    name: NameChoice::Generated,
+                    env: "default".into(),
+                    sandbox: "host".into(),
+                    profile: None,
+                    agent: "held".into(),
+                }),
+            ],
+            &db_path,
+        );
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CreateEvent::Failed {
+                step: CreateStep::Register,
+                error,
+                ..
+            } if error.contains("sandbox launch refused")
+        )));
+        assert!(!repo.join(".worktrees/tg-compose-refused").exists());
+        assert!(!worktree::BranchSet::load(&repo).taken("tg/compose-refused"));
+        let db = Db::open_at(&db_path).unwrap();
+        assert!(db.worktrees().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
+    }
+
+    #[test]
+    fn registered_creation_rollback_removes_checkout_branch_and_db_row() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = temp_repo("register-rollback");
+        let path = repo.join(".worktrees/tg-register-rollback");
+        let path_s = path.to_string_lossy().into_owned();
+        let branch = "tg/register-rollback";
+        let cfg = test_cfg();
+        worktree::add_checked_with_state(&repo, branch, "main", &path, &cfg).unwrap();
+        let db_path = repo.join("state/thegn.db");
+        let db = Db::open_at(&db_path).unwrap();
+        let choices = WizardChoices {
+            name: NameChoice::Generated,
+            env: "default".into(),
+            sandbox: "host".into(),
+            profile: None,
+            agent: "shell".into(),
+        };
+        register_worktree_row(
+            &db,
+            &cfg,
+            &repo,
+            "tab",
+            branch,
+            &path_s,
+            &choices,
+            None,
+        )
+        .unwrap();
+
+        let error = rollback_registered_creation(
+            &cfg,
+            &repo,
+            &path,
+            branch,
+            &path_s,
+            &db,
+            "second registration failed".into(),
+        );
+
+        assert_eq!(error, "second registration failed");
+        assert!(!path.exists());
+        assert!(!worktree::BranchSet::load(&repo).taken(branch));
+        assert!(db.worktrees().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
+    }
+
+    #[test]
+    fn worker_reuses_speculative_prep_with_profile_override() {
+        let repo = temp_repo("profile-prep-reuse");
+        let db_path = repo.join("state/thegn.db");
+        let profile = thegn_core::config::SandboxProfile::Hardened;
+        let events = drive_worker(
+            &repo,
+            "tg/profile-prep-reuse",
+            vec![
+                WizardCmd::PrepChosen {
+                    env: "default".into(),
+                    sandbox: "host".into(),
+                    profile: Some(profile),
+                },
+                WizardCmd::Submit(WizardChoices {
+                    name: NameChoice::Generated,
+                    env: "default".into(),
+                    sandbox: "host".into(),
+                    profile: Some(profile),
+                    agent: "shell".into(),
+                }),
+            ],
+            &db_path,
+        );
+
+        assert!(!expect_done(&events).spec.argv.is_empty());
+        let completed_preps = events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                CreateEvent::Step {
+                    step: CreateStep::SandboxPrep,
+                    state: StepState::Done,
+                    ..
+                }
+            ))
+            .count();
+        assert_eq!(completed_preps, 1, "submitted profile reuses its prep");
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
     }
 
     #[test]

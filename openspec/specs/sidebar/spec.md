@@ -42,6 +42,12 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+#### Scenario: A terminal creation failure leaves no worktree row
+
+- **WHEN** registration or launch-spec composition fails after the checkout
+  was registered
+- **THEN** the wizard rolls back the checkout and removes its registry row
+
 ### Requirement: Missing local worktree folders remain recoverable
 
 Sidebar hydration SHALL retain a local worktree registry row when its checkout
