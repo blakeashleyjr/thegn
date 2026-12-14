@@ -3,6 +3,8 @@
 
 Most operations are local and credential-free. Publication-ledger commands use
 Git to read and update a remote repository ref; callers supply its credentials.
+The trusted consumer command also invokes GitHub CLI and Git to authenticate
+release provenance.
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 TRUSTED_NAME_RE = re.compile(r"(?:thegn[A-Za-z0-9._+-]*|SHA256SUMS)")
 # Static x86_64-linux-musl resident bridge shipped beside the host binary.
 BRIDGE_NAME = "thegn-musl"
+RELEASE_IDENTITY_NAME = "thegn-release-identity.json"
+RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml"
 TARGET_RE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+){2,}")
 PLACEHOLDER_RE = re.compile(r"@@([A-Z][A-Z0-9_]*)@@")
 RELEASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?")
@@ -787,7 +791,7 @@ def load_staged_digests(path: Path) -> dict[str, str]:
     return value
 
 
-def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
+def _read_release_manifest_snapshot(path: Path) -> bytes:
     descriptor: int | None = None
     try:
         path_metadata = path.lstat()
@@ -806,6 +810,29 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
         os.close(descriptor)
         raise ReleaseError(f"release manifest {path} exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes")
 
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            raw = handle.read(MAX_TRUSTED_DIGESTS_BYTES + 1)
+            if len(raw) > MAX_TRUSTED_DIGESTS_BYTES:
+                raise ReleaseError(f"release manifest {path} exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes")
+            return raw
+    except OSError as error:
+        raise ReleaseError(f"cannot read release manifest {path}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def load_release_manifest_record(
+    path: Path, tag: str, *, snapshot: bytes | None = None
+) -> dict[str, Any]:
+    raw = _read_release_manifest_snapshot(path) if snapshot is None else snapshot
+    if not isinstance(raw, bytes) or len(raw) > MAX_TRUSTED_DIGESTS_BYTES:
+        raise ReleaseError(
+            f"release manifest {path} snapshot exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes"
+        )
+
     def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         value: dict[str, Any] = {}
         for name, item in pairs:
@@ -815,17 +842,9 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
         return value
 
     try:
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = None
-            raw = handle.read(MAX_TRUSTED_DIGESTS_BYTES + 1)
-            if len(raw) > MAX_TRUSTED_DIGESTS_BYTES:
-                raise ReleaseError(f"release manifest {path} exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes")
-            value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ReleaseError(f"cannot read release manifest {path}: {error}") from error
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
 
     value = _object(value, f"release manifest {path}")
     required = {"schema_version", "tag", "commit", "tag_object", "workflow_sha", "run_id", "assets"}
@@ -834,7 +853,9 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise ReleaseError(f"release manifest {path} schema_version must be integer 1")
     if value["tag"] != tag:
-        raise ReleaseError(f"release manifest {path} tag {value['tag']!r} does not match requested tag {tag!r}")
+        raise ReleaseError(
+            f"release manifest {path} tag {value['tag']!r} does not match requested tag {tag!r}"
+        )
     for field_name in ("commit", "tag_object", "workflow_sha", "run_id"):
         _string(value[field_name], f"release manifest {path} {field_name}")
     assets = value["assets"]
@@ -844,16 +865,22 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
     for item in assets:
         asset = _object(item, f"release manifest asset in {path}")
         if set(asset) != {"name", "sha256", "size"}:
-            raise ReleaseError(f"release manifest asset in {path} must contain exactly name, sha256, and size")
+            raise ReleaseError(
+                f"release manifest asset in {path} must contain exactly name, sha256, and size"
+            )
         name = _string(asset["name"], f"release manifest asset name in {path}")
         if name in (".", "..") or TRUSTED_NAME_RE.fullmatch(name) is None:
             raise ReleaseError(f"release manifest asset name in {path} is invalid: {name!r}")
         digest = asset["sha256"]
         if not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
-            raise ReleaseError(f"release manifest asset {name} sha256 in {path} must be lowercase 64-hex SHA-256")
+            raise ReleaseError(
+                f"release manifest asset {name} sha256 in {path} must be lowercase 64-hex SHA-256"
+            )
         size = asset["size"]
         if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-            raise ReleaseError(f"release manifest asset {name} size in {path} must be a non-negative integer")
+            raise ReleaseError(
+                f"release manifest asset {name} size in {path} must be a non-negative integer"
+            )
         if name in entries:
             raise ReleaseError(f"release manifest {path} has duplicate asset name {name}")
         entries[name] = (digest, size)
@@ -1689,6 +1716,101 @@ def load_attestation_verification(path: Path) -> Any:
             os.close(descriptor)
 
 
+def _trusted_consumer_inputs(
+    *,
+    manifest_path: Path,
+    manifest_snapshot: bytes,
+    tag: str,
+    repository: str,
+    server_url: str,
+) -> tuple[Any, Any, str, str]:
+    """Obtain attestation, run metadata, and current tag identity from trusted services."""
+    record = load_release_manifest_record(manifest_path, tag, snapshot=manifest_snapshot)
+    repo_url = f"{server_url}/{repository}"
+    try:
+        run_result = subprocess.run(
+            ["gh", "api", f"repos/{repository}/actions/runs/{record['run_id']}"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ReleaseError(f"cannot run GitHub CLI to verify release identity: {error}") from error
+    if run_result.returncode != 0:
+        raise ReleaseError("cannot retrieve the signed release workflow run from GitHub")
+    try:
+        workflow_run = json.loads(run_result.stdout)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError("GitHub returned malformed release workflow run metadata") from error
+
+    try:
+        remote = subprocess.run(
+            [
+                "git",
+                "ls-remote",
+                f"{repo_url}.git",
+                f"refs/tags/{tag}",
+                f"refs/tags/{tag}^{{}}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ReleaseError(f"cannot run Git to verify the current release tag: {error}") from error
+    if remote.returncode != 0:
+        raise ReleaseError("cannot retrieve the current release tag identity")
+    tag_object = ""
+    peeled_commit = ""
+    for line in remote.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1] == f"refs/tags/{tag}":
+            tag_object = fields[0]
+        elif len(fields) == 2 and fields[1] == f"refs/tags/{tag}^{{}}":
+            peeled_commit = fields[0]
+    if not tag_object or not peeled_commit:
+        raise ReleaseError("release tag is missing or no longer annotated")
+
+    with tempfile.TemporaryDirectory(prefix=".release-verify-") as temporary:
+        snapshot_path = Path(temporary) / manifest_path.name
+        snapshot_path.write_bytes(manifest_snapshot)
+        run_head = workflow_run.get("head_sha") if isinstance(workflow_run, dict) else None
+        if not isinstance(run_head, str):
+            raise ReleaseError("release workflow run has no source commit")
+        try:
+            verified = subprocess.run(
+                [
+                    "gh",
+                    "attestation",
+                    "verify",
+                    str(snapshot_path),
+                    "--repo",
+                    repository,
+                    "--signer-workflow",
+                    f"{repository}/{RELEASE_WORKFLOW_PATH}",
+                    "--source-digest",
+                    run_head,
+                    "--deny-self-hosted-runners",
+                    "--format",
+                    "json",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as error:
+            raise ReleaseError(
+                f"cannot run GitHub CLI attestation verification: {error}"
+            ) from error
+    if verified.returncode != 0:
+        raise ReleaseError("release manifest attestation verification failed")
+    try:
+        verification = json.loads(verified.stdout)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError("GitHub returned malformed attestation verification output") from error
+    return verification, workflow_run, tag_object, peeled_commit
+
+
 def check_publication_identity(
     *,
     manifest_path: Path,
@@ -1699,9 +1821,10 @@ def check_publication_identity(
     commit: str,
     repository: str,
     server_url: str,
+    manifest_snapshot: bytes | None = None,
 ) -> str:
     """Bind a published manifest to its successful release run and current tag."""
-    record = load_release_manifest_record(manifest_path, tag)
+    record = load_release_manifest_record(manifest_path, tag, snapshot=manifest_snapshot)
     oid_pattern = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
     for name, value in (("tag object", tag_object), ("tag commit", commit)):
         if not isinstance(value, str) or oid_pattern.fullmatch(value) is None:
@@ -1722,7 +1845,7 @@ def check_publication_identity(
     if (
         workflow_run.get("status") != "completed"
         or workflow_run.get("conclusion") != "success"
-        or workflow_run.get("path") != ".github/workflows/release.yml"
+        or workflow_run.get("path") != RELEASE_WORKFLOW_PATH
     ):
         raise ReleaseError("manifest run is not a successful release workflow run")
     head_repository = workflow_run.get("head_repository")
@@ -1734,7 +1857,11 @@ def check_publication_identity(
     run_attempt = workflow_run.get("run_attempt")
     check_attestation_verification(
         verification,
-        archive_sha256=_sha256(manifest_path),
+        archive_sha256=hashlib.sha256(
+            manifest_snapshot
+            if manifest_snapshot is not None
+            else _read_release_manifest_snapshot(manifest_path)
+        ).hexdigest(),
         repository=repository,
         server_url=server_url,
         source_digest=source_digest,
@@ -1742,6 +1869,162 @@ def check_publication_identity(
         run_attempt=run_attempt,
     )
     return run_id
+
+
+def stage_verified_binary(
+    *,
+    manifest: Mapping[str, Any],
+    release_manifest_path: Path,
+    verification: Any,
+    workflow_run: Any,
+    tag: str,
+    tag_object: str,
+    commit: str,
+    repository: str,
+    server_url: str,
+    source_digest: str,
+    target: str,
+    assets_dir: Path,
+    output_dir: Path,
+    manifest_snapshot: bytes,
+) -> dict[str, Any]:
+    """Verify a signed release and atomically expose its target binary and identity."""
+    project_repository = manifest["project"]["repository"].rstrip("/")
+    if project_repository != f"{server_url}/{repository}":
+        raise ReleaseError("requested repository does not match the pinned release repository")
+    if not isinstance(source_digest, str) or re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", source_digest
+    ) is None:
+        raise ReleaseError("invalid requested source commit")
+    target_config = manifest["targets"].get(target)
+    if (
+        target_config is None
+        or target_config.get("platform") != "unix"
+        or not target_config.get("enabled")
+    ):
+        raise ReleaseError(f"verified binary staging supports enabled unix targets only: {target}")
+
+    release_record = load_release_manifest_record(
+        release_manifest_path, tag, snapshot=manifest_snapshot
+    )
+    if release_record["commit"] != source_digest:
+        raise ReleaseError("release manifest source commit does not match requested source")
+    if not isinstance(workflow_run, dict) or not isinstance(workflow_run.get("head_sha"), str):
+        raise ReleaseError("malformed workflow run source commit")
+    run_head_commit = workflow_run["head_sha"]
+    if run_head_commit != source_digest:
+        raise ReleaseError("release workflow source commit does not match requested source")
+    run_id = check_publication_identity(
+        manifest_path=release_manifest_path,
+        verification=verification,
+        workflow_run=workflow_run,
+        tag=tag,
+        tag_object=tag_object,
+        commit=commit,
+        repository=repository,
+        server_url=server_url,
+        manifest_snapshot=manifest_snapshot,
+    )
+    archive_name, _ = _asset_names(manifest, tag, target)
+    archive_path = assets_dir / archive_name
+    entries = {
+        item["name"]: (item["sha256"], item["size"])
+        for item in release_record["assets"]
+    }
+    if archive_name not in entries:
+        raise ReleaseError(f"{archive_name} is not in the signed release manifest")
+
+    parent = output_dir.parent
+    try:
+        parent_metadata = parent.lstat()
+    except OSError as error:
+        raise ReleaseError(
+            f"cannot inspect verified binary output parent {parent}: {error}"
+        ) from error
+    if not stat.S_ISDIR(parent_metadata.st_mode):
+        raise ReleaseError(f"verified binary output parent is not a real directory: {parent}")
+    if os.path.lexists(output_dir):
+        raise ReleaseError(f"verified binary output already exists: {output_dir}")
+
+    binary_name = target_config.get("binary", manifest["project"]["binary"])
+    with tempfile.TemporaryDirectory(prefix=".verified-", dir=parent) as temporary:
+        private_assets = Path(temporary) / "assets"
+        private_assets.mkdir(mode=0o700)
+        private_archive = private_assets / archive_name
+        try:
+            source_metadata = archive_path.lstat()
+            if (
+                not stat.S_ISREG(source_metadata.st_mode)
+                or source_metadata.st_size > MAX_ARCHIVE_BYTES
+            ):
+                raise ReleaseError(f"release archive is not a bounded regular file: {archive_path}")
+            source_fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW)
+            opened_metadata = os.fstat(source_fd)
+            if not stat.S_ISREG(opened_metadata.st_mode):
+                os.close(source_fd)
+                raise ReleaseError(f"release archive is not a regular file: {archive_path}")
+            with os.fdopen(source_fd, "rb") as source, private_archive.open("xb") as destination:
+                copied = 0
+                while block := source.read(1024 * 1024):
+                    copied += len(block)
+                    if copied > MAX_ARCHIVE_BYTES:
+                        raise ReleaseError(
+                            f"release archive {archive_path} exceeds {MAX_ARCHIVE_BYTES} bytes"
+                        )
+                    destination.write(block)
+                destination.flush()
+                os.fsync(destination.fileno())
+        except OSError as error:
+            raise ReleaseError(
+                f"cannot snapshot release archive {archive_path}: {error}"
+            ) from error
+        archive_digest = verify_release_asset_files(entries, [private_archive])[archive_name]
+        staged_dir = Path(temporary) / "payload"
+        staged = stage_archive(
+            manifest,
+            tag,
+            private_assets,
+            target,
+            staged_dir,
+            {archive_name: archive_digest},
+        )
+        identity = {
+            "schema_version": 1,
+            "repository": repository,
+            "workflow": RELEASE_WORKFLOW_PATH,
+            "tag": tag,
+            "source_commit": source_digest,
+            "run_head_commit": run_head_commit,
+            "release_commit": release_record["commit"],
+            "tag_object": release_record["tag_object"],
+            "workflow_sha": release_record["workflow_sha"],
+            "target": target,
+            "binary": binary_name,
+            "release_run_id": run_id,
+            "archive_sha256": archive_digest,
+            "binary_sha256": staged[binary_name],
+        }
+        identity_path = staged_dir / RELEASE_IDENTITY_NAME
+        try:
+            descriptor = os.open(
+                identity_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(identity, handle, sort_keys=True, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except (OSError, ValueError) as error:
+            raise ReleaseError(
+                f"cannot write verified release identity {identity_path}: {error}"
+            ) from error
+        try:
+            os.rename(staged_dir, output_dir)
+        except OSError as error:
+            raise ReleaseError(f"cannot expose verified binary at {output_dir}: {error}") from error
+    return identity
 
 
 def _aur_metadata_digests(files_dir: Path) -> dict[str, str]:
@@ -2939,6 +3222,48 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(f"{args.tag}: signed release manifest is bound to run {run_id} and current tag")
         return
+    if args.command == "stage-verified-binary":
+        if RELEASE_TAG_RE.fullmatch(args.tag) is None:
+            raise ReleaseError(f"invalid release tag {args.tag!r}")
+        manifest_snapshot = _read_release_manifest_snapshot(args.release_manifest)
+        package_manifest = load_manifest(args.manifest)
+        if package_manifest["project"]["repository"].rstrip("/") != (
+            f"{args.server_url}/{args.repository}"
+        ):
+            raise ReleaseError("requested repository does not match the pinned release repository")
+        target_config = package_manifest["targets"].get(args.target)
+        if target_config is None or not target_config.get("enabled"):
+            raise ReleaseError(f"release target is absent or disabled: {args.target}")
+        record = load_release_manifest_record(
+            args.release_manifest, args.tag, snapshot=manifest_snapshot
+        )
+        if record["commit"] != args.source:
+            raise ReleaseError("release manifest source commit does not match requested source")
+        verification, workflow_run, tag_object, peeled_commit = _trusted_consumer_inputs(
+            manifest_path=args.release_manifest,
+            manifest_snapshot=manifest_snapshot,
+            tag=args.tag,
+            repository=args.repository,
+            server_url=args.server_url,
+        )
+        identity = stage_verified_binary(
+            manifest=package_manifest,
+            release_manifest_path=args.release_manifest,
+            verification=verification,
+            workflow_run=workflow_run,
+            tag=args.tag,
+            tag_object=tag_object,
+            commit=peeled_commit,
+            repository=args.repository,
+            server_url=args.server_url,
+            source_digest=args.source,
+            target=args.target,
+            assets_dir=args.assets_dir,
+            output_dir=args.output_dir,
+            manifest_snapshot=manifest_snapshot,
+        )
+        print(f"{args.target}: staged verified {args.tag} binary ({identity['binary_sha256']})")
+        return
     if args.command == "write-aur-metadata-digests":
         write_aur_metadata_digest_sidecar(
             output=args.output,
@@ -3323,6 +3648,19 @@ def build_parser() -> argparse.ArgumentParser:
     publication_identity_parser.add_argument("--commit", required=True)
     publication_identity_parser.add_argument("--repository", required=True)
     publication_identity_parser.add_argument("--server-url", required=True)
+    verified_binary_parser = subparsers.add_parser(
+        "stage-verified-binary",
+        help="verify release identity and stage the exact target binary with its digest metadata",
+    )
+    verified_binary_parser.add_argument("--release-manifest", required=True, type=Path)
+    verified_binary_parser.add_argument("--tag", required=True)
+    verified_binary_parser.add_argument("--repository", required=True)
+    verified_binary_parser.add_argument("--server-url", required=True)
+    verified_binary_parser.add_argument("--source", required=True)
+    verified_binary_parser.add_argument("--target", required=True)
+    verified_binary_parser.add_argument("--assets-dir", required=True, type=Path)
+    verified_binary_parser.add_argument("--output-dir", required=True, type=Path)
+    verified_binary_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     aur_metadata_write_parser = subparsers.add_parser(
         "write-aur-metadata-digests", help="write a run-bound sidecar for generated AUR metadata"
     )
