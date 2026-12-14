@@ -28,8 +28,10 @@ Custom Git command validation SHALL require `timeout_secs` to be in the range
 `1..=86400` for popup and discarded-output commands. Terminal commands SHALL
 ignore `timeout_secs`, because terminal execution is not timed.
 
-Custom Git command menu keys SHALL reject `j`, `k` and `q`, case-insensitively,
-because those keys move the menu selection or cancel it.
+Custom Git command menu keys SHALL warn when configured as `j`, `k` or `q`,
+case-insensitively, because those keys move the menu selection or cancel it.
+The command SHALL remain available through Enter, with the conflicting menu
+hotkey omitted.
 
 #### Scenario: Raw expansion without policy
 
@@ -47,5 +49,5 @@ because those keys move the menu selection or cancel it.
 #### Scenario: Reserved custom command menu key
 
 - **WHEN** a custom command uses `j`, `k` or `q` as its menu key in any case
-- **THEN** config validation reports the reserved key instead of silently
-  accepting a command whose hotkey is consumed by menu navigation or cancel
+- **THEN** config validation warns about the reserved key and the menu keeps
+  the row available through Enter without assigning that hotkey

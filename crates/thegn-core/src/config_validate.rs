@@ -365,6 +365,18 @@ pub fn validate_diagnostics_with_policy(
                     message,
                 }),
         );
+        diagnostics.extend(cfg.git_commands.iter().enumerate().filter_map(|(index, cmd)| {
+            cmd.key
+                .chars()
+                .next()
+                .filter(|key| matches!(key.to_ascii_lowercase(), 'j' | 'k' | 'q'))
+                .map(|_| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message: format!(
+                        "git_commands[{index}].key: reserved menu key (j, k, or q; case-insensitive); command remains available through Enter"
+                    ),
+                })
+        }));
         if cfg.voice.kind == crate::config::VoiceKind::Http
             && let Err(message) = cfg.voice.validate_credential_transport()
         {

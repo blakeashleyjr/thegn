@@ -624,9 +624,10 @@ thegn keys validate      # chord conflicts; exits non-zero, so it fits a hook
 thegn keys hints --zone sidebar   # what that zone's hint strip renders
 ```
 
-Custom Git command hotkeys in `[[git_commands]]` cannot use `j`, `k` or `q`,
+Custom Git command hotkeys in `[[git_commands]]` should avoid `j`, `k` and `q`,
 in either case: those keys move through or cancel the custom-command menu.
-`thegn config validate` reports these reserved keys.
+`thegn config validate` warns about them; the command remains available by
+selecting its row and pressing Enter.
 
 When GitHub or GitLab CI is selected, `thegn doctor` prints a value-free `CI credential placement` section with
 `credential placement: github/local`, `github/ssh`, `github/provider` (or the
