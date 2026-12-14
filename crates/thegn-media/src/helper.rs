@@ -118,6 +118,19 @@ impl HelperError {
     }
 }
 
+/// Produce useful text for a helper that exited unsuccessfully.
+pub(crate) fn exit_diagnostic(what: &str, status: Option<i32>, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr).trim().to_string();
+    if stderr.is_empty() {
+        match status {
+            Some(code) => format!("{what} exited with status {code}"),
+            None => format!("{what} terminated without an exit status"),
+        }
+    } else {
+        stderr
+    }
+}
+
 /// Captured result of a helper that ran to completion.
 #[derive(Debug)]
 pub(crate) struct Captured {
