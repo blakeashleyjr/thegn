@@ -414,10 +414,11 @@ impl SshPlacement {
     /// upgrades and HMR pass through unmodified.
     pub fn preview_forward_argv(&self, local_port: u16, remote_port: u16) -> Vec<String> {
         let mux = crate::remote::ControlMux::Off(crate::remote::MuxOffReason::NoHost);
-        // Preview children must remain foreground-owned and may carry only the
-        // one private forward below. Keep placement connection selectors, but
-        // do not inherit the advanced raw-argv escape hatch: it can add public
-        // forwards, background the child, or override ownership settings.
+        // Preview children must remain foreground-owned and carry the private
+        // forward below. SSH configuration may add other forwards. Keep placement
+        // connection selectors, but do not inherit the advanced raw-argv escape
+        // hatch: it can add public forwards, background the child, or override
+        // ownership settings.
         let mut v = ssh_base_with(self.port, false, true, &mux);
         if let Some(cfg) = &self.ssh_config {
             v.push("-F".into());
@@ -1888,12 +1889,19 @@ mod tests {
         let ssh = SshPlacement::plain("build-host-1".into(), 2222, false, TransportKind::Ssh);
         let argv = ssh.preview_forward_argv(5173, 5174);
         let host = argv.last().unwrap();
-        let output = std::process::Command::new(&argv[0])
+        let output = match std::process::Command::new(&argv[0])
             .args(&argv[1..argv.len() - 1])
-            .args(["-G", "-F", "/dev/null"])
+            .args(["-G", "-F", "none"])
             .arg(host)
             .output()
-            .expect("OpenSSH must be available to inspect the preview forward configuration");
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping ssh -G regression: OpenSSH is a test prerequisite");
+                return;
+            }
+            Err(error) => panic!("failed to run ssh -G: {error}"),
+        };
 
         assert!(
             output.status.success(),
