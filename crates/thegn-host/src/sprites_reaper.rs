@@ -428,12 +428,15 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         scope: OwnerScope,
     }
     let mut accounts: BTreeMap<String, Account<'_>> = BTreeMap::new();
+    let mut unresolved_env = false;
     for env in envs {
         let Some(api) = env.api.as_deref() else {
+            unresolved_env = true;
             tracing::debug!(target: "thegn::provider", env = %env.name, "sprites reaper: provider unavailable; skipped");
             continue;
         };
         let Some(scope) = api.scope() else {
+            unresolved_env = true;
             tracing::debug!(target: "thegn::provider", env = %env.name, "sprites reaper: no ownership scope; skipped");
             continue;
         };
@@ -452,8 +455,18 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
     }
 
     let mut summary = Summary::default();
+    if unresolved_env {
+        tracing::warn!(
+            target: "thegn::provider",
+            "sprites reaper: an env has no buildable provider or ownership scope; lifetime destroys are disabled for this pass"
+        );
+    }
     for account in accounts.values() {
-        let lifetime = account_lifetime(&account.policy);
+        let lifetime = if unresolved_env {
+            0
+        } else {
+            account_lifetime(&account.policy)
+        };
         if !account.policy.iter().any(|&(reap, _)| reap) {
             continue; // no env of this account opts in
         }
@@ -865,6 +878,60 @@ mod tests {
         assert!(registry::read_checked("sx-foreign").unwrap().is_some());
         assert!(registry::read_checked("sx-young").unwrap().is_some());
         assert!(summary.info_line().is_some());
+    }
+
+    #[test]
+    fn unavailable_sibling_env_disables_lifetime_destroys_for_the_pass() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
+        let unresolved = ReapEnv {
+            name: "sx-unresolved".into(),
+            api: None,
+            lifetime_reap: false,
+            max_lifetime_secs: 0,
+        };
+
+        let summary = pass(
+            &[reap_env("sx-opted-in", &fake, true, 3600), unresolved],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert!(summary.destroyed.is_empty());
+        assert!(registry::read_checked("sx-old").unwrap().is_some());
+    }
+
+    #[test]
+    fn unscoped_sibling_env_disables_lifetime_destroys_for_the_pass() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
+        let unscoped = ReapEnv {
+            name: "sx-unscoped".into(),
+            api: Some(Box::new(Arc::new(Fake {
+                scope: None,
+                listing: Mutex::new(Some(Listing::Complete(Vec::new()))),
+                destroys: Mutex::new(Vec::new()),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            })) as Box<dyn ReapApi>),
+            lifetime_reap: false,
+            max_lifetime_secs: 0,
+        };
+
+        let summary = pass(
+            &[
+                reap_env("sx-opted-in", &fake, true, 3600),
+                unscoped,
+            ],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert!(summary.destroyed.is_empty());
+        assert!(registry::read_checked("sx-old").unwrap().is_some());
     }
 
     #[test]
