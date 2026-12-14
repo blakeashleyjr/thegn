@@ -825,11 +825,18 @@ pub fn parse_ics_window_reported(
                                 cal_name.len() + if b.uid.is_empty() { ENTRY_OVERHEAD } else { 0 };
                             meter.charge_event(extra, 0)?;
                             meter.admit_event()?;
-                            if let Some(mut e) = b.finish(default_zone, report) {
-                                e.calendar = cal_name.clone();
-                                out.push(e);
-                            } else {
-                                report.record(IcsDiagnostic::InvalidEvent);
+                            match b.finish(default_zone, report) {
+                                Ok(Some(mut e)) => {
+                                    e.calendar = cal_name.clone();
+                                    out.push(e);
+                                }
+                                Ok(None) => report.record(IcsDiagnostic::InvalidEvent),
+                                Err(defect) => {
+                                    // Keep the quarantine count when only one slot remains;
+                                    // the more specific rejection reason is optional.
+                                    report.record(IcsDiagnostic::InvalidEvent);
+                                    report.record(IcsDiagnostic::RejectedEvent(defect));
+                                }
                             }
                         }
                         Some(_) => {
@@ -1610,13 +1617,19 @@ impl Builder {
         Ok(())
     }
 
-    fn finish(mut self, default_zone: &str, report: &mut IcsReport) -> Option<CalEvent> {
+    fn finish(
+        mut self,
+        default_zone: &str,
+        report: &mut IcsReport,
+    ) -> Result<Option<CalEvent>, super::validate::EventDefect> {
         if self.quarantined {
-            return None;
+            return Ok(None);
         }
-        let start = self.start?;
+        let Some(start) = self.start else {
+            return Ok(None);
+        };
         if self.end.is_some() && self.duration_seen {
-            return None;
+            return Ok(None);
         }
         // RFC 5545: DTEND is optional. With a DURATION, add it; with neither, a
         // dated event lasts one day and a timed event is a point in time.
@@ -1625,7 +1638,9 @@ impl Builder {
         } else {
             match &start {
                 EventTime::Date { date } => {
-                    let default_end = date.succ_opt()?;
+                    let Some(default_end) = date.succ_opt() else {
+                        return Ok(None);
+                    };
                     match self.duration {
                         None => EventTime::Date { date: default_end },
                         Some(duration) => {
@@ -1646,14 +1661,19 @@ impl Builder {
                     }
                 }
                 EventTime::Zoned { local, zone } => {
-                    let local = local.checked_add_signed(self.duration.unwrap_or_default())?;
+                    let Some(local) = local.checked_add_signed(self.duration.unwrap_or_default())
+                    else {
+                        return Ok(None);
+                    };
                     EventTime::Zoned {
                         local,
                         zone: zone.clone(),
                     }
                 }
                 EventTime::Instant { at } => {
-                    let at = at.checked_add_signed(self.duration.unwrap_or_default())?;
+                    let Some(at) = at.checked_add_signed(self.duration.unwrap_or_default()) else {
+                        return Ok(None);
+                    };
                     EventTime::Instant { at }
                 }
             }
@@ -1709,13 +1729,9 @@ impl Builder {
             && let Err(error) = super::recur::diagnose_values(rec, &e.start)
         {
             report.record(IcsDiagnostic::InvalidRecurrenceValue(error));
-            return None;
+            return Ok(None);
         }
-        if let Err(defect) = validate_event(&e) {
-            report.record(IcsDiagnostic::RejectedEvent(defect));
-            return None;
-        }
-        Some(e)
+        validate_event(&e).map(|()| Some(e))
     }
 }
 
