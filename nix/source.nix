@@ -36,7 +36,14 @@
     "docs/help"
     "docs/cli.md"
     "docs/api"
+    "docs/extending/plugin.md"
     "README.md"
+    "delivery/index.json"
+    "delivery/issues.json"
+    "examples/plugins"
+    "test/fixtures/automation/autopilot_issue_matched.json"
+    "test/network-dependency-ratchet.txt"
+    "test/surface-gaps-ratchet.txt"
     "instance-layout.txt" # crates/thegn-core/src/instance.rs include_str!
   ];
   # Keep a path when it IS an allowed root, lives under one, or is a parent on
