@@ -75,6 +75,23 @@ surfaced — never silently swallowed.
 - **THEN** that file is reported failed with the reason and the remaining
   files are still processed
 
+#### Scenario: A directory swapped for a symlink after the check cannot redirect the write
+
+- **WHEN** a directory component of a file's path is replaced with a symlink
+  pointing outside the worktree after the containment check passed
+- **THEN** on Unix the write stays bound to the directory that passed the
+  check (the read, temp create and rename go through one descriptor for the
+  checked parent directory, opened without following symlinks), and nothing
+  outside the worktree is written
+- **AND** if the swap happens before that checked directory is opened, that
+  file is refused and reported without writing through the symlink
+
+The Unix guarantee is implemented with directory-relative operations. Windows
+currently retains path-based temporary-file creation and rename after the
+canonical containment and final-component no-follow checks. A parent swap in
+that interval can still redirect a write on Windows; parent-handle-relative
+replacement is deferred from THE-3534 and remains platform work.
+
 ### Requirement: Structural search is an optional provider seam
 
 Structural (AST-pattern) search and rewrite SHALL be a provider seam: an

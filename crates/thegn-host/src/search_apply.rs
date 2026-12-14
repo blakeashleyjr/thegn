@@ -6,16 +6,22 @@
 //! drift-checked edit computation ([`apply_edits`] / [`apply_span_edits`], which
 //! skip a match whose snapshot no longer holds), and — only if something
 //! changed — writes atomically (temp-then-rename in the same directory,
-//! permissions preserved). One file's failure (read-only worktree, permission
-//! denied) is captured per-file; the batch never aborts. The one exception is
+//! permissions preserved). On Unix the read, temp create and rename all go
+//! through one descriptor for the checked parent directory (`openat` /
+//! `renameat`, no symlink followed), so a directory component swapped for a
+//! symlink after the containment check cannot redirect the write. One file's
+//! failure (read-only worktree, permission denied) is captured per-file; the
+//! batch never aborts. The one exception is
 //! a root that cannot be canonicalized: containment cannot be proven at all, so
 //! the batch writes nothing and every file reports the error.
 //!
 //! Blocking by contract — callers run it off the event loop (the overlay via
 //! `spawn_blocking`, the CLI directly).
 
-use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path};
+
+use crate::platform::open_beneath::open_dir_beneath;
 
 use thegn_core::search_replace::{
     ApplyReport, Edit, FileApplyResult, SpanEdit, apply_edits, apply_span_edits,
@@ -74,30 +80,58 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
     }
     let abs = root.join(rel);
 
-    // 2. Re-read the current bytes (drift is decided against these).
-    let content = match std::fs::read_to_string(&abs) {
-        Ok(c) => c,
-        Err(e) => {
-            result.error = Some(format!("read failed: {e}"));
-            return result;
-        }
-    };
-
-    // 3. Symlink-escape defense: the resolved real path must stay under root.
+    // 2. Symlink-escape defense: the resolved real path must stay under root.
     //    Fail closed — a path we cannot resolve is a path we cannot vouch for.
-    match abs.canonicalize() {
-        Ok(canon) if canon.starts_with(canon_root) => {}
+    let canon = match abs.canonicalize() {
+        Ok(canon) if canon.starts_with(canon_root) => canon,
         Ok(_) => {
             result.error = Some("path resolves outside the worktree root".to_string());
+            return result;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            result.error = Some(format!("read failed: {e}"));
             return result;
         }
         Err(e) => {
             result.error = Some(format!("path could not be resolved: {e}"));
             return result;
         }
-    }
+    };
 
-    // 4. Pure, drift-checked edit computation.
+    // 3. Pin the selected parent directory and keep the selected filename.
+    //    The canonical path is only a containment check: using its parent or
+    //    filename would follow a selected final symlink and could replace a
+    //    different entry (including one under `.git`).
+    let selected = Path::new(rel);
+    let (parent_rel, name) = match selected.parent().zip(selected.file_name()) {
+        Some(split) => split,
+        None => {
+            result.error = Some("path does not name a selected file".to_string());
+            return result;
+        }
+    };
+    let dir = match open_dir_beneath(canon_root, parent_rel) {
+        Ok(dir) => dir,
+        Err(e) => {
+            result.error = Some(format!("path changed while being checked: {e}"));
+            return result;
+        }
+    };
+
+    // 4. Re-read the current bytes (drift is decided against these).
+    let (content, perms) = match dir.read_regular(name).and_then(|(bytes, perms)| {
+        String::from_utf8(bytes)
+            .map(|text| (text, perms))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }) {
+        Ok(read) => read,
+        Err(e) => {
+            result.error = Some(format!("read failed: {e}"));
+            return result;
+        }
+    };
+
+    // 5. Pure, drift-checked edit computation.
     let out = match &edits {
         FileEdits::Line(es) => apply_edits(&content, es),
         FileEdits::Span(es) => apply_span_edits(&content, es),
@@ -105,10 +139,13 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
     result.applied = out.applied;
     result.skipped_drift = out.skipped_drift;
 
-    // 5. Write atomically only if something actually changed.
+    // 6. Write atomically only if something actually changed: temp file and
+    //    rename both inside the pinned directory, permissions preserved
+    //    (best-effort, see `DirBeneath::replace_atomically`).
     if out.applied > 0
         && out.content != content
-        && let Err(e) = atomic_write(&abs, out.content.as_bytes())
+        && let Err(e) =
+            dir.replace_atomically(name, &temp_name(name), out.content.as_bytes(), Some(&perms))
     {
         // The write failed (read-only worktree, permission denied): report it,
         // count nothing as applied, keep going.
@@ -139,45 +176,14 @@ fn reject_unsafe_rel(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomic write: a temp file in the same directory, permissions copied from the
-/// target when it exists, then `rename` over the target. `rename` on the same
-/// filesystem is atomic, so a crash never leaves a torn file.
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = temp_path(parent, path);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    // Preserve the target's permissions on the replacement.
-    // best-effort: a filesystem that refuses chmod (or a racing unlink) must not
-    // fail an otherwise-good replacement. Consequence of a failure is bounded
-    // and non-destructive: the new file keeps the umask default instead of the
-    // original mode (e.g. an executable script loses +x), and the content edit
-    // — the thing the user asked for — still lands.
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions()); // best-effort: hardening: a failed chmod must never block the caller
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
-            Err(e)
-        }
-    }
-}
-
-fn temp_path(parent: &Path, target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+/// A temp-file name in the target's directory, unique per process and moment.
+fn temp_name(target: &OsStr) -> OsString {
+    let name = target.to_str().unwrap_or("file");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    parent.join(format!(
+    OsString::from(format!(
         ".{name}.thegn-sr.{}.{nanos}.tmp",
         std::process::id()
     ))
@@ -186,6 +192,7 @@ fn temp_path(parent: &Path, target: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use thegn_core::search_replace::{Edit, SpanEdit, fnv1a_64};
 
     fn tmpdir() -> PathBuf {
@@ -315,6 +322,40 @@ mod tests {
             "debug(x)\n"
         );
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    /// A selected final symlink is refused instead of replacing its resolved
+    /// target, including when that target is under the excluded `.git` tree.
+    #[test]
+    fn final_symlink_to_git_is_refused_without_changing_target() {
+        let base = tmpdir();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let protected = root.join(".git/config");
+        std::fs::write(&protected, "foo\n").unwrap();
+        if crate::platform::symlink_file_for_test(&protected, &root.join("selected.txt")).is_err() {
+            std::fs::remove_dir_all(&base).ok();
+            return;
+        }
+        let h = fnv1a_64(b"foo");
+        let report = apply(
+            &root,
+            vec![(
+                "selected.txt".into(),
+                FileEdits::Line(vec![Edit {
+                    line: 1,
+                    byte_start: 0,
+                    byte_end: 3,
+                    content_hash: h,
+                    replacement: "BAR".into(),
+                }]),
+            )],
+        );
+        assert_eq!(report.total_applied(), 0);
+        assert_eq!(report.files_failed(), 1);
+        assert!(report.files[0].error.is_some());
+        assert_eq!(std::fs::read(&protected).unwrap(), b"foo\n");
+        std::fs::remove_dir_all(&base).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
     #[test]
