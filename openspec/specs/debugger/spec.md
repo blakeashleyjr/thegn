@@ -76,11 +76,20 @@ version. `thegn debug setup` MUST install or verify the managed copy directly,
 independent of the override and PATH. `thegn debug path` MUST report the
 resolved binary and tier using the shared override → PATH → managed order.
 
-#### Scenario: setup installs or verifies the managed pin
+#### Scenario: setup reuses a verified managed pin
 
-- **WHEN** `thegn debug setup` runs on a supported platform
-- **THEN** `bs` is installed via `cargo install bugstalker --version <pin>` into
-  the managed location if needed, and the version marker is recorded
+- **WHEN** `thegn debug setup` runs on a supported platform and a verified
+  managed BugStalker copy already exists
+- **THEN** the existing copy is reused and its version marker remains recorded
+
+#### Scenario: fresh setup cannot fetch the registry package in contained mode
+
+- **WHEN** `thegn debug setup` needs a fresh BugStalker install
+- **THEN** the contained offline Cargo installer cannot fetch the package from
+  crates.io because no registry cache is seeded, and setup reports the failure
+
+`thegn debug setup` has no `--unsafe-host-install` option. A user who needs a
+fresh install SHALL install `bs` separately and use the PATH resolution tier.
 
 `setup` SHALL take no config and SHALL perform this managed install/verification
 even when an override or PATH `bs` exists. `path` SHALL print the resolved

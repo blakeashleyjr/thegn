@@ -287,8 +287,14 @@ mod doc_drift {
     #[test]
     fn managed_installer_cache_limitations_are_documented() {
         assert!(HELP_DOC.contains("fresh private home and empty npm/Cargo caches"));
+        assert!(HELP_DOC.contains(
+            "A registry-backed install\ntherefore fails in contained mode even when the package is cached on the host.\nFor `thegn mcp install`, use `--unsafe-host-install`"
+        ));
         assert!(HELP_DOC.contains("thegn debug\nsetup` has no unsafe-install option"));
         assert!(DEBUGGING_DOC.contains("no seeded registry cache"));
+        assert!(DEBUGGING_DOC.contains(
+            "so a fresh setup cannot fetch\nBugStalker from crates.io. Install `bs` separately and use `path`, `run`, or\n`attach` to resolve it from PATH instead."
+        ));
         assert!(DEBUGGING_DOC.contains("debug setup` has no unsafe-host-install option"));
     }
 
