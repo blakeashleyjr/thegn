@@ -585,14 +585,14 @@ impl FlyProvider {
         })
         .await
         .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
-        if let Some(rec) = record
+        if let Some(rec) = record.as_ref()
             .filter(|r| r.provider == LEDGER_PROVIDER && r.state == "ready" && !r.ip.is_empty())
         {
             self.ips
                 .lock()
                 .unwrap()
                 .insert(name.to_string(), rec.ip.clone());
-            return Ok(rec.ip);
+            return Ok(rec.ip.clone());
         }
         let app = app_name(name);
         let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)
@@ -608,9 +608,17 @@ impl FlyProvider {
         let cache_name = name.to_string();
         let cache_ip = ip.clone();
         let cache_account = account;
+        let snapshot = record;
         if let Err(error) = off_runtime("resolve cache write", move || {
             note_ledger_io(&cache_name, "resolve_cache_write");
             registry::update_locked_at(&registry::dir(), &cache_name, |existing| {
+                // The GraphQL result may race with create/destroy. Never
+                // resurrect a retired row or overwrite a newer lifecycle row.
+                if existing != snapshot
+                    || existing.as_ref().is_some_and(|record| record.state != "ready")
+                {
+                    return Ok(None);
+                }
                 if !may_write_resolve_cache(existing.as_ref(), &cache_account) {
                     return Ok(None);
                 }
@@ -1476,6 +1484,100 @@ mod tests {
         assert_eq!(record.provider, LEDGER_PROVIDER);
         assert_eq!(record.state, "ready");
         assert_eq!(record.ip, "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn graphql_ip_lookup_preserves_a_pending_create_intent() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        registry::write(&registry::VpsRecord {
+            name: "tg-fly-pending-ip".into(),
+            provider: LEDGER_PROVIDER.into(),
+            state: "creating".into(),
+            instance_id: String::new(),
+            ip: String::new(),
+            created_at: 1,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        })
+        .unwrap();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits, |method, path, _| {
+            if method == "POST" && path == "/" {
+                (
+                    200,
+                    r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"203.0.113.8","type":"v4"}]}}}}"#.into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            graphql_url: format!("{base}/"),
+            ..spec()
+        });
+
+        assert_eq!(
+            provider.resolve_ip("tg-fly-pending-ip").await.unwrap(),
+            "203.0.113.8"
+        );
+        let record = registry::read("tg-fly-pending-ip").unwrap();
+        assert_eq!(record.state, "creating");
+        assert!(record.instance_id.is_empty());
+        assert!(record.ip.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graphql_ip_cache_write_skips_a_ledger_row_replaced_during_lookup() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-racing-cache";
+        registry::write(&registry::VpsRecord {
+            name: name.into(),
+            provider: LEDGER_PROVIDER.into(),
+            state: "creating".into(),
+            instance_id: String::new(),
+            ip: String::new(),
+            created_at: 1,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        })
+        .unwrap();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits, move |method, path, _| {
+            if method == "POST" && path == "/" {
+                registry::write(&registry::VpsRecord {
+                    name: name.into(),
+                    provider: LEDGER_PROVIDER.into(),
+                    state: "ready".into(),
+                    instance_id: "new-machine".into(),
+                    ip: "203.0.113.10".into(),
+                    created_at: 2,
+                    owner: String::new(),
+                    account: String::new(),
+                    worktree: String::new(),
+                })
+                .unwrap();
+                (
+                    200,
+                    r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"203.0.113.9","type":"v4"}]}}}}"#.into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            graphql_url: format!("{base}/"),
+            ..spec()
+        });
+
+        assert_eq!(provider.resolve_ip(name).await.unwrap(), "203.0.113.9");
+        let record = registry::read(name).unwrap();
+        assert_eq!(record.state, "ready");
+        assert_eq!(record.instance_id, "new-machine");
+        assert_eq!(record.ip, "203.0.113.10");
     }
 
     #[test]

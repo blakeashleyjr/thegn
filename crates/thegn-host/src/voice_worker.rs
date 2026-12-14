@@ -56,8 +56,10 @@ fn startup_request(
         serde_json::from_str::<Request>(&line).map_err(Into::into)
     }) {
         Ok(request) => request,
-        Err(error) => {
-            emit_failure(Event::Failed(format!("{error:#}")))?;
+        Err(_error) => {
+            // Serde diagnostics can include the offending request value, which
+            // carries the HTTP credential. Keep startup failures bounded and redacted.
+            emit_failure(Event::Failed("malformed voice worker request".into()))?;
             return Ok(None);
         }
     };
@@ -315,15 +317,18 @@ mod tests {
     #[cfg(voice_native)]
     #[test]
     fn voice_worker_startup_failures_emit_failed_events() {
-        let disabled = serde_json::to_string(&Request {
+        let mut disabled = serde_json::to_vec(&Request {
             cfg: VoiceConfig::default(),
             token: None,
         })
         .unwrap();
+        disabled.push(b'\n');
+        let malformed_with_secret =
+            b"{\"cfg\":{\"enabled\":\"wrong\"},\"token\":\"secret-canary\"}\n";
         for (input, expected) in [
             (&b""[..], Some("missing voice worker request")),
-            (&b"{bad json}\n"[..], None),
-            (disabled.as_bytes(), Some("voice is disabled")),
+            (malformed_with_secret.as_slice(), Some("malformed voice worker request")),
+            (disabled.as_slice(), Some("voice is disabled")),
         ] {
             let mut events = Vec::new();
             let mut input = input;
@@ -335,7 +340,9 @@ mod tests {
             assert!(matches!(
                 events.as_slice(),
                 [Event::Failed(reason)]
-                    if !reason.is_empty() && expected.is_none_or(|text| reason.contains(text))
+                    if !reason.is_empty()
+                        && expected.is_none_or(|text| reason.contains(text))
+                        && !reason.contains("secret-canary")
             ));
         }
     }

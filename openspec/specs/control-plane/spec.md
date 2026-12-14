@@ -12,6 +12,20 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Voice worker startup failures reach the parent as failures
+
+The native voice worker SHALL emit a bounded `Failed` protocol event when its
+startup request is missing, malformed, or disables voice. Startup diagnostics
+SHALL NOT include request values, which may contain credentials. The parent
+SHALL surface the failure reason through its existing voice session failure
+path rather than reporting that the worker exited without a final transcript.
+
+#### Scenario: The voice worker receives an invalid startup request
+
+- **WHEN** the worker cannot decode its request or the request disables voice
+- **THEN** it emits a credential-free `Failed` event and the parent reports the
+  failure through the voice session status
+
 ### Requirement: HTTP session IDs stay within one URL path segment
 
 The typed HTTP control client SHALL percent-encode a session ID as one path
