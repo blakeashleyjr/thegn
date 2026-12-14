@@ -198,7 +198,7 @@ impl ThemeBuilder {
             return BuilderEvent::None;
         }
         if !outer.contains(mx, my) {
-            if press && dismiss_outside && !self.is_dirty() && self.input.is_none() {
+            if press && dismiss_outside && !self.is_dirty() {
                 return BuilderEvent::Close;
             }
             return BuilderEvent::None;

@@ -123,7 +123,8 @@ mod tests {
     use thegn_core::theme_user::UserTheme;
 
     use super::{
-        OldFileRemoval, rename_theme, rename_theme_with_remover, with_nothing_written_note,
+        OldFileRemoval, remove_if_unchanged, rename_theme, rename_theme_with_remover,
+        with_nothing_written_note,
     };
 
     fn private_temp_dir() -> tempfile::TempDir {
@@ -302,17 +303,27 @@ mod tests {
         let path = temp.path().join("old-name.toml");
         std::fs::write(&path, b"original").unwrap();
         let expected: [u8; 32] = Sha256::digest(b"original").into();
-        assert!(remove_if_unchanged(&path, expected));
+        assert_eq!(
+            remove_if_unchanged(&path, expected, |_| Ok(())),
+            OldFileRemoval::Removed
+        );
         assert!(!path.exists());
 
         std::fs::write(&path, b"original").unwrap();
         let expected: [u8; 32] = Sha256::digest(b"original").into();
         std::fs::write(&path, b"changed").unwrap();
-        assert!(!remove_if_unchanged(&path, expected));
+        assert_eq!(
+            remove_if_unchanged(&path, expected, |_| Ok(())),
+            OldFileRemoval::Changed
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"changed");
-        assert!(!remove_if_unchanged(
-            &temp.path().join("missing.toml"),
-            expected
-        ));
+        assert_eq!(
+            remove_if_unchanged(
+                &temp.path().join("missing.toml"),
+                expected,
+                |_| Ok(()),
+            ),
+            OldFileRemoval::Changed
+        );
     }
 }
