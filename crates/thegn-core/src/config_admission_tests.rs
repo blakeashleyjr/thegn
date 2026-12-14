@@ -86,6 +86,26 @@ fn trusted_deny_ref_admits_wildcard_after_terminal_dot_component() {
     );
 }
 
+#[test]
+fn trusted_deny_ref_rejects_invalid_glob() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let result = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[sandbox.git]\ndeny_refs = [\"heads/main\"]\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    });
+    assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
 }

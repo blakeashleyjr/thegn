@@ -210,8 +210,11 @@ profile and do not inherit credential locators or runtime sockets. There is no d
 grant; add `"~/.gnupg:rw"` to `[sandbox] mounts` yourself if a pane must sign.
 Mount entries accept `path`, `path:rw`, `host:dest`, or `host:dest:rw`;
 malformed entries are ignored with a warning and listed by
-`thegn config validate`. A mount whose host path is, or contains, a protected
-path (the worktree being `$HOME` itself, a `~` mount) refuses the launch.
+`thegn config validate`. Its runtime-directory exposure warning resolves
+symlinked mount sources and the runtime path, so aliases such as `/var/run`
+still warn when they reach `$XDG_RUNTIME_DIR`. A mount whose host path is, or
+contains, a protected path (the worktree being `$HOME` itself, a `~` mount)
+refuses the launch.
 Compose on OCI backends is refused whenever the resolved spec requests
 `read_only_root`, `no_new_privileges`, a PID limit, dropped capabilities,
 sealed home, host or disabled networking, network filters, egress policy, an
