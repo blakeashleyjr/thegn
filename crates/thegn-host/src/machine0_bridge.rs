@@ -13,7 +13,7 @@
 //!
 //! A small on-disk `(ip,user)` cache keeps control reads off the MCP hot path.
 
-use std::io::IsTerminal;
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
@@ -105,6 +105,17 @@ fn nomosh_path(name: &str) -> PathBuf {
 /// stays unit-testable without execing.
 fn should_skip_mosh(marker_present: bool) -> bool {
     marker_present
+}
+
+fn mosh_reports_setup_failure(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    line.contains("did not find mosh server startup message")
+        || line.contains("nothing received from server on udp port")
+        || line.contains("did not make a successful connection")
+}
+
+fn should_fallback_mosh(status_success: bool, setup_failure_reported: bool) -> bool {
+    !status_success && setup_failure_reported
 }
 
 fn nomosh_present(name: &str) -> bool {
@@ -318,29 +329,68 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
 
     if try_mosh {
         let margv = mosh_argv(&shim, cmd)?;
-        // SPAWN (not exec) so we survive a mosh failure and can fall back to ssh
-        // in this same live pane. mosh owns our stdio/TTY while it runs; this
-        // bridge is an off-loop CLI process, so a blocking child wait is fine.
+        // SPAWN (not exec) so a mosh bootstrap failure can fall back to ssh in
+        // this same live pane. The mosh wrapper consumes its MOSH CONNECT
+        // handshake internally, so only its explicit pre-session startup/UDP
+        // failure diagnostics authorize a retry over ssh.
         #[expect(
             clippy::disallowed_methods,
-            reason = "off-loop CLI bridge: block on the mosh child so a UDP-blocked \
-                      timeout falls back to ssh instead of killing the pane"
+            reason = "off-loop CLI bridge: wait for mosh bootstrap/session completion"
         )]
-        let status = std::process::Command::new(&margv[0])
+        let spawn = std::process::Command::new(&margv[0])
             .args(&margv[1..])
-            .status();
-        match status {
-            // Clean mosh session (incl. a normal logout) → mosh works here; drop
-            // any stale marker and close the pane as usual.
-            Ok(s) if s.success() => {
-                clear_nomosh(name);
-                return Ok(());
+            .stderr(Stdio::piped())
+            .spawn();
+        match spawn {
+            Ok(mut child) => {
+                let setup_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let reader_setup_failed = setup_failed.clone();
+                let stderr = child
+                    .stderr
+                    .take()
+                    .ok_or_else(|| anyhow!("machine0-ssh: mosh stderr pipe was not available"))?;
+                let stderr_reader = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    let mut output = std::io::stderr().lock();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if mosh_reports_setup_failure(&line) {
+                                    reader_setup_failed
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                let _ = output.write_all(line.as_bytes());
+                                let _ = output.flush();
+                            }
+                        }
+                    }
+                });
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "off-loop CLI bridge: wait for mosh to finish"
+                )]
+                let status = child.wait().context("machine0-ssh: wait for mosh")?;
+                if let Err(error) = stderr_reader.join() {
+                    tracing::warn!(?error, "machine0-ssh: mosh stderr reader panicked");
+                }
+                if status.success() {
+                    clear_nomosh(name);
+                    return Ok(());
+                }
+                if !should_fallback_mosh(
+                    status.success(),
+                    setup_failed.load(std::sync::atomic::Ordering::SeqCst),
+                ) {
+                    return Err(anyhow!("machine0-ssh: mosh session exited with {status}"));
+                }
+                note_nomosh(name);
+                reset_terminal();
             }
-            // Non-zero exit (the UDP-blocked "Timed out waiting for server" case
-            // exits non-zero after ~18s) or a spawn error → remember mosh is bad
-            // for this VM, reset the terminal mosh may have dirtied, and fall
-            // through to the plain-ssh exec below.
-            _ => {
+            Err(_) => {
+                // No mosh process/session was started, so retrying over ssh is safe.
                 note_nomosh(name);
                 reset_terminal();
             }
@@ -394,6 +444,20 @@ mod tests {
         // unlike the down-marker's freshness window.
         assert!(should_skip_mosh(true), "marker present ⇒ skip mosh");
         assert!(!should_skip_mosh(false), "no marker ⇒ attempt mosh");
+    }
+
+    #[test]
+    fn mosh_failure_falls_back_only_before_session_establishment() {
+        assert!(mosh_reports_setup_failure(
+            "mosh: Nothing received from server on UDP port 60001."
+        ));
+        assert!(mosh_reports_setup_failure(
+            "mosh: Did not find mosh server startup message."
+        ));
+        assert!(!mosh_reports_setup_failure("remote command exited with status 1"));
+        assert!(should_fallback_mosh(false, true));
+        assert!(!should_fallback_mosh(false, false));
+        assert!(!should_fallback_mosh(true, true));
     }
 
     #[test]

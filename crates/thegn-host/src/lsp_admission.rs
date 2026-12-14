@@ -87,8 +87,8 @@ impl RootAdmission {
         entry.queue.push_back(Waiter { id, tx: tx.clone() });
         drop(state);
 
-        if let Some(cancel) = cancel
-            && let Err(error) = cancel.on_cancel(move || {
+        let _cancel_registration = if let Some(cancel) = cancel {
+            match cancel.on_cancel(move || {
                 if let Err(send_error) = tx.send(Err(LspError::Cancelled)) {
                     tracing::debug!(
                         target: "thegn::lsp",
@@ -96,16 +96,21 @@ impl RootAdmission {
                         "cancelled admission waiter was already gone"
                     );
                 }
-            })
-        {
-            if !self.remove_waiter(&root, id) {
-                drop(RootPermit {
-                    state: self.state.clone(),
-                    root: root.clone(),
-                });
+            }) {
+                Ok(registration) => Some(registration),
+                Err(error) => {
+                    if !self.remove_waiter(&root, id) {
+                        drop(RootPermit {
+                            state: self.state.clone(),
+                            root: root.clone(),
+                        });
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
-        }
+        } else {
+            None
+        };
 
         match rx.recv_timeout(self.wait) {
             Ok(Ok(())) => Ok(RootPermit {
