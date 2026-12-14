@@ -1,0 +1,4 @@
+- [x] Skip the kitty graphics probe error reply when `q>=2`.
+- [x] Report CPR relative to the scroll-region top while DECOM is set.
+- [x] Bind only the renderer's own directory and its prefix library dirs.
+- [x] Cover each with a regression test that fails without the fix.

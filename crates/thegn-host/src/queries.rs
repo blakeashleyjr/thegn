@@ -54,6 +54,82 @@ pub(crate) struct QueryParser {
     state: StreamState,
     body: Vec<u8>,
     keyboard: KeyboardOptIn,
+    origin: OriginMode,
+}
+
+/// DECOM origin mode and the DECSTBM scroll-region top it is relative to.
+/// The emulator keeps its scroll region private, so the scanner mirrors the
+/// two pieces of state a cursor position report needs, following the same
+/// rules as the alacritty grid: DECSTBM with `top >= bottom` is ignored, a
+/// resize or RIS resets the region to the full screen, and RIS clears DECOM.
+#[derive(Debug, Default)]
+struct OriginMode {
+    enabled: bool,
+    /// 0-based first row of the scroll region.
+    region_top: u16,
+    /// Screen rows when the region was set; a different size means the
+    /// emulator has since resized and reset its region to the full screen.
+    region_rows: u16,
+}
+
+impl OriginMode {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn update_csi(&mut self, body: &[u8], rows: u16) {
+        match body.split_last() {
+            Some((b'r', params)) => self.update_region(params, rows),
+            Some((b'h', params)) => self.update_decom(params, true),
+            Some((b'l', params)) => self.update_decom(params, false),
+            _ => {}
+        }
+    }
+
+    fn update_region(&mut self, params: &[u8], rows: u16) {
+        let mut fields = params.split(|byte| *byte == b';');
+        let Some(top) = fields.next().and_then(|top| parse_optional_decimal(top, 1)) else {
+            return;
+        };
+        let bottom = match fields.next() {
+            None => u32::from(rows),
+            Some(bottom) => match parse_optional_decimal(bottom, 0) {
+                Some(0) => u32::from(rows),
+                Some(bottom) => bottom,
+                None => return,
+            },
+        };
+        if fields.next().is_some() {
+            return;
+        }
+        let top = top.max(1);
+        if top >= bottom {
+            return;
+        }
+        self.region_top = (top - 1).min(u32::from(rows)) as u16;
+        self.region_rows = rows;
+    }
+
+    fn update_decom(&mut self, params: &[u8], enabled: bool) {
+        let Some(params) = params.strip_prefix(b"?") else {
+            return;
+        };
+        if params
+            .split(|byte| *byte == b';')
+            .any(|mode| parse_decimal(mode) == Some(6))
+        {
+            self.enabled = enabled;
+        }
+    }
+
+    /// The cursor as CPR must report it: relative to the scroll-region top
+    /// while DECOM is set.
+    fn report_cursor(&self, cursor: (u16, u16), rows: u16) -> (u16, u16) {
+        if !self.enabled || self.region_rows != rows {
+            return cursor;
+        }
+        (cursor.0.saturating_sub(self.region_top), cursor.1)
+    }
 }
 
 /// Keyboard modes requested by one pane. Kitty's stack is intentionally
@@ -188,6 +264,7 @@ impl QueryParser {
         self.state = StreamState::Text;
         self.body.clear();
         self.keyboard.reset();
+        self.origin.reset();
     }
 
     pub(crate) fn extended_keys(&self) -> bool {
@@ -229,6 +306,7 @@ impl QueryParser {
                     0x1b => StreamState::Escape,
                     b'c' => {
                         self.keyboard.reset();
+                        self.origin.reset();
                         StreamState::Text
                     }
                     _ => StreamState::Text,
@@ -238,6 +316,8 @@ impl QueryParser {
                         if self.body.len() < MAX_QUERY_CONTROL {
                             self.body.push(byte);
                             self.keyboard.update_csi(&self.body);
+                            self.origin.update_csi(&self.body, size.0);
+                            let cursor = self.origin.report_cursor(cursor, size.0);
                             respond_csi(&self.body, cursor, size, &mut out);
                         }
                         self.body.clear();
@@ -412,6 +492,11 @@ fn respond_apc(body: &[u8], out: &mut Vec<u8>) {
     if body.first() != Some(&b'G') || !body.windows(3).any(|w| w == b"a=q") {
         return;
     }
+    // `q=2` asks for no error replies, and this reply is always an error: a
+    // client that suppressed it would otherwise see it land as stray input.
+    if kitty_quiet(body) >= 2 {
+        return;
+    }
     let id: String = body
         .windows(2)
         .position(|w| w == b"i=")
@@ -428,6 +513,18 @@ fn respond_apc(body: &[u8], out: &mut Vec<u8>) {
     } else {
         let _ = std::io::Write::write_fmt(out, format_args!("\x1b_Gi={id};ENOTSUPPORTED:\x1b\\")); // best-effort: infallible: writing into a Vec<u8> cannot fail
     }
+}
+
+/// The kitty graphics `q=` quiet level from the control keys (before `;`),
+/// 0 when absent or malformed. The last occurrence wins.
+fn kitty_quiet(body: &[u8]) -> u32 {
+    let control = body[1..].split(|byte| *byte == b';').next().unwrap_or(&[]);
+    control
+        .split(|byte| *byte == b',')
+        .filter_map(|field| field.strip_prefix(b"q="))
+        .filter_map(parse_decimal)
+        .last()
+        .unwrap_or(0)
 }
 
 #[path = "osc_clipboard.rs"]
@@ -507,6 +604,88 @@ mod tests {
         let r = resp(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
         let s = String::from_utf8(r).unwrap();
         assert!(s.contains("i=31;ENOTSUPPORTED"), "{s:?}");
+    }
+
+    #[test]
+    fn kitty_graphics_probe_honours_quiet_error_suppression() {
+        // q=2 suppresses error replies; the probe reply is always an error.
+        assert!(resp(b"\x1b_Gi=31,a=q,q=2\x1b\\").is_empty());
+        assert!(resp(b"\x1b_Gq=2,i=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\").is_empty());
+        // q=1 only suppresses OK replies, q=0 suppresses nothing.
+        for query in [
+            b"\x1b_Gi=31,a=q,q=1\x1b\\".as_slice(),
+            b"\x1b_Gi=31,a=q,q=0\x1b\\".as_slice(),
+        ] {
+            assert_eq!(resp(query), b"\x1b_Gi=31;ENOTSUPPORTED:\x1b\\", "{query:?}");
+        }
+        // A `q=2` lookalike in the payload is not a control key.
+        assert_eq!(
+            resp(b"\x1b_Gi=31,a=q;q=2\x1b\\"),
+            b"\x1b_Gi=31;ENOTSUPPORTED:\x1b\\"
+        );
+    }
+
+    #[test]
+    fn cursor_report_is_relative_to_the_scroll_region_under_decom() {
+        let mut parser = QueryParser::default();
+        let size = (24, 80);
+        // Region rows 5..=20 (1-based), origin mode on, cursor on absolute
+        // 0-based row 6 → origin-relative row 2 → reported 1-based row 3.
+        assert!(
+            parser
+                .feed(b"\x1b[5;20r\x1b[?6h", (0, 0), size, COLORS)
+                .is_empty()
+        );
+        assert_eq!(parser.feed(b"\x1b[6n", (6, 9), size, COLORS), b"\x1b[3;10R");
+        // DECRST 6 (here among other modes) restores absolute reports.
+        assert!(parser.feed(b"\x1b[?1;6l", (0, 0), size, COLORS).is_empty());
+        assert_eq!(parser.feed(b"\x1b[6n", (6, 9), size, COLORS), b"\x1b[7;10R");
+        // The region persists while DECOM is off and applies once it is set.
+        assert!(parser.feed(b"\x1b[?6h", (0, 0), size, COLORS).is_empty());
+        assert_eq!(parser.feed(b"\x1b[6n", (6, 9), size, COLORS), b"\x1b[3;10R");
+        // An invalid region (top >= bottom) is ignored, as the emulator does.
+        assert!(parser.feed(b"\x1b[9;9r", (0, 0), size, COLORS).is_empty());
+        assert_eq!(parser.feed(b"\x1b[6n", (6, 9), size, COLORS), b"\x1b[3;10R");
+        // A resize resets the emulator's region to the full screen.
+        assert_eq!(
+            parser.feed(b"\x1b[6n", (6, 9), (30, 80), COLORS),
+            b"\x1b[7;10R"
+        );
+        // DECSTBM with defaults resets to the full screen too.
+        assert!(
+            parser
+                .feed(b"\x1b[5;20r\x1b[r", (0, 0), size, COLORS)
+                .is_empty()
+        );
+        assert_eq!(parser.feed(b"\x1b[6n", (6, 9), size, COLORS), b"\x1b[7;10R");
+        // RIS clears origin mode and the region.
+        assert!(
+            parser
+                .feed(b"\x1b[5;20r\x1bc", (0, 0), size, COLORS)
+                .is_empty()
+        );
+        assert_eq!(parser.feed(b"\x1b[6n", (6, 9), size, COLORS), b"\x1b[7;10R");
+    }
+
+    #[test]
+    fn cursor_report_matches_the_emulator_cursor_under_decom() {
+        use crate::emulator::PaneEmulator;
+        // Drive the real emulator and the scanner with the same stream: CUP
+        // under DECOM is region-relative, so CPR must echo the CUP row back.
+        let mut emu = crate::emulator::AlacrittyEmulator::new(24, 80, 0);
+        let mut parser = QueryParser::default();
+        let stream = b"\x1b[5;20r\x1b[?6h\x1b[3;10H";
+        emu.advance(stream);
+        assert!(
+            parser
+                .feed(stream, emu.cursor(), emu.size(), COLORS)
+                .is_empty()
+        );
+        assert_eq!(emu.cursor(), (6, 9), "CUP 3 lands on absolute row 7");
+        assert_eq!(
+            parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
+            b"\x1b[3;10R"
+        );
     }
 
     #[test]

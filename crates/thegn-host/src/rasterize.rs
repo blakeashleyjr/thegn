@@ -473,7 +473,7 @@ fn renderer_bwrap_argv(
     stage: &Path,
     host_home: Option<&Path>,
     hide: &[PathBuf],
-    program_ro: Option<&Path>,
+    program_ro: &[PathBuf],
     inner: &[OsString],
 ) -> Vec<OsString> {
     // `--die-with-parent` and the pid namespace from `--unshare-all` ensure
@@ -502,7 +502,7 @@ fn renderer_bwrap_argv(
         argv.push(OsString::from("--tmpfs"));
         argv.push(home.as_os_str().to_owned());
     }
-    if let Some(program_ro) = program_ro {
+    for program_ro in program_ro {
         argv.extend([
             OsString::from("--ro-bind"),
             program_ro.as_os_str().to_owned(),
@@ -531,19 +531,45 @@ fn renderer_hidden_dirs() -> Vec<PathBuf> {
     hidden
 }
 
-fn renderer_prefix_under_home(home: Option<&Path>, canonical_program: &Path) -> Option<PathBuf> {
-    let home = home.filter(|home| *home != Path::new("/"))?;
-    if !canonical_program.starts_with(home) {
-        return None;
-    }
-    let parent = canonical_program.parent()?;
+/// Library and data directories, relative to an install prefix, that a
+/// contained poppler renderer may need from a prefix under HOME. Everything
+/// else in the prefix (`~/.local/share` keyrings, app data, state) stays
+/// hidden behind the HOME tmpfs.
+const RENDERER_PREFIX_DIRS: [&str; 3] = ["lib", "lib64", "share/poppler"];
+
+/// The read-only binds that expose a renderer installed under HOME inside the
+/// sandbox: the binary's own directory plus the prefix's library directories
+/// that exist (`is_dir`). Never HOME itself and never the whole prefix, so a
+/// renderer exploited by a hostile document cannot read the rest of it.
+fn renderer_binds_under_home(
+    home: Option<&Path>,
+    canonical_program: &Path,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let Some(home) = home.filter(|home| *home != Path::new("/")) else {
+        return Vec::new();
+    };
+    let Some(parent) = canonical_program.parent() else {
+        return Vec::new();
+    };
     // A binary directly in HOME cannot be exposed without rebinding the whole
     // home directory, which is intentionally hidden by the sandbox.
-    let grandparent = parent.parent();
-    grandparent
+    if !parent.starts_with(home) || parent == home {
+        return Vec::new();
+    }
+    let mut binds = vec![parent.to_path_buf()];
+    if let Some(prefix) = parent
+        .parent()
         .filter(|prefix| prefix.starts_with(home) && *prefix != home)
-        .or_else(|| (parent.starts_with(home) && parent != home).then_some(parent))
-        .map(Path::to_path_buf)
+    {
+        binds.extend(
+            RENDERER_PREFIX_DIRS
+                .iter()
+                .map(|dir| prefix.join(dir))
+                .filter(|dir| !dir.starts_with(parent) && is_dir(dir)),
+        );
+    }
+    binds
 }
 
 fn canonical_renderer_home(home: Option<PathBuf>) -> Option<PathBuf> {
@@ -610,7 +636,7 @@ fn bwrap_usable(
             stage.path(),
             host_home,
             &renderer_hidden_dirs(),
-            None,
+            &[],
             &[OsString::from("true")],
         ))
         .env_clear()
@@ -648,7 +674,7 @@ fn renderer_launch(
             stage.path(),
             host_home,
             hide,
-            renderer_prefix_under_home(host_home, &canonical).as_deref(),
+            &renderer_binds_under_home(host_home, &canonical, Path::is_dir),
             &[canonical.into_os_string()],
         ))
         .env_clear()
@@ -1588,7 +1614,7 @@ mod tests {
             stage,
             Some(Path::new("/home/u")),
             &[PathBuf::from("/tmp"), PathBuf::from("/run/user")],
-            None,
+            &[],
             &[OsString::from("/usr/bin/pdftoppm")],
         );
         let strings: Vec<_> = argv
@@ -1632,7 +1658,10 @@ mod tests {
             Path::new("/stage/x"),
             Some(Path::new("/home/u")),
             &[PathBuf::from("/tmp")],
-            Some(Path::new("/home/u/.local")),
+            &[
+                PathBuf::from("/home/u/.local/bin"),
+                PathBuf::from("/home/u/.local/lib"),
+            ],
             &[OsString::from("/home/u/.local/bin/pdftoppm")],
         );
         let strings: Vec<_> = argv
@@ -1643,45 +1672,78 @@ mod tests {
             .windows(2)
             .position(|window| window == ["--tmpfs", "/home/u"])
             .unwrap();
-        let ro_bind = strings
-            .windows(3)
-            .position(|window| window == ["--ro-bind", "/home/u/.local", "/home/u/.local"])
-            .unwrap();
         let bind = strings.iter().position(|arg| arg == "--bind").unwrap();
-        assert!(tmpfs < ro_bind && ro_bind < bind);
+        for dir in ["/home/u/.local/bin", "/home/u/.local/lib"] {
+            let ro_bind = strings
+                .windows(3)
+                .position(|window| window == ["--ro-bind", dir, dir])
+                .unwrap();
+            assert!(tmpfs < ro_bind && ro_bind < bind, "{dir}");
+        }
+        assert!(
+            !strings.iter().any(|arg| arg == "/home/u/.local"),
+            "the whole prefix is never bound"
+        );
     }
 
     #[test]
-    fn renderer_bwrap_prefix_under_home_never_rebinds_the_whole_home() {
-        let cases = [
+    fn renderer_binds_under_home_never_rebind_home_or_the_whole_prefix() {
+        let present = [
+            "/home/u/.local/lib",
+            "/home/u/.local/share/poppler",
+            "/home/u/.local/share",
+            "/var/home/u/.local/lib64",
+        ];
+        let is_dir = |dir: &Path| present.iter().any(|known| dir == Path::new(known));
+        let paths = |dirs: &[&str]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let cases: [(Option<&Path>, &Path, Vec<PathBuf>); 7] = [
+            // The binary's own directory plus only the existing library and
+            // poppler-data directories: never `~/.local` or `~/.local/share`.
             (
                 Some(Path::new("/home/u")),
                 Path::new("/home/u/.local/bin/pdftoppm"),
-                Some(Path::new("/home/u/.local")),
+                paths(&[
+                    "/home/u/.local/bin",
+                    "/home/u/.local/lib",
+                    "/home/u/.local/share/poppler",
+                ]),
             ),
+            // A prefix equal to HOME exposes no `~/lib`-style siblings.
             (
                 Some(Path::new("/home/u")),
                 Path::new("/home/u/bin/pdftoppm"),
-                Some(Path::new("/home/u/bin")),
+                paths(&["/home/u/bin"]),
             ),
             (
                 Some(Path::new("/var/home/u")),
                 Path::new("/var/home/u/.local/bin/pdftoppm"),
-                Some(Path::new("/var/home/u/.local")),
+                paths(&["/var/home/u/.local/bin", "/var/home/u/.local/lib64"]),
+            ),
+            // A binary directly in HOME cannot be exposed without HOME itself.
+            (
+                Some(Path::new("/home/u")),
+                Path::new("/home/u/pdftoppm"),
+                Vec::new(),
             ),
             (
                 Some(Path::new("/home/u")),
                 Path::new("/usr/bin/pdftoppm"),
-                None,
+                Vec::new(),
             ),
-            (None, Path::new("/home/u/bin/x"), None),
-            (Some(Path::new("/")), Path::new("/usr/bin/x"), None),
+            (None, Path::new("/home/u/bin/x"), Vec::new()),
+            (Some(Path::new("/")), Path::new("/usr/bin/x"), Vec::new()),
         ];
         for (home, program, expected) in cases {
-            assert_eq!(
-                renderer_prefix_under_home(home, program).as_deref(),
-                expected
-            );
+            let binds = renderer_binds_under_home(home, program, is_dir);
+            assert_eq!(binds, expected, "{program:?}");
+            for bind in &binds {
+                assert!(
+                    !home.is_some_and(|home| bind == home)
+                        && bind != Path::new("/home/u/.local")
+                        && bind != Path::new("/home/u/.local/share"),
+                    "{bind:?} exposes more than the renderer needs"
+                );
+            }
         }
     }
 
@@ -1762,7 +1824,7 @@ mod tests {
             outside.as_os_str().to_owned(),
             stage.path().as_os_str().to_owned(),
         ];
-        let argv = renderer_bwrap_argv(stage.path(), None, &renderer_hidden_dirs(), None, &inner);
+        let argv = renderer_bwrap_argv(stage.path(), None, &renderer_hidden_dirs(), &[], &inner);
         let mut command = Command::new(&bwrap);
         command
             .args(argv)
