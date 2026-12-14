@@ -390,21 +390,34 @@ fn on_missing(cfg: &SandboxConfig, what: &str) {
     }
 }
 
-/// Did `placement`'s control transport reach the host while probing the runtime
-/// backends in `chain`? A local placement is always reachable; a remote one is
-/// reachable if any suitable-backend probe returned a definite `Present`/`Absent`
-/// (not `Unreachable`). A placement that probed nothing (no suitable backend in
-/// the chain) is treated as reachable — absence of evidence isn't "down". Rides
-/// the probe cache, so it's cheap once `pick_backend_with` has already probed. Used to
+/// Did `placement`'s control transport reach the host while probing the
+/// explicit backend and configured chain? A local placement is always
+/// reachable; a remote one is reachable if any suitable-backend probe returned
+/// a definite `Present`/`Absent` (not `Unreachable`). A placement that probed
+/// nothing is treated as reachable — absence of evidence isn't "down". Rides
+/// the probe cache, so it's cheap once resolution has already probed. Used to
 /// choose "host unreachable" vs "no runtime" in a `SandboxHalt` message.
-pub fn placement_reachable(placement: &Placement, chain: &[String]) -> bool {
+pub fn placement_reachable(
+    placement: &Placement,
+    explicit_backend: Option<Backend>,
+    chain: &[String],
+) -> bool {
+    placement_reachable_with(placement, explicit_backend, chain, available)
+}
+
+fn placement_reachable_with(
+    placement: &Placement,
+    explicit_backend: Option<Backend>,
+    chain: &[String],
+    mut probe: impl FnMut(&Placement, Backend) -> RuntimeProbe,
+) -> bool {
     if placement.is_local() {
         return true;
     }
     let mut probed_any = false;
-    for b in chain
-        .iter()
-        .filter_map(|n| Backend::parse(n))
+    for b in explicit_backend
+        .into_iter()
+        .chain(chain.iter().filter_map(|n| Backend::parse(n)))
         // Same suitability gate as `pick_backend_with`: never probe a host-toolchain
         // backend (bwrap, …) over a non-local transport — it can't run there, so
         // its `Unreachable` answer is noise that would both mislabel reachability
@@ -412,7 +425,7 @@ pub fn placement_reachable(placement: &Placement, chain: &[String]) -> bool {
         .filter(|b| *b != Backend::None && backend_suitable(*b, placement))
     {
         probed_any = true;
-        if available(placement, b) != RuntimeProbe::Unreachable {
+        if probe(placement, b) != RuntimeProbe::Unreachable {
             return true;
         }
     }
@@ -803,6 +816,32 @@ pub fn backend_installed_locally(backend: Backend) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_backend_probe_counts_for_remote_reachability() {
+        use crate::placement::{SshPlacement, TransportKind};
+
+        let placement = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            true,
+            TransportKind::Ssh,
+        ));
+        let chain = vec!["bwrap".into(), "host".into()];
+        let mut probed = Vec::new();
+        let reachable = placement_reachable_with(
+            &placement,
+            Some(Backend::Podman),
+            &chain,
+            |_, backend| {
+                probed.push(backend);
+                RuntimeProbe::Unreachable
+            },
+        );
+
+        assert!(!reachable, "an unreachable explicit probe must remain a halt");
+        assert_eq!(probed, vec![Backend::Podman]);
+    }
 
     fn empty_cache() -> AvailCache {
         std::sync::Mutex::new(std::collections::HashMap::new())

@@ -367,7 +367,13 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| anyhow::anyhow!("{rt} build spawn failed: {e}"))?;
+        .map_err(|e| {
+            let err = format!("{rt} build spawn failed: {e}");
+            crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed {
+                err: err.clone(),
+            });
+            anyhow::anyhow!(err)
+        })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let last = err
@@ -387,6 +393,48 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_spawn_failure_closes_progress_phase() {
+        use crate::progress::{SandboxPhase, scoped};
+        use crate::sandbox::Backend;
+        use crate::placement::{Placement, ProviderPlacement};
+        use std::sync::{Arc, Mutex};
+
+        let events: Arc<Mutex<Vec<SandboxPhase>>> = Arc::default();
+        let sink_events = events.clone();
+        let _guard = scoped(Box::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        }));
+        let spec = SandboxSpec {
+            backend: Backend::Podman,
+            placement: Placement::Provider(ProviderPlacement {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                interactive_prefix: vec!["/thegn-test-missing-executable".into()],
+                control_prefix: vec!["/thegn-test-missing-executable".into()],
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            image: Some("test:latest".into()),
+            build: Some(build()),
+            ..SandboxSpec::default()
+        };
+
+        assert!(build_image(&spec).is_err());
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0],
+            SandboxPhase::ImageBuild {
+                tag: "test:latest".into(),
+            }
+        );
+        assert!(matches!(
+            &seen[1],
+            SandboxPhase::PhaseFailed { err } if err.contains("build spawn failed")
+        ));
+    }
 
     fn build() -> SandboxBuild {
         SandboxBuild {

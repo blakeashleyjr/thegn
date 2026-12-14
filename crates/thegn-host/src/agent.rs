@@ -1466,7 +1466,11 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // host login shell, regardless of failover mode. A chain-listed host is only
     // a fallback preference; the floor admission below still applies.
     if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
-        let reachable = sandbox::placement_reachable(&exec_placement, &sb.backend_chain);
+        let reachable = sandbox::placement_reachable(
+            &exec_placement,
+            explicit_backend,
+            &sb.backend_chain,
+        );
         let mut reason = local_runtime_miss
             .clone()
             .unwrap_or_else(|| crate::remote_sync::no_backend_reason(reachable, &warnings));

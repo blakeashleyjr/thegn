@@ -47,9 +47,9 @@ fn network_ls_argv() -> [&'static str; 5] {
 
 /// Parse `container network ls --format json` into network names.
 ///
-/// Apple's JSON shape is unverified until V-AC-02 supplies a fixture, so this
-/// accepts the two shapes a `network ls` produces elsewhere: an array of
-/// names, or an array of objects carrying a `name`/`Name` field. Any other
+/// This accepts the shapes seen in network listings: an array of names, or an
+/// array of objects carrying a `name`/`Name`/`id` field. Apple's structured
+/// output uses `id` for the network name. Any other
 /// shape — invalid JSON included — parses to an empty list, and
 /// [`ensure_internal_network`] then *creates* instead of assuming presence.
 /// An unparseable listing is never proof that the network exists.
@@ -67,6 +67,7 @@ pub fn parse_network_ls(json: &str) -> Vec<String> {
             serde_json::Value::Object(fields) => fields
                 .get("name")
                 .or_else(|| fields.get("Name"))
+                .or_else(|| fields.get("id"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
             _ => None,
@@ -156,15 +157,17 @@ mod tests {
 
     #[test]
     fn network_ls_parser_golden() {
-        // The object shape (a name plus opaque metadata). V-AC-02 will replace
-        // this fixture with the real `container network ls --format json` once
-        // the on-device evidence exists; the parser must accept it before then.
+        // `name` is accepted for other runtimes; Apple's structured output uses `id`.
         let objects = r#"[
-            {"name": "default", "id": "sha256:1111"},
-            {"name": "thegn-none", "id": "sha256:2222"}
+            {"name": "default", "id": "default"},
+            {"name": "thegn-none", "id": "thegn-none"}
         ]"#;
         assert_eq!(
             parse_network_ls(objects),
+            vec!["default".to_string(), "thegn-none".to_string()]
+        );
+        assert_eq!(
+            parse_network_ls(r#"[{"id": "default"}, {"id": "thegn-none"}]"#),
             vec!["default".to_string(), "thegn-none".to_string()]
         );
 
@@ -178,7 +181,7 @@ mod tests {
         assert!(parse_network_ls("").is_empty());
         assert!(parse_network_ls("not json").is_empty());
         assert!(parse_network_ls(r#"{"networks": ["thegn-none"]}"#).is_empty());
-        assert!(parse_network_ls(r#"[{"id": "sha256:2222"}]"#).is_empty());
+        assert!(parse_network_ls(r#"[{"id": 2222}]"#).is_empty());
     }
 
     #[test]

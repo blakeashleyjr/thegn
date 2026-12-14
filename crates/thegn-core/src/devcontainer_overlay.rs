@@ -398,14 +398,24 @@ fn fold_build(
             return vec![format!("devcontainer: build path {error} (skipped)")];
         }
     };
+    let mut warnings = Vec::new();
+    let mut args = b.args.clone();
+    args.retain(|key, _| {
+        let valid = !key.is_empty() && !key.contains('=');
+        if !valid {
+            warnings.push(format!(
+                "devcontainer: build arg key {key:?} is empty or contains `=` (skipped)"
+            ));
+        }
+        valid
+    });
     let build = SandboxBuild {
         dockerfile,
         context,
-        args: b.args.clone(),
+        args,
         target: b.target.clone(),
     };
     let dockerfile_sha256 = sandbox_build::dockerfile_sha256(Path::new(&build.dockerfile));
-    let mut warnings = Vec::new();
     let digest = match dockerfile_sha256 {
         Ok(digest) => Some(digest),
         Err(error) => {
@@ -2051,6 +2061,35 @@ mod tests {
         );
         assert_eq!(b.context, config_dir.to_string_lossy().into_owned());
         assert_eq!(b.args.get("V").map(String::as_str), Some("20"));
+    }
+
+    #[test]
+    fn build_args_with_invalid_keys_are_warned_and_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_dir = temp.path().join("proj").join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("Dockerfile"), "FROM scratch\n").unwrap();
+        let dc = parse_with_dir(
+            r#"{
+                "build": {
+                    "dockerfile": "Dockerfile",
+                    "args": { "GOOD": "x", "A=B": "C", "": "v" }
+                }
+            }"#,
+            config_dir.to_str().unwrap(),
+        );
+        let mut sb = SandboxConfig::default();
+
+        let warnings = apply_to_sandbox(&dc, &mut sb, &ctx());
+
+        assert_eq!(warnings.len(), 2, "each invalid key must be explained");
+        assert!(warnings.iter().all(|warning| warning.contains("build arg key")));
+        let build = sb.build.expect("valid build args should keep the build");
+        assert_eq!(build.args.len(), 1);
+        assert_eq!(build.args.get("GOOD").map(String::as_str), Some("x"));
+        let argv = sandbox_build::build_argv("test:latest", &build);
+        assert!(!argv.contains(&"A=B=C".to_string()));
+        assert!(!argv.contains(&"=v".to_string()));
     }
 
     #[test]

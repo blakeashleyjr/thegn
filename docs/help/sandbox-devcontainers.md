@@ -117,6 +117,9 @@ declaration and Dockerfile contents, so changing the Dockerfile rebuilds it on
 the next launch. If the Dockerfile cannot be read for hashing, thegn warns and
 uses the declaration alone for the tag.
 
+Build argument keys must be non-empty and cannot contain `=`. Invalid keys are
+skipped with a warning; valid build arguments continue to apply.
+
 The image tag also covers files in the build `context`: their relative paths,
 contents and symlink targets, but not file permission bits. A top-level `.git`
 directory is skipped. Editing a context file rebuilds the image on the next
