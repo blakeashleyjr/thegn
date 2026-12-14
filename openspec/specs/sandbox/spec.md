@@ -421,7 +421,15 @@ effective service environment that restores a key in the resolved
 `SandboxSpec::env_block`; the check SHALL use the same resolved Compose model
 that is pinned for launch. If that model cannot be inspected while blocked
 keys are configured, launch SHALL be refused. Remote Compose placements remain
-unverified and SHALL be reported as host-process isolation. For local Compose,
+unverified and SHALL be reported as host-process isolation; when blocked
+environment keys are configured, a remote placement SHALL be refused before
+`up` because its effective service environment cannot be inspected locally.
+Compose inspection and launch SHALL use the same resolved engine/context,
+source and override files, project directory, and profile set. The enabled
+profiles from `COMPOSE_PROFILES` SHALL be captured once and passed explicitly
+to inspection and launch. The inspected JSON model SHALL be pinned and used for
+launch so interpolation values resolved during inspection cannot drift before
+startup. For local Compose,
 runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or
 mismatched inspected IDs SHALL downgrade the report to host-process isolation.

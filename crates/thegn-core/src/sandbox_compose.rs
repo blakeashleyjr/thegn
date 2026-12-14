@@ -683,6 +683,7 @@ impl ComposeSpec {
 pub(crate) struct ComposeTarget {
     engine: Vec<String>,
     placement: Placement,
+    profiles: Vec<String>,
 }
 
 impl ComposeTarget {
@@ -700,11 +701,32 @@ impl ComposeTarget {
         Ok(Self {
             engine,
             placement: spec.placement.clone(),
+            profiles: parse_compose_profiles(std::env::var("COMPOSE_PROFILES").ok().as_deref()),
         })
     }
 
     pub(crate) fn control_argv(&self, argv: &[String]) -> Vec<String> {
         self.placement.control_argv(argv)
+    }
+}
+
+fn parse_compose_profiles(value: Option<&str>) -> Vec<String> {
+    let mut profiles = value
+        .unwrap_or_default()
+        .split(',')
+        .flat_map(str::split_whitespace)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    profiles.sort_unstable();
+    profiles.dedup();
+    profiles
+}
+
+fn append_profiles(argv: &mut Vec<String>, profiles: &[String]) {
+    for profile in profiles {
+        argv.push("--profile".into());
+        argv.push(profile.clone());
     }
 }
 
@@ -717,6 +739,7 @@ fn project_prefix(target: &ComposeTarget, project: &str, c: &ComposeSpec) -> Vec
     }
     v.push("-p".into());
     v.push(project.to_string());
+    append_profiles(&mut v, &target.profiles);
     v
 }
 
@@ -984,6 +1007,15 @@ pub(crate) fn sweep_stale_adoption_records_in(
 
 fn adoption_record_is_stale(body: &str, live_slugs: &[String]) -> bool {
     !live_slugs.iter().any(|slug| body.ends_with(slug))
+}
+
+fn remote_environment_policy_refusal(blocked_env: &[String]) -> Option<String> {
+    (!blocked_env.is_empty()).then(|| {
+        format!(
+            "Compose environment policy cannot be verified for a remote placement; refusing to launch while blocked environment keys are configured: {}",
+            blocked_env.join(", ")
+        )
+    })
 }
 
 /// `docker compose … up -d [service runServices…]`. Pure.
@@ -1386,6 +1418,7 @@ fn pinned_prefix(
         "-p".into(),
         project.to_string(),
     ]);
+    append_profiles(&mut v, &target.profiles);
     v
 }
 
@@ -1685,6 +1718,9 @@ pub(crate) fn up_and_verify(
     };
     if !matches!(&spec.placement, Placement::Local) {
         // Deferred: remote Compose placements do not receive local policy labels.
+        if let Some(reason) = remote_environment_policy_refusal(&spec.env_block) {
+            return Err(anyhow::anyhow!(reason));
+        }
         let up = target.control_argv(&up_argv(&target, &project, &labelled));
         let ps = target.control_argv(&ps_argv(&target, &project, &labelled));
         run_up_checked(&up, &ps, COMPOSE_UP_TIMEOUT, COMPOSE_PS_TIMEOUT)?;
@@ -1887,10 +1923,20 @@ mod tests {
     }
 
     #[test]
+    fn compose_profiles_are_resolved_once_and_deduplicated() {
+        assert_eq!(parse_compose_profiles(None), Vec::<String>::new());
+        assert_eq!(
+            parse_compose_profiles(Some("dev, test dev")),
+            vec!["dev".to_owned(), "test".to_owned()]
+        );
+    }
+
+    #[test]
     fn up_argv_includes_files_project_and_services() {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let c = ComposeSpec {
             files: vec!["/a/c.yml".into(), "/a/o.yml".into()],
@@ -1900,8 +1946,20 @@ mod tests {
         assert_eq!(
             up_argv(&target, "proj", &c),
             vec![
-                "docker", "compose", "-f", "/a/c.yml", "-f", "/a/o.yml", "-p", "proj", "up", "-d",
-                "app", "db",
+                "docker",
+                "compose",
+                "-f",
+                "/a/c.yml",
+                "-f",
+                "/a/o.yml",
+                "-p",
+                "proj",
+                "--profile",
+                "dev",
+                "up",
+                "-d",
+                "app",
+                "db",
             ]
         );
     }
@@ -1933,6 +1991,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec!["base.yml".into(), "dev.yml".into()],
@@ -1949,6 +2008,8 @@ mod tests {
                 "dev.yml",
                 "-p",
                 "proj",
+                "--profile",
+                "dev",
                 "config",
                 "--services"
             ]
@@ -1960,6 +2021,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec!["base.yml".into(), "labels.json".into()],
@@ -1977,6 +2039,8 @@ mod tests {
                 "labels.json",
                 "-p",
                 "proj",
+                "--profile",
+                "dev",
                 "config",
                 "--format",
                 "json",
@@ -1991,6 +2055,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["base.yml".into(), "dev.yml".into()],
@@ -2120,6 +2185,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["compose.yml".into()],
@@ -2194,6 +2260,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             files: vec!["/a/c.yml".into(), "/a/o.yml".into()],
@@ -2506,6 +2573,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             files: vec!["/a/c.yml".into()],
@@ -2541,6 +2609,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             files: vec!["c.yml".into()],
@@ -2554,6 +2623,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let c = ComposeSpec {
             service: Some("app".into()),
@@ -2873,6 +2943,15 @@ mod tests {
     }
 
     #[test]
+    fn remote_blocked_compose_environment_refuses_without_local_inspection() {
+        assert_eq!(remote_environment_policy_refusal(&[]), None);
+        let refusal = remote_environment_policy_refusal(&["GIT_DIR".into()])
+            .expect("remote blocked environment must refuse");
+        assert!(refusal.contains("remote placement"));
+        assert!(refusal.contains("GIT_DIR"));
+    }
+
+    #[test]
     fn unverified_compose_is_reported_as_host_process() {
         let base = crate::capabilities::IsolationClass::SharedKernel;
         assert_eq!(
@@ -3027,6 +3106,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["/a/c.yml".into()],
@@ -3068,8 +3148,14 @@ mod tests {
     #[test]
     fn pinned_up_and_ps_argv_use_only_the_pinned_file_and_project_directory() {
         let target = ComposeTarget {
-            engine: vec!["docker".into(), "compose".into()],
+            engine: vec![
+                "docker".into(),
+                "--context".into(),
+                "build-host-1".into(),
+                "compose".into(),
+            ],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec!["/a/base.yml".into(), "/a/override.yml".into()],
@@ -3091,6 +3177,11 @@ mod tests {
                     .any(|args| args == ["--project-directory", "/a"])
             );
             assert!(argv.windows(2).any(|args| args == ["-p", "proj"]));
+            assert!(argv.windows(2).any(|args| args == ["--profile", "dev"]));
+            assert!(
+                argv.windows(2)
+                    .any(|args| args == ["--context", "build-host-1"])
+            );
             assert!(
                 !argv
                     .iter()
@@ -3236,6 +3327,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: vec!["dev".into()],
         };
         let compose = ComposeSpec {
             files: vec![
@@ -3245,7 +3337,7 @@ mod tests {
             service: Some("app".into()),
             run_services: vec!["db".into()],
         };
-        let output = r#"{"services":{"app":{"volumes":[{"source":"$${X}"}]}}}"#;
+        let output = r#"{"services":{"app":{"environment":{"FROM_HOST":"resolved"},"profiles":["dev"],"volumes":[{"source":"$${X}"}]}}}"#;
         let state_home = state.state_home();
         std::fs::create_dir_all(&state_home).expect("isolated state home exists");
         let pinned = pin_inspected_config(&state_home, "proj", &target, &compose, output)
@@ -3266,6 +3358,7 @@ mod tests {
                     .any(|args| args == ["-f", file.to_str().unwrap()])
             );
             assert_eq!(argv.iter().filter(|arg| arg.as_str() == "-f").count(), 1);
+            assert!(argv.windows(2).any(|args| args == ["--profile", "dev"]));
         }
 
         let empty = ComposeSpec::default();
