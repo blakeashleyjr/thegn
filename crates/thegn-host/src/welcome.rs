@@ -293,6 +293,7 @@ pub struct WelcomeTour {
     init_agent: Option<String>,
     agent_init_sel: Option<usize>,
     agent_sel: Option<usize>,
+    agent_confirmed: bool,
     agent_keep: Vec<(String, String)>,
     agent_note: Option<String>,
     /// The user pressed `w`: wire the detected agents for thegn at finish.
@@ -325,7 +326,7 @@ impl WelcomeTour {
         let init_keymap = if cfg.keymap_preset.is_empty() {
             "default".to_string()
         } else {
-            cfg.keymap_preset.clone()
+            crate::keymap::canonical_keymap_preset(&cfg.keymap_preset).to_string()
         };
         let init_tier = cfg.sandbox.profile.as_str().to_string();
         let mut tiers: Vec<String> = TIERS.iter().map(|t| t.to_string()).collect();
@@ -377,6 +378,7 @@ impl WelcomeTour {
             init_agent: cfg.default_agent_name().map(str::to_string),
             agent_init_sel: None,
             agent_sel: None,
+            agent_confirmed: false,
             agent_keep: cfg
                 .agents
                 .iter()
@@ -413,10 +415,9 @@ impl WelcomeTour {
                     .init_agent
                     .as_deref()
                     .and_then(|cur| list.iter().position(|a| a.id == cur));
-                let sel = current.or_else(|| list.iter().position(|a| a.path.is_some()));
-                self.agent_init_sel = sel;
+                self.agent_init_sel = current;
                 if self.agent_sel.is_none() {
-                    self.agent_sel = sel;
+                    self.agent_sel = current.or_else(|| list.iter().position(|a| a.path.is_some()));
                 }
                 self.agents = Probe::Done(list);
             }
@@ -528,6 +529,7 @@ impl WelcomeTour {
             }
             Chapter::Agents => {
                 self.agent_sel = self.agent_init_sel;
+                self.agent_confirmed = false;
                 self.wire_accepted = false;
             }
             _ => {}
@@ -609,6 +611,7 @@ impl WelcomeTour {
         if let (Probe::Done(list), Some(i)) = (&self.agents, self.agent_sel)
             && let Some(a) = list.get(i)
             && a.path.is_some()
+            && self.agent_confirmed
             && self.agent_sel != self.agent_init_sel
             && self.init_agent.as_deref() != Some(a.id.as_str())
         {
@@ -752,6 +755,11 @@ impl WelcomeTour {
                         a.name
                     ));
                     return TourOutcome::Pending;
+                }
+                if let (Probe::Done(list), Some(i)) = (&self.agents, self.agent_sel)
+                    && list.get(i).is_some_and(|agent| agent.path.is_some())
+                {
+                    self.agent_confirmed = true;
                 }
                 self.next()
             }
@@ -2019,6 +2027,73 @@ mod tests {
                 assert!(keep.iter().any(|(n, _)| n == "shell"));
             }
             o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_fallback_selection_is_not_treated_as_the_configured_default() {
+        let cfg = Config::default();
+        let mut t = WelcomeTour::new(&cfg);
+        t.apply_probe(agents(&["claude", "codex"]));
+        goto(&mut t, Chapter::Agents);
+        assert_eq!(t.agent_init_sel, None);
+        assert_eq!(t.agent_sel, Some(0));
+        press(&mut t, KeyCode::Enter);
+        assert_eq!(t.chapter(), Chapter::Remote);
+        assert!(t.changes().iter().any(|change| {
+            matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
+        }));
+
+        // A configured agent outside the probe registry has no selected
+        // baseline row either, so the installed fallback remains saveable.
+        let cfg: Config =
+            toml::from_str("[[agents]]\nname = \"custom\"\ncommand = \"custom-agent\"\n").unwrap();
+        let mut t = WelcomeTour::new(&cfg);
+        t.apply_probe(agents(&["claude", "codex"]));
+        goto(&mut t, Chapter::Agents);
+        assert_eq!(t.agent_init_sel, None);
+        assert_eq!(t.agent_sel, Some(0));
+        assert!(t.changes().iter().any(|change| {
+            matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
+        }));
+    }
+
+    #[test]
+    fn late_agent_probe_does_not_turn_a_skipped_or_pending_choice_into_a_write() {
+        for leave_key in [KeyCode::Tab, KeyCode::Enter] {
+            let mut t = WelcomeTour::new(&Config::default());
+            goto(&mut t, Chapter::Agents);
+            press(&mut t, leave_key);
+            assert_eq!(t.chapter(), Chapter::Remote);
+
+            t.apply_probe(agents(&["claude", "codex"]));
+            goto(&mut t, Chapter::Finish);
+            assert!(
+                writes(press(&mut t, KeyCode::Enter))
+                    .iter()
+                    .all(|write| !matches!(write, WriteOp::PromoteAgent { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn keymap_aliases_are_selected_without_pending_writes() {
+        for (alias, canonical) in [
+            ("IntelliJ", "jetbrains"),
+            ("code", "vscode"),
+            ("VSCode", "vscode"),
+        ] {
+            let cfg = Config {
+                keymap_preset: alias.into(),
+                ..Config::default()
+            };
+            let t = WelcomeTour::new(&cfg);
+            assert_eq!(KEYMAP_PRESETS[t.keymap_sel], canonical, "{alias}");
+            assert!(
+                !t.changes()
+                    .iter()
+                    .any(|change| matches!(&change.op, WriteOp::KeymapPreset(_)))
+            );
         }
     }
 
