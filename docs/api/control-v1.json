@@ -2760,6 +2760,15 @@
             }
           ]
         },
+        "sequence": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "RFC 5545 `SEQUENCE`, when supplied by the source. Missing sequence is\nretained as `None`; parser precedence treats it as zero."
+        },
         "busy": {
           "default": "busy",
           "allOf": [
