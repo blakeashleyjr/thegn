@@ -35,13 +35,15 @@ fn local_repo_presence_cache_prunes_expired_working_directories_on_insert() {
         (std::path::PathBuf::from("/tmp/current"), (now, false)),
     ]);
 
-    prune_local_repo_presence_cache(&mut cache, now);
+    let inserted = std::path::PathBuf::from("/tmp/inserted");
+    assert!(local_repo_presence_cached(&inserted, now, &mut cache, || true));
 
     assert!(!cache.contains_key(std::path::Path::new("/tmp/expired")));
     assert_eq!(
         cache.get(std::path::Path::new("/tmp/current")),
         Some(&(now, false))
     );
+    assert_eq!(cache.get(&inserted), Some(&(now, true)));
 }
 
 #[test]
@@ -1613,35 +1615,31 @@ fn update_log_error_total_is_incremental_and_resets_on_rotation() {
     let state = std::sync::Mutex::new((0, 0, None));
 
     std::fs::write(&path, b"").unwrap();
-    let len0 = std::fs::metadata(&path).unwrap().len();
-    let base = update_log_error_total_in(&state, &path, len0);
+    let base = update_log_error_total_in(&state, &path);
 
     // Append two ERRORs.
     let a = "2026-06-05T12:00:01  ERROR thegn::a  one\n\
                  2026-06-05T12:00:02  INFO  thegn::a  fine\n\
                  2026-06-05T12:00:03  ERROR thegn::a  two\n";
     std::fs::write(&path, a.as_bytes()).unwrap();
-    let len1 = std::fs::metadata(&path).unwrap().len();
-    let t1 = update_log_error_total_in(&state, &path, len1);
+    let t1 = update_log_error_total_in(&state, &path);
     assert_eq!(t1, base + 2, "both appended errors counted");
 
     // Idle pass (no growth): total unchanged, and no re-scan of old bytes.
-    let t_idle = update_log_error_total_in(&state, &path, len1);
+    let t_idle = update_log_error_total_in(&state, &path);
     assert_eq!(t_idle, t1);
 
     // Append one more ERROR — only the suffix should be scanned, adding 1.
     let mut full = a.to_string();
     full.push_str("2026-06-05T12:00:04  ERROR thegn::a  three\n");
     std::fs::write(&path, full.as_bytes()).unwrap();
-    let len2 = std::fs::metadata(&path).unwrap().len();
-    let t2 = update_log_error_total_in(&state, &path, len2);
+    let t2 = update_log_error_total_in(&state, &path);
     assert_eq!(t2, t1 + 1, "only the appended error is added");
 
     // Rotation: file shrinks to a single ERROR → total resets to that count.
     let rotated = "2026-06-05T13:00:00  ERROR thegn::a  fresh\n";
     std::fs::write(&path, rotated.as_bytes()).unwrap();
-    let len3 = std::fs::metadata(&path).unwrap().len();
-    let t3 = update_log_error_total_in(&state, &path, len3);
+    let t3 = update_log_error_total_in(&state, &path);
     assert_eq!(t3, 1, "rotation resets the running total");
 }
 
@@ -1650,20 +1648,29 @@ fn log_scan_resets_when_replacement_file_is_larger_than_previous_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
     let state = std::sync::Mutex::new((0, 0, None));
-    let previous = "2026-06-05T12:00:00 ERROR thegn::a previous\n";
-    std::fs::write(&path, previous).unwrap();
+    let shared = "2026-06-05T12:00:00  INFO  thegn::a  shared first record\n";
+    let previous = format!(
+        "{shared}2026-06-05T12:00:01  INFO  thegn::a  {}\n",
+        "old record ".repeat(5)
+    );
+    let old_path = dir.path().join("thegn.log.old");
+    std::fs::write(&path, previous.as_bytes()).unwrap();
     assert_eq!(
-        update_log_error_total_in(&state, &path, previous.len() as u64),
-        1
+        update_log_error_total_in(&state, &path),
+        0
     );
 
-    let replacement = "2026-06-06T12:00:00 ERROR thegn::b first\n\
-                      2026-06-06T12:00:01 ERROR thegn::b second\n\
-                      2026-06-06T12:00:02 INFO thegn::b new file\n";
+    let replacement = format!(
+        "{shared}2026-06-06T12:00:01  ERROR thegn::b  first\n\
+         2026-06-06T12:00:02  ERROR thegn::b  second\n\
+         2026-06-06T12:00:03  INFO  thegn::b  {}\n",
+        "replacement is longer ".repeat(10)
+    );
     assert!(replacement.len() > previous.len());
+    std::fs::rename(&path, &old_path).unwrap();
     std::fs::write(&path, replacement).unwrap();
     assert_eq!(
-        update_log_error_total_in(&state, &path, replacement.len() as u64),
+        update_log_error_total_in(&state, &path),
         2,
         "the replacement is scanned from byte zero and the prior ERROR is discarded"
     );
@@ -1674,13 +1681,13 @@ fn log_scan_read_failure_keeps_offset_for_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
     let state = std::sync::Mutex::new((0, 0, None));
-    assert_eq!(update_log_error_total_in(&state, &path, 40), 0);
+    assert_eq!(update_log_error_total_in(&state, &path), 0);
     assert_eq!(*state.lock().unwrap(), (0, 0, None));
 
     let content = "2026-06-05T12:00:01  ERROR thegn::a  one\n";
     std::fs::write(&path, content).unwrap();
     assert_eq!(
-        update_log_error_total_in(&state, &path, content.len() as u64),
+        update_log_error_total_in(&state, &path),
         1,
         "the error remains countable after the failed read"
     );
@@ -1694,7 +1701,7 @@ fn log_scan_retains_partial_error_record_until_newline() {
     let first = "2026-06-05T12:00:01  ERROR thegn::a  one\n2026-06-05T12:00:02  ERR";
     std::fs::write(&path, first).unwrap();
     assert_eq!(
-        update_log_error_total_in(&state, &path, first.len() as u64),
+        update_log_error_total_in(&state, &path),
         1
     );
     assert_eq!(
@@ -1705,21 +1712,21 @@ fn log_scan_retains_partial_error_record_until_newline() {
     let full = format!("{first}OR thegn::a  two\n");
     std::fs::write(&path, &full).unwrap();
     assert_eq!(
-        update_log_error_total_in(&state, &path, full.len() as u64),
+        update_log_error_total_in(&state, &path),
         2
     );
 }
 
 #[test]
 fn log_scan_commit_rejects_a_stale_snapshot() {
-    let state = std::sync::Mutex::new((10, 2, Some(1)));
-    *state.lock().unwrap() = (20, 3, Some(2));
+    let state = std::sync::Mutex::new((10, 2, None));
+    *state.lock().unwrap() = (20, 3, None);
     assert!(!commit_log_scan(
         &state,
-        (10, 2, Some(1)),
-        (30, 4, Some(1))
+        (10, 2, None),
+        (30, 4, None)
     ));
-    assert_eq!(*state.lock().unwrap(), (20, 3, Some(2)));
+    assert_eq!(*state.lock().unwrap(), (20, 3, None));
 }
 
 #[test]
@@ -4054,28 +4061,34 @@ fn files_load_from_table() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn ls_files_errors_are_single_line_and_capped() {
-    assert_eq!(
-        ls_files_exit_error(Some(128), b""),
-        "git ls-files exited 128"
+fn ls_files_supervisor_stops_overflow_and_closes_inherited_stderr_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("producer.pid");
+    let script = format!(
+        "echo $$ > '{}'; sleep 30 >&2 & exec yes x",
+        pid_file.display()
     );
+    let loc = thegn_core::remote::GitLoc::Provider {
+        control_prefix: vec!["/bin/sh".into(), "-c".into(), script],
+        path: "/workspace".into(),
+    };
+    let started = Instant::now();
+    let error = bounded_ls_files_output(&loc).unwrap_err();
     assert_eq!(
-        ls_files_exit_error(Some(128), b"fatal: bad index\nsecond"),
-        "git ls-files exited 128: fatal: bad index"
+        error.to_string(),
+        "git ls-files output exceeds the path-list byte limit"
     );
-    assert!(ls_files_spawn_error(&"x".repeat(500)).len() < 150);
-}
-
-#[test]
-fn ls_files_stream_reader_stops_at_the_payload_limit() {
-    assert_eq!(
-        read_bounded_output(std::io::Cursor::new(b"12345678"), 8).unwrap(),
-        b"12345678"
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "overflow must not wait for a descendant holding stderr open"
     );
-    let mut oversized = std::io::Cursor::new(b"123456789");
-    assert!(read_bounded_output(&mut oversized, 8).is_err());
-    assert_eq!(oversized.position(), 9, "only the cap plus one byte is read");
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    assert!(
+        !std::path::Path::new("/proc").join(pid.trim()).exists(),
+        "supervisor must reap the direct producer process"
+    );
 }
 
 #[test]
@@ -4101,6 +4114,8 @@ fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
     assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
     assert!(super::branch_names_issue("the-123/the-12", "THE-12"));
     assert!(!super::branch_names_issue("the-1/xthe-12", "THE-12"));
+    assert!(super::branch_names_issue("fix-the-12", "THE-12"));
+    assert!(super::branch_names_issue("ops-123/the-12", "THE-12"));
     assert!(super::branch_names_issue("feature/the-12-fix", "THE-12"));
     assert!(!super::branch_names_issue(
         "release-2026.12",
