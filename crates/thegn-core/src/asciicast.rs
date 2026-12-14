@@ -89,7 +89,14 @@ struct Event<'a>(f64, &'a str, &'a str);
 pub fn event_line(time_secs: f64, code: &str, data: &str) -> String {
     // A tuple serializes as a JSON array with correct string escaping for
     // `data` (quotes, backslashes, control chars, non-ASCII).
-    serde_json::to_string(&Event(time_secs.max(0.0), code, data))
+    // serde_json renders a non-finite float as `null`, which is not a valid
+    // asciicast timestamp; clamp it to the start of the recording instead.
+    let time_secs = if time_secs.is_finite() {
+        time_secs.max(0.0)
+    } else {
+        0.0
+    };
+    serde_json::to_string(&Event(time_secs, code, data))
         .unwrap_or_else(|_| String::from("[0,\"o\",\"\"]"))
 }
 
@@ -235,6 +242,15 @@ mod tests {
 
     fn parse_line(line: &str) -> serde_json::Value {
         serde_json::from_str(line).expect("valid JSON line")
+    }
+
+    #[test]
+    fn event_line_non_finite_time_is_a_number() {
+        for t in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let v = parse_line(&event_line(t, "o", "x"));
+            assert!(v[0].is_number(), "time {t} -> {v}");
+            assert_eq!(v[0].as_f64(), Some(0.0));
+        }
     }
 
     #[test]
