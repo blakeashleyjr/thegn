@@ -47,6 +47,13 @@ pub trait TokenVerifier: Send + Sync + 'static {
     fn verify(&self, hello: &Hello) -> Option<String>;
 }
 
+async fn verify_token(verifier: Arc<dyn TokenVerifier>, hello: Hello) -> Option<String> {
+    tokio::task::spawn_blocking(move || verifier.verify(&hello))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// A [`TokenVerifier`] backed by a simple closure.
 pub struct FnVerifier<F>(pub F);
 
@@ -253,7 +260,7 @@ async fn accept_loop(
                     return;
                 }
             };
-            match verifier.verify(&hello) {
+            match verify_token(verifier.clone(), hello).await {
                 Some(sandbox) => {
                     tracing::info!("home: sandbox '{sandbox}' registered over iroh");
                     if let Ok(mut m) = conns.lock() {
@@ -407,6 +414,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         f()
+    }
+
+    #[tokio::test]
+    async fn slow_token_verification_does_not_block_the_async_runtime() {
+        let verifier: Arc<dyn TokenVerifier> = Arc::new(FnVerifier(|_hello: &Hello| {
+            std::thread::sleep(Duration::from_millis(120));
+            Some("sandbox-a".to_owned())
+        }));
+        let hello = Hello {
+            token: "token-a".to_owned(),
+            sandbox: "sandbox-a".to_owned(),
+        };
+        let verification = tokio::spawn(verify_token(verifier, hello));
+        let progressed = tokio::time::timeout(Duration::from_millis(60), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        })
+        .await;
+
+        assert!(progressed.is_ok(), "runtime timer stalled during token verification");
+        assert_eq!(verification.await.unwrap(), Some("sandbox-a".to_owned()));
     }
 
     /// Regression: a peer that completes the QUIC handshake but never sends its

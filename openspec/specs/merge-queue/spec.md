@@ -873,6 +873,19 @@ editing the user's replacement refs or configuration.
 - **WHEN** physical identity or a retained Git association cannot be verified
 - **THEN** the request holds and preserves unknown content for explicit inspection.
 
+#### Scenario: Gate-owned worktree adds retain absolute registration paths
+
+- **WHEN** Git is configured with `worktree.useRelativePaths = true` and the
+  merge gate creates a private worktree
+- **THEN** the gate-owned add writes absolute `.git` and admin `gitdir`
+  registrations so strict checkout admission can verify the association.
+
+#### Scenario: Failed native preparation remains discoverable
+
+- **WHEN** native gate preparation fails after Git has registered its worktree
+- **THEN** the registered path is quarantined and appears in `thegn doctor` so
+  the operator can inspect and repair the leftover worktree.
+
 #### Scenario: Setup or gate changes the commit
 
 - **WHEN** a configured command exits successfully but HEAD no longer matches

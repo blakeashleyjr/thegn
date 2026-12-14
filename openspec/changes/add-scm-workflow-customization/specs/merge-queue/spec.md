@@ -121,3 +121,10 @@ attribute-check cost.
 - **WHEN** queue-private rerere maintenance prunes a cache containing more than
   1024 directories and a stray file
 - **THEN** it leaves the file alone and prunes eligible cache directories
+
+#### Scenario: A failed oldest rerere removal does not consume the pruning budget
+
+- **WHEN** queue-private rerere maintenance must remove an old directory but
+  that entry cannot be removed
+- **THEN** it continues through later candidates until it has removed the
+  required number of directories or has exhausted the candidates
