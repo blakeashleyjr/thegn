@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution — pools and recovery"
+    "Thegn hosted execution \u2014 pools and recovery"
   ],
   "entries": [
     {
@@ -174,11 +174,11 @@
       "owners": [
         {
           "issue": "THE-2874",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2876",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Substrate-free worker contract, routing and placement, plus THE-2876's untrusted output, credential, egress, and approval security boundaries."
@@ -299,7 +299,7 @@
         },
         {
           "issue": "THE-2575",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
@@ -950,18 +950,6 @@
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
     },
     {
-      "change": "add-session-list-live-state",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3144",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
-    },
-    {
       "change": "add-session-input-idempotency",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -972,6 +960,18 @@
         }
       ],
       "summary": "Add bounded in-memory Idempotency-Key replay protection to HTTP sessions.input."
+    },
+    {
+      "change": "add-session-list-live-state",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3144",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
     },
     {
       "change": "add-skills-registry",
@@ -992,7 +992,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -1092,7 +1092,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -1862,6 +1862,19 @@
         }
       ],
       "summary": "THE-2242 resolves duplicate terminal matches by logical line distance, keeps the post-Enter mark steppable with n/N, and preserves the missing-line replay fallback; live wrapped-history proof remains unchecked."
+    },
+    {
+      "change": "fix-host-query-replies-and-renderer-binds",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3517",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Honor kitty reply suppression and DECOM cursor reports, track emulator region resets, and constrain home renderer binds to their intended subtrees.",
+      "delivered_at": "2026-12-14"
     },
     {
       "change": "fix-launch-perf-harness",

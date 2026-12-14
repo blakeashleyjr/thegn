@@ -70,6 +70,9 @@ struct OriginMode {
     /// Screen rows when the region was set; a different size means the
     /// emulator has since resized and reset its region to the full screen.
     region_rows: u16,
+    /// Last grid size observed by the scanner. Track both dimensions because
+    /// Alacritty resets DECSTBM on width-only resizes too.
+    observed_size: Option<(u16, u16)>,
 }
 
 impl OriginMode {
@@ -77,13 +80,21 @@ impl OriginMode {
         *self = Self::default();
     }
 
-    fn update_csi(&mut self, body: &[u8], rows: u16) {
+    fn update_csi(&mut self, body: &[u8], size: (u16, u16)) {
         match body.split_last() {
-            Some((b'r', params)) => self.update_region(params, rows),
-            Some((b'h', params)) => self.update_decom(params, true),
-            Some((b'l', params)) => self.update_decom(params, false),
+            Some((b'r', params)) => self.update_region(params, size.0),
+            Some((b'h', params)) => self.update_private_modes(params, true, size.0),
+            Some((b'l', params)) => self.update_private_modes(params, false, size.0),
             _ => {}
         }
+    }
+
+    fn observe_size(&mut self, size: (u16, u16)) {
+        if self.observed_size.is_some_and(|observed| observed != size) {
+            self.region_top = 0;
+            self.region_rows = size.0;
+        }
+        self.observed_size = Some(size);
     }
 
     fn update_region(&mut self, params: &[u8], rows: u16) {
@@ -110,15 +121,21 @@ impl OriginMode {
         self.region_rows = rows;
     }
 
-    fn update_decom(&mut self, params: &[u8], enabled: bool) {
+    fn update_private_modes(&mut self, params: &[u8], enabled: bool, rows: u16) {
         let Some(params) = params.strip_prefix(b"?") else {
             return;
         };
-        if params
-            .split(|byte| *byte == b';')
-            .any(|mode| parse_decimal(mode) == Some(6))
-        {
-            self.enabled = enabled;
+        for mode in params.split(|byte| *byte == b';') {
+            match parse_decimal(mode) {
+                // Alacritty's DECCOLM handler resets DECSTBM without
+                // changing the grid size or DECOM state.
+                Some(3) => {
+                    self.region_top = 0;
+                    self.region_rows = rows;
+                }
+                Some(6) => self.enabled = enabled,
+                _ => {}
+            }
         }
     }
 
@@ -278,6 +295,7 @@ impl QueryParser {
         size: (u16, u16),
         colors: PaneColors,
     ) -> Vec<u8> {
+        self.origin.observe_size(size);
         let mut out = Vec::new();
         for &byte in bytes {
             let state = std::mem::take(&mut self.state);
@@ -316,7 +334,7 @@ impl QueryParser {
                         if self.body.len() < MAX_QUERY_CONTROL {
                             self.body.push(byte);
                             self.keyboard.update_csi(&self.body);
-                            self.origin.update_csi(&self.body, size.0);
+                            self.origin.update_csi(&self.body, size);
                             let cursor = self.origin.report_cursor(cursor, size.0);
                             respond_csi(&self.body, cursor, size, &mut out);
                         }
@@ -686,6 +704,71 @@ mod tests {
             parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
             b"\x1b[3;10R"
         );
+    }
+
+    #[test]
+    fn cursor_report_tracks_width_and_height_resets_with_the_emulator() {
+        use crate::emulator::PaneEmulator;
+
+        let mut emu = crate::emulator::AlacrittyEmulator::new(24, 80, 0);
+        let mut parser = QueryParser::default();
+        let region = b"\x1b[5;20r\x1b[?6h";
+        emu.advance(region);
+        assert!(parser.feed(region, emu.cursor(), emu.size(), COLORS).is_empty());
+
+        // Alacritty resets DECSTBM on a width-only resize but leaves DECOM on.
+        emu.resize(24, 100);
+        emu.advance(b"\x1b[7;10H");
+        assert!(parser.feed(b"", emu.cursor(), emu.size(), COLORS).is_empty());
+        assert_eq!(emu.cursor(), (6, 9));
+        assert_eq!(
+            parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
+            b"\x1b[7;10R"
+        );
+
+        // Start a separate region for the height change. Observing the
+        // intermediate size must prevent the old 24-row offset from returning.
+        let mut emu = crate::emulator::AlacrittyEmulator::new(24, 80, 0);
+        let mut parser = QueryParser::default();
+        emu.advance(region);
+        assert!(parser.feed(region, emu.cursor(), emu.size(), COLORS).is_empty());
+        let cup = b"\x1b[3;10H";
+        emu.advance(cup);
+        assert!(parser.feed(cup, emu.cursor(), emu.size(), COLORS).is_empty());
+        assert_eq!(emu.cursor(), (6, 9));
+        emu.resize(30, 100);
+        assert_eq!(
+            parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
+            b"\x1b[7;10R"
+        );
+        emu.resize(24, 100);
+        assert_eq!(
+            parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
+            b"\x1b[7;10R"
+        );
+    }
+
+    #[test]
+    fn cursor_report_tracks_deccolm_scroll_region_resets_in_mode_order() {
+        use crate::emulator::PaneEmulator;
+
+        for deccolm in [b"\x1b[?3h".as_slice(), b"\x1b[?3l".as_slice()] {
+            let mut emu = crate::emulator::AlacrittyEmulator::new(24, 80, 0);
+            let mut parser = QueryParser::default();
+            let setup = b"\x1b[5;20r\x1b[?6h";
+            emu.advance(setup);
+            assert!(parser.feed(setup, emu.cursor(), emu.size(), COLORS).is_empty());
+            emu.advance(deccolm);
+            assert!(parser.feed(deccolm, emu.cursor(), emu.size(), COLORS).is_empty());
+            let cup = b"\x1b[7;10H";
+            emu.advance(cup);
+            assert!(parser.feed(cup, emu.cursor(), emu.size(), COLORS).is_empty());
+            assert_eq!(emu.cursor(), (6, 9));
+            assert_eq!(
+                parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
+                b"\x1b[7;10R"
+            );
+        }
     }
 
     #[test]

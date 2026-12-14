@@ -21,7 +21,8 @@ The HUNT-host-161 bug hunt found three host defects (THE-3517):
   control keys carry `q=2` or higher.
 - The responder mirrors DECOM and the DECSTBM region top (the emulator keeps
   its region private) and reports CPR rows relative to the region top while
-  DECOM is set, following the emulator's own reset rules (RIS, resize,
-  invalid regions ignored).
+  DECOM is set, following the emulator's own reset rules (RIS, either kind of
+  resize, DECCOLM, invalid regions ignored).
 - The renderer sandbox binds only the binary's own directory plus the
-  prefix's `lib`, `lib64` and `share/poppler` directories that exist.
+  prefix's `lib`, `lib64` and `share/poppler` directories that exist and
+  resolve within those intended subtrees.

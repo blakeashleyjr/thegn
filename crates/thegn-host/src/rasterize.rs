@@ -539,12 +539,13 @@ const RENDERER_PREFIX_DIRS: [&str; 3] = ["lib", "lib64", "share/poppler"];
 
 /// The read-only binds that expose a renderer installed under HOME inside the
 /// sandbox: the binary's own directory plus the prefix's library directories
-/// that exist (`is_dir`). Never HOME itself and never the whole prefix, so a
-/// renderer exploited by a hostile document cannot read the rest of it.
+/// that exist and resolve within their intended subtrees. Never HOME itself
+/// and never the whole prefix, so symlinks cannot expose unrelated home data.
 fn renderer_binds_under_home(
     home: Option<&Path>,
     canonical_program: &Path,
     is_dir: impl Fn(&Path) -> bool,
+    canonicalize_dir: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Vec<PathBuf> {
     let Some(home) = home.filter(|home| *home != Path::new("/")) else {
         return Vec::new();
@@ -566,7 +567,16 @@ fn renderer_binds_under_home(
             RENDERER_PREFIX_DIRS
                 .iter()
                 .map(|dir| prefix.join(dir))
-                .filter(|dir| !dir.starts_with(parent) && is_dir(dir)),
+                .filter(|dir| !dir.starts_with(parent) && is_dir(dir))
+                .filter_map(|dir| {
+                    let resolved = canonicalize_dir(&dir)?;
+                    // Keep the intended path lexical after the canonical
+                    // prefix. Canonicalizing `dir` alone would bless a `lib`
+                    // symlink into `share`, exactly the broad bind this
+                    // allowlist is meant to prevent.
+                    let intended = prefix.join(dir.strip_prefix(prefix).ok()?);
+                    resolved.starts_with(&intended).then_some(resolved)
+                }),
         );
     }
     binds
@@ -674,7 +684,9 @@ fn renderer_launch(
             stage.path(),
             host_home,
             hide,
-            &renderer_binds_under_home(host_home, &canonical, Path::is_dir),
+            &renderer_binds_under_home(host_home, &canonical, Path::is_dir, |dir| {
+                dir.canonicalize().ok()
+            }),
             &[canonical.into_os_string()],
         ))
         .env_clear()
@@ -1686,6 +1698,35 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn renderer_binds_under_home_rejects_library_symlink_to_share() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let prefix = home.join(".local");
+        let bin = prefix.join("bin");
+        let share = prefix.join("share");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(share.join("poppler")).unwrap();
+        symlink(&share, prefix.join("lib")).unwrap();
+        let program = bin.join("pdftoppm");
+        std::fs::write(&program, b"renderer").unwrap();
+        let canonical_program = program.canonicalize().unwrap();
+
+        let binds = renderer_binds_under_home(
+            Some(&home),
+            &canonical_program,
+            Path::is_dir,
+            |dir| dir.canonicalize().ok(),
+        );
+
+        assert!(binds.contains(&bin.canonicalize().unwrap()));
+        assert!(binds.contains(&share.join("poppler").canonicalize().unwrap()));
+        assert!(!binds.iter().any(|bind| bind == &share || bind.starts_with(&share)));
+    }
+
     #[test]
     fn renderer_binds_under_home_never_rebind_home_or_the_whole_prefix() {
         let present = [
@@ -1734,7 +1775,9 @@ mod tests {
             (Some(Path::new("/")), Path::new("/usr/bin/x"), Vec::new()),
         ];
         for (home, program, expected) in cases {
-            let binds = renderer_binds_under_home(home, program, is_dir);
+            let binds = renderer_binds_under_home(home, program, is_dir, |dir| {
+                Some(dir.to_path_buf())
+            });
             assert_eq!(binds, expected, "{program:?}");
             for bind in &binds {
                 assert!(
