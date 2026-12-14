@@ -297,8 +297,9 @@ fn synth_hash(packages: &[String]) -> String {
 /// cannot be proven gone: no stamp, another host, or a possibly reused pid;
 /// well past the 900 s acquisition wait so a live warm is not stolen), so a
 /// SIGKILLed / OOM-killed / stopped provisioner cannot wedge the package set
-/// forever. Reclaim renames the lease aside and re-reads the stamp, restoring
-/// it when a new owner took it in between. Expects `fail` and `$lk` in scope.
+/// forever. Reclaimers take an atomic guard inside the occupied lease and
+/// replace its owner stamp in place, so the lease path never opens for another
+/// provisioner. Expects `fail` and `$lk` in scope.
 const SYNTH_LEASE_SH: &str = concat!(
     "lease_host=$(uname -n 2>/dev/null) || lease_host=; [ -n \"$lease_host\" ] || lease_host=unknown-host; ",
     "lease_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null) || lease_boot=; [ -n \"$lease_boot\" ] || lease_boot=unknown-boot; ",
@@ -320,19 +321,21 @@ const SYNTH_LEASE_SH: &str = concat!(
     "if mkdir \"$lk\" 2>/dev/null; then acquired=1; break; fi; ",
     "[ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; ",
     "if [ -d \"$lk\" ]; then ",
-    "if thegn_lease_stale; then ",
-    "stale=\"$lk.stale.$$\"; rm -rf \"$stale\" 2>/dev/null; ",
-    "if mv \"$lk\" \"$stale\" 2>/dev/null; then ",
-    "now=$(cat \"$stale/owner\" 2>/dev/null) || now=; ",
-    "if [ \"$now\" = \"$seen\" ]; then rm -rf \"$stale\"; echo \"thegn-synth: reclaimed stale lease ($seen)\" >&2; continue; fi; ",
-    "mv \"$stale\" \"$lk\" 2>/dev/null || rm -rf \"$stale\"; ",
+    "if [ -d \"$lk/reclaim\" ] && [ -n \"$(find \"$lk/reclaim\" -prune -mmin +120 2>/dev/null)\" ]; then rm -rf \"$lk/reclaim\"; fi; ",
+    "if [ ! -e \"$lk/reclaim\" ] && thegn_lease_stale && mkdir \"$lk/reclaim\" 2>/dev/null; then ",
+    "now=$(cat \"$lk/owner\" 2>/dev/null) || now=; ",
+    "if [ \"$now\" = \"$seen\" ]; then ",
+    "printf '%s' \"$lease_me\" > \"$lk/owner.tmp.$$\" && mv -f \"$lk/owner.tmp.$$\" \"$lk/owner\" || { rm -f \"$lk/owner.tmp.$$\"; rmdir \"$lk/reclaim\" 2>/dev/null; fail 'thegn-synth: lease reclaim failed'; }; ",
+    "rmdir \"$lk/reclaim\" 2>/dev/null; ",
+    "echo \"thegn-synth: reclaimed stale lease ($seen)\" >&2; acquired=1; break; ",
+    "fi; rmdir \"$lk/reclaim\" 2>/dev/null; ",
     "fi; ",
     "fi; ",
     "elif [ -e \"$lk\" ]; then fail 'thegn-synth: invalid lease'; fi; ",
     "tries=$((tries + 1)); sleep 1; ",
     "done; ",
     "[ \"$acquired\" = 1 ] || fail 'thegn-synth: lease busy'; ",
-    "printf '%s' \"$lease_me\" > \"$lk/owner\" || { rm -rf \"$lk\"; fail 'thegn-synth: lease stamp failed'; }; ",
+    "if [ \"$(cat \"$lk/owner\" 2>/dev/null)\" != \"$lease_me\" ]; then printf '%s' \"$lease_me\" > \"$lk/owner\" || { rm -rf \"$lk\"; fail 'thegn-synth: lease stamp failed'; }; fi; ",
     "trap '[ \"$(cat \"$lk/owner\" 2>/dev/null)\" = \"$lease_me\" ] && rm -f \"$lk/owner\" && rmdir \"$lk\" 2>/dev/null || true' 0; ",
     "trap 'exit 1' HUP INT TERM; ",
 );
@@ -867,7 +870,6 @@ mod tests {
 
     /// Runs `SYNTH_LEASE_SH` against `lk` and reports whether it acquired the
     /// lease within `limit` (killing the shell otherwise) plus its stderr.
-    #[cfg(target_os = "linux")]
     fn run_lease(lk: &std::path::Path, limit: std::time::Duration) -> (bool, String) {
         use std::io::Read;
         let script = format!(
@@ -909,39 +911,54 @@ mod tests {
         (out.contains("acquired"), err)
     }
 
-    #[cfg(target_os = "linux")]
     fn lease_identity() -> (String, String) {
         let out = std::process::Command::new("sh")
             .arg("-c")
-            .arg("uname -n; cat /proc/sys/kernel/random/boot_id")
+            .arg("uname -n; (cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null) || :")
             .output()
             .expect("identity");
         let text = String::from_utf8(out.stdout).unwrap();
         let mut lines = text.lines();
         (
-            lines.next().unwrap().to_string(),
+            lines.next().unwrap_or("unknown-boot").to_string(),
             lines.next().unwrap().to_string(),
         )
     }
 
-    #[cfg(target_os = "linux")]
+    fn shell_available() -> bool {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     #[test]
     fn synth_lease_reclaims_a_lease_whose_owner_is_gone() {
+        if !shell_available() {
+            return;
+        }
         let limit = std::time::Duration::from_secs(20);
         let root = tempfile::tempdir().expect("temp");
         let (host, boot) = lease_identity();
         let lk = root.path().join(".v3-digest.lease");
 
         // Owner from an earlier boot of this host (sandbox stopped / rebooted).
-        std::fs::create_dir(&lk).unwrap();
-        std::fs::write(lk.join("owner"), format!("{host} not-{boot} 1")).unwrap();
-        let (acquired, err) = run_lease(&lk, limit);
-        assert!(acquired, "earlier-boot owner must be reclaimed: {err}");
-        assert!(err.contains("reclaimed stale lease"), "{err}");
-        assert!(!lk.exists(), "exit releases the reclaimed lease");
+        if boot != "unknown-boot" {
+            std::fs::create_dir(&lk).unwrap();
+            std::fs::write(lk.join("owner"), format!("{host} not-{boot} 1")).unwrap();
+            let (acquired, err) = run_lease(&lk, limit);
+            assert!(acquired, "earlier-boot owner must be reclaimed: {err}");
+            assert!(err.contains("reclaimed stale lease"), "{err}");
+            assert!(!lk.exists(), "exit releases the reclaimed lease");
+        }
 
         // Owner on this boot whose process was SIGKILLed / OOM-killed.
-        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let mut dead = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
         let dead_pid = dead.id();
         dead.wait().unwrap();
         std::fs::create_dir(&lk).unwrap();
@@ -953,15 +970,22 @@ mod tests {
         // Unstamped lease (killed between mkdir and stamp) older than the bound.
         std::fs::create_dir(&lk).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
-        std::fs::File::open(&lk).unwrap().set_modified(old).unwrap();
+        let Ok(directory) = std::fs::File::open(&lk) else {
+            return;
+        };
+        if directory.set_modified(old).is_err() {
+            return;
+        }
         let (acquired, err) = run_lease(&lk, limit);
         assert!(acquired, "old unstamped lease must be reclaimed: {err}");
         assert!(!lk.exists());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn synth_lease_waits_for_a_live_owner() {
+        if !shell_available() {
+            return;
+        }
         let root = tempfile::tempdir().expect("temp");
         let (host, boot) = lease_identity();
         let lk = root.path().join(".v3-digest.lease");
@@ -980,5 +1004,52 @@ mod tests {
             "a fresh unstamped lease must not be stolen: {err}"
         );
         assert!(lk.is_dir());
+    }
+
+    #[test]
+    fn synth_lease_reclaim_serializes_contending_provisioners() {
+        if !shell_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("temp");
+        let (host, boot) = lease_identity();
+        let lk = root.path().join(".v3-contention.lease");
+        let mut dead = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("dead owner process");
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        std::fs::create_dir(&lk).unwrap();
+        std::fs::write(lk.join("owner"), format!("{host} {boot} {dead_pid}")).unwrap();
+
+        let start = crate::util::sh_quote(&root.path().join("start").to_string_lossy());
+        let active = crate::util::sh_quote(&root.path().join("active").to_string_lossy());
+        let overlap = crate::util::sh_quote(&root.path().join("overlap").to_string_lossy());
+        let entries = crate::util::sh_quote(&root.path().join("entries").to_string_lossy());
+        let lease = crate::util::sh_quote(&lk.to_string_lossy());
+        let command = format!(
+            "while [ ! -e {start} ]; do sleep 1; done; \
+             fail() {{ echo \"$1\" >&2; exit 1; }}; lk={lease}; {SYNTH_LEASE_SH} \
+             if ! mkdir {active}; then : > {overlap}; exit 20; fi; \
+             echo entered >> {entries}; sleep 1; rmdir {active}"
+        );
+        let mut first = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .spawn()
+            .expect("first provisioner");
+        let mut second = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .spawn()
+            .expect("second provisioner");
+        std::fs::write(root.path().join("start"), "go").unwrap();
+        assert!(first.wait().unwrap().success());
+        assert!(second.wait().unwrap().success());
+        assert!(!root.path().join("overlap").exists());
+        assert_eq!(std::fs::read_to_string(root.path().join("entries")).unwrap().lines().count(), 2);
+        assert!(!lk.exists(), "completed provisioners release the reusable lease");
     }
 }

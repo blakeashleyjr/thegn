@@ -1138,9 +1138,11 @@ mode and per-language package sets.
 
 Synthesized devshell materialization SHALL acquire an exclusive per-digest
 lease before inspecting or publishing cache contents. Lease acquisition SHALL
-be bounded and portable across supported host shells; a busy, invalid, or
-symlinked lease SHALL fail provisioning rather than permit an unserialized
-build. The lease SHALL be released on normal exit and handled signals.
+be bounded and portable across supported host shells; stale lease recovery
+SHALL keep the lease path occupied and serialize competing reclaimers so only
+one provisioner can enter the cache transition. A busy, invalid, or symlinked
+lease SHALL fail provisioning rather than permit an unserialized build. The
+lease SHALL be released on normal exit and handled signals.
 The ready marker SHALL bind the exact synthesized `flake.nix` and
 `flake.lock` bytes as well as the content digest. Pane-entry reuse checks SHALL
 fail closed when either file is missing, symlinked, or changed since the
@@ -1159,6 +1161,13 @@ different field boundaries cannot produce the same encoded input.
 - **THEN** a synthesized devshell (python + uv by default) is warmed and the
   pane opens inside it; a second worktree on the same host reuses the warm
   volume without rebuilding
+
+#### Scenario: A stale synth lease is reclaimed exclusively
+
+- **WHEN** a synth lease owner is gone and multiple provisioners contend for
+  the same package-set digest
+- **THEN** reclaim keeps the lease path occupied, only one provisioner enters
+  the cache at a time, and the lease is reusable after release
 
 #### Scenario: Explicit pins win over synthesis
 
@@ -1471,12 +1480,15 @@ diagnostics.
 
 #### Scenario: Every env-scoped config mise loads joins the identity
 
-- **WHEN** `MISE_ENV` is a comma-separated list and the worktree contains any
-  env-scoped file mise loads for an entry `E` (`mise.E.toml`, `.mise.E.toml`,
-  `.config/mise.E.toml`, `mise/config.E.toml`, `.mise/config.E.toml`,
-  `.config/mise/config.E.toml`, or the `.local.toml` form of each)
+- **WHEN** `MISE_ENV` is an ordered, comma-separated list that may contain
+  dotted environment names and the worktree contains any env-scoped file mise
+  loads for an entry `E` (`mise.E.toml`, `.mise.E.toml`, `.config/mise.E.toml`,
+  `mise/config.E.toml`, `.mise/config.E.toml`, `.config/mise/config.E.toml`,
+  the `.local.toml` form of each, or enabled env-scoped fragments under
+  `conf.d` and the corresponding mise config directories)
 - **THEN** both local and remote detection include it, so an edit to it
-  invalidates an earlier `mise.env` approval
+  invalidates an earlier `mise.env` approval; reversing environment order also
+  invalidates the cached resolution and approval identity
 
 ### Requirement: Launch activation never waits for mise
 

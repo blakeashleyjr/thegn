@@ -182,6 +182,8 @@ import MUST run the contrast-contract audit on the mapped result and report
 failing pairs as warnings, MUST cap the input file size and parse untrusted
 input without panicking, and MUST funnel every color through hex parsing to
 numeric channels so an imported file cannot inject terminal escape sequences.
+JSON imports MUST reject duplicate object keys, including when the first value
+has the wrong type.
 Saved user themes use the user-theme TOML form; there is no export command.
 Import is local-file only; no network access is performed.
 

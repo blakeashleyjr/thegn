@@ -3,7 +3,7 @@
 //! The host owns path selection and file I/O.  This module receives bytes only
 //! and accepts a deliberately narrow flat YAML grammar or a strict JSON object.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::theme::{Hue, Palette, blend_over, contrast_ratio, extend_palette};
 use crate::theme_resolve::normalize_hex;
@@ -289,20 +289,21 @@ fn parse_json(text: &str) -> Result<GoghScheme, ThemeImportError> {
     }
     let JsonPairs(pairs) = serde_json::from_str(text)
         .map_err(|error| ThemeImportError::InvalidJson(error.to_string()))?;
+    let mut seen = BTreeSet::new();
+    for (key, _) in &pairs {
+        if !seen.insert(key) {
+            return Err(ThemeImportError::DuplicateField(key.clone()));
+        }
+    }
     let mut fields = BTreeMap::new();
     for (key, value) in pairs {
         if !FIELDS.contains(&key.as_str()) {
             return Err(ThemeImportError::UnknownField(key));
         }
-        if fields
-            .insert(key.clone(), value.as_str().map(str::to_owned))
-            .is_some()
-        {
-            return Err(ThemeImportError::DuplicateField(key));
-        }
         if !value.is_string() {
             return Err(ThemeImportError::NonStringField(key));
         }
+        fields.insert(key, value.as_str().map(str::to_owned));
     }
     from_fields(fields)
 }
@@ -606,6 +607,19 @@ mod tests {
         let json_dup = format!("{},\"background\":\"#ffffff\"}}", &body[..body.len() - 1]);
         assert!(matches!(
             parse_gogh(json_dup.as_bytes()),
+            Err(ThemeImportError::DuplicateField(field)) if field == "background"
+        ));
+        let invalid_first = body.replacen(
+            "\"background\":\"#000000\"",
+            "\"background\":42",
+            1,
+        );
+        let invalid_then_duplicate = format!(
+            "{},\"background\":\"#ffffff\"}}",
+            &invalid_first[..invalid_first.len() - 1]
+        );
+        assert!(matches!(
+            parse_gogh(invalid_then_duplicate.as_bytes()),
             Err(ThemeImportError::DuplicateField(field)) if field == "background"
         ));
         assert!(parse_gogh(body.as_bytes()).is_ok(), "{body}");
