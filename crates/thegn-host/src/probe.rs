@@ -228,7 +228,7 @@ mod unix {
             assert_eq!(deadline_after(now, PROBE_BUDGET), now + PROBE_BUDGET);
             // `Instant + Duration::MAX` panics; the deadline must not.
             let deadline = deadline_after(now, Duration::MAX);
-            assert!(deadline <= now + PROBE_BUDGET);
+            assert_eq!(deadline, now + PROBE_BUDGET);
         }
     }
 }

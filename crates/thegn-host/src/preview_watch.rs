@@ -101,15 +101,21 @@ pub(crate) struct ScanResult {
 }
 
 fn read_package(path: &Path) -> Result<Option<String>, String> {
-    // `stat` never blocks, even on a FIFO; it only answers "is it there".
+    read_package_after_metadata(path, || {})
+}
+
+fn read_package_after_metadata(
+    path: &Path,
+    after_metadata: impl FnOnce(),
+) -> Result<Option<String>, String> {
     match std::fs::metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     }
-    // Open non-blocking and re-check the *opened* handle: a manifest swapped
-    // for a FIFO (or a symlink to one) between a path check and a blocking
-    // open would park the one-shot scan thread forever.
+    after_metadata();
+    // Open non-blocking and re-check the opened handle so swapping the path
+    // for a FIFO cannot park the one-shot scan thread in open(2).
     let file = match crate::rasterize::open_regular_nonblocking(path) {
         Ok(file) => file,
         Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -202,61 +208,62 @@ mod tests {
     /// Regression (THE-3502): `package.json` swapped for a FIFO between the
     /// path check and the open must not park the scan thread in a blocking
     /// `open(2)` (a FIFO with no writer never returns).
-    #[cfg(unix)]
     #[test]
     fn package_reader_never_blocks_when_manifest_is_swapped_for_a_fifo() {
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let root =
-            std::env::temp_dir().join(format!("thegn-preview-watch-fifo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        if !crate::platform::test_fifo_supported() {
+            return;
+        }
+        let root = root.path();
         let path = root.join("package.json");
-        let staged_file = root.join("staged-file");
-        let staged_fifo = root.join("staged-fifo");
-        let mkfifo = |p: &Path| {
-            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
-            // SAFETY: valid NUL-terminated path.
-            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        };
-
-        // A plain FIFO is rejected outright.
-        mkfifo(&path);
-        assert!(read_package(&path).is_err());
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let swapper = {
-            let stop = Arc::clone(&stop);
-            let path = path.clone();
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    std::fs::write(&staged_file, "{}").unwrap();
-                    std::fs::rename(&staged_file, &path).unwrap();
-                    let c = std::ffi::CString::new(staged_fifo.as_os_str().as_bytes()).unwrap();
-                    // SAFETY: valid NUL-terminated path.
-                    let _ = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
-                    std::fs::rename(&staged_fifo, &path).unwrap();
-                }
-            })
-        };
-
-        let (tx, rx) = std::sync::mpsc::channel();
+        std::fs::write(&path, "{}").unwrap();
+        let fifo_path = path.clone();
+        let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
         let reader_path = path.clone();
-        std::thread::spawn(move || {
-            for _ in 0..20_000 {
-                let _ = read_package(&reader_path);
-            }
-            let _ = tx.send(());
+        let reader = std::thread::spawn(move || {
+            let result = read_package_after_metadata(&reader_path, || {
+                metadata_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            });
+            result_tx.send(result).unwrap();
         });
-        let finished = rx.recv_timeout(std::time::Duration::from_secs(20));
-        stop.store(true, Ordering::Relaxed);
-        // A reader parked in `open(2)` on a swapped-out FIFO cannot be woken
-        // reliably (the path may now name another inode); it is left behind
-        // and dies with the test process.
-        swapper.join().unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(finished.is_ok(), "read_package blocked on a FIFO swap");
+        let reached_check = metadata_rx.recv_timeout(std::time::Duration::from_secs(2));
+        if reached_check.is_err() {
+            drop(continue_tx);
+            reader.join().unwrap();
+            panic!("reader did not reach the post-metadata check");
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        crate::platform::test_fifo(&fifo_path).unwrap();
+        continue_tx.send(()).unwrap();
+        let result = match result_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // If a regression blocks in open(2), connect a writer so the
+                // reader can finish before the test reports the timeout.
+                let writer_path = fifo_path.clone();
+                let writer = std::thread::spawn(move || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(writer_path)
+                        .map(drop)
+                        .is_ok()
+                });
+                assert!(writer.join().unwrap(), "could not release blocked FIFO reader");
+                Err("reader timed out")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                reader.join().unwrap();
+                panic!("reader exited without returning its result");
+            }
+        };
+        reader.join().unwrap();
+        assert!(
+            matches!(&result, Ok(Err(_))),
+            "swapped FIFO should be rejected promptly, got {result:?}"
+        );
     }
 }
