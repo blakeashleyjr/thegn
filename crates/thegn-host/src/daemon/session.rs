@@ -1523,7 +1523,7 @@ fn classify_error_history(
 
 /// Whether a session's launched program can be an agent, by the same rules the
 /// sidebar applies: a recognized `[activity] agent_programs` or configured
-/// `[[agents]]` command.
+/// `[[agents]]` entry name or command.
 fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
@@ -1532,7 +1532,9 @@ fn is_agent_program(program: &str, cfg: &Config) -> bool {
         || cfg
             .agents
             .iter()
-            .any(|a| crate::pane::agent_program_name(&a.command, &a.name) == program)
+            .any(|a| {
+                a.name == program || crate::pane::agent_program_name(&a.command, &a.name) == program
+            })
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {
@@ -1780,6 +1782,30 @@ mod tests {
     #[test]
     fn actor_initializes_live_agent_state() {
         let built = build_actor_cfg("cat", None, "claude", Config::default());
+        let live = built.harness.live.lock().unwrap();
+        assert!(live.agent);
+        assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
+    }
+
+    #[test]
+    fn named_agent_launch_initializes_live_agent_state() {
+        let mut cfg = Config::default();
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            name: "claude-opus".into(),
+            command: "claude --model opus".into(),
+            backends: Vec::new(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        let built = build_actor_cfg("cat", None, "claude-opus", cfg);
         let live = built.harness.live.lock().unwrap();
         assert!(live.agent);
         assert_eq!(live.agent_state, Some(PaneAgentState::Idle));

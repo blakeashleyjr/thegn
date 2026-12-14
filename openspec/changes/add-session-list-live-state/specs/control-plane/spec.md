@@ -38,3 +38,10 @@ its first level probe.
 - **WHEN** a client lists sessions
 - **THEN** each live agent row carries `agent: true` and `state`, a non-agent
   row omits both, and a finished row carries `final_state` and no `state`
+
+#### Scenario: A named agent launch reports live agent state
+
+- **WHEN** a session launches a configured `[[agents]]` entry by its name,
+  whose command basename differs from that name
+- **THEN** the live session row carries `agent: true` and `state`, and the
+  actor tracks its agent activity and error signatures
