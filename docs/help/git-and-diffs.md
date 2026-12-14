@@ -149,12 +149,16 @@ rebase.
 
 The worktree's file tree; `/` filters it (directories stay while any
 descendant matches; Esc clears; at Half width the preview and `↵` follow the highlighted row), `S` stashes only staged changes and `U` only unstaged ones, `↵` previews a file inline, `o` pages it
-in bat, `O` opens your editor, `y` reveals it in yazi. A .docx shows its
-text (bounded, sanitized), falling back to its part listing with a note when
-the text cannot be read. A zip, jar, whl, tar, tgz or tar.gz (and other
-zip-based files such as xlsx, pptx and odt) previews as an entry listing
-(bounded, names sanitized); other unknown binaries preview as a hex dump of
-their first 4096 bytes.
+in bat, `O` opens your editor, `y` reveals it in yazi. A .docx shows bounded,
+sanitized paragraph text; heading styles and table layout are not preserved.
+If the text cannot be read, its part listing appears with a note. A zip, jar,
+whl, tar, tgz or tar.gz (and other zip-based files such as xlsx, pptx and odt)
+previews as a bounded entry listing with sanitized names and sizes; a corrupt
+archive shows an unavailable note and a bounded hex prefix. Other unknown
+binaries preview as a hex dump of their first 4096 bytes.
+Dragging a Files row onto a terminal pastes a shell-quoted path without running
+it; onto a Markdown editor it pastes a relative link. Read-only preview drops
+are ignored, and a click without pointer movement only selects the row.
 The local files list uses NUL-separated Git output, so names containing
 newlines or quotes remain intact as individual paths.
 PDF previews show the first page on a graphics-capable terminal, or extracted

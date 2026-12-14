@@ -92,6 +92,46 @@ Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 - **THEN** its cells render in order with code cells highlighted, markdown cells
   shown as text, and image outputs noted for the graphics path
 
+#### Scenario: Word documents fall back to bounded extracted text
+
+- **WHEN** the user previews a `.docx` file
+- **THEN** the preview pane shows extracted document paragraphs within its
+  line and character limits, or a clear unavailable message when extraction
+  cannot proceed
+
+#### Scenario: Archives fall back to a bounded entry listing
+
+- **WHEN** the user previews a zip-based or tar archive
+- **THEN** the preview pane shows a bounded list of sanitized entry names and
+  sizes and indicates when the listing is truncated; a corrupt archive shows
+  an unavailable note followed by a bounded hex prefix
+
+#### Scenario: Unsupported binary files fall back to hex
+
+- **WHEN** the user previews an unrecognized binary file
+- **THEN** the preview pane shows a hex dump of its bounded prefix instead of
+  reporting that the file is unpreviewable
+
+### Requirement: Dragging a file inserts a context-safe payload
+
+Dragging a file row SHALL insert a shell-quoted repo-relative path into a
+terminal pane. Paths containing control characters SHALL be refused, and a
+click without pointer movement SHALL remain a row selection. A relative
+Markdown link SHALL be inserted into a Markdown editor when its UI-tracked
+document is compatible at release time; read-only previews and incompatible
+editors SHALL have no insertion affordance.
+
+#### Scenario: Drop a file on a terminal pane
+
+- **WHEN** the user drags a file row onto a terminal pane
+- **THEN** its shell-safe path is pasted without being executed
+
+#### Scenario: Drop a file on a Markdown editor
+
+- **WHEN** the user drags a file row onto a Markdown-compatible editor
+- **THEN** a link with a literal-text-escaped basename and a path relative to
+  the receiving document is pasted without being executed
+
 ### Requirement: The file manager is a provider seam
 
 The drawer's file manager SHALL be a provider seam (`thegn_core::seam`

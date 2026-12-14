@@ -1,8 +1,9 @@
 //! Pure drag-drop model for the Files-panel → pane affordance (AF 776, THE-135).
 //!
 //! A file row in the right panel's Files list can be dragged with the mouse
-//! and released over a center terminal pane, which types the file's
-//! repo-relative path at the prompt (shell-quoted, never executed). This
+//! and released over a center pane, which types the file's repo-relative
+//! path at a terminal prompt (shell-quoted, never executed) or inserts a
+//! relative Markdown link into a Markdown editor. This
 //! module holds the *pure* parts — the press/motion/release gesture
 //! ([`FileDrag`]), the pane hit test ([`pane_at`]) and the payload
 //! formatting ([`drop_payload`]) — so they are unit-tested; the run loop owns
@@ -26,44 +27,78 @@ pub struct DragFile {
 }
 
 /// What a drag was released over, resolved from the surface under the cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DropTarget {
     /// A terminal pane — insert the file's (shell-safe) path.
     Terminal,
-    /// A markdown preview or editor — insert a markdown link.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "markdown drop targets need an in-TUI editor (THE-135)"
-        )
-    )]
-    Markdown,
+    /// A Markdown editor document — insert a link relative to this document.
+    Markdown { document: String },
     /// Anywhere with no drop affordance (chrome, the tree itself, …) — no-op.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the run loop resolves a missed drop before building a payload"
-        )
-    )]
     None,
 }
 
 /// The text to insert when `file` is dropped onto `target`, or `None` when the
 /// target has no affordance, the path is empty, or the path holds any control
 /// character (`char::is_control`: C0, DEL and C1 — see the module docs). The
-/// path is used as given (repo-relative); it is never resolved,
-/// canonicalized or looked up on disk.
+/// source path is repo-relative; for Markdown, its destination is made
+/// relative to the receiving document. Neither path is canonicalized or read.
 pub fn drop_payload(target: DropTarget, file: &DragFile) -> Option<String> {
     if file.path.is_empty() || file.path.chars().any(char::is_control) {
         return None;
     }
     match target {
         DropTarget::Terminal => Some(shell_quote(&file.path)),
-        DropTarget::Markdown => Some(markdown_link(&file.path)),
+        DropTarget::Markdown { document } => Some(markdown_link(&file.path, &document)),
         DropTarget::None => None,
     }
+}
+
+/// Resolve a pane's UI-tracked document into a drop target at release time.
+/// Untracked panes are terminals; incompatible tracked editors are no-ops.
+pub fn target_for_pane(editor_file: Option<&str>) -> DropTarget {
+    match editor_file {
+        Some(document) if markdown_document(document) => DropTarget::Markdown {
+            document: document.to_string(),
+        },
+        Some(_) => DropTarget::None,
+        None => DropTarget::Terminal,
+    }
+}
+
+/// The Files preview is read-only, so it has no insertion affordance.
+pub fn preview_target(writable: bool, document: Option<&str>) -> DropTarget {
+    if writable && let Some(document) = document.filter(|path| markdown_document(path)) {
+        DropTarget::Markdown {
+            document: document.to_string(),
+        }
+    } else {
+        DropTarget::None
+    }
+}
+
+/// Resolve the release route used by the TUI mouse handler. A read-only Files
+/// preview suppresses pane hits; other pane hits use the current UI-tracked
+/// editor document to choose terminal or Markdown insertion.
+pub fn release_surface(
+    pane: Option<PaneId>,
+    editor_file: Option<&str>,
+    read_only_preview: bool,
+    preview_document: Option<&str>,
+) -> (Option<PaneId>, DropTarget) {
+    if read_only_preview {
+        (None, preview_target(false, preview_document))
+    } else if let Some(pane) = pane {
+        (Some(pane), target_for_pane(editor_file))
+    } else {
+        (None, DropTarget::None)
+    }
+}
+
+fn markdown_document(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 /// A Files-row drag in progress: armed on the press (which still selects the
@@ -155,12 +190,46 @@ fn shell_quote(path: &str) -> String {
 }
 
 /// A markdown link `[name](path)` where `name` is the final path segment.
-fn markdown_link(path: &str) -> String {
-    let name = path
-        .rsplit(['/', '\\'])
-        .find(|s| !s.is_empty())
-        .unwrap_or(path);
-    format!("[{name}]({path})")
+fn markdown_link(path: &str, document: &str) -> String {
+    let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path);
+    let mut label = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_punctuation() {
+            label.push('\\');
+        }
+        label.push(ch);
+    }
+    let relative = relative_path(path, document);
+    let mut destination = String::with_capacity(relative.len());
+    for byte in relative.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            destination.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            destination.push('%');
+            destination.push(char::from(HEX[usize::from(byte >> 4)]));
+            destination.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    format!("[{label}]({destination})")
+}
+
+/// Compute the lexical repo-relative destination from the receiving document
+/// directory to the dropped file. Files-tree paths use `/` as their separator.
+fn relative_path(path: &str, document: &str) -> String {
+    let mut base: Vec<&str> = document.split('/').collect();
+    if !base.is_empty() {
+        base.pop();
+    }
+    let target: Vec<&str> = path.split('/').collect();
+    let common = base
+        .iter()
+        .zip(&target)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut result = vec![".."; base.len() - common];
+    result.extend(target.into_iter().skip(common));
+    result.join("/")
 }
 
 #[cfg(test)]
@@ -196,17 +265,136 @@ mod tests {
     #[test]
     fn markdown_drop_inserts_link_with_basename() {
         assert_eq!(
-            drop_payload(DropTarget::Markdown, &f("docs/guide/setup.md")),
-            Some("[setup.md](docs/guide/setup.md)".to_string())
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "docs/readme.md".into(),
+                },
+                &f("docs/guide/setup.md"),
+            ),
+            Some("[setup\\.md](guide/setup.md)".to_string())
         );
     }
 
     #[test]
     fn markdown_drop_basename_of_bare_name() {
         assert_eq!(
-            drop_payload(DropTarget::Markdown, &f("README")),
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "README.md".into(),
+                },
+                &f("README"),
+            ),
             Some("[README](README)".to_string())
         );
+    }
+
+    #[test]
+    fn markdown_drop_escapes_label_and_encodes_destination() {
+        assert_eq!(
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "docs/guide.md".into(),
+                },
+                &f("docs/a [draft](v1).md"),
+            ),
+            Some("[a \\[draft\\]\\(v1\\)\\.md](a%20%5Bdraft%5D%28v1%29.md)".to_string())
+        );
+    }
+
+    #[test]
+    fn markdown_drop_is_relative_to_nested_receiving_document() {
+        assert_eq!(
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "docs/guide.md".into(),
+                },
+                &f("assets/map.png"),
+            ),
+            Some("[map\\.png](../assets/map.png)".to_string())
+        );
+    }
+
+    #[test]
+    fn markdown_drop_preserves_backslash_in_unix_basename() {
+        assert_eq!(
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "docs/guide.md".into(),
+                },
+                &f("assets/draft\\final.png"),
+            ),
+            Some("[draft\\\\final\\.png](../assets/draft%5Cfinal.png)".to_string())
+        );
+    }
+
+    #[test]
+    fn markdown_drop_escapes_emphasis_and_inline_html_in_label() {
+        assert_eq!(
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "docs/guide.md".into(),
+                },
+                &f("assets/*draft*.md"),
+            ),
+            Some("[\\*draft\\*\\.md](../assets/%2Adraft%2A.md)".to_string())
+        );
+        assert_eq!(
+            drop_payload(
+                DropTarget::Markdown {
+                    document: "docs/guide.md".into(),
+                },
+                &f("assets/a<b>.md"),
+            ),
+            Some("[a\\<b\\>\\.md](../assets/a%3Cb%3E.md)".to_string())
+        );
+    }
+
+    #[test]
+    fn target_resolution_uses_markdown_document_and_refuses_read_only_preview() {
+        assert_eq!(
+            target_for_pane(Some("docs/guide.md")),
+            DropTarget::Markdown {
+                document: "docs/guide.md".into(),
+            }
+        );
+        assert_eq!(target_for_pane(Some("src/main.rs")), DropTarget::None);
+        assert_eq!(preview_target(false, Some("docs/guide.md")), DropTarget::None);
+    }
+
+    #[test]
+    fn release_surface_routes_terminal_markdown_preview_and_missed_click() {
+        assert_eq!(
+            release_surface(Some(4), None, false, None),
+            (Some(4), DropTarget::Terminal)
+        );
+        let (terminal_pane, terminal_target) = release_surface(Some(4), None, false, None);
+        assert_eq!(terminal_pane, Some(4));
+        assert_eq!(
+            drop_payload(terminal_target, &f("assets/map.png")),
+            Some("assets/map.png".to_string()),
+            "the release payload is input text and has no execution key"
+        );
+        assert_eq!(
+            release_surface(Some(4), Some("docs/guide.md"), false, None),
+            (
+                Some(4),
+                DropTarget::Markdown {
+                    document: "docs/guide.md".into(),
+                }
+            )
+        );
+        assert_eq!(
+            release_surface(Some(4), Some("src/main.rs"), false, None),
+            (Some(4), DropTarget::None)
+        );
+        assert_eq!(
+            release_surface(Some(4), Some("docs/guide.md"), true, Some("docs/other.md")),
+            (None, DropTarget::None)
+        );
+        let mut click = FileDrag::new("assets/map.png".into(), (8, 2));
+        let (pane, target) = release_surface(Some(4), None, false, None);
+        assert_eq!(click.release_target(pane), None);
+        assert_eq!(target, DropTarget::Terminal);
     }
 
     #[test]
@@ -228,7 +416,16 @@ mod tests {
             "nul\0",
         ] {
             assert_eq!(drop_payload(DropTarget::Terminal, &f(p)), None, "{p:?}");
-            assert_eq!(drop_payload(DropTarget::Markdown, &f(p)), None, "{p:?}");
+            assert_eq!(
+                drop_payload(
+                    DropTarget::Markdown {
+                        document: "doc.md".into(),
+                    },
+                    &f(p)
+                ),
+                None,
+                "{p:?}"
+            );
         }
     }
 

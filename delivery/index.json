@@ -1084,7 +1084,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Viewer and ranking foundations shipped; preview fallbacks and drag targets remain."
+      "summary": "Viewer, ranking, preview fallback and release-time terminal/Markdown editor routing shipped; the Files preview is read-only. Live TUI/e2e execution remains a THE-135 residual."
     },
     {
       "change": "add-voice-mode",
@@ -1224,7 +1224,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Search and replace shipped; document, archive, and binary preview routes remain."
+      "summary": "Search and replace plus document, archive and binary preview routes shipped; THE-135 Markdown drag routing is specified in the active viewer delta and live TUI/e2e execution remains a residual."
     },
     {
       "change": "add-workspace-zones",

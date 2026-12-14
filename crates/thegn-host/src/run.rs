@@ -19826,36 +19826,77 @@ async fn event_loop<T: Terminal>(
                             || crate::chrome::center_shows_splash(&frames, &model, |id| {
                                 panes.table.contains_key(&id)
                             });
-                        let hit = if blocked {
+                        let preview_hit = !blocked
+                            && panel_ui.file_preview.is_some()
+                            && chrome.panel.is_some_and(|panel| {
+                                let body = crate::chrome::panel_body_rect(&model, panel);
+                                mx >= body.x
+                                    && mx < body.x + body.cols
+                                    && my >= body.y
+                                    && my < body.y + body.rows
+                            });
+                        let hit = if blocked || preview_hit {
                             None
                         } else {
                             crate::dragdrop::pane_at(&frames, mx, my)
                         };
+                        let editor_path = hit.and_then(|pane_id| {
+                            panes.editor_file(pane_id).map(str::to_owned)
+                        });
+                        let editor_document = editor_path.as_deref().map(|path| {
+                            let editor_path = std::path::Path::new(path);
+                            session
+                                .active_group()
+                                .and_then(|group| {
+                                    if editor_path.is_absolute() {
+                                        editor_path.strip_prefix(&group.path).ok()
+                                    } else {
+                                        Some(editor_path)
+                                    }
+                                })
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        });
+                        let (hit, drop_target) = crate::dragdrop::release_surface(
+                            hit,
+                            editor_document.as_deref(),
+                            preview_hit,
+                            panel_ui
+                                .file_preview
+                                .as_ref()
+                                .map(|preview| preview.path.as_str()),
+                        );
                         match drag.release_target(hit) {
                             Some(pane_id) => {
                                 let shown = crate::dragdrop::status_path(&drag.path);
                                 let file = crate::dragdrop::DragFile { path: drag.path };
-                                match crate::dragdrop::drop_payload(
-                                    crate::dragdrop::DropTarget::Terminal,
-                                    &file,
-                                ) {
-                                    None => {
-                                        model.status =
-                                            "path has control characters: not inserted".into();
-                                    }
-                                    Some(text) => match panes.table.get_mut(&pane_id) {
-                                        Some(p) => match paste_text_into_pane(p, &text) {
-                                            Ok(()) => model.status = format!("inserted {shown}"),
-                                            Err(e) => {
-                                                tracing::debug!(error = %e, "file drop paste failed");
-                                                model.status =
-                                                    "pane busy: path not inserted".into();
-                                            }
+                                if drop_target == crate::dragdrop::DropTarget::None {
+                                    model.status.clear();
+                                } else {
+                                    match crate::dragdrop::drop_payload(drop_target, &file) {
+                                        None => {
+                                            model.status =
+                                                "path has control characters: not inserted".into();
+                                        }
+                                        Some(text) => match panes.table.get_mut(&pane_id) {
+                                            Some(p) => match paste_text_into_pane(p, &text) {
+                                                Ok(()) => {
+                                                    model.status = format!("inserted {shown}")
+                                                }
+                                                Err(e) => {
+                                                    tracing::debug!(
+                                                        error = %e,
+                                                        "file drop paste failed"
+                                                    );
+                                                    model.status =
+                                                        "pane busy: path not inserted".into();
+                                                }
+                                            },
+                                            // The pane is still loading (splash) or
+                                            // just closed: nothing to type into.
+                                            None => model.status.clear(),
                                         },
-                                        // The pane is still loading (splash) or
-                                        // just closed: nothing to type into.
-                                        None => model.status.clear(),
-                                    },
+                                    }
                                 }
                             }
                             // A moved drag released off-target: clear the prompt.
