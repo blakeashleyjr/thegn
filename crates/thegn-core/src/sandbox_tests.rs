@@ -572,7 +572,7 @@ fn compose_target_selects_runtime_connection_and_placement() {
         run_services: Vec::new(),
     };
     let mut docker = spec(Backend::Docker);
-    let target = ComposeTarget::for_spec(&docker).unwrap();
+    let target = ComposeTarget::for_spec_with_profiles(&docker, Vec::new()).unwrap();
     assert_eq!(
         up_argv(&target, "proj", &compose),
         [

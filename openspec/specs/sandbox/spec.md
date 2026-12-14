@@ -402,8 +402,9 @@ identities, profile credential mounts, agent provider homes, cache injectors),
 and a mount whose host path is or contains a protected path SHALL refuse the
 launch. A sealed compose-backed spec SHALL be refused (compose volumes cannot be
 verified). A non-sealed local compose spec SHALL be refused before `up` when its
-effective config binds a protected host path; an uninspectable config SHALL
-launch with a warning and report host-process isolation. Compose-backed OCI
+effective config binds a protected host path. An uninspectable config SHALL
+refuse hardened or sealed launch; open launch SHALL report lower trust.
+Compose-backed OCI
 launches SHALL also be refused before Compose inspection or
 launch side effects whenever the resolved spec requests restrictions Compose
 does not apply: read-only root, no-new-privileges, PID or per-pane resource
@@ -416,20 +417,25 @@ recipe that requests capability additions, port mappings, GPU access, or
 those resolved `SandboxSpec` fields. These refusals apply before Compose
 inspection or launch side effects. A Compose recipe with none of those
 unsupported requests remains launchable as an explicit lower-trust escape
-hatch. For a local Compose placement, before `up` thegn SHALL also refuse an
-effective service environment that restores a key in the resolved
-`SandboxSpec::env_block`; the check SHALL use the same resolved Compose model
-that is pinned for launch. If that model cannot be inspected while blocked
-keys are configured, launch SHALL be refused. Remote Compose placements remain
-unverified and SHALL be reported as host-process isolation; when blocked
-environment keys are configured, a remote placement SHALL be refused before
-`up` because its effective service environment cannot be inspected locally.
-Compose inspection and launch SHALL use the same resolved engine/context,
-source and override files, project directory, and profile set. The enabled
-profiles from `COMPOSE_PROFILES` SHALL be captured once and passed explicitly
-to inspection and launch. The inspected JSON model SHALL be pinned and used for
-launch so interpolation values resolved during inspection cannot drift before
-startup. For local Compose,
+hatch. Open launches SHALL be reported at lower trust even when Compose
+inspection succeeds. For a local Compose placement, before `up` thegn SHALL
+also refuse an effective service environment that restores a key in the
+resolved `SandboxSpec::env_block`; the check SHALL use the same resolved
+Compose model that is pinned for launch. Hardened or sealed launch SHALL be
+refused when inspection is unavailable, the daemon endpoint cannot be resolved
+and held constant, a remote Compose source prevents project-directory
+verification, a project `.env` can be reloaded, or an effective model contains
+late-bound environment inputs. A local Docker CLI targeting a remote daemon
+through `oci_host`, `DOCKER_HOST`, or a Docker context SHALL be refused before
+`up` for hardened or sealed policy. Remote Compose placements SHALL be refused
+for hardened or sealed policy; an open placement may run only with an explicit
+lower-trust report. Compose inspection and launch SHALL use the same resolved
+engine endpoint, source and override files, project directory, and profile
+set. The enabled profiles from `COMPOSE_PROFILES` SHALL be captured once,
+comma-separated, trimmed, deduplicated, and passed explicitly to inspection
+and launch. The inspected JSON model SHALL be written to a private
+invocation-owned snapshot and used for launch so interpolation values resolved
+during inspection cannot drift before startup. For local Compose,
 runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or
 mismatched inspected IDs SHALL downgrade the report to host-process isolation.
