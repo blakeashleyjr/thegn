@@ -1880,7 +1880,7 @@ async fn relay_exec_owned(
                             crate::pane_recovery::Recovery::Cancelled => {
                                 crate::pane_recovery::close_owned(
                                     source.as_ref(),
-                                    sid,
+                                    Some(sid.clone()),
                                     detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
                                 )
                                 .await;
