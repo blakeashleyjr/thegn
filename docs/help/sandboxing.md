@@ -181,8 +181,8 @@ agent's own login. `open` leaves `$HOME` readable and writable.
 `sealed` / `sealed-tunnel` add _confidentiality_: the host `$HOME` is
 **hidden**. The pane sees a private, empty `$HOME` (tmpfs; systemd uses
 `ProtectHome=tmpfs`, containers never mount it) with only a reviewed
-read-only allowlist of **single files** bound in — `~/.gitconfig`,
-`~/.config/git/{config,ignore,attributes,allowed_signers}`, the zsh and
+read-only allowlist of **single files** bound in —
+`~/.config/git/{ignore,attributes,allowed_signers}`, the zsh and
 bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 `~/.inputrc`, `~/.config/starship.toml` — plus the worktree and build
 caches. No directory is bound from the allowlist (`~/.config/git` and
@@ -190,10 +190,16 @@ caches. No directory is bound from the allowlist (`~/.config/git` and
 resolved through symlinks and bound from its real target, which must be a
 regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`.
 
-The deny list (matched against resolved paths, for `$HOME` and the passwd
-home of `$USER` — read from `/etc/passwd` only, so NSS/LDAP users get just
-the `$HOME` spelling) covers `~/.ssh`, `~/.aws`, `~/.azure`, `~/.gnupg`,
-`~/.secrets`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`,
+The default `~/.gitconfig:ro` mount (and `~/.config/git/config`) is dropped
+under sealed profiles because Git configuration can enable credential helpers
+or include other host configuration. Git uses the repository's own config
+inside the pane.
+
+The deny list (matched against resolved and lexically normalized paths, for
+`$HOME` and the passwd home of `$USER` — read from `/etc/passwd` only, so
+NSS/LDAP users get just the `$HOME` spelling) covers `~/.ssh`, `~/.aws`,
+`~/.azure`, `~/.gnupg`, `~/.secrets`, `~/.netrc`, `~/.gitconfig`,
+`~/.git-credentials`, `~/.config/git/config`, `~/.npmrc`, `~/.pypirc`,
 `~/.cargo/credentials*`, `~/.vault-token`, `~/.docker`, `~/.kube`,
 `~/.config/{gh,gcloud,rclone,git/credentials,…}`, `~/.terraform.d`,
 keyrings, browser profiles, `~/.claude*`, `~/.codex`, thegn's state dir,
