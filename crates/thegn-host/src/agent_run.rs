@@ -41,6 +41,11 @@ pub(crate) fn headless_unsupported() -> Option<String> {
     None
 }
 
+/// Shared capability report for every task kind admitted by this runner.
+pub(crate) fn headless_capability() -> thegn_core::agent_task::HeadlessCapability {
+    thegn_core::agent_task::HeadlessCapability::new(headless_unsupported())
+}
+
 #[cfg(test)]
 pub(crate) fn force_headless_unsupported() -> impl Drop {
     struct Reset;
@@ -93,6 +98,52 @@ pub(crate) fn headless_settings_warnings(cfg: &thegn_core::config::Config) -> Ve
                 "{section} agent settings are configured, but {reason}: the queue holds work for a human instead of running the agent (configured keys: {})",
                 configured.join(", ")
             ));
+        }
+    }
+
+    // Workspace overlays can turn a queue on while inheriting its command
+    // from the global configuration. Diagnose the resulting effective values.
+    for (slug, workspace) in &cfg.workspace {
+        let mut merge_queue = cfg.merge_queue.clone();
+        workspace.merge_queue.clone().apply(&mut merge_queue);
+        let mut pr_queue = cfg.pr_queue.clone();
+        workspace.pr_queue.clone().apply(&mut pr_queue);
+        let mut autopilot = cfg.autopilot.clone();
+        workspace.autopilot.clone().apply(&mut autopilot);
+
+        for (section, agent, agent_command, enabled) in [
+            (
+                format!("[workspace.{slug}.merge_queue]"),
+                merge_queue.agent.trim(),
+                merge_queue.agent_command.trim(),
+                true,
+            ),
+            (
+                format!("[workspace.{slug}.pr_queue]"),
+                pr_queue.agent.trim(),
+                pr_queue.agent_command.trim(),
+                true,
+            ),
+            (
+                format!("[workspace.{slug}.autopilot]"),
+                autopilot.agent.trim(),
+                autopilot.agent_command.trim(),
+                autopilot.enabled,
+            ),
+        ] {
+            let mut configured = Vec::new();
+            if enabled && !agent.is_empty() {
+                configured.push("agent");
+            }
+            if enabled && !agent_command.is_empty() {
+                configured.push("agent_command");
+            }
+            if !configured.is_empty() {
+                warnings.push(format!(
+                    "{section} agent settings are configured, but {reason}: the queue holds work for a human instead of running the agent (effective keys: {})",
+                    configured.join(", ")
+                ));
+            }
         }
     }
     warnings

@@ -51,6 +51,65 @@ pub enum TaskKind {
     Issue,
 }
 
+/// Stable inventory of tasks that can be handed to the shared headless runner.
+pub const HEADLESS_TASK_KINDS: [TaskKind; 6] = [
+    TaskKind::MergeConflict,
+    TaskKind::GateFailure,
+    TaskKind::PrCiFailure,
+    TaskKind::PrConflict,
+    TaskKind::PrReview,
+    TaskKind::Issue,
+];
+
+/// Stable machine-readable reason for a headless capability refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadlessCapabilityCode {
+    UnsupportedHeadlessPlatform,
+}
+
+/// One task kind's execution capability on the current host/backend.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskKindCapability {
+    pub kind: TaskKind,
+    pub supported: bool,
+    pub reason_code: Option<HeadlessCapabilityCode>,
+    pub reason: Option<String>,
+}
+
+/// Shared capability result for every task handled by the headless agent runner.
+/// The aggregate fields keep older consumers compatible; `task_kinds` adds the
+/// per-kind detail needed by doctor and other capability consumers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeadlessCapability {
+    pub supported: bool,
+    pub reason: Option<String>,
+    pub task_kinds: Vec<TaskKindCapability>,
+}
+
+impl HeadlessCapability {
+    /// Build the report for one shared backend decision.
+    pub fn new(reason: Option<String>) -> Self {
+        let supported = reason.is_none();
+        let task_kinds = HEADLESS_TASK_KINDS
+            .into_iter()
+            .map(|kind| TaskKindCapability {
+                kind,
+                supported,
+                reason_code: reason
+                    .as_ref()
+                    .map(|_| HeadlessCapabilityCode::UnsupportedHeadlessPlatform),
+                reason: reason.clone(),
+            })
+            .collect();
+        Self {
+            supported,
+            reason,
+            task_kinds,
+        }
+    }
+}
+
 impl TaskKind {
     /// Stable wire id — the `THEGN_TASK_KIND` value and the config key.
     pub fn as_str(self) -> &'static str {

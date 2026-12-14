@@ -359,11 +359,28 @@ mod tests {
     fn the_generated_config_reference_covers_the_feature_tables() {
         let (reg, _) = build_registry(&thegn_core::config::Config::default());
         let page = reg.page("config-reference").expect("generated page");
-        let body = format!("{page:?}");
         for table in ["merge_queue", "pr_queue", "sandbox", "theme"] {
             assert!(
-                body.contains(table),
+                page.body.contains(table),
                 "config reference lost the [{table}] section"
+            );
+        }
+        let windows_guidance =
+            "Native Windows rejects headless agent handoffs before any queue attempt";
+        for table in ["merge_queue", "pr_queue", "autopilot"] {
+            let heading = format!("\n[{table}]\n");
+            let start = page
+                .body
+                .find(&heading)
+                .unwrap_or_else(|| panic!("config reference lost the [{table}] section"));
+            let preamble = &page.body[..start];
+            let guidance = preamble
+                .rfind(windows_guidance)
+                .unwrap_or_else(|| panic!("config reference [{table}] lost Windows guidance"));
+            let preamble = &page.body[guidance..start];
+            assert!(
+                !preamble[windows_guidance.len()..].contains("\n["),
+                "config reference Windows guidance is under the wrong table before [{table}]"
             );
         }
     }

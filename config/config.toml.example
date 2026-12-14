@@ -4760,6 +4760,8 @@ exclude = []        # path-safe skill names to withhold, e.g. ["mq"]
 "delivery/issues.json" = { strategy = "json-array-union", array_path = "issues", identity_key = "issue", sort_key = "issue", sort_order = "issue-number" }
 "CHANGELOG.md" = "union"
 
+# Native Windows rejects headless agent handoffs before any queue attempt;
+# `thegn config validate` warns when these settings are configured there.
 [merge_queue]
 enabled = true
 remote_mode = "route_to_host" # how a REMOTE-host (sprite) worktree lands onto the target;
@@ -4989,6 +4991,8 @@ gate_failure = ""             # "" ⇒ thegn's built-in red-gate instructions
 # PER-REPO: like [merge_queue], these describe a *repository* — its review rules,
 # its merge style — so a repo that differs belongs in a
 # `[project.<slug>.pr_queue]` block (same all-Option overlay shape).
+# Native Windows rejects headless agent handoffs before any queue attempt;
+# `thegn config validate` warns when these settings are configured there.
 [pr_queue]
 enabled = false               # master switch; false ⇒ no polling, no command, no panel section
 poll_interval_secs = 60       # how often a queued PR's remote state is refreshed (floored at 15s
@@ -5081,6 +5085,8 @@ failed_folder = "Needs attention"  # folder for a PR that needs a human ("" ⇒ 
 # Repo-specific trusted settings belong under:
 #   [project.my-repo.autopilot]
 # A repository's `.thegn.*` overlay cannot enable or configure this section.
+# Native Windows rejects headless agent handoffs before any queue attempt;
+# `thegn config validate` warns when these settings are configured there.
 [autopilot]
 enabled = false
 trigger_label = "agent-ready"  # exact, case-sensitive label
