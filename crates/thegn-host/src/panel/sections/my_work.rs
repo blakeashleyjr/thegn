@@ -147,18 +147,26 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 .is_some_and(|id| shared.contains(id)),
             row.account.as_deref(),
         );
-        let repo_part = if row.repo.is_empty() {
+        let fixed_prefix_len =
+            UnicodeWidthStr::width(sigil.as_str()) + 1 + UnicodeWidthStr::width(link_mark) + 1;
+        let title_reserve = if row.title.is_empty() { 0 } else { 1 };
+        let labels_budget = cols.saturating_sub(fixed_prefix_len + title_reserve);
+        let repo_budget = (cols / 2).min(labels_budget);
+        let repo_label = display_clip(&repo, repo_budget.saturating_sub(1));
+        let repo_part = if repo_label.is_empty() {
             String::new()
         } else {
-            format!("{} ", display_clip(&repo, cols / 2))
+            format!("{repo_label} ")
         };
-        let prefix_len = UnicodeWidthStr::width(sigil.as_str())
-            + 1
-            + UnicodeWidthStr::width(link_mark)
+        let number_budget =
+            labels_budget.saturating_sub(UnicodeWidthStr::width(repo_part.as_str()));
+        let number = display_clip(&number, number_budget);
+        let account_budget = number_budget.saturating_sub(UnicodeWidthStr::width(number.as_str()));
+        let account_tag = display_clip(&account_tag, account_budget);
+        let prefix_len = fixed_prefix_len
             + UnicodeWidthStr::width(repo_part.as_str())
             + UnicodeWidthStr::width(number.as_str())
-            + UnicodeWidthStr::width(account_tag.as_str())
-            + 1;
+            + UnicodeWidthStr::width(account_tag.as_str());
         let title = display_clip(&row.title, cols.saturating_sub(prefix_len));
 
         let mut segs = vec![seg(kind_hue(row.kind), sigil), seg(g(), " ".to_string())];
@@ -377,7 +385,82 @@ mod spec {
 
         assert!(rendered.contains('…'), "{rendered:?}");
         assert!(rendered.contains("A title"), "{rendered:?}");
-        assert!(UnicodeWidthStr::width(rendered.as_str()) <= cols, "{rendered:?}");
+        assert!(
+            UnicodeWidthStr::width(rendered.as_str()) <= cols,
+            "{rendered:?}"
+        );
+
+        let mut narrow = row(WorkGroup::Assigned, "#1234567", 1);
+        narrow.repo = format!("owner/{}", "r".repeat(120));
+        narrow.title = "Narrow title".into();
+        narrow.issue_id = Some("linear:THE-1".into());
+        narrow.account = Some("build-host-1".into());
+        let mut narrow_duplicate = narrow.clone();
+        narrow_duplicate.account = Some("example-host".into());
+        let narrow_model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![narrow, narrow_duplicate],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let narrow_rows = content(&SectionCtx {
+            model: &narrow_model,
+            ui: &ui,
+            cols: 20,
+            rows: 24,
+        });
+        let narrow_rendered = narrow_rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Mine, 0)))
+            .and_then(|row| match &row.line {
+                Line::Segs(segs) => {
+                    Some(segs.iter().map(|seg| seg.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("the narrow My Work row is rendered");
+        assert!(
+            UnicodeWidthStr::width(narrow_rendered.as_str()) <= 20,
+            "{narrow_rendered:?}"
+        );
+        assert!(narrow_rendered.ends_with('…'), "{narrow_rendered:?}");
+
+        let mut tagged = row(WorkGroup::Assigned, "#1234567", 1);
+        tagged.repo.clear();
+        tagged.title = "Tagged title".into();
+        tagged.issue_id = Some("linear:THE-2".into());
+        tagged.account = Some("build-host-1".into());
+        let mut tagged_duplicate = tagged.clone();
+        tagged_duplicate.account = Some("example-host".into());
+        let tagged_model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![tagged, tagged_duplicate],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tagged_rows = content(&SectionCtx {
+            model: &tagged_model,
+            ui: &ui,
+            cols: 20,
+            rows: 24,
+        });
+        let tagged_rendered = tagged_rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Mine, 0)))
+            .and_then(|row| match &row.line {
+                Line::Segs(segs) => {
+                    Some(segs.iter().map(|seg| seg.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("the tagged My Work row is rendered");
+        assert!(tagged_rendered.contains("(build…"), "{tagged_rendered:?}");
+        assert!(
+            UnicodeWidthStr::width(tagged_rendered.as_str()) <= 20,
+            "{tagged_rendered:?}"
+        );
     }
 
     #[test]
