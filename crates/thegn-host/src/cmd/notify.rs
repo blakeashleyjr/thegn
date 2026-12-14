@@ -185,11 +185,7 @@ mod tests {
 
     #[test]
     fn dismiss_all_rolls_back_when_one_delete_is_rejected() {
-        let state = tempfile::tempdir().unwrap();
-        let _env = crate::testenv::EnvVarGuard::set(&[(
-            "XDG_STATE_HOME",
-            state.path().to_str().unwrap(),
-        )]);
+        let _state = crate::testenv::IsolatedState::new();
         let db = Db::open().unwrap();
         push(&db, "linear:THE-1");
         push(&db, "linear:THE-2");
