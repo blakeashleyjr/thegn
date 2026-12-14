@@ -433,7 +433,7 @@ pub fn bundle_seed_script(
            git -C {wd} remote remove origin 2>&1 || fail remote; \
          else \
            if [ ! -e {wd}/.git ]; then \
-             [ -z "$(ls -A -- {wd} 2>/dev/null)" ] || fail workdir; \
+             [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
              git -C {wd} init -q 2>&1 || fail init; \
            fi; \
            git -C {wd} fetch -q {bundle} {src} 2>&1 || fail fetch; \
