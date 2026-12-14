@@ -27,7 +27,8 @@ pub enum SourceKind {
     // --- implemented, config-derived ----------------------------------------
     /// `[env.<name>]` execution environments.
     Env,
-    /// `[profiles.<name>]` keybind profiles.
+    /// Process profiles: roots under `<base>/profiles/` plus `[profiles.<name>]`
+    /// config tables.
     Profile,
     /// Built-in and valid local user themes.
     Theme,
@@ -443,7 +444,7 @@ pub const CATALOG: &[Slot] = &[
         "decision",
         SourceKind::Reserved(Reserved::Freeform),
     ),
-    // Hidden in-sandbox bridge flags: seconds, no enumerable source.
+    // Hidden in-sandbox bridge flags: seconds and counts, no enumerable source.
     slot(
         "bridge-revtunnel",
         "idle_secs",
@@ -452,6 +453,11 @@ pub const CATALOG: &[Slot] = &[
     slot(
         "bridge-revtunnel",
         "lifetime_secs",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "bridge-revtunnel",
+        "max_connections",
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot(

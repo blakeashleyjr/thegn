@@ -1583,6 +1583,92 @@ fn sandbox_profile_env_halt_marks_a_sealed_provider_refusal_as_sealed_home() {
 }
 
 #[test]
+fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
+    // THE-3352: production config admission refuses invalid enum strings, while
+    // tolerant loads retain the fail-closed fallback. A resolved provider with
+    // a recent connect failure must halt through the shell launch path under auto.
+    {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["TG_TEST_M0A_TOKEN"],
+        );
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
+        )
+        .unwrap();
+        let wt = std::env::temp_dir()
+            .join(format!("tg-halt-m0a-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/m0a", "/x/app", &wt, "tg/m0a", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "m0a").unwrap();
+        let halt =
+            env_halt_reason(&cfg, &wt).expect("a failed provider env halts under failover = auto");
+        assert_eq!(halt.env_name, "m0a");
+        assert!(!halt.ask, "auto offers no run-on-host choice: {halt:?}");
+        assert!(
+            halt.reason.contains("TG_TEST_M0A_TOKEN"),
+            "reason names the missing token: {}",
+            halt.reason
+        );
+    }
+
+    {
+        let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_M0A_TOKEN", "present")]);
+        struct RestoreProviderHealth {
+            provider: &'static str,
+            was_healthy: bool,
+        }
+        impl Drop for RestoreProviderHealth {
+            fn drop(&mut self) {
+                native_exec_report(self.provider, self.was_healthy);
+            }
+        }
+        let health = RestoreProviderHealth {
+            provider: "machine0",
+            was_healthy: native_exec_healthy("machine0"),
+        };
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
+        )
+        .unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let wt = worktree.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/m0a", "/x/app", &wt, "tg/m0a", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "m0a").unwrap();
+        native_exec_report("machine0", false);
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(8);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let error = crate::run::spawn_worktree_shell_pane(
+            &mut panes,
+            &cfg,
+            Some(worktree.path()),
+            crate::compositor::Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .expect_err("resolved provider connection failure halts shell launch under auto");
+        let halt = error
+            .downcast_ref::<SandboxHalt>()
+            .expect("launch returns the typed sandbox halt");
+        assert!(!halt.ask, "auto has no host choice: {halt:?}");
+        assert!(
+            halt.reason.contains("recent connection failure"),
+            "the halt reports the provider connection failure: {}",
+            halt.reason
+        );
+        drop(health);
+    }
+}
+
+#[test]
 fn env_halt_reason_resolves_a_file_secret_ref() {
     // A `file:` (or keyring:) SecretRef must resolve like the provider does — NOT
     // be treated as a literal env-var name. Regression: a machine0 env whose token
@@ -2188,7 +2274,9 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
             msg.contains("explicit sandbox backend")
                 || msg.contains("refusing fallback")
                 || msg.contains("could not be resolved")
-                || msg.contains("sandbox backend 'wsl' is unavailable"),
+                || msg.contains("sandbox backend 'wsl' is unavailable")
+                // THE-3352: failover=auto now halts the env before launch.
+                || msg.contains("will not silently fall back to the host"),
             "{msg}"
         );
     });

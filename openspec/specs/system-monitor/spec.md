@@ -15,6 +15,9 @@ SHALL publish no stats tick and perform no base stats collection. A newly active
 consumer SHALL resume sampling at its applicable configured or fast cadence.
 When only targeted process readings are demanded, the sampler SHALL skip its
 slow disk, thermal, GPU, and network-link refresh tier.
+When base stats demand resumes after being disabled, the first published
+sample SHALL refresh that slow tier regardless of the sampler's current tick
+phase (THE-3318).
 
 Targeted self, pane-daemon, and registered-child readings SHALL be refreshed
 while the status modal, CPU/Memory attribution popup, or visible unpaused
@@ -27,6 +30,10 @@ Closing or pausing the relevant surface SHALL remove its demand.
 When the CPU/Memory attribution popup is open and full process enumeration is
 disabled, the host SHALL rebuild its self/daemon fallback rows when a targeted
 stats sample arrives, without enabling the full process sampler.
+
+Per-process CPU SHALL remain unavailable when its current stat read fails, even
+after the process snapshot is primed. A measured zero SHALL remain numeric and
+render a zero bar; an unavailable reading SHALL render as `—` (THE-3318).
 
 #### Scenario: No base metrics consumers
 
@@ -49,6 +56,23 @@ stats sample arrives, without enabling the full process sampler.
   disabled, and a targeted stats sample arrives
 - **THEN** the popup refreshes its self/daemon fallback rows from that sample
   without starting a full process scan
+
+#### Scenario: Slow metrics refresh after base demand resumes
+
+- **WHEN** the stats sampler has stopped sampling while no stats consumer is
+  active, then base stats demand resumes
+- **THEN** the first published sample refreshes temperatures, disks, GPU data,
+  and network links regardless of the tick phase
+
+#### Scenario: Per-process CPU remains absent after a stat read failure
+
+- **WHEN** a process stat read fails after the process snapshot is primed
+- **THEN** its CPU cell and bar render `—`
+
+#### Scenario: Per-process measured zero remains numeric
+
+- **WHEN** a process is successfully sampled with no CPU delta
+- **THEN** its CPU cell renders zero and its bar has zero width
 
 #### Scenario: Unknown pane CPU uses the measured outside bucket
 
@@ -122,6 +146,79 @@ MUST never report recovery.
 - **WHEN** the hardware behind a monitor tab goes away (battery unplugged,
   disk unmounted)
 - **THEN** the tab hides and focus moves to a tab that still has content
+
+### Requirement: Linux monitor collectors preserve partial readings
+
+Linux PSI sampling SHALL keep successfully read resources when another
+resource is unreadable or malformed, and SHALL update each healthy resource's
+previous totals independently. When a held PSI descriptor is gone, the
+collector SHALL reopen only that resource and establish a fresh baseline
+without resetting healthy resources. A station dump that returns ENODEV for a
+Wi-Fi interface removed after interface enumeration SHALL omit that interface
+while retaining rows for the remaining interfaces.
+
+Power-supply selection at the non-device cap SHALL be stable across scans,
+ordered by supply kind (Battery, Mains, USB, then Other) and then directory
+name. Device-scoped supplies SHALL remain outside that cap. A RAPL zone SHALL
+omit a derived watts reading above 1,000 W at every supported sampling
+interval, and SHALL use the current energy counter as the next baseline.
+
+#### Scenario: One PSI resource fails during a partial sample
+
+- **WHEN** one PSI resource cannot be read or parsed and another resource has
+  a valid counter delta
+- **THEN** the failed resource is absent for that sample and the healthy
+  resource reports its delta
+- **AND** a gone PSI descriptor is reopened independently and starts with a
+  fresh baseline
+
+#### Scenario: A Wi-Fi interface vanishes during station sampling
+
+- **WHEN** a station dump returns ENODEV for one enumerated interface
+- **THEN** that interface is omitted and station rows for other interfaces
+  remain available
+
+#### Scenario: More power supplies exist than the cap allows
+
+- **WHEN** more than sixteen non-device supplies are discovered
+- **THEN** the same supplies are selected on every scan using kind rank and
+  directory name order
+
+#### Scenario: A RAPL delta exceeds plausible power
+
+- **WHEN** a zone's derived power exceeds 1,000 W, including after a counter
+  reset that resembles a wrap
+- **THEN** that sample has no watts reading and its current energy starts the
+  next delta baseline
+
+### Requirement: GPU metrics recover across power transitions and late driver data
+
+GPU sampling SHALL continue while at least one listed NVIDIA device is awake.
+If NVML cannot reopen within its watchdog after a device wakes, sampling SHALL
+fall back to `nvidia-smi`. NVIDIA helper output SHALL use the busiest row with
+valid utilization so an unavailable or idle first device cannot hide an awake
+busy device. AMD sysfs discovery SHALL retry incomplete hwmon sensors, VRAM
+totals, and APU GTT totals on slow samples up to its retry cap, and SHALL report
+the newly available metrics after the driver publishes them.
+
+#### Scenario: One NVIDIA device is suspended
+
+- **WHEN** a system has multiple listed NVIDIA devices and at least one is
+  awake
+- **THEN** GPU sampling continues and reports the busiest usable NVIDIA row
+
+#### Scenario: NVML does not reopen after wake
+
+- **WHEN** a suspended NVIDIA device wakes and NVML initialization exceeds its
+  watchdog
+- **THEN** the monitor samples through `nvidia-smi`
+
+#### Scenario: AMD metrics arrive after initial discovery
+
+- **WHEN** an AMD hwmon sensor or required memory total appears after initial
+  discovery but before the retry cap
+- **THEN** a later slow sample reports the available temperature, power, and
+  memory metrics
 
 ### Requirement: AMD SMU sampling respects the runtime power gate
 

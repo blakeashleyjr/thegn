@@ -53,7 +53,9 @@ list the checkout, and run only when the REAPI root `Directory` digest of what
 the Sprite holds equals the pinned source digest. Snapshot capture MUST follow
 the worktree's ignore rules (tracked and non-ignored untracked files), MUST deny
 version control, thegn state and credential paths at every depth, MUST preserve
-the executable bit, and MUST refuse symlinks rather than drop them. After the
+Unix executable mode bits, and MUST refuse symlinks rather than drop them. On
+Windows, where source files have no Unix executable mode bits, capture MUST mark
+only shebang scripts and ELF binaries executable for the Linux Sprite. After the
 attempt settles with no pending cleanup, the runner MUST delete the checkout,
 the per-attempt home and the control file; only the project-scoped build cache
 MAY remain between attempts. The cache is runner policy and not a job-spec

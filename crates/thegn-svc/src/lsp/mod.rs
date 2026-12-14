@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -920,12 +920,16 @@ pub fn preflight_json(input: &[u8]) -> Result<(), &'static str> {
 }
 
 /// What a linear, allocation-free scan of a (possibly over-budget) JSON-RPC
-/// body can recover without building a `Value`: the top-level integer `id`,
-/// whether `method` is `textDocument/publishDiagnostics`, and the byte range
-/// of an escape-free `params.uri` string.
+/// body can recover without building a `Value`: the top-level integer `id`
+/// (or, for a string id, the byte range of its raw token including quotes),
+/// whether a top-level string `method` is present and whether it is
+/// `textDocument/publishDiagnostics`, and the byte range of an escape-free
+/// `params.uri` string.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Envelope {
     pub id: Option<i64>,
+    pub string_id: Option<(usize, usize)>,
+    pub has_method: bool,
     pub publishes_diagnostics: bool,
     pub params_uri: Option<(usize, usize)>,
 }
@@ -941,7 +945,7 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
     let mut key: Option<(usize, usize, usize)> = None;
     let mut in_params = false;
     let key_is = |key: Option<(usize, usize, usize)>, d: usize, name: &[u8]| {
-        key.is_some_and(|(kd, a, b)| kd == d && &input[a..b] == name)
+        key.is_some_and(|(kd, a, b)| kd == d && json_str_eq(&input[a..b], name))
     };
     while i < input.len() {
         match input[i] {
@@ -981,7 +985,14 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                     // A string value for the pending key. `\/` is a legal
                     // (and, for some encoders, default) escape for `/`, so
                     // both comparisons tolerate it.
-                    if key_is(key, 1, b"method") {
+                    if key_is(key, 1, b"id") {
+                        // Only a terminated string is a usable raw token.
+                        if end < input.len() {
+                            env.string_id = Some((start - 1, end + 1));
+                            env.id = None;
+                        }
+                    } else if key_is(key, 1, b"method") {
+                        env.has_method = true;
                         env.publishes_diagnostics |=
                             json_str_eq(&input[start..end], b"textDocument/publishDiagnostics");
                     } else if in_params
@@ -1007,32 +1018,89 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                 i += 1;
             }
             b'-' | b'0'..=b'9' => {
+                // Consume the whole number token (fraction and exponent
+                // included) so `1.5` or `1e3` is never read as `1`.
                 let start = i;
-                while i < input.len() && (input[i] == b'-' || input[i].is_ascii_digit()) {
+                while i < input.len()
+                    && matches!(input[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
                     i += 1;
                 }
                 if key_is(key, 1, b"id") {
-                    env.id = std::str::from_utf8(&input[start..i])
-                        .ok()
-                        .and_then(|n| n.parse().ok());
+                    env.id = parse_json_integer(input, start, i);
+                    env.string_id = None;
                 }
                 key = None;
             }
-            _ => i += 1,
+            byte => {
+                if !byte.is_ascii_whitespace() {
+                    key = None;
+                }
+                i += 1;
+            }
         }
     }
     env
 }
 
-/// Compare a raw JSON string body with a literal, treating `\/` as `/`
-/// (the only escape either comparand may carry).
+/// Parse an integer id only when its complete JSON number token is an integer.
+fn parse_json_integer(input: &[u8], start: usize, end: usize) -> Option<i64> {
+    let token = &input[start..end];
+    let digits = if token.first() == Some(&b'-') {
+        &token[1..]
+    } else {
+        token
+    };
+    let valid_digits = !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits.len() == 1 || digits[0] != b'0');
+    let ends_at_boundary = input
+        .get(end)
+        .is_none_or(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t' | b',' | b'}' | b']'));
+    if valid_digits && ends_at_boundary {
+        std::str::from_utf8(token).ok()?.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Compare a raw JSON string body with an ASCII literal, decoding JSON escapes.
 fn json_str_eq(raw: &[u8], plain: &[u8]) -> bool {
     let mut i = 0usize;
     let mut j = 0usize;
     while i < raw.len() && j < plain.len() {
-        let byte = if raw[i] == b'\\' && raw.get(i + 1) == Some(&b'/') {
-            i += 2;
-            b'/'
+        let byte = if raw[i] == b'\\' {
+            i += 1;
+            let Some(&escaped) = raw.get(i) else {
+                return false;
+            };
+            i += 1;
+            match escaped {
+                b'"' | b'\\' | b'/' => escaped,
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'u' => {
+                    let Some(digits) = raw.get(i..i + 4) else {
+                        return false;
+                    };
+                    let mut value = 0u16;
+                    for digit in digits {
+                        let Some(hex) = (*digit as char).to_digit(16) else {
+                            return false;
+                        };
+                        value = (value << 4) | hex as u16;
+                    }
+                    i += 4;
+                    if value > u8::MAX as u16 {
+                        return false;
+                    }
+                    value as u8
+                }
+                _ => return false,
+            }
         } else {
             i += 1;
             raw[i - 1]
@@ -1985,7 +2053,7 @@ fn writer_loop(
                 let failed = result.is_err();
                 queued_bytes.fetch_sub(byte_len, Ordering::SeqCst);
                 if failed {
-                    let mut requests = pending.lock().unwrap();
+                    let mut requests = pending.lock().unwrap_or_else(PoisonError::into_inner);
                     closed.store(true, Ordering::SeqCst);
                     for (_, tx) in requests.drain() {
                         if let Err(error) =
@@ -3034,7 +3102,7 @@ fn reader_loop(reader: Box<dyn Read + Send>, ctx: ReaderContext) {
         }
     }
     // Stream closed — unblock any waiters so they don't hang to the deadline.
-    let mut map = pending.lock().unwrap();
+    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
     ctx.closed.store(true, Ordering::SeqCst);
     for (_, tx) in map.drain() {
         let _ = tx.send(Err(LspError::Protocol("server stream closed".into()))); // best-effort: pending requesters may be gone
@@ -3048,8 +3116,18 @@ fn reader_loop(reader: Box<dyn Read + Send>, ctx: ReaderContext) {
 /// linear, allocation-free scan.
 fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
     let env = scan_envelope(body);
-    if let Some(id) = env.id
-        && let Some(tx) = ctx.pending.lock().unwrap().remove(&id)
+    if env.has_method {
+        // A server→client request we cannot parse still gets an answer, so
+        // the server never blocks waiting for it.
+        if let Some(id) = envelope_request_id(&env, body) {
+            reply_unparsed_request(ctx, id, reason);
+        }
+    } else if let Some(id) = env.id
+        && let Some(tx) = ctx
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
     {
         let _ = tx.send(Err(LspError::Bounded(format!(
             "LSP response exceeded JSON bounds: {reason}"
@@ -3060,14 +3138,55 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
             .params_uri
             .and_then(|(start, end)| unescape_solidus(&body[start..end]))
             .as_deref()
-            .and_then(path_from_uri)
-            .and_then(|path| path.to_str().map(str::to_owned));
+            .and_then(path_from_uri);
         ctx.diag_tx.mark_lost(
             &ctx.root,
             &ctx.server_identity,
             ctx.generation,
             path.as_deref(),
         );
+    }
+}
+
+/// The JSON-RPC id of an unparsed request: the integer id, or a string id
+/// whose raw token is small enough to decode and echo back.
+fn envelope_request_id(env: &Envelope, body: &[u8]) -> Option<Value> {
+    if let Some(id) = env.id {
+        return Some(Value::from(id));
+    }
+    let (start, end) = env.string_id?;
+    let raw = body.get(start..end)?;
+    if raw.len() > limits::MAX_BODY_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<String>(raw)
+        .ok()
+        .map(Value::String)
+}
+
+/// JSON-RPC "Invalid Request": the request exceeded our bounds.
+const JSONRPC_INVALID_REQUEST: i64 = -32600;
+/// JSON-RPC "Parse error": the request was not valid JSON.
+const JSONRPC_PARSE_ERROR: i64 = -32700;
+
+fn reply_unparsed_request(ctx: &ReaderContext, id: Value, reason: &str) {
+    let code = if reason == "invalid JSON" {
+        JSONRPC_PARSE_ERROR
+    } else {
+        JSONRPC_INVALID_REQUEST
+    };
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": format!("request rejected: {reason}") },
+    })
+    .to_string();
+    if let Some(writer) = ctx.writer.upgrade() {
+        if let Err(error) = enqueue_body(&writer, &ctx.queued_bytes, &body, None) {
+            tracing::debug!(target: "thegn::lsp", %error, "dropping unparsed server request error reply because outbound queue is full");
+        }
+    } else {
+        tracing::debug!(target: "thegn::lsp", "dropping unparsed server request error reply because client writer is closed");
     }
 }
 
@@ -3081,7 +3200,11 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
     match (id, method) {
         // Response to one of our requests.
         (Some(id), None) => {
-            if let Some(tx) = pending.lock().unwrap().remove(&id) {
+            if let Some(tx) = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id)
+            {
                 let payload = if let Some(err) = msg.get("error") {
                     if err
                         .get("message")
@@ -5403,8 +5526,269 @@ mod tests {
             br"textDocument/publishDiagnosticsX",
             b"textDocument/publishDiagnostics"
         ));
+        assert!(json_str_eq(br"m\u0065thod", b"method"));
+        assert!(json_str_eq(br"\u0069d", b"id"));
         // Any other escape is not decoded here (the loss falls back to the stream).
         assert_eq!(unescape_solidus(br"file:\u002Fx"), None);
+    }
+
+    #[test]
+    fn envelope_scan_rejects_non_integer_id_tokens() {
+        for body in [
+            &br#"{"id":1.5,"result":null}"#[..],
+            br#"{"id":1e3,"result":null}"#,
+            br#"{"id":1E+3,"result":null}"#,
+            br#"{"id":-2.0,"result":null}"#,
+        ] {
+            assert_eq!(
+                scan_envelope(body).id,
+                None,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert_eq!(scan_envelope(br#"{"id":-7,"result":null}"#).id, Some(-7));
+        for body in [&br#"{"id":1x,"result":null}"#[..], &br#"{"id":+1,"result":null}"#[..]] {
+            assert_eq!(scan_envelope(body).id, None);
+        }
+        let env = scan_envelope(br#"{"id":12,"result":null}"#);
+        assert_eq!((env.id, env.has_method), (Some(12), false));
+    }
+
+    #[test]
+    fn envelope_scan_recovers_method_and_raw_string_id() {
+        let body =
+            br#"{"jsonrpc":"2.0","id":"cfg-\"1\"","method":"workspace/configuration","params":{}}"#;
+        let env = scan_envelope(body);
+        assert!(env.has_method);
+        assert_eq!(env.id, None);
+        let (a, b) = env.string_id.expect("string id located");
+        assert_eq!(&body[a..b], br#""cfg-\"1\"""#);
+        assert_eq!(
+            envelope_request_id(&env, body),
+            Some(Value::String("cfg-\"1\"".into()))
+        );
+        // An unterminated string id is not a usable token.
+        let env = scan_envelope(br#"{"method":"m","id":"abc"#);
+        assert_eq!(env.string_id, None);
+    }
+
+    /// Run `wire` through a reader whose writer captures the outbound bytes,
+    /// and return them once the writer has drained.
+    fn reader_replies(pending: Pending, wire: Vec<u8>) -> String {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (diag_tx, _diag_rx) = diagnostics_channel();
+        diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        let ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(CapturingWriter(captured.clone())))),
+        );
+        let queued = ctx.queued_bytes.clone();
+        reader_loop(Box::new(std::io::Cursor::new(wire)), ctx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while queued.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        String::from_utf8(captured.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn over_budget_server_request_is_answered_with_an_error() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let int_req = format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"workspace/configuration","params":{{"items":[{{"section":"{big}"}}]}}}}"#
+        );
+        let str_req = format!(
+            r#"{{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{{"items":[{{"section":"{big}"}}]}}}}"#
+        );
+        assert!(preflight_json(int_req.as_bytes()).is_err());
+        let mut wire = framing::encode(&int_req);
+        wire.extend(framing::encode(&str_req));
+        // Our own request 5 must not be failed by the server's request 5.
+        let (request_tx, request_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(5, request_tx)])));
+        let out = reader_replies(pending, wire);
+        let replies: Vec<Value> = out
+            .split("Content-Length:")
+            .filter_map(|frame| frame.split_once("\r\n\r\n"))
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{out}");
+        assert_eq!(replies[0]["id"], json!(5));
+        assert_eq!(replies[1]["id"], json!("cfg-1"));
+        for reply in &replies {
+            assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+            assert!(reply.get("result").is_none());
+        }
+        assert!(matches!(
+            request_rx.try_recv(),
+            Ok(Err(LspError::Protocol(message))) if message == "server stream closed"
+        ));
+    }
+
+    #[test]
+    fn over_budget_request_echoes_a_long_string_id() {
+        let id = "i".repeat(4_096);
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","method":"workspace/configuration","params":{{"section":"{big}"}}}}"#
+        );
+        assert!(request.len() < limits::MAX_BODY_BYTES);
+        assert!(preflight_json(request.as_bytes()).is_err());
+        let out = reader_replies(Arc::new(Mutex::new(HashMap::new())), framing::encode(&request));
+        let reply: Value = out
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .expect("reply frame");
+        assert_eq!(reply["id"], json!(id));
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+    }
+
+    #[test]
+    fn escaped_envelope_keys_reply_and_preserve_colliding_waiter() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","m\u0065thod":"workspace/configuration","\u0069d":5,"params":{{"section":"{big}"}}}}"#
+        );
+        let mut wire = framing::encode(&request);
+        wire.extend(framing::encode(r#"{"jsonrpc":"2.0","id":5,"result":["kept"]}"#));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(5, waiter_tx)])));
+        let out = reader_replies(pending, wire);
+        let reply: Value = out
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .expect("error reply frame");
+        assert_eq!(reply["id"], json!(5));
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Ok(Value::Array(items))) if items == vec![json!("kept")]
+        ));
+    }
+
+    #[test]
+    fn malformed_integer_prefix_does_not_fail_pending_request() {
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
+        let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":1x,"result":null}"#);
+        wire.extend(framing::encode(r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#));
+        reader_replies(pending, wire);
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Ok(Value::String(value))) if value == "kept"
+        ));
+    }
+
+    #[test]
+    fn over_limit_publication_marks_non_utf8_document_lost() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/fixture"))
+        else {
+            return;
+        };
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/src-%FF.rs","diagnostics":[{{"message":"{}"}}]}}}}"#,
+            "x".repeat(limits::MAX_JSON_STRING_BYTES + 1)
+        );
+        let mut ctx = fixture_ctx(
+            Arc::new(Mutex::new(HashMap::new())),
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+        assert!(!diag_rx.has_pending(), "the older publication is superseded");
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1, "loss is recorded per document");
+        assert_eq!(
+            marks.documents[0].path.as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+        assert!(marks.streams.is_empty(), "not a stream-level loss");
+    }
+
+    fn poison(pending: &Pending) {
+        let shared = pending.clone();
+        let _ = thread::spawn(move || {
+            let _guard = shared.lock().unwrap();
+            panic!("poison the pending table");
+        })
+        .join();
+        assert!(pending.is_poisoned());
+    }
+
+    #[test]
+    fn reader_tolerates_a_poisoned_pending_table() {
+        let (bounded_tx, bounded_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let pending: Pending =
+            Arc::new(Mutex::new(HashMap::from([(7, bounded_tx), (8, closed_tx)])));
+        poison(&pending);
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let mut wire = framing::encode(&format!(r#"{{"id":7,"result":"{big}"}}"#));
+        wire.extend(framing::encode(r#"{"id":9,"result":null}"#));
+        let ctx = fixture_ctx(
+            pending.clone(),
+            diagnostics_channel().0,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        let closed = ctx.closed.clone();
+        reader_loop(Box::new(std::io::Cursor::new(wire)), ctx);
+        assert!(matches!(
+            bounded_rx.try_recv(),
+            Ok(Err(LspError::Bounded(_)))
+        ));
+        assert!(matches!(
+            closed_rx.try_recv(),
+            Ok(Err(LspError::Protocol(message))) if message == "server stream closed"
+        ));
+        assert!(closed.load(Ordering::SeqCst), "reader latched closed");
+    }
+
+    #[test]
+    fn writer_tolerates_a_poisoned_pending_table() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(3, waiter_tx)])));
+        poison(&pending);
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(WriterCommand::Message(b"x".to_vec(), 1, None))
+            .unwrap();
+        drop(tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        writer_loop(
+            Box::new(Broken),
+            rx,
+            Arc::new(AtomicUsize::new(1)),
+            closed.clone(),
+            pending,
+        );
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Err(LspError::Protocol(_)))
+        ));
     }
 
     struct CapturingBlockingWriter {

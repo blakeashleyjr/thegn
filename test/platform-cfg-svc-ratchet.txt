@@ -61,3 +61,9 @@ snapshot/fs_tests.rs
 # asserts the live backend there is sandbox-exec; the shared live isolation tests
 # run on every platform. Production backend selection is in plugin/sandbox.rs.
 plugin/sandbox_tests.rs
+# plugin/proc_tests.rs: two TEST-ONLY `#[cfg(unix)]` runner fault tests (THE-3341)
+# that run `sh`; no production cfg.
+plugin/proc_tests.rs
+# sessions.rs: one TEST-ONLY `#[cfg(unix)]` symlinked-transcript test (THE-3347);
+# no production cfg.
+sessions.rs

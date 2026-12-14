@@ -1,6 +1,6 @@
 //! Per-process sampling for the monitor's Processes tab.
 //!
-//! Kept apart from [`crate::sample::StatsSampler`] on purpose, in two ways.
+//! Kept apart from `StatsSampler` on purpose, in two ways.
 //!
 //! **A separate `System` instance.** The main sampler's narrow
 //! `refresh_processes_specifics(ProcessesToUpdate::Some(&pids))` path is
@@ -17,7 +17,7 @@
 //! half-second spacing it is noise rather than data.
 //!
 //! If a *targeted* refresh is ever needed here, it must route through
-//! [`dedup_pids`]. Hand-rolling a second PID-list builder is exactly how that
+//! `dedup_pids`. Hand-rolling a second PID-list builder is exactly how that
 //! abort comes back.
 
 use std::time::{Duration, Instant};
@@ -68,8 +68,9 @@ pub struct ProcSample {
     /// carry secrets that have no business in a UI list.
     pub name: String,
     /// Per-core sum, unclamped — the same convention as `self_cpu_pct`, so a
-    /// busy multi-threaded process reads above 100%.
-    pub cpu_pct: f32,
+    /// busy multi-threaded process reads above 100%. `None` means unprimed or
+    /// unavailable for this pass, while `Some(0.0)` is a measured zero.
+    pub cpu_pct: Option<f32>,
     pub rss_bytes: u64,
     pub run_secs: u64,
     pub owner: ProcOwner,
@@ -176,7 +177,7 @@ pub(crate) fn dedup_pids(mut v: Vec<Pid>) -> Vec<Pid> {
 pub struct ProcSampler {
     sys: System,
     /// Reused between passes so the common case allocates nothing: only the
-    /// ≤2·[`TOP_N`] survivors get a `ProcSample` (and its `String`) built.
+    /// ≤2·`TOP_N` survivors get a `ProcSample` (and its `String`) built.
     scratch: Vec<(Pid, f32, u64)>,
     start_path: String,
     start_buf: Vec<u8>,
@@ -316,7 +317,7 @@ impl ProcSampler {
                     start_time: p.start_time(),
                     start_ticks,
                     name: name.chars().take(32).collect(),
-                    cpu_pct: p.cpu_usage(),
+                    cpu_pct: self.primed.then(|| p.cpu_usage()),
                     rss_bytes: p.memory(),
                     run_secs: p.run_time(),
                     owner: self.owner_of(pid),

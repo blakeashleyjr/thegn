@@ -1279,6 +1279,132 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
     assert!(!detail.contains("=both"), "{detail}");
 }
 
+#[test]
+fn rejection_detail_checks_semantics_after_all_cli_overrides() {
+    let env = TestEnv::default();
+    let overrides = [
+        "observe.enabled=false".to_string(),
+        "apps.default_tab=work".to_string(),
+        "picker=sideways".to_string(),
+    ];
+    let paths = path_context();
+    let inputs = || LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &paths,
+    };
+
+    assert!(matches!(
+        admit_layers(inputs()),
+        Err(ConfigAdmissionError::CliInvalid)
+    ));
+    let detail = rejection_detail(&inputs()).expect("invalid picker override detail");
+    assert!(detail.contains("picker"), "{detail}");
+    assert!(!detail.contains("observe.enabled"), "{detail}");
+}
+
+/// THE-3340: a `--set` into a map entry declared by config.toml (or the
+/// profile overlay), e.g. `[env.dev.sandbox]`, is valid — `admit_layers` checks it against the composed
+/// candidate — so `rejection_detail` must not blame it just because the bare
+/// defaults lack that map key.
+#[test]
+fn rejection_detail_checks_set_against_composed_file_layers() {
+    let clean = TestEnv::default();
+    let overrides = ["env.dev.sandbox.backend=docker".to_string()];
+    let detail = |base: &'static [u8], profile: Option<&'static [u8]>| {
+        rejection_detail(&LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, base),
+            profile: profile.map(|body| SourceInput::bytes("profile", false, body)),
+            env: &clean,
+            overrides: &overrides,
+            paths: &path_context(),
+        })
+    };
+    // The override really is admissible against the composed candidate.
+    admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b"[env.dev.sandbox]\nbackend = \"podman\"\n"),
+        profile: None,
+        env: &clean,
+        overrides: &overrides,
+        paths: &path_context(),
+    })
+    .expect("--set into a declared env entry admits");
+    assert_eq!(
+        detail(b"[env.dev.sandbox]\nbackend = \"podman\"\n", None),
+        None
+    );
+    assert_eq!(
+        detail(b"", Some(b"[env.dev.sandbox]\nbackend = \"podman\"\n")),
+        None
+    );
+    // Without the declaration the key is still unresolvable and named.
+    let unresolved = detail(b"", None).expect("undeclared env entry detail");
+    assert!(
+        unresolved.starts_with("--set env.dev.sandbox.backend"),
+        "{unresolved}"
+    );
+}
+
+/// THE-3340: an oversized `THEGN_*` value makes `admit_layers` refuse with
+/// `Oversized`; the detail must name the environment, not return None.
+#[test]
+fn rejection_detail_names_environment_budget_refusal() {
+    let mut env = TestEnv::default();
+    env.0.insert(
+        "THEGN_SANDBOX_ENABLED".into(),
+        "x".repeat(crate::config_budget::MAX_ENV_VALUE_BYTES + 1),
+    );
+    let paths = path_context();
+    let inputs = || LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &paths,
+    };
+    assert!(matches!(
+        admit_layers(inputs()),
+        Err(ConfigAdmissionError::Oversized)
+    ));
+    let detail = rejection_detail(&inputs()).expect("environment budget detail");
+    assert!(detail.starts_with("environment:"), "{detail}");
+    assert!(detail.contains("size limit"), "{detail}");
+    assert!(!detail.contains("xxxx"), "{detail}");
+}
+
+/// THE-3340: a transient read failure on the profile overlay stays a
+/// retryable `TransientIo`, not a permanent `ProfileInvalid`.
+#[test]
+fn profile_transient_io_is_not_reported_as_profile_invalid() {
+    let env = TestEnv::default();
+    let result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: Some(SourceInput {
+            identity: "profile",
+            explicit: false,
+            content: SourceContent::Failure(SourceFailure::TransientIo),
+        }),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(
+        matches!(result, Err(ConfigAdmissionError::TransientIo)),
+        "{result:?}"
+    );
+}
+
 /// One shared config.toml is read by builds of different ages. An unknown key
 /// in a security-relevant table still refuses (an ignored policy key can mean
 /// policy silently not applied); anywhere else it is an ignorable warning, so

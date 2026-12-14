@@ -22,7 +22,8 @@ pub fn launch_request(
     choice_is_explicit: bool,
 ) -> LaunchRequest {
     let mut sb = sb;
-    let mut explicit_backend = Backend::from_config(sb.backend).filter(|b| *b != Backend::None);
+    let mut explicit_backend = Backend::from_config(sb.backend)
+        .filter(|b| *b != Backend::None && !b.is_reserved());
     // A fresh/explicit choice always wins over config; a non-explicit DB value
     // only overrides when config is "auto" (an explicit `backend = "bwrap"` must
     // beat a stale entry). An explicit choice may be "host"/"none" — keep those.
@@ -37,7 +38,8 @@ pub fn launch_request(
         && (choice_is_explicit || (config_is_auto && saved != "auto"))
         && let Ok(b) = SandboxBackend::from_str_validated(saved)
     {
-        explicit_backend = Backend::from_config(b).filter(|b| *b != Backend::None);
+        explicit_backend = Backend::from_config(b)
+            .filter(|backend| *backend != Backend::None && !backend.is_reserved());
         sb.backend = b;
         from_pick = true;
     }
@@ -93,7 +95,9 @@ pub fn candidates(sb: &SandboxConfig) -> Vec<SandboxConfig> {
         host.backend = SandboxBackend::None;
         return vec![host];
     }
-    if sb.backend != SandboxBackend::Auto {
+    if sb.backend != SandboxBackend::Auto
+        && !Backend::from_config(sb.backend).is_some_and(Backend::is_reserved)
+    {
         return vec![sb.clone()];
     }
     let mut out = Vec::new();
@@ -356,6 +360,25 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn reserved_sandbox_backend_keeps_diagnostic_value_and_uses_chain() {
+        let config: crate::config::Config = toml::from_str(
+            "[sandbox]\nbackend = \"smol\"\nbackend_chain = [\"bwrap\", \"none\"]\n",
+        )
+        .unwrap();
+        let request = launch_request(config.sandbox, &Placement::Local, None, false);
+
+        assert_eq!(request.sandbox.backend, SandboxBackend::Smol);
+        assert_eq!(request.explicit, None);
+        assert_eq!(
+            candidates(&request.sandbox)
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::Bwrap, SandboxBackend::None]
+        );
     }
 
     #[test]

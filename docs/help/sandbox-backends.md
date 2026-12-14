@@ -283,8 +283,11 @@ must be a valid git ref prefix (no spaces, `~^:?[\`, `@{`, or `.`-leading or
 `.lock` components). A ref pattern without a wildcard also cannot end in `.`;
 a wildcard may follow a component ending in `.`, as in
 `refs/heads/release./*`. Otherwise `config validate` reports the glob. The merge target
-and default branches are always denied. Only `refs/heads/` branches are
-accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
+and default branch are always denied, and a matching `deny_refs` entry is denied.
+When the repository sets `core.ignorecase` (case-insensitive filesystems such as
+default macOS APFS), those comparisons ignore ASCII case, since `MAIN` and
+`main` are then the same ref file. `push_refs` keeps its exact matching rules. Only
+`refs/heads/` branches are accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
 repository's `.thegn.toml` cannot set it. `mode = "full"` still lets a sandbox
 move refs.
 

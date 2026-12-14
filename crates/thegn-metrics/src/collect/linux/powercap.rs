@@ -21,6 +21,11 @@ use super::super::{
 
 const REDISCOVER_AFTER_MS: u64 = 60_000;
 const BUFFER_LEN: usize = 64;
+/// Ceiling on a single zone's derived power. A counter that resets (e.g. after
+/// resume) looks exactly like a wrap when `max_energy_range_uj` is known, and
+/// would otherwise report roughly `max_range / dt` watts; no RAPL zone draws
+/// anywhere near this, so such a delta is discarded and the zone re-primes.
+const MAX_PLAUSIBLE_WATTS: f64 = 1_000.0;
 
 pub trait PowercapFs: Send {
     type Handle: Send;
@@ -256,6 +261,7 @@ impl<F: PowercapFs> Collector for PowercapCollector<F> {
                     } else {
                         wrapped_delta(previous_energy, energy, zone.max_energy_range_uj)
                             .map(|delta| delta as f64 / dt_ms as f64 / 1_000.0)
+                            .filter(|watts| *watts <= MAX_PLAUSIBLE_WATTS)
                     };
                     watts.map(|value| value as f32)
                 })

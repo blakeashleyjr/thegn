@@ -625,23 +625,31 @@ fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf>
     }
 }
 
-/// The plugin's own paths: its directory or effective cwd, and its program
-/// when that is a path or resolves on `PATH`.
-fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
+/// The plugin's own paths: its directory, an absolute effective cwd, and its
+/// program when that is a path or resolves on `PATH`.
+fn own_paths(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut own = Vec::new();
-    let cwd = plugin.effective_cwd();
     if let Some(dir) = &plugin.dir {
         own.push(dir.clone());
     }
-    if let Some(cwd) = &cwd
-        && cwd.is_absolute()
-    {
-        own.push(cwd.clone());
+    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
+        own.push(cwd.to_path_buf());
     }
-    if let Some(path) = resolve_program(plugin, cwd.as_deref()) {
+    if let Some(path) = resolve_program(plugin, cwd) {
         own.push(path);
     }
     own
+}
+
+/// Resolve the plugin's effective cwd against the host working directory for
+/// bwrap. Relative paths follow the loader's command check and unsandboxed
+/// spawn; callers canonicalize existing directories for bwrap's mount plan.
+fn absolute_cwd(plugin: &LoadedPlugin) -> Option<PathBuf> {
+    let cwd = plugin.effective_cwd()?;
+    if cwd.is_absolute() {
+        return Some(cwd);
+    }
+    std::path::absolute(&cwd).ok().or(Some(cwd))
 }
 
 /// Resolve a plugin's launch: its environment and private state directory
@@ -667,6 +675,12 @@ pub fn resolve_launch_in(
     backend: &Backend,
     host: &SandboxHost,
 ) -> Result<PluginLaunch, SpecProblem> {
+    if let Some(problem) = super::loader::directory_cwd_problem(plugin) {
+        return Err(SpecProblem {
+            plugin: plugin.spec.manifest.id.as_str().to_string(),
+            problem: format!("refused: {problem}; plugin not started"),
+        });
+    }
     let env = super::resolve_launch_env(plugin, state_anchor)?;
     let cwd = plugin.effective_cwd();
     if plugin.spec.trusted_native {
@@ -677,6 +691,12 @@ pub fn resolve_launch_in(
             containment: CONTAINMENT_NONE,
         });
     }
+    let bwrap_cwd = if matches!(backend, Backend::Bwrap(_)) {
+        absolute_cwd(plugin).map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
+    } else {
+        None
+    };
+    let resolved_cwd = bwrap_cwd.as_ref().or(cwd.as_ref());
     let refuse = |why: String| SpecProblem {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem: format!(
@@ -684,6 +704,14 @@ pub fn resolve_launch_in(
              entry to run it unsandboxed with your full user authority)"
         ),
     };
+    if let Some(dir) = &cwd
+        && !dir.is_dir()
+    {
+        return Err(refuse(format!(
+            "working directory {} does not exist",
+            dir.display()
+        )));
+    }
     let launcher = match backend {
         Backend::Bwrap(path) | Backend::SandboxExec(path) => path,
         Backend::Missing(why) => {
@@ -695,11 +723,18 @@ pub fn resolve_launch_in(
         .get(PLUGIN_STATE_DIR_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| refuse("the plugin state directory was not resolved".to_string()))?;
-    let chdir = cwd
-        .clone()
+    let chdir = resolved_cwd
+        .cloned()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
-    let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    let plan = mount_plan(
+        host,
+        &needs,
+        &own_paths(plugin, resolved_cwd.map(PathBuf::as_path)),
+        &state_dir,
+        &chdir,
+    )
+    .map_err(refuse)?;
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
             wrap_argv(launcher, &plan, &plugin.spec.command).map_err(refuse)?,
@@ -720,7 +755,7 @@ pub fn resolve_launch_in(
     let launch_cwd = if matches!(backend, Backend::SandboxExec(_)) {
         Some(chdir)
     } else {
-        cwd
+        bwrap_cwd
     };
     Ok(PluginLaunch {
         argv,

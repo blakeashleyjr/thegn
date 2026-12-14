@@ -300,7 +300,7 @@ fn project_native_table<F: ProcFs>(
                 .unwrap_or(0.0) as f32,
             native
                 .page_size
-                .map(|size| entry.stat.rss_pages.max(0) as u64 * size)
+                .map(|size| rss_bytes(entry.stat.rss_pages, size))
                 .unwrap_or(0),
         ));
     }
@@ -339,10 +339,10 @@ fn project_native_table<F: ProcFs>(
                 cpu_pct: entry
                     .cpu_delta
                     .and_then(|delta| delta.percent)
-                    .unwrap_or(0.0) as f32,
+                    .map(|percent| percent as f32),
                 rss_bytes: native
                     .page_size
-                    .map(|size| entry.stat.rss_pages.max(0) as u64 * size)
+                    .map(|size| rss_bytes(entry.stat.rss_pages, size))
                     .unwrap_or(0),
                 run_secs,
                 owner: owner_of_table(
@@ -369,6 +369,15 @@ fn project_native_table<F: ProcFs>(
         },
         chosen,
     )
+}
+
+/// Resident bytes for a `/proc/<pid>/stat` RSS page count. A negative or
+/// corrupt count clamps to zero and an overflowing product saturates, so a bad
+/// stat line can never panic (debug) or wrap (release).
+fn rss_bytes(rss_pages: i64, page_size: u64) -> u64 {
+    u64::try_from(rss_pages.max(0))
+        .unwrap_or(0)
+        .saturating_mul(page_size)
 }
 
 /// Fold one process into an owner bucket. CPU counts only when a delta

@@ -173,6 +173,24 @@ pub(crate) fn reject_overlay_command_collectors(targets: &[MetricsTarget]) -> Ve
         .collect()
 }
 
+/// Read an untrusted repo overlay with the same byte cap as tolerant user
+/// config sources. Reading through `take(limit + 1)` bounds memory even when
+/// the file grows after its metadata was observed.
+fn read_capped_overlay(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let limit = crate::config_budget::MAX_SOURCE_BYTES;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("overlay exceeds its {limit}-byte read limit"));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
 /// Discover every candidate without parsing it. The first readable regular
 /// file is the winner; later readable candidates are shadowed and remain
 /// visible to validation/health callers without their bodies being read.
@@ -228,7 +246,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             }
             continue;
         }
-        match std::fs::read_to_string(&path) {
+        match read_capped_overlay(&path) {
             Ok(body) => {
                 selected = true;
                 candidates.push(RepoOverlayCandidate { path, format, body });
@@ -325,19 +343,12 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
         }
     };
 
-    crate::config_validate::validate_schema_value::<RepoConfigFile>(&value)
+    crate::config_validate::validate_schema_value_structured::<RepoConfigFile>(&value)
         .into_iter()
-        .map(|message| {
-            let (path, message) = message
-                .split_once(": ")
-                .map_or((String::new(), message.clone()), |(path, message)| {
-                    (path.to_string(), message.to_string())
-                });
-            RepoOverlayDiagnostic {
-                format,
-                path,
-                message,
-            }
+        .map(|diagnostic| RepoOverlayDiagnostic {
+            format,
+            path: diagnostic.path,
+            message: diagnostic.message,
         })
         .collect()
 }
@@ -349,16 +360,91 @@ pub(crate) fn load_repo_overlay(repo_root: &Path) -> Option<RepoConfigFile> {
     let discovery = discover_repo_overlay(repo_root);
     warn_about_shadowed(&discovery);
     let candidate = discovery.selected()?;
-    match parse_repo_config(&candidate.body, candidate.format) {
+    match parse_repo_config_located(&candidate.body, candidate.format) {
         Ok(config) => Some(config),
-        Err(error) => {
+        Err(failure) => {
             crate::config::config_warn(&format!(
-                "{}: parse error: {error}; ignoring",
+                "{}: parse error ({failure}); ignoring",
                 candidate.path.display()
             ));
             None
         }
     }
+}
+
+/// A value-free description of a repo overlay that failed to parse: only the
+/// position and a fixed error class.  Parser messages and rendered source
+/// snippets are deliberately dropped because a malformed line can hold a
+/// credential in a shape the log redactor does not recognise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepoParseFailure {
+    position: Option<(u64, u64)>,
+    kind: &'static str,
+}
+
+impl std::fmt::Display for RepoParseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind)?;
+        if let Some((line, column)) = self.position {
+            write!(f, " at line {line}, column {column}")?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_repo_config_located(
+    body: &str,
+    format: OverlayFormat,
+) -> Result<RepoConfigFile, RepoParseFailure> {
+    let typed_position = match format {
+        OverlayFormat::Toml => match toml::from_str(body) {
+            Ok(config) => return Ok(config),
+            Err(error) => error.span().and_then(|span| line_column(body, span.start)),
+        },
+        OverlayFormat::Yaml => match serde_saphyr::from_str(body) {
+            Ok(config) => return Ok(config),
+            Err(error) => error
+                .location()
+                .map(|location| (location.line(), location.column())),
+        },
+        OverlayFormat::Json => match serde_json::from_str(body) {
+            Ok(config) => return Ok(config),
+            Err(error) => (error.line() > 0).then(|| (error.line() as u64, error.column() as u64)),
+        },
+    };
+    // A document that parses as plain data failed only against the schema.
+    // If plain parsing also fails, use that syntax error's own location rather
+    // than the earlier typed-deserialization failure's position.
+    let (position, kind) = match parse_overlay_value(body, format) {
+        Ok(_) => (typed_position, "schema error"),
+        Err(_) => (overlay_syntax_position(body, format), "syntax error"),
+    };
+    Err(RepoParseFailure { position, kind })
+}
+
+fn overlay_syntax_position(body: &str, format: OverlayFormat) -> Option<(u64, u64)> {
+    match format {
+        OverlayFormat::Toml => toml::from_str::<toml::Value>(body)
+            .err()?
+            .span()
+            .and_then(|span| line_column(body, span.start)),
+        OverlayFormat::Yaml => serde_saphyr::from_str::<serde_json::Value>(body)
+            .err()?
+            .location()
+            .map(|location| (location.line(), location.column())),
+        OverlayFormat::Json => {
+            let error = serde_json::from_str::<serde_json::Value>(body).err()?;
+            (error.line() > 0).then(|| (error.line() as u64, error.column() as u64))
+        }
+    }
+}
+
+/// 1-based line and character column of a byte offset into `body`.
+fn line_column(body: &str, offset: usize) -> Option<(u64, u64)> {
+    let before = body.get(..offset)?;
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    Some((line as u64, column as u64))
 }
 
 fn warn_about_shadowed(discovery: &RepoOverlayDiscovery) {
@@ -507,6 +593,33 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_paths_are_not_resplit_on_colon_space() {
+        // A quoted key containing ": " used to be split at its first ": ",
+        // yielding path "odd" and message "key: unknown key".
+        for (format, body) in [
+            (OverlayFormat::Toml, "\"odd: key\" = true\n"),
+            (OverlayFormat::Yaml, "\"odd: key\": true\n"),
+            (OverlayFormat::Json, r#"{"odd: key":true}"#),
+        ] {
+            let errors = validate_repo_overlay(body, format);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == "odd: key" && e.message == "unknown key"),
+                "{format}: {errors:?}"
+            );
+        }
+        // A document-level diagnostic carries an empty path and its complete
+        // type error message.
+        let errors = validate_repo_overlay("[1]", OverlayFormat::Json);
+        assert!(!errors.is_empty(), "{errors:?}");
+        for e in &errors {
+            assert!(e.path.is_empty(), "{e:?}");
+            assert_eq!(e.message, "expected table/object, got array", "{e:?}");
+        }
+    }
+
+    #[test]
     fn nested_typos_include_a_nearest_key_hint() {
         for (format, body) in [
             (OverlayFormat::Toml, "[sandbox]\nenabld = true\n"),
@@ -551,6 +664,67 @@ mod tests {
                 "{format}: {body:?}"
             );
         }
+    }
+
+    #[test]
+    fn malformed_overlay_warning_carries_position_but_no_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        // A bare token in a shape the log redactor does not recognise.
+        std::fs::write(
+            dir.path().join(".thegn.toml"),
+            "[sandbox]\nlabel = zq7Xk2LmNp9QrS4tUvWx\n",
+        )
+        .unwrap();
+        let (loaded, warnings, supplied) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+        assert!(loaded.is_none());
+        assert!(supplied.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(!warning.contains("zq7Xk2"), "{warning}");
+        assert!(
+            warning.contains("syntax error at line 2, column 9"),
+            "{warning}"
+        );
+        assert!(warning.contains(&dir.path().join(".thegn.toml").display().to_string()));
+    }
+
+    #[test]
+    fn overlay_parse_failures_are_classified_without_parser_text() {
+        let schema = parse_repo_config_located(
+            "[sandbox]\nenabled = \"zq7Xk2LmNp9QrS4tUvWx\"\n",
+            OverlayFormat::Toml,
+        )
+        .unwrap_err();
+        assert_eq!(schema.kind, "schema error");
+        assert_eq!(schema.position.map(|(line, _)| line), Some(2));
+        for (format, body) in [
+            (OverlayFormat::Yaml, "sandbox: [zq7Xk2LmNp9QrS4tUvWx\n"),
+            (OverlayFormat::Json, "{\"sandbox\": zq7Xk2LmNp9QrS4tUvWx}"),
+        ] {
+            let failure = parse_repo_config_located(body, format).unwrap_err();
+            assert_eq!(failure.kind, "syntax error", "{format}");
+            assert!(failure.position.is_some(), "{format}");
+            assert!(!failure.to_string().contains("zq7Xk2"), "{format}");
+        }
+    }
+
+    #[test]
+    fn overlay_warning_uses_syntax_error_position_when_schema_error_precedes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.json"),
+            "{\"sandbox\": true,\n unquoted: 1}\n",
+        )
+        .unwrap();
+
+        let (loaded, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+
+        assert!(loaded.is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("syntax error at line 2"), "{warnings:?}");
+        assert!(!warnings[0].contains("schema error at line 1"), "{warnings:?}");
     }
 
     #[test]
@@ -611,6 +785,28 @@ mod tests {
             dir.path().join(".thegn.toml")
         );
         assert!(!discovery.unreadable_candidates()[0].error.is_empty());
+    }
+
+    #[test]
+    fn discovery_refuses_oversized_candidate_and_selects_lower_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = vec![b' '; crate::config_budget::MAX_SOURCE_BYTES + 1];
+        std::fs::write(dir.path().join(".thegn.toml"), oversized).unwrap();
+        std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
+
+        let discovery = discover_repo_overlay(dir.path());
+        assert_eq!(
+            discovery.selected().unwrap().path,
+            dir.path().join(".thegn.yaml")
+        );
+        assert_eq!(discovery.unreadable_candidates().len(), 1);
+        let unreadable = &discovery.unreadable_candidates()[0];
+        assert_eq!(unreadable.path, dir.path().join(".thegn.toml"));
+        assert!(
+            unreadable.error.contains("read limit"),
+            "{}",
+            unreadable.error
+        );
     }
 
     #[cfg(unix)]

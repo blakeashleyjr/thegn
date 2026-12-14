@@ -176,6 +176,20 @@ mod tests {
     }
 
     #[test]
+    fn legacy_publish_keeps_empty_body_in_versioned_message() {
+        let msg = PushMessage {
+            title: "title only".into(),
+            body: String::new(),
+            priority: thegn_core::notification::Priority::Notice,
+            tags: Vec::new(),
+        };
+        assert_eq!(
+            payload(&legacy_rendered(&msg, MarkdownFlavor::CommonMark))["message"],
+            ""
+        );
+    }
+
+    #[test]
     fn direct_constructor_rejects_non_http_urls() {
         let error = match WebhookPublisher::from_url("javascript:alert(1)") {
             Ok(_) => panic!("non-http URL accepted"),

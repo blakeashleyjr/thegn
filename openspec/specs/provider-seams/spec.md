@@ -51,7 +51,7 @@ Every substitutable backend in thegn — forge, CI, issue tracker, calendar, med
 
 ### Requirement: A config kind is implemented or reserved
 
-Every provider `kind` declared with `config_enum!` SHALL mark each value that is accepted but not implemented in this build as `reserved`. The macro MUST emit `Kind::ALL`, `Kind::is_reserved`, and list reserved values in the schema's `x-thegn-enum` extension. `thegn config validate --strict` MUST reject a reserved value with a message that names it as reserved; lenient config load MUST keep today's warn-and-default behaviour. A reserved kind MUST NOT carry a dedicated config sub-table.
+Every provider `kind` declared with `config_enum!` SHALL mark each value that is accepted but not implemented in this build as `reserved`. The macro MUST emit `Kind::ALL`, `Kind::is_reserved`, and list reserved values in the schema's `x-thegn-enum` extension. `thegn config validate --strict` MUST reject a reserved value with a message that names it as reserved; lenient config load MUST warn and keep the reserved value (so runtime `is_reserved()` guards can diagnose or skip it), and MUST fall back to the default only for an unknown value. A reserved kind MUST NOT carry a dedicated config sub-table.
 
 #### Scenario: Strict validation rejects a reserved kind
 
@@ -61,6 +61,11 @@ Every provider `kind` declared with `config_enum!` SHALL mark each value that is
 #### Scenario: Lenient load tolerates a reserved kind
 
 - **WHEN** the same config is loaded by the compositor
+- **THEN** load succeeds with a warning and the field keeps the reserved value, which the provider factory then declines (no provider is built for it)
+
+#### Scenario: Lenient load defaults an unknown kind
+
+- **WHEN** a config sets `[ci] provider = "no-such-ci"` and is loaded by the compositor
 - **THEN** load succeeds with a warning and the field takes its default value
 
 #### Scenario: Factory and reserved marker agree

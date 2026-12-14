@@ -329,11 +329,17 @@ macro_rules! config_enum {
         }
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                // Reserved kinds are kept (with a warning) so runtime
+                // `is_reserved()` guards can diagnose or skip the entry;
+                // only an unknown spelling falls back to the default.
                 let s = String::deserialize(d)?;
-                Ok($name::from_str_validated(&s).unwrap_or_else(|e| {
-                    config_warn(&e);
-                    $name::default()
-                }))
+                match $name::from_str_validated(&s) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        config_warn(&e);
+                        Ok($name::from_str_any(&s).unwrap_or_default())
+                    }
+                }
             }
         }
         impl serde::Serialize for $name {
@@ -5193,7 +5199,12 @@ impl Default for StripConfig {
 
 impl StripConfig {
     /// The configured ratio clamped to a sane band so the center always survives.
+    /// A non-finite ratio (TOML accepts `nan`/`inf`) falls back to the default,
+    /// because `f32::clamp` passes NaN through unchanged.
     pub fn clamped_ratio(&self) -> f32 {
+        if !self.ratio.is_finite() {
+            return Self::default().ratio;
+        }
         self.ratio.clamp(0.05, 0.9)
     }
 }
@@ -6298,8 +6309,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         match raw.trim().parse::<u64>() {
             Ok(n) => Some(n),
             Err(_) => {
-                crate::config_diagnostics::supplied_error(key, "number");
-                config_warn(&format!("{key}: not a number ({raw:?}); ignoring"));
+                crate::config_diagnostics::warn_supplied(key, "number");
                 None
             }
         }
@@ -6308,8 +6318,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         match raw.trim().parse::<f64>() {
             Ok(n) if n.is_finite() => Some(n),
             _ => {
-                crate::config_diagnostics::supplied_error(key, "finite-number");
-                config_warn(&format!("{key}: not a finite number ({raw:?}); ignoring"));
+                crate::config_diagnostics::warn_supplied(key, "finite-number");
                 None
             }
         }
@@ -6319,9 +6328,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     fn parse_enum_env<T>(raw: &str, key: &str, parse: fn(&str) -> Result<T, String>) -> Option<T> {
         match parse(raw) {
             Ok(v) => Some(v),
-            Err(e) => {
-                crate::config_diagnostics::supplied_error(key, "enum");
-                config_warn(&format!("{key}: {e}; ignoring"));
+            Err(_) => {
+                crate::config_diagnostics::warn_supplied(key, "enum");
                 None
             }
         }
@@ -6614,9 +6622,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     if let Some(v) = env.get("THEGN_PREVIEW_PORTS") {
         match crate::config_preview::parse_ports_env(&v) {
             Ok(ports) => o.preview.ports = Some(ports),
-            Err(error) => {
-                crate::config_diagnostics::supplied_error("THEGN_PREVIEW_PORTS", "ports");
-                config_warn(&format!("THEGN_PREVIEW_PORTS: {error}; ignoring"));
+            Err(_) => {
+                crate::config_diagnostics::warn_supplied("THEGN_PREVIEW_PORTS", "ports");
             }
         }
     }
@@ -6765,9 +6772,8 @@ fn parse_bool(raw: &str, key: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
-        other => {
-            crate::config_diagnostics::supplied_error(key, "boolean");
-            config_warn(&format!("{key}: not a boolean ({other:?}); ignoring"));
+        _ => {
+            crate::config_diagnostics::warn_supplied(key, "boolean");
             None
         }
     }
@@ -6794,6 +6800,16 @@ impl Config {
     /// The default config path (overridable with `--config`).
     pub fn path() -> PathBuf {
         util::thegn_config_dir().join("config.toml")
+    }
+
+    fn known_cli_override_key(key: &str) -> Option<String> {
+        let key = crate::config_compat::canonical_key(key);
+        let config = serde_json::to_value(Self::default()).ok()?;
+        let mut current = &config;
+        for part in key.split('.') {
+            current = current.get(part)?;
+        }
+        Some(key)
     }
 
     /// Check the trusted files used by the tolerant display projection without
@@ -6885,10 +6901,16 @@ impl Config {
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
-            if let Some((key, val)) = ov.split_once('=')
-                && let Err(e) = Self::apply_override_str(&mut cfg, key, val)
-            {
-                config_warn(&format!("--set {key}={val} failed: {e}"));
+            let Some((key, val)) = ov.split_once('=') else {
+                if let Some(key) = Self::known_cli_override_key(ov) {
+                    config_warn(&format!("--set {key}: expected key=value"));
+                } else {
+                    config_warn("--set: expected key=value");
+                }
+                continue;
+            };
+            if Self::apply_override_str(&mut cfg, key, val).is_err() {
+                crate::config_diagnostics::warn_supplied(key, "override");
             }
         }
         if update_check_env == Some(false) {
@@ -6917,9 +6939,15 @@ impl Config {
                 let mut cfg = Config::default();
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
-                    if let Some((key, val)) = ov.split_once('=') {
-                        let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
-                    }
+                    let Some((key, val)) = ov.split_once('=') else {
+                        if let Some(key) = Self::known_cli_override_key(ov) {
+                            config_warn(&format!("--set {key}: expected key=value"));
+                        } else {
+                            config_warn("--set: expected key=value");
+                        }
+                        continue;
+                    };
+                    let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                 }
                 if update_check_env == Some(false) {
                     cfg.update.check = Some(false);
@@ -7298,9 +7326,11 @@ impl Config {
                     })
                 });
             if let Some(problem) = problem {
-                config_warn(&format!(
-                    "calendar.clocks[{i}].format: {problem} — using inherited calendar.time_format"
-                ));
+                if emit_runtime_effects {
+                    config_warn(&format!(
+                        "calendar.clocks[{i}].format: {problem} — using inherited calendar.time_format"
+                    ));
+                }
                 clock.format.clear();
             }
         }
@@ -7356,7 +7386,11 @@ impl Config {
             .iter()
             .filter(|p| match p.scope {
                 PinScope::Global => true,
-                PinScope::Workspace => p.workspace.as_deref() == workspace.or(Some("*")),
+                // No workspace (the home tab) shows only global pins; a
+                // workspace pin never matches by a sentinel name such as "*".
+                PinScope::Workspace => {
+                    workspace.is_some_and(|ws| p.workspace.as_deref() == Some(ws))
+                }
             })
             .collect()
     }
@@ -8118,7 +8152,25 @@ impl Config {
     pub fn value_at(&self, key: &str) -> Option<serde_json::Value> {
         let key = crate::config_compat::canonical_key(key);
         let ptr = crate::config_resolve::dotted_to_pointer(&key);
-        serde_json::to_value(self).ok()?.pointer(&ptr).cloned()
+        let value = serde_json::to_value(self).ok()?;
+        if let Some(value) = value.pointer(&ptr) {
+            return Some(value.clone());
+        }
+
+        // Empty maps and arrays may be omitted by serde's
+        // `skip_serializing_if = "is_empty"`, even though they are valid
+        // top-level settings with typed effective values. Use the schema to
+        // distinguish those known unset keys from unknown keys.
+        if key.contains('.') {
+            return None;
+        }
+        let schema = schemars::schema_for!(Config);
+        let property = schema.as_value().get("properties")?.get(&key)?;
+        match property.get("type")?.as_str()? {
+            "array" => Some(serde_json::Value::Array(Vec::new())),
+            "object" => Some(serde_json::Value::Object(serde_json::Map::new())),
+            _ => None,
+        }
     }
 }
 

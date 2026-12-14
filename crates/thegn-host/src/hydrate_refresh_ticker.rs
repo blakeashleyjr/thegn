@@ -137,6 +137,9 @@ trait TickerIo: Send + 'static {
     fn send_daemon(&mut self) -> Result<bool, ()>;
     fn connection_recovery_due(&self) -> bool;
     fn stats_demand(&self) -> bool;
+    /// Observe base slow-tier demand every ticker slot, including slots where
+    /// stats sampling is gated off, so a later demand rise can force refresh.
+    fn sync_slow_metrics_demand(&mut self) {}
     fn send_stats_if_due(&mut self) -> Result<bool, ()>;
     fn container_demand(&self) -> ContainerDemand;
     fn send_containers(&mut self, ticks: u64, demand_rise: bool) -> Result<bool, ()>;
@@ -460,6 +463,7 @@ fn spawn_worker_inner(
             }
             ticks = ticks.wrapping_add(1);
             let mut wake = false;
+            io.sync_slow_metrics_demand();
             if let Some(work) = crate::refresh_schedule::model_or_pr(ticks, model_every, pr_every) {
                 let kind = match work {
                     crate::refresh_schedule::ModelRefresh::Pr => RefreshKind::Pr,
@@ -835,6 +839,12 @@ impl TickerIo for LiveIo {
 
     fn stats_demand(&self) -> bool {
         self.stats_demand.load(Ordering::Relaxed)
+    }
+
+    fn sync_slow_metrics_demand(&mut self) {
+        if let Some(sampler) = self.sampler.as_mut() {
+            sampler.set_slow_metrics_enabled(self.base_stats_demand.load(Ordering::Relaxed));
+        }
     }
 
     fn send_stats_if_due(&mut self) -> Result<bool, ()> {

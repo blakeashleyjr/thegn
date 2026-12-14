@@ -17,6 +17,8 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 pub const DISCORD_MESSAGE_LIMIT: usize = 2_000;
+/// Discord rejects an embed whose title exceeds 256 characters.
+pub const DISCORD_EMBED_TITLE_LIMIT: usize = 256;
 
 /// Build a valid Discord incoming-webhook JSON envelope. `content` is bounded
 /// by visible Unicode scalar values, including the marker.
@@ -28,7 +30,7 @@ pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
         // outbound alerts must never turn untrusted text into a broadcast.
         "allowed_mentions": { "parse": [] },
         "embeds": [{
-            "title": notification.title,
+            "title": truncate_chars(&notification.title, DISCORD_EMBED_TITLE_LIMIT, "…"),
             "color": priority_color(notification.priority),
         }]
     })
@@ -169,6 +171,32 @@ mod tests {
         assert!(content.ends_with('…'));
         assert_eq!(value["allowed_mentions"]["parse"], serde_json::json!([]));
         assert_eq!(priority_color(Priority::Alert), 0xED4245);
+    }
+
+    #[test]
+    fn payload_bounds_embed_title() {
+        let mut long = notification("body");
+        long.title = "界".repeat(DISCORD_EMBED_TITLE_LIMIT + 10);
+        let value = payload(&long);
+        let title = value["embeds"][0]["title"].as_str().unwrap();
+        assert_eq!(title.chars().count(), DISCORD_EMBED_TITLE_LIMIT);
+        assert!(title.ends_with('…'));
+        assert_eq!(
+            payload(&notification("x"))["embeds"][0]["title"],
+            "tests failed"
+        );
+    }
+
+    #[test]
+    fn legacy_publish_empty_body_falls_back_to_title() {
+        let msg = PushMessage {
+            title: "thegn".into(),
+            body: String::new(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Discord));
+        assert_eq!(value["content"], "thegn");
     }
 
     #[test]

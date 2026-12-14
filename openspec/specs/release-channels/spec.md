@@ -53,10 +53,14 @@ and to non-interactive CLI verbs so a user sees one consistent view.
 
 In the `stable` channel thegn SHALL neutralise every experimental subsystem at
 config load so an experimental key left in a user's config is inert rather than
-half-active. The gated set includes remote worktrees (`[sandbox.remote]`),
-execution providers (`[host.*]`), the LLM proxy (`[llm_proxy]`), the Observe
-dashboards (`[observe]`), and the placement engine (`[placement]`). Observe is
-experimental until its screen is redesigned, so stable MUST hide its app tab,
+half-active. The gated set includes the Observe dashboards (`[observe]`) and
+the Lead meta agent (`[lead]`). The retired `[llm_proxy]` key is ignored by the
+config loader and is not a channel clamp. Lead remains experimental, with the
+explicit `[lead] preview = true` opt-in preserved on stable. Remote offload
+graduated to stable (THE-2633): remote worktrees (`[sandbox.remote]`, SSH and
+Kubernetes `[env.*]` placements), every execution-provider env, the managed
+host pool (`[host.*]`), and the placement engine (`[placement]`) MUST NOT be
+clamped in the stable channel. Observe is
 palette entry points, tab-switch shortcut, and help entry points. Voice mode
 (`[voice]`) is stable and opt-in: it MUST NOT be clamped, and defaults to
 disabled. Issue trackers (`[issues]`: Linear/Jira/Kaneo/GitHub) and GitHub
@@ -64,18 +68,26 @@ PR/issue viewing MUST remain available in both channels, and the `[[agents]]`
 launcher list (which includes the plain-shell entry) MUST NOT be cleared. In
 the `dev` channel the clamp MUST be a no-op and Observe stays available.
 
-SSH placements are stable. When a stable config has `[env.<name>] placement =
-"ssh"` and `host = "<alias>"` referencing an SSH `[host.<alias>]` table, the
-clamp SHALL copy that table's SSH connection settings into the env before
-dropping the managed host pool, so env resolution retains a non-empty target.
-
 #### Scenario: Stable clamps experimental toggles
 
-- **WHEN** a stable binary loads a config with `[llm_proxy] enabled = true`,
-  `[observe] enabled = true`, `[placement] enabled = true`, and
-  `[sandbox.remote] host = "box"`
-- **THEN** each of those master toggles reads back as off (`host` empty), and a
-  one-line status note reports which features were disabled
+- **WHEN** a stable binary loads a config with `[observe] enabled = true` and
+  `[lead] preview = false`
+- **THEN** Observe and Lead are disabled, and a one-line status note reports
+  which features were disabled; an obsolete `[llm_proxy]` table is ignored by
+  the config loader
+
+#### Scenario: Explicit Lead preview remains available on stable
+
+- **WHEN** a stable binary loads `[lead] preview = true`
+- **THEN** the Lead configuration is preserved as an explicit preview opt-in
+
+#### Scenario: Stable keeps remote offload config
+
+- **WHEN** a stable binary loads a config with `[placement] enabled = true`,
+  `[sandbox.remote] host = "box"`, a `[host.<alias>]` table, and `[env.*]`
+  entries using `ssh`, `k8s` and any `provider` placement
+- **THEN** every one of those reads back unchanged and none of the remote,
+  providers or placement features is reported as disabled
 
 #### Scenario: Dev honours experimental toggles
 
@@ -106,30 +118,34 @@ whether the current channel allows it — in both the human-readable output and
 the `--json` output. This is the authoritative answer to "why is this feature
 disabled?".
 
-#### Scenario: doctor reports the channel
+#### Scenario: doctor reports channel availability
 
 - **WHEN** the user runs `thegn doctor` in the stable channel
-- **THEN** the output names the channel `stable` and lists each gated feature as
+- **THEN** the output names the channel `stable`, reports Remote, Providers and
+  Placement as enabled, and lists the remaining experimental features as
   disabled (dev-only), with a pointer to the dev build
 
 ### Requirement: Experimental CLI verbs are refused in the stable channel
 
-thegn SHALL refuse experimental non-interactive verbs (`proxy`, `agent`, `host`,
-`placement`, `kaneo`) in the stable channel with a clear error naming the
-feature and how to enable it (the dev build or `THEGN_CHANNEL=dev`), rather than
-silently doing nothing. In the `dev` channel those verbs MUST run normally.
+thegn SHALL refuse the experimental `lead` verb in the stable channel with a
+clear error naming the feature and how to enable it (the dev build or
+`THEGN_CHANNEL=dev`), rather than silently doing nothing. In the `dev` channel
+the verb MUST run normally. The `proxy`, `agent` and `kaneo` verbs are not
+channel-gated. Verbs gated on a graduated feature — `host`, `placement`, and,
+when built with the `iroh` feature, `serve --iroh-direct` and `pair direct`
+(remote offload, THE-2633) — MUST run in both channels.
 
 #### Scenario: A gated verb in the stable build
 
-- **WHEN** the user runs `thegn proxy status` in the stable channel
+- **WHEN** the user runs `thegn lead` in the stable channel
 - **THEN** the command exits with an error explaining it is a dev-channel
-  feature and how to enable it, without contacting the proxy
+  feature and how to enable it
 
 ### Requirement: Sprites and Vercel environments are available in the stable channel
 
 `thegn job` and `thegn fleet list|cost|inspect` SHALL NOT be refused in the
 stable channel; `thegn fleet` SHALL read only Sprites and Vercel environments
-there. `thegn host` and `thegn placement` SHALL remain refused. The "New
+there. `thegn host` and `thegn placement` SHALL NOT be refused either. The "New
 environment…" wizard SHALL offer only the kinds the current channel allows:
 `local`, `ssh`, `sprites` and `vercel` on stable (SSH added by `ship-ssh-clientserver-on-stable`).
 

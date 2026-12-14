@@ -11,7 +11,7 @@
 //! The default `client_id` `kaneo-cli` is allowlisted by Kaneo out of the box
 //! (`DEVICE_AUTH_CLIENT_IDS` defaults to `kaneo-cli,kaneo-mcp`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use reqwest::Client;
@@ -95,7 +95,12 @@ fn classify_token_response(ok: bool, body: &serde_json::Value) -> TokenPoll {
     if ok && let Some(tok) = body.get("access_token").and_then(|t| t.as_str()) {
         return TokenPoll::Token(tok.to_string());
     }
-    match body.get("error").and_then(|e| e.as_str()) {
+    match body
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
         Some("authorization_pending") => TokenPoll::Pending,
         Some("slow_down") => TokenPoll::SlowDown,
         Some("access_denied") => TokenPoll::Denied,
@@ -118,41 +123,64 @@ pub async fn poll_access_token(
     mut on_wait: impl FnMut(),
 ) -> Result<String> {
     let http = client();
-    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut interval = Duration::from_secs(interval_secs.max(1));
     let url = device_url(base_url, "token");
     let mut first = true;
+    // The last transient server error, kept for the timeout message.
+    let mut last_server_error: Option<reqwest::StatusCode> = None;
     loop {
-        if !first {
-            tokio::time::sleep(interval).await;
+        if !first
+            && tokio::time::timeout_at(deadline, tokio::time::sleep(interval))
+                .await
+                .is_err()
+        {
+            return Err(device_timeout_error(last_server_error));
         }
         first = false;
-        if started.elapsed() >= timeout {
-            bail!("device authorization timed out waiting for approval");
+        if tokio::time::Instant::now() >= deadline {
+            return Err(device_timeout_error(last_server_error));
         }
 
-        let resp = http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .json(&serde_json::json!({
-                "grant_type": DEVICE_GRANT,
-                "device_code": device_code,
-                "client_id": client_id,
-            }))
-            .send()
-            .await;
+        let resp = tokio::time::timeout_at(deadline, async {
+            let response = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({
+                    "grant_type": DEVICE_GRANT,
+                    "device_code": device_code,
+                    "client_id": client_id,
+                }))
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            Ok::<_, reqwest::Error>((status, body))
+        })
+        .await;
         let (ok, body) = match resp {
-            Ok(r) => {
-                let ok = r.status().is_success();
-                let v = r
-                    .json::<serde_json::Value>()
-                    .await
-                    .unwrap_or(serde_json::Value::Null);
-                (ok, v)
+            Err(_) => return Err(device_timeout_error(last_server_error)),
+            Ok(Ok((status, v))) => {
+                // A 5xx without an OAuth `error` code (e.g. a reverse proxy's
+                // 502/503) is transient like a network error: keep polling.
+                let oauth_error = v
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty());
+                if status.is_server_error() && oauth_error.is_none() {
+                    last_server_error = Some(status);
+                    on_wait();
+                    continue;
+                }
+                (status.is_success(), v)
             }
             // A transient network error: keep polling until the timeout.
-            Err(_) => {
+            Ok(Err(_)) => {
                 on_wait();
                 continue;
             }
@@ -171,10 +199,123 @@ pub async fn poll_access_token(
     }
 }
 
+fn device_timeout_error(last_server_error: Option<reqwest::StatusCode>) -> anyhow::Error {
+    match last_server_error {
+        Some(status) => anyhow!(
+            "device authorization timed out waiting for approval \
+             (last server error: HTTP {status})"
+        ),
+        None => anyhow!("device authorization timed out waiting for approval"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Serve `/api/auth/device/token` from a script: each poll takes the next
+    /// `(status, body)` and the last one repeats.
+    async fn token_server(
+        script: Vec<(u16, serde_json::Value)>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let route_polls = Arc::clone(&polls);
+        let script = Arc::new(script);
+        let app = axum::Router::new().route(
+            "/api/auth/device/token",
+            axum::routing::post(move || {
+                let script = Arc::clone(&script);
+                let n = route_polls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let (status, body) = script[n.min(script.len() - 1)].clone();
+                    (StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), server, polls)
+    }
+
+    #[tokio::test]
+    async fn transient_5xx_without_oauth_error_keeps_polling() {
+        let (base, server, polls) = token_server(vec![
+            (502, json!({ "error": "" })),
+            (503, json!({ "error": "  " })),
+            (200, json!({ "access_token": "tok" })),
+        ])
+        .await;
+        let token = poll_access_token(&base, "kaneo-cli", "dc", 1, Duration::from_secs(30), || {})
+            .await
+            .unwrap();
+        assert_eq!(token, "tok");
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn long_poll_interval_is_bounded_by_deadline_and_reports_last_server_error() {
+        let (base, server, polls) = token_server(vec![(503, json!({}))]).await;
+        let started = tokio::time::Instant::now();
+        let error = poll_access_token(
+            &base,
+            "kaneo-cli",
+            "dc",
+            60,
+            Duration::from_millis(150),
+            || {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("last server error: HTTP 503"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn persistent_5xx_times_out_reporting_the_http_status() {
+        let (base, server, _) = token_server(vec![(503, json!({}))]).await;
+        let error = poll_access_token(
+            &base,
+            "kaneo-cli",
+            "dc",
+            1,
+            Duration::from_millis(1500),
+            || {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("503"), "{error}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_error_in_a_5xx_is_still_terminal() {
+        let (base, server, polls) =
+            token_server(vec![(500, json!({ "error": "access_denied" }))]).await;
+        let error = poll_access_token(&base, "kaneo-cli", "dc", 1, Duration::from_secs(30), || {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("denied"), "{error}");
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
 
     #[test]
     fn device_url_normalizes_trailing_slash() {

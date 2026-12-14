@@ -151,11 +151,12 @@ impl<F: SupplyFs> SupplyReader<F> {
             };
             typed_entries.push((dir, kind));
         }
-        typed_entries.sort_by_key(|(_, kind)| match kind {
-            SupplyKind::Battery => 0,
-            SupplyKind::Mains => 1,
-            SupplyKind::Usb => 2,
-            SupplyKind::Other => 3,
+        // `read_dir` order is arbitrary, so tie-break on the directory name:
+        // which supplies survive the MAX_SUPPLIES cap must not vary per scan.
+        typed_entries.sort_by(|(left_dir, left_kind), (right_dir, right_kind)| {
+            kind_rank(*left_kind)
+                .cmp(&kind_rank(*right_kind))
+                .then_with(|| left_dir.file_name().cmp(&right_dir.file_name()))
         });
         let mut counted_supplies = 0;
         for (dir, kind) in typed_entries {
@@ -592,6 +593,15 @@ fn read_optional<'a, F: SupplyFs>(
         counters,
     )
     .unwrap_or_default()
+}
+
+fn kind_rank(kind: SupplyKind) -> u8 {
+    match kind {
+        SupplyKind::Battery => 0,
+        SupplyKind::Mains => 1,
+        SupplyKind::Usb => 2,
+        SupplyKind::Other => 3,
+    }
 }
 
 fn trim(mut bytes: &[u8]) -> &[u8] {
@@ -1051,5 +1061,42 @@ mod tests {
         reader.read_full(&mut part).unwrap();
         assert_eq!(part.supplies.len(), MAX_SUPPLIES);
         assert_eq!(part.supplies[0].name.as_ref(), "BAT0");
+    }
+
+    #[test]
+    fn supply_cap_keeps_the_same_rows_whatever_the_listing_order() {
+        let root = PathBuf::from("/fake/power");
+        let names = (0..18)
+            .map(|index| format!("usb-{index:02}"))
+            .collect::<Vec<_>>();
+        let survivors = |order: &mut dyn Iterator<Item = &String>| {
+            let mut fs = FakeFs::default();
+            for name in order {
+                let dir = root.join(name);
+                fs.dirs.push(dir.clone());
+                fs.files.insert(dir.join("type"), b"USB_DCP\n".to_vec());
+                fs.files.insert(dir.join("online"), b"0\n".to_vec());
+            }
+            fake_supply(
+                &mut fs,
+                &root,
+                "BAT0",
+                &[("type", "Battery\n"), ("capacity", "70\n")],
+            );
+            let mut reader = SupplyReader::with_fs(fs, &root);
+            assert_eq!(reader.discover(), Health::Ok);
+            let mut part = PowerSupplyPart::default();
+            reader.read_full(&mut part).unwrap();
+            part.supplies
+                .iter()
+                .map(|supply| supply.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let forward = survivors(&mut names.iter());
+        let reverse = survivors(&mut names.iter().rev());
+        let mut expected = vec!["BAT0".to_owned()];
+        expected.extend(names[..MAX_SUPPLIES - 1].iter().cloned());
+        assert_eq!(forward, expected);
+        assert_eq!(reverse, forward);
     }
 }

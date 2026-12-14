@@ -228,12 +228,14 @@ fn policy_target<'a>(merge_target: &'a str, default_branch: Option<&'a str>) -> 
 /// The `[sandbox.git]` gate on a pull-back into `branch` (THE-2021): a
 /// `read-only` sandbox has nothing to pull, and the ref must pass
 /// [`git_policy::check_pull_ref`] (merge target, default branch, `deny_refs`).
-/// `default_branch` is `None` when unknown. Pure.
+/// `default_branch` is `None` when unknown; `ignore_case` is the worktree's
+/// `core.ignorecase` (see `git_ignore_case`). Pure.
 pub(crate) fn check_pull_policy(
     git: &SandboxGitConfig,
     branch: &str,
     default_branch: Option<&str>,
     merge_target: &str,
+    ignore_case: bool,
 ) -> Result<(), String> {
     if git.mode == SandboxGitMode::ReadOnly {
         return Err("mode = read-only: the sandbox cannot produce commits to pull".to_string());
@@ -243,6 +245,7 @@ pub(crate) fn check_pull_policy(
         &format!("refs/heads/{}", short_branch(branch)),
         policy_target(merge_target, default_branch),
         default_branch,
+        ignore_case,
     )
 }
 
@@ -255,6 +258,7 @@ pub(crate) fn push_decision(
     branch: &str,
     default_branch: Option<&str>,
     merge_target: &str,
+    ignore_case: bool,
 ) -> Option<Result<(), String>> {
     (git.mode == SandboxGitMode::PushLane).then(|| {
         git_policy::check_push_ref(
@@ -262,8 +266,33 @@ pub(crate) fn push_decision(
             &format!("refs/heads/{}", short_branch(branch)),
             policy_target(merge_target, default_branch),
             default_branch,
+            ignore_case,
         )
     })
+}
+
+/// The worktree's `core.ignorecase`: on a case-insensitive filesystem the
+/// loose refs `refs/heads/MAIN` and `refs/heads/main` are one file, so the
+/// `[sandbox.git]` ref checks must compare case-insensitively (THE-3355).
+/// An unset setting is `false`; a failed read refuses pull-back.
+fn git_ignore_case(worktree: &Path) -> anyhow::Result<bool> {
+    git_ignore_case_with(|| {
+        thegn_core::util::git_out_result(worktree, &["config", "--bool", "core.ignorecase"])
+    })
+}
+
+fn git_ignore_case_with(
+    read: impl FnOnce() -> Result<String, thegn_core::git_run::GitOutcome>,
+) -> anyhow::Result<bool> {
+    match read() {
+        Ok(value) if value == "true" => Ok(true),
+        Ok(value) if value == "false" => Ok(false),
+        Ok(value) => anyhow::bail!("unexpected core.ignorecase value {value:?}"),
+        Err(thegn_core::git_run::GitOutcome::Exit {
+            code: Some(1), ..
+        }) => Ok(false),
+        Err(error) => Err(anyhow::anyhow!("could not read core.ignorecase: {error}")),
+    }
 }
 
 /// The worktree env's effective `[sandbox.git]`: the global table with the
@@ -884,7 +913,9 @@ pub(crate) fn pull_back_counted(
     // check_pull_target has failed closed on an unknown default branch.
     let known_default = default_branch.as_deref().ok();
     let git = env_git_policy(cfg, env_name);
-    check_pull_policy(&git, &branch, known_default, &merge_target).map_err(anyhow::Error::msg)?;
+    let ignore_case = git_ignore_case(wt)?;
+    check_pull_policy(&git, &branch, known_default, &merge_target, ignore_case)
+        .map_err(anyhow::Error::msg)?;
     let local_tip = branch_tip(wt, &branch)?;
     let (provider, id, workdir) = provider_target(cfg, worktree, env_name)?;
 
@@ -921,7 +952,7 @@ pub(crate) fn pull_back_counted(
     let (outcome, dirty) = result?;
     let push = match (
         &outcome,
-        push_decision(&git, &branch, known_default, &merge_target),
+        push_decision(&git, &branch, known_default, &merge_target, ignore_case),
     ) {
         (PullOutcome::FastForwarded { .. }, Some(Ok(()))) => {
             let push = push_lane_branch(wt, &branch);
@@ -1002,7 +1033,9 @@ pub(crate) fn pull_back_ssh(
         Err(_) => None,
     };
     let git = env_git_policy(cfg, env_name);
-    check_pull_policy(&git, &branch, known_default, &merge_target).map_err(anyhow::Error::msg)?;
+    let ignore_case = git_ignore_case(wt)?;
+    check_pull_policy(&git, &branch, known_default, &merge_target, ignore_case)
+        .map_err(anyhow::Error::msg)?;
     let local_tip = branch_tip(wt, &branch)?;
     let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
     let dir = stage_dir_with(&transport)?;
@@ -1053,7 +1086,7 @@ pub(crate) fn pull_back_ssh(
     let (outcome, dirty) = result?;
     let push = match (
         &outcome,
-        push_decision(&git, &branch, known_default, &merge_target),
+        push_decision(&git, &branch, known_default, &merge_target, ignore_case),
     ) {
         (PullOutcome::FastForwarded { .. }, Some(Ok(()))) => Some(push_lane_branch(wt, &branch)),
         (PullOutcome::FastForwarded { .. }, Some(Err(refusal))) => {
@@ -1715,9 +1748,9 @@ mod tests {
     use super::{
         MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome, PullReport, SeedTransport,
         apply_pulled_bundle, branch_tip, bundle_branch, check_pull_policy, check_pull_target,
-        classify_pull, is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh,
-        pull_ref_for, push_decision, seed_cap_message, seed_from_bundle_with, should_pull_on_exit,
-        try_begin_pull,
+        classify_pull, git_ignore_case_with, is_protected_branch, land_binding,
+        no_exec_channel_message, pull_back_ssh, pull_ref_for, push_decision, seed_cap_message,
+        seed_from_bundle_with, should_pull_on_exit, try_begin_pull,
     };
     use std::path::Path;
     use thegn_core::config::{SandboxGitConfig, SandboxGitMode};
@@ -1799,13 +1832,13 @@ mod tests {
     #[test]
     fn pull_policy_denies_main_and_read_only_mode() {
         let git = SandboxGitConfig::default();
-        let main = check_pull_policy(&git, "main", Some("main"), "auto").unwrap_err();
+        let main = check_pull_policy(&git, "main", Some("main"), "auto", false).unwrap_err();
         assert!(main.contains("refs/heads/main"), "{main}");
         // An explicit merge target is denied even when it is not the default.
-        assert!(check_pull_policy(&git, "release", Some("main"), "release").is_err());
-        assert!(check_pull_policy(&git, "refs/heads/main", Some("main"), "auto").is_err());
+        assert!(check_pull_policy(&git, "release", Some("main"), "release", false).is_err());
+        assert!(check_pull_policy(&git, "refs/heads/main", Some("main"), "auto", false).is_err());
         assert_eq!(
-            check_pull_policy(&git, "tg/lane", Some("main"), "auto"),
+            check_pull_policy(&git, "tg/lane", Some("main"), "auto", false),
             Ok(())
         );
         let read_only = SandboxGitConfig {
@@ -1813,16 +1846,57 @@ mod tests {
             ..SandboxGitConfig::default()
         };
         assert_eq!(
-            check_pull_policy(&read_only, "tg/lane", Some("main"), "auto"),
+            check_pull_policy(&read_only, "tg/lane", Some("main"), "auto", false),
             Err("mode = read-only: the sandbox cannot produce commits to pull".to_string())
         );
+    }
+
+    /// THE-3355: with `core.ignorecase`, `MAIN` names main's loose ref, so the
+    /// pull-back and push-lane gates refuse it.
+    #[test]
+    fn ignore_case_refuses_protected_branch_in_another_case() {
+        let git = SandboxGitConfig {
+            deny_refs: Vec::new(),
+            ..SandboxGitConfig::default()
+        };
+        assert!(check_pull_policy(&git, "MAIN", Some("main"), "auto", true).is_err());
+        assert_eq!(
+            check_pull_policy(&git, "MAIN", Some("main"), "auto", false),
+            Ok(())
+        );
+        let push_lane = SandboxGitConfig {
+            mode: SandboxGitMode::PushLane,
+            push_refs: vec!["refs/heads/*".into()],
+            deny_refs: Vec::new(),
+            ..SandboxGitConfig::default()
+        };
+        assert!(matches!(
+            push_decision(&push_lane, "Main", Some("main"), "auto", true),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn ignore_case_probe_failure_refuses_pull_back() {
+        use thegn_core::git_run::GitOutcome;
+
+        assert!(!git_ignore_case_with(|| Ok("false".into())).unwrap());
+        assert!(!git_ignore_case_with(|| {
+            Err(GitOutcome::Exit {
+                code: Some(1),
+                stderr_tail: String::new(),
+            })
+        })
+        .unwrap());
+        let result = git_ignore_case_with(|| Err(GitOutcome::Timeout));
+        assert!(result.is_err());
     }
 
     #[test]
     fn push_lane_pushes_only_tg_lanes() {
         let commit_only = SandboxGitConfig::default();
         assert_eq!(
-            push_decision(&commit_only, "tg/lane", Some("main"), "auto"),
+            push_decision(&commit_only, "tg/lane", Some("main"), "auto", false),
             None
         );
         let push_lane = SandboxGitConfig {
@@ -1831,15 +1905,15 @@ mod tests {
             ..SandboxGitConfig::default()
         };
         assert_eq!(
-            push_decision(&push_lane, "tg/lane", Some("main"), "auto"),
+            push_decision(&push_lane, "tg/lane", Some("main"), "auto", false),
             Some(Ok(()))
         );
         assert!(matches!(
-            push_decision(&push_lane, "feat/x", Some("main"), "auto"),
+            push_decision(&push_lane, "feat/x", Some("main"), "auto", false),
             Some(Err(_))
         ));
         assert!(matches!(
-            push_decision(&push_lane, "main", Some("main"), "auto"),
+            push_decision(&push_lane, "main", Some("main"), "auto", false),
             Some(Err(_))
         ));
     }

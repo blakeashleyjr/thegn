@@ -973,6 +973,10 @@ struct WorkerRun {
     unresolved: bool,
 }
 
+fn worker_shutdown_unresolved(group: GroupState) -> bool {
+    matches!(group, GroupState::Survivors | GroupState::Unknown)
+}
+
 /// The first decision about a worker run wins: a terminal event, a protocol
 /// error, a cancel/stop outcome from the input thread, or a timeout.
 type WorkerVerdict = std::sync::OnceLock<Result<(), String>>;
@@ -1117,7 +1121,7 @@ fn run_worker(
         (None, End::TimedOut) => Err("voice worker timed out".into()),
         (None, End::OutputLimit(_)) => Err("voice worker message exceeds protocol limit".into()),
     };
-    let unresolved = run.group == GroupState::Survivors || matches!(run.end, End::Supervise(_));
+    let unresolved = worker_shutdown_unresolved(run.group);
     Ok(WorkerRun {
         result,
         events: events.events,
@@ -1302,6 +1306,16 @@ mod tests {
         assert!(run.reaped, "the worker leader is reaped");
         assert!(!run.unresolved);
         assert_eq!(std::fs::read(&seen).unwrap(), b"{\"probe\":1}\n");
+    }
+
+    #[test]
+    fn worker_cleanup_result_controls_unresolved_status() {
+        // Pipe setup failures retain End::Supervise for the reported error,
+        // while successful cleanup confirms that shutdown is settled.
+        assert!(!worker_shutdown_unresolved(GroupState::Terminated));
+        // A failed observation cannot confirm cleanup and remains unresolved.
+        assert!(worker_shutdown_unresolved(GroupState::Unknown));
+        assert!(worker_shutdown_unresolved(GroupState::Survivors));
     }
 
     #[test]

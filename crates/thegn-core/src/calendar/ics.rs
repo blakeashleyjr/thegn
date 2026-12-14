@@ -120,10 +120,15 @@ impl IcsReport {
         ) {
             self.document_failure = true;
         }
-        if self.diagnostics.len() < MAX_ICS_DIAGNOSTICS {
+        // Every validator rejection is paired with an InvalidEvent recorded next by the
+        // caller, so a RejectedEvent needs two free slots: retaining it in the last slot
+        // would push its InvalidEvent to `overflow` and count a rejection with no
+        // matching quarantine.
+        let rejected = matches!(diagnostic, IcsDiagnostic::RejectedEvent(_));
+        let needed = if rejected { 2 } else { 1 };
+        if self.diagnostics.len() + needed <= MAX_ICS_DIAGNOSTICS {
             self.diagnostics.push(diagnostic);
-        } else if !matches!(diagnostic, IcsDiagnostic::RejectedEvent(_)) {
-            // Every validator rejection is paired with an InvalidEvent by the caller.
+        } else if !rejected {
             self.overflow = self.overflow.saturating_add(1);
         }
     }

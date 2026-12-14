@@ -76,30 +76,30 @@ pub(crate) fn parse_ioaccel(out: &str) -> Option<GpuReading> {
     })
 }
 
-/// Parse the first CSV row of the `nvidia-smi` query into a [`GpuReading`].
+/// Parse the busiest usable CSV row of the `nvidia-smi` query into a `GpuReading`.
 /// Fields are `util%, mem_used_MiB, mem_total_MiB, temp_C, power_W`; any that
 /// nvidia-smi reports as `[N/A]` (unsupported) parse to `None` individually.
 pub(crate) fn parse_nvidia(out: &str) -> Option<GpuReading> {
-    let line = out.lines().next()?;
-    let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    let u8f = |i: usize| f.get(i).and_then(|v| v.parse::<u8>().ok());
-    let u64f = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
-    let f32f = |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok());
-    let mem_mib = match (u64f(1), u64f(2)) {
-        (Some(u), Some(t)) if t > 0 => Some((u, t)),
-        _ => None,
-    };
-    // Utilization is the one field every backend must supply; a row without it
-    // is not a GPU sample (driver banner, error text) and must not overwrite
-    // the last good reading.
-    let util_pct = u8f(0)?;
-    Some(GpuReading {
-        util_pct: Some(util_pct),
-        mem_mib,
-        mem_shared: false,
-        temp_c: f32f(3),
-        power_w: f32f(4),
-    })
+    out.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            let u8f = |i: usize| f.get(i).and_then(|v| v.parse::<u8>().ok());
+            let u64f = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
+            let f32f = |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok());
+            let mem_mib = match (u64f(1), u64f(2)) {
+                (Some(u), Some(t)) if t > 0 => Some((u, t)),
+                _ => None,
+            };
+            let util_pct = u8f(0)?;
+            Some(GpuReading {
+                util_pct: Some(util_pct),
+                mem_mib,
+                mem_shared: false,
+                temp_c: f32f(3),
+                power_w: f32f(4),
+            })
+        })
+        .max_by_key(|reading| reading.util_pct.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -213,5 +213,16 @@ mod tests {
         assert!(parse_nvidia("").is_none());
         assert!(parse_nvidia("NVIDIA-SMI has failed because it couldn't communicate").is_none());
         assert!(parse_nvidia("[N/A], 1, 2, 3, 4").is_none());
+    }
+
+    #[test]
+    fn parse_nvidia_uses_busy_second_row_when_first_is_unavailable_or_idle() {
+        let unavailable = parse_nvidia("[N/A], 1, 2, 3, 4\n42, 512, 4096, 55, 60").unwrap();
+        assert_eq!(unavailable.util_pct, Some(42));
+        assert_eq!(unavailable.mem_mib, Some((512, 4096)));
+
+        let busy = parse_nvidia("0, 1024, 4096, 40, 20\n73, 2048, 8192, 61, 90").unwrap();
+        assert_eq!(busy.util_pct, Some(73));
+        assert_eq!(busy.mem_mib, Some((2048, 8192)));
     }
 }

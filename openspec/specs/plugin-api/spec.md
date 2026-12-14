@@ -175,8 +175,11 @@ control-socket dirs hidden; only the plugin's own directory and program
 (read-only), its private state directory (read-write) and the paths named by
 its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
-session, dying with its launcher. Admission and launch SHALL refuse such a
-plugin, naming the missing piece and the `trusted_native = true` escape hatch,
+session, dying with its launcher. For bwrap, a relative configured `cwd`
+SHALL resolve against the host working directory; the sandbox SHALL start the
+plugin in that directory and bind the resolved plugin start directory
+read-only. Admission and launch SHALL refuse such a plugin, naming the missing
+piece and the `trusted_native = true` escape hatch,
 when no sandbox backend is usable on the host or when it declares a capability
 the sandbox cannot enforce (a
 per-destination `network:` target, `process:`, or a kind other than `surface`,
@@ -184,6 +187,13 @@ per-destination `network:` target, `process:`, or a kind other than `surface`,
 back to an unsandboxed process. Invalid plugin specifications SHALL retain
 their validation diagnostics. A `trusted_native` value from a plugin directory
 manifest SHALL NOT grant trust.
+
+#### Scenario: bwrap resolves a relative plugin cwd
+
+- **WHEN** a sandboxed plugin configures a relative `cwd`
+- **THEN** bwrap resolves it against the host working directory and starts the
+  plugin in the resolved directory
+- **AND** the resolved plugin start directory is bound read-only
 
 #### Scenario: A surface-only plugin loads sandboxed
 

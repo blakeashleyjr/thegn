@@ -337,6 +337,34 @@ where the runner cannot terminate the whole process tree.
 - **THEN** the command is refused before spawn and reports that bounded process-tree
   termination is unavailable
 
+### Requirement: Sync projection refuses unsafe re-pulls
+
+A `sync` projection SHALL stage its initial pull before replacing the empty
+local working copy. It SHALL refuse to pull into a working copy that already
+exists, including a claimed working copy, because it has no durable baseline to
+distinguish unchanged cached files from local edits and cannot exclude writes
+from an already-open pane during a transfer. The refusal SHALL list the local
+paths found and SHALL leave the local and remote trees untouched.
+
+#### Scenario: A cached file was deleted remotely
+
+- **WHEN** a file remains in the local cache after it was deleted remotely and
+  the projection is mounted again
+- **THEN** the mount reports the cached path and neither pushes the cache nor
+  pulls into the working copy
+
+#### Scenario: A local edit might be skipped by rsync
+
+- **WHEN** a local edit is present in an existing working copy, including one
+  that `rsync --update` could skip because the remote mtime is newer
+- **THEN** the mount reports the edited path without pushing or pulling
+
+#### Scenario: A pane writes while a re-pull would run
+
+- **WHEN** a pane can still write to an existing working copy
+- **THEN** the mount refuses before starting a transfer, so the write cannot be
+  overwritten by a re-pull
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.
@@ -1268,6 +1296,13 @@ workspace mounts); it is not controlled by the repository's `.thegn.*` file.
 The repository's top-level `env` selector MAY name a globally configured
 environment only when its resulting sandbox does not weaken the clamped base;
 otherwise the selector is denied and the configured default is used.
+For resource limits, a `cpu`, `memory`, `cpu_total` or `memory_total` of `0`
+disables the cap, so a selected environment carrying `0` under a nonzero
+trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
+and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
+absolute trusted ceiling and is denied with a reason saying so. For
+`memory_high`, `%` is relative to the pane's `memory` limit, but repo clamp
+comparison still requires an absolute size.
 Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
@@ -1307,14 +1342,25 @@ event as `hooks.<event>` categories): such a request MUST NOT be applied
 unless a matching approval has been recorded. An unapproved additive request
 is surfaced as pending, not applied, and the worktree still opens — an
 unapproved hook in particular MUST NOT run and MUST NOT block the lifecycle
-operation it is attached to. Approval is matched by the request's canonical
-form, so a later edit that changes the requested set re-prompts.
+operation it is attached to. Each unapproved sandbox request (mounts, volumes,
+`image`, `ports`, `gpu`) also records a denial in the clamp trace, so
+`thegn config explain --repo <path>` shows it. Ports, image and GPU use the
+`Gated` classification; volumes use `AccumulateGated`. Approval is matched by
+the request's canonical form, so a later edit that changes the requested set
+re-prompts.
 
 #### Scenario: An unapproved mount is not applied
 
 - **WHEN** a repo overlay requests `mounts = ["/etc:/host-etc:ro"]` with no
   recorded approval
 - **THEN** the mount is not bound and the request is surfaced as pending
+
+#### Scenario: An unapproved volume appears in the clamp trace
+
+- **WHEN** a repo overlay requests `volumes = { "/host/cache" = "/cache" }`
+  with no recorded approval
+- **THEN** the volume is not bound, the request is pending, and the clamp
+  trace records a denial for `sandbox.volumes`
 
 #### Scenario: An approved request applies on the next launch
 
@@ -1574,6 +1620,22 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
   result (`structuredContent` or the text content block), and surfaces an
   `isError` result or a JSON-RPC error as a failure
 
+#### Scenario: Notifications on the SSE stream are not taken as the response
+
+- **WHEN** a `text/event-stream` answer to a `tools/call` carries
+  notifications or server requests alongside the response, in any order
+- **THEN** thegn uses the event whose JSON-RPC `id` equals the request id and
+  carries a `result` or `error`, and ignores the rest
+
+#### Scenario: An expired MCP session is refreshed
+
+- **WHEN** a stateful MCP endpoint answers HTTP 404 to a `tools/call` that
+  carried an `Mcp-Session-Id`
+- **THEN** thegn clears the session, re-runs the `initialize` handshake, and
+  retries the call once if the tool is idempotent (never a `*_create*` verb);
+  a transport failure during `initialize` leaves the handshake to be retried
+  on the next call rather than spending it
+
 #### Scenario: Destroy is idempotent
 
 - **WHEN** a machine0 sandbox is destroyed but the VM no longer exists
@@ -1628,8 +1690,15 @@ WSS-native exec provider.
 
 - **WHEN** `thegn env snapshot` runs against a machine0 sandbox and `env
 restore <image>` is later invoked
-- **THEN** an `image_create` captures the VM, and restore destroys the VM and
-  recreates it from the saved image under the same sandbox name
+- **THEN** checkpoint creation first ensures the VM is STOPPED before
+  `image_create`, and restore destroys the VM and recreates it from the saved
+  image under the same sandbox name
+
+#### Scenario: Checkpoint refuses when a VM cannot be stopped without its id
+
+- **WHEN** checkpoint creation needs to stop a machine0 VM but `vm_get_by_name`
+  has no VM id, including when its id disappears while the VM settles
+- **THEN** thegn refuses the checkpoint and does not call `image_create`
 
 #### Scenario: An idle machine0 sandbox suspends instead of being destroyed
 

@@ -2,7 +2,9 @@
 
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -101,4 +103,31 @@ fn accepts_legacy_private_directories_and_rejects_writable_ones() {
     assert!(s.get_manifest(&k, &m.id).is_err());
     assert!(s.get(&k, &m.id, "bundle").is_err());
     assert!(s.list(&k).is_err());
+}
+
+#[test]
+fn list_still_refuses_symlinked_snapshot_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put_manifest(&k, &m).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join(k.prefix()).join("linked")).unwrap();
+    let error = s.list(&k).unwrap_err();
+    assert!(format!("{error:#}").contains("symlinked snapshot entry"));
+}
+
+#[test]
+fn list_skips_stray_files_before_validating_their_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put_manifest(&k, &m).unwrap();
+    let prefix = tmp.path().join(k.prefix());
+    fs::write(prefix.join("stray\\file"), b"junk").unwrap();
+    fs::write(prefix.join(OsStr::from_bytes(b"stray-\xff")), b"junk").unwrap();
+
+    assert_eq!(s.list(&k).unwrap(), vec![m]);
 }

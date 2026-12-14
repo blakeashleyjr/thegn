@@ -172,9 +172,8 @@ pub trait FileManager: Probe + Send + Sync {
 ///   [`ambiguous_yazi_command`]).
 /// - `kind` unset with an empty `command` ⇒ `yazi`.
 /// - an explicit implemented kind ⇒ itself.
-/// - a reserved kind ⇒ `yazi` (defensive: the lenient config loader already
-///   remapped a reserved value to the default, so this arm is unreachable at
-///   runtime).
+/// - a reserved kind ⇒ `yazi` (the lenient config loader keeps a reserved
+///   value, with a warning, so it is resolved to the default here).
 pub fn effective_kind(cfg: &Config) -> DrawerKind {
     let kind = cfg.drawer.kind.unwrap_or_default();
     let command_set = !cfg.drawer.command.trim().is_empty();
@@ -194,9 +193,9 @@ pub fn ambiguous_yazi_command(cfg: &Config) -> bool {
     matches!(cfg.drawer.kind, Some(DrawerKind::Yazi)) && !cfg.drawer.command.trim().is_empty()
 }
 
-/// Resolve the file manager the drawer runs for this config. Reserved kinds
-/// never reach here (the loader remaps them to the default), so this always
-/// yields a runnable provider.
+/// Resolve the file manager the drawer runs for this config. A reserved kind
+/// is retained by the loader and falls back to yazi here, so this always yields
+/// a runnable provider.
 pub fn file_manager_for(cfg: &Config) -> Box<dyn FileManager> {
     file_manager_for_kind(effective_kind(cfg), cfg).unwrap_or_else(|| Box::new(Yazi::from_cfg(cfg)))
 }

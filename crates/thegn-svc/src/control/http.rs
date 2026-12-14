@@ -407,21 +407,21 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 // The Err IS the handler's whole response (a rejection short-circuits the
 // request); it's produced once per request, so its size is irrelevant.
 #[allow(clippy::result_large_err)]
-fn authed(state: &ControlState, headers: &HeaderMap, verb: Verb) -> Result<AuthCtx, Response> {
-    authed_target(state, headers, verb, "")
+async fn authed(state: &ControlState, headers: &HeaderMap, verb: Verb) -> Result<AuthCtx, Response> {
+    authed_target(state, headers, verb, "").await
 }
 
 /// [`authed`] carrying the target resource (session id / worktree path /
 /// pairing id) for the audit record. Every mutating verb (write/git/admin) and
 /// every auth/scope rejection emits one record on `thegn::control::audit`.
 #[allow(clippy::result_large_err)]
-pub(super) fn authed_target(
+pub(super) async fn authed_target(
     state: &ControlState,
     headers: &HeaderMap,
     verb: Verb,
     target: &str,
 ) -> Result<AuthCtx, Response> {
-    authed_shaped(state, headers, verb, target, &RequestShape::Opaque)
+    authed_shaped(state, headers, verb, target, &RequestShape::Opaque).await
 }
 
 /// [`authed_target`] for the verbs whose Lead confinement depends on the
@@ -431,7 +431,7 @@ pub(super) fn authed_target(
 /// is held to [`thegn_core::lead_confine::check`] on every verb; any other
 /// caller is untouched.
 #[allow(clippy::result_large_err)]
-pub(super) fn authed_shaped(
+pub(super) async fn authed_shaped(
     state: &ControlState,
     headers: &HeaderMap,
     verb: Verb,
@@ -453,18 +453,36 @@ pub(super) fn authed_shaped(
                 "missing bearer token",
             ));
         };
-        let store = state.store.lock().expect("control store lock");
-        let now = now_ms();
-        match auth::verify(&*store, &token, now) {
-            Some(ctx) => {
-                let ctx = ctx.on_listener(state.lead_listener);
-                if ctx.lead_confined && state.lead_token_ttl_secs > 0 {
-                    auth::slide_lead_expiry(&*store, &ctx, now, state.lead_token_ttl_secs);
+        // SQLite reads (and the Lead slide's write) under the std Mutex: run
+        // them off the async worker so a slow disk never stalls tokio.
+        let store = Arc::clone(&state.store);
+        let lead_listener = state.lead_listener;
+        let lead_token_ttl_secs = state.lead_token_ttl_secs;
+        let verified = tokio::task::spawn_blocking(move || {
+            let store = store.lock().expect("control store lock");
+            let now = now_ms();
+            auth::verify(&*store, &token, now).map(|ctx| {
+                let ctx = ctx.on_listener(lead_listener);
+                if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                    auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
                 }
                 ctx
+            })
+        })
+        .await;
+        let verified = match verified {
+            Ok(verified) => verified,
+            Err(join) => {
+                return Err(error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ControlErrorCode::Internal,
+                    &format!("authentication task failed: {join}"),
+                ));
             }
+        };
+        match verified {
+            Some(ctx) => ctx,
             None => {
-                drop(store);
                 audit_anon(verb, target, AuditOutcome::Unauthorized);
                 return Err(error_json(
                     StatusCode::UNAUTHORIZED,
@@ -694,32 +712,38 @@ pub(super) async fn pair(
     State(state): State<ControlState>,
     body: axum::Json<PairBody>,
 ) -> Response {
-    let minted = {
-        let store = state.store.lock().expect("control store lock");
-        auth::redeem(
-            &*store,
-            &body.code,
-            &body.label,
-            state.require_approval,
-            now_ms(),
-        )
-    };
-    match minted {
-        Ok(Some(m)) => {
-            let approved = m.row.approved_at.is_some();
-            // Surface the redeem on the event feed: with `require_approval`
-            // the token parks until approved, and without a `Requested` frame
-            // the approval UX never learns a device is waiting.
-            state.api.publish_pairing(
+    // Store I/O (lookup, consume, mint) runs on the blocking pool: this route
+    // is unauthenticated and must not tie up an async worker on SQLite.
+    let store = Arc::clone(&state.store);
+    let api = Arc::clone(&state.api);
+    let require_approval = state.require_approval;
+    let axum::Json(PairBody { code, label }) = body;
+    let minted = match tokio::task::spawn_blocking(move || {
+        let store = store.lock().expect("control store lock");
+        let minted = auth::redeem(&*store, &code, &label, require_approval, now_ms());
+        drop(store);
+        if let Ok(Some(m)) = &minted {
+            api.publish_pairing(
                 &m.row.pairing_id,
                 &m.row.label,
                 &m.row.scope,
-                if approved {
+                if m.row.approved_at.is_some() {
                     PairingState::Approved
                 } else {
                     PairingState::Requested
                 },
             );
+        }
+        minted
+    })
+    .await
+    {
+        Ok(minted) => minted,
+        Err(join) => Err(anyhow::anyhow!("pairing redeem task failed: {join}")),
+    };
+    match minted {
+        Ok(Some(m)) => {
+            let approved = m.row.approved_at.is_some();
             axum::Json(json!({
                 "token": m.token,
                 "pairing_id": m.row.pairing_id,
@@ -765,7 +789,7 @@ pub(super) async fn issue_pairing(
     headers: HeaderMap,
     body: axum::Json<IssueBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::IssuePairing) {
+    if let Err(r) = authed(&state, &headers, Verb::IssuePairing).await {
         return r;
     }
     let now = now_ms();
@@ -797,7 +821,7 @@ pub(super) async fn list_pairings(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ListPairings) {
+    if let Err(r) = authed(&state, &headers, Verb::ListPairings).await {
         return r;
     }
     let rows = {
@@ -847,7 +871,7 @@ pub(super) async fn revoke_pairing(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::RevokePairing, &id) {
+    if let Err(r) = authed_target(&state, &headers, Verb::RevokePairing, &id).await {
         return r;
     }
     let res = {
@@ -868,7 +892,7 @@ pub(super) async fn approve_pairing(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::ApprovePairing, &id) {
+    if let Err(r) = authed_target(&state, &headers, Verb::ApprovePairing, &id).await {
         return r;
     }
     let res = {
@@ -887,7 +911,7 @@ pub(super) async fn approve_pairing(
 // ── identity & listing ──────────────────────────────────────────────────────
 
 pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    match authed(&state, &headers, Verb::Me) {
+    match authed(&state, &headers, Verb::Me).await {
         Ok(ctx) => axum::Json(json!({
             "pairing_id": ctx.pairing_id,
             "label": ctx.label,
@@ -902,7 +926,7 @@ pub(super) async fn list_sessions(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ListSessions) {
+    if let Err(r) = authed(&state, &headers, Verb::ListSessions).await {
         return r;
     }
     match state.api.list_sessions().await {
@@ -931,7 +955,7 @@ pub(super) async fn search_sessions(
     headers: HeaderMap,
     Query(query): Query<SessionSearchQuery>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::SearchSessions) {
+    if let Err(response) = authed(&state, &headers, Verb::SearchSessions).await {
         return response;
     }
     let worktree = match query.scope.as_str() {
@@ -974,7 +998,7 @@ pub(super) async fn list_worktrees(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ListWorktrees) {
+    if let Err(r) = authed(&state, &headers, Verb::ListWorktrees).await {
         return r;
     }
     match state.api.list_worktrees().await {
@@ -984,7 +1008,7 @@ pub(super) async fn list_worktrees(
 }
 
 pub(super) async fn fleet_list(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::FleetList) {
+    if let Err(response) = authed(&state, &headers, Verb::FleetList).await {
         return response;
     }
     match state.api.fleet_list().await {
@@ -998,7 +1022,7 @@ pub(super) async fn env_status(
     headers: HeaderMap,
     Query(q): Query<WorktreeQuery>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::EnvStatus) {
+    if let Err(response) = authed(&state, &headers, Verb::EnvStatus).await {
         return response;
     }
     match state.api.env_status(&q.worktree).await {
@@ -1008,7 +1032,7 @@ pub(super) async fn env_status(
 }
 
 pub(super) async fn list_skills(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::SkillsList) {
+    if let Err(response) = authed(&state, &headers, Verb::SkillsList).await {
         return response;
     }
     match state.api.list_skills().await {
@@ -1018,7 +1042,7 @@ pub(super) async fn list_skills(State(state): State<ControlState>, headers: Head
 }
 
 pub(super) async fn leases(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::LeaseStatus) {
+    if let Err(r) = authed(&state, &headers, Verb::LeaseStatus).await {
         return r;
     }
     match state.api.lease_status().await {
@@ -1054,7 +1078,7 @@ pub(super) async fn open_session(
         Verb::OpenSession,
         body.worktree.as_deref().unwrap_or_default(),
         &RequestShape::Open(super::lead_open_shape(&body)),
-    ) {
+    ).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -1080,7 +1104,7 @@ pub(super) async fn fork_session(
     headers: HeaderMap,
     body: axum::Json<ForkSpec>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::ForkSession, &body.session) {
+    if let Err(r) = authed_target(&state, &headers, Verb::ForkSession, &body.session).await {
         return r;
     }
     match state.api.fork(body.0).await {
@@ -1094,7 +1118,7 @@ pub(super) async fn snapshot(
     headers: HeaderMap,
     Path(s): Path<String>,
 ) -> Response {
-    let ctx = match authed(&state, &headers, Verb::Snapshot) {
+    let ctx = match authed(&state, &headers, Verb::Snapshot).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -1125,7 +1149,7 @@ pub(super) async fn shared_layout(
     headers: HeaderMap,
     Path(session): Path<String>,
 ) -> Response {
-    let ctx = match authed_target(&state, &headers, Verb::LayoutRead, &session) {
+    let ctx = match authed_target(&state, &headers, Verb::LayoutRead, &session).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -1141,7 +1165,7 @@ pub(super) async fn apply_shared_layout(
     Path(session): Path<String>,
     body: axum::Json<LayoutUpdate>,
 ) -> Response {
-    let ctx = match authed_target(&state, &headers, Verb::LayoutWrite, &session) {
+    let ctx = match authed_target(&state, &headers, Verb::LayoutWrite, &session).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -1265,7 +1289,7 @@ pub(super) async fn send_input(
         },
         Err(_) => RequestShape::Opaque,
     };
-    let ctx = match authed_shaped(&state, &headers, Verb::SendInput, &s, &shape) {
+    let ctx = match authed_shaped(&state, &headers, Verb::SendInput, &s, &shape).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -1383,7 +1407,7 @@ pub(super) async fn resize(
     Path(s): Path<String>,
     body: axum::Json<ResizeBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::Resize, &s) {
+    if let Err(r) = authed_target(&state, &headers, Verb::Resize, &s).await {
         return r;
     }
     match state.api.resize(&s, body.rows, body.cols).await {
@@ -1401,7 +1425,7 @@ pub(super) async fn record(
     Path(s): Path<String>,
     body: axum::Json<RecordSpec>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::RecordSession) {
+    if let Err(r) = authed(&state, &headers, Verb::RecordSession).await {
         return r;
     }
     match state.api.record_session(&s, body.0).await {
@@ -1429,7 +1453,7 @@ pub(super) async fn wait(
     Path(s): Path<String>,
     body: axum::Json<WaitBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::Wait) {
+    if let Err(r) = authed(&state, &headers, Verb::Wait).await {
         return r;
     }
     match state
@@ -1465,7 +1489,7 @@ pub(super) async fn split(
     Path(s): Path<String>,
     body: axum::Json<SplitBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::Split, &s) {
+    if let Err(r) = authed_target(&state, &headers, Verb::Split, &s).await {
         return r;
     }
     let b = body.0;
@@ -1514,7 +1538,7 @@ pub(super) async fn detach(
     Path(s): Path<String>,
     body: axum::Json<DetachBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::Detach, &s) {
+    if let Err(r) = authed_target(&state, &headers, Verb::Detach, &s).await {
         return r;
     }
     match state.api.detach(&body.client_id, &s).await {
@@ -1528,7 +1552,7 @@ pub(super) async fn kill(
     headers: HeaderMap,
     Path(s): Path<String>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::KillSession, &s) {
+    if let Err(r) = authed_target(&state, &headers, Verb::KillSession, &s).await {
         return r;
     }
     match state.api.kill(&s).await {
@@ -1550,7 +1574,7 @@ pub(super) async fn open_worktree(
     headers: HeaderMap,
     body: axum::Json<OpenWorktreeBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::OpenWorktree, &body.repo) {
+    if let Err(r) = authed_target(&state, &headers, Verb::OpenWorktree, &body.repo).await {
         return r;
     }
     match state
@@ -1568,7 +1592,7 @@ pub(super) async fn open_editor(
     headers: HeaderMap,
     body: axum::Json<EditorOpenRequest>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::OpenEditor, &body.worktree) {
+    if let Err(r) = authed_target(&state, &headers, Verb::OpenEditor, &body.worktree).await {
         return r;
     }
     let target = match body.target() {
@@ -1592,7 +1616,7 @@ pub(super) async fn preview_fetch(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::PreviewFetch) {
+    if let Err(r) = authed(&state, &headers, Verb::PreviewFetch).await {
         return r;
     }
     const REQUEST_LIMIT: usize = 32 * 1024;
@@ -1623,7 +1647,7 @@ pub(super) async fn create_worktree(
     headers: HeaderMap,
     body: axum::Json<super::WorktreeCreateReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::WorktreeCreate) {
+    if let Err(r) = authed(&state, &headers, Verb::WorktreeCreate).await {
         return r;
     }
     match state.api.worktree_create(body.0).await {
@@ -1639,7 +1663,7 @@ pub(super) async fn assign_worktree_folder(
     headers: HeaderMap,
     body: axum::Json<super::FolderAssignReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::FolderAssign) {
+    if let Err(r) = authed(&state, &headers, Verb::FolderAssign).await {
         return r;
     }
     if let Err(e) = body.0.action() {
@@ -1658,7 +1682,7 @@ pub(super) async fn worktree_sandbox_profile(
     headers: HeaderMap,
     Query(q): Query<super::SandboxProfileQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::WorktreeSandboxProfile) {
+    if let Err(r) = authed(&state, &headers, Verb::WorktreeSandboxProfile).await {
         return r;
     }
     match state.api.worktree_sandbox_profile(q).await {
@@ -1679,7 +1703,7 @@ pub(super) async fn set_worktree_sandbox_profile(
         &headers,
         Verb::WorktreeSandboxProfileSet,
         &body.0.worktree,
-    ) {
+    ).await {
         return r;
     }
     if let Err(e) = body.0.action() {
@@ -1697,7 +1721,7 @@ pub(super) async fn zone_list(
     headers: HeaderMap,
     Query(query): Query<super::ZoneListReq>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::ZonesList) {
+    if let Err(response) = authed(&state, &headers, Verb::ZonesList).await {
         return response;
     }
     match state.api.zone_list(query).await {
@@ -1713,7 +1737,7 @@ pub(super) async fn zone_assign(
     headers: HeaderMap,
     body: axum::Json<super::ZoneAssignReq>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::ZoneAssign) {
+    if let Err(response) = authed(&state, &headers, Verb::ZoneAssign).await {
         return response;
     }
     if let Err(error) = body.0.action() {
@@ -1795,7 +1819,7 @@ pub(super) async fn issues_list(
     headers: HeaderMap,
     Query(q): Query<IssuesQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::IssuesList) {
+    if let Err(r) = authed(&state, &headers, Verb::IssuesList).await {
         return r;
     }
     let statuses = match q.status.as_deref().map(parse_issue_statuses).transpose() {
@@ -1854,7 +1878,7 @@ pub(super) async fn issue_get(
     Path(id): Path<String>,
     Query(q): Query<IssueRepoQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::IssuesGet) {
+    if let Err(r) = authed(&state, &headers, Verb::IssuesGet).await {
         return r;
     }
     if let Err(error) = crate::issue::validate_control_issue_id(&id) {
@@ -1898,7 +1922,7 @@ pub(super) async fn issue_update(
     Query(q): Query<IssueRepoQuery>,
     body: axum::Json<thegn_core::issue::IssuePatch>,
 ) -> Response {
-    let ctx = match authed_shaped(&state, &headers, Verb::IssuesUpdate, &id, &issue_shape()) {
+    let ctx = match authed_shaped(&state, &headers, Verb::IssuesUpdate, &id, &issue_shape()).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -1936,7 +1960,7 @@ pub(super) async fn issue_comment(
     Query(q): Query<IssueRepoQuery>,
     body: axum::Json<CommentBody>,
 ) -> Response {
-    let ctx = match authed_shaped(&state, &headers, Verb::IssuesComment, &id, &issue_shape()) {
+    let ctx = match authed_shaped(&state, &headers, Verb::IssuesComment, &id, &issue_shape()).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -1982,7 +2006,7 @@ pub(super) async fn dispatches_list(
     headers: HeaderMap,
     Query(q): Query<DispatchesQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesList) {
+    if let Err(r) = authed(&state, &headers, Verb::DispatchesList).await {
         return r;
     }
     let limit = q.limit.unwrap_or(thegn_core::db::Db::ROSTER_HISTORY_LIMIT);
@@ -2012,7 +2036,7 @@ pub(super) async fn dispatch_put(
     let shape = RequestShape::DispatchPut {
         session_id: body.session_id.is_some(),
     };
-    let ctx = match authed_shaped(&state, &headers, Verb::DispatchesPut, "", &shape) {
+    let ctx = match authed_shaped(&state, &headers, Verb::DispatchesPut, "", &shape).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -2045,7 +2069,7 @@ pub(super) async fn dispatch_set_status(
     Path(id): Path<i64>,
     body: axum::Json<DispatchStatusBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesSetStatus) {
+    if let Err(r) = authed(&state, &headers, Verb::DispatchesSetStatus).await {
         return r;
     }
     let status = thegn_core::issue::AgentDispatchStatus::parse(&body.0.status);
@@ -2065,7 +2089,7 @@ pub(super) async fn dispatch_report(
     Path(id): Path<i64>,
     body: axum::Json<super::DispatchWorkerWriteReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesReport) {
+    if let Err(r) = authed(&state, &headers, Verb::DispatchesReport).await {
         return r;
     }
     match state.api.dispatch_report(id, body.0).await {
@@ -2080,7 +2104,7 @@ pub(super) async fn dispatch_note(
     Path(id): Path<i64>,
     body: axum::Json<super::DispatchWorkerWriteReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesNote) {
+    if let Err(r) = authed(&state, &headers, Verb::DispatchesNote).await {
         return r;
     }
     match state.api.dispatch_note(id, body.0).await {
@@ -2099,7 +2123,7 @@ pub(super) async fn git_status(
     headers: HeaderMap,
     Query(q): Query<WorktreeQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::GitStatus) {
+    if let Err(r) = authed(&state, &headers, Verb::GitStatus).await {
         return r;
     }
     match state.api.git_status(&q.worktree).await {
@@ -2119,7 +2143,7 @@ pub(super) async fn git_stage(
     headers: HeaderMap,
     body: axum::Json<StageBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::GitStage, &body.worktree) {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitStage, &body.worktree).await {
         return r;
     }
     match state.api.git_stage(&body.worktree, &body.paths).await {
@@ -2139,7 +2163,7 @@ pub(super) async fn git_commit(
     headers: HeaderMap,
     body: axum::Json<CommitBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::GitCommit, &body.worktree) {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitCommit, &body.worktree).await {
         return r;
     }
     match state.api.git_commit(&body.worktree, &body.message).await {
@@ -2161,7 +2185,7 @@ pub(super) async fn merge_list(
     headers: HeaderMap,
     Query(q): Query<WorktreeQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::MergeList) {
+    if let Err(r) = authed(&state, &headers, Verb::MergeList).await {
         return r;
     }
     match state.api.merge_list(&q.worktree).await {
@@ -2191,7 +2215,7 @@ pub(super) async fn calendar_events(
     headers: HeaderMap,
     Query(q): Query<CalendarQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::CalendarEvents) {
+    if let Err(r) = authed(&state, &headers, Verb::CalendarEvents).await {
         return r;
     }
     match state.api.calendar_events(&q.from, &q.to).await {
@@ -2209,7 +2233,7 @@ pub(super) async fn calendar_clocks(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::CalendarClocks) {
+    if let Err(r) = authed(&state, &headers, Verb::CalendarClocks).await {
         return r;
     }
     match state.api.calendar_clocks().await {
@@ -2224,7 +2248,7 @@ pub(super) async fn calendar_ingest(
     axum::extract::Path(account): axum::extract::Path<String>,
     body: axum::Json<CalendarIngestBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::CalendarIngest, &account) {
+    if let Err(r) = authed_target(&state, &headers, Verb::CalendarIngest, &account).await {
         return r;
     }
     match state.api.calendar_ingest(&account, body.0.events).await {
@@ -2238,7 +2262,7 @@ pub(super) async fn merge_add(
     headers: HeaderMap,
     body: axum::Json<MergeBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::MergeAdd, &body.worktree) {
+    if let Err(r) = authed_target(&state, &headers, Verb::MergeAdd, &body.worktree).await {
         return r;
     }
     match state.api.merge_add(&body.worktree).await {
@@ -2252,7 +2276,7 @@ pub(super) async fn merge_clear(
     headers: HeaderMap,
     body: axum::Json<MergeBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::MergeClear, &body.worktree) {
+    if let Err(r) = authed_target(&state, &headers, Verb::MergeClear, &body.worktree).await {
         return r;
     }
     match state.api.merge_clear(&body.worktree).await {
@@ -2264,7 +2288,7 @@ pub(super) async fn merge_clear(
 // ── PR status / notifications ───────────────────────────────────────────────
 
 pub(super) async fn pr_status(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::PrStatus) {
+    if let Err(r) = authed(&state, &headers, Verb::PrStatus).await {
         return r;
     }
     match state.api.pr_status().await {
@@ -2286,7 +2310,7 @@ pub(super) async fn agent_sessions(
     headers: HeaderMap,
     Query(q): Query<AgentSessionsQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::AgentSessions) {
+    if let Err(r) = authed(&state, &headers, Verb::AgentSessions).await {
         return r;
     }
     match state
@@ -2304,7 +2328,7 @@ pub(super) async fn notify_push(
     headers: HeaderMap,
     body: axum::Json<super::PushedNote>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::NotifyPush) {
+    if let Err(r) = authed(&state, &headers, Verb::NotifyPush).await {
         return r;
     }
     match state.api.notify_push(body.0).await {
@@ -2317,7 +2341,7 @@ pub(super) async fn automations_list(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::AutomationsList) {
+    if let Err(r) = authed(&state, &headers, Verb::AutomationsList).await {
         return r;
     }
     match state.api.automations_list().await {
@@ -2331,7 +2355,7 @@ pub(super) async fn automations_test(
     headers: HeaderMap,
     body: axum::Json<super::AutomationTestRequest>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::AutomationsTest) {
+    if let Err(r) = authed(&state, &headers, Verb::AutomationsTest).await {
         return r;
     }
     match state.api.automations_test(body.0).await {
@@ -2345,7 +2369,7 @@ pub(super) async fn tools_run(
     headers: HeaderMap,
     body: axum::Json<super::ToolRunRequest>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ToolsRun) {
+    if let Err(r) = authed(&state, &headers, Verb::ToolsRun).await {
         return r;
     }
     match state.api.tools_run(body.0).await {
@@ -2360,7 +2384,7 @@ pub(super) async fn mcp_proxy_status(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::McpProxyStatus) {
+    if let Err(r) = authed(&state, &headers, Verb::McpProxyStatus).await {
         return r;
     }
     match state.api.mcp_proxy_status().await {
@@ -2373,7 +2397,7 @@ pub(super) async fn mcp_proxy_reload(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::McpProxyReload) {
+    if let Err(r) = authed(&state, &headers, Verb::McpProxyReload).await {
         return r;
     }
     match state.api.mcp_proxy_reload().await {
@@ -2386,7 +2410,7 @@ pub(super) async fn plugins_status(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::PluginsStatus) {
+    if let Err(r) = authed(&state, &headers, Verb::PluginsStatus).await {
         return r;
     }
     match state.api.plugins_status().await {
@@ -2402,7 +2426,7 @@ pub(super) async fn plugins_status(
 /// admin-scoped token. The response is sent before the graceful drain
 /// completes (the shutdown only notifies; axum finishes in-flight requests).
 pub(super) async fn shutdown(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::Shutdown) {
+    if let Err(r) = authed(&state, &headers, Verb::Shutdown).await {
         return r;
     }
     state.api.shutdown().await;
@@ -2465,7 +2489,7 @@ pub(super) async fn events_ws(
     Query(q): Query<EventsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ctx = match authed(&state, &headers, Verb::Events) {
+    let ctx = match authed(&state, &headers, Verb::Events).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2591,7 +2615,7 @@ pub(super) async fn events_sse(
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    let ctx = match authed(&state, &headers, Verb::Events) {
+    let ctx = match authed(&state, &headers, Verb::Events).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2904,7 +2928,7 @@ pub(super) async fn attach_ws(
     Query(q): Query<AttachQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ctx = match authed_target(&state, &headers, Verb::Attach, &s) {
+    let ctx = match authed_target(&state, &headers, Verb::Attach, &s).await {
         Ok(c) => c,
         Err(r) => return r,
     };

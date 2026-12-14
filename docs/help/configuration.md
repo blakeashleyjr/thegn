@@ -188,7 +188,9 @@ missing or unavailable; presence checks do not cache that result as absent.
 - `[sandbox.limits] heavy_slots` and `max_load` serialize heavyweight merge
   and dispatch gates on the local host; both are off by default. `heavy_slots`
   is a slot count, while `max_load` is an absolute one-minute load-average
-  ceiling.
+  ceiling. `max_load` must be finite and non-negative in the global table and
+  in every `[profiles.<name>.sandbox.limits]` / `[env.<name>.sandbox.limits]`
+  overlay.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.
@@ -202,6 +204,14 @@ missing or unavailable; presence checks do not cache that result as absent.
   `conditional_create = false` only for a compatible store that rejects that
   request header. Each hibernation capture uses its own immutable id with a
   128-bit random generation suffix, even when captures share a HEAD and second.
+  A relative local `dir` resolves against `$XDG_STATE_HOME/thegn`, never the
+  working directory; if `XDG_STATE_HOME` is not absolute, the host falls back
+  to `$HOME/.local/state`. Stray non-directory entries in a snapshot prefix
+  (including names that are not valid snapshot IDs) are skipped with a warning;
+  symlinked entries are refused. Before upgrading with an existing relative
+  `dir`, set it to the absolute path of the old store or move that store to the
+  new state-relative location before restarting the host. Otherwise restore
+  looks for saved IDs under the newly resolved root.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the
@@ -616,7 +626,9 @@ thegn keys hints --zone sidebar   # what that zone's hint strip renders
 
 When GitHub or GitLab CI is selected, `thegn doctor` prints a value-free `CI credential placement` section with
 `credential placement: github/local`, `github/ssh`, `github/provider` (or the
-matching `gitlab/...` rows) under `Providers`; `--json` keeps these notes under
+matching `gitlab/...` rows) under `Providers`. With `provider = "auto"` the
+provider is resolved per worktree origin, so both the `github/...` and the
+`gitlab/...` rows are shown; `--json` keeps these notes under
 `providers` and adds matching `credential_placements` rows with a stable
 `probe` state. The placement rows say `configured (not probed)` unless an
 existing bounded local probe supplies stronger evidence; `thegn doctor` does

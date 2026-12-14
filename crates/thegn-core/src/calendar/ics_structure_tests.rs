@@ -797,6 +797,38 @@ fn rejected_events_at_capacity_do_not_double_count_overflow() {
 }
 
 #[test]
+fn rejected_event_in_the_last_slot_keeps_its_paired_invalid_event() {
+    // One malformed line shifts every reject/invalid pair by one slot, so a
+    // RejectedEvent lands on the final retained slot.
+    let events = (0..20)
+        .map(|i| {
+            format!(
+                "BEGIN:VEVENT\nUID:m{i}\nDTSTART;VALUE=DATE:20261012\nDTEND:20261012T100000Z\nEND:VEVENT"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input = format!("BEGIN:VCALENDAR\nno-colon\n{events}\nEND:VCALENDAR");
+    let (_, report) = parse_report(&input);
+    let diagnostics = report.diagnostics();
+    assert_eq!(diagnostics[0], IcsDiagnostic::MalformedLine);
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        if matches!(diagnostic, IcsDiagnostic::RejectedEvent(_)) {
+            assert_eq!(
+                diagnostics.get(index + 1),
+                Some(&IcsDiagnostic::InvalidEvent),
+                "RejectedEvent at {index} lost its paired InvalidEvent"
+            );
+        }
+    }
+    let invalid_events = diagnostics
+        .iter()
+        .filter(|diagnostic| **diagnostic == IcsDiagnostic::InvalidEvent)
+        .count();
+    assert_eq!(report.overflow() + invalid_events, 20);
+}
+
+#[test]
 fn eof_with_open_calendar_is_truncated() {
     let input = "BEGIN:VCALENDAR";
     let (events, report) = parse_report(input);

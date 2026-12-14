@@ -110,8 +110,11 @@ impl Preset {
             .filter(|l| !l.is_empty())
     }
 
-    /// Classify every command against the registries, in order. Empty when the
-    /// preset uses a layout (the host applies the layout instead).
+    /// Classify every command against the registries, in order. This always
+    /// classifies `commands`, even when the preset also names a layout: the
+    /// host applies the layout instead when it resolves, and falls back to
+    /// these commands when the saved layout is missing. Callers that must
+    /// describe what normally runs should check [`Self::uses_layout`] first.
     pub fn resolved_commands(
         &self,
         agents: &[NamedCommand],

@@ -101,7 +101,8 @@ impl KaneoBackend {
     /// Best-effort resolve of the authenticated user's id, so `assignee_me` can
     /// narrow via the `assigneeId` query param. Works for session / device-flow
     /// tokens (`/auth/get-session` returns a user); under API-key auth the
-    /// session is null and we return `None` (⇒ no assignee narrowing).
+    /// session is null and we return `None`, which the listing reports as an
+    /// empty partial list rather than an un-narrowed one.
     async fn current_user_id(&self, op: &mut TrackerHttpOperation<'_>) -> Option<String> {
         let session: SessionResp = Self::get(op, "auth/get-session").await.ok()?;
         session.user.map(|u| u.id)
@@ -292,29 +293,115 @@ fn priority_to_kaneo(p: IssuePriority) -> &'static str {
 }
 
 /// Map a Kaneo column (slug + display name + `isFinal`) onto a domain status.
-/// `isFinal` columns are Done; otherwise a case-insensitive name/slug heuristic
-/// covers the common column vocabularies, defaulting to Backlog.
+/// `isFinal` columns are Done; otherwise a case-insensitive heuristic over the
+/// whole words of the name and slug covers the common column vocabularies,
+/// defaulting to Backlog. Words match by prefix of a word (so "cancelled"
+/// matches "cancel"), never inside one, so "Inactive" and "Undone" do not read
+/// as active/done; a word after "not"/"never" is ignored, and "not started" /
+/// "unstarted" read as Todo.
 fn map_column_status(slug: &str, name: &str, is_final: bool) -> IssueStatus {
     if is_final {
         return IssueStatus::Done;
     }
-    let hay = format!(
-        "{} {}",
-        slug.to_ascii_lowercase(),
-        name.to_ascii_lowercase()
-    );
-    let has = |needle: &str| hay.contains(needle);
-    if has("cancel") || has("wont") || has("won't") || has("reject") || has("archiv") {
+    let tokenize = |field: &str| {
+        field
+            .to_ascii_lowercase()
+            .replace(['\'', '\u{2019}'], "")
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let fields = [tokenize(slug), tokenize(name)];
+    let mut words = Vec::new();
+    let mut not_started = false;
+    let mut to_do = false;
+    for tokens in fields {
+        to_do |= tokens
+            .windows(2)
+            .any(|pair| pair[0].as_str() == "to" && pair[1].as_str() == "do");
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i].as_str();
+            if matches!(token, "not" | "never") {
+                let mut next = i + 1;
+                if tokens.get(next).is_some_and(|word| word.as_str() == "in") {
+                    next += 1;
+                }
+                if tokens
+                    .get(next)
+                    .is_some_and(|word| word.as_str() == "started")
+                {
+                    not_started = true;
+                }
+                i = next.saturating_add(1).min(tokens.len());
+                continue;
+            }
+            if token == "unstarted" {
+                not_started = true;
+                i += 1;
+                continue;
+            }
+            words.push(token.to_owned());
+            i += 1;
+        }
+    }
+    let has = |word: &str| words.iter().any(|token| token.as_str() == word);
+    if [
+        "cancel",
+        "cancelled",
+        "canceled",
+        "wont",
+        "reject",
+        "rejected",
+        "archived",
+    ]
+    .iter()
+    .any(|word| has(word))
+    {
         IssueStatus::Cancelled
-    } else if has("progress") || has("doing") || has("started") || has("review") || has("active") {
+    } else if not_started {
+        IssueStatus::Todo
+    } else if [
+        "progress",
+        "inprogress",
+        "doing",
+        "started",
+        "review",
+        "inreview",
+        "active",
+    ]
+    .iter()
+    .any(|word| has(word))
+    {
         IssueStatus::InProgress
-    } else if has("done") || has("complete") || has("closed") || has("shipped") || has("finished") {
+    } else if [
+        "done",
+        "complete",
+        "completed",
+        "closed",
+        "shipped",
+        "finished",
+    ]
+    .iter()
+    .any(|word| has(word))
+    {
         IssueStatus::Done
-    } else if has("todo") || has("to-do") || has("to do") || has("ready") || has("planned") {
+    } else if ["todo", "ready", "planned"].iter().any(|word| has(word)) || to_do {
         IssueStatus::Todo
     } else {
         IssueStatus::Backlog
     }
+}
+
+/// Status of the column whose slug is `slug`, falling back to the slug-only
+/// heuristic when the board has no such column.
+fn status_from_columns(columns: &[BoardColumn], slug: &str) -> IssueStatus {
+    columns
+        .iter()
+        .find(|c| c.slug == slug)
+        .map(|c| map_column_status(&c.slug, &c.name, c.is_final))
+        .unwrap_or_else(|| map_column_status(slug, slug, false))
 }
 
 fn parse_ms(s: Option<&str>) -> i64 {
@@ -457,12 +544,12 @@ fn partial_update(
 /// Fetch a project's columns and resolve the column slug whose derived status
 /// matches `target` (used to translate an [`IssueStatus`] update back into the
 /// project-scoped column Kaneo expects). Returns `None` when the project has no
-/// matching column.
+/// matching column; otherwise the slug and the status that column maps to.
 async fn resolve_status_slug(
     op: &mut TrackerHttpOperation<'_>,
     project_id: &str,
     target: IssueStatus,
-) -> Result<Option<String>, IssueError> {
+) -> Result<Option<(String, IssueStatus)>, IssueError> {
     checked_id(project_id, "Kaneo project id")?;
     let board: BoardResp =
         KaneoBackend::get(op, &format!("task/tasks/{project_id}?limit=1")).await?;
@@ -471,17 +558,35 @@ async fn resolve_status_slug(
     for col in &board.data.columns {
         checked_id(&col.slug, "Kaneo status slug")?;
         if map_column_status(&col.slug, &col.name, col.is_final) == target {
-            return Ok(Some(col.slug.clone()));
+            return Ok(Some((col.slug.clone(), target)));
         }
         if col.is_final && fallback_final.is_none() {
             fallback_final = Some(col.slug.clone());
         }
     }
     Ok(if matches!(target, IssueStatus::Done) {
-        fallback_final
+        fallback_final.map(|slug| (slug, IssueStatus::Done))
     } else {
         None
     })
+}
+
+/// Map a fetched task's column slug to a status through its project's board.
+/// A bare task carries only the slug, so a final column with an unrecognised
+/// slug (e.g. `deployed`) would otherwise read as Backlog. Costs one request;
+/// a task without a project id falls back to the slug-only heuristic.
+async fn column_status_for_slug(
+    op: &mut TrackerHttpOperation<'_>,
+    project_id: &str,
+    slug: &str,
+) -> Result<IssueStatus, IssueError> {
+    if project_id.is_empty() {
+        return Ok(map_column_status(slug, slug, false));
+    }
+    checked_id(project_id, "Kaneo project id")?;
+    let board: BoardResp =
+        KaneoBackend::get(op, &format!("task/tasks/{project_id}?limit=1")).await?;
+    Ok(status_from_columns(&board.data.columns, slug))
 }
 
 // ---- project-management extras (Kaneo-specific board / project browsing) ----
@@ -583,7 +688,16 @@ impl KaneoBackend {
             return Ok(Vec::new());
         }
         let assignee = if filter.assignee_me {
-            self.current_user_id(op).await
+            // Under API-key auth the session has no user. Listing without the
+            // narrowing would pass off everyone's tasks as "mine", so report an
+            // empty partial list instead.
+            let Some(uid) = self.current_user_id(op).await else {
+                return Err(IssueError::PartialList {
+                    issues: Vec::new(),
+                    reason: "Kaneo could not resolve the current user",
+                });
+            };
+            Some(uid)
         } else {
             None
         };
@@ -686,8 +800,8 @@ impl IssueBackend for KaneoBackend {
             op.prepare().await?;
             let task_id = checked_task_id(id)?;
             let task: KaneoTask = Self::get(&mut op, &format!("task/{task_id}")).await?;
-            // A bare task fetch has no column `isFinal` context; map from the slug.
-            let status = map_column_status(&task.status, &task.status, false);
+            // A bare task fetch has no column name or `isFinal`; read them from the board.
+            let status = column_status_for_slug(&mut op, &task.project_id, &task.status).await?;
             let issue = task_to_domain(task, status, &self.base_url, self.workspace_id.as_deref())?;
             let comments: Vec<KaneoComment> =
                 Self::get(&mut op, &format!("comment/{task_id}")).await?;
@@ -856,24 +970,25 @@ impl IssueBackend for KaneoBackend {
                         partial_update(&applied, &["status"], &[], error)
                     });
                 }
-                let slug = match resolve_status_slug(&mut op, &task.project_id, status).await {
-                    Ok(Some(slug)) => slug,
-                    Ok(None) => {
-                        let error = IssueError::Api("Kaneo status target unavailable".into());
-                        return Err(if applied.is_empty() {
-                            error
-                        } else {
-                            partial_update(&applied, &["status"], &[], error)
-                        });
-                    }
-                    Err(error) => {
-                        return Err(if applied.is_empty() {
-                            error
-                        } else {
-                            partial_update(&applied, &["status"], &[], error)
-                        });
-                    }
-                };
+                let (slug, column_status) =
+                    match resolve_status_slug(&mut op, &task.project_id, status).await {
+                        Ok(Some(resolved)) => resolved,
+                        Ok(None) => {
+                            let error = IssueError::Api("Kaneo status target unavailable".into());
+                            return Err(if applied.is_empty() {
+                                error
+                            } else {
+                                partial_update(&applied, &["status"], &[], error)
+                            });
+                        }
+                        Err(error) => {
+                            return Err(if applied.is_empty() {
+                                error
+                            } else {
+                                partial_update(&applied, &["status"], &[], error)
+                            });
+                        }
+                    };
                 {
                     #[derive(Serialize)]
                     struct StatusBody {
@@ -896,7 +1011,7 @@ impl IssueBackend for KaneoBackend {
                         });
                     }
                 }
-                status_slug = Some(slug);
+                status_slug = Some((task.project_id.clone(), slug, column_status));
                 applied.push("status");
             }
 
@@ -922,9 +1037,9 @@ impl IssueBackend for KaneoBackend {
                     "priority" => patch
                         .priority
                         .is_some_and(|priority| map_priority(&task.priority) == priority),
-                    "status" => status_slug
-                        .as_deref()
-                        .is_some_and(|slug| task.status == slug),
+                    "status" => status_slug.as_ref().is_some_and(|(project_id, slug, _)| {
+                        task.project_id == *project_id && task.status == *slug
+                    }),
                     _ => false,
                 };
                 if matches {
@@ -941,7 +1056,22 @@ impl IssueBackend for KaneoBackend {
                     IssueError::Api("Kaneo did not apply the requested fields".into()),
                 ));
             }
-            let status = map_column_status(&task.status, &task.status, false);
+            // The verified status write already resolved its column; otherwise
+            // read the task's column from the board (a bare slug lacks isFinal).
+            let status = match status_slug {
+                Some((_, _, status)) => status,
+                None => match column_status_for_slug(&mut op, &task.project_id, &task.status).await
+                {
+                    Ok(status) => status,
+                    Err(error) => {
+                        return Err(if verified.is_empty() {
+                            error
+                        } else {
+                            partial_update(&verified, &[], &[], error)
+                        });
+                    }
+                },
+            };
             task_to_domain(task, status, &self.base_url, self.workspace_id.as_deref())
         })
     }
@@ -1207,6 +1337,62 @@ mod tests {
     }
 
     #[test]
+    fn column_status_matches_whole_words_and_negations() {
+        // Negated / prefixed forms must not land in the bucket of the word they
+        // contain ("not started" ≠ started, "inactive" ≠ active, "undone" ≠ done).
+        assert_eq!(
+            map_column_status("not-started", "Not started", false),
+            IssueStatus::Todo
+        );
+        assert_eq!(
+            map_column_status("completely-blocked", "Completely blocked", false),
+            IssueStatus::Backlog
+        );
+        assert_eq!(
+            map_column_status("not-in-progress", "Not in progress", false),
+            IssueStatus::Backlog
+        );
+        assert_eq!(
+            map_column_status("unstarted", "Unstarted", false),
+            IssueStatus::Todo
+        );
+        assert_eq!(
+            map_column_status("inactive", "Inactive", false),
+            IssueStatus::Backlog
+        );
+        assert_eq!(
+            map_column_status("undone", "Undone", false),
+            IssueStatus::Backlog
+        );
+        assert_eq!(
+            map_column_status("incomplete", "Incomplete", false),
+            IssueStatus::Backlog
+        );
+        // Whole-word stems and compact slugs still classify.
+        assert_eq!(
+            map_column_status("started", "Started", false),
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            map_column_status("active", "Active", false),
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            map_column_status("inprogress", "InProgress", false),
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            map_column_status("completed", "Completed", false),
+            IssueStatus::Done
+        );
+        assert_eq!(
+            map_column_status("wont-do", "Won't do", false),
+            IssueStatus::Cancelled
+        );
+        assert_eq!(map_column_status("todo", "TODO", false), IssueStatus::Todo);
+    }
+
+    #[test]
     fn parse_ms_valid_and_invalid() {
         assert_eq!(parse_ms(Some("1970-01-01T00:00:02Z")), 2000);
         assert_eq!(parse_ms(Some("garbage")), 0);
@@ -1381,8 +1567,10 @@ mod tests {
 
     #[tokio::test]
     async fn update_success_is_verified_by_refetch() {
+        // The final column's slug is not in the name heuristic, so the returned
+        // status must come from the resolved column, not the bare slug.
         let task = json!({
-            "id": "t1", "status": "done", "projectId": "p1", "title": "New title", "priority": "high"
+            "id": "t1", "status": "deployed", "projectId": "p1", "title": "New title", "priority": "high"
         });
         let (backend, server, calls) = kaneo_fixture(
             vec![
@@ -1392,10 +1580,7 @@ mod tests {
                 (
                     "/api/task/tasks/p1".into(),
                     StatusCode::OK,
-                    json!({
-                        "data": {"columns": [{"slug": "done", "name": "Done", "isFinal": true}]}
-                    })
-                    .to_string(),
+                    deployed_board().to_string(),
                 ),
                 ("/api/task/status/t1".into(), StatusCode::OK, "{}".into()),
             ],
@@ -1413,15 +1598,68 @@ mod tests {
                 },
             )
             .await;
-        assert!(
-            result.is_ok(),
-            "matching refetch should verify all writes: {result:?}"
+        assert_eq!(
+            result
+                .as_ref()
+                .map(|issue| issue.status)
+                .expect("matching refetch should verify all writes"),
+            IssueStatus::Done
         );
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             [
                 "PUT /api/task/title/t1",
                 "PUT /api/task/priority/t1",
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+                "PUT /api/task/status/t1",
+                "GET /api/task/t1",
+            ]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn status_update_is_unverified_when_refetched_task_moved_projects() {
+        let original = json!({
+            "id": "t1", "status": "backlog", "projectId": "p1", "title": "Task"
+        });
+        let moved = json!({
+            "id": "t1", "status": "deployed", "projectId": "p2", "title": "Task"
+        });
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                ("/api/task/t1".into(), StatusCode::OK, original.to_string()),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    deployed_board().to_string(),
+                ),
+                ("/api/task/status/t1".into(), StatusCode::OK, "{}".into()),
+                ("/api/task/t1".into(), StatusCode::OK, moved.to_string()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let result = backend
+            .update_issue(
+                "t1",
+                &IssuePatch {
+                    status: Some(IssueStatus::Done),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Err(IssueError::PartialUpdate { unverified, .. }) => {
+                assert_eq!(unverified, vec!["status"]);
+            }
+            other => panic!("expected an unverified status write, got {other:?}"),
+        }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
                 "GET /api/task/t1",
                 "GET /api/task/tasks/p1?limit=1",
                 "PUT /api/task/status/t1",
@@ -1560,14 +1798,177 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 
+    fn deployed_board() -> serde_json::Value {
+        json!({
+            "data": {"workspaceId": "ws-1", "columns": [
+                {"slug": "to-do", "name": "To Do", "isFinal": false},
+                {"slug": "deployed", "name": "Deployed", "isFinal": true}
+            ]}
+        })
+    }
+
+    #[tokio::test]
+    async fn get_issue_maps_status_from_the_tasks_final_column() {
+        let task = json!({
+            "id": "t1", "status": "deployed", "projectId": "p1", "title": "Task"
+        });
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                ("/api/task/t1".into(), StatusCode::OK, task.to_string()),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    deployed_board().to_string(),
+                ),
+                ("/api/comment/t1".into(), StatusCode::OK, "[]".into()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let detail = backend.get_issue("t1").await.unwrap();
+        assert_eq!(detail.issue.status, IssueStatus::Done);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+                "GET /api/comment/t1",
+            ]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn update_without_status_maps_status_from_the_tasks_final_column() {
+        let task = json!({
+            "id": "t1", "status": "deployed", "projectId": "p1", "title": "New title"
+        });
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                ("/api/task/title/t1".into(), StatusCode::OK, "{}".into()),
+                ("/api/task/t1".into(), StatusCode::OK, task.to_string()),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    deployed_board().to_string(),
+                ),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let issue = backend
+            .update_issue(
+                "t1",
+                &IssuePatch {
+                    title: Some("New title".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.status, IssueStatus::Done);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "PUT /api/task/title/t1",
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+            ]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn assignee_me_without_a_session_user_never_lists_everyones_tasks() {
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "/api/auth/get-session".into(),
+                    StatusCode::OK,
+                    json!({"session": null, "user": null}).to_string(),
+                ),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    cap_board(2, 0).to_string(),
+                ),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let result = backend
+            .list_issues(&IssueFilter {
+                assignee_me: true,
+                ..Default::default()
+            })
+            .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert!(issues.is_empty(), "other people's tasks leaked: {issues:?}");
+                assert_eq!(reason, "Kaneo could not resolve the current user");
+            }
+            other => panic!("expected an unresolved-user partial list, got {other:?}"),
+        }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["GET /api/auth/get-session"]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn assignee_me_with_a_session_user_narrows_by_assignee() {
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "/api/auth/get-session".into(),
+                    StatusCode::OK,
+                    json!({"user": {"id": "u1"}}).to_string(),
+                ),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    cap_board(2, 0).to_string(),
+                ),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let issues = backend
+            .list_issues(&IssueFilter {
+                assignee_me: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/auth/get-session",
+                "GET /api/task/tasks/p1?limit=100&assigneeId=u1",
+            ]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
     #[tokio::test]
     async fn failed_comment_read_is_returned_from_get_issue() {
         let task = json!({
             "id": "t1", "status": "backlog", "projectId": "p1", "title": "Task"
         });
-        let (backend, server, _) = kaneo_fixture(
+        let (backend, server, calls) = kaneo_fixture(
             vec![
                 ("/api/task/t1".into(), StatusCode::OK, task.to_string()),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    deployed_board().to_string(),
+                ),
                 (
                     "/api/comment/t1".into(),
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1579,6 +1980,14 @@ mod tests {
         .await;
         let result = backend.get_issue("t1").await;
         assert!(matches!(result, Err(IssueError::Api(_))), "{result:?}");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+                "GET /api/comment/t1",
+            ]
+        );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }

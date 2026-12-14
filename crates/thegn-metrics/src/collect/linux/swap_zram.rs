@@ -1,6 +1,9 @@
 //! Held zram `mm_stat` readers used by the memory collector.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use super::procfile::ProcFile;
 use crate::collect::{model::meminfo::ZramDev, parse::zram};
@@ -8,6 +11,9 @@ use crate::collect::{model::meminfo::ZramDev, parse::zram};
 #[derive(Debug, Default)]
 struct ZramFile {
     name: String,
+    /// `mm_stat` path, kept so a missing or reset reader is reopened on the
+    /// next read.
+    path: PathBuf,
     file: Option<ProcFile>,
     mm: Option<zram::ZramMmStat>,
 }
@@ -36,7 +42,8 @@ impl ZramFiles {
         for (name, path) in names.into_iter().take(8) {
             self.files.push(ZramFile {
                 name,
-                file: ProcFile::open(path).ok(),
+                file: ProcFile::open(&path).ok(),
+                path,
                 mm: None,
             });
         }
@@ -44,6 +51,14 @@ impl ZramFiles {
 
     pub fn read_all(&mut self) {
         for device in &mut self.files {
+            if device.file.is_none()
+                && let Ok(file) = ProcFile::open(&device.path)
+            {
+                // The device was reset via zram-control and recreated, or its
+                // mm_stat was not readable at discovery; a failed open retries
+                // on the next read.
+                device.file = Some(file);
+            }
             let (mm, reopen) = match device.file.as_mut() {
                 Some(file) => match file.read_all() {
                     Ok(bytes) => (zram::parse_mm_stat(bytes), false),
@@ -85,6 +100,40 @@ impl ZramFiles {
 mod tests {
     use super::ZramFiles;
     use std::fs;
+
+    fn published(files: &mut ZramFiles) -> Vec<crate::collect::model::meminfo::ZramDev> {
+        files.read_all();
+        let mut out = Vec::new();
+        files.publish(&mut out);
+        out
+    }
+
+    #[test]
+    fn reader_dropped_for_reopen_is_reopened_on_next_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().join("zram0");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("mm_stat"), b"1 1 1 0 1 0 0\n").unwrap();
+        let mut files = ZramFiles::default();
+        files.discover(dir.path());
+        assert!(published(&mut files)[0].mm.is_some());
+        // The state a reopen-class read error (ENODEV/ESTALE/NotFound after a
+        // zram-control reset) leaves behind.
+        files.files[0].file = None;
+        assert!(published(&mut files)[0].mm.is_some());
+    }
+
+    #[test]
+    fn mm_stat_missing_at_discovery_is_picked_up_once_it_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().join("zram0");
+        fs::create_dir_all(&device).unwrap();
+        let mut files = ZramFiles::default();
+        files.discover(dir.path());
+        assert_eq!(published(&mut files)[0].mm, None);
+        fs::write(device.join("mm_stat"), b"1 1 1 0 1 0 0\n").unwrap();
+        assert!(published(&mut files)[0].mm.is_some());
+    }
 
     #[test]
     fn discovery_sorts_names_before_applying_cap() {

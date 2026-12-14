@@ -1217,14 +1217,15 @@ impl CalendarRouter {
                     break;
                 }
             };
-            let Some((class, result)) = next else {
+            let Some((finished, result)) = next else {
                 break;
             };
-            running[class.index()] -= 1;
-            // Account names are unique in CalendarRouter's configured account list.
+            running[finished.class.index()] -= 1;
+            // Match by identity: names are only validated unique by `config validate`,
+            // and the runtime still builds every enabled account.
             if let Some(index) = pending
                 .iter()
-                .position(|account| account.name == result.account)
+                .position(|account| std::ptr::eq(*account, finished))
             {
                 pending.remove(index);
             }
@@ -1292,11 +1293,11 @@ fn report_pass_deadline(
     }
 }
 
-async fn fetch_account(
-    account: &AccountBackend,
+async fn fetch_account<'a>(
+    account: &'a AccountBackend,
     window: &CalendarWindow,
     token: &str,
-) -> (FetchClass, AccountResult) {
+) -> (&'a AccountBackend, AccountResult) {
     let mut result = account.inner.list_events_window(window, token).await;
     // Stamp identity onto every event so ids are globally unique and the UI
     // can color by source.
@@ -1311,7 +1312,7 @@ async fn fetch_account(
         }
     }
     (
-        account.class,
+        account,
         AccountResult {
             account: account.name.clone(),
             provider: account.inner.provider_id(),

@@ -1,9 +1,9 @@
 //! Sprite and organization usage for `thegn fleet cost`: CPU seconds and
 //! reserved GB-hours from the Sprites usage API. Runs only from the explicit verb.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
-use crate::provider::{CONTROL_TIMEOUT, response_json};
+use crate::provider::{CONTROL_TIMEOUT, redacted_transport_error, response_json};
 
 /// One sprite's usage since a start time.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -183,7 +183,7 @@ impl crate::provider::SpritesProvider {
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: usage request")?;
+            .map_err(|error| redacted_transport_error("sprites", "usage request", &error))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -208,7 +208,9 @@ impl crate::provider::SpritesProvider {
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: account usage request")?;
+            .map_err(|error| {
+                redacted_transport_error("sprites", "account usage request", &error)
+            })?;
         anyhow::ensure!(
             resp.status().is_success(),
             "sprites account usage failed ({})",

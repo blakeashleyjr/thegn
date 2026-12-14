@@ -737,6 +737,20 @@ rather than merely render badly.
 - **THEN** the completions section reports the number of value sources served
   and lists each reserved kind with the reason it is not served
 
+#### Scenario: `--profile` completes profiles that exist only on disk
+
+- **WHEN** a completion is requested for `--profile` and a profile root exists
+  under `<base>/profiles/<name>` with no `[profiles.<name>]` config table
+- **THEN** `<name>` is offered, merged with the configured profile tables, from
+  a bounded read-only directory listing that creates nothing
+
+#### Scenario: Unset config tables still complete as keys
+
+- **WHEN** a completion is requested for a config key and the config leaves an
+  empty-by-default top-level key such as `profile_order` unset
+- **THEN** that top-level key is still offered, and no map entry whose name
+  contains `.` is offered as an ambiguous dotted path
+
 ### Requirement: Completion freshness is diagnosable
 
 `thegn doctor` SHALL report, per shell and per installed command name, where

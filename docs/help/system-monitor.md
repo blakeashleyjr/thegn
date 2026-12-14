@@ -252,7 +252,9 @@ engine counters are AMDGPU-only. The GPU masthead chip expands into the tab. Whe
 several cards are available, it shows the busiest awake card.
 
 On NVIDIA, the masthead uses NVML in process when `libnvidia-ml.so.1` is
-installed; otherwise it reads through `nvidia-smi`.
+installed; otherwise it reads through `nvidia-smi`. Sampling pauses only while
+every NVIDIA card is runtime-suspended. If NVML does not start again after a card
+wakes, the masthead falls back to `nvidia-smi`.
 
 ## Power
 

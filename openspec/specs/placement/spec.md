@@ -71,6 +71,7 @@ numeric boundary and is not covered by this in-memory guarantee.
 - **THEN** the reservation guard treats that ceiling as `i64::MAX` and admits
   a normal request whose floor fits, while refusing memory floors that exceed
   the representable range
+
 ### Requirement: Hosts with unknown specs never pack
 
 thegn SHALL treat a host without an authoritative resource spec as
@@ -419,6 +420,25 @@ still flows through the zone floor and mode clamp.
   `pack_strategy = "spread"`
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
+
+### Requirement: Unknown mode floors are refused or fail closed
+
+thegn SHALL reject an unknown placement-mode constraint floor
+(`[placement] strictest_allowed_mode`, `[zone.<name>] placement_floor`) at
+configuration admission, before normal deserialization. Tolerant internal loads
+that bypass admission SHALL warn and map the unknown value to `dedicated`, the
+strictest class. They MUST NOT map it to `auto`, which means "no floor".
+
+#### Scenario: Production admission refuses a typo in the floor
+
+- **WHEN** admitted config sets `strictest_allowed_mode = "dedicate"`
+- **THEN** config admission refuses the value before placement can run
+
+#### Scenario: A tolerant load fails closed on an unknown floor
+
+- **WHEN** a tolerant deserialization sets `strictest_allowed_mode = "dedicate"`
+- **THEN** it warns and maps the floor to `dedicated`, so a packed request is
+  clamped to the strictest class
 
 ### Requirement: An ssh host with systemd lingering off is flagged once
 
