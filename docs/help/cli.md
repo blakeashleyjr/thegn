@@ -546,8 +546,8 @@ best effort and a warning cannot undo a confirmed move.
   files without committing (see [[release-channels]]).
 - `thegn release cut --bump <alpha|beta|rc|patch> [--from REF] [--merge REF]...
   [--notes FILE]` cuts and commits a release branch; `thegn release train
-  --bump <...> | --resume [TAG]` runs the resumable release train; `thegn
-  release status [TAG] [--json]` prints its stage and next action (see
+  --bump <...> | --resume [TAG]` creates a saved candidate and stops at gate;
+  `thegn release status [TAG] [--json]` prints its stage and next action (see
   [[release-channels]]).
 
 None of these check the target out, which is what makes them safe against

@@ -150,44 +150,26 @@ Running it twice refuses: the changelog already has the new version's heading.
 builds the integration branch (`tg/release-<version>` unless `--branch`) from
 `--from`, merges each `--merge` line in order, applies the same rewrites as
 `release prepare`, splices `--notes` into the new changelog section when it has
-no entries, and commits `chore(release): <version>`. It never tags or pushes.
-A merge conflict aborts the merge and removes the half-cut branch.
+no entries, and commits `chore(release): <version>`. It never tags or pushes
+and does not create train state, so it cannot be resumed with `--resume`. A
+merge conflict aborts the merge and removes the half-cut branch.
 
 `thegn release train --bump alpha [--from main] [--merge REF]... [--notes FILE]
-[--gate HOST] [--publish] [--tap] [--dry-run]` runs the whole release as
-stages: cut, bump, changelog, gate, land, push, tag, build-admission, notes,
-publish, verify, tap. Progress is saved after every stage, so if the command
-stops (or is killed) `thegn release train --resume [TAG]` continues at the
-first unfinished stage. Each stage checks git before acting, so finished work
-is never redone.
+[--dry-run]` records and runs the local cut, bump and changelog candidate
+stages, then stops at gate. Progress and pinned source/merge commits, date,
+notes and repository identity are saved per tag. `thegn release train --resume
+[TAG]` reopens that plan and refuses if invoked from another repository. The
+first unavailable stage is shown as the next action; this slice leaves the
+target branch and remote untouched.
 
-- **Gate.** The train never gates locally. Run the gate on the build host
-  against the tree hash the train prints, then record it with
-  `--resume TAG --gate-passed <TREE>`. A tree that does not match the branch is
-  refused.
-- **Land** fast-forwards `main` to the release branch by compare-and-swap,
-  only if the gate passed on the branch's current tree and neither `main` nor
-  the branch moved since. Anything else is refused (re-cut or re-gate).
-- **Push** runs with every `THEGN_*` variable removed from the environment, so
-  pre-push hooks see your stable setup and not a dev instance's overrides. It
-  sets an SSH keepalive for long remote hooks, and `--push-hooks-path DIR`
-  points `core.hooksPath` at your relay hooks.
-- **Tag** creates and pushes an annotated `v<version>` tag. If the tag already
-  exists at a different commit, the train stops. It never moves, deletes or
-  force-pushes a tag.
-- Only alpha tags are allowed unless `--tag-pattern REGEX` allows others.
-- Network errors (timeouts, EOF, TLS, "unable to access", connection resets)
-  are retried with capped backoff. Any other failure stops at once.
-- **Notes** writes the merged changelog sections since the last tagged release,
-  grouped by category, next to the state file.
-- Build-admission, publish and verify run only with `--publish`; tap runs only
-  with `--tap`. Without those flags these stages are skipped. They are not
-  automated yet: with the flag set, the train stops at that stage and you
-  finish it by hand (see `RELEASING.md`).
+- The candidate records its exact base, merge commits, Git tree, branch commit
+  and changelog result before reporting the gate boundary.
+- `--dry-run` lists the planned or saved stages without writing repository,
+  release-state or CLI startup files. Dry-run resume reads existing state.
+- `[release]` sets workflow, gate, tag pattern and related release defaults;
+  `publish` defaults to `false`.
 
-`thegn release status [TAG] [--json]` prints the last finished stage and the
-next action for a train (the newest one if you leave out the tag). `--json`
-prints a stable object with the keys `tag`, `version`, `branch`, `target`,
-`stage`, `next`, `next_action`, `completed`, `tree`, `main_at_cut`,
-`branch_sha`, `gate`, `publish`, `tap` and `schema`. The state lives in
-`$XDG_STATE_HOME/thegn/release-train/<tag>.json`.
+`thegn release status [TAG] [--json]` reads saved state and prints the last
+finished stage and next action (the newest train if no tag is supplied). JSON
+uses the stable stage projection. The shared read-only `release.status`
+control and MCP surfaces will be delivered in a later slice.

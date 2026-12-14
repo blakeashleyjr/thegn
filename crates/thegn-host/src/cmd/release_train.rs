@@ -1,17 +1,13 @@
 //! `thegn release cut`, `thegn release train` and `thegn release status`.
 //!
-//! The train takes a bump from cut to a landed, pushed and tagged release as
-//! one resumable command. Each stage re-reads git before acting (is the branch
-//! already cut, is the tag already there, is the remote already at the tip)
-//! and the per-release state file (`<state>/thegn/release-train/<tag>.json`,
-//! written atomically) records progress so `--resume` continues at the first
-//! unfinished stage. The decisions themselves live in
+//! S1 takes a bump through cut, bump and changelog into a recorded candidate.
+//! The per-release state file (`<state>/thegn/release-train/<tag>.json`, written
+//! atomically) records pinned inputs and progress so `--resume` continues at
+//! the first unfinished local stage. The decisions themselves live in
 //! [`thegn_core::release_train`]; this module only gathers facts and runs git.
 //!
-//! Not automated yet: the gate stage records an operator gate result bound to
-//! the branch tree (`--gate-passed <TREE>`) until the remote job runner can run
-//! a gate against an exact tree, and the build-admission, publish, verify and
-//! tap stages stop with a clear message when requested.
+//! Gate, land, push, tag, publication, retry and tap belong to later slices.
+//! This module stops at gate and makes no target-ref or remote writes.
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
@@ -21,10 +17,7 @@ use thegn_core::release_bump::{
     BumpKind, BumpPlan, Version, bump_cargo_lock, bump_cargo_toml, bump_changelog, bump_readme,
     workspace_version,
 };
-use thegn_core::release_train::{
-    self as train, DEFAULT_TAG_PATTERN, GateResult, LandAction, LandFacts, RetryPolicy,
-    SSH_KEEPALIVE_COMMAND, Stage, StageOutcome, StageRunner, TagAction, TrainError, TrainState,
-};
+use thegn_core::release_train::{self as train, Stage, StageOutcome, StageRunner, TrainState};
 
 /// The files the bump stage rewrites and commits.
 const BUMP_FILES: [&str; 4] = ["Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md"];
@@ -76,19 +69,9 @@ pub struct TrainArgs {
     /// Changelog date, `YYYY-MM-DD` (default: today).
     #[arg(long)]
     pub date: Option<String>,
-    /// Build host that runs the gate (named in the gate instructions).
-    #[arg(long, value_name = "HOST")]
-    pub gate: Option<String>,
-    /// Record a passing gate for this tree hash. It must equal the release
-    /// branch's tree, so a stale gate result never lands.
-    #[arg(long, value_name = "TREE")]
-    pub gate_passed: Option<String>,
     /// Allowed release tags (default: alpha tags only).
     #[arg(long, value_name = "REGEX")]
     pub tag_pattern: Option<String>,
-    /// `core.hooksPath` for the push (hooks that relay to the build host).
-    #[arg(long, value_name = "DIR")]
-    pub push_hooks_path: Option<PathBuf>,
     /// Run the build-admission, publish and verify stages.
     #[arg(long)]
     pub publish: bool,
@@ -112,20 +95,15 @@ pub struct StatusArgs {
 
 // ---- git ------------------------------------------------------------------
 
-/// A git invocation with its environment adjustments, so tests can snapshot
-/// the exact argv and environment without running it.
+/// A git invocation whose exact argv can be inspected by tests.
 struct GitCall {
     args: Vec<String>,
-    remove_env: Vec<String>,
-    set_env: Vec<(String, String)>,
 }
 
 impl GitCall {
     fn new<S: AsRef<str>>(args: &[S]) -> GitCall {
         GitCall {
             args: args.iter().map(|a| a.as_ref().to_string()).collect(),
-            remove_env: Vec::new(),
-            set_env: Vec::new(),
         }
     }
 
@@ -135,22 +113,15 @@ impl GitCall {
         cmd
     }
 
-    /// Add this call's arguments and environment changes to `cmd`.
+    /// Add this call's arguments to `cmd`.
     fn apply(&self, cmd: &mut Command) {
         cmd.args(&self.args);
-        for name in &self.remove_env {
-            cmd.env_remove(name);
-        }
-        for (k, v) in &self.set_env {
-            cmd.env(k, v);
-        }
     }
 
-    /// Run it; stdout (trimmed) on success, stderr plus stdout on failure so
-    /// the retry classifier sees everything git said.
+    /// Run it; stdout (trimmed) on success, stderr plus stdout on failure.
     #[expect(
         clippy::disallowed_methods,
-        reason = "off-loop CLI path: release git writes and pushes are not bounded reads"
+        reason = "off-loop CLI path: release git writes are not bounded reads"
     )]
     fn run(&self, root: &Path) -> std::result::Result<String, String> {
         thegn_core::util::note_core_git_spawn_at_site();
@@ -181,45 +152,25 @@ fn git_ok(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn rev(root: &Path, spec: &str) -> Option<String> {
-    git_ok(root, &["rev-parse", "-q", "--verify", spec]).filter(|s| !s.is_empty())
+    git_ok(
+        root,
+        &["rev-parse", "-q", "--verify", "--end-of-options", spec],
+    )
+    .filter(|s| !s.is_empty())
+}
+
+fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
+    let spec = format!("{reference}^{{commit}}");
+    git(root, &["rev-parse", "--verify", "--end-of-options", &spec])
+        .with_context(|| format!("resolving release ref {reference}"))
 }
 
 fn show(root: &Path, rev: &str, name: &str) -> Result<String> {
     // `git show` through the helper trims; the rewrites need the exact text,
     // so restore the trailing newline every tracked file here ends with.
-    let text = git(root, &["show", &format!("{rev}:{name}")])?;
+    let spec = format!("{rev}:{name}");
+    let text = git(root, &["show", "--end-of-options", &spec])?;
     Ok(format!("{text}\n"))
-}
-
-/// The push for `refspecs`: dev `THEGN_*` overrides removed (relayed pre-push
-/// hooks must see the stable environment), an SSH keepalive for the long hook
-/// window, and no force path.
-fn push_call(
-    remote: &str,
-    refspecs: &[&str],
-    hooks_path: Option<&Path>,
-    env_names: impl IntoIterator<Item = String>,
-) -> Result<GitCall, TrainError> {
-    let hooks = hooks_path.map(|p| p.to_string_lossy().into_owned());
-    let mut call = GitCall::new(&train::push_args(remote, refspecs, hooks.as_deref())?);
-    call.remove_env = train::push_env_removals(env_names);
-    call.set_env.push((
-        "GIT_SSH_COMMAND".to_string(),
-        SSH_KEEPALIVE_COMMAND.to_string(),
-    ));
-    Ok(call)
-}
-
-fn push_with_retry(root: &Path, call: &GitCall) -> Result<()> {
-    train::retry(
-        &RetryPolicy::default(),
-        &mut |delay| {
-            tracing::warn!(target: "thegn::release", ?delay, "network failure during push; retrying");
-            std::thread::sleep(delay);
-        },
-        |_| call.run(root).map(|_| ()),
-    )
-    .map_err(|e| anyhow!(e))
 }
 
 fn valid_date(s: &str) -> bool {
@@ -243,7 +194,9 @@ fn now() -> String {
 /// The inputs the first three stages share.
 struct CutPlan {
     from: String,
+    base_sha: String,
     merges: Vec<String>,
+    merge_shas: Vec<String>,
     branch: String,
     old: Version,
     new: Version,
@@ -262,14 +215,21 @@ impl CutPlan {
         notes: Option<&Path>,
     ) -> Result<CutPlan> {
         let date = resolve_date(date)?;
-        let old = workspace_version(&show(root, from, "Cargo.toml")?)?;
+        let base_sha = resolve_commit(root, from)?;
+        let old = workspace_version(&show(root, &base_sha, "Cargo.toml")?)?;
         let new = old.next(kind)?;
+        let merge_shas = merges
+            .iter()
+            .map(|reference| resolve_commit(root, reference))
+            .collect::<Result<Vec<_>>>()?;
         let notes = notes
             .map(|p| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display())))
             .transpose()?;
         Ok(CutPlan {
             from: from.to_string(),
+            base_sha,
             merges,
+            merge_shas,
             branch: branch.unwrap_or_else(|| format!("tg/release-{new}")),
             old,
             new,
@@ -286,21 +246,112 @@ fn require_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn require_regular_release_file(root: &Path, name: &str) -> Result<()> {
+    let path = root.join(name);
+    let metadata = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("inspecting release file {name}"))?;
+    if !metadata.file_type().is_file() {
+        bail!("release file {name} must be a regular file, not a link or special file");
+    }
+    Ok(())
+}
+
+fn ensure_only_expected_changes(root: &Path, allowed: &[&str]) -> Result<()> {
+    for args in [
+        &["diff", "--name-only"][..],
+        &["diff", "--cached", "--name-only"][..],
+    ] {
+        for path in git(root, args)?.lines() {
+            if !allowed.contains(&path) {
+                bail!("release stage found an unrelated changed or staged file: {path}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cut: the integration branch from `--from` plus each merge line. Done when
 /// the branch already exists.
 fn stage_cut(root: &Path, plan: &CutPlan) -> Result<StageOutcome> {
-    if rev(root, &format!("refs/heads/{}", plan.branch)).is_some() {
-        return Ok(StageOutcome::Done);
+    stage_cut_with_resume(root, plan, false)
+}
+
+fn stage_cut_with_resume(root: &Path, plan: &CutPlan, is_resume: bool) -> Result<StageOutcome> {
+    if plan.merges.len() != plan.merge_shas.len() {
+        bail!("saved cut has a different number of merge refs and pinned commits");
     }
-    require_clean(root)?;
-    git(root, &["switch", "-c", &plan.branch, &plan.from])
-        .with_context(|| format!("creating {}", plan.branch))?;
-    for line in &plan.merges {
-        if let Err(e) = git(root, &["merge", "--no-ff", "--no-edit", line]) {
+    if plan.branch.starts_with('-') || plan.branch.contains('\n') {
+        bail!("invalid release branch name `{}`", plan.branch);
+    }
+    git(
+        root,
+        &["check-ref-format", &format!("refs/heads/{}", plan.branch)],
+    )
+    .with_context(|| format!("invalid release branch name `{}`", plan.branch))?;
+
+    let completed_merges =
+        if let Some(candidate) = rev(root, &format!("refs/heads/{}", plan.branch)) {
+            if !is_resume {
+                bail!("release branch {} already exists", plan.branch);
+            }
+            let rows = git(
+                root,
+                &[
+                    "rev-list",
+                    "--first-parent",
+                    "--merges",
+                    "--parents",
+                    &format!("{}..{candidate}", plan.base_sha),
+                ],
+            )?;
+            let rows: Vec<Vec<&str>> = rows
+                .lines()
+                .map(|line| line.split_whitespace().collect())
+                .collect();
+            let first_parent_count = git(
+                root,
+                &[
+                    "rev-list",
+                    "--first-parent",
+                    "--count",
+                    &format!("{}..{candidate}", plan.base_sha),
+                ],
+            )?
+            .parse::<usize>()?;
+            if rows.len() != first_parent_count || rows.len() > plan.merge_shas.len() {
+                bail!(
+                    "existing branch {} is not a complete prefix of this pinned cut",
+                    plan.branch
+                );
+            }
+            for (row, expected) in rows.iter().zip(&plan.merge_shas) {
+                if row.len() != 3 || row.get(2).copied() != Some(expected.as_str()) {
+                    bail!(
+                        "existing branch {} contains a different merge than the pinned cut",
+                        plan.branch
+                    );
+                }
+            }
+            require_clean(root)?;
+            checkout(root, &plan.branch)?;
+            rows.len()
+        } else {
+            require_clean(root)?;
+            git(root, &["switch", "-c", &plan.branch, &plan.base_sha])
+                .with_context(|| format!("creating {}", plan.branch))?;
+            0
+        };
+    for (line, merge_sha) in plan
+        .merges
+        .iter()
+        .zip(&plan.merge_shas)
+        .skip(completed_merges)
+    {
+        if let Err(e) = git(root, &["merge", "--no-ff", "--no-edit", "--", merge_sha]) {
             // Leave nothing half-cut: the next run starts the cut again.
             for undo in [
                 &["merge", "--abort"][..],
-                &["switch", "--detach", &plan.from],
+                &["switch", "--detach", &plan.base_sha],
                 &["branch", "-D", &plan.branch],
             ] {
                 if let Err(undo_error) = git(root, undo) {
@@ -337,20 +388,44 @@ fn stage_bump(root: &Path, plan: &CutPlan) -> Result<StageOutcome> {
             plan.old
         );
     }
-    checkout(root, &plan.branch)?;
+    let current = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if current != plan.branch {
+        require_clean(root)?;
+        checkout(root, &plan.branch)?;
+    }
+    for name in BUMP_FILES {
+        require_regular_release_file(root, name)?;
+    }
     let bump = BumpPlan {
         old: plan.old.clone(),
         new: plan.new.clone(),
         today: plan.date.clone(),
     };
-    let read =
-        |n: &str| std::fs::read_to_string(root.join(n)).with_context(|| format!("reading {n}"));
+    let originals = BUMP_FILES
+        .iter()
+        .map(|name| show(root, &plan.branch, name))
+        .collect::<Result<Vec<_>>>()?;
+    let read = |n: &str| {
+        let index = BUMP_FILES
+            .iter()
+            .position(|file| *file == n)
+            .ok_or_else(|| anyhow!("unexpected release file {n}"))?;
+        Ok::<String, anyhow::Error>(originals[index].clone())
+    };
     let outputs = [
         bump_cargo_toml(&read("Cargo.toml")?, &bump)?,
         bump_cargo_lock(&read("Cargo.lock")?, &bump)?,
         bump_readme(&read("README.md")?, &bump)?,
         bump_changelog(&read("CHANGELOG.md")?, &plan.old, &plan.new, &plan.date)?,
     ];
+    ensure_only_expected_changes(root, &BUMP_FILES)?;
+    for ((name, original), output) in BUMP_FILES.iter().zip(&originals).zip(&outputs) {
+        let current = std::fs::read_to_string(root.join(name))
+            .with_context(|| format!("reading release file {name}"))?;
+        if current != *original && current != *output {
+            bail!("{name} has edits that do not match this release plan; refusing to overwrite it");
+        }
+    }
     for (name, text) in BUMP_FILES.iter().zip(&outputs) {
         std::fs::write(root.join(name), text).with_context(|| format!("writing {name}"))?;
     }
@@ -373,18 +448,32 @@ fn stage_bump(root: &Path, plan: &CutPlan) -> Result<StageOutcome> {
 /// then require the section to have entries (the publisher's preflight).
 fn stage_changelog(root: &Path, plan: &CutPlan) -> Result<StageOutcome> {
     let version = plan.new.to_string();
-    let has_entries = section_has_entries(&show(root, &plan.branch, "CHANGELOG.md")?, &version)?;
-    if !has_entries {
+    let committed = show(root, &plan.branch, "CHANGELOG.md")?;
+    if !section_has_entries(&committed, &version)? {
         let Some(notes) = &plan.notes else {
             bail!(
                 "CHANGELOG.md has no entries under `## [{version}]`; add them or pass --notes FILE"
             );
         };
-        checkout(root, &plan.branch)?;
-        let text =
+        train::validate_release_notes(notes).map_err(|error| anyhow!(error))?;
+        let current_branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        if current_branch != plan.branch {
+            require_clean(root)?;
+            checkout(root, &plan.branch)?;
+        }
+        require_regular_release_file(root, "CHANGELOG.md")?;
+        ensure_only_expected_changes(root, &["CHANGELOG.md"])?;
+        let current =
             std::fs::read_to_string(root.join("CHANGELOG.md")).context("reading CHANGELOG.md")?;
-        let spliced = train::splice_notes(&text, &version, notes).map_err(|e| anyhow!(e))?;
-        std::fs::write(root.join("CHANGELOG.md"), spliced).context("writing CHANGELOG.md")?;
+        let spliced = train::splice_notes(&committed, &version, notes).map_err(|e| anyhow!(e))?;
+        if current != committed && current != spliced {
+            bail!(
+                "CHANGELOG.md has edits that do not match this release plan; refusing to overwrite it"
+            );
+        }
+        if current != spliced {
+            std::fs::write(root.join("CHANGELOG.md"), &spliced).context("writing CHANGELOG.md")?;
+        }
         git(root, &["add", "--", "CHANGELOG.md"])?;
         git(
             root,
@@ -452,7 +541,7 @@ pub fn cut(args: CutArgs) -> Result<()> {
             &head[..head.len().min(12)]
         );
         outln!(
-            "nothing was tagged or pushed; next: thegn release train --resume or gate the branch"
+            "standalone release cut has no resumable train state; the candidate is ready for a later gate/land slice"
         );
     }
     Ok(())
@@ -462,6 +551,20 @@ fn release_root() -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("reading the current directory")?;
     thegn_core::util::git_out_path(&cwd, &["rev-parse", "--show-toplevel"])
         .map_err(|e| anyhow!("not inside a git worktree: {e}"))
+}
+
+fn repository_identity(root: &Path) -> Result<String> {
+    let common = git(root, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(common);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    Ok(std::fs::canonicalize(&path)
+        .with_context(|| format!("resolving repository identity at {}", path.display()))?
+        .to_string_lossy()
+        .into_owned())
 }
 
 // ---- state file -------------------------------------------------------------
@@ -474,21 +577,72 @@ fn state_path(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{tag}.json"))
 }
 
+fn validate_tag_filename(tag: &str) -> Result<()> {
+    if tag.is_empty()
+        || tag == "."
+        || tag == ".."
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        bail!("invalid release tag filename `{tag}`");
+    }
+    Ok(())
+}
+
 fn save_state(dir: &Path, state: &TrainState) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    validate_tag_filename(&state.tag)?;
+    thegn_core::fsperm::ensure_private_dir(dir)
+        .with_context(|| format!("securing {}", dir.display()))?;
     let bytes = serde_json::to_vec_pretty(state)?;
     let path = state_path(dir, &state.tag);
     thegn_core::fsperm::write_owner_only_atomic(&path, &bytes)
         .with_context(|| format!("writing {}", path.display()))
 }
 
+fn acquire_writer_guard(dir: &Path, tag: &str) -> Result<std::fs::File> {
+    validate_tag_filename(tag)?;
+    thegn_core::fsperm::ensure_private_dir(dir)
+        .with_context(|| format!("securing {}", dir.display()))?;
+    let path = dir.join(format!(".{tag}.lock"));
+    let file = match thegn_core::fsperm::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match thegn_core::fsperm::create_owner_only_exclusive(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    thegn_core::fsperm::open_regular_file_nofollow(&path)?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    file.lock()
+        .with_context(|| format!("locking release train {tag}"))?;
+    Ok(file)
+}
+
 fn load_state(dir: &Path, tag: Option<&str>) -> Result<TrainState> {
-    let path = match tag {
-        Some(t) => state_path(dir, t),
+    let filename = match tag {
+        Some(t) => {
+            validate_tag_filename(t)?;
+            format!("{t}.json")
+        }
         None => newest_state(dir)?,
     };
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let rooted = thegn_core::fsperm::open_private_dir(dir)
+        .with_context(|| format!("opening release state directory {}", dir.display()))?;
+    let bytes = rooted
+        .read_regular(&filename, 1024 * 1024)
+        .with_context(|| format!("reading {filename} under {}", dir.display()))?
+        .ok_or_else(|| {
+            anyhow::Error::new(super::NotFound(format!(
+                "release train not found: {filename}"
+            )))
+        })?;
+    let path = dir.join(&filename);
+    let text = String::from_utf8(bytes).with_context(|| format!("decoding {}", path.display()))?;
     let state: TrainState =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     if state.schema != train::STATE_SCHEMA {
@@ -499,19 +653,46 @@ fn load_state(dir: &Path, tag: Option<&str>) -> Result<TrainState> {
             train::STATE_SCHEMA
         );
     }
+    if state.tag != filename.strip_suffix(".json").unwrap_or_default() {
+        bail!(
+            "{} contains a different release tag than its filename",
+            path.display()
+        );
+    }
     Ok(state)
 }
 
-fn newest_state(dir: &Path) -> Result<PathBuf> {
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("no release train recorded under {}", dir.display()))?;
+fn newest_state(dir: &Path) -> Result<String> {
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::new(super::NotFound(format!(
+                "no release train recorded under {}",
+                dir.display()
+            )))
+        } else {
+            anyhow::Error::new(error).context(format!("reading {}", dir.display()))
+        }
+    })?;
     entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter(|e| {
+            let path = e.path();
+            path.extension().is_some_and(|x| x == "json")
+                && e.file_type().is_ok_and(|kind| kind.is_file())
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| validate_tag_filename(stem).is_ok())
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.file_name())))
         .max()
-        .map(|(_, p)| p)
-        .ok_or_else(|| anyhow!("no release train recorded under {}", dir.display()))
+        .and_then(|(_, name)| name.to_str().map(str::to_string))
+        .ok_or_else(|| {
+            anyhow::Error::new(super::NotFound(format!(
+                "no release train recorded under {}",
+                dir.display()
+            )))
+        })
 }
 
 // ---- the train runner ----------------------------------------------------------
@@ -519,11 +700,7 @@ fn newest_state(dir: &Path) -> Result<PathBuf> {
 struct HostRunner {
     root: PathBuf,
     plan: Option<CutPlan>,
-    tag_pattern: String,
-    gate_passed: Option<String>,
-    gate_host: Option<String>,
-    hooks_path: Option<PathBuf>,
-    state_dir: PathBuf,
+    is_resume: bool,
 }
 
 impl HostRunner {
@@ -536,184 +713,6 @@ impl HostRunner {
     fn branch_tree(&self, branch: &str) -> Result<String> {
         git(&self.root, &["rev-parse", &format!("{branch}^{{tree}}")])
     }
-
-    fn target_sha(&self, state: &TrainState) -> Result<String> {
-        rev(&self.root, &format!("refs/heads/{}", state.target))
-            .ok_or_else(|| anyhow!("no local branch {}", state.target))
-    }
-
-    fn remote_ref(&self, state: &TrainState, refname: &str) -> Result<Option<String>> {
-        let out = train::retry(
-            &RetryPolicy::default(),
-            &mut std::thread::sleep,
-            |_| GitCall::new(&["ls-remote", &state.remote, refname]).run(&self.root),
-        )
-        .map_err(|e| anyhow!(e))?;
-        Ok(out
-            .lines()
-            .find(|l| l.ends_with(refname))
-            .and_then(|l| l.split_whitespace().next())
-            .map(str::to_string))
-    }
-
-    fn gate(&mut self, state: &mut TrainState) -> Result<StageOutcome> {
-        let tree = self.branch_tree(&state.branch)?;
-        let branch = git(&self.root, &["rev-parse", &state.branch])?;
-        if let Some(g) = &state.gate
-            && g.passed
-            && g.tree == tree
-            && g.branch == branch
-        {
-            return Ok(StageOutcome::Done);
-        }
-        let Some(passed) = self.gate_passed.take() else {
-            let host = self.gate_host.as_deref().unwrap_or("<build host>");
-            bail!(
-                "gate: run the gate on {host} against tree {tree} (branch {}), then record it with \
-                 `thegn release train --resume {} --gate-passed {tree}`; land never gates locally",
-                state.branch,
-                state.tag
-            );
-        };
-        if passed != tree {
-            return Err(TrainError::TreeMismatch {
-                gated: passed,
-                branch: tree,
-            }
-            .into());
-        }
-        state.gate = Some(GateResult {
-            tree: tree.clone(),
-            main: self.target_sha(state)?,
-            branch: branch.clone(),
-            passed: true,
-            source: "operator".to_string(),
-        });
-        state.tree = Some(tree);
-        state.branch_sha = Some(branch);
-        Ok(StageOutcome::Done)
-    }
-
-    fn land(&self, state: &mut TrainState) -> Result<StageOutcome> {
-        let branch_now = git(&self.root, &["rev-parse", &state.branch])?;
-        let branch_tree = self.branch_tree(&state.branch)?;
-        let main_now = self.target_sha(state)?;
-        let main_is_ancestor = git_ok(
-            &self.root,
-            &["merge-base", "--is-ancestor", &main_now, &branch_now],
-        )
-        .is_some();
-        let facts = LandFacts {
-            branch_tree: &branch_tree,
-            branch_now: &branch_now,
-            main_now: &main_now,
-            main_is_ancestor,
-        };
-        match train::check_land(state.gate.as_ref(), facts)? {
-            LandAction::AlreadyLanded => {}
-            LandAction::FastForward { from, to } => {
-                let target = format!("refs/heads/{}", state.target);
-                git(
-                    &self.root,
-                    &[
-                        "update-ref",
-                        "-m",
-                        &format!("release train: land {}", state.tag),
-                        &target,
-                        &to,
-                        &from,
-                    ],
-                )
-                .context("compare-and-swap of the target branch failed; re-run to re-check")?;
-                for r in
-                    thegn_core::util::resync_branch_checkouts(&self.root, &state.target, &from, &to)
-                {
-                    tracing::info!(target: "thegn::release", ?r, "target checkout resync");
-                }
-            }
-        }
-        Ok(StageOutcome::Done)
-    }
-
-    fn push(&self, state: &mut TrainState) -> Result<StageOutcome> {
-        let local = self.target_sha(state)?;
-        let target = format!("refs/heads/{}", state.target);
-        if self.remote_ref(state, &target)?.as_deref() == Some(local.as_str()) {
-            return Ok(StageOutcome::Done);
-        }
-        let spec = format!("{target}:{target}");
-        let call = push_call(
-            &state.remote,
-            &[&spec],
-            self.hooks_path.as_deref(),
-            std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
-        )?;
-        push_with_retry(&self.root, &call)?;
-        Ok(StageOutcome::Done)
-    }
-
-    fn tag(&self, state: &mut TrainState) -> Result<StageOutcome> {
-        train::check_tag_allowed(&state.tag, &self.tag_pattern)?;
-        let wanted = self.target_sha(state)?;
-        if state.branch_sha.as_deref().is_some_and(|b| b != wanted) {
-            bail!(
-                "{} is at {wanted}, not the landed release commit; refusing to tag",
-                state.target
-            );
-        }
-        let refname = format!("refs/tags/{}", state.tag);
-        let local = rev(&self.root, &format!("{refname}^{{commit}}"));
-        if train::tag_action(&state.tag, local.as_deref(), &wanted)? == TagAction::Create {
-            git(
-                &self.root,
-                &[
-                    "tag",
-                    "-a",
-                    &state.tag,
-                    "-m",
-                    &format!("thegn {}", state.tag),
-                    &wanted,
-                ],
-            )?;
-        }
-        let peeled = format!("{refname}^{{}}");
-        let remote = match self.remote_ref(state, &peeled)? {
-            Some(sha) => Some(sha),
-            None => self.remote_ref(state, &refname)?,
-        };
-        if train::tag_action(&state.tag, remote.as_deref(), &wanted)? == TagAction::Create {
-            let spec = format!("{refname}:{refname}");
-            let call = push_call(
-                &state.remote,
-                &[&spec],
-                self.hooks_path.as_deref(),
-                std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
-            )?;
-            push_with_retry(&self.root, &call)?;
-        }
-        Ok(StageOutcome::Done)
-    }
-
-    fn notes(&self, state: &mut TrainState) -> Result<StageOutcome> {
-        let changelog = show(&self.root, &state.tag, "CHANGELOG.md")?;
-        let last = last_published(&self.root, &changelog, &state.version);
-        let body = train::merge_notes(&changelog, last.as_deref());
-        std::fs::create_dir_all(&self.state_dir)?;
-        let path = self.state_dir.join(format!("{}.notes.md", state.tag));
-        thegn_core::fsperm::write_owner_only_atomic(&path, body.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(StageOutcome::Done)
-    }
-}
-
-/// The newest changelog version below `version` that has a local tag.
-fn last_published(root: &Path, changelog: &str, version: &str) -> Option<String> {
-    changelog
-        .lines()
-        .filter_map(|l| l.strip_prefix("## [")?.split(']').next())
-        .filter(|v| *v != "Unreleased" && *v != version)
-        .find(|v| rev(root, &format!("refs/tags/v{v}")).is_some())
-        .map(str::to_string)
 }
 
 impl StageRunner for HostRunner {
@@ -722,7 +721,7 @@ impl StageRunner for HostRunner {
     fn run(&mut self, stage: Stage, state: &mut TrainState) -> Result<StageOutcome> {
         tracing::info!(target: "thegn::release", %stage, tag = %state.tag, "release train stage");
         let outcome = match stage {
-            Stage::Cut => stage_cut(&self.root, self.plan()?),
+            Stage::Cut => stage_cut_with_resume(&self.root, self.plan()?, self.is_resume),
             Stage::Bump => stage_bump(&self.root, self.plan()?),
             Stage::Changelog => {
                 let outcome = stage_changelog(&self.root, self.plan()?)?;
@@ -730,39 +729,70 @@ impl StageRunner for HostRunner {
                 state.branch_sha = Some(git(&self.root, &["rev-parse", &state.branch])?);
                 Ok(outcome)
             }
-            Stage::Gate => self.gate(state),
-            Stage::Land => self.land(state),
-            Stage::Push => self.push(state),
-            Stage::Tag => self.tag(state),
-            Stage::Notes => self.notes(state),
-            s if s.needs_publish() && !state.publish => Ok(StageOutcome::Skipped),
-            Stage::Tap if !state.tap => Ok(StageOutcome::Skipped),
-            s => bail!(
-                "stage {s} is not automated yet; finish it by hand (see RELEASING.md), \
-                 then resume without --publish/--tap"
+            Stage::Gate => bail!(
+                "stage gate is not available in this slice; candidate {} is recorded at {}; \
+                 target {} and remote {} were left untouched",
+                state.tag,
+                state.branch,
+                state.target,
+                state.remote
             ),
+            s => bail!("stage {s} is not available in this slice"),
         }?;
         if stage == Stage::Cut {
-            state.main_at_cut = Some(git(&self.root, &["rev-parse", &self.plan()?.from])?);
+            state.main_at_cut = Some(self.plan()?.base_sha.clone());
         }
         Ok(outcome)
     }
 }
 
 /// `thegn release train`.
-pub fn train(args: TrainArgs) -> Result<()> {
-    run_train(&release_root()?, &default_state_dir(), args)
+pub fn train(args: TrainArgs, config: &thegn_core::config::ReleaseConfig) -> Result<()> {
+    run_train_with_config(&release_root()?, &default_state_dir(), args, config)
 }
 
 fn run_train(root: &Path, state_dir: &Path, args: TrainArgs) -> Result<()> {
+    run_train_with_config(
+        root,
+        state_dir,
+        args,
+        &thegn_core::config::ReleaseConfig::default(),
+    )
+}
+
+fn run_train_with_config(
+    root: &Path,
+    state_dir: &Path,
+    args: TrainArgs,
+    config: &thegn_core::config::ReleaseConfig,
+) -> Result<()> {
     let tag_pattern = args
         .tag_pattern
         .clone()
-        .unwrap_or_else(|| DEFAULT_TAG_PATTERN.to_string());
+        .unwrap_or_else(|| config.tag_pattern.clone());
+    let mut _writer_guard = None;
+    let is_resume = args.resume.is_some();
     let (mut state, plan) = match (&args.resume, args.bump) {
         (Some(tag), _) => {
-            let mut state = load_state(state_dir, tag.as_deref())?;
-            state.publish |= args.publish;
+            let selected = match tag.as_deref() {
+                Some(selected) => selected.to_string(),
+                None => newest_state(state_dir)?
+                    .strip_suffix(".json")
+                    .ok_or_else(|| anyhow!("invalid release state filename"))?
+                    .to_string(),
+            };
+            if !args.dry_run {
+                _writer_guard = Some(acquire_writer_guard(state_dir, &selected)?);
+            }
+            let mut state = load_state(state_dir, Some(&selected))?;
+            let identity = repository_identity(root)?;
+            if state.repository.as_deref() != Some(identity.as_str()) {
+                bail!(
+                    "release train {} belongs to a different Git repository",
+                    state.tag
+                );
+            }
+            state.publish |= args.publish || config.publish;
             state.tap |= args.tap;
             (state, None)
         }
@@ -778,12 +808,21 @@ fn run_train(root: &Path, state_dir: &Path, args: TrainArgs) -> Result<()> {
             )?;
             let tag = format!("v{}", plan.new);
             train::check_tag_allowed(&tag, &tag_pattern)?;
+            if !args.dry_run {
+                _writer_guard = Some(acquire_writer_guard(state_dir, &tag)?);
+            }
             if state_path(state_dir, &tag).exists() {
                 bail!("a train for {tag} is already recorded; use --resume {tag}");
             }
             let mut state = TrainState::new(&tag, &plan.new.to_string(), &plan.branch, &plan.from);
             state.merges = plan.merges.clone();
-            state.publish = args.publish;
+            state.merge_shas = plan.merge_shas.clone();
+            state.base_sha = Some(plan.base_sha.clone());
+            state.old_version = Some(plan.old.to_string());
+            state.cut_date = Some(plan.date.clone());
+            state.notes = plan.notes.clone();
+            state.repository = Some(repository_identity(root)?);
+            state.publish = args.publish || config.publish;
             state.tap = args.tap;
             (state, Some(plan))
         }
@@ -792,27 +831,35 @@ fn run_train(root: &Path, state_dir: &Path, args: TrainArgs) -> Result<()> {
     train::check_tag_allowed(&state.tag, &tag_pattern)?;
     // A resumed train rebuilds the cut inputs when its first stages are still
     // open, from what the state file recorded.
-    let plan = match plan {
-        Some(p) => Some(p),
-        None if !state.is_complete(Stage::Changelog) => {
-            let new = Version::parse(&state.version)?;
-            let old = workspace_version(&show(root, &state.from, "Cargo.toml")?)?;
-            Some(CutPlan {
-                from: state.from.clone(),
-                merges: state.merges.clone(),
-                branch: state.branch.clone(),
-                old,
-                new,
-                date: resolve_date(args.date.clone())?,
-                notes: args
-                    .notes
-                    .as_deref()
-                    .map(std::fs::read_to_string)
-                    .transpose()?,
-            })
-        }
-        None => None,
-    };
+    let plan =
+        match plan {
+            Some(p) => Some(p),
+            None if !state.is_complete(Stage::Changelog) => {
+                let new = Version::parse(&state.version)?;
+                let old =
+                    Version::parse(state.old_version.as_deref().ok_or_else(|| {
+                        anyhow!("saved release train has no pinned old version")
+                    })?)?;
+                Some(CutPlan {
+                    from: state.from.clone(),
+                    base_sha: state
+                        .base_sha
+                        .clone()
+                        .ok_or_else(|| anyhow!("saved release train has no pinned base commit"))?,
+                    merges: state.merges.clone(),
+                    merge_shas: state.merge_shas.clone(),
+                    branch: state.branch.clone(),
+                    old,
+                    new,
+                    date: state
+                        .cut_date
+                        .clone()
+                        .ok_or_else(|| anyhow!("saved release train has no pinned cut date"))?,
+                    notes: state.notes.clone(),
+                })
+            }
+            None => None,
+        };
     if args.dry_run {
         outln!("release train (dry run): {}", state.tag);
         for s in Stage::ALL {
@@ -832,11 +879,7 @@ fn run_train(root: &Path, state_dir: &Path, args: TrainArgs) -> Result<()> {
     let mut runner = HostRunner {
         root: root.to_path_buf(),
         plan,
-        tag_pattern,
-        gate_passed: args.gate_passed,
-        gate_host: args.gate,
-        hooks_path: args.push_hooks_path,
-        state_dir: state_dir.to_path_buf(),
+        is_resume,
     };
     let result = train::drive(
         &mut state,
@@ -864,7 +907,11 @@ fn run_train(root: &Path, state_dir: &Path, args: TrainArgs) -> Result<()> {
 /// `thegn release status`.
 pub fn status(args: StatusArgs) -> Result<()> {
     let state = load_state(&default_state_dir(), args.tag.as_deref())?;
-    outln!("{}", render_status(&state, args.json));
+    if args.json {
+        super::emit_json(&state.status_json())?;
+    } else {
+        outln!("{}", state.status_text().trim_end());
+    }
     Ok(())
 }
 

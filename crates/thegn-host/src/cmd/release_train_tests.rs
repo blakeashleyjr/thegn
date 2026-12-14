@@ -110,10 +110,7 @@ impl Fixture {
             merges: Vec::new(),
             notes: None,
             date: Some("2026-12-13".into()),
-            gate: Some("build-host-1".into()),
-            gate_passed: None,
             tag_pattern: None,
-            push_hooks_path: None,
             publish: false,
             tap: false,
             dry_run: false,
@@ -165,6 +162,16 @@ fn cut_builds_the_integration_branch_merges_lines_bumps_and_commits() {
     );
     let toml = show(&f.root, branch, "Cargo.toml").unwrap();
     assert!(toml.contains(&format!("version = \"{NEW}\"")));
+    assert!(
+        show(&f.root, branch, "Cargo.lock")
+            .unwrap()
+            .contains(&format!("version = \"{NEW}\""))
+    );
+    assert!(
+        show(&f.root, branch, "README.md")
+            .unwrap()
+            .contains(&format!("`{NEW}`"))
+    );
     let changelog = show(&f.root, branch, "CHANGELOG.md").unwrap();
     assert!(changelog.contains(&format!(
         "## [{NEW}] — 2026-12-13\n\n### Added\n\n- the release train"
@@ -173,10 +180,135 @@ fn cut_builds_the_integration_branch_merges_lines_bumps_and_commits() {
 
     // Every stage is idempotent: a second pass changes nothing.
     let head = g(&f.root, &["rev-parse", branch]);
-    stage_cut(&f.root, &plan).unwrap();
     stage_bump(&f.root, &plan).unwrap();
     stage_changelog(&f.root, &plan).unwrap();
     assert_eq!(g(&f.root, &["rev-parse", branch]), head);
+}
+
+#[test]
+fn cut_resume_recovers_a_branch_created_before_any_merge() {
+    let f = Fixture::new();
+    let plan = f.plan(Vec::new(), None);
+    g(
+        &f.root,
+        &["switch", "-q", "-c", &plan.branch, &plan.base_sha],
+    );
+    assert!(
+        stage_cut(&f.root, &plan).is_err(),
+        "new trains refuse pre-existing branches"
+    );
+    stage_cut_with_resume(&f.root, &plan, true).unwrap();
+    assert_eq!(g(&f.root, &["rev-parse", &plan.branch]), plan.base_sha);
+}
+
+#[test]
+fn cut_resume_finishes_only_the_unrecorded_named_merges() {
+    let f = Fixture::new();
+    g(&f.root, &["switch", "-q", "-c", "tg/polish-a"]);
+    write(&f.root, "polish-a.txt", "a\n");
+    g(&f.root, &["add", "polish-a.txt"]);
+    g(&f.root, &["commit", "-q", "-m", "polish a"]);
+    g(&f.root, &["switch", "-q", "main"]);
+    g(&f.root, &["switch", "-q", "-c", "tg/polish-b"]);
+    write(&f.root, "polish-b.txt", "b\n");
+    g(&f.root, &["add", "polish-b.txt"]);
+    g(&f.root, &["commit", "-q", "-m", "polish b"]);
+    g(&f.root, &["switch", "-q", "main"]);
+
+    let plan = f.plan(vec!["tg/polish-a".into(), "tg/polish-b".into()], None);
+    g(
+        &f.root,
+        &["switch", "-q", "-c", &plan.branch, &plan.base_sha],
+    );
+    g(
+        &f.root,
+        &["merge", "--no-ff", "--no-edit", "--", &plan.merge_shas[0]],
+    );
+    let first_merge = g(&f.root, &["rev-parse", &plan.branch]);
+
+    stage_cut_with_resume(&f.root, &plan, true).unwrap();
+    assert_ne!(g(&f.root, &["rev-parse", &plan.branch]), first_merge);
+    assert!(f.root.join("polish-a.txt").exists());
+    assert!(f.root.join("polish-b.txt").exists());
+    let rows = g(
+        &f.root,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--merges",
+            "--parents",
+            &format!("{}..{}", plan.base_sha, plan.branch),
+        ],
+    );
+    let second_parents: Vec<&str> = rows
+        .lines()
+        .map(|row| row.split_whitespace().nth(2).unwrap())
+        .collect();
+    assert_eq!(
+        second_parents
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        plan.merge_shas
+    );
+}
+
+#[test]
+fn bump_recovers_its_own_partial_file_update() {
+    let f = Fixture::new();
+    let plan = f.plan(Vec::new(), None);
+    stage_cut(&f.root, &plan).unwrap();
+    let original = show(&f.root, &plan.branch, "Cargo.toml").unwrap();
+    let bump = BumpPlan {
+        old: plan.old.clone(),
+        new: plan.new.clone(),
+        today: plan.date.clone(),
+    };
+    let partial = bump_cargo_toml(&original, &bump).unwrap();
+    write(&f.root, "Cargo.toml", &partial);
+
+    stage_bump(&f.root, &plan).unwrap();
+    assert!(g(&f.root, &["status", "--porcelain"]).is_empty());
+    for name in BUMP_FILES {
+        assert!(
+            show(&f.root, &plan.branch, name)
+                .unwrap()
+                .contains(&plan.new.to_string())
+        );
+    }
+}
+
+#[test]
+fn bump_refuses_unrelated_staged_files() {
+    let f = Fixture::new();
+    let plan = f.plan(Vec::new(), None);
+    stage_cut(&f.root, &plan).unwrap();
+    write(&f.root, "unrelated.txt", "keep staged\n");
+    g(&f.root, &["add", "unrelated.txt"]);
+
+    let error = stage_bump(&f.root, &plan).unwrap_err();
+    assert!(error.to_string().contains("unrelated"), "{error:#}");
+    assert_eq!(
+        g(&f.root, &["diff", "--cached", "--name-only"]),
+        "unrelated.txt"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bump_refuses_linked_release_files() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let plan = f.plan(Vec::new(), None);
+    stage_cut(&f.root, &plan).unwrap();
+    let target = f.root.parent().unwrap().join("outside-readme.md");
+    std::fs::write(&target, "outside\n").unwrap();
+    std::fs::remove_file(f.root.join("README.md")).unwrap();
+    symlink(&target, f.root.join("README.md")).unwrap();
+
+    assert!(stage_bump(&f.root, &plan).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside\n");
 }
 
 #[test]
@@ -243,149 +375,133 @@ fn changelog_stage_splices_notes_into_an_empty_section() {
     );
 }
 
+#[test]
+fn prose_only_notes_leave_changelog_stage_pending() {
+    let f = Fixture::new();
+    write(
+        &f.root,
+        "CHANGELOG.md",
+        &format!("# Changelog\n\n## [Unreleased]\n\n## [{OLD}] — 2026-12-01\n\n- older\n"),
+    );
+    g(&f.root, &["add", "CHANGELOG.md"]);
+    g(&f.root, &["commit", "-q", "-m", "empty unreleased"]);
+    let notes = f.root.parent().unwrap().join("invalid-notes.md");
+    std::fs::write(&notes, "Only prose, with no categorized entry.\n").unwrap();
+    let error = f
+        .train(TrainArgs {
+            notes: Some(notes),
+            ..f.train_args()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("supported category"),
+        "{error:#}"
+    );
+    let state = f.state();
+    assert_eq!(state.last_stage(), Some(Stage::Bump));
+    let changelog = show(&f.root, &state.branch, "CHANGELOG.md").unwrap();
+    assert!(!section_has_entries(&changelog, &state.version).unwrap());
+}
+
 // ---- the train (slice 2) ----------------------------------------------------------
 
 #[test]
-fn train_stops_at_the_gate_then_lands_pushes_and_tags_on_resume() {
+fn train_stops_at_gate_with_candidate_recorded_and_target_untouched() {
     let f = Fixture::new();
+    let before_local = g(&f.root, &["rev-parse", "refs/heads/main"]);
+    let before_remote = g(&f.remote, &["rev-parse", "refs/heads/main"]);
     let err = f.train(f.train_args()).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("stopped at stage gate"), "{msg}");
-    assert!(msg.contains("build-host-1"), "{msg}");
+    assert!(
+        msg.contains("candidate") && msg.contains("untouched"),
+        "{msg}"
+    );
     let s = f.state();
     assert_eq!(s.last_stage(), Some(Stage::Changelog));
-    let tree = s.tree.clone().unwrap();
-
-    // The status view names the stage and the next action.
-    let text = render_status(&s, false);
-    assert!(
-        text.contains("stage: changelog") && text.contains("--gate-passed"),
-        "{text}"
-    );
-    let json: serde_json::Value = serde_json::from_str(&render_status(&s, true)).unwrap();
-    assert_eq!(json["next"], "gate");
-
-    // A main that has not moved and a gate on the exact tree lands.
-    f.train(TrainArgs {
-        gate_passed: Some(tree.clone()),
-        ..f.resume_args()
-    })
-    .unwrap();
-    let s = f.state();
-    assert_eq!(s.next_stage(), None);
-    let branch_sha = s.branch_sha.clone().unwrap();
-    assert_eq!(g(&f.root, &["rev-parse", "refs/heads/main"]), branch_sha);
+    assert!(s.tree.is_some());
+    assert!(s.branch_sha.is_some());
+    assert_ne!(g(&f.root, &["rev-parse", &s.branch]), before_local);
+    assert_eq!(g(&f.root, &["rev-parse", "refs/heads/main"]), before_local);
     assert_eq!(
         g(&f.remote, &["rev-parse", "refs/heads/main"]),
-        branch_sha,
-        "push stage"
+        before_remote
     );
-    assert_eq!(
-        g(
-            &f.remote,
-            &["rev-parse", &format!("refs/tags/{TAG}^{{commit}}")]
-        ),
-        branch_sha,
-        "tag stage"
-    );
-    for skipped in [
-        Stage::BuildAdmission,
-        Stage::Publish,
-        Stage::Verify,
-        Stage::Tap,
-    ] {
-        let rec = s.completed.iter().find(|r| r.stage == skipped).unwrap();
-        assert_eq!(rec.outcome, StageOutcome::Skipped, "{skipped}");
-    }
-    let notes = std::fs::read_to_string(f.state.join(format!("{TAG}.notes.md"))).unwrap();
-    assert_eq!(notes, "### Added\n\n- the release train\n");
-
-    // Resuming a finished train is a no-op.
-    f.train(f.resume_args()).unwrap();
+    assert!(git_ok(&f.root, &["rev-parse", &format!("refs/tags/{TAG}")]).is_none());
+    assert!(!f.state.join(format!("{TAG}.notes.md")).exists());
+    let json: serde_json::Value = serde_json::from_str(&render_status(&s, true)).unwrap();
+    assert_eq!(json["next"], "gate");
 }
 
 #[test]
-fn gate_result_for_another_tree_refuses() {
+fn resume_uses_pinned_source_date_and_notes_after_inputs_disappear() {
     let f = Fixture::new();
-    assert!(f.train(f.train_args()).is_err());
-    let err = f
-        .train(TrainArgs {
-            gate_passed: Some("0".repeat(40)),
-            ..f.resume_args()
-        })
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("stamp mismatch"), "{err:#}");
-    assert!(f.state().gate.is_none());
-}
-
-/// Regression: land never gates locally and refuses on a stamp mismatch.
-#[test]
-fn land_refuses_when_main_moved_or_the_branch_changed_after_the_gate() {
-    let f = Fixture::new();
-    assert!(f.train(f.train_args()).is_err());
-    let tree = f.state().tree.unwrap();
-    // Record the gate, but fail the land by moving main first.
-    let mut s = f.state();
-    let branch = s.branch.clone();
-    let main = g(&f.root, &["rev-parse", "main"]);
-    s.gate = Some(GateResult {
-        tree: tree.clone(),
-        main,
-        branch: g(&f.root, &["rev-parse", &branch]),
-        passed: true,
-        source: "operator".into(),
-    });
-    s.record(Stage::Gate, StageOutcome::Done, "t");
-    save_state(&f.state, &s).unwrap();
+    write(
+        &f.root,
+        "CHANGELOG.md",
+        &format!("# Changelog\n\n## [Unreleased]\n\n## [{OLD}] — 2026-12-01\n\n- older\n"),
+    );
+    g(&f.root, &["add", "CHANGELOG.md"]);
+    g(&f.root, &["commit", "-q", "-m", "empty unreleased"]);
+    let notes = f.root.parent().unwrap().join("saved-notes.md");
+    std::fs::write(&notes, "### Added\n\n- saved note\n").unwrap();
+    let plan = CutPlan::compute(
+        &f.root,
+        BumpKind::Alpha,
+        "main",
+        Vec::new(),
+        None,
+        Some("2026-12-13".into()),
+        Some(&notes),
+    )
+    .unwrap();
+    let tag = format!("v{}", plan.new);
+    let mut state = TrainState::new(&tag, &plan.new.to_string(), &plan.branch, &plan.from);
+    state.merges = plan.merges.clone();
+    state.merge_shas = plan.merge_shas.clone();
+    state.base_sha = Some(plan.base_sha.clone());
+    state.old_version = Some(plan.old.to_string());
+    state.cut_date = Some(plan.date.clone());
+    state.notes = plan.notes.clone();
+    state.repository = Some(repository_identity(&f.root).unwrap());
+    save_state(&f.state, &state).unwrap();
 
     g(&f.root, &["switch", "-q", "main"]);
-    write(&f.root, "late.txt", "late\n");
-    g(&f.root, &["add", "late.txt"]);
-    g(&f.root, &["commit", "-qm", "late landing"]);
-    let moved = g(&f.root, &["rev-parse", "main"]);
-    let err = f.train(f.resume_args()).unwrap_err();
-    assert!(
-        format!("{err:#}").contains("target branch moved"),
-        "{err:#}"
-    );
-    assert_eq!(g(&f.root, &["rev-parse", "main"]), moved, "main untouched");
+    write(&f.root, "after-cut.txt", "source moved\n");
+    g(&f.root, &["add", "after-cut.txt"]);
+    g(&f.root, &["commit", "-q", "-m", "move source ref"]);
+    std::fs::remove_file(&notes).unwrap();
 
-    // Changing the branch after the gate is a tree mismatch.
-    g(&f.root, &["reset", "-q", "--hard", "HEAD~1"]);
-    g(&f.root, &["switch", "-q", &branch]);
-    write(&f.root, "extra.txt", "extra\n");
-    g(&f.root, &["add", "extra.txt"]);
-    g(&f.root, &["commit", "-qm", "after the gate"]);
-    let err = f.train(f.resume_args()).unwrap_err();
-    assert!(format!("{err:#}").contains("stamp mismatch"), "{err:#}");
+    let error = f
+        .train(TrainArgs {
+            bump: None,
+            resume: Some(Some(tag.clone())),
+            ..f.train_args()
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("stopped at stage gate"));
+    let resumed = load_state(&f.state, Some(&tag)).unwrap();
+    assert_eq!(resumed.main_at_cut.as_deref(), Some(plan.base_sha.as_str()));
+    assert!(
+        show(&f.root, &resumed.branch, "CHANGELOG.md")
+            .unwrap()
+            .contains("- saved note")
+    );
 }
 
 #[test]
-fn tag_stage_refuses_an_existing_tag_at_another_sha() {
-    let f = Fixture::new();
-    // Someone already pushed the tag at the old commit.
-    g(&f.root, &["tag", "-a", TAG, "-m", "squatter", "main"]);
-    g(
-        &f.root,
-        &["push", "-q", "origin", &format!("refs/tags/{TAG}")],
-    );
-    let squatter = g(&f.remote, &["rev-parse", &format!("refs/tags/{TAG}")]);
-
-    assert!(f.train(f.train_args()).is_err());
-    let tree = f.state().tree.unwrap();
-    let err = f
-        .train(TrainArgs {
-            gate_passed: Some(tree),
-            ..f.resume_args()
-        })
-        .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("never moves or deletes a tag"), "{msg}");
-    assert!(msg.contains("stopped at stage tag"), "{msg}");
+fn resume_refuses_a_different_repository_before_git_mutation() {
+    let original = Fixture::new();
+    assert!(original.train(original.train_args()).is_err());
+    let other = Fixture::new();
+    let main_before = g(&other.root, &["rev-parse", "refs/heads/main"]);
+    let error = run_train(&other.root, &original.state, original.resume_args()).unwrap_err();
+    assert!(format!("{error:#}").contains("different Git repository"));
     assert_eq!(
-        g(&f.remote, &["rev-parse", &format!("refs/tags/{TAG}")]),
-        squatter
+        g(&other.root, &["rev-parse", "refs/heads/main"]),
+        main_before
     );
+    assert!(rev(&other.root, &format!("refs/heads/tg/release-{NEW}")).is_none());
 }
 
 #[test]
@@ -407,139 +523,6 @@ fn non_alpha_trains_are_refused_unless_the_pattern_allows_them() {
 }
 
 #[test]
-fn publish_stages_stop_until_automated() {
-    let f = Fixture::new();
-    assert!(
-        f.train(TrainArgs {
-            publish: true,
-            ..f.train_args()
-        })
-        .is_err()
-    );
-    let tree = f.state().tree.unwrap();
-    let err = f
-        .train(TrainArgs {
-            gate_passed: Some(tree),
-            ..f.resume_args()
-        })
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("build-admission is not automated"),
-        "{err:#}"
-    );
-    assert_eq!(f.state().next_stage(), Some(Stage::BuildAdmission));
-}
-
-// ---- push environment and argv ----------------------------------------------------
-
-/// Regression for the `push-clean.sh` incident: a dev `THEGN_CONFIG_DIR`
-/// leaked into the relayed pre-push hook.
-#[test]
-fn push_removes_dev_thegn_variables_and_sets_the_keepalive() {
-    let call = push_call(
-        "origin",
-        &["refs/heads/main:refs/heads/main"],
-        Some(Path::new("/srv/publish/hooks")),
-        ["THEGN_CONFIG_DIR", "THEGN_STATE_DIR", "PATH", "HOME"].map(String::from),
-    )
-    .unwrap();
-    let cmd = call.command(Path::new("/repo"));
-    let envs: Vec<(String, Option<String>)> = cmd
-        .get_envs()
-        .map(|(k, v)| {
-            (
-                k.to_string_lossy().into_owned(),
-                v.map(|v| v.to_string_lossy().into_owned()),
-            )
-        })
-        .collect();
-    for name in ["THEGN_CONFIG_DIR", "THEGN_STATE_DIR"] {
-        assert!(
-            envs.iter().any(|(k, v)| k == name && v.is_none()),
-            "{name} must be removed: {envs:?}"
-        );
-    }
-    assert!(!envs.iter().any(|(k, _)| k == "PATH" || k == "HOME"));
-    assert!(envs.contains(&("GIT_SSH_COMMAND".into(), Some(SSH_KEEPALIVE_COMMAND.into()))));
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test runs one prepared git push against a temp bare remote"
-)]
-fn run_status(mut cmd: Command) -> bool {
-    cmd.status().unwrap().success()
-}
-
-/// The pre-push hook really runs without the dev variables.
-#[test]
-fn pre_push_hook_sees_no_thegn_variable() {
-    let f = Fixture::new();
-    let hooks = f.root.parent().unwrap().join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    let dump = f.root.parent().unwrap().join("hook-env.txt");
-    let hook = hooks.join("pre-push");
-    std::fs::write(&hook, format!("#!/bin/sh\nenv > '{}'\n", dump.display())).unwrap();
-    thegn_core::fsperm::make_owner_executable(&hook).unwrap();
-    write(&f.root, "x.txt", "x\n");
-    g(&f.root, &["add", "x.txt"]);
-    g(&f.root, &["commit", "-qm", "x"]);
-    let call = push_call(
-        "origin",
-        &["refs/heads/main:refs/heads/main"],
-        Some(&hooks),
-        ["THEGN_CONFIG_DIR".to_string()],
-    )
-    .unwrap();
-    // An inherited dev override is in the environment before the scrub.
-    let mut cmd = thegn_core::util::git_cmd(&f.root);
-    cmd.env("THEGN_CONFIG_DIR", "/leak");
-    call.apply(&mut cmd);
-    let status = run_status(cmd);
-    assert!(status, "push failed");
-    let env = std::fs::read_to_string(&dump).unwrap();
-    assert!(
-        !env.lines().any(|l| l.starts_with("THEGN_")),
-        "hook saw a THEGN_ variable:\n{env}"
-    );
-    assert!(env.contains("ServerAliveInterval=30"), "{env}");
-}
-
-/// Argv snapshot: credentials never travel on the command line.
-#[test]
-fn push_argv_carries_no_token() {
-    let call = push_call(
-        "origin",
-        &["refs/tags/v0.1.0-alpha.157:refs/tags/v0.1.0-alpha.157"],
-        None,
-        ["GH_TOKEN".to_string()],
-    )
-    .unwrap();
-    let cmd = call.command(Path::new("/repo"));
-    let argv: Vec<String> = cmd
-        .get_args()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        argv,
-        [
-            "-C",
-            "/repo",
-            "-c",
-            "core.fsmonitor=false",
-            "push",
-            "--porcelain",
-            "origin",
-            "refs/tags/v0.1.0-alpha.157:refs/tags/v0.1.0-alpha.157"
-        ]
-    );
-    assert!(!argv.iter().any(|a| {
-        let l = a.to_ascii_lowercase();
-        l.contains("token") || l.contains("force") || l.starts_with("http")
-    }));
-}
-
-#[test]
 fn state_file_is_written_atomically_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = TrainState::new(TAG, NEW, "tg/release", "main");
@@ -553,4 +536,39 @@ fn state_file_is_written_atomically_and_round_trips() {
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
         .collect();
     assert!(leftovers.is_empty());
+}
+
+#[test]
+fn state_lookup_rejects_path_components_in_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(load_state(dir.path(), Some("../outside")).is_err());
+    assert!(load_state(dir.path(), Some("subdir/tag")).is_err());
+}
+
+#[test]
+fn writer_guard_serializes_same_tag_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = acquire_writer_guard(dir.path(), TAG).unwrap();
+    let contender =
+        thegn_core::fsperm::open_regular_file_nofollow(&dir.path().join(format!(".{TAG}.lock")))
+            .unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(held);
+    assert!(contender.try_lock().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn state_lookup_rejects_symlinked_tag_files() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim.json");
+    std::fs::write(&victim, b"{}").unwrap();
+    symlink(&victim, dir.path().join(format!("{TAG}.json"))).unwrap();
+    assert!(load_state(dir.path(), Some(TAG)).is_err());
+    assert!(load_state(dir.path(), None).is_err());
 }

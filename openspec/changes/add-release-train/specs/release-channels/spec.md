@@ -1,48 +1,69 @@
 ## ADDED Requirements
 
-### Requirement: The release train runs as resumable recorded stages
+### Requirement: S1 records a release candidate and stops before gate
 
-`thegn release train` SHALL run the stages cut, bump, changelog, gate, land,
-push, tag, build-admission, notes, publish, verify and tap in that order. It
-SHALL record each finished stage in a per-release state file written
-atomically, and `--resume [TAG]` SHALL continue at the first unfinished
-stage. Each stage SHALL check the repository before acting so finished work is
-not redone. `thegn release status [TAG] [--json]` SHALL print the last
-finished stage and the next action; the JSON form SHALL keep a stable key set.
+S1 SHALL run cut, bump and changelog as recorded stages, then stop visibly at
+the first unavailable stage, gate. It SHALL leave the target branch and remote
+untouched. `--dry-run` SHALL not write repository or release-state files.
 
-#### Scenario: Killed between two stages
+#### Scenario: Candidate reaches the S1 boundary
 
-- **WHEN** the train stops after any stage and is run again with `--resume`
-- **THEN** it continues at the first unfinished stage and no finished stage
-  runs again
+- **WHEN** a train has completed its local cut, bump and changelog stages
+- **THEN** the candidate commit and Git tree are recorded, gate is the next
+action, and the target branch and remote refs are unchanged
 
-### Requirement: The release train lands only a gated tree
+### Requirement: Resume uses the saved release plan
 
-The land stage SHALL fast-forward the target branch by compare-and-swap only
-when a passing gate result is recorded for exactly the release branch's
-current tree, and neither the target branch nor the release branch moved
-since the gate. It SHALL NOT run the gate locally.
+Before Git writes, the train SHALL save the base commit and each merge commit
+resolved from the supplied refs. The state SHALL also preserve the original
+version, date, notes and repository identity. Resume SHALL continue only in
+the recorded repository and SHALL use the saved inputs even if source refs or
+notes files have since changed. An existing candidate branch SHALL be treated
+as resumable only when its first-parent merge progress matches the pinned plan.
 
-#### Scenario: Stamp mismatch
+#### Scenario: Resume after inputs change
 
-- **WHEN** the release branch's tree differs from the gated tree, or the
-  target branch moved after the gate
-- **THEN** the land stage refuses and leaves the target branch unchanged
+- **WHEN** the source ref moves or the original notes file is removed after a
+  train has been saved
+- **THEN** resume uses the recorded commits, date and notes
 
-### Requirement: The release train never moves tags or force-pushes
+#### Scenario: Unrelated or interrupted branch
 
-The push and tag stages SHALL have no force path. A tag that already exists
-at a different commit SHALL refuse the tag stage. Tags that do not match the
-release tag pattern (alpha tags by default) SHALL be refused. Pushes SHALL run
-with every `THEGN_*` variable removed from the environment and SHALL retry
-only network-class failures, with bounded attempts and total wait.
+- **WHEN** an existing branch does not match a prefix of the pinned cut
+- **THEN** the train refuses to treat it as a completed cut
 
-#### Scenario: Existing tag at another commit
+### Requirement: Release file updates are isolated and validated
 
-- **WHEN** `v<version>` already exists on the remote at another commit
-- **THEN** the tag stage refuses and the remote tag is unchanged
+The bump and changelog stages SHALL require regular release files, avoid
+including unrelated staged changes, and recover only release-file edits that
+match the saved plan. Notes SHALL contain a supported category and at least
+one non-empty bullet. The completed changelog stage SHALL contain a release
+entry.
 
-#### Scenario: Dev override in the environment
+#### Scenario: Invalid notes
 
-- **WHEN** the caller's environment carries `THEGN_CONFIG_DIR`
-- **THEN** the pre-push hook runs without any `THEGN_*` variable
+- **WHEN** supplied notes contain only prose or a supplied release heading
+- **THEN** the changelog is not written or committed and the changelog stage
+  remains pending
+
+### Requirement: Per-tag progress is private and serialized
+
+The train SHALL atomically persist state under the instance state directory.
+Readers SHALL select a single tag filename, read bounded regular files without
+following links, and verify the state tag matches the filename. Writers for
+the same tag SHALL be serialized through Git mutation and persistence.
+
+### Requirement: CLI status reports a stable state projection
+
+`thegn release status [TAG] [--json]` SHALL print the last finished stage and
+the next action; omitting TAG selects the newest saved train. The JSON form
+SHALL keep a stable key set. The shared read-only `release.status` control and
+MCP capability is deferred to a later slice.
+
+### Requirement: Release configuration is opt-in for publication
+
+The `[release]` table SHALL provide `repo`, `workflow`, `tap_repo`, `gate`,
+`gate_command`, `push_hooks_path`, `tag_pattern`, `admission_environment`, and
+`publish`. Missing values SHALL use documented defaults and `publish` SHALL
+be false by default. `THEGN_RELEASE_PUBLISH` SHALL override the publish
+setting.

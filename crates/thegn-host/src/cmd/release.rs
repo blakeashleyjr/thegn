@@ -74,10 +74,10 @@ pub enum Action {
     Status(super::release_train::StatusArgs),
 }
 
-pub fn run(action: Action) -> Result<()> {
+pub fn run(cfg: &thegn_core::config::Config, action: Action) -> Result<()> {
     match action {
         Action::Cut(args) => super::release_train::cut(args),
-        Action::Train(args) => super::release_train::train(args),
+        Action::Train(args) => super::release_train::train(args, &cfg.release),
         Action::Status(args) => super::release_train::status(args),
         Action::Prepare {
             bump,

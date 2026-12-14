@@ -1,4 +1,4 @@
-# Release train: one resumable command from cut to tagged release
+# Release train: resumable cut to candidate, then release stages
 
 Linear: THE-2968
 
@@ -15,28 +15,21 @@ one product command with recorded, idempotent stages.
 - `thegn release cut`: integration branch from `--from` plus `--merge` lines,
   the `release prepare` rewrites, optional `--notes` splice, one
   `chore(release)` commit.
-- `thegn release train --bump … | --resume [TAG]`: stages cut, bump,
-  changelog, gate, land, push, tag, build-admission, notes, publish, verify,
-  tap, recorded atomically per release under the state directory. Each stage
-  re-reads git before acting.
-- Land is a compare-and-swap fast-forward that refuses unless the recorded
-  gate passed on the branch's current tree and neither the target nor the
-  branch moved since the gate.
-- Push removes every `THEGN_*` variable, sets an SSH keepalive, takes an
-  optional `core.hooksPath`, has no force path, and retries only
-  network-class failures with capped backoff.
-- Tags are annotated, alpha-only unless `--tag-pattern` allows more, and an
-  existing tag at another commit refuses.
-- `thegn release status [TAG] [--json]` prints the stage and next action.
-- Pure checks for the Homebrew formula (version and darwin archive names) and
-  the release-notes merge live in `thegn-core::release_train`.
+- S1 delivers `thegn release train --bump … | --resume [TAG]` through the
+  cut, bump and changelog candidate. It records pinned cut inputs and progress
+  atomically per release, then stops at gate with the candidate, target and
+  remote state visible. Resume reopens the saved plan rather than recomputing
+  its date, source version or notes from live inputs.
+- `thegn release status [TAG] [--json]` reports the same stable stage and next
+  action projection from the saved state. The control and MCP `release.status`
+  read capability remains a later slice.
+- The `[release]` settings provide release automation defaults; publication
+  remains off by default.
 
 ## Non-goals (this change)
 
-- The gate stage running the gate itself: it records an operator gate result
-  bound to the tree until the remote job runner (THE-2966) can run a command
-  against an exact tree.
-- Automating build admission, publish, verify and the tap write: with
-  `--publish`/`--tap` the train stops at those stages.
-- A `[release]` config table, the `release.status` control capability and its
-  MCP tool.
+- Gate, land, push, tag, notes publication, retries, build admission, publish,
+  verify and tap implementation. S1 stops before any of these stages can
+  mutate local target refs or a remote.
+- The `release.status` control capability and MCP tool; only the CLI status
+  surface is delivered in S1.

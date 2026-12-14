@@ -1971,6 +1971,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_LOG_LEVEL", "debug"),
         ("THEGN_LOG_FILE", "true"),
         ("THEGN_UPDATE_CHECK", "false"),
+        ("THEGN_RELEASE_PUBLISH", "true"),
         ("THEGN_LOG_DIR", "/logs"),
         ("THEGN_LOG_ROTATION_SIZE_MB", "8"),
         ("THEGN_LOG_MAX_FILES", "4"),
