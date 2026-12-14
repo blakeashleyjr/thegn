@@ -232,6 +232,7 @@ pub(crate) fn spawn_scan(
     waker: Option<TerminalWaker>,
 ) {
     let fp = disk_fingerprint(&cfg, &policy);
+    let gate_revision = super::DISK_GATE.revision();
     // Watcher signals measure the active worktree; startup/switch kicks cover
     // cold rows, and the ten-minute pump is the quiet backoff.
     let trigger = if super::DISK_GATE.take_kick() {
@@ -257,7 +258,8 @@ pub(crate) fn spawn_scan(
         let arm = |next: Option<i64>, ttl: u64| {
             if trigger != RoundTrigger::Kick {
                 let fallback = now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX));
-                super::DISK_GATE.arm(next.or(Some(fallback)), fp);
+                super::DISK_GATE
+                    .arm(next.or(Some(fallback)), fp, gate_revision);
             }
         };
 
@@ -289,7 +291,10 @@ pub(crate) fn spawn_scan(
 
         let stamps = db.all_worktree_disk_stamps().unwrap_or_default();
         let active = super::active_key(active.as_deref());
-        let targets = super::targets(&db, &stamps, active.as_deref());
+        let Ok(targets) = super::targets(&db, &stamps, active.as_deref()) else {
+            tracing::warn!(target: LOG, scan = "disk", "worktree registry read failed; skipping round");
+            return;
+        };
         // TWO budgets, because this lane has two costs. `max_scan_per_round`
         // bounds the `du` below — the expensive thing. The examine cap bounds
         // how many rows the round may *look at*, which after the lazy gate is
@@ -485,7 +490,10 @@ fn sweep_orphans(db: &Db) -> usize {
     let Ok(cached) = db.all_worktree_disk() else {
         return 0;
     };
-    let live = super::live_paths(db);
+    let Ok(live) = super::live_paths(db) else {
+        return 0;
+    };
+    prune_memos(&live);
     let gone = scan_sched::orphans(
         cached.keys().map(String::as_str),
         live.iter().map(String::as_str),
@@ -494,6 +502,42 @@ fn sweep_orphans(db: &Db) -> usize {
         let _ = db.delete_worktree_disk(path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     gone.len()
+}
+
+fn retain_live_memos(
+    live: &[String],
+    last_walk: &mut std::collections::HashMap<std::path::PathBuf, i64>,
+    generation: &mut GenerationMemo,
+    active_generation: &mut std::collections::HashMap<String, i64>,
+) {
+    let live_set: std::collections::HashSet<&str> = live.iter().map(String::as_str).collect();
+    last_walk.retain(|path, _| path.to_str().is_some_and(|path| live_set.contains(path)));
+    active_generation.retain(|path, _| live_set.contains(path.as_str()));
+    generation.retain(|profile, _| {
+        live.iter()
+            .any(|path| profile.starts_with(std::path::Path::new(path).join("target")))
+    });
+}
+
+fn prune_memos(live: &[String]) {
+    let mut last_walk = LAST_WALK
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut generation = GENERATION_MEMO
+        .get_or_init(|| Mutex::new(GenerationMemo::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut active_generation = ACTIVE_GENERATION_AT
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_live_memos(
+        live,
+        &mut last_walk,
+        &mut generation,
+        &mut active_generation,
+    );
 }
 
 /// Idle / low-disk `target/` reclaim, run at the tail of a size-scan round.
@@ -1413,6 +1457,47 @@ fn branch_of(db: &Db, path: &str) -> String {
 mod generation_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn disk_memos_drop_removed_worktree_paths() {
+        let live = vec!["/wt/live".to_string()];
+        let mut last_walk: std::collections::HashMap<std::path::PathBuf, i64> = [
+            (std::path::PathBuf::from("/wt/live"), 10),
+            (std::path::PathBuf::from("/wt/gone"), 20),
+        ]
+        .into_iter()
+        .collect();
+        let mut generation: GenerationMemo = [
+            (
+                std::path::PathBuf::from("/wt/live/target/debug"),
+                (1, 2, None),
+            ),
+            (
+                std::path::PathBuf::from("/wt/gone/target/debug"),
+                (1, 2, None),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut active_generation: std::collections::HashMap<String, i64> =
+            [("/wt/live".to_string(), 10), ("/wt/gone".to_string(), 20)]
+                .into_iter()
+                .collect();
+
+        retain_live_memos(
+            &live,
+            &mut last_walk,
+            &mut generation,
+            &mut active_generation,
+        );
+
+        assert_eq!(last_walk.len(), 1);
+        assert!(last_walk.contains_key(std::path::Path::new("/wt/live")));
+        assert_eq!(generation.len(), 1);
+        assert!(generation.contains_key(std::path::Path::new("/wt/live/target/debug")));
+        assert_eq!(active_generation.len(), 1);
+        assert!(active_generation.contains_key("/wt/live"));
+    }
 
     #[test]
     fn disk_walk_is_idle_until_change_or_ten_minute_backoff() {

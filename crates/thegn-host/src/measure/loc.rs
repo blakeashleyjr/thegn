@@ -9,7 +9,7 @@
 //! module is the disk scan's twin: same planner, same lane, same guards.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use termwiz::terminal::TerminalWaker;
@@ -21,6 +21,34 @@ use thegn_core::store::CacheStore;
 use super::LOG;
 
 static INFLIGHT: AtomicBool = AtomicBool::new(false);
+static WATCH_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn select_trigger(watch: bool, gate: &super::DueGate, pending: &AtomicBool) -> RoundTrigger {
+    let was_pending = pending.swap(false, Ordering::AcqRel);
+    if watch || was_pending {
+        RoundTrigger::Watch
+    } else if gate.take_kick() {
+        RoundTrigger::Kick
+    } else {
+        RoundTrigger::Pump
+    }
+}
+
+fn restore_refused_trigger(
+    trigger: RoundTrigger,
+    admission: crate::sched::Admission,
+    gate: &super::DueGate,
+    pending: &AtomicBool,
+) {
+    if admission == crate::sched::Admission::Admitted {
+        return;
+    }
+    if trigger == RoundTrigger::Kick {
+        gate.kick();
+    } else if trigger == RoundTrigger::Watch {
+        pending.store(true, Ordering::Release);
+    }
+}
 
 /// Background per-worktree LOC count. Initial kicks examine every path once;
 /// later counts are driven by the active filesystem watcher or a new path.
@@ -47,16 +75,11 @@ pub(crate) fn spawn_scan_with_generation(
 ) {
     let now = thegn_core::util::now();
     let fp = loc_fingerprint(&cfg);
+    let gate_revision = super::LOC_GATE.revision();
     // A pump coalesced with a watch event is a Watch round; the gate stays
     // open, so the next pump still sweeps. Kick versus Pump is told apart by
     // the gate's kick latch, never by a new `RefreshKind` variant.
-    let trigger = if watch {
-        RoundTrigger::Watch
-    } else if super::LOC_GATE.take_kick() {
-        RoundTrigger::Kick
-    } else {
-        RoundTrigger::Pump
-    };
+    let trigger = select_trigger(watch, &super::LOC_GATE, &WATCH_PENDING);
     if !super::LOC_GATE.admit(now, fp, trigger) {
         return;
     }
@@ -71,7 +94,7 @@ pub(crate) fn spawn_scan_with_generation(
         }
     }
 
-    crate::sched::report_replaceable(super::LOC_LANE.submit(Box::new(move || {
+    let admission = super::LOC_LANE.submit(Box::new(move || {
         let Some(_round) = super::begin(&INFLIGHT, "loc") else {
             return;
         };
@@ -92,7 +115,10 @@ pub(crate) fn spawn_scan_with_generation(
         let stamps = db.all_loc_cache_stamps().unwrap_or_default();
         let active = super::active_key(active.as_deref());
         let now = thegn_core::util::now();
-        let mut targets = super::targets(&db, &stamps, active.as_deref());
+        let Ok(mut targets) = super::targets(&db, &stamps, active.as_deref()) else {
+            tracing::warn!(target: LOG, scan = "loc", "worktree registry read failed; skipping round");
+            return;
+        };
         // A background row examined and found unchanged was not re-counted,
         // so its DB stamp is old; the process memo says when it was last
         // looked at. On a lifecycle kick the active row is reconsidered, while
@@ -212,7 +238,7 @@ pub(crate) fn spawn_scan_with_generation(
             // An empty registry still re-checks once a window, so a worktree
             // registered by another process is noticed without a kick.
             let fallback = now.saturating_add(i64::try_from(shape.ttl_secs).unwrap_or(i64::MAX));
-            super::LOC_GATE.arm(next.or(Some(fallback)), fp);
+            super::LOC_GATE.arm(next.or(Some(fallback)), fp, gate_revision);
         }
 
         if counted > 0
@@ -220,7 +246,9 @@ pub(crate) fn spawn_scan_with_generation(
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
-    })));
+    }));
+    restore_refused_trigger(trigger, admission, &super::LOC_GATE, &WATCH_PENDING);
+    crate::sched::report_replaceable(admission);
 }
 
 /// Last time the ACTIVE worktree was counted, for the watch pre-gate.
@@ -374,7 +402,9 @@ fn sweep_orphans(db: &Db) -> usize {
     let Ok(cached) = db.all_loc_cache_stamps() else {
         return 0;
     };
-    let live = super::live_paths(db);
+    let Ok(live) = super::live_paths(db) else {
+        return 0;
+    };
     let gone = scan_sched::orphans(
         cached.keys().map(String::as_str),
         live.iter().map(String::as_str),
@@ -394,6 +424,29 @@ mod tests {
     use thegn_core::store::CacheStore;
 
     const NOW: i64 = 1_000_000;
+
+    #[test]
+    fn a_refused_watch_round_keeps_its_change_trigger() {
+        let gate = super::super::DueGate::new();
+        let pending = AtomicBool::new(false);
+        let trigger = select_trigger(true, &gate, &pending);
+        restore_refused_trigger(trigger, crate::sched::Admission::Saturated, &gate, &pending);
+
+        assert_eq!(select_trigger(false, &gate, &pending), RoundTrigger::Watch);
+        assert_eq!(select_trigger(false, &gate, &pending), RoundTrigger::Pump);
+    }
+
+    #[test]
+    fn a_refused_kick_round_restores_the_kick_latch() {
+        let gate = super::super::DueGate::new();
+        let pending = AtomicBool::new(false);
+        gate.kick();
+        let trigger = select_trigger(false, &gate, &pending);
+        assert_eq!(trigger, RoundTrigger::Kick);
+        restore_refused_trigger(trigger, crate::sched::Admission::Saturated, &gate, &pending);
+
+        assert_eq!(select_trigger(false, &gate, &pending), RoundTrigger::Kick);
+    }
 
     fn targets() -> Vec<ScanTarget> {
         vec![
