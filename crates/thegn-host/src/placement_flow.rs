@@ -858,13 +858,12 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
         // An unresolvable pin is a misconfiguration: say so instead of
         // reporting `pinned` with an empty host.
         let Some(binding) = cfg.resolve_host_binding(&environment.name, e) else {
-            anyhow::bail!(
-                "[env.{}] is pinned to host = {:?}, which resolves to no host \
-                 (no usable [host.{}] and no inline placement to fall back to)",
-                environment.name,
-                e.host.trim(),
-                e.host.trim()
-            );
+            let environment = terminal_safe_identifier(&environment.name);
+            let host = terminal_safe_identifier(e.host.trim());
+            return Err(crate::public_refusal(format!(
+                "[env.{environment}] is pinned to host = {host}, but the pin has no host binding \
+                 (no usable host entry and no inline placement to fall back to)"
+            )));
         };
         let chosen = binding.id.to_string();
         return Ok(Some(PlanOutput {
@@ -923,6 +922,27 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
             })
             .collect(),
     }))
+}
+
+/// Keep configured identifiers readable in a terminal refusal without
+/// allowing control characters or escape sequences into the message.
+fn terminal_safe_identifier(value: &str) -> String {
+    let safe = value
+        .chars()
+        .take(64)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if safe.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        safe
+    }
 }
 
 /// The paid-lane budget verdict for this worktree's zone.
@@ -1577,7 +1597,7 @@ mod tests {
         };
 
         let error = match plan(&cfg, &wt) {
-            Err(error) => format!("{error:#}"),
+            Err(error) => crate::user_error_message(&error),
             Ok(out) => panic!(
                 "an unresolvable pin must not plan as pinned: {:?}",
                 out.map(|o| (o.decision, o.chosen))
@@ -1585,6 +1605,13 @@ mod tests {
         };
         assert!(error.contains("pinned"), "{error}");
         assert!(error.contains("nowhere"), "{error}");
+        assert!(error.contains("no host binding"), "{error}");
+    }
+
+    #[test]
+    fn terminal_safe_identifier_replaces_control_and_escape_characters() {
+        let identifier = terminal_safe_identifier("env\u{1b}[31mname");
+        assert_eq!(identifier, "env__31mname");
     }
 
     #[test]

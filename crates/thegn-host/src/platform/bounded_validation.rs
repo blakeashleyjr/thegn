@@ -36,6 +36,9 @@ pub(crate) struct ValidationRun {
     /// retained tail, the text starts with an `[earlier output truncated]`
     /// line so the report never reads as the command's whole output.
     pub(crate) text: String,
+    /// Whether either stream was trimmed, retained separately because report
+    /// digests select only a subset of the captured lines.
+    pub(crate) truncated: bool,
 }
 
 /// Run `cmd` in its own process group to a bounded, fully reaped end.
@@ -45,7 +48,8 @@ pub(crate) fn run(cmd: &mut Command, timeout_secs: u64, cancel: &AtomicBool) -> 
     use crate::agent_run::bounded;
     let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
     let mut text = String::new();
-    if run.stdout.truncated || run.stderr.truncated {
+    let truncated = run.stdout.truncated || run.stderr.truncated;
+    if truncated {
         text.push_str("[earlier output truncated]\n");
     }
     text.push_str(&String::from_utf8_lossy(&run.stdout.bytes));
@@ -53,6 +57,7 @@ pub(crate) fn run(cmd: &mut Command, timeout_secs: u64, cancel: &AtomicBool) -> 
     ValidationRun {
         end: end_of(&run.outcome),
         text,
+        truncated,
     }
 }
 
@@ -62,6 +67,7 @@ pub(crate) fn run(_cmd: &mut Command, _timeout_secs: u64, _cancel: &AtomicBool) 
     ValidationRun {
         end: ValidationEnd::Failed("unsupported on this platform".to_owned()),
         text: String::new(),
+        truncated: false,
     }
 }
 
