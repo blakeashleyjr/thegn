@@ -479,6 +479,7 @@ mod strip_tests {
     fn annotation_between_words_preserves_a_separator() {
         assert_eq!(en("hello [Music]world"), "hello world");
         assert_eq!(en("hello[Music]world"), "hello world");
+        assert_eq!(en("ok(laughter)fine"), "ok fine");
     }
 
     #[test]

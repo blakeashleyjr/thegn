@@ -329,6 +329,19 @@ fn cache_key_is_stable_and_case_insensitive() {
 }
 
 #[test]
+fn cache_key_trims_whitespace_exposed_by_dropped_control_chars() {
+    // A control character at the edge must not shield the whitespace beside
+    // it from the trim: the key has to match the clean spelling's row.
+    let clean = cache_key("wttr_in", "Berlin", Units::Metric);
+    assert_eq!(cache_key("wttr_in", " \u{7} Berlin", Units::Metric), clean);
+    assert_eq!(cache_key("wttr_in", "Berlin \u{1b} ", Units::Metric), clean);
+    assert_eq!(
+        cache_key("wttr_in", "\u{7} \u{7}", Units::Metric),
+        "wttr_in||metric"
+    );
+}
+
+#[test]
 fn formatters_read_naturally() {
     assert_eq!(fmt_temp(18.0, Units::Metric), "18\u{00b0}C");
     assert_eq!(fmt_temp(17.6, Units::Metric), "18\u{00b0}C");

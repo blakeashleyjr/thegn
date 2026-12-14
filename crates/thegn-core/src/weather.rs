@@ -349,14 +349,11 @@ pub fn resolve_units(pref: Option<Units>, locale: Option<&str>) -> Units {
 /// `"Berlin"` and `" berlin "` share a row.
 ///
 /// Control characters are dropped: this is a DB key, and a stray newline in a
-/// hand-edited `[weather] location` must not split it.
+/// hand-edited `[weather] location` must not split it. They are dropped before
+/// trimming, so whitespace they would otherwise shield is trimmed too.
 pub fn cache_key(provider: &str, location: &str, units: Units) -> String {
-    let loc: String = location
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let loc: String = location.chars().filter(|c| !c.is_control()).collect();
+    let loc = loc.trim().to_lowercase();
     format!("{provider}|{loc}|{}", units.as_str())
 }
 
