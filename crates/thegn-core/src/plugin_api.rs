@@ -1123,18 +1123,28 @@ impl IoRequest {
     }
 }
 
-fn host_from_url(url: &str) -> &str {
+/// Derive the `network:` capability target from a URL: the authority's host,
+/// without scheme, userinfo, port, path, query or fragment, lowercased so it
+/// compares against a declared `network:<host>` case-insensitively. IPv6
+/// literals keep their brackets (`[::1]`) and are never split on their colons.
+fn host_from_url(url: &str) -> String {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    after_scheme
+    let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
-        .unwrap_or(after_scheme)
-        .split('@')
-        .next_back()
-        .unwrap_or(after_scheme)
-        .split(':')
-        .next()
-        .unwrap_or(after_scheme)
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = match host_port.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((literal, _port)) => &host_port[..literal.len() + 2],
+            None => host_port,
+        },
+        None => host_port.split(':').next().unwrap_or(host_port),
+    };
+    host.to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1339,6 +1349,40 @@ impl PluginRuntime {
         self.audit(plugin, cap, "rowfield.update")
     }
 
+    /// The capability a statusbar-style `update` / `invalidate` is audited
+    /// against. App and row-field surfaces have their own authorization paths
+    /// and never render from the View cache, so they are rejected before
+    /// checking grants for the fallback `surface:unknown` capability.
+    fn view_surface_capability(&self, surface: &SurfaceId) -> Capability {
+        self.surface_caps
+            .get(surface)
+            .filter(|c| !matches!(c.as_str(), "surface:app" | "surface:rowfield"))
+            .cloned()
+            .unwrap_or_else(|| Capability::new("surface", "unknown"))
+    }
+
+    fn deny_view_operation(&mut self, plugin: PluginId, operation: &str) -> PluginApiError {
+        let capability = Capability::new("surface", "unknown");
+        self.push_audit(
+            plugin,
+            capability.clone(),
+            operation,
+            AuditDecision::Denied,
+            None,
+        );
+        PluginApiError::CapabilityDenied {
+            capability,
+            operation: operation.to_string(),
+        }
+    }
+
+    fn is_app_or_row_field_surface(&self, surface: &SurfaceId) -> bool {
+        matches!(
+            self.surface_caps.get(surface).map(Capability::as_str),
+            Some("surface:app" | "surface:rowfield")
+        )
+    }
+
     pub fn update(
         &mut self,
         plugin: PluginId,
@@ -1353,11 +1397,10 @@ impl PluginRuntime {
                 MAX_PLUGIN_IDENTIFIER_BYTES,
             ));
         }
-        let cap = self
-            .surface_caps
-            .get(&surface)
-            .cloned()
-            .unwrap_or_else(|| Capability::new("surface", "unknown"));
+        if self.is_app_or_row_field_surface(&surface) {
+            return Err(self.deny_view_operation(plugin, "update"));
+        }
+        let cap = self.view_surface_capability(&surface);
         self.audit(plugin, cap, "update")?;
         let (rows, spans, text_bytes) = view_footprint(&view);
         if rows > MAX_VIEW_ROWS {
@@ -1410,11 +1453,10 @@ impl PluginRuntime {
         plugin: PluginId,
         surface: SurfaceId,
     ) -> Result<(), PluginApiError> {
-        let cap = self
-            .surface_caps
-            .get(&surface)
-            .cloned()
-            .unwrap_or_else(|| Capability::new("surface", "unknown"));
+        if self.is_app_or_row_field_surface(&surface) {
+            return Err(self.deny_view_operation(plugin, "invalidate"));
+        }
+        let cap = self.view_surface_capability(&surface);
         self.audit(plugin, cap, "invalidate")?;
         self.views.invalidate(&surface);
         Ok(())
@@ -2723,8 +2765,36 @@ pub enum Frame {
 
 impl Frame {
     /// Decode one NDJSON line.
+    ///
+    /// A response must carry exactly one of `result` / `error` (a present
+    /// `"result": null` counts as a result; `"error": null` is rejected).
+    /// Unknown members are ignored by this helper; the host's wire decoder is
+    /// stricter. Duplicate known members are rejected by Serde.
     pub fn parse_line(line: &str) -> Result<Frame, serde_json::Error> {
-        serde_json::from_str(line)
+        use serde::de::Error as _;
+        let mut deserializer = serde_json::Deserializer::from_str(line);
+        let frame = Frame::deserialize(&mut deserializer)?;
+        deserializer.end()?;
+        let value: serde_json::Value = serde_json::from_str(line)?;
+        if let Frame::Response(mut response) = frame {
+            let has_result = value.get("result").is_some();
+            let has_error = value.get("error").is_some();
+            if has_result == has_error {
+                return Err(serde_json::Error::custom(
+                    "response must carry exactly one of `result` or `error`",
+                ));
+            }
+            if has_result && response.result.is_none() {
+                response.result = Some(serde_json::Value::Null);
+            }
+            if has_error && response.error.is_none() {
+                return Err(serde_json::Error::custom(
+                    "response `error` must not be null",
+                ));
+            }
+            return Ok(Frame::Response(response));
+        }
+        Ok(frame)
     }
 }
 
@@ -2966,6 +3036,26 @@ mod wire_tests {
     }
 
     #[test]
+    fn response_line_requires_exactly_one_of_result_or_error() {
+        for line in [
+            r#"{"id":1}"#,
+            r#"{"id":1,"result":1,"error":{"code":"unsupported","message":"x"}}"#,
+            r#"{"id":1,"result":null,"error":{"code":"unsupported","message":"x"}}"#,
+            r#"{"id":1,"error":null}"#,
+            r#"{"id":1,"id":2,"result":true}"#,
+            r#"{"id":2,"result":1,"result":true}"#,
+        ] {
+            assert!(Frame::parse_line(line).is_err(), "{line} must be rejected");
+        }
+        let null_result = Frame::parse_line(r#"{"id":2,"result":null}"#).unwrap();
+        assert!(matches!(
+            null_result,
+            Frame::Response(ref r)
+                if r.id == 2 && r.result == Some(serde_json::Value::Null) && r.error.is_none()
+        ));
+    }
+
+    #[test]
     fn legacy_message_line_decodes() {
         let f = Frame::parse_line(r#"{"method":"manifest"}"#).unwrap();
         match f {
@@ -2997,6 +3087,10 @@ mod wire_tests {
         );
         let back = Frame::parse_line(&j).unwrap();
         assert_eq!(back, Frame::Response(err));
+        let null_ok = RpcResponse::ok(2, serde_json::Value::Null);
+        let j = serde_json::to_string(&null_ok).unwrap();
+        assert_eq!(j, r#"{"id":2,"result":null}"#);
+        assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Response(null_ok));
         let msg = RpcMessage::request(3, HostVerb::HostCall, serde_json::json!({"cap": "me"}));
         let j = serde_json::to_string(&msg).unwrap();
         assert!(j.contains(r#""method":"host.call""#));
@@ -4427,6 +4521,80 @@ timeout_secs = 5
         );
         assert_eq!(WORKTREE_SCANNED_EVENT, "thegn.worktree_scanned");
         assert_eq!(MAX_ROW_TTL_SECS, 86_400);
+    }
+
+    #[test]
+    fn io_capability_parsing_handles_ipv6_literals_and_host_case() {
+        for (url, host) in [
+            ("http://[::1]:8080/", "[::1]"),
+            ("http://[::1]/", "[::1]"),
+            ("https://user@[2001:DB8::1]:443/x", "[2001:db8::1]"),
+            ("http://API.Example.com/", "api.example.com"),
+            ("https://User@API.Example.COM:8443/v1", "api.example.com"),
+        ] {
+            assert_eq!(host_from_url(url), host);
+            assert_eq!(
+                IoRequest::network("GET", url).required_capability(),
+                Capability::new("network", host)
+            );
+        }
+    }
+
+    #[test]
+    fn statusbar_update_and_invalidate_refuse_app_and_rowfield_surfaces() {
+        for (point, kind) in [
+            (ExtensionPoint::AppTab, "app"),
+            (ExtensionPoint::WorktreeField, "rowfield"),
+        ] {
+            let plugin = PluginId::new("view-kind-test");
+            let is_row_field = point == ExtensionPoint::WorktreeField;
+            let mut spec = support_spec(
+                point,
+                vec![
+                    Capability::new("surface", kind),
+                    Capability::new("surface", "unknown"),
+                ],
+                PluginMode::Resident,
+            );
+            if is_row_field {
+                spec.manifest.contributions[0].caps = serde_json::json!({"field": "ci"});
+            }
+            let negotiated = current_host_contract()
+                .with_grants([Capability::new("surface", "unknown")])
+                .negotiate_spec(&spec)
+                .unwrap();
+            assert!(negotiated
+                .granted
+                .contains(&Capability::new("surface", "unknown")));
+            let surface = spec.manifest.contributions[0].surface.clone().unwrap();
+            let mut runtime = PluginRuntime::new(negotiated);
+
+            assert!(matches!(
+                runtime.update(
+                    plugin.clone(),
+                    surface.clone(),
+                    View::line([Span::styled("x", StyleRole::Accent)])
+                ),
+                Err(PluginApiError::CapabilityDenied { .. })
+            ));
+            let audit = runtime.audit_log().last().unwrap();
+            assert_eq!(audit.operation, "update");
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(audit.capability, Capability::new("surface", "unknown"));
+            assert!(runtime.view(&surface).is_none());
+            assert_eq!(runtime.view_bytes, 0);
+
+            assert!(matches!(
+                runtime.invalidate(plugin.clone(), surface.clone()),
+                Err(PluginApiError::CapabilityDenied { .. })
+            ));
+            let audit = runtime.audit_log().last().unwrap();
+            assert_eq!(audit.operation, "invalidate");
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(audit.capability, Capability::new("surface", "unknown"));
+            assert!(runtime.view(&surface).is_none());
+            assert_eq!(runtime.view_bytes, 0);
+        }
     }
 
     #[test]
