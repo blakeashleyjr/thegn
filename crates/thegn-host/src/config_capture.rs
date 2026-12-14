@@ -805,7 +805,7 @@ impl ConfigCaptureSeed {
             overrides: &self.overrides,
             paths: &self.paths,
         };
-        let layers = config_admission::admit_layers(layer_inputs()).map_err(|error| {
+        let mut layers = config_admission::admit_layers(layer_inputs()).map_err(|error| {
             // Failure path only: replace the logical layer label with the
             // captured path, so the located diagnostic points at the file the
             // operator must edit. Paths are captured before admission and are
@@ -829,6 +829,9 @@ impl ConfigCaptureSeed {
                 CaptureInputError::UncapturedEnvironmentKey,
             ));
         }
+        // Canonicalize configured workspace bindings on this capture worker,
+        // after pure core admission and before the generation is published.
+        layers.capture_workspace_repo_identities();
         crate::perf_timing::early_startup_phase("config_load_validation", config_load_t0.elapsed());
         let (admitted, hosts_unavailable) = match capture_hosts(layers.config())? {
             HostLayer::Admitted(hosts) => (
