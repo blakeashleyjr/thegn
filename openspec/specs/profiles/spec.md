@@ -137,11 +137,13 @@ identities, tokens, accounts, pairings, secrets, layouts, global caches, queue
 state, or other profile-global data.
 
 The transferable set SHALL additionally include the source worktree
-registration when present, selected sidebar ui_state rows under the exact
-collapse:<group>, pin:<group>, and pin_ordinal:<group> segments, every
+registration when present, selected sidebar ui_state rows whose key values
+exactly match collapse:<group>, pin:<group>, or pin_ordinal:<group>, every
 agent_dispatches row for the path, its agent_dispatch_notes, and only the
-active session's session_state.pin_state. It MUST preserve cwd data without
-printing its contents. By default, it MUST drop pane commands, scrollback,
+active session's session_state.pin_state. It MUST preserve cwd data whose
+absolute paths are inside the moved worktree, without printing its contents.
+Cwd hints outside the moved worktree, relative paths, and malformed cwd data
+MUST be omitted from the imported state. By default, it MUST drop pane commands, scrollback,
 dispatch reports, free-form dispatch notes, and dispatch note rows. With
 `--include-history`, it MUST preserve those content-history fields without
 printing their contents. Artifact and chunk paths are dropped. It MUST exclude

@@ -62,8 +62,11 @@ pub fn run_argv(shell: &str, cmd: &str) -> Vec<String> {
 /// conservative fast path rather than a shell parser. It accepts ASCII
 /// whitespace-separated words, rejects shell operators, quoting, expansion,
 /// globbing, and a leading environment-assignment word, and leaves all other
-/// word contents untouched.
-pub fn direct_argv(command: &str) -> Option<Vec<String>> {
+/// word contents untouched. Non-POSIX shells always use `run_argv`.
+pub fn direct_argv(command: &str, shell: &str) -> Option<Vec<String>> {
+    if flavor_of(shell) != ShellFlavor::Posix {
+        return None;
+    }
     if command.contains(['\n', '\r']) {
         return None;
     }
@@ -200,7 +203,15 @@ mod tests {
             ("echo $HOME", None),
             ("echo hi\nexit 1", None),
         ] {
-            assert_eq!(direct_argv(command), want, "command {command:?}");
+            assert_eq!(direct_argv(command, "/bin/sh"), want, "command {command:?}");
+        }
+    }
+
+    #[test]
+    fn direct_argv_uses_the_shell_for_non_posix_flavors() {
+        for shell in ["pwsh.exe", "cmd.exe"] {
+            assert_eq!(direct_argv("npm test", shell), None);
+            assert_eq!(direct_argv("echo ok", shell), None);
         }
     }
 }

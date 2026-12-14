@@ -760,6 +760,7 @@ impl Fixture {
             ("GIT_CONFIG_COUNT", "0"),
             ("GIT_CONFIG_PARAMETERS", ""),
             ("GIT_TEMPLATE_DIR", template.to_str().unwrap()),
+            ("SHELL", "/bin/sh"),
         ]);
         let repo = root.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -2070,7 +2071,7 @@ fn host_mode_gate_command_is_unchanged() {
     let (command, exec_confirmed, env_file, _) = workspace.command_for("printf gate").unwrap();
     assert!(env_file.is_none());
     let (expected, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
-        thegn_core::shellinv::direct_argv("printf gate").unwrap(),
+        thegn_core::shellinv::direct_argv("printf gate", "/bin/sh").unwrap(),
         &thegn_core::sandbox_cpucap::ScopeTag {
             kind: thegn_core::sandbox_cpucap::ScopeKind::Gate,
             worktree: workspace.repo.root.path().to_string_lossy().into_owned(),
@@ -2122,4 +2123,43 @@ fn host_mode_gate_command_is_unchanged() {
             .iter()
             .any(|(k, v)| k == "SSH_AUTH_SOCK" && v.is_none())
     );
+}
+
+#[test]
+fn windows_host_gate_resolves_shell_commands_and_preserves_spawn_verdicts() {
+    if thegn_core::sandbox_backend::host_os() != thegn_core::sandbox_backend::HostOs::Windows
+        || thegn_core::shellinv::flavor_of(&thegn_core::util::shell())
+            != thegn_core::shellinv::ShellFlavor::Pwsh
+    {
+        return;
+    }
+    let f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+
+    let mut resolved = f.config.clone();
+    resolved.gate_command = "Write-Output gate".into();
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &resolved).unwrap(),
+        GateVerdict::Passed
+    ));
+
+    let mut missing = f.config.clone();
+    missing.gate_command = "thegn-command-that-does-not-exist".into();
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &missing).unwrap(),
+        GateVerdict::Error {
+            phase: crate::integrate::GatePhase::Gate,
+            class: crate::integrate::GateErrorClass::Spawn,
+            ..
+        }
+    ));
+
+    let mut failed = f.config.clone();
+    failed.gate_command = "Write-Output gate; exit 1".into();
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &failed).unwrap(),
+        GateVerdict::Failed { .. }
+    ));
 }

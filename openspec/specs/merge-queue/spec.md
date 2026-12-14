@@ -227,7 +227,11 @@ to 1800 seconds and `gate_timeout_secs` to 3600 seconds; zero SHALL explicitly
 disable that deadline. Setup failure, timeout, capture or
 reader failure, and child reap failure SHALL be infrastructure holds, never a
 red verdict or a pass. The configured shell command and argv semantics SHALL
-remain unchanged. Cancellation SHALL retain child/group ownership through
+remain unchanged. On Windows, host gate commands SHALL use the resolved local
+shell dialect so commands such as `npm test` and shell builtins resolve. A
+PowerShell command-not-found failure SHALL remain a spawn infrastructure hold,
+while a command that starts and exits unsuccessfully SHALL remain a red gate
+verdict. Cancellation SHALL retain child/group ownership through
 termination and direct-child reap, and retain the workspace lease until output
 readers settle. If a descendant keeps a pipe open past a configured deadline,
 the readers SHALL be stopped and joined, the reused workspace SHALL be marked
@@ -248,6 +252,18 @@ unresolved.
 - **WHEN** a configured setup or gate command exceeds its nonzero deadline
 - **THEN** the result is `gate_error`, the target does not advance, and the
   command is never classified as a red candidate gate
+
+#### Scenario: A Windows shell cannot resolve the configured command
+
+- **WHEN** a PowerShell host gate cannot resolve a configured command
+- **THEN** the gate records a spawn infrastructure error and does not classify
+  the candidate as red
+
+#### Scenario: A resolved Windows command exits unsuccessfully
+
+- **WHEN** a PowerShell host gate resolves and runs a command that exits with a
+  nonzero status
+- **THEN** the gate records a red verdict
 
 #### Scenario: Cancellation records an active gate error and leaves later rows queued
 
