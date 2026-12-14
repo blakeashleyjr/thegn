@@ -340,6 +340,7 @@ pub(crate) fn settle(
 /// creations keep theirs. The worker has already removed the git worktree. Safe
 /// when no tab opened yet (a preflight/checkout failure) — `gen_tab` has no
 /// entry and only the caller's status message is shown.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn abort_gen(
     session: &mut Session,
     model: &mut FrameModel,
@@ -348,7 +349,7 @@ pub(crate) fn abort_gen(
     creating_tabs: &mut HashSet<Key>,
     gen_tab: &mut GenTab,
     generation: u64,
-    mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
+    group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) {
     let Some((name, idx)) = gen_tab.remove(&generation) else {
         return;
@@ -367,7 +368,7 @@ pub(crate) fn abort_gen(
     }
     if let Some(i) = session.worktrees.iter().position(|g| g.name == name) {
         session.worktrees.remove(i);
-        if let Some(state) = group_indexed_state.as_deref_mut() {
+        if let Some(state) = group_indexed_state {
             state.on_group_removed(i);
         }
         // Keep `active` pointing at the same group it did before the removal
@@ -1093,7 +1094,6 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             1,
-            None,
             "repo/a",
             "/wt/a",
         );

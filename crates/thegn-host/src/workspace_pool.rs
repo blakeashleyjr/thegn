@@ -236,6 +236,7 @@ impl WorkspacePool {
     pub(crate) fn detach_exited_terminal_pane(
         &mut self,
         pane_id: u32,
+        named_tab_state: &mut crate::handlers::tab_keys::NamedTabScopedState<'_>,
     ) -> Option<ParkedTerminalExit> {
         let (pi, gi, ti) = self.parked.iter().enumerate().find_map(|(pi, (_, rw))| {
             rw.worktrees.iter().enumerate().find_map(|(gi, group)| {
@@ -256,6 +257,7 @@ impl WorkspacePool {
         let group_closed = sole_pane && rw.worktrees[gi].tabs.len() == 1;
         if group_closed {
             rw.worktrees.remove(gi);
+            named_tab_state.on_group_closed(&name);
             if gi < rw.active {
                 rw.active -= 1;
             }
@@ -263,6 +265,7 @@ impl WorkspacePool {
         } else if tab_closed {
             let group = &mut rw.worktrees[gi];
             group.tabs.remove(ti);
+            named_tab_state.on_tab_closed(&name, ti);
             group.active_tab = group.active_tab.min(group.tabs.len().saturating_sub(1));
         } else {
             let tab = &mut rw.worktrees[gi].tabs[ti];
@@ -400,6 +403,35 @@ pub(crate) fn remap_group_ids(g: &mut crate::session::WorktreeGroup, panes: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct LoopNamedState {
+        loading_state: crate::loading::track::LoadingTracker,
+        loading_remote: std::collections::HashMap<(String, usize), bool>,
+        loading_retired: std::collections::HashSet<(String, usize)>,
+        materialize_inflight: std::collections::HashSet<(String, usize)>,
+        materialize_failed: std::collections::HashSet<(String, usize)>,
+        prewarm_inflight: std::collections::HashSet<(String, usize)>,
+        prewarm_failed: std::collections::HashSet<(String, usize)>,
+        halt_dismissed: std::collections::HashSet<(String, usize)>,
+        creating_tabs: std::collections::HashSet<(String, usize)>,
+    }
+
+    impl LoopNamedState {
+        fn scoped(&mut self) -> crate::handlers::tab_keys::NamedTabScopedState<'_> {
+            crate::handlers::tab_keys::NamedTabScopedState {
+                loading_state: &mut self.loading_state,
+                loading_remote: &mut self.loading_remote,
+                loading_retired: &mut self.loading_retired,
+                materialize_inflight: &mut self.materialize_inflight,
+                materialize_failed: &mut self.materialize_failed,
+                prewarm_inflight: &mut self.prewarm_inflight,
+                prewarm_failed: &mut self.prewarm_failed,
+                halt_dismissed: &mut self.halt_dismissed,
+                creating_tabs: &mut self.creating_tabs,
+            }
+        }
+    }
     use crate::center::CenterTree;
     use crate::session::{GroupKind, WorktreeGroup};
 
@@ -472,13 +504,71 @@ mod tests {
             },
             &mut p,
         );
-        let exit = pool.detach_exited_terminal_pane(41).expect("parked owner");
+        let mut state = LoopNamedState::default();
+        let exit = pool
+            .detach_exited_terminal_pane(41, &mut state.scoped())
+            .expect("parked owner");
         assert_eq!(exit.name, "prod");
         assert!(exit.group_closed);
         assert_eq!(exit.snapshot.id, "repo");
         assert_eq!(exit.snapshot.worktrees.len(), 1);
         assert_eq!(exit.snapshot.worktrees[0].name, "home");
         assert!(pool.resident_terminal_names().next().is_none());
+    }
+
+    #[test]
+    fn parked_terminal_exit_rekeys_closed_and_surviving_tab_marks() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        let mut terminal = group("prod", GroupKind::Terminal, 41);
+        terminal.add_tab();
+        terminal.tabs[1].center = CenterTree::Leaf(42);
+        terminal.tabs[1].focused_pane = 42;
+        terminal.add_tab();
+        terminal.tabs[2].center = CenterTree::Leaf(43);
+        terminal.tabs[2].focused_pane = 43;
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![group("home", GroupKind::Home, 40), terminal],
+                active: 0,
+            },
+            &mut p,
+        );
+        let mut state = LoopNamedState::default();
+        state
+            .materialize_inflight
+            .extend([("prod".into(), 0), ("prod".into(), 2)]);
+        state
+            .prewarm_inflight
+            .extend([("prod".into(), 0), ("prod".into(), 2)]);
+        state.loading_state.set(
+            ("prod".into(), 0),
+            vec![crate::chrome::LoadStep::active("closed")],
+        );
+        state.loading_state.set(
+            ("prod".into(), 2),
+            vec![crate::chrome::LoadStep::active("survivor")],
+        );
+
+        let exit = pool
+            .detach_exited_terminal_pane(41, &mut state.scoped())
+            .expect("parked terminal owns pane");
+
+        assert!(exit.tab_closed);
+        assert!(!exit.group_closed);
+        assert!(state.materialize_inflight.contains(&("prod".into(), 1)));
+        assert!(!state.materialize_inflight.contains(&("prod".into(), 0)));
+        assert!(state.prewarm_inflight.contains(&("prod".into(), 1)));
+        assert!(!state.prewarm_inflight.contains(&("prod".into(), 0)));
+        assert!(state.loading_state.get(&("prod".into(), 0)).is_none());
+        assert_eq!(
+            state
+                .loading_state
+                .get(&("prod".into(), 1))
+                .map(|steps| steps[0].label.as_str()),
+            Some("survivor")
+        );
     }
 
     #[test]
@@ -493,7 +583,11 @@ mod tests {
             },
             &mut p,
         );
-        assert!(pool.detach_exited_terminal_pane(40).is_none());
+        let mut state = LoopNamedState::default();
+        assert!(
+            pool.detach_exited_terminal_pane(40, &mut state.scoped())
+                .is_none()
+        );
     }
 
     #[test]

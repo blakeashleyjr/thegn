@@ -405,26 +405,38 @@ pub(crate) fn drop_removed_placeholders(
     session: &mut Session,
     removed: &[String],
     live_pane: impl Fn(u32) -> bool,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> usize {
     let active_name = session
         .worktrees
         .get(session.active)
         .map(|g| g.name.clone());
-    let before = session.worktrees.len();
-    session.worktrees.retain(|g| {
-        !(removed.contains(&g.name)
-            && Some(&g.name) != active_name.as_ref()
-            && !g
-                .tabs
-                .iter()
-                .any(|t| t.center.pane_ids().into_iter().any(&live_pane)))
-    });
+    let removed_indices: Vec<usize> = session
+        .worktrees
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            removed.contains(&g.name)
+                && Some(&g.name) != active_name.as_ref()
+                && !g
+                    .tabs
+                    .iter()
+                    .any(|t| t.center.pane_ids().into_iter().any(&live_pane))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // Remove from right to left so each index still identifies the group
+    // whose positional state must be dropped and shifted.
+    for index in removed_indices.iter().rev().copied() {
+        session.worktrees.remove(index);
+        group_indexed_state.on_group_removed(index);
+    }
     if let Some(name) = active_name
         && let Some(idx) = session.worktrees.iter().position(|g| g.name == name)
     {
         session.active = idx;
     }
-    before - session.worktrees.len()
+    removed_indices.len()
 }
 
 /// Whether an `Adopted` registry snapshot may replace the loop's: not while an
@@ -747,7 +759,19 @@ mod tests {
             active: 3,
         };
         // `a` is a placeholder, `b` has a live pane, `c` is active.
-        let dropped = drop_removed_placeholders(&mut s, &removed, |_| false);
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        let dropped = drop_removed_placeholders(
+            &mut s,
+            &removed,
+            |_| false,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
         assert_eq!(dropped, 2);
         assert_eq!(
             s.worktrees
@@ -763,8 +787,56 @@ mod tests {
             worktrees: vec![group("app/home", "/h"), group("app/b", "/b")],
             active: 0,
         };
-        assert_eq!(drop_removed_placeholders(&mut live, &removed, |_| true), 0);
+        assert_eq!(
+            drop_removed_placeholders(
+                &mut live,
+                &removed,
+                |_| true,
+                &mut crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut counts,
+                    shell_watchdog_fired: &mut fired,
+                    shell_watchdog_extended: &mut extended,
+                },
+            ),
+            0
+        );
         assert_eq!(live.worktrees.len(), 2);
+    }
+
+    #[test]
+    fn dropping_a_group_rekeys_survivor_crash_and_watchdog_marks() {
+        let removed = vec!["app/gone".to_string()];
+        let mut session = Session {
+            id: "s".into(),
+            worktrees: vec![
+                group("app/home", "/h"),
+                group("app/gone", "/gone"),
+                group("app/live", "/live"),
+            ],
+            active: 0,
+        };
+        let mut counts = std::collections::HashMap::from([((1, 0), 7), ((2, 1), 3)]);
+        let mut fired = std::collections::HashSet::from([(1, 0), (2, 1)]);
+        let mut extended = std::collections::HashSet::from([(1, 0), (2, 1)]);
+
+        assert_eq!(
+            drop_removed_placeholders(
+                &mut session,
+                &removed,
+                |_| false,
+                &mut crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut counts,
+                    shell_watchdog_fired: &mut fired,
+                    shell_watchdog_extended: &mut extended,
+                },
+            ),
+            1
+        );
+
+        assert_eq!(counts, std::collections::HashMap::from([((1, 1), 3)]));
+        assert_eq!(fired, std::collections::HashSet::from([(1, 1)]));
+        assert_eq!(extended, std::collections::HashSet::from([(1, 1)]));
+        assert_eq!(session.worktrees[1].name, "app/live");
     }
 
     #[test]

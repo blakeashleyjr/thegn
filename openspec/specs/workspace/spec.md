@@ -116,11 +116,15 @@ When repositories exist under the configured root directories, the native create
   cursor at the end
 - **AND** when both fields differ, the field being switched from takes priority
 
-### Requirement: Removing a live group or tab preserves neighboring runtime state
+### Requirement: Removing a live tab or group preserves positional runtime state
 
-When a live worktree group or tab is removed, the host SHALL discard runtime
-bookkeeping owned by the removed item and keep bookkeeping for surviving items
-attached to the same group and tab after their positions shift.
+When a live tab is removed, the host SHALL discard its tab-scoped runtime
+bookkeeping and keep each surviving tab's bookkeeping attached after tab
+indices shift. When a whole group is removed, the host SHALL discard its marks
+from `respawn_crash_count`, `shell_watchdog_fired`, and
+`shell_watchdog_extended`, and shift later groups' marks to their new indices.
+The whole-group guarantee in THE-3604 applies to those three positional
+collections.
 
 #### Scenario: Close a tab with a neighbor to its right
 

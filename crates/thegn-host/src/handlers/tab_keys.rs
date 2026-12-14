@@ -122,14 +122,63 @@ impl TabScopedState<'_> {
     /// inherits state that was addressed to a different tab.
     pub(crate) fn on_tab_closed(&mut self, group: &str, gi: usize, closed: usize) {
         self.on_named_tab_closed(group, closed);
-        shift_indexed_map(self.respawn_crash_count, gi, closed);
-        shift_indexed_set(self.shell_watchdog_fired, gi, closed);
-        shift_indexed_set(self.shell_watchdog_extended, gi, closed);
+        GroupIndexedState {
+            respawn_crash_count: &mut *self.respawn_crash_count,
+            shell_watchdog_fired: &mut *self.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *self.shell_watchdog_extended,
+        }
+        .on_tab_closed(gi, closed);
     }
 
     /// Re-key group-name state for a tab removed from a parked workspace.
     /// Its group index belongs to that resident session, not the active loop.
     pub(crate) fn on_named_tab_closed(&mut self, group: &str, closed: usize) {
+        NamedTabScopedState {
+            loading_state: &mut *self.loading_state,
+            loading_remote: &mut *self.loading_remote,
+            loading_retired: &mut *self.loading_retired,
+            materialize_inflight: &mut *self.materialize_inflight,
+            materialize_failed: &mut *self.materialize_failed,
+            prewarm_inflight: &mut *self.prewarm_inflight,
+            prewarm_failed: &mut *self.prewarm_failed,
+            halt_dismissed: &mut *self.halt_dismissed,
+            creating_tabs: &mut *self.creating_tabs,
+        }
+        .on_tab_closed(group, closed);
+    }
+
+    /// Drop every group-name key after its whole group is removed.
+    pub(crate) fn on_named_group_closed(&mut self, group: &str) {
+        NamedTabScopedState {
+            loading_state: &mut *self.loading_state,
+            loading_remote: &mut *self.loading_remote,
+            loading_retired: &mut *self.loading_retired,
+            materialize_inflight: &mut *self.materialize_inflight,
+            materialize_failed: &mut *self.materialize_failed,
+            prewarm_inflight: &mut *self.prewarm_inflight,
+            prewarm_failed: &mut *self.prewarm_failed,
+            halt_dismissed: &mut *self.halt_dismissed,
+            creating_tabs: &mut *self.creating_tabs,
+        }
+        .on_group_closed(group);
+    }
+}
+
+/// Group-name-keyed loop state for PTY exits in a parked workspace.
+pub(crate) struct NamedTabScopedState<'a> {
+    pub loading_state: &'a mut crate::loading::track::LoadingTracker,
+    pub loading_remote: &'a mut HashMap<(String, usize), bool>,
+    pub loading_retired: &'a mut HashSet<(String, usize)>,
+    pub materialize_inflight: &'a mut HashSet<(String, usize)>,
+    pub materialize_failed: &'a mut HashSet<(String, usize)>,
+    pub prewarm_inflight: &'a mut HashSet<(String, usize)>,
+    pub prewarm_failed: &'a mut HashSet<(String, usize)>,
+    pub halt_dismissed: &'a mut HashSet<(String, usize)>,
+    pub creating_tabs: &'a mut HashSet<(String, usize)>,
+}
+
+impl NamedTabScopedState<'_> {
+    pub(crate) fn on_tab_closed(&mut self, group: &str, closed: usize) {
         self.loading_state.on_tab_closed(group, closed);
         shift_named_map(self.loading_remote, group, closed);
         shift_named_set(self.loading_retired, group, closed);
@@ -141,8 +190,7 @@ impl TabScopedState<'_> {
         shift_named_set(self.creating_tabs, group, closed);
     }
 
-    /// Drop every group-name key after its whole group is removed.
-    pub(crate) fn on_named_group_closed(&mut self, group: &str) {
+    pub(crate) fn on_group_closed(&mut self, group: &str) {
         self.loading_state.remove_group(group);
         self.loading_remote.retain(|(g, _), _| g != group);
         self.loading_retired.retain(|(g, _)| g != group);
@@ -164,6 +212,13 @@ pub(crate) struct GroupIndexedState<'a> {
 }
 
 impl GroupIndexedState<'_> {
+    /// Re-key positional marks after tab `closed` is removed from group `gi`.
+    pub(crate) fn on_tab_closed(&mut self, gi: usize, closed: usize) {
+        shift_indexed_map(self.respawn_crash_count, gi, closed);
+        shift_indexed_set(self.shell_watchdog_fired, gi, closed);
+        shift_indexed_set(self.shell_watchdog_extended, gi, closed);
+    }
+
     /// Drop keys for removed group `gi` and shift later group indices down.
     pub(crate) fn on_group_removed(&mut self, gi: usize) {
         shift_removed_group_map(self.respawn_crash_count, gi);

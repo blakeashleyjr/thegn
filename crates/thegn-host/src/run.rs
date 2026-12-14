@@ -11761,6 +11761,11 @@ async fn event_loop<T: Terminal>(
                         &mut session,
                         removed,
                         |id| panes.table.contains_key(&id),
+                        &mut crate::handlers::tab_keys::GroupIndexedState {
+                            respawn_crash_count: &mut respawn_crash_count,
+                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                        },
                     );
                     if let Some(name) = land_on.as_deref() {
                         let current = pending_switch.current(*seq);
@@ -13325,6 +13330,7 @@ async fn event_loop<T: Terminal>(
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &workspace_pool,
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
