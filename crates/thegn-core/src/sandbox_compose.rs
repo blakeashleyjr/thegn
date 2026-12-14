@@ -1519,7 +1519,7 @@ fn compose_hardening_required(spec: &SandboxSpec) -> bool {
         || spec.pids_limit.is_some()
         || !spec.drop_capabilities.is_empty()
         || !spec.add_capabilities.is_empty()
-        || !matches!(&spec.network, crate::sandbox::Network::Nat)
+        || !matches!(&spec.network, crate::config::Network::Nat)
         || spec.seal_home.is_some()
         || !spec.ports.is_empty()
         || spec.gpu.is_some()
@@ -2245,7 +2245,7 @@ mod tests {
     fn docker_context_is_resolved_once_and_remote_hardening_is_refused() {
         let mut spec = SandboxSpec::default();
         spec.backend = Backend::Docker;
-        spec.network = crate::sandbox::Network::Nat;
+        spec.network = crate::config::Network::Nat;
         let mut target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
