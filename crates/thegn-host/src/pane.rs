@@ -3152,6 +3152,7 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
             None,
+            None,
         ));
 
         assert!(matches!(
@@ -3515,6 +3516,7 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
             None,
+            None,
         ));
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -3692,6 +3694,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
             None,
         ));
 
