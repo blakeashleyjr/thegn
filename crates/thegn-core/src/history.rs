@@ -94,6 +94,16 @@ fn utf8_flush_cut(bytes: &[u8]) -> usize {
 }
 
 impl AnsiStripper {
+    /// Stable history position of the row currently being written.
+    pub fn current_line_position(&self, buf: &HistoryBuffer) -> u64 {
+        if self.rewind > 0 {
+            buf.line_position_from_end(self.rewind)
+                .unwrap_or_else(|| buf.next_line_position())
+        } else {
+            buf.next_line_position()
+        }
+    }
+
     /// Strip ANSI escape sequences from `input`, appending visible bytes to
     /// `out`. Call repeatedly with successive chunks; state carries over.
     pub fn strip_into(&mut self, input: &[u8], out: &mut Vec<u8>) {
@@ -346,6 +356,7 @@ pub struct HistoryBuffer {
     capacity: usize,
     /// Monotonically increasing count of all lines ever pushed (even after eviction).
     total: u64,
+    next_line_position: u64,
 }
 
 impl HistoryBuffer {
@@ -356,6 +367,7 @@ impl HistoryBuffer {
             line_times: VecDeque::with_capacity(cap.min(4096)),
             capacity: cap,
             total: 0,
+            next_line_position: 0,
         }
     }
 
@@ -374,6 +386,7 @@ impl HistoryBuffer {
             self.line_times.pop_front();
         }
         self.lines.push_back(line.into());
+        self.next_line_position += 1;
         self.line_times.push_back(captured_at);
         self.total += 1;
     }
@@ -421,6 +434,26 @@ impl HistoryBuffer {
     /// survives ring eviction.
     pub fn total_pushed(&self) -> u64 {
         self.total
+    }
+
+    /// Absolute position that will be assigned to the next appended line.
+    /// Replacements do not advance this position.
+    pub fn next_line_position(&self) -> u64 {
+        self.next_line_position
+    }
+
+    /// Absolute position of the oldest retained line, or the next position
+    /// when the buffer is empty.
+    pub fn oldest_line_position(&self) -> u64 {
+        self.next_line_position.saturating_sub(self.lines.len() as u64)
+    }
+
+    /// Return the stable position of the `k`-th retained line from the end.
+    pub(crate) fn line_position_from_end(&self, k: usize) -> Option<u64> {
+        if k == 0 || k > self.lines.len() {
+            return None;
+        }
+        Some(self.next_line_position - k as u64)
     }
 
     /// The `idx`-th stored line (0 = oldest surviving). Returns `None` if out
@@ -631,6 +664,21 @@ mod tests {
         assert!(!buf.replace_from_end(0, "nope"));
         assert!(!buf.replace_from_end(3, "nope"));
         assert_eq!(buf.total_pushed(), total + 1);
+    }
+
+    #[test]
+    fn line_positions_advance_on_append_and_survive_replacement() {
+        let mut buf = HistoryBuffer::new(2);
+        assert_eq!(buf.next_line_position(), 0);
+        buf.push_line("first");
+        buf.push_line("second");
+        assert_eq!(buf.oldest_line_position(), 0);
+        assert_eq!(buf.next_line_position(), 2);
+        assert!(buf.replace_from_end(1, "rewritten"));
+        assert_eq!(buf.next_line_position(), 2);
+        buf.push_line("third");
+        assert_eq!(buf.oldest_line_position(), 1);
+        assert_eq!(buf.next_line_position(), 3);
     }
 
     #[test]

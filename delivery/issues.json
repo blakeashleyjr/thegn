@@ -490,6 +490,20 @@
       "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
     },
     {
+      "issue": "THE-521",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "make-synth-toolchain-transactional"
+      ]
+    },
+    {
+      "issue": "THE-527",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "the-527-s1-s1-version-warm-spares"
+      ]
+    },
+    {
       "issue": "THE-530",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -560,6 +574,13 @@
       "project": "Alpha Reliability & State Compatibility",
       "changes": [],
       "no_spec_rationale": "Phase 1 (classify, approve, plan) archived as add-pipeline-supervisor-policy. Phases 2-4 of the supervisor policy layer are still open and have no proposal yet."
+    },
+    {
+      "issue": "THE-787",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "show-typed-branch-refs"
+      ]
     },
     {
       "issue": "THE-801",
@@ -1214,6 +1235,13 @@
       ]
     },
     {
+      "issue": "THE-2734",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "slack-socket-mode-intake"
+      ]
+    },
+    {
       "issue": "THE-2736",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -1442,6 +1470,13 @@
       ]
     },
     {
+      "issue": "THE-2854",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "add-claude-cloud-dispatch"
+      ]
+    },
+    {
       "issue": "THE-2874",
       "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
@@ -1488,6 +1523,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "remote-worktree-command-snapshot"
+      ]
+    },
+    {
+      "issue": "THE-2967",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "durable-agent-lane-queue"
       ]
     },
     {
@@ -1655,6 +1697,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
+      ]
+    },
+    {
+      "issue": "THE-3109",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "remember-sandbox-backend-hints"
       ]
     },
     {

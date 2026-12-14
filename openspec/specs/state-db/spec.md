@@ -9,6 +9,47 @@ forward deterministically.
 
 ## Requirements
 
+### Requirement: Sandbox backend hints are bounded advisory state
+
+The owner-private state database SHALL store at most 64 advisory sandbox
+backend hints, keyed by host identity, effective sandbox config fingerprint,
+and runtime binary identity. Each hint SHALL contain only those identities,
+the backend label, a successful-proof timestamp, and a positive generation;
+it MUST NOT contain commands, environment values, or secrets. A hint SHALL
+expire at seven days. Reads SHALL treat absent, malformed, identity-mismatched,
+future-dated, and expired rows as cache misses. A cache miss SHALL be
+refreshable with a compare-and-update that rejects a concurrent valid
+replacement. Proposed writes SHALL contain a proof newer than the expiry
+boundary and no later than the caller's current time. Generations SHALL remain
+unique across eviction and reinsertion within the database, and writes SHALL
+use an atomic generation compare-and-update so an out-of-order writer cannot
+replace a newer proof. Database I/O for these records SHALL run off the host
+event loop.
+
+#### Scenario: A valid hint survives a restart
+
+- **WHEN** a successful backend hint is written and the state database is
+  reopened
+- **THEN** the matching host, config, and binary identities read the hint
+  until its expiry
+
+#### Scenario: Changed identity, invalid data, or expiry
+
+- **WHEN** the host, effective config, or runtime binary changes, or the stored
+  row is malformed, future-dated, or older than seven days
+- **THEN** the lookup returns a cache miss
+
+#### Scenario: A stale writer races with a newer proof
+
+- **WHEN** a writer compares against an earlier generation after a newer
+  generation has been stored
+- **THEN** its update is rejected and the newer proof remains stored
+
+#### Scenario: Hint storage reaches its bound
+
+- **WHEN** more than 64 distinct identity combinations are written
+- **THEN** the database retains no more than 64 rows
+
 ### Requirement: Single versioned SQLite store
 
 Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked via SQLite `user_version`, and any schema change MUST bump `user_version` and provide a forward migration.

@@ -535,6 +535,15 @@ timeout_secs = 10           # clamped to 3..=60
 [inbox]
 enabled = false
 poll_interval_secs = 300    # default for accounts that set 0; floored at 60
+
+# Slack Socket Mode event intake is separate from polling accounts and is off
+# by default. Store the app-level token with `thegn secret set slack-app` and
+# use the SecretRef it prints (for example, `keyring:slack-app` or `file:...`).
+#[inbox.slack_socket]
+# enabled = false
+# app_token = "keyring:slack-app"  # SecretRef only; never paste the token here
+# bot_user_id = "U123456"          # suppresses this bot's own messages
+# allowed_workspaces = ["T123456"] # author workspace ids admitted by intake
 #
 # Account kinds: command, todoist and imap. gmail, jmap, outlook and slack
 # are reserved (config validate refuses them). Credentials (token, password, env
@@ -761,6 +770,14 @@ ttl_secs = 60                # cache TTL before a background re-fetch
 max_issues = 100             # cap on issues fetched/displayed (per provider)
 filter_assignee_me = true    # pre-filter to issues assigned to you
 move_on_merge = false        # when a worktree's PR merges, move its linked issue to Done
+
+# `s` (start) on an Issues or Mine row: focus the issue's linked worktree, or
+# create one and link it. The defaults are AI-free (no agent is launched).
+# [issues.start]
+# auto_create_worktree = true   # create a worktree when none is linked (off: focus-only)
+# auto_launch_agent = false     # also launch the first [[agents]] entry, seeded with the issue
+# session_name_template = "{identifier}-{slug}"  # tokens: {identifier} {slug} {provider};
+#                               # sanitized to [a-z0-9-], ≤48 chars, deduped with -1, -2, …
 
 # Every token field below (and `[[issues.issue_accounts]] token`) is a
 # SecretRef. Four accepted forms:

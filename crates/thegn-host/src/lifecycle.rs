@@ -1319,6 +1319,10 @@ mod tests {
             lock_hash: Some("lock".into()),
             created_at: 0,
             updated_at: 0,
+            provider_scope: None,
+            attempt_id: None,
+            resource_generation: None,
+            row_version: 0,
         };
         assert!(
             !recycle_spare(&cfg, "sprites", &spare, "lock"),
@@ -1389,6 +1393,10 @@ mod tests {
             lock_hash: Some("lock".into()),
             created_at: 0,
             updated_at: 0,
+            provider_scope: None,
+            attempt_id: None,
+            resource_generation: None,
+            row_version: 0,
         };
         assert!(!recycle_spare(&cfg, "hetzner", &spare, "lock"));
         assert!(claimed_recycle_checkpoint(&spare, "hetzner", "lock").is_none());

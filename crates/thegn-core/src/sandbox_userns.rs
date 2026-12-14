@@ -191,16 +191,43 @@ fn find_bwrap() -> Option<PathBuf> {
 }
 
 fn probe_uncached() -> (UsernsStatus, Option<PathBuf>) {
+    probe_uncached_for_network(false)
+}
+
+/// Run a fresh namespace proof with the namespaces required by the selected launch.
+/// This bypasses the shared basic proof so `Network::None` also tests `--unshare-net`.
+pub(crate) fn launch_status(unshare_net: bool) -> UsernsStatus {
+    probe_uncached_for_network(unshare_net).0
+}
+
+fn probe_uncached_for_network(unshare_net: bool) -> (UsernsStatus, Option<PathBuf>) {
     let Some(path) = find_bwrap() else {
         return (UsernsStatus::Unknown("bwrap is not on PATH".into()), None);
     };
     let facts = read_facts(&path);
-    let argv = vec![
+    let argv = launch_probe_argv(&path, unshare_net);
+    (
+        classify(
+            &facts,
+            output_and_stderr_with_timeout(&argv, PROBE_TIMEOUT).map(|(ok, _, err)| (ok, err)),
+        ),
+        Some(path),
+    )
+}
+
+fn launch_probe_argv(path: &Path, unshare_net: bool) -> Vec<String> {
+    let mut argv = vec![
         path.to_string_lossy().into_owned(),
         "--unshare-user".into(),
         "--unshare-pid".into(),
         "--unshare-ipc".into(),
         "--unshare-uts".into(),
+    ];
+    // The terminal launch uses this whenever network access resolves to None.
+    if unshare_net {
+        argv.push("--unshare-net".into());
+    }
+    argv.extend([
         "--ro-bind".into(),
         "/".into(),
         "/".into(),
@@ -210,14 +237,8 @@ fn probe_uncached() -> (UsernsStatus, Option<PathBuf>) {
         "/proc".into(),
         "--".into(),
         "true".into(),
-    ];
-    (
-        classify(
-            &facts,
-            output_and_stderr_with_timeout(&argv, PROBE_TIMEOUT).map(|(ok, _, err)| (ok, err)),
-        ),
-        Some(path),
-    )
+    ]);
+    argv
 }
 
 fn read_facts(path: &Path) -> HostFacts {
@@ -257,6 +278,16 @@ fn is_setuid(_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_probe_includes_network_namespace_only_when_requested() {
+        let path = Path::new("/usr/bin/bwrap");
+        let ordinary = launch_probe_argv(path, false);
+        let isolated_network = launch_probe_argv(path, true);
+        assert!(!ordinary.iter().any(|arg| arg == "--unshare-net"));
+        assert!(isolated_network.iter().any(|arg| arg == "--unshare-net"));
+    }
+
     #[test]
     fn classifies_restricted_ubuntu_apparmor() {
         let facts = HostFacts {

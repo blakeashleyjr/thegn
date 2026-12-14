@@ -1160,7 +1160,10 @@ that worktree are refused until a later provision applies parity cleanly;
 interactive panes can still open. Parity capture checks HEAD, tracked diff
 bytes, untracked paths, bytes and archive-relevant file modes, and Git status
 before publishing; a changing worktree is retried once, then reported as a
-failure. Host-parity closure pushes use a per-installation signing key and are
+failure. Captured artifacts are uploaded into a fresh operation-scoped sandbox
+directory through the provider's private-write request, then read back for size
+and digest verification before replay. Host-parity
+closure pushes use a per-installation signing key and are
 skipped with a warning rather than sent unsigned when signing is unavailable.
 The iroh call-home reach is available only in builds with the `iroh` feature;
 `thegn doctor` reports whether it is built in.

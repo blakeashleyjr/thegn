@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::envplan::MarkerState;
 
 const REL: &str = "provider/deferred";
+const INITIAL_REL: &str = "provider/initial";
 const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 const MAX_DETAIL_CHARS: usize = 240;
 
@@ -36,6 +37,59 @@ pub struct Journal {
     pub step: String,
     pub detail: String,
     pub updated_ms: i64,
+}
+
+/// Durable checkpoint for the initial provider create and repository seed.
+/// This is separate from [`Journal`], which tracks deferred setup after seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialPhase {
+    CreateIntent,
+    Created,
+    Seeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialAttempt {
+    pub v: u32,
+    pub worktree: String,
+    pub env: String,
+    /// The provider's resolved sandbox identity; also the stable create key.
+    pub sandbox: String,
+    /// The provider implementation and value-free account custody namespace.
+    pub provider: String,
+    pub account: String,
+    /// The exact provider object returned by create, once acknowledged.
+    pub object: Option<String>,
+    pub phase: InitialPhase,
+    pub updated_ms: i64,
+}
+
+impl InitialAttempt {
+    pub fn create_intent(
+        worktree: &str,
+        env: &str,
+        sandbox: &str,
+        provider: &str,
+        account: &str,
+    ) -> Self {
+        Self {
+            v: 1,
+            worktree: worktree.to_string(),
+            env: env.to_string(),
+            sandbox: sandbox.to_string(),
+            provider: provider.to_string(),
+            account: account.to_string(),
+            object: None,
+            phase: InitialPhase::CreateIntent,
+            updated_ms: crate::util::now_ms(),
+        }
+    }
+
+    pub fn advance(&mut self, phase: InitialPhase) {
+        self.phase = phase;
+        self.updated_ms = crate::util::now_ms();
+    }
 }
 
 impl Journal {
@@ -99,6 +153,18 @@ fn open_default_dir() -> io::Result<crate::fsperm::PrivateDir> {
     let anchor = crate::util::xdg_state_home().join("thegn");
     std::fs::create_dir_all(&anchor)?;
     crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new(REL))
+}
+
+fn default_initial_dir() -> PathBuf {
+    crate::util::xdg_state_home()
+        .join("thegn")
+        .join(INITIAL_REL)
+}
+
+fn open_initial_dir() -> io::Result<crate::fsperm::PrivateDir> {
+    let anchor = crate::util::xdg_state_home().join("thegn");
+    std::fs::create_dir_all(&anchor)?;
+    crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new(INITIAL_REL))
 }
 
 fn open_existing(dir: &Path) -> io::Result<Option<crate::fsperm::PrivateDir>> {
@@ -269,6 +335,149 @@ pub fn run_lease_in(dir: &Path, id: &str, wait: LeaseWait) -> io::Result<Option<
     lease_private(&crate::fsperm::open_private_dir(dir)?, id, wait)
 }
 
+fn valid_initial(attempt: &InitialAttempt) -> bool {
+    attempt.v == 1
+        && valid_id(&attempt.sandbox)
+        && attempt.worktree.len() <= 4096
+        && attempt.env.len() <= 200
+        && !attempt.provider.is_empty()
+        && attempt.provider.len() <= 200
+        && !attempt.account.is_empty()
+        && attempt.account.len() <= 200
+        && attempt
+            .object
+            .as_ref()
+            .is_none_or(|object| valid_id(object))
+        && (attempt.phase == InitialPhase::CreateIntent || attempt.object.is_some())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitialReplayAction {
+    Create,
+    AdoptListed,
+    Resume(String),
+}
+
+/// Decide whether a provider listing can safely satisfy a persisted initial
+/// attempt. Ambiguous generic same-name resources are never adopted.
+pub fn initial_replay_action(
+    attempt: &InitialAttempt,
+    listed_object: Option<&str>,
+) -> io::Result<InitialReplayAction> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "initial provider object is unverified",
+        )
+    };
+    match (attempt.phase, listed_object) {
+        (InitialPhase::CreateIntent, None) => Ok(InitialReplayAction::Create),
+        (InitialPhase::CreateIntent, Some(_)) if attempt.provider == "machine0" => {
+            Ok(InitialReplayAction::AdoptListed)
+        }
+        (InitialPhase::CreateIntent, Some(_)) => Err(invalid()),
+        (InitialPhase::Created | InitialPhase::Seeded, Some(object))
+            if attempt.object.as_deref() == Some(object) =>
+        {
+            Ok(InitialReplayAction::Resume(object.to_string()))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+pub fn read_initial_result(sandbox: &str) -> io::Result<Option<InitialAttempt>> {
+    if !valid_id(sandbox) {
+        return Ok(None);
+    }
+    let private = match open_initial_dir() {
+        Ok(private) => private,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    read_initial_private(&private, sandbox)
+}
+
+fn read_initial_private(
+    private: &crate::fsperm::PrivateDir,
+    sandbox: &str,
+) -> io::Result<Option<InitialAttempt>> {
+    let mut file = match private.open_regular_nofollow(&format!("{sandbox}.json")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((MAX_JOURNAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_JOURNAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "initial attempt is oversized",
+        ));
+    }
+    let attempt = serde_json::from_slice::<InitialAttempt>(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !valid_initial(&attempt) || attempt.sandbox != sandbox {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "initial attempt key mismatch",
+        ));
+    }
+    Ok(Some(attempt))
+}
+
+pub fn read_initial_in(dir: &Path, sandbox: &str) -> io::Result<Option<InitialAttempt>> {
+    if !valid_id(sandbox) {
+        return Ok(None);
+    }
+    let private = match open_existing(dir) {
+        Ok(Some(private)) => private,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    read_initial_private(&private, sandbox)
+}
+
+pub fn write_initial(sandbox: &str, attempt: &InitialAttempt) -> io::Result<()> {
+    write_initial_in(&default_initial_dir(), sandbox, attempt)
+}
+
+pub fn write_initial_in(dir: &Path, sandbox: &str, attempt: &InitialAttempt) -> io::Result<()> {
+    if !valid_id(sandbox) || !valid_initial(attempt) || sandbox != attempt.sandbox {
+        return Err(invalid_id());
+    }
+    let private = if dir == default_initial_dir() {
+        open_initial_dir()?
+    } else {
+        crate::fsperm::ensure_private_dir(dir)?;
+        crate::fsperm::open_private_dir(dir)?
+    };
+    let bytes = serde_json::to_vec(attempt).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("serialize initial attempt: {error}"),
+        )
+    })?;
+    private
+        .write_owner_only_atomic(&format!("{sandbox}.json"), &bytes)
+        .map(|_| ())
+}
+
+pub fn clear_initial(sandbox: &str) -> io::Result<bool> {
+    clear_initial_in(&default_initial_dir(), sandbox)
+}
+
+pub fn clear_initial_in(dir: &Path, sandbox: &str) -> io::Result<bool> {
+    if !valid_id(sandbox) {
+        return Err(invalid_id());
+    }
+    let Some(private) = open_existing(dir)? else {
+        return Ok(false);
+    };
+    private.remove_file(&format!("{sandbox}.json"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentGate {
     Go,
@@ -378,6 +587,120 @@ mod tests {
         let dir = tempfile::tempdir().expect("journal test directory");
         crate::fsperm::ensure_private_dir(dir.path()).expect("private journal test directory");
         dir
+    }
+
+    #[test]
+    fn initial_attempt_round_trips_without_sharing_deferred_journal() {
+        let initial = journal_dir();
+        let deferred = journal_dir();
+        let mut attempt = InitialAttempt::create_intent(
+            "/workspace",
+            "dev",
+            "sandbox-1",
+            "machine0",
+            "account-1",
+        );
+        write_initial_in(initial.path(), "sandbox-1", &attempt).unwrap();
+        assert_eq!(
+            read_initial_in(initial.path(), "sandbox-1").unwrap(),
+            Some(attempt.clone())
+        );
+        assert!(read_in(deferred.path(), "sandbox-1").is_none());
+
+        attempt.advance(InitialPhase::Created);
+        attempt.object = Some("sandbox-1".to_string());
+        write_initial_in(initial.path(), "sandbox-1", &attempt).unwrap();
+        attempt.advance(InitialPhase::Seeded);
+        write_initial_in(initial.path(), "sandbox-1", &attempt).unwrap();
+        write_in(deferred.path(), "sandbox-1", &pending()).unwrap();
+        assert_eq!(
+            read_initial_in(initial.path(), "sandbox-1").unwrap(),
+            Some(attempt)
+        );
+        assert!(read_in(deferred.path(), "sandbox-1").is_some());
+        assert!(clear_initial_in(initial.path(), "sandbox-1").unwrap());
+        assert!(
+            read_initial_in(initial.path(), "sandbox-1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replay_reconciles_only_provider_proven_create_custody() {
+        let mut attempt = InitialAttempt::create_intent(
+            "/workspace",
+            "dev",
+            "sandbox-1",
+            "machine0",
+            "account-1",
+        );
+        assert_eq!(
+            initial_replay_action(&attempt, None).unwrap(),
+            InitialReplayAction::Create
+        );
+        assert_eq!(
+            initial_replay_action(&attempt, Some("sandbox-1")).unwrap(),
+            InitialReplayAction::AdoptListed
+        );
+        attempt.provider = "fly".to_string();
+        assert_eq!(
+            initial_replay_action(&attempt, Some("sandbox-1"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn replay_requires_the_exact_created_object_before_seed_resume() {
+        let mut attempt = InitialAttempt::create_intent(
+            "/workspace",
+            "dev",
+            "sandbox-1",
+            "machine0",
+            "account-1",
+        );
+        attempt.object = Some("provider-object-1".to_string());
+        attempt.advance(InitialPhase::Created);
+        assert_eq!(
+            initial_replay_action(&attempt, Some("provider-object-1")).unwrap(),
+            InitialReplayAction::Resume("provider-object-1".to_string())
+        );
+        assert!(initial_replay_action(&attempt, Some("provider-object-2")).is_err());
+        assert!(initial_replay_action(&attempt, None).is_err());
+    }
+
+    #[test]
+    fn initial_attempt_rejects_corrupt_oversized_and_wrong_key_records() {
+        let dir = journal_dir();
+        let path = dir.path().join("sandbox-1.json");
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(
+            read_initial_in(dir.path(), "sandbox-1").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::write(&path, vec![b'x'; MAX_JOURNAL_BYTES + 1]).unwrap();
+        assert_eq!(
+            read_initial_in(dir.path(), "sandbox-1").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut attempt = InitialAttempt::create_intent(
+            "/workspace",
+            "dev",
+            "sandbox-1",
+            "machine0",
+            "account-1",
+        );
+        attempt.sandbox = "sandbox-2".to_string();
+        let bytes = serde_json::to_vec(&attempt).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            read_initial_in(dir.path(), "sandbox-1").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     fn pending() -> Journal {

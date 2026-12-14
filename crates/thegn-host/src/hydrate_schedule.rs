@@ -149,6 +149,7 @@ fn fleet_every_slots(cfg: &Config) -> Option<u64> {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
             EnvProviderKind::Custom
+                | EnvProviderKind::ClaudeManaged
         )
     });
     ((provider_env || cfg.model_proxy.enabled) && bars_place(&cfg.bars, "fleet"))
@@ -646,6 +647,21 @@ mod tests {
             .env
             .insert("local".into(), thegn_core::config::EnvConfig::default());
         assert_eq!(ScheduleConfig::from_config(&custom).fleet_every_slots, None);
+
+        // Managed Agents is worker-only, so it must not arm sandbox fleet polling.
+        let mut managed = Config::default();
+        managed.env.insert(
+            "cloud-dev".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "claude-managed".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(ScheduleConfig::from_config(&managed).fleet_every_slots, None);
 
         // A fly env arms the five-minute slot.
         let mut fly = Config::default();

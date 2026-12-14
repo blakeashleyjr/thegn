@@ -3748,7 +3748,8 @@ pub use crate::config_forge::{ForgeConfig, ForgeKind};
 // keep this god-file flat; re-exported so `config::{Preset, PresetMode}` paths
 // keep working.
 pub use crate::config_issues::{
-    GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssuesConfig, JiraConfig, LinearConfig,
+    GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssueStartConfig, IssuesConfig,
+    JiraConfig, LinearConfig,
 };
 pub use crate::config_loc::LocConfig;
 // The `[pipeline]` / `[[pipeline.stages]]` family lives in `config_pipeline`
@@ -3766,7 +3767,7 @@ pub use crate::config_calendar::{
 // reason `[calendar]` does.
 pub use crate::config_weather::{WeatherConfig, WeatherProviderKind, WeatherUnits};
 // `[inbox]` (THE-2214): global-only, in no overlay; its own module.
-pub use crate::config_inbox::{InboxAccount, InboxConfig, InboxKind};
+pub use crate::config_inbox::{InboxAccount, InboxConfig, InboxKind, SlackSocketConfig};
 
 /// `[apps]` — top-level sub-app tab ordering and startup focus.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]

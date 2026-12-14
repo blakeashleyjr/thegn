@@ -53,6 +53,33 @@ pub struct InboxConfig {
     // --- arrays of tables ---
     /// `[[inbox.accounts]]` — where items come from.
     pub accounts: Vec<InboxAccount>,
+    /// `[inbox.slack_socket]` — the opt-in Slack Socket Mode event source.
+    pub slack_socket: SlackSocketConfig,
+}
+
+/// Slack Socket Mode credentials and workspace admission policy.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlackSocketConfig {
+    /// Explicit consent switch. No socket is opened when false.
+    pub enabled: bool,
+    /// Slack app-level token (`xapp-…`) stored as a SecretRef.
+    pub app_token: String,
+    /// Stable Slack bot user id used to suppress self-authored events.
+    pub bot_user_id: String,
+    /// Workspace/team ids whose events may be normalized.
+    pub allowed_workspaces: Vec<String>,
+}
+
+impl std::fmt::Debug for SlackSocketConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackSocketConfig")
+            .field("enabled", &self.enabled)
+            .field("app_token", &redact_set(&self.app_token))
+            .field("bot_user_id", &self.bot_user_id)
+            .field("allowed_workspaces", &self.allowed_workspaces)
+            .finish()
+    }
 }
 
 impl Default for InboxConfig {
@@ -61,6 +88,7 @@ impl Default for InboxConfig {
             enabled: false,
             poll_interval_secs: 300,
             accounts: Vec::new(),
+            slack_socket: SlackSocketConfig::default(),
         }
     }
 }
@@ -223,6 +251,28 @@ impl InboxConfig {
     /// Every semantic problem, as `inbox.accounts[i].<key>: ...` strings.
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
+        if self.slack_socket.enabled {
+            let reference = SecretRef::parse(&self.slack_socket.app_token, BareAs::Literal);
+            if reference.is_literal() || !reference.is_configured() {
+                errs.push(
+                    "inbox.slack_socket.app_token: must be a secret ref (keyring:/env:/file:)"
+                        .into(),
+                );
+            }
+            if self.slack_socket.allowed_workspaces.is_empty() {
+                errs.push(
+                    "inbox.slack_socket.allowed_workspaces: must not be empty when enabled".into(),
+                );
+            }
+        }
+        let mut workspaces = BTreeSet::new();
+        for (index, workspace) in self.slack_socket.allowed_workspaces.iter().enumerate() {
+            if workspace.trim().is_empty() || !workspaces.insert(workspace) {
+                errs.push(format!(
+                    "inbox.slack_socket.allowed_workspaces[{index}]: must be non-empty and unique"
+                ));
+            }
+        }
         let mut names = BTreeSet::new();
         for (i, account) in self.accounts.iter().enumerate() {
             let at = format!("inbox.accounts[{i}]");
@@ -417,6 +467,9 @@ mod tests {
         assert!(!c.enabled);
         assert_eq!(c.poll_interval_secs, 300);
         assert!(c.accounts.is_empty());
+        assert!(!c.slack_socket.enabled);
+        assert!(c.slack_socket.app_token.is_empty());
+        assert!(c.slack_socket.allowed_workspaces.is_empty());
         assert!(c.validate().is_empty());
         let a = InboxAccount::default();
         assert_eq!(a.kind, InboxKind::Command);
@@ -470,6 +523,33 @@ mod tests {
     fn unknown_keys_are_refused() {
         assert!(toml::from_str::<InboxConfig>("bogus = 1").is_err());
         assert!(toml::from_str::<InboxConfig>("[[accounts]]\nname = \"a\"\nnope = 1").is_err());
+    }
+
+    #[test]
+    fn slack_socket_requires_secret_ref_and_workspace_allowlist_only_when_enabled() {
+        let disabled: InboxConfig = toml::from_str(
+            "[slack_socket]\napp_token = \"literal-is-inert-while-disabled\"",
+        )
+        .unwrap();
+        assert!(disabled.validate().is_empty());
+
+        let enabled: InboxConfig = toml::from_str(
+            "[slack_socket]\nenabled = true\napp_token = \"plain-token\"",
+        )
+        .unwrap();
+        let errors = enabled.validate();
+        assert!(errors.iter().any(|error| error.contains("app_token")));
+        assert!(errors.iter().any(|error| error.contains("allowed_workspaces")));
+
+        let configured: InboxConfig = toml::from_str(
+            concat!(
+                "[slack_socket]\nenabled = true\n",
+                "app_token = \"keyring:slack-app\"\n",
+                "allowed_workspaces = [\"T123\"]",
+            ),
+        )
+        .unwrap();
+        assert!(configured.validate().is_empty());
     }
 
     #[test]

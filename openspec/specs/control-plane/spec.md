@@ -1468,10 +1468,20 @@ Daemon-backed panes SHALL query the authoritative roster of the daemon used for
 the failed attach before opening a fresh replacement. Query errors MUST NOT
 authorize replacement, and checking absence MUST NOT start another daemon.
 
-#### Scenario: A persisted session was reaped
+#### Scenario: A persisted session was reaped with a deferred fallback
 
-- **WHEN** attachment fails and the same daemon's successful roster omits the session
-- **THEN** restoration opens one fresh session and emits the existing fallback event
+- **WHEN** attachment fails, a deferred fallback is supplied, and the same daemon's successful roster omits the session
+- **THEN** restoration resolves the deferred fresh launch configuration once, opens one fresh session, and emits the existing fallback event
+
+#### Scenario: A live session is restored with a deferred fallback
+
+- **WHEN** attachment succeeds, replays the live session snapshot, and a deferred fallback is supplied
+- **THEN** restoration does not resolve the deferred fallback or open a replacement launch
+
+#### Scenario: Replacement resolution is cancelled or fails
+
+- **WHEN** the pane closes during deferred replacement resolution, or resolution fails
+- **THEN** restoration discards the unresolved replacement and opens no fresh session
 
 #### Scenario: The daemon cannot answer
 

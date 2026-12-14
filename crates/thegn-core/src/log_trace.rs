@@ -200,7 +200,10 @@ impl Role {
 /// records must be filtered by their real target in both the configured sink
 /// and the always-on ring. These directives are appended last even when
 /// `THEGN_LOG` is set, so a user filter cannot re-enable the noise.
-const NOISY_LOG_DIRECTIVE: &str = "log=error,tokei=error,ignore=error,globset=error";
+const NOISY_LOG_DIRECTIVE: &str = concat!(
+    "log=error,tokei=error,ignore=error,globset=error,",
+    "tungstenite=off,tokio_tungstenite=off"
+);
 
 fn noisy_log_target(target: &str) -> bool {
     ["tokei", "ignore", "globset"].iter().any(|prefix| {
@@ -1174,12 +1177,13 @@ mod tests {
             assert!(filter.contains("info"), "{filter}");
             assert!(filter.contains("log=error"), "{filter}");
             assert!(filter.contains("tokei=error"), "{filter}");
+            assert!(filter.contains("tungstenite=off"), "{filter}");
             assert!(!level_requested());
         }
         {
             let _env = crate::testenv::EnvGuard::set(&[("THEGN_LOG", "thegn_core=trace")]);
             let filter = level_filter(LogLevel::Warn).to_string();
-            assert!(filter.starts_with("thegn_core=trace"), "{filter}");
+            assert!(filter.contains("thegn_core=trace"), "{filter}");
             for directive in NOISY_LOG_DIRECTIVE.split(',') {
                 assert!(filter.contains(directive), "{filter}");
             }
@@ -1211,6 +1215,36 @@ mod tests {
         ] {
             assert_eq!(noisy_log_target(target), expected, "target={target}");
         }
+    }
+
+    #[test]
+    fn trace_filter_drops_tungstenite_ticket_and_frame_bodies() {
+        let ticket = "slack-socket-ticket-sentinel";
+        let message = "slack-event-body-sentinel";
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(BufWriter(output.clone()))
+            .event_format(Brand {
+                ansi: false,
+                timestamp: false,
+                json: false,
+            });
+        let filter = EnvFilter::new("trace,tungstenite=off,tokio_tungstenite=off");
+        let subscriber = tracing_subscriber::registry().with(filter).with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(
+                target: "tungstenite::handshake::client",
+                "request GET /?ticket={ticket}"
+            );
+            tracing::trace!(
+                target: "tungstenite::protocol::mod",
+                "Received message {message}"
+            );
+        });
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(!output.contains(ticket), "{output}");
+        assert!(!output.contains(message), "{output}");
+        assert!(output.is_empty(), "{output}");
     }
 
     #[test]

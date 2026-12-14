@@ -284,7 +284,10 @@ fn overlay_devcontainer(
     }
     let source_present = match &dc.source {
         ImageSource::Image(image) => !image.is_empty(),
-        ImageSource::Build(_) | ImageSource::Compose(_) => true,
+        ImageSource::Build(_) => true,
+        // The CLI may invoke a standalone docker-compose binary whose daemon
+        // selection can diverge from host inspection and cleanup commands.
+        ImageSource::Compose(_) => false,
     };
     let inventory = devcontainer::recognized_unapplied(dc);
     // The CLI consumes the original repo file, so it is only safe when every

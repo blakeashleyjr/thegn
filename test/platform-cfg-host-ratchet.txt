@@ -181,3 +181,8 @@ cmd/session_track.rs
 cmd/bundle.rs
 # TEST-ONLY cfg (ssh_shim.rs, THE-3477): a Linux-only fake-ssh fixture test.
 ssh_shim.rs
+# TEST-ONLY cfg (dint-2 integration, THE-514-S1): a symlinked drawer worktree identity test.
+drawer_state.rs
+# hibernator.rs (dint-2 integration, THE-442): path_authority encodes raw Unix path bytes
+# for snapshot authority keys; move behind a platform:: helper.
+hibernator.rs

@@ -65,3 +65,18 @@ require operator authorization.
 - **WHEN** `workers.approve` is registered in the capability catalog
 - **THEN** it is limited to operator surfaces, absent from MCP and plugins, and
   its operator route requires operator authorization
+
+### Requirement: Claude Managed Agents are an experimental metered provider
+
+The configuration provider kind `claude-managed` SHALL select the Managed
+Agents worker provider on `Placement::AgentOnly`. It SHALL use the metered
+billing class and remain unavailable on the stable channel until promoted.
+It SHALL NOT be labeled live-unverified without evidence that warrants that
+label.
+
+#### Scenario: Claude Managed Agents provider kind is parsed
+
+- **WHEN** an agent-only environment configures `provider = "claude-managed"`
+- **THEN** the provider kind is recognized as `claude-managed`
+- **AND** it remains gated from the stable channel
+- **AND** it is not marked live-unverified

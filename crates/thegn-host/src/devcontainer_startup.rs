@@ -1,7 +1,7 @@
 //! One admitted devcontainer startup. Caller deadlines do not surrender child,
 //! pipe or possible resource ownership. No signals or automatic reconciliation.
 
-use super::{DevcontainerProvider, DevcontainerSession, PreparedStartup};
+use super::{DevcontainerProvider, DevcontainerSession, OciEndpoint, PreparedStartup};
 use std::any::Any;
 use std::collections::HashMap;
 use std::io::Read;
@@ -112,6 +112,7 @@ impl StartFailure {
 
 /// Borrowed input only: refusal cannot destroy an unadmitted provider/factory.
 pub(crate) struct StartInputs<'a> {
+    pub endpoint: &'a OciEndpoint,
     pub workspace: &'a Path,
     pub config_path: &'a Path,
     pub config_identity: &'a thegn_core::devcontainer_select::SelectedIdentity,
@@ -121,6 +122,7 @@ pub(crate) struct StartInputs<'a> {
 }
 
 struct Request {
+    endpoint: OciEndpoint,
     workspace: PathBuf,
     config_path: PathBuf,
     config_identity: thegn_core::devcontainer_select::SelectedIdentity,
@@ -306,6 +308,7 @@ impl StartupController {
             armed: true,
         };
         *operation.initial.lock().unwrap_or_else(|e| e.into_inner()) = Some(Request {
+            endpoint: inputs.endpoint.clone(),
             workspace: inputs.workspace.to_path_buf(),
             config_path: inputs.config_path.to_path_buf(),
             config_identity: inputs.config_identity.clone(),
@@ -483,14 +486,15 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
         operation.not_started(StartReason::ProbeUnavailable);
         return;
     }
-    resources.prepared = match provider.prepare_start(
-        &request.workspace,
-        &request.config_path,
-        &request.config_identity,
-        &request.digest,
-        &request.content,
-        &request.env,
-    ) {
+    resources.prepared = match provider.prepare_start(super::ProviderStartInput {
+        endpoint: &request.endpoint,
+        workspace_folder: &request.workspace,
+        config_path: &request.config_path,
+        config_identity: &request.config_identity,
+        config_digest: &request.digest,
+        config_content: &request.content,
+        env: &request.env,
+    }) {
         Ok(prepared) => Some(prepared),
         Err(_) => {
             operation.not_started(StartReason::Preparation);

@@ -383,6 +383,38 @@ next-event, or busy time. A cancellation-only iCalendar component without
 `DTSTART` SHALL remove its matching occurrence or series, subject to `SEQUENCE`
 ordering.
 
+The iCalendar parser SHALL retain each event's optional `SEQUENCE` and report
+effective cancellation records with the component UID, optional
+`RECURRENCE-ID`, and optional `SEQUENCE`; providers add source and resource
+identity. Missing `SEQUENCE` sorts as revision zero, while the retained
+metadata remains absent. For event components with the same UID and recurrence
+identity, lower revisions are discarded and all tied highest revisions remain
+in document order. A bodyless master cancellation at a revision equal to the
+newest event revision cancels the series; a lower revision is ignored. A full
+cancelled master retains the existing event precedence and does not trigger
+series-wide removal. Cancellation components need no `DTSTART` or `DTEND`.
+
+#### Scenario: A bodyless cancellation preserves its target and revision
+
+- **WHEN** a cancellation component contains a UID, optional `RECURRENCE-ID`,
+  and optional `SEQUENCE` without event times
+- **THEN** the parser reports the exact series or instance identity and the
+  supplied revision without requiring `DTSTART` or `DTEND`
+
+#### Scenario: Revisions tie within one document
+
+- **WHEN** event components share a UID and recurrence identity with equal
+  highest sequence values
+- **THEN** all tied components remain in document order, and cancellation
+  records identify cancelled tied revisions
+
+#### Scenario: Bodyless master cancellations tie
+
+- **WHEN** bodyless master cancellations share a UID and the highest revision,
+  including a missing sequence tied with explicit `SEQUENCE:0`
+- **THEN** each cancellation record remains in document order, and the series
+  is removed once
+
 #### Scenario: A tentative event is displayed
 
 - **WHEN** a tentative event appears in the selected day

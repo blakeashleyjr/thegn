@@ -142,14 +142,14 @@ impl std::fmt::Display for ReplayStage {
 /// TG-HEAD <sha|none>
 /// TG-BRANCH <name>
 /// TG-ART <name> <bytes> <sha256>     (one line per non-empty artifact)
+/// TG-CAPTURE-OK
 /// ```
 ///
 /// The script never creates `dir`: the caller first runs
 /// [`stage_dir_script`] (private, exclusive `mkdir`) and fails closed when that
 /// fails, so no artifact ever touches a predictable or pre-planted path.
-/// Every capture stage is independently guarded and non-fatal; the trailer
-/// only reports artifacts that exist and are non-empty, so a partial capture
-/// is visible (not silently trusted) on the host side.
+/// Every required capture stage must succeed. The completion marker prevents
+/// the host from trusting a partial artifact report.
 pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
     let wd = sh_quote(workdir);
     let bundle = sh_quote(&staged_artifact_path(dir, "bundle"));
@@ -158,20 +158,29 @@ pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
     let list = sh_quote(&staged_artifact_path(dir, "list"));
     let qdir = sh_quote(dir);
     format!(
-        "cd {wd} || exit 1; \
-         git bundle create {bundle} HEAD --not --remotes >/dev/null 2>&1 || true; \
-         git diff HEAD --binary > {patch} 2>/dev/null || true; \
-         git ls-files --others --exclude-standard -z > {list} 2>/dev/null || true; \
-         if [ -s {list} ]; then tar -C {wd} --null -T {list} -czf {tar} 2>/dev/null || true; fi; \
-         rm -f -- {list} 2>/dev/null; \
-         echo \"TG-HEAD $(git rev-parse HEAD 2>/dev/null || echo none)\"; \
-         echo \"TG-BRANCH $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)\"; \
+        "cd {wd} || exit 1; git rev-parse --git-dir >/dev/null 2>&1 || exit 1; \
+         if git rev-parse --verify HEAD >/dev/null 2>&1; then \
+           git bundle create {bundle} HEAD --not --remotes >/dev/null 2>&1 || exit 1; \
+           git diff HEAD --binary > {patch} 2>/dev/null || exit 1; \
+           head=$(git rev-parse HEAD 2>/dev/null) || exit 1; \
+           branch=$(git symbolic-ref --short HEAD 2>/dev/null) || branch=HEAD; \
+         else \
+           head=none; branch=$(git symbolic-ref --short HEAD 2>/dev/null) || exit 1; \
+           : > {patch} || exit 1; \
+         fi; \
+         git ls-files --others --exclude-standard -z > {list} 2>/dev/null || exit 1; \
+         if [ -s {list} ]; then tar -C {wd} --null -T {list} -czf {tar} 2>/dev/null || exit 1; fi; \
+         rm -f -- {list} || exit 1; \
+         echo \"TG-HEAD $head\"; \
+         echo \"TG-BRANCH $branch\"; \
          for n in bundle patch tar; do \
            p={qdir}/$n; \
            if [ -s \"$p\" ]; then \
-             echo \"TG-ART $n $(wc -c < \"$p\" | tr -d ' ') $(sha256sum \"$p\" | cut -d' ' -f1)\"; \
+             bytes=$(wc -c < \"$p\") || exit 1; bytes=$(printf '%s' \"$bytes\" | tr -d ' ') || exit 1; \
+             sha=$(sha256sum \"$p\") || exit 1; sha=${{sha%% *}}; \
+             echo \"TG-ART $n $bytes $sha\"; \
            fi; \
-         done"
+         done; echo TG-CAPTURE-OK"
     )
 }
 
@@ -183,9 +192,12 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
     let mut head = None;
     let mut branch = None;
     let mut artifacts = Vec::new();
+    let mut complete = false;
     for line in out.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("TG-HEAD ") {
+        if line == "TG-CAPTURE-OK" {
+            complete = true;
+        } else if let Some(rest) = line.strip_prefix("TG-HEAD ") {
             let h = rest.trim();
             head = Some((h != "none" && !h.is_empty()).then(|| h.to_string()));
         } else if let Some(rest) = line.strip_prefix("TG-BRANCH ") {
@@ -211,6 +223,9 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
                 sha256: sha.to_ascii_lowercase(),
             });
         }
+    }
+    if !complete {
+        return Err("capture report missing TG-CAPTURE-OK (capture was incomplete)".into());
     }
     let head = head.ok_or("capture report missing TG-HEAD (script did not run to completion)")?;
     Ok(CaptureReport {
@@ -409,7 +424,7 @@ pub fn bundle_seed_script(
         "fail() {{ printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
          contains() {{ git -C {wd} merge-base --is-ancestor {oid} HEAD >/dev/null 2>&1; }}; \
          cleanup() {{ rm -f -- {bundle} || fail cleanup; rmdir -- \"$(dirname -- {bundle})\" 2>/dev/null || :; }}; \
-         if [ -e {wd}/.git ] && contains; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
+         if [ -e {wd}/.git ] && contains && git -C {wd} diff-index --quiet HEAD -- 2>/dev/null; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
          [ -s {bundle} ] || fail bundle; \
          mkdir -p -- {wd} || fail workdir; \
          if [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ]; then \
@@ -417,7 +432,10 @@ pub fn bundle_seed_script(
            git -C {wd} checkout -q -f -B {br} {remote_ref} -- 2>&1 || fail checkout; \
            git -C {wd} remote remove origin 2>&1 || fail remote; \
          else \
-           if [ ! -e {wd}/.git ]; then git -C {wd} init -q 2>&1 || fail init; fi; \
+           if [ ! -e {wd}/.git ]; then \
+             [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
+             git -C {wd} init -q 2>&1 || fail init; \
+           fi; \
            git -C {wd} fetch -q {bundle} {src} 2>&1 || fail fetch; \
            if git -C {wd} rev-parse -q --verify {local_ref} >/dev/null 2>&1; then \
              git -C {wd} checkout -q {br} -- 2>&1 || fail checkout; \
@@ -450,11 +468,13 @@ pub fn shallow_seed_script(
     format!(
         "fail() {{ printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
          cleanup() {{ rm -f -- {pack} {shallow} || fail cleanup; rmdir -- \"$(dirname -- {pack})\" 2>/dev/null || :; }}; \
-         if [ -e {wd}/.git ] && [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ]; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
+         if [ -e {wd}/.git ] && [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] && git -C {wd} diff-index --quiet HEAD -- 2>/dev/null; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
          [ -s {pack} ] && [ -f {shallow} ] || fail artifact_validation; \
          mkdir -p -- {wd} || fail workdir; \
-         [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
-         git -C {wd} init -q 2>&1 || fail init; \
+         if [ ! -e {wd}/.git ]; then \
+           [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
+           git -C {wd} init -q 2>&1 || fail init; \
+         fi; \
          if [ -s {shallow} ]; then cp -- {shallow} {wd}/.git/shallow || fail boundary; fi; \
          git -C {wd} index-pack --stdin < {pack} 2>&1 || fail index; \
          git -C {wd} update-ref refs/heads/{br} {oid} 2>&1 || fail ref; \
@@ -601,6 +621,8 @@ mod tests {
         assert!(s.contains("remote remove origin"));
         assert!(s.contains("merge -q --ff-only refs/thegn/seed"));
         assert!(s.contains("contains || fail verify"));
+        assert!(s.contains("diff-index --quiet HEAD --"));
+        assert!(s.contains("if [ ! -e '/work/it'\\''s here'/.git ]; then"));
         assert!(s.contains("rm -f -- '/tmp/st g/bundle'"));
         assert!(
             !s.contains("--force") && !s.contains("+refs/"),
@@ -622,6 +644,8 @@ mod tests {
         assert!(script.contains("update-ref refs/heads/feat/x"));
         assert!(script.contains("fail checkout"));
         assert!(script.contains(OID));
+        assert!(script.contains("diff-index --quiet HEAD --"));
+        assert!(script.contains("if [ ! -e '/work/it'\\''s here'/.git ]; then"));
     }
 
     #[test]
@@ -842,7 +866,7 @@ mod tests {
             + &"a".repeat(64)
             + "\nTG-ART tar 99 "
             + &"B".repeat(64)
-            + "\n";
+            + "\nTG-CAPTURE-OK\n";
         let r = parse_capture_output(&out).unwrap();
         assert_eq!(
             r.head.as_deref(),
@@ -859,7 +883,7 @@ mod tests {
 
     #[test]
     fn parse_maps_unborn_head_to_none_and_no_artifacts_to_empty() {
-        let out = "TG-HEAD none\nTG-BRANCH HEAD\n";
+        let out = "TG-HEAD none\nTG-BRANCH HEAD\nTG-CAPTURE-OK\n";
         let r = parse_capture_output(out).unwrap();
         assert_eq!(r.head, None);
         assert!(r.is_empty());
@@ -879,6 +903,7 @@ mod tests {
         assert!(parse_capture_output(&format!("{head}TG-ART tar big {sha}\n")).is_err());
         // Bad hash (wrong length / non-hex).
         assert!(parse_capture_output(&format!("{head}TG-ART tar 12 abc\n")).is_err());
+        assert!(parse_capture_output("TG-HEAD none\nTG-BRANCH HEAD\n").is_err());
         let bad = "z".repeat(64);
         assert!(parse_capture_output(&format!("{head}TG-ART tar 12 {bad}\n")).is_err());
     }

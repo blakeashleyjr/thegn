@@ -71,3 +71,8 @@ plugin/proc_tests.rs
 # sessions.rs: one TEST-ONLY `#[cfg(unix)]` symlinked-transcript test (THE-3347);
 # no production cfg.
 sessions.rs
+# TEST-ONLY cfg (dint-2 integration, THE-787-S1): typed branch-ref fixture.
+git/mod.rs
+# snapshot/fs.rs (dint-2 integration, THE-442): private-directory and single-link file
+# checks read Unix mode bits; move behind thegn_core::fsperm.
+snapshot/fs.rs

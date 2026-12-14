@@ -33,6 +33,25 @@ poll_interval_secs = 300   # default for accounts; never below 60
 `[inbox]` is read from your global config only. It is not honoured in a repo,
 workspace or profile overlay, and the Lead cannot set it.
 
+## Slack Socket Mode
+
+The Slack Socket Mode adapter is off by default. It accepts events only from
+the listed workspace ids and requires the app-level token as a SecretRef.
+Mention and thread-reply events are normalized for a future intake consumer;
+this adapter does not start agent runs.
+
+```toml
+[inbox.slack_socket]
+enabled = true
+app_token = "keyring:slack-app"
+bot_user_id = "U123456"
+allowed_workspaces = ["T123456"]
+```
+
+`thegn secret set slack-app` reads the token from stdin and prints a SecretRef.
+Use that reference as `app_token`; it may be a `keyring:` or `file:` reference.
+The token value must not appear in config.
+
 ## Accounts
 
 Each `[[inbox.accounts]]` entry has a `name` (lowercase letters, digits, `_`

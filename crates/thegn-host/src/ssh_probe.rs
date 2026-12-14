@@ -50,9 +50,29 @@ pub(crate) fn probe(ssh: &SshPlacement, path: Option<&str>) -> SshStatus {
 
 /// Probe using a caller-owned deadline shared across a larger SSH phase.
 pub(crate) fn probe_until(ssh: &SshPlacement, path: Option<&str>, deadline: Instant) -> SshStatus {
+    probe_shared_until(status_cache(), ssh, path, deadline, Instant::now, run_probe)
+}
+
+fn status_cache() -> &'static std::sync::Mutex<ProbeCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()));
-    probe_shared_until(cache, ssh, path, deadline, Instant::now, run_probe)
+    CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()))
+}
+
+/// Record a transport failure observed by worktree sync for the same status
+/// cache used by `env status` and its control-API report.
+pub(crate) fn mark_unreachable(ssh: &SshPlacement) {
+    let status = SshStatus {
+        host: ssh.host.clone(),
+        reachable: false,
+        worktree_path: None,
+        dtach: None,
+        mosh_server: None,
+        probe_result: SshProbeResult::Unreachable,
+    };
+    status_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(ssh, Instant::now(), &status);
 }
 
 /// The cache lock is held only to read or record a sample, never across the

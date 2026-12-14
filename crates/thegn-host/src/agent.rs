@@ -743,7 +743,9 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     if placement.is_local()
         && projection.is_none()
         && !unresolved_selection
+        && !crate::host_flow::has_ready_remote_oci(worktree)
         && crate::devcontainer_provider::can_honor_sandbox(&sb)
+        && let Some(endpoint) = crate::devcontainer_provider::resolve_oci_endpoint(&sb)
         && let Some(dc) = &devcontainer
         && dc.provider_eligible
     {
@@ -759,6 +761,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         )?;
         if prepare_devcontainer(
             crate::devcontainer_provider::startup::StartInputs {
+                endpoint: &endpoint,
                 workspace: Path::new(worktree),
                 config_path: &dc.config_path,
                 config_identity: &dc.config_identity,
@@ -3819,7 +3822,12 @@ fn provision_provider_env_inner_run(
         && journal::read(&id).is_some()
     {
         match journal::run_lease(&id, journal::LeaseWait::Try) {
-            Ok(lease) => return Ok(ProvisionOutcome::pending(&id, lease)),
+            Ok(lease) => {
+                if let Err(error) = journal::clear_initial(&id) {
+                    tracing::debug!(target: "thegn::provider", %id, %error, "could not clear seeded initial attempt on prompt-first handoff");
+                }
+                return Ok(ProvisionOutcome::pending(&id, lease));
+            }
             Err(error) => {
                 tracing::warn!(
                     target: "thegn::provider",
@@ -3832,7 +3840,11 @@ fn provision_provider_env_inner_run(
     }
     let phase = mode.phase();
     let mut _held = match mode {
-        ProvisionMode::All | ProvisionMode::Foreground => None,
+        ProvisionMode::All | ProvisionMode::Foreground => Some(
+            journal::run_lease(&id, journal::LeaseWait::Block)?.ok_or_else(|| {
+                anyhow::anyhow!("could not acquire initial provision lease for {id}")
+            })?,
+        ),
         ProvisionMode::Deferred(lease) => Some(lease),
     };
     let mut deferred_only = phase == Phase::Deferred;
@@ -3867,6 +3879,56 @@ fn provision_provider_env_inner_run(
     // Surface the create/list phase (which precedes the step plan below) as a
     // labeled active step + a log breadcrumb — this is the phase that, untimed,
     // hung provisioning on startup, so make it observable rather than a blank.
+    let provider_kind = pc.provider.trim().to_ascii_lowercase();
+    let initial_attempt = if deferred_only {
+        None
+    } else {
+        let account = crate::provider_factory::managed_custody_account(pc);
+        let attempt = match journal::read_initial_result(&id)? {
+            Some(attempt)
+                if attempt.worktree == worktree
+                    && attempt.env == env_name
+                    && attempt.sandbox == id
+                    && attempt.provider == provider_kind
+                    && attempt.account == account =>
+            {
+                Some(attempt)
+            }
+            Some(_) => anyhow::bail!(
+                "initial provider attempt for sandbox {id} belongs to a different worktree, env, provider or account"
+            ),
+            None => {
+                let listed = block_on_provider(|| async { provider.list().await })?;
+                if listed.iter().any(|object| object == &id) {
+                    None
+                } else {
+                    let attempt = journal::InitialAttempt::create_intent(
+                        worktree,
+                        env_name,
+                        &id,
+                        &provider_kind,
+                        &account,
+                    );
+                    journal::write_initial(&id, &attempt)?;
+                    Some(attempt)
+                }
+            }
+        };
+        if let Some(attempt) = attempt.as_ref() {
+            let listed = block_on_provider(|| async { provider.list().await })?;
+            let listed_object = listed
+                .iter()
+                .find(|object| object.as_str() == attempt.sandbox.as_str())
+                .map(String::as_str);
+            match journal::initial_replay_action(attempt, listed_object)? {
+                journal::InitialReplayAction::Create
+                | journal::InitialReplayAction::AdoptListed
+                | journal::InitialReplayAction::Resume(_) => {}
+            }
+        }
+        attempt
+    };
+    let initial_attempt = std::sync::Mutex::new(initial_attempt);
     let created = if deferred_only {
         false
     } else {
@@ -3877,8 +3939,69 @@ fn provision_provider_env_inner_run(
         }]);
         tracing::debug!(target: "thegn::startup", %id, "provider ensure_exists (create/list)");
         let create_started = std::time::Instant::now();
-        match block_on_provider(|| async { provider.ensure_exists(&id).await }) {
-            Ok(created) => {
+        match block_on_provider(|| async { provider.ensure_exists_with_object(&id).await }) {
+            Ok((created, object)) => {
+                if created {
+                    let destroy_config = pc.clone();
+                    let destroy_owner = owner.clone();
+                    let destroy_worktree = worktree.to_string();
+                    let provisioned_name = id.clone();
+                    *created_sandbox = provision_guard_for_ensure_result(
+                        true,
+                        id.clone(),
+                        Box::new(move |sandbox_name| {
+                            let destroy_provider =
+                                crate::provider_factory::provider_for_named_owned(
+                                    &destroy_config,
+                                    sandbox_name,
+                                    destroy_owner.as_deref(),
+                                    &destroy_worktree,
+                                )
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("provider could not be rebuilt for destroy")
+                                })?;
+                            block_on_provider(|| async move {
+                                destroy_provider.destroy(sandbox_name).await
+                            })
+                        }),
+                    );
+                    tracing::debug!(target: "thegn::startup", %provisioned_name, "registered new sandbox rollback guard");
+                }
+                if let Some(attempt) = initial_attempt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    if created {
+                        attempt.object = Some(object.clone());
+                        attempt.advance(journal::InitialPhase::Created);
+                        if let Err(error) = journal::write_initial(&id, attempt) {
+                            tracing::warn!(target: "thegn::provider", %id, %error, "created sandbox checkpoint failed; create intent remains recoverable");
+                        }
+                    } else if attempt.phase == journal::InitialPhase::CreateIntent {
+                        anyhow::ensure!(
+                            provider_kind == "machine0",
+                            "cannot prove ownership of listed sandbox {id} after interrupted create"
+                        );
+                        attempt.object = Some(object.clone());
+                        attempt.advance(journal::InitialPhase::Created);
+                        journal::write_initial(&id, attempt)?;
+                    } else {
+                        anyhow::ensure!(
+                            attempt.object.as_deref() == Some(object.as_str())
+                                && block_on_provider(|| async { provider.list().await })?
+                                    .iter()
+                                    .any(
+                                        |listed| Some(listed.as_str()) == attempt.object.as_deref()
+                                    ),
+                            "recorded provider object for sandbox {id} is missing or changed"
+                        );
+                    }
+                    anyhow::ensure!(
+                        object == id,
+                        "provider object identity {object} cannot be addressed as sandbox {id}"
+                    );
+                }
                 tracing::info!(
                     target: "thegn::startup",
                     %id,
@@ -3901,27 +4024,6 @@ fn provision_provider_env_inner_run(
         }
     };
     tracing::debug!(target: "thegn::startup", %id, created, "sandbox ensured");
-    if created {
-        let destroy_config = pc.clone();
-        let destroy_owner = owner.clone();
-        let destroy_worktree = worktree.to_string();
-        let provisioned_name = id.clone();
-        *created_sandbox = provision_guard_for_ensure_result(
-            true,
-            id.clone(),
-            Box::new(move |sandbox_name| {
-                let destroy_provider = crate::provider_factory::provider_for_named_owned(
-                    &destroy_config,
-                    sandbox_name,
-                    destroy_owner.as_deref(),
-                    &destroy_worktree,
-                )
-                .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
-                block_on_provider(|| async move { destroy_provider.destroy(sandbox_name).await })
-            }),
-        );
-        tracing::debug!(target: "thegn::startup", %provisioned_name, "registered new sandbox rollback guard");
-    }
 
     // A freshly created sprite cold-boots (Firecracker) for a few seconds; gate the
     // first fs/exec on a bounded readiness probe so we don't race the boot — the
@@ -4019,7 +4121,9 @@ fn provision_provider_env_inner_run(
     let mut action = journal::phase_action(phase, read_marker());
     if action == journal::PhaseAction::WaitThenRunDeferred {
         drop(_gate.take());
-        _held = journal::run_lease(&id, journal::LeaseWait::Block)?;
+        if _held.is_none() {
+            _held = journal::run_lease(&id, journal::LeaseWait::Block)?;
+        }
         _gate = Some(crate::provision_gate::sandbox_lock(&id));
         deferred_only = true;
         action = journal::phase_action(Phase::Deferred, read_marker());
@@ -4028,6 +4132,9 @@ fn provision_provider_env_inner_run(
         journal::PhaseAction::ShortCircuit => {
             if let Err(error) = journal::clear(&id) {
                 tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed provision journal");
+            }
+            if let Err(error) = journal::clear_initial(&id) {
+                tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed initial attempt");
             }
             crate::provider_workdir::mark_provisioned(&id);
             // A credential-free kind never receives agent auth, and never holds a
@@ -4051,6 +4158,9 @@ fn provision_provider_env_inner_run(
         journal::PhaseAction::AlreadyDone => {
             if let Err(error) = journal::clear(&id) {
                 tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed provision journal");
+            }
+            if let Err(error) = journal::clear_initial(&id) {
+                tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed initial attempt");
             }
             return Ok(ProvisionOutcome::ready(None));
         }
@@ -4655,7 +4765,33 @@ fn provision_provider_env_inner_run(
             } => {
                 // Host-executed, NOT best-effort (fatal like `clone`): without it
                 // the sandbox has no repository.
-                crate::provider_git::seed_from_bundle(&provider, &id, wt, wd, b, &exec_env)
+                if let Some(attempt) = initial_attempt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    anyhow::ensure!(
+                        attempt.phase != journal::InitialPhase::CreateIntent
+                            && attempt.object.as_deref() == Some(id.as_str()),
+                        "refusing to seed sandbox {id} without a verified created-object checkpoint"
+                    );
+                    if attempt.phase == journal::InitialPhase::Seeded {
+                        return Ok(None);
+                    }
+                }
+                crate::provider_git::seed_from_bundle(&provider, &id, wt, wd, b, &exec_env)?;
+                if let Some(attempt) = initial_attempt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    attempt.advance(journal::InitialPhase::Seeded);
+                    journal::write_initial(&id, attempt)?;
+                    if let Err(error) = journal::clear_initial(&id) {
+                        tracing::debug!(target: "thegn::provider", %id, %error, "could not retire seeded initial attempt");
+                    }
+                }
+                Ok(())
             }
             StepKind::Checkpoint => {
                 return with_provision_timeout(
@@ -4925,6 +5061,14 @@ fn provision_provider_env_inner_run(
             block_on_provider(|| async { provider.write(&id, &marker, envplan::MARKER_DONE).await })
         {
             tracing::debug!(target: "thegn::provider", %id, %error, "could not write completed provision marker");
+        }
+        if initial_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            && let Err(error) = journal::clear_initial(&id)
+        {
+            tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed initial provision attempt");
         }
         if let Some(cp) = &base_checkpoint {
             let lock = crate::provision_gate::flake_lock_hash(&repo_root);
@@ -5881,10 +6025,53 @@ fn auto_provision_sandbox(
             pc.provider
         );
     };
-    match block_on_provider(|| async { provider.ensure_exists(&name).await }) {
-        Ok(created) => {
-            // Rebuild the provider during rollback: provider implementations do
-            // not share a common ownership contract, while the config is cloneable.
+    let _lease = thegn_core::provision_journal::run_lease(
+        &name,
+        thegn_core::provision_journal::LeaseWait::Block,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("could not acquire initial provision lease for {name}"))?;
+    let _gate = crate::provision_gate::sandbox_lock(&name);
+    let provider_kind = pc.provider.trim().to_ascii_lowercase();
+    let account = crate::provider_factory::managed_custody_account(pc);
+    let initial_attempt = match thegn_core::provision_journal::read_initial_result(&name)? {
+        Some(attempt)
+            if attempt.worktree == worktree
+                && attempt.env == env_name
+                && attempt.provider == provider_kind
+                && attempt.account == account =>
+        {
+            Some(attempt)
+        }
+        Some(_) => {
+            anyhow::bail!("initial provider attempt for sandbox {name} has different custody")
+        }
+        None => {
+            let listed = block_on_provider(|| async { provider.list().await })?;
+            if listed.iter().any(|object| object == &name) {
+                None
+            } else {
+                let attempt = thegn_core::provision_journal::InitialAttempt::create_intent(
+                    worktree,
+                    env_name,
+                    &name,
+                    &provider_kind,
+                    &account,
+                );
+                thegn_core::provision_journal::write_initial(&name, &attempt)?;
+                Some(attempt)
+            }
+        }
+    };
+    if let Some(attempt) = initial_attempt.as_ref() {
+        let listed = block_on_provider(|| async { provider.list().await })?;
+        let listed_object = listed
+            .iter()
+            .find(|object| object.as_str() == attempt.sandbox.as_str())
+            .map(String::as_str);
+        thegn_core::provision_journal::initial_replay_action(attempt, listed_object)?;
+    }
+    match block_on_provider(|| async { provider.ensure_exists_with_object(&name).await }) {
+        Ok((created, object)) => {
             let destroy_config = pc.clone();
             let provisioned_name = name.clone();
             let guard = provision_guard_for_ensure_result(
@@ -5900,6 +6087,34 @@ fn auto_provision_sandbox(
                     )
                 }),
             );
+            if let Some(mut attempt) = initial_attempt {
+                if created {
+                    attempt.object = Some(object.clone());
+                    attempt.advance(thegn_core::provision_journal::InitialPhase::Created);
+                    if let Err(error) =
+                        thegn_core::provision_journal::write_initial(&name, &attempt)
+                    {
+                        tracing::warn!(target: "thegn::provider", %name, %error, "created sandbox checkpoint failed; create intent remains recoverable");
+                    }
+                } else if attempt.phase == thegn_core::provision_journal::InitialPhase::CreateIntent
+                    && provider_kind == "machine0"
+                {
+                    attempt.object = Some(object.clone());
+                    attempt.advance(thegn_core::provision_journal::InitialPhase::Created);
+                    thegn_core::provision_journal::write_initial(&name, &attempt)?;
+                } else if attempt.phase == thegn_core::provision_journal::InitialPhase::CreateIntent
+                {
+                    anyhow::bail!(
+                        "cannot prove ownership of listed sandbox {name} after interrupted create"
+                    );
+                }
+                anyhow::ensure!(
+                    object == name,
+                    "provider object identity {object} cannot be addressed as sandbox {name}"
+                );
+            }
+            // Rebuild the provider during rollback: provider implementations do
+            // not share a common ownership contract, while the config is cloneable.
             let repo_root: PathBuf = Db::open()
                 .ok()
                 .and_then(|db| db.repo_root_for(worktree).ok().flatten())

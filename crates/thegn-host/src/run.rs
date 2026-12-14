@@ -152,7 +152,13 @@ pub(crate) fn reconcile_drawer_runtime(
     center: Rect,
 ) {
     if let Some(dir) = active_cwd(session) {
-        drawer_runtime.reconcile(cfg, &dir, panes, center);
+        drawer_runtime.reconcile_with_identity(
+            cfg,
+            &dir,
+            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            panes,
+            center,
+        );
     }
     sync_drawer_runtime_mirror(drawer_runtime, drawer, drawer_home);
 }
@@ -2148,7 +2154,6 @@ fn prev_section_in_order(
 pub(crate) fn group_cwd(g: &crate::session::WorktreeGroup) -> Option<std::path::PathBuf> {
     (!g.path.is_empty())
         .then(|| std::path::PathBuf::from(&g.path))
-        .or_else(|| std::env::current_dir().ok())
 }
 
 /// The active worktree's working directory.
@@ -4448,10 +4453,7 @@ fn git_template_ctx(
             subject: c.subject,
             author: c.author,
         }),
-        selected_branch: sel_branch(panel_ui, model).map(|b| BranchVars {
-            name: b.name,
-            upstream: b.upstream,
-        }),
+        selected_branch: selected_local_branch_vars(sel_branch(panel_ui, model)),
         checked_out_branch: Some(BranchVars {
             name: model.panel.branch.clone(),
             upstream: None,
@@ -4470,6 +4472,16 @@ fn git_template_ctx(
         ),
         prompt_responses: prompts,
     }
+}
+
+fn selected_local_branch_vars(
+    row: Option<crate::panel::BranchRow>,
+) -> Option<thegn_core::custom_cmd::BranchVars> {
+    row.filter(|branch| branch.kind == thegn_svc::git::BranchRefKind::Local)
+        .map(|branch| thegn_core::custom_cmd::BranchVars {
+            name: branch.name,
+            upstream: branch.upstream,
+        })
 }
 
 /// Expand + run custom command `idx` with the collected prompt responses.
@@ -5388,7 +5400,9 @@ fn handle_git_msg(
         GitMsg::CheckoutSel => match panel_ui.git.focus {
             GitView::Branches => {
                 if let Some(b) = sel_branch(panel_ui, model) {
-                    if b.is_head {
+                    if b.kind != thegn_svc::git::BranchRefKind::Local {
+                        model.status = "only local branches can be checked out here".into();
+                    } else if b.is_head {
                         model.status = "already checked out".into();
                     } else {
                         enqueue(panel_ui, model, GitOp::Checkout { refname: b.name });
@@ -5448,7 +5462,9 @@ fn handle_git_msg(
                 )));
             }
             gitui::MenuKind::BranchActions => {
-                if let Some(b) = sel_branch(panel_ui, model) {
+                if let Some(b) = sel_branch(panel_ui, model)
+                    && b.kind == thegn_svc::git::BranchRefKind::Local
+                {
                     *ov.menu = Some(menu::branch_actions_menu_held(
                         &b.name,
                         b.is_head,
@@ -5513,7 +5529,9 @@ fn handle_git_msg(
             }
         }
         GitMsg::FastForward => {
-            if let Some(b) = sel_branch(panel_ui, model) {
+            if let Some(b) = sel_branch(panel_ui, model)
+                && b.kind == thegn_svc::git::BranchRefKind::Local
+            {
                 enqueue(
                     panel_ui,
                     model,
@@ -5526,7 +5544,9 @@ fn handle_git_msg(
         }
         GitMsg::RebaseOntoSel => {
             if let Some(b) = sel_branch(panel_ui, model) {
-                if b.is_head {
+                if b.kind != thegn_svc::git::BranchRefKind::Local {
+                    model.status = "only local branches can be a rebase target here".into();
+                } else if b.is_head {
                     model.status = "cannot rebase a branch onto itself".into();
                 } else if let Some(marked_base) = panel_ui.git.mark_base.clone() {
                     confirm_git_op(
@@ -5539,18 +5559,24 @@ fn handle_git_msg(
                         ),
                         false,
                         GitOp::RebaseOnto {
-                            target: b.name,
+                            target: b.full_ref,
                             marked_base,
                         },
                     );
                 } else {
-                    enqueue(panel_ui, model, GitOp::RebaseBranch { branch: b.name });
+                    enqueue(
+                        panel_ui,
+                        model,
+                        GitOp::RebaseBranch { branch: b.full_ref },
+                    );
                 }
             }
         }
         GitMsg::DeleteSel => {
             if let Some(b) = sel_branch(panel_ui, model) {
-                if b.is_head {
+                if b.kind != thegn_svc::git::BranchRefKind::Local {
+                    model.status = "only local branches can be deleted here".into();
+                } else if b.is_head {
                     model.status = "cannot delete the checked-out branch".into();
                 } else if !b.held_by.is_empty() {
                     model.status = format!(
@@ -7788,9 +7814,12 @@ async fn event_loop<T: Terminal>(
     // its layout + starts its pins.
     let mut pending_template: std::collections::HashMap<u64, thegn_core::config::WorktreeTemplate> =
         std::collections::HashMap::new();
-    // Branch-from-issue: `(creation generation, issue_id)`. When the matching
-    // `CreateEvent::Done` arrives, the new worktree is linked to this issue.
-    let mut pending_issue_link: Option<(u64, String)> = None;
+    // Branch/start-from-issue links are retained independently until their
+    // matching generation completes.
+    let mut pending_issue_starts: std::collections::HashMap<
+        u64,
+        crate::handlers::tracker::PendingIssueStart,
+    > = std::collections::HashMap::new();
     let mut create_gen: u64 = 0;
     // Top-level app tabs (chat/agent) hosted as tiles above the worktree
     // IDE. A tile's ChangeHook posts its slot index here and pulses the waker,
@@ -8682,7 +8711,13 @@ async fn event_loop<T: Terminal>(
     );
 
     if let Some(dir) = active_cwd(&session) {
-        drawer_runtime.reconcile(keymap.config(), &dir, &mut panes, chrome.center);
+        drawer_runtime.reconcile_with_identity(
+            keymap.config(),
+            &dir,
+            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            &mut panes,
+            chrome.center,
+        );
         sync_drawer_runtime_mirror(&drawer_runtime, &mut drawer, &mut drawer_home);
     }
     tracing::info!(
@@ -9559,9 +9594,10 @@ async fn event_loop<T: Terminal>(
                         sb.focus_active_row(&mut model);
                         need_relayout = true;
                         if let Some(dir) = active_cwd(&session) {
-                            drawer_runtime.reconcile(
+                            drawer_runtime.reconcile_with_identity(
                                 keymap.config(),
                                 &dir,
+                                session.active_group().and_then(|group| group.git_identity.as_ref()),
                                 &mut panes,
                                 chrome.center,
                             );
@@ -9970,6 +10006,7 @@ async fn event_loop<T: Terminal>(
                     keymap.config(),
                     thegn_core::config::DrawerScope::Worktree,
                     &dir,
+                    session.active_group().and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -10232,7 +10269,13 @@ async fn event_loop<T: Terminal>(
             if keymap.config().drawer.prewarm
                 && let Some(dir) = active_cwd(&session)
             {
-                drawer_runtime.prewarm_files(keymap.config(), &dir, &mut panes, chrome.center);
+                drawer_runtime.prewarm_files_with_identity(
+                    keymap.config(),
+                    &dir,
+                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    &mut panes,
+                    chrome.center,
+                );
             }
         }
         if let Some(outcome) = clipboard_outcome
@@ -11006,9 +11049,10 @@ async fn event_loop<T: Terminal>(
             }
             // Prewarm is routed through the runtime and remains files-only.
             if keymap.config().drawer.prewarm {
-                drawer_runtime.prewarm_files(
+                drawer_runtime.prewarm_files_with_identity(
                     keymap.config(),
                     &current_worktree,
+                    session.active_group().and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -14701,6 +14745,15 @@ async fn event_loop<T: Terminal>(
         for ev in create_batch {
             loop_perf.tick(crate::perf::WakeSource::Create);
             match ev {
+                wizard::CreateEvent::IssueLinkPersisted { generation, error } => {
+                    pending_issue_starts.remove(&generation);
+                    if let Some(error) = error {
+                        model.status = format!(
+                            "worktree created, but its issue link could not be saved: {error}"
+                        );
+                    }
+                    dirty = true;
+                }
                 wizard::CreateEvent::Preflight {
                     generation,
                     suggested,
@@ -14759,6 +14812,7 @@ async fn event_loop<T: Terminal>(
                     step,
                     error,
                 } => {
+                    pending_issue_starts.remove(&generation);
                     let error = crate::provision_recover::sanitize_detail(&error);
                     discard_pending_folder(&mut pending_folder, generation);
                     // Worker cleaned up + exited; surface it, drop only THIS
@@ -14799,6 +14853,23 @@ async fn event_loop<T: Terminal>(
                         &mut wizard_cmd_tx,
                         generation,
                     ) {
+                        if let Some(path) = session
+                            .worktrees
+                            .iter()
+                            .find(|group| group.name == key.0)
+                            .map(|group| group.path.clone())
+                        {
+                            crate::handlers::tracker::on_worktree_retained(
+                                &pending_issue_starts,
+                                generation,
+                                &path,
+                                create_tx.clone(),
+                                refresh_tx.clone(),
+                                waker.clone(),
+                            );
+                        } else {
+                            pending_issue_starts.remove(&generation);
+                        }
                         let is_active = session
                             .worktrees
                             .get(session.active)
@@ -14839,6 +14910,7 @@ async fn event_loop<T: Terminal>(
                         need_relayout = true;
                         dirty = true;
                     } else {
+                        pending_issue_starts.remove(&generation);
                         discard_pending_folder(&mut pending_folder, generation);
                     }
                 }
@@ -14851,7 +14923,7 @@ async fn event_loop<T: Terminal>(
                     // `Done` afterwards, so a stale `Done` can't reach here. (The
                     // agent-dispatch path sends `Done` with no `progress` entry;
                     // `adopt` opens its tab fresh.)
-                    let payload = *payload;
+                    let mut payload = *payload;
                     if let Some(cp) = inflight.progress.get_mut(&generation) {
                         cp.apply(
                             wizard::CreateStep::LaunchAgent,
@@ -14870,13 +14942,15 @@ async fn event_loop<T: Terminal>(
                         generation,
                         &payload.tab,
                         &payload.path,
+                        payload.git_identity.clone(),
                     );
-                    // Branch-from-issue: link the freshly created worktree to the
-                    // issue it was branched from, so its tab carries the issue badge.
+                    // Branch/start-from-issue: link the new worktree to its issue
+                    // (tab badge) and seed a started agent before its pane spawns.
                     crate::handlers::tracker::on_worktree_created(
-                        &mut pending_issue_link,
+                        &mut pending_issue_starts,
                         generation,
-                        &payload.path,
+                        &mut payload,
+                        create_tx.clone(),
                         refresh_tx.clone(),
                         waker.clone(),
                     );
@@ -18967,7 +19041,13 @@ async fn event_loop<T: Terminal>(
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
                 plugins_state.user_input();
-                crate::apps::note_mouse_event(&mut last_mouse_at, &m, std::time::Instant::now());
+                let dispatch = crate::apps::dispatch_app_tab_input(
+                    &app_host,
+                    &mut last_mouse_at,
+                    crate::apps::AppTabDispatchInput::Mouse(&m),
+                    std::time::Instant::now(),
+                );
+                debug_assert_eq!(dispatch, crate::apps::AppTabDispatch::MouseRecorded);
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 use termwiz::input::MouseButtons;
@@ -21932,11 +22012,16 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 search_walk = None;
-                // Any Alt bracket/brace chord can be the torn head of a split
-                // SGR report. Guard it before both the tab intercept and keymap.
-                if crate::apps::is_mouse_residue_chord(k.modifiers, &k.key)
-                    && crate::apps::mouse_chord_is_residue(last_mouse_at, std::time::Instant::now())
-                {
+                let app_tab_dispatch = crate::apps::dispatch_app_tab_input(
+                    &app_host,
+                    &mut last_mouse_at,
+                    crate::apps::AppTabDispatchInput::Key {
+                        modifiers: k.modifiers,
+                        key: &k.key,
+                    },
+                    std::time::Instant::now(),
+                );
+                if app_tab_dispatch == crate::apps::AppTabDispatch::DiscardResidue {
                     continue;
                 }
                 // Top-level app tabs. Switch chords (Alt+1 = work, Alt+2.. =
@@ -21954,36 +22039,20 @@ async fn event_loop<T: Terminal>(
                 // With tiles enabled, Alt+1..N still shadows `summon-worktree-N`
                 // for the first N tabs by design; the sidebar hints agree.
                 {
-                    let chord = crate::apps::tab_chord(k.modifiers, &k.key, app_host.tab_count());
-                    if chord.as_ref().is_some_and(|c| {
-                        crate::apps::cycle_chord_is_mouse_residue(
-                            c,
-                            last_mouse_at,
-                            std::time::Instant::now(),
-                        )
-                    }) {
-                        // THE-2753b: a cycle chord straight after a mouse report is the
-                        // torn head of a split SGR report; drop it, never flip the view.
-                        continue;
-                    }
-                    let target = match chord {
-                        Some(crate::apps::TabChord::Select(idx)) => app_host.tab_target(idx),
-                        Some(crate::apps::TabChord::Cycle(delta)) => {
-                            Some(app_host.cycle(app_host.active, delta))
-                        }
-                        None => None,
-                    };
-                    if let Some(target) = target {
-                        if ensure_app_loaded(
+                    if let crate::apps::AppTabDispatch::Target(target) = app_tab_dispatch {
+                        let loaded = ensure_app_loaded(
                             &mut app_host,
                             target,
                             &app_tx,
                             &waker,
                             &current_config,
                         )
-                        .await
-                        {
-                            app_host.set_active(target);
+                        .await;
+                        if crate::apps::apply_app_tab_dispatch(
+                            &mut app_host,
+                            app_tab_dispatch,
+                            loaded,
+                        ) {
                             dirty = true;
                         }
                         continue;
@@ -24199,6 +24268,7 @@ async fn event_loop<T: Terminal>(
                                         thegn_core::config::DrawerScope::Worktree,
                                         &id,
                                         &dir,
+                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     ) {
@@ -26017,7 +26087,7 @@ async fn event_loop<T: Terminal>(
                                                     create_tx: &create_tx,
                                                     inflight: &mut inflight,
                                                     wizard_ui: &mut wizard_ui,
-                                                    pending_issue_link: &mut pending_issue_link,
+                                                    pending_issue_starts: &mut pending_issue_starts,
                                                     host_input: &mut host_input,
                                                     active_menu: &mut active_menu,
                                                 },
@@ -27120,6 +27190,7 @@ async fn event_loop<T: Terminal>(
                                     thegn_core::config::DrawerScope::Worktree,
                                     thegn_core::config_drawer::FILES_OCCUPANT_ID,
                                     &cwd,
+                                    session.active_group().and_then(|group| group.git_identity.as_ref()),
                                     &mut panes,
                                     chrome.center,
                                 );
@@ -27572,11 +27643,43 @@ async fn event_loop<T: Terminal>(
                                     create_tx: &create_tx,
                                     inflight: &mut inflight,
                                     wizard_ui: &mut wizard_ui,
-                                    pending_issue_link: &mut pending_issue_link,
+                                    pending_issue_starts: &mut pending_issue_starts,
                                     host_input: &mut host_input,
                                     active_menu: &mut active_menu,
                                 },
                             );
+                            true
+                        }
+                        // Start-from-issue: focus the linked worktree, or create one
+                        // (optionally with a seeded agent) and link it on `Done`.
+                        (Section::Mine | Section::Issues, KeyCode::Char('s')) => {
+                            let target = crate::handlers::tracker::start_issue(
+                                &mut crate::handlers::tracker::TrackerCtx {
+                                    model: &mut model,
+                                    panel_ui: &mut panel_ui,
+                                    session: &session,
+                                    cfg: keymap.config(),
+                                    live_cfg: &current_config,
+                                    waker: &waker,
+                                    refresh_tx: &refresh_tx,
+                                    create_gen: &mut create_gen,
+                                    create_tx: &create_tx,
+                                    inflight: &mut inflight,
+                                    wizard_ui: &mut wizard_ui,
+                                    pending_issue_starts: &mut pending_issue_starts,
+                                    host_input: &mut host_input,
+                                    active_menu: &mut active_menu,
+                                },
+                            );
+                            if let Some(target) = target {
+                                let status = model.status.clone();
+                                let (hydrate, pending) = activate_row!(target);
+                                sb.focus_active_row(&mut model);
+                                set_jump_status!(pending, status);
+                                if hydrate {
+                                    kick_model_hydration!();
+                                }
+                            }
                             true
                         }
                         // -- issues: open URL, refresh, self-assign, dispatch --
@@ -27600,7 +27703,7 @@ async fn event_loop<T: Terminal>(
                                 create_tx: &create_tx,
                                 inflight: &mut inflight,
                                 wizard_ui: &mut wizard_ui,
-                                pending_issue_link: &mut pending_issue_link,
+                                pending_issue_starts: &mut pending_issue_starts,
                                 host_input: &mut host_input,
                                 active_menu: &mut active_menu,
                             },
@@ -29169,6 +29272,7 @@ async fn event_loop<T: Terminal>(
                                         keymap.config(),
                                         thegn_core::config::DrawerScope::Worktree,
                                         &dir,
+                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     );
@@ -31392,7 +31496,7 @@ async fn event_loop<T: Terminal>(
                                             create_tx: &create_tx,
                                             inflight: &mut inflight,
                                             wizard_ui: &mut wizard_ui,
-                                            pending_issue_link: &mut pending_issue_link,
+                                            pending_issue_starts: &mut pending_issue_starts,
                                             host_input: &mut host_input,
                                             active_menu: &mut active_menu,
                                         },
@@ -33073,7 +33177,7 @@ mod startup_deferred_work_tests {
             "crate::db_maintain::arm_after_first_frame()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
-            "drawer_runtime.prewarm_files(",
+            "drawer_runtime.prewarm_files_with_identity(",
         ] {
             assert!(
                 gated.contains(work),

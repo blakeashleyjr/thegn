@@ -649,7 +649,7 @@ pub trait RebaseOps: GitBackend {
         branch: &str,
         opts: &RebaseOpts,
     ) -> Result<RebaseOutcome> {
-        op::revision(branch)?;
+        let branch = op::revision(branch)?;
         let mut args = gpg_args(opts.override_gpg).to_vec();
         args.extend(["rebase", branch]);
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))

@@ -168,6 +168,18 @@
       "summary": "Redacted CI-log caching, failure windows, guarded autofix, PR-queue log excerpts, retention docs and cache-first CLI smoke are delivered; archived in batch 72 with the pre-PR gate superseded."
     },
     {
+      "change": "add-claude-cloud-dispatch",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2854",
+          "project": "Thegn hosted execution — pools and recovery"
+        }
+      ],
+      "summary": "Claude Cloud task dispatch, follow-ups, routine triggers, and safe provider diagnostics."
+    },
+    {
       "change": "add-cloud-workers",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -286,15 +298,15 @@
     },
     {
       "change": "add-issue-driven-worktrees",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-125",
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Tracker-driven worktree and optional agent launch remain unstarted."
+      "summary": "Tracker-driven worktree start and optional agent launch are implemented; end-to-end context and persistence verification remain open."
     },
     {
       "change": "add-job-contract-v0",
@@ -1714,6 +1726,10 @@
         {
           "issue": "THE-2963",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2967",
+          "project": "Agent & Workflow Platform"
         }
       ],
       "summary": "Deliver a durable agent lane queue and fleet controls in staged slices."
@@ -2433,6 +2449,18 @@
       "summary": "The sidebar header names the flat or grouped layout in a clickable chip that degrades whole at narrow widths."
     },
     {
+      "change": "make-synth-toolchain-transactional",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-521",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Specify bounded admission and native immutable Nix toolchain generations; implementation depends on THE-505 and THE-251 contracts."
+    },
+    {
       "change": "make-usage-overlay-scannable",
       "lifecycle": "active",
       "disposition": "residual-split",
@@ -2941,6 +2969,18 @@
       "summary": "Worker-authored overlap waivers are rejected, and landed prerequisites remain successful; immutable chunk identity, dependency generations, and pair-bound approvals remain follow-up work."
     },
     {
+      "change": "remember-sandbox-backend-hints",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3109",
+          "project": "Sandbox & Remote 00: Shared contracts"
+        }
+      ],
+      "summary": "Persist bounded, advisory sandbox backend proofs with refreshable misses and generation fencing across eviction."
+    },
+    {
       "change": "remote-daily-loop",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3322,6 +3362,19 @@
       "summary": "Make SSH/mosh remote workspaces and client/server mode available on the stable channel; Kubernetes placement and direct iroh stay dev-only."
     },
     {
+      "change": "show-typed-branch-refs",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-787",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Show typed local, remote-tracking, and tag refs while preserving canonical identity and safe local actions.",
+      "delivered_at": "2026-12-11"
+    },
+    {
       "change": "sidebar-finished-pipelines-age-out",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
@@ -3345,6 +3398,18 @@
         }
       ],
       "summary": "Sidebar groups fold to 7 entries with protected rows, batch rows, no repeated title line, a continuous guide and state-toned names; live verification open."
+    },
+    {
+      "change": "slack-socket-mode-intake",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2734",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "An opt-in Slack Socket Mode adapter acknowledges and normalizes allowed-workspace mentions and thread replies without starting runs."
     },
     {
       "change": "smtc-truthful-controls",
@@ -3749,6 +3814,18 @@
       ],
       "summary": "Keep SSH seeded worktrees distinct and contain teardown, preserve shared legacy checkouts, and enable bwrap SSH config only when its generated path is visible.",
       "delivered_at": "2026-12-14"
+    },
+    {
+      "change": "the-527-s1-s1-version-warm-spares",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-527",
+          "project": "Thegn hosted execution — pools and recovery"
+        }
+      ],
+      "summary": "Durable warm-spare ownership uses canonical scope and attempt identity with versioned mutations."
     },
     {
       "change": "the-536d-macos-sandbox-exec",
