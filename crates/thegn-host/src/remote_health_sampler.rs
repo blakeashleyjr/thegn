@@ -1,7 +1,7 @@
 //! The background remote-sandbox health sampler (OpenSpec
 //! `remote-sandbox-visibility`, slice 3).
 //!
-//! [`tick`] is the throttled entry the hydration pass calls beside the reapers.
+//! `tick` is the throttled entry the hydration pass calls beside the reapers.
 //! One pass reads the fleet listing (the same read `thegn fleet` uses), then
 //! runs the in-sandbox probe ([`thegn_core::remote_health::PROBE_SCRIPT`])
 //! through the provider exec API for each worktree-owned sandbox the provider
@@ -9,13 +9,13 @@
 //! exec would wake and bill it.
 //!
 //! Each reading is compared with the stored previous one
-//! ([`record_sample`]): restart and OOM events are classified, refined with the
+//! (`record_sample`): restart and OOM events are classified, refined with the
 //! provider facts, journaled in `remote_events`, and raised once as
 //! `resource_alert` notifications, as is a lifetime under one hour. A probe
 //! that fails or times out stores nothing (never a fabricated sample) and backs
-//! that sandbox off for [`BACKOFF`].
+//! that sandbox off for `BACKOFF`.
 //!
-//! [`explain_lost_stream`] is the exec-stream-end hook: when a stream ends
+//! `explain_lost_stream` is the exec-stream-end hook: when a stream ends
 //! without an exit status, one immediate probe replaces the bare message with
 //! the specific restart warning when the boot id changed.
 
@@ -417,29 +417,46 @@ fn run_pass(cfg: &Config, attached: bool) {
 /// previous reading, return the specific restart warning to print in place of
 /// the bare "stream ended" message. `None` when nothing more is known (no
 /// previous reading, same boot, probe failed).
+///
+/// Nothing is persisted here: the stream-end hook does not know the owning
+/// worktree, so the background sampler stays the only writer of the stored
+/// sample, the journal and the `resource_alert` notification (THE-3518).
 pub(crate) async fn explain_lost_stream(
     provider: &Provider,
     provider_name: &str,
     env: &str,
     id: &str,
-    now_ms: i64,
 ) -> Option<String> {
     let ran = provider
         .run_exec_within(id, &probe_argv(), None, &[], STREAM_END_DEADLINE)
         .await;
     let sample = sample_from(ran).ok()?;
     let db = Db::open().ok()?;
-    let target = Target {
-        env: env.to_string(),
-        id: id.to_string(),
-        provider: provider_name.to_string(),
-        state: Some("running".to_string()),
-        worktree: String::new(),
-        created_ms: None,
+    classify_lost_stream(&db, provider_name, env, id, &sample)
+}
+
+/// Classify a stream-end probe against the stored previous reading without
+/// storing it, so the sampler's next visit still sees the boot change and
+/// raises the restart for the owning worktree.
+pub(crate) fn classify_lost_stream(
+    db: &Db,
+    provider_name: &str,
+    env: &str,
+    id: &str,
+    cur: &HealthSample,
+) -> Option<String> {
+    let key = remote_health::sandbox_key(env, id);
+    let prev = db.remote_health(&key).ok()??.sample;
+    let facts = ProviderFacts {
+        cold_between_samples: false,
+        age_secs: None,
         max_lifetime_secs: 0,
     };
-    let events = record_sample(&db, &target, &sample, false, now_ms).ok()?;
-    restart_warning(noun(&target.provider), &events)
+    let events: Vec<HealthEvent> = remote_health::classify(prev.as_ref(), cur)
+        .into_iter()
+        .map(|event| remote_health::refine(event, &facts))
+        .collect();
+    restart_warning(noun(provider_name), &events)
 }
 
 /// The warning for the first restart among `events`.
@@ -828,6 +845,54 @@ mod tests {
             Visit::Sampled(vec![])
         );
         assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_stream_end_probe_leaves_the_restart_to_the_sampler() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![
+            probe("boot-a", 3_800_000_000),
+            probe("boot-b", 100_000_000),
+        ]);
+        let mut schedule = Schedule::default();
+        let t = target("running");
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW),
+            Visit::Sampled(vec![])
+        );
+        // The exec stream drops after a reboot: the hook explains it...
+        let warning =
+            classify_lost_stream(&db, "sprites", "sx", "s1", &sample("boot-b", 100_000_000));
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.starts_with("sprite restarted")),
+            "{warning:?}"
+        );
+        // ...without storing the sample, journaling or notifying anywhere.
+        let stored = db.remote_health("sx/s1").unwrap().unwrap().sample.unwrap();
+        assert_eq!(stored.boot_id.as_deref(), Some("boot-a"));
+        assert!(db.remote_events("sx/s1", 10).unwrap().is_empty());
+        assert!(db.get_unread_notifications().unwrap().is_empty());
+        // The sampler's next visit raises the restart for the owning worktree.
+        let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)
+        else {
+            panic!("expected a sample");
+        };
+        assert!(matches!(events.as_slice(), [HealthEvent::Restarted { .. }]));
+        let unread = db.get_unread_notifications().unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].worktree_path, "/wt");
+    }
+
+    #[test]
+    fn a_stream_end_probe_without_history_explains_nothing() {
+        let db = Db::open_memory().unwrap();
+        assert_eq!(
+            classify_lost_stream(&db, "sprites", "sx", "s1", &sample("boot-b", 1)),
+            None
+        );
+        assert_eq!(db.remote_health("sx/s1").unwrap(), None);
     }
 
     #[test]

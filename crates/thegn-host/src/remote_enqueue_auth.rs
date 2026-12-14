@@ -699,8 +699,22 @@ fn read_ssh_credential(target: &SshTarget, worktree: &str) -> Result<Option<(Str
         code.unwrap_or(-1),
         String::from_utf8_lossy(&stderr).trim()
     );
-    let text = String::from_utf8(output).context("SSH credential response was not UTF-8")?;
-    parse_credential_response(&text)
+    parse_credential_bytes(&output)
+}
+
+/// Parse a raw SSH credential response. A login profile may print bytes that
+/// are not UTF-8 (a Latin-1 banner) before the protocol marker, so the marker
+/// is found in the raw bytes and only what follows it is decoded; invalid
+/// bytes there become U+FFFD, which the payload check rejects.
+fn parse_credential_bytes(output: &[u8]) -> Result<Option<(String, String)>> {
+    const MARKER: &[u8] = b"__THEGN_ROUTE_V1__\n";
+    let Some(start) = output
+        .windows(MARKER.len())
+        .position(|window| window == MARKER)
+    else {
+        anyhow::bail!("route-to-host credential response was missing its protocol marker");
+    };
+    parse_credential_response(&String::from_utf8_lossy(&output[start..]))
 }
 
 fn install_ssh_credential(
@@ -1652,6 +1666,19 @@ mod tests {
                 payload.len()
             );
         }
+    }
+
+    #[test]
+    fn ssh_credential_parser_skips_a_non_utf8_banner() {
+        let mut response = b"Willkommen \xe0 bord\n".to_vec();
+        response.extend_from_slice(b"__THEGN_ROUTE_V1__\nhttps://o\ntok\n__THEGN_ROUTE_END__\n");
+        assert_eq!(
+            parse_credential_bytes(&response).unwrap(),
+            Some(("https://o".into(), "tok".into()))
+        );
+        let bad_payload = b"__THEGN_ROUTE_V1__\nhttps://o\nt\xffk\n__THEGN_ROUTE_END__\n";
+        assert!(parse_credential_bytes(bad_payload).is_err());
+        assert!(parse_credential_bytes(b"\xe0 no marker\n").is_err());
     }
 
     #[test]

@@ -105,6 +105,18 @@ exit status`.
 - **WHEN** a sprite exec stream drops and the probe shows a new boot id
 - **THEN** the line printed is the classified warning, not the bare message
 
+The stream-end probe MUST NOT store its reading, journal an event or raise a
+notification: it does not know the owning worktree. The background sampler
+stays the only writer, so its next visit still sees the boot change and raises
+the restart for the owning worktree.
+
+#### Scenario: The sampler still raises the restart after a stream-end probe
+
+- **WHEN** a stream-end probe has explained a reboot
+- **THEN** the stored reading still carries the previous boot id, and the
+  sampler's next visit journals the restart and raises its notification on the
+  owning worktree, never on an empty worktree path
+
 ### Requirement: The current worktree's sandbox health is readable on every surface
 
 `thegn env status` SHALL report the current worktree's remote sandbox on any
