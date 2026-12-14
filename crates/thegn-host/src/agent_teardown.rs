@@ -196,7 +196,7 @@ pub fn destroy_provider_sandbox_with(
         return Ok(Teardown::Recycled { name });
     }
     let mut ops = provider_for_named(pc, &name).map(LiveOps);
-    let outcome = destroy_confirmed(
+    let outcome = destroy_and_clear_vercel_marker(
         ops.as_mut().map(|ops| ops as &mut dyn SandboxOps),
         pc.provider.trim(),
         worktree,
@@ -214,7 +214,6 @@ pub fn destroy_provider_sandbox_with(
     // Drop local markers so later state for a reused id doesn't inherit this
     // sandbox's provisioned or unpulled state.
     crate::provider_workdir::clear_provisioned(&name);
-    clear_vercel_pull_marker(pc.provider.trim(), &name);
     if let Err(error) = thegn_core::provision_journal::clear(&name) {
         tracing::debug!(target: "thegn::provider", sandbox = %name, %error, "could not clear deferred provision journal");
     }
@@ -225,6 +224,19 @@ fn clear_vercel_pull_marker(provider: &str, name: &str) {
     if provider == "vercel" {
         crate::vercel_pull_marker::clear(name);
     }
+}
+
+fn destroy_and_clear_vercel_marker(
+    ops: Option<&mut dyn SandboxOps>,
+    provider: &str,
+    worktree: &str,
+    name: &str,
+    deadline_after_send: &mut dyn FnMut() -> Instant,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<(), String> {
+    destroy_confirmed(ops, provider, worktree, name, deadline_after_send, sleep)?;
+    clear_vercel_pull_marker(provider, name);
+    Ok(())
 }
 
 /// Send the destroy and confirm it against a complete inventory. `None` ops =
@@ -545,15 +557,42 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_vercel_worktree_destroy_clears_its_pull_marker() {
+    fn teardown_decision_clears_marker_only_after_confirmed_vercel_destroy() {
         let _state = crate::testenv::IsolatedState::new();
+        let clock = FakeClock::new();
+        let mut confirmed = FakeOps::default();
         crate::vercel_pull_marker::mark("tg-a");
-        clear_vercel_pull_marker("vercel", "tg-a");
+        assert!(crate::vercel_pull_marker::is_marked("tg-a"));
+        assert_eq!(
+            destroy_and_clear_vercel_marker(
+                Some(&mut confirmed),
+                "vercel",
+                "/wt/a",
+                "tg-a",
+                &mut || clock.now() + DESTROY_VERIFY_TIMEOUT,
+                &mut |duration| clock.sleep(duration),
+            ),
+            Ok(())
+        );
+        assert_eq!(confirmed.destroys, 1);
         assert!(!crate::vercel_pull_marker::is_marked("tg-a"));
 
-        crate::vercel_pull_marker::mark("tg-b");
-        clear_vercel_pull_marker("sprites", "tg-b");
-        assert!(crate::vercel_pull_marker::is_marked("tg-b"));
+        let mut unconfirmed = FakeOps {
+            listed: true,
+            ..FakeOps::default()
+        };
+        crate::vercel_pull_marker::mark("tg-a");
+        assert!(crate::vercel_pull_marker::is_marked("tg-a"));
+        assert!(destroy_and_clear_vercel_marker(
+            Some(&mut unconfirmed),
+            "vercel",
+            "/wt/a",
+            "tg-a",
+            &mut || clock.now() + DESTROY_VERIFY_TIMEOUT,
+            &mut |duration| clock.sleep(duration),
+        )
+        .is_err());
+        assert!(crate::vercel_pull_marker::is_marked("tg-a"));
     }
 
     #[test]

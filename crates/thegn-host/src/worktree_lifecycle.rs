@@ -1222,6 +1222,14 @@ fn close_checkpoint_wanted(placement_is_local: bool, sync_succeeded: bool) -> bo
     placement_is_local || !sync_succeeded
 }
 
+fn clear_gone_vercel_marker(provider: &str, proven_absent_name: Option<&str>) {
+    if provider.trim() == "vercel" {
+        if let Some(name) = proven_absent_name {
+            crate::vercel_pull_marker::clear(name);
+        }
+    }
+}
+
 fn accept_loss(mode: HookExecutionMode) -> bool {
     mode == HookExecutionMode::Force
 }
@@ -1232,11 +1240,13 @@ fn sandbox_pull_guard(
     cfg: &Config,
     worktree: &str,
     accept_loss: bool,
-) -> Result<(Vec<String>, bool), String> {
-    let sandbox = match crate::provider_git::bound_offline(cfg, worktree) {
-        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), false)),
-        Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
-        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => "of this worktree".into(),
+) -> Result<(Vec<String>, Option<String>), String> {
+    let (sandbox, identified) = match crate::provider_git::bound_offline(cfg, worktree) {
+        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), None)),
+        Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => (sandbox, true),
+        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+            ("of this worktree".into(), false)
+        }
         Err(error) if !accept_loss => {
             return Err(format!(
                 "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
@@ -1248,11 +1258,11 @@ fn sandbox_pull_guard(
                  anyway under the explicit sandbox-loss override"
             );
             thegn_core::msg::warn(&note);
-            return Ok((vec![note], false));
+            return Ok((vec![note], None));
         }
     };
     let pre = crate::provider_git::pull_before_destroy(cfg, worktree);
-    let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone));
+    let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone)) && identified;
     let notes = crate::provider_git::destroy_guard(pre, &sandbox, accept_loss)?;
     let notes = notes
         .into_iter()
@@ -1265,7 +1275,7 @@ fn sandbox_pull_guard(
             note.text
         })
         .collect();
-    Ok((notes, gone))
+    Ok((notes, gone.then_some(sandbox)))
 }
 
 fn local_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
@@ -1354,7 +1364,7 @@ fn teardown_runtime(
         }
     };
     let is_provider = env.placement.is_provider();
-    let mut sandbox_gone = false;
+    let mut sandbox_gone = None;
     if is_provider {
         match sandbox_pull_guard(cfg, &path, discard_sandbox) {
             Ok((notes, gone)) => {
@@ -1367,8 +1377,13 @@ fn teardown_runtime(
             }
         }
     }
-    if sandbox_gone {
+    if let Some(sandbox) = &sandbox_gone {
         sync_failure = None;
+        let provider = cfg
+            .env
+            .get(&selected)
+            .map_or("", |selected_env| selected_env.provider.provider.as_str());
+        clear_gone_vercel_marker(provider, Some(sandbox));
     }
     if let Some(error) = sync_failure {
         failures.push(error);
@@ -1378,7 +1393,7 @@ fn teardown_runtime(
         &env.placement,
         &env.name,
         &path,
-        sync_succeeded && !sandbox_gone && refused.is_none(),
+        sync_succeeded && sandbox_gone.is_none() && refused.is_none(),
         &mut || crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name),
     ));
     if refused.is_some() {
@@ -2626,6 +2641,21 @@ mod tests {
         assert!(close_checkpoint_wanted(true, false));
         assert!(close_checkpoint_wanted(false, false));
         assert!(!close_checkpoint_wanted(false, true));
+    }
+
+    #[test]
+    fn removal_guard_proof_clears_only_the_named_vercel_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::vercel_pull_marker::mark("tg-gone");
+        assert!(crate::vercel_pull_marker::is_marked("tg-gone"));
+
+        clear_gone_vercel_marker("vercel", Some("tg-gone"));
+
+        assert!(!crate::vercel_pull_marker::is_marked("tg-gone"));
+        crate::vercel_pull_marker::mark("tg-other");
+        clear_gone_vercel_marker("vercel", None);
+        clear_gone_vercel_marker("sprites", Some("tg-other"));
+        assert!(crate::vercel_pull_marker::is_marked("tg-other"));
     }
 
     #[test]

@@ -93,8 +93,13 @@ stops a billing sandbox so compute drops to zero, then deletes the sandbox and
 its snapshots after a seven-day grace period. Cleanup happens on an eligible
 background pass while a thegn client is active; the reaper does not resume
 sandboxes. A recorded sandbox whose owner is proven gone can be deleted before
-the ceiling. Unknown provider age prevents deletion. Pull work back before
-deletion:
+the ceiling. Unknown provider age prevents deletion.
+
+If configured Vercel environments share credentials and lifetime settings but
+use different team or project scopes, the automatic reaper pauses and warns.
+The lifetime ceiling is unenforced until the scopes are made unambiguous.
+
+Pull work back before deletion:
 
 ```sh
 thegn env pull

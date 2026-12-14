@@ -67,10 +67,3 @@ through `env down`, `wt rm`, or `env reap --apply`.
 - **WHEN** `env down`, `wt rm`, or `env reap --apply` confirms a Vercel sandbox
   is gone
 - **THEN** the sandbox's marker is removed
-
-#### Scenario: Lifetime reaper refuses mixed Vercel scopes
-
-- **WHEN** configured Vercel envs share credentials and lifetime settings but
-  differ by team or project
-- **THEN** the automatic reaper quarantines the provider kind before provider
-  access or ledger changes
