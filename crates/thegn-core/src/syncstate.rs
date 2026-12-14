@@ -622,7 +622,7 @@ mod tests {
         assert!(s.contains("merge -q --ff-only refs/thegn/seed"));
         assert!(s.contains("contains || fail verify"));
         assert!(s.contains("diff-index --quiet HEAD --"));
-        assert!(s.contains("if [ ! -e '/work/it'\\''s here/.git ]; then"));
+        assert!(s.contains("if [ ! -e '/work/it'\\''s here'/.git ]; then"));
         assert!(s.contains("rm -f -- '/tmp/st g/bundle'"));
         assert!(
             !s.contains("--force") && !s.contains("+refs/"),
@@ -645,7 +645,7 @@ mod tests {
         assert!(script.contains("fail checkout"));
         assert!(script.contains(OID));
         assert!(script.contains("diff-index --quiet HEAD --"));
-        assert!(script.contains("if [ ! -e '/work/it'\\''s here/.git ]; then"));
+        assert!(script.contains("if [ ! -e '/work/it'\\''s here'/.git ]; then"));
     }
 
     #[test]
