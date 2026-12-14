@@ -38,7 +38,7 @@ fn capability_fixed_policy_refuses_invalid_limits_before_spawn() {
         ),
         (
             std::time::Duration::from_secs(1),
-            16 * 1024 + 1,
+            1024 * 1024 + 1,
             "capability capture exceeds its fixed safety policy",
         ),
     ] {
@@ -53,7 +53,9 @@ fn capability_fixed_policy_refuses_invalid_limits_before_spawn() {
 fn capability_budget_is_independent_of_git_budget() {
     static GIT: AtomicUsize = AtomicUsize::new(0);
     static CAPABILITY: AtomicUsize = AtomicUsize::new(0);
-    let capability = budget_for(&CAPABILITY, CaptureLane::Capability).unwrap();
+    let capability: Vec<_> = (0..8)
+        .map(|_| budget_for(&CAPABILITY, CaptureLane::Capability).unwrap())
+        .collect();
     let refused = budget_for(&CAPABILITY, CaptureLane::Capability).unwrap_err();
     assert_eq!(
         refused.to_string(),

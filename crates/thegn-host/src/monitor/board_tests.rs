@@ -110,6 +110,26 @@ fn zoom_uses_solver_area_and_escape_unzooms_before_close() {
 }
 
 #[test]
+fn focus_is_preserved_when_focus_keys_are_pressed_while_zoomed() {
+    let view = ThreePanels;
+    let mut board = Board::default();
+    let placed = board.placed(&view, area());
+    board.focus_next(&placed);
+    board.focus_next(&placed);
+    assert_eq!(board.focus, Some(IDS[1]));
+
+    board.toggle_zoom(&placed);
+    let zoomed = board.placed(&view, area());
+    assert_eq!(zoomed.len(), 1);
+    board.focus_next(&zoomed);
+    assert_eq!(board.focus, Some(IDS[1]));
+
+    board.toggle_zoom(&zoomed);
+    board.toggle_zoom(&placed);
+    assert_eq!(board.solve(&view, area()).placed[0].id, IDS[1]);
+}
+
+#[test]
 fn a_single_panel_never_focuses_or_zooms_and_escape_closes() {
     let mut board = Board::default();
     let placed = board.placed(&SectionStackTab, area());

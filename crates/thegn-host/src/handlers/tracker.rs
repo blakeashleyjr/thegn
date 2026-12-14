@@ -18,7 +18,6 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::actions::open_url_detached;
 use crate::chrome::FrameModel;
 use crate::hydrate::active_tab_path;
-use crate::naming::issue_branch_tail;
 
 pub(crate) fn panel_issue_router(
     app_cfg: &thegn_core::config::Config,
@@ -214,20 +213,16 @@ pub(crate) fn submit_kaneo_action(
                         .map(|_| None)
                 }
                 KaneoPanelAction::Label(issue_ref) => {
-                    let label = text.trim();
-                    if label.is_empty() {
-                        return Err(thegn_svc::issue::IssueError::Parse("label is empty".into()));
-                    }
-                    if let Some(label) = label.strip_prefix('-') {
+                    let (detach, label) = parse_kaneo_label_input(&text).map_err(|error| {
+                        thegn_svc::issue::IssueError::Parse(error.into())
+                    })?;
+                    if detach {
                         router
-                            .detach_label_ref(&issue_ref, label.trim())
+                            .detach_label_ref(&issue_ref, &label)
                             .await
                             .map(|_| None)
                     } else {
-                        router
-                            .attach_label_ref(&issue_ref, label)
-                            .await
-                            .map(|_| None)
+                        router.attach_label_ref(&issue_ref, &label).await.map(|_| None)
                     }
                 }
                 KaneoPanelAction::Move(issue_ref) => {
@@ -280,6 +275,49 @@ pub(crate) fn submit_kaneo_action(
             ),
         }
     });
+}
+
+fn parse_kaneo_label_input(text: &str) -> Result<(bool, String), &'static str> {
+    let label = text.trim();
+    if label.is_empty() {
+        return Err("label is empty");
+    }
+    if let Some(label) = label.strip_prefix('-') {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("label is empty");
+        }
+        Ok((true, label.to_string()))
+    } else {
+        Ok((false, label.to_string()))
+    }
+}
+
+fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
+    session.repo_root().map(Path::to_path_buf).or_else(|| {
+        session
+            .worktrees
+            .iter()
+            .find(|group| group.kind == crate::session::GroupKind::Home)
+            .map(|group| PathBuf::from(&group.path))
+    })
+}
+
+pub(crate) fn resolve_issue_branch_root(candidate: &Path) -> Result<PathBuf, String> {
+    thegn_core::repo::main_worktree(candidate)
+        .ok_or_else(|| "branch-from-issue: repository root could not be resolved".to_string())
+}
+
+fn send_dispatch_failure_alert(
+    refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    message: String,
+) {
+    if let Err(error) = refresh_tx.send(crate::hydrate::RefreshKind::Toast {
+        message: crate::hydrate_tracker::prepare_tracker_toast_message(&message),
+        priority: thegn_core::notification::Priority::Alert,
+    }) {
+        tracing::debug!(%error, "failed to send tracker toast");
+    }
 }
 
 pub(crate) fn next_issue_project_filter(
@@ -828,6 +866,8 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
 /// completion (via `pending_issue_starts` → `on_worktree_created`).
 pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
     let mine = ctx.panel_ui.open == crate::panel::Section::Mine;
+    // `Session::repo_root` is hydrated from the workspace identity and is
+    // safe to read on the event loop; resolving `main_worktree` here can fork git.
     let active_root = active_repo_root(ctx.session);
     let fields: Option<(String, String, String, Option<String>)> =
         if ctx.panel_ui.open == crate::panel::Section::Mine {
@@ -867,50 +907,33 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
             active_root.ok_or_else(|| "branch-from-issue: not inside a git repository".to_string())
         };
         match root_result {
-            Ok(root) => {
-                let tail = issue_branch_tail(&number, &title, hint.as_deref());
-                let prior_generation = *ctx.create_gen;
-                crate::run::begin_worktree_preset(
-                    root,
-                    crate::keymap::NameSpec::Fixed(tail),
-                    None,
-                    None,
-                    None,
-                    ctx.cfg,
-                    ctx.create_gen,
-                    ctx.create_tx,
-                    ctx.waker,
-                    ctx.inflight,
-                    ctx.wizard_ui,
-                    ctx.model,
-                );
-                if *ctx.create_gen == prior_generation {
-                    return;
-                }
-                ctx.pending_issue_starts
-                    .insert(*ctx.create_gen, PendingIssueStart::link_only(issue_id));
-                ctx.model.status = format!("Branching worktree for {number}…");
+            Ok(candidate) => {
+                let tx = ctx.refresh_tx.clone();
+                let waker = ctx.waker.clone();
+                ctx.model.status = format!("Resolving repository for {number}…");
+                tokio::task::spawn_blocking(move || {
+                    let result = resolve_issue_branch_root(&candidate);
+                    if let Err(error) =
+                        tx.send(crate::hydrate::RefreshKind::IssueBranchRootResolved {
+                            issue_id,
+                            number,
+                            title,
+                            hint,
+                            result,
+                        })
+                    {
+                        tracing::debug!(%error, "failed to send branch-from-issue root");
+                    }
+                    if let Err(error) = waker.wake() {
+                        tracing::debug!(%error, "failed to wake after branch-from-issue root");
+                    }
+                });
             }
             Err(error) => ctx.model.status = error,
         }
     } else if mine {
         ctx.model.status = "b branches from an issue row".into();
     }
-}
-
-/// The main checkout of the active tab's repository (else of the process
-/// cwd), where the existing `b` action branches worktrees.
-fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
-    session
-        .active_group()
-        .map(|g| g.path.clone())
-        .filter(|p| !p.is_empty())
-        .and_then(|p| thegn_core::repo::main_worktree(Path::new(&p)))
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| thegn_core::repo::main_worktree(&p))
-        })
 }
 
 /// A path candidate for Start. Git validation runs on the worktree worker.
@@ -1410,6 +1433,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
         let cfg2 = ctx.cfg.clone();
         let tx2 = ctx.create_tx.clone();
         let wk2 = ctx.waker.clone();
+        let refresh_tx = ctx.refresh_tx.clone();
         let src_path = ctx
             .session
             .active_group()
@@ -1429,6 +1453,14 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
         tokio::task::spawn_blocking(move || {
             use thegn_core::{repo, worktree as wt};
 
+            let fail = |message: &str| {
+                thegn_core::msg::warn(message);
+                send_dispatch_failure_alert(&refresh_tx, message.to_string());
+                if let Err(error) = wk2.wake() {
+                    tracing::debug!(%error, "failed to wake after tracker toast");
+                }
+            };
+
             // Find the repo root from the active worktree path.
             let root_opt = (!src_path.is_empty())
                 .then(|| repo::main_worktree(std::path::Path::new(&src_path)))
@@ -1439,6 +1471,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         .and_then(|c| repo::main_worktree(&c))
                 });
             let Some(root) = root_opt else {
+                fail("agent dispatch: no repository root found");
                 return;
             };
 
@@ -1446,7 +1479,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let taken = match taken_or_refuse(&root) {
                 Ok(taken) => taken,
                 Err(e) => {
-                    thegn_core::msg::warn(&format!("agent dispatch: {e}"));
+                    fail(&format!("agent dispatch: {e}"));
                     return;
                 }
             };
@@ -1458,7 +1491,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             ) {
                 Ok(branch) => branch,
                 Err(e) => {
-                    thegn_core::msg::warn(&format!("agent dispatch: {e}"));
+                    fail(&format!("agent dispatch: {e}"));
                     return;
                 }
             };
@@ -1468,7 +1501,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let path = match wt::allocate_worktree_path(&root, &branch, &cfg2) {
                 Ok(path) => path,
                 Err(e) => {
-                    thegn_core::msg::warn(&format!("agent dispatch: {e}"));
+                    fail(&format!("agent dispatch: {e}"));
                     return;
                 }
             };
@@ -1487,7 +1520,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                 thegn_core::hooks::HookExecutionMode::User,
             );
             if pre.blocked() {
-                thegn_core::msg::warn(&format!("agent dispatch: {}", pre.message()));
+                fail(&format!("agent dispatch: {}", pre.message()));
                 return;
             }
 
@@ -1500,11 +1533,11 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     &branch,
                     &e,
                 );
-                thegn_core::msg::warn(&message);
+                fail(&message);
                 return;
             }
             if let Err(e) = crate::git_worktree::initialize(&cfg2, &root, &path, None) {
-                thegn_core::msg::warn(&e);
+                fail(&e);
             }
 
             let wt_str = path.to_string_lossy().into_owned();
@@ -1550,7 +1583,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &path,
                         &branch,
                     );
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             };
@@ -1579,7 +1612,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &path,
                         &branch,
                     );
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             };
@@ -1596,7 +1629,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &path,
                         &branch,
                     );
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             };
@@ -1608,7 +1641,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     &path,
                     &branch,
                 );
-                thegn_core::msg::warn(&message);
+                fail(&message);
                 return;
             }
             let dispatch_id: Option<i64>;
@@ -1639,7 +1672,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &branch,
                     );
                     let _ = db.del_worktree(&wt_str);
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             }

@@ -13,6 +13,18 @@ use crate::handlers::worktree_delete::DeleteCtx;
 use crate::hydrate::RefreshKind;
 use crate::run::{SidebarState, now_secs};
 
+fn folder_id_is_pending(folder_id: i64) -> bool {
+    folder_id < 0
+}
+
+fn warn_folder_delete_open_error(error: &anyhow::Error) {
+    tracing::warn!(
+        target: "thegn::sidebar",
+        error = %error,
+        "folder delete not persisted: DB unavailable"
+    );
+}
+
 /// Rename folder `folder_id` to `name`, optimistically.
 pub(crate) fn rename_folder(
     session: &crate::session::Session,
@@ -156,11 +168,14 @@ pub(crate) fn delete_folder(
     model: &mut FrameModel,
     arg: &str,
     refresh_tx: &UnboundedSender<RefreshKind>,
-    waker: &termwiz::terminal::TerminalWaker,
+    waker: Option<&termwiz::terminal::TerminalWaker>,
 ) -> String {
     let Ok(folder_id) = arg.parse::<i64>() else {
         return "Bad folder id".into();
     };
+    if folder_id_is_pending(folder_id) {
+        return "Folder is still being created; try deleting it again shortly".into();
+    }
     // Optimistic: unfile members, drop the folder row, forget its view keys.
     for w in model
         .sidebar_db_worktrees
@@ -192,37 +207,47 @@ pub(crate) fn delete_folder(
     sb.rebuild(model, session);
 
     let refresh_tx = refresh_tx.clone();
-    let waker = waker.clone();
+    let waker = waker.cloned();
+    let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     tokio::task::spawn_blocking(move || {
-        if let Ok(db) = thegn_core::db::Db::open() {
-            // best-effort beyond the warn: a silent failure means the folder
-            // visibly REAPPEARS on the deferred refresh after the toast said
-            // it was deleted — log why. The view-key deletes stay silent
-            // (cache-only cosmetics).
-            if let Err(e) = db.del_folder(folder_id) {
-                tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
+        tracing::dispatcher::with_default(&dispatch, || {
+        // best-effort beyond the warn: a silent failure means the folder
+        // visibly REAPPEARS on the deferred refresh after the toast said
+        // it was deleted — log why. The view-key deletes stay silent
+        // (cache-only cosmetics).
+        match thegn_core::db::Db::open() {
+            Ok(db) => {
+                if let Err(e) = db.del_folder(folder_id) {
+                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
+                }
+                if let Some(key) = &key {
+                    // Exact-key deletes — NOT a LIKE prefix. The key is
+                    // `{slug}/folder:{id}` with no trailing delimiter, so
+                    // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
+                    // prefix delete would wipe those sibling folders' persisted
+                    // collapse/pin state. toggle_collapse/toggle_pin unpersist
+                    // these same keys exactly, so match that.
+                    // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                    let _ = db.del_ui_state(
+                        crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
+                        &format!("collapse:{key}"),
+                    );
+                    let _ = db.del_ui_state(
+                        crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
+                        &format!("pin:{key}"),
+                    ); // best-effort: cache write: pin state unpersist; toggle_pin does the same
+                }
             }
-            if let Some(key) = &key {
-                // Exact-key deletes — NOT a LIKE prefix. The key is
-                // `{slug}/folder:{id}` with no trailing delimiter, so
-                // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
-                // prefix delete would wipe those sibling folders' persisted
-                // collapse/pin state. toggle_collapse/toggle_pin unpersist
-                // these same keys exactly, so match that.
-                // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                let _ = db.del_ui_state(
-                    crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
-                    &format!("collapse:{key}"),
-                );
-                let _ = db.del_ui_state(
-                    crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
-                    &format!("pin:{key}"),
-                ); // best-effort: cache write: pin state unpersist; toggle_pin does the same
+            Err(e) => {
+                warn_folder_delete_open_error(&e);
             }
         }
-        if refresh_tx.send(RefreshKind::Model).is_ok() {
+        if refresh_tx.send(RefreshKind::Model).is_ok()
+            && let Some(waker) = &waker
+        {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
+        });
     });
     if name.is_empty() {
         "Folder deleted (worktrees kept)".into()
@@ -282,4 +307,123 @@ pub(crate) fn close_terminal(
     } else {
         format!("No terminal named \"{name}\"")
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{delete_folder, folder_id_is_pending};
+
+    #[test]
+    fn optimistic_folder_ids_are_not_deletable_yet() {
+        assert!(folder_id_is_pending(-1));
+        assert!(folder_id_is_pending(-2));
+        assert!(!folder_id_is_pending(1));
+        assert!(!folder_id_is_pending(0));
+    }
+
+    #[test]
+    fn deleting_pending_folder_keeps_folder_and_memberships_in_model() {
+        let session = crate::session::Session::default();
+        let mut sidebar = crate::handlers::sidebar_persist::SidebarState::default();
+        let mut model = crate::chrome::FrameModel::default();
+        model.sidebar_db_folders.push(thegn_core::models::FolderRow {
+            folder_id: -1,
+            repo_path: "/repo".into(),
+            name: "New folder".into(),
+            position: 0,
+            created_at: 1,
+        });
+        model.sidebar_db_worktrees.push(crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: "feature".into(),
+            folder_gone: false,
+            repo_path: "/repo".into(),
+            tab_name: "repo/feature".into(),
+            path: "/repo/feature".into(),
+            folder_id: Some(-1),
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        });
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let message = delete_folder(
+            &session,
+            &mut sidebar,
+            &mut model,
+            "-1",
+            &refresh_tx,
+            None,
+        );
+
+        assert!(message.contains("try deleting it again shortly"));
+        assert_eq!(model.sidebar_db_folders.len(), 1);
+        assert_eq!(model.sidebar_db_folders[0].folder_id, -1);
+        assert_eq!(model.sidebar_db_worktrees[0].folder_id, Some(-1));
+        assert!(refresh_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_folder_delete_db_open_failure_is_logged() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let blocked_state = tempfile::tempdir().unwrap();
+        let state_file = blocked_state.path().join("state-is-a-file");
+        std::fs::write(&state_file, b"cannot create state directory beneath this file").unwrap();
+        let _env = crate::testenv::EnvVarGuard::set(&[(
+            "XDG_STATE_HOME",
+            state_file.to_str().unwrap(),
+        )]);
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let session = crate::session::Session::default();
+        let mut sidebar = crate::handlers::sidebar_persist::SidebarState::default();
+        let mut model = crate::chrome::FrameModel::default();
+        model.sidebar_db_folders.push(thegn_core::models::FolderRow {
+            folder_id: 1,
+            repo_path: "/repo".into(),
+            name: "folder".into(),
+            position: 0,
+            created_at: 1,
+        });
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        tracing::subscriber::with_default(subscriber, || {
+            delete_folder(&session, &mut sidebar, &mut model, "1", &refresh_tx, None)
+        });
+        assert!(refresh_rx.recv().await.is_some());
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("folder delete not persisted: DB unavailable"));
+        assert!(log.contains("state-is-a-file"));
+    }
 }

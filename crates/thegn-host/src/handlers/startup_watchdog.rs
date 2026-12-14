@@ -193,7 +193,7 @@ fn tick_splash(ctx: &mut StartupWatchdogCtx<'_>) {
 }
 
 /// The degraded set: for each pane whose session FELL BACK to a fresh one
-/// (recorded in `degraded_at`), a byte-blank screen past the same watchdog
+/// (recorded in `degraded_at`), no fresh output past the same watchdog
 /// deadline — per the pane's TAB remoteness, extend-once for remote — means
 /// the fresh shell hung the way the splash-armed set catches a hung login
 /// shell. Swap it ONCE for a clean rc-free shell; a pane that printed
@@ -206,16 +206,25 @@ fn tick_degraded(ctx: &mut StartupWatchdogCtx<'_>) {
     // Collect the due fires in one immutable pass (tab scan + deadline reads)
     // so the mutable fire below never overlaps them. A pane whose tab can't be
     // resolved (corner/drawer panes never degrade here, but be safe) is skipped.
-    let mut due: Vec<(u32, usize, usize, std::time::Duration, bool)> = Vec::new();
+    let mut due: Vec<(
+        u32,
+        std::time::Instant,
+        usize,
+        usize,
+        std::time::Duration,
+        bool,
+        bool,
+    )> = Vec::new();
     for (pid, t0) in ctx.degraded_at.iter() {
-        // "Nothing ON SCREEN" is the same precondition the splash-armed set
-        // uses: a pane that has printed anything is by definition not a hung
-        // login shell.
-        if !ctx
-            .panes
-            .table
-            .get(pid)
-            .is_some_and(|p| p.history_tail(1).trim().is_empty())
+        // Only live output since the degrade moment means the fresh shell has
+        // spoken. Repainted scrollback is historical context, not shell output.
+        let Some(pane) = ctx.panes.table.get(pid) else {
+            continue;
+        };
+        if pane
+            .output_stamps()
+            .0
+            .is_some_and(|output_at| output_at >= *t0)
         {
             continue;
         }
@@ -245,22 +254,25 @@ fn tick_degraded(ctx: &mut StartupWatchdogCtx<'_>) {
         let extended = ctx.shell_watchdog_extended.contains(&(gi, ti));
         let deadline = effective_watchdog_deadline(base, remote, extended);
         if t0.elapsed() > deadline {
-            due.push((*pid, gi, ti, deadline, remote));
+            due.push((*pid, *t0, gi, ti, deadline, remote, extended));
         }
     }
-    for (pid, gi, ti, deadline, remote) in due {
-        if watchdog_should_extend(remote, ctx.shell_watchdog_extended.contains(&(gi, ti))) {
+    for (pid, _since, gi, ti, deadline, remote, extended) in due {
+        // Use the pre-tick snapshot for every pane. Two panes in one tab that
+        // expire together must both observe the same one-time extension state.
+        if watchdog_should_extend(remote, extended) {
             // First expiry on a remote tab: extend once instead of stripping
             // the user's shell (same policy as the splash-armed set). The
             // entry STAYS — the doubled window keeps guarding the pane.
-            ctx.shell_watchdog_extended.insert((gi, ti));
-            tracing::info!(
-                target: "thegn::startup",
-                pane = pid,
-                secs = deadline.as_secs(),
-                "degraded daemon session watchdog expiry on a remote tab: extending the \
-                 deadline once before falling back (VM bring-up can run long)"
-            );
+            if ctx.shell_watchdog_extended.insert((gi, ti)) {
+                tracing::info!(
+                    target: "thegn::startup",
+                    pane = pid,
+                    secs = deadline.as_secs(),
+                    "degraded daemon session watchdog expiry on a remote tab: extending the \
+                     deadline once before falling back (VM bring-up can run long)"
+                );
+            }
             continue;
         }
         // Fire ONCE per pane: drop the entry first so no path below can refire

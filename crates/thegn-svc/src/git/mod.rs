@@ -3361,7 +3361,11 @@ impl GitBackend for GixGit {
             return self.fallback.current_branch(loc);
         }
         let repo = gix::discover(loc.path()).context("gix discover")?;
-        match repo.head_name().context("gix head_name")? {
+        let head = repo.head().context("gix head")?;
+        if head.is_unborn() {
+            anyhow::bail!("unborn HEAD has no current branch");
+        }
+        match head.referent_name() {
             Some(name) => Ok(name.shorten().to_string()),
             None => Ok("HEAD".to_string()), // detached
         }
@@ -5103,6 +5107,13 @@ mod tests {
                 .count(),
             expected_heads
         );
+    }
+
+    #[test]
+    fn gix_current_branch_rejects_an_unborn_head_like_the_cli() {
+        let repo = testutil::TestRepo::new("unborn-current-branch");
+        assert!(CliGit.current_branch(&repo.loc()).is_err());
+        assert!(GixGit::new().current_branch(&repo.loc()).is_err());
     }
 
     #[test]

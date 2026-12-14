@@ -479,7 +479,7 @@ impl WorktreeGroup {
     }
 
     /// Re-title ordinal-style tabs after a removal so chips read "1 2 3".
-    fn renumber(&mut self) {
+    pub(crate) fn renumber(&mut self) {
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if t.title.chars().all(|c| c.is_ascii_digit()) {
                 t.title = (i + 1).to_string();
@@ -843,17 +843,27 @@ impl Session {
     }
 
     /// Write a captured layout snapshot: clear-then-insert in one transaction
-    /// (same shape `persist` always had). Runs on whatever thread owns `db` —
-    /// the loop for the synchronous callers, the `db_task` writer for the
-    /// deferred ones.
+    /// (same shape `persist` always had). Runs on whatever thread owns `db`;
+    /// interactive callers enqueue captured snapshots on the `db_task` writer.
     pub fn write_layout(db: &Db, snap: &LayoutSnapshot) -> Result<()> {
+        Self::write_layout_with_probe(db, snap, |path| {
+            std::path::Path::new(path).try_exists().unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn write_layout_with_probe(
+        db: &Db,
+        snap: &LayoutSnapshot,
+        probe: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        // Probe before taking SQLite's write lock. Interactive snapshots are
+        // queued to db_task, so a slow filesystem cannot stall the loop.
+        let filter = crate::worktree_lifecycle::RemovedWorktreeFilter::prepare(&snap.groups, probe);
         db.transaction(|db| {
             db.clear_session_layout(&snap.session)?;
-            // Evaluated after the clear has taken the write lock: a cleanup
-            // that removed a worktree has already published its tombstone, so
-            // a stale snapshot cannot re-create the deleted rows (THE-689).
-            let (groups, tabs) =
-                crate::worktree_lifecycle::drop_removed_worktrees(&snap.groups, &snap.tabs);
+            // Recheck tombstone identity after the write lock is acquired. A
+            // removal published after the filesystem probe still wins.
+            let (groups, tabs) = filter.apply(&snap.groups, &snap.tabs);
             for row in &groups {
                 db.put_tab_group(&snap.session, row)?;
             }

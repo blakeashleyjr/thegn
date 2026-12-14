@@ -31,7 +31,6 @@ fn terminal_resize_reflows_frozen_process_body_without_consuming_model_updates()
     let prefs = overlay.prefs.clone();
     let clock = (
         overlay.last_now_ms,
-        overlay.paused_at,
         overlay.frozen_now_ms,
         overlay.covered_secs,
     );
@@ -74,7 +73,6 @@ fn terminal_resize_reflows_frozen_process_body_without_consuming_model_updates()
         assert_eq!(
             (
                 overlay.last_now_ms,
-                overlay.paused_at,
                 overlay.frozen_now_ms,
                 overlay.covered_secs
             ),

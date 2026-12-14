@@ -645,23 +645,7 @@ pub fn build_panel(
     // the center pane stays visible — instead of forcing the screen-filling
     // Full layout (which hides all chrome and feels like a trap). The accordion
     // list views keep the vertical skeleton below.
-    if ui.width == crate::layout::PanelWidth::Half
-        && ui.open.is_git_family()
-        && (matches!(
-            ui.git.focus,
-            super::gitui::GitView::Staging
-                | super::gitui::GitView::CommitFiles
-                | super::gitui::GitView::PatchBuilding
-                | super::gitui::GitView::Blame
-                | super::gitui::GitView::RebaseTodo
-        ) || (ui.open.home_view() == Some(ui.git.focus)
-            && matches!(
-                ui.git.focus,
-                super::gitui::GitView::Commits
-                    | super::gitui::GitView::Branches
-                    | super::gitui::GitView::Stash
-            )))
-    {
+    if uses_git_full(ui) && ui.width == crate::layout::PanelWidth::Half {
         return super::gitfull::build_git_full(model, ui, cols, rows, focused);
     }
 
@@ -754,9 +738,22 @@ pub fn build_panel(
             // on rows the user couldn't see. A scrolled window gives one of
             // its granted rows to the "↑N above" indicator so the section
             // never exceeds its budget.
+            let changes_filter = ui.open == crate::panel::Section::Changes
+                && ui.git.filter.as_ref().is_some_and(|f| {
+                    f.view == super::gitui::GitView::Files && !f.query.is_empty()
+                });
+            let cursor_source = if changes_filter {
+                super::gitui::display_map(&ui.git, super::gitui::GitView::Files, &model.panel)
+                    .get(ui.cursor)
+                    .copied()
+            } else {
+                Some(ui.cursor)
+            };
             let cursor_pos = content_raw
                 .iter()
-                .position(|r| r.hit == Some(PanelHit::Row(ui.open, ui.cursor)));
+                .position(|r| cursor_source.is_some_and(|cursor| {
+                    r.hit == Some(PanelHit::Row(ui.open, cursor))
+                }));
             let (start, shown) = match cursor_pos {
                 Some(pos) if shown > 1 && pos >= shown => {
                     let win = shown - 1; // one row goes to the indicator
@@ -777,7 +774,12 @@ pub fn build_panel(
                 // is parked on so Down/Up visibly walk the section's items.
                 // A row that already carries a background (the expanded change
                 // preview) keeps its stronger accent.
-                if focused && r.bg.is_none() && r.hit == Some(PanelHit::Row(ui.open, ui.cursor)) {
+                if focused
+                    && r.bg.is_none()
+                    && cursor_source.is_some_and(|cursor| {
+                        r.hit == Some(PanelHit::Row(ui.open, cursor))
+                    })
+                {
                     r = r.with_bg(Tok::SelAccent);
                 }
                 out.push(r);
@@ -806,6 +808,28 @@ pub fn build_panel(
         col_zone: None,
         tab_spans,
     }
+}
+
+/// Whether the active panel layout delegates rows to the Git frame, whose
+/// Changes hits use filtered display indices instead of source indices.
+pub(crate) fn uses_git_full(ui: &PanelUi) -> bool {
+    ui.open.is_git_family()
+        && (ui.width == crate::layout::PanelWidth::Full
+            || (ui.width == crate::layout::PanelWidth::Half
+                && (matches!(
+                    ui.git.focus,
+                    super::gitui::GitView::Staging
+                        | super::gitui::GitView::CommitFiles
+                        | super::gitui::GitView::PatchBuilding
+                        | super::gitui::GitView::Blame
+                        | super::gitui::GitView::RebaseTodo
+                ) || (ui.open.home_view() == Some(ui.git.focus)
+                    && matches!(
+                        ui.git.focus,
+                        super::gitui::GitView::Commits
+                            | super::gitui::GitView::Branches
+                            | super::gitui::GitView::Stash
+                    )))))
 }
 
 /// The full view's horizontal rail: `1 changes · 2 git · …` wrapped to
@@ -1103,6 +1127,59 @@ mod tests {
         assert!(built, "a body builder runs as soon as one body row fits");
         assert_eq!(content.len(), 1);
         assert_eq!(plan.content_rows, 1);
+    }
+
+    #[test]
+    fn filtered_accordion_paints_cursor_in_display_space() {
+        let model = model_with(PanelData {
+            changes: vec![
+                change("src/lib.rs", Stage::Unstaged),
+                change("src/main.rs", Stage::Unstaged),
+                change("docs/main.md", Stage::Unstaged),
+            ],
+            ..Default::default()
+        });
+        let mut ui = PanelUi {
+            open: Section::Changes,
+            row_mode: true,
+            cursor: 1,
+            ..Default::default()
+        };
+        ui.git.filter = Some(super::super::gitui::ListFilter {
+            view: super::super::gitui::GitView::Files,
+            query: "main".into(),
+            editing: false,
+            map: Vec::new(),
+        });
+
+        let frame = build_panel(&model, &ui, 80, 24, true);
+        let clicked = frame
+            .rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Changes, 2)))
+            .expect("second filtered source row is painted");
+        assert_eq!(clicked.bg, Some(Tok::SelAccent));
+        assert!(frame.rows.iter().all(|row| {
+            row.hit != Some(PanelHit::Row(Section::Changes, 1)) || row.bg != Some(Tok::SelAccent)
+        }));
+
+        ui.width = crate::layout::PanelWidth::Full;
+        ui.git.focus = super::super::gitui::GitView::Files;
+        let git_frame = crate::panel::gitfull::build_git_full(&model, &ui, 120, 40, true);
+        let git_hits: Vec<_> = git_frame
+            .rows
+            .iter()
+            .filter_map(|row| match row.hit {
+                Some(PanelHit::Row(Section::Changes, index)) => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert!(git_hits.contains(&1));
+        assert!(!git_hits.contains(&2));
+        assert_eq!(
+            crate::handlers::panel_changes::resolve_change_hit(&ui, &model, 1, true),
+            Some((2, 1))
+        );
     }
 
     #[test]

@@ -125,3 +125,26 @@ clicked. Removing it from `[bars]` SHALL remove both its paint and hit target.
 - **WHEN** the drawer is closed or a configured occupant is open
 - **THEN** the widget shows the dim closed state or the accented occupant
   label and configured count, and clicking it invokes files-drawer
+
+### Requirement: Clicking drawer content owns drawer focus
+
+A click inside the visible drawer pane SHALL move keyboard focus to the Drawer
+zone without changing the active tab's focused center pane. Clicks inside
+center-tab panes SHALL continue to focus the Center zone and that pane.
+
+#### Scenario: Click focuses the drawer
+
+- **WHEN** the user clicks a pane in the bottom drawer
+- **THEN** subsequent pane-directed keys go to the drawer while the center
+  tab's focused pane remains unchanged
+
+### Requirement: Forwarded pane mouse gestures retain their press target
+
+A drag or release forwarded to a mouse-reporting pane SHALL stay with the pane
+that received the press until the button is released, even when the pointer
+crosses another pane or chrome.
+
+#### Scenario: Drag crosses into another mouse-reporting pane
+
+- **WHEN** the user presses in one mouse-reporting pane and drags over another
+- **THEN** only the pane that received the press receives its drag and release

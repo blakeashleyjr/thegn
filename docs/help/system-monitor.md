@@ -86,10 +86,10 @@ The dashboard takes the masthead's samples rather than running a second
 sampler, so history starts at launch and keeps filling while the tab is
 hidden. The gap tolerance follows the masthead's sampling rate.
 
-`Space` **pauses**. That freezes the picture. The history graphs keep recording
-at the normal, non-live rate, so resuming shows no gap; the monitor's detailed
-sampler stops until you resume. That makes a paused monitor cheaper than a live
-one.
+`Space` **pauses**. That freezes the picture and shows a paused marker in the
+tab bar. The history graphs keep recording at the normal, non-live rate, so
+resuming shows no gap; the monitor's detailed sampler stops until you resume.
+That makes a paused monitor cheaper than a live one.
 
 On the Overview, CPU, Memory, Thermal, Network, Disk, Power and Containers tabs,
 and on the GPU tab when an amdgpu device is present, the sampler reads only what
@@ -203,7 +203,9 @@ The network masthead chip expands into this tab.
 ## Disk
 
 The Disk tab is a panel board. `disk.io` shows aggregate read/write throughput
-and its selected-window history with the actual peak values and units. `disk.pressure`
+with ↓ for reads and ↑ for writes, plus its selected-window history with the
+actual peak values and units. Per-device history rows follow physical devices,
+so virtual devices do not leave empty rows. `disk.pressure`
 shows I/O PSI on a 0–100% scale. `disk.devices` shows device rates and utilization
 with each trend's peak labeled. `disk.filesystems` shows each mount point,
 filesystem type, used/total space, and a fill gauge; it does not show available
@@ -244,8 +246,9 @@ on a labelled 0–100% scale, alongside engine busy history. Memory and clocks
 panels plot each device's VRAM/GTT use, clock level, and power against its
 reported cap on labelled 0–100% scales when readings are available. A runtime-
 suspended card is not woken to sample it; its values are shown as unavailable
-rather than zero. Missing per-sample readings leave gaps in the history plots
-instead of being drawn as zero. On APUs, shared memory is labelled `shared vram`.
+rather than zero, with a gap in each history plot for the suspended interval.
+Missing per-sample readings also leave gaps instead of being drawn as zero. On
+APUs, shared memory is labelled `shared vram`.
 
 On NVIDIA and Intel, the tab keeps the legacy GPU readings because this board's
 engine counters are AMDGPU-only. The GPU masthead chip expands into the tab. When
@@ -290,9 +293,10 @@ and new/exited values unknown until their baselines are available.
 - `r` reverses the sort direction.
 - `/` opens an incremental, space-separated AND filter (type to narrow,
   `Backspace` to edit, `Enter` to apply, `Esc` to clear). A bare word matches
-  process name, PID, or owner. Field terms include `user:blake`, `wt:feat`,
-  `cpu>10`, `mem>1G`, `age<5m`, `pid:42`, `pane:3`, and `owner:thegn`; `!term` negates
-  a term. `cpu`, `mem`, `age`, `pid`, `pane`, `owner`, and `wt` are the fields
+  process name, PID, or owner, with text matched case-insensitively. Field terms
+  include `user:blake`, `wt:feat`, `cpu>10`, `mem>1G`, `age<5m`, `pid:42`,
+  `pane:3`, and `owner:thegn`; `!term` negates a term. `cpu`, `mem`, `age`,
+  `pid`, `pane`, `owner`, and `wt` are the fields
   currently applied. `wt:feat` matches the worktree's name or directory name
   (contains, case-insensitive) and `wt=name` its exact name; only processes in
   a pane have a worktree. `user`, `ctr`, `s`, `io`, and `thr` are recognized but

@@ -209,6 +209,13 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
 pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
+    // v131: `has_notification` checks this exact pair when deduplicating a
+    // source notification. The base schema only runs on full initialization;
+    // keep this in the additive migration for existing state databases.
+    conn.execute_batch(
+        r#"CREATE INDEX IF NOT EXISTS idx_notifications_kind_issue_id
+           ON notifications (kind, issue_id)"#,
+    )?;
     // Additive: a pre-existing v3 worktrees table predates the remote-worktree
     // `location` column. Add it in place (ignored if already present) so local
     // worktree history survives — no full migration/reset needed.
@@ -6929,6 +6936,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 1);
+    }
+
+    #[test]
+    fn v131_adds_notification_identity_index_to_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "DROP INDEX idx_notifications_kind_issue_id;\nPRAGMA user_version=130;",
+                )
+                .unwrap();
+        }
+
+        let migrated = Db::open_at(&path).unwrap();
+        let indexes: i64 = migrated
+            .conn()
+            .query_row(
+                r#"SELECT COUNT(*) FROM sqlite_master
+                   WHERE type='index' AND name='idx_notifications_kind_issue_id'"#,
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 1);
+        assert_eq!(migrated.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
     }
 
     #[test]

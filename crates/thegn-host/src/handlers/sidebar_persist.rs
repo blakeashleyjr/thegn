@@ -8,7 +8,7 @@
 //! | key                  | value                | written by                        |
 //! |----------------------|----------------------|-----------------------------------|
 //! | `collapse:<key>`     | `"1"` (absent=open)  | toggle_collapse / collapse_parent |
-//! | `pin:<key>`          | `"1"` (absent=unpinned) | toggle_pin                     |
+//! | `pin:<key>`          | `"order:<n>"` (legacy `"1"`; absent=unpinned) | toggle_pin |
 //! | `sort_mode`          | `SortMode::as_str()` | sort menu                         |
 //! | `sidebar_cols`       | width in columns     | adjust_width (`<`/`>`)            |
 //! | `sidebar_expanded`   | `"1"`/`"0"`          | `e` wide toggle                   |
@@ -133,8 +133,8 @@ pub(crate) struct SidebarState {
     /// THE-2470: worktree paths whose delete completed, with the hydration
     /// generation current when the completion was applied (`None` until stamped).
     pub(crate) recently_deleted: std::collections::HashMap<String, Option<u64>>,
-    /// THE-2463 Q1: the preview project row a pending create added: (seq, repo path).
-    pub(crate) create_preview: Option<(u64, String)>,
+    /// THE-2463 Q1: the preview project row a pending create added: (seq, entry).
+    pub(crate) create_preview: crate::workspace_switch_prep::CreatePreview,
     /// THE-2737: the focused tab the user just marked unread. The loop's
     /// focus-ack skips it so the filled dot is not re-read on the very next
     /// frame; cleared once focus leaves the tab or its dot leaves `Waiting`,
@@ -168,9 +168,11 @@ impl SidebarState {
     }
 
     /// Load persisted collapse/sort/pins/width from `ui_state` for this session.
-    /// Legacy tombstone rows (`"0"` for the boolean `collapse:`/`pin:` keys,
-    /// written before deletes replaced tombstones) are swept as they're read.
+    /// Legacy tombstone rows (`"0"` for `collapse:`/`pin:` keys, written
+    /// before deletes replaced tombstones) and malformed pin values are swept
+    /// as they're read.
     pub(crate) fn load(&mut self, db: &thegn_core::db::Db, scope: &str) {
+        let mut pins = Vec::new();
         for (key, value) in db.ui_state_in_scope(scope).unwrap_or_default() {
             if let Some(slug) = key.strip_prefix("collapse:") {
                 if value == "1" {
@@ -181,11 +183,16 @@ impl SidebarState {
                 }
             } else if let Some(slug) = key.strip_prefix("pin:") {
                 if value == "1" {
-                    if !self.view.pins.contains(&slug.to_string()) {
-                        self.view.pins.push(slug.to_string());
-                    }
+                    // Legacy pins had no order. Keep them deterministic by key
+                    // until a subsequent toggle writes ordered values.
+                    pins.push((slug.to_string(), None));
+                } else if let Some(order) = value
+                    .strip_prefix("order:")
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    pins.push((slug.to_string(), Some(order)));
                 } else {
-                    // best-effort: lazy sweep of a legacy tombstone row
+                    // best-effort: lazy sweep of a legacy tombstone or junk row
                     let _ = db.del_ui_state(scope, &key);
                 }
             } else if key == "sort_mode" {
@@ -248,6 +255,17 @@ impl SidebarState {
                         let _ = db.del_ui_state(scope, &key);
                     }
                 }
+            }
+        }
+        pins.sort_by(|(left_key, left_order), (right_key, right_order)| {
+            left_order
+                .unwrap_or(usize::MAX)
+                .cmp(&right_order.unwrap_or(usize::MAX))
+                .then_with(|| left_key.cmp(right_key))
+        });
+        for (key, _) in pins {
+            if !self.view.pins.contains(&key) {
+                self.view.pins.push(key);
             }
         }
     }
@@ -326,6 +344,46 @@ impl SidebarState {
         crate::db_task::persist(move |db| {
             if let Err(error) = db.del_ui_state(SIDEBAR_SCOPE, &key) {
                 tracing::debug!(target: "thegn::sidebar", %error, "could not delete sidebar state");
+            }
+        });
+    }
+
+    /// Persist the current pin order as one transaction. Existing persisted
+    /// pins are eligible for reindexing, while only newly added pins may be
+    /// introduced; this keeps workspace-pruned pins out even if the in-memory
+    /// view has not yet been reconciled with that removal.
+    pub(crate) fn persist_pin_order(&self, newly_added: &[String]) {
+        let pins = self.view.pins.clone();
+        let newly_added: std::collections::HashSet<String> = newly_added.iter().cloned().collect();
+        crate::db_task::persist(move |db| {
+            let result = db.transaction_immediate(|db| {
+                let stored: Vec<String> = db
+                    .ui_state_in_scope(SIDEBAR_SCOPE)?
+                    .into_iter()
+                    .filter_map(|(key, _)| key.strip_prefix("pin:").map(str::to_string))
+                    .collect();
+                let stored: std::collections::HashSet<String> = stored.into_iter().collect();
+                let ordered: Vec<&String> = pins
+                    .iter()
+                    .filter(|key| stored.contains(*key) || newly_added.contains(*key))
+                    .collect();
+                for key in stored
+                    .iter()
+                    .filter(|key| !ordered.contains(key))
+                {
+                    db.del_ui_state(SIDEBAR_SCOPE, &format!("pin:{key}"))?;
+                }
+                for (order, key) in ordered.iter().enumerate() {
+                    db.set_ui_state(
+                        SIDEBAR_SCOPE,
+                        &format!("pin:{key}"),
+                        &format!("order:{order}"),
+                    )?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                tracing::debug!(target: "thegn::sidebar", %error, "could not persist sidebar pin order");
             }
         });
     }
@@ -476,6 +534,25 @@ mod tests {
         let mut sb2 = SidebarState::default();
         sb2.load(&db2, SIDEBAR_SCOPE);
         assert!(!sb2.view.flat);
+    }
+
+    #[test]
+    fn load_preserves_pin_order_across_database_key_order() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        // The database's (scope, key) ordering puts alpha before zeta, while
+        // the user's pin order was zeta then alpha.
+        db.set_ui_state(SIDEBAR_SCOPE, "pin:app/alpha", "order:1")
+            .unwrap();
+        db.set_ui_state(SIDEBAR_SCOPE, "pin:app/zeta", "order:0")
+            .unwrap();
+        let mut sb = SidebarState::default();
+
+        sb.load(&db, SIDEBAR_SCOPE);
+
+        assert_eq!(
+            sb.view.pins,
+            vec!["app/zeta".to_string(), "app/alpha".to_string()]
+        );
     }
 
     /// The "Other" group's per-project open state round-trips through

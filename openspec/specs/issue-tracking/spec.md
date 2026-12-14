@@ -106,3 +106,41 @@ blocker connection is complete.
   page cannot be read
 - **THEN** the provider returns an error instead of presenting the issue as
   unblocked
+
+### Requirement: Tracker issue actions preserve their issue identity
+
+Branch-from-issue actions SHALL retain the issue link for each concurrent
+worktree creation, resolve the canonical workspace root off the event loop, and
+retain the issue link when a recoverable sandbox failure keeps the worktree.
+Kaneo label removal SHALL reject an empty label name before calling the
+provider. Agent dispatch failures SHALL be surfaced as alert notifications with
+the failure detail.
+
+#### Scenario: Concurrent issue branches retain both links
+
+- **WHEN** branch-from-issue starts worktree creations for two issues before
+  either creation finishes
+- **THEN** each successful worktree is linked to its own issue
+- **AND** a failed creation discards only its own pending link
+
+#### Scenario: Branching from a subdirectory uses the main worktree
+
+- **WHEN** the session names a launch subdirectory, linked checkout, or named
+  workspace
+- **THEN** `b` resolves the canonical main worktree on a blocking worker before
+  it starts creation
+
+#### Scenario: A halted issue branch retains its link
+
+- **WHEN** sandbox bring-up halts after the worktree has been registered
+- **THEN** the retained worktree is linked to the issue that started it
+
+#### Scenario: Agent dispatch failure is visible
+
+- **WHEN** agent dispatch refuses or fails before completion
+- **THEN** the TUI receives an alert toast with the failure detail
+
+#### Scenario: Empty Kaneo label removal is rejected
+
+- **WHEN** the label action receives `-` or `- `
+- **THEN** it reports that the label is empty without calling the provider

@@ -62,6 +62,72 @@ fn enqueue_identity_round_trips_and_reenqueue_replaces_it() {
 }
 
 #[test]
+fn queue_snapshot_keeps_held_row_with_identity_when_same_key_is_replaced() {
+    let db = Db::open_memory().unwrap();
+    let repo_b = MergeEnqueueIdentity {
+        common_dir: "/private/repo-b/.git".into(),
+        admin_dir: "/private/repo-b/.git/worktrees/feature".into(),
+    };
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "repo_b_branch",
+        "main",
+        &MergeCandidate {
+            branch_ref: "refs/heads/repo_b_branch".into(),
+            candidate_oid: OID_A.into(),
+        },
+        &repo_b,
+    )
+    .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET status='landed', error_detail=?1 WHERE worktree=?2",
+            rusqlite::params![
+                crate::merge_sweep::CleanupHold::BranchRetained.marker(),
+                WORKTREE
+            ],
+        )
+        .unwrap();
+
+    let snapshot = db
+        .list_merge_queue_with_enqueue_identity()
+        .unwrap()
+        .remove(0);
+    let repo_a = MergeEnqueueIdentity {
+        common_dir: "/private/repo-a/.git".into(),
+        admin_dir: "/private/repo-a/.git/worktrees/feature".into(),
+    };
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "repo_a_branch",
+        "main",
+        &MergeCandidate {
+            branch_ref: "refs/heads/repo_a_branch".into(),
+            candidate_oid: OID_B.into(),
+        },
+        &repo_a,
+    )
+    .unwrap();
+
+    assert_eq!(snapshot.0.branch, "repo_b_branch");
+    assert_eq!(
+        snapshot.0.error_detail,
+        Some(
+            crate::merge_sweep::CleanupHold::BranchRetained
+                .marker()
+                .into()
+        )
+    );
+    assert_eq!(snapshot.1, Some(repo_b));
+    let replacement = db
+        .list_merge_queue_with_enqueue_identity()
+        .unwrap()
+        .remove(0);
+    assert_eq!(replacement.0.branch, "repo_a_branch");
+    assert_eq!(replacement.1, Some(repo_a));
+}
+
+#[test]
 fn enqueue_identity_is_cleared_by_unbound_and_identityless_enqueue() {
     let db = Db::open_memory().unwrap();
     db.enqueue_merge_candidate_with_identity(

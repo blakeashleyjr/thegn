@@ -322,7 +322,7 @@ pub(crate) fn reap_expired_landed_claim(conn: &Connection, worktree: &str) -> Re
         "UPDATE merge_queue SET claim_owner=NULL,claim_phase='unclaimed',claim_lease_until_ms=NULL, \
          claim_owner_hint=NULL,claim_launch_nonce=NULL,claim_diagnostic=NULL \
          WHERE worktree=?1 AND status='landed' AND claim_owner IS NOT NULL \
-           AND claim_lease_until_ms IS NOT NULL AND claim_lease_until_ms<?2",
+           AND claim_lease_until_ms IS NOT NULL AND claim_lease_until_ms<=?2",
         params![worktree, util::now_ms()],
     )?;
     if changed > 0 {
@@ -404,7 +404,7 @@ fn write_merge_status_claimed(
          landed_source_oid=?10,landed_target_base_oid=?11,isolated=?12 \
          WHERE worktree=?6 AND claim_owner=?7 AND claim_generation=?8 \
          AND (claim_phase='settled' OR \
-              (claim_phase='claimed_no_child' AND claim_lease_until_ms>=?9))",
+              (claim_phase='claimed_no_child' AND claim_lease_until_ms>?9))",
         params![status, util::now(), fields.result_oid, fields.conflict_paths, error_detail,
             claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base,
             fields.isolated],
@@ -443,8 +443,20 @@ impl Db {
         token: &str,
         identity: ClaimIdentity,
     ) -> Result<Option<MergeClaim>> {
+        self.admit_merge_claim_tx_at(request, token, identity, None)
+    }
+
+    fn admit_merge_claim_tx_at(
+        &self,
+        request: &MergeClaimRequest,
+        token: &str,
+        identity: ClaimIdentity,
+        now: Option<i64>,
+    ) -> Result<Option<MergeClaim>> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
-        let now = util::now_ms();
+        // Read the clock only once the write lock is held: a lease can expire
+        // while this admission waits behind another writer.
+        let now = now.unwrap_or_else(util::now_ms);
         let location = merge_location(Some(&request.location));
         if request.lease_until_ms <= now
             || request.lease_until_ms.saturating_sub(now) > MERGE_CLAIM_MAX_LEASE_MS
@@ -478,7 +490,7 @@ impl Db {
                claim_diagnostic=NULL,claim_launch_nonce=NULL WHERE worktree=?4 AND branch=?5 \
                AND target_branch=?6 \
                AND ((claim_phase='unclaimed' AND status=?7) OR \
-                    (claim_phase IN ('claimed_no_child','settled') AND claim_lease_until_ms<?9)) \
+                    (claim_phase IN ('claimed_no_child','settled') AND claim_lease_until_ms<=?9)) \
                AND CASE WHEN COALESCE(location,'') IN ('','local') THEN '' ELSE location END=?8 \
                AND claim_generation<9223372036854775807",
             params![
@@ -1744,8 +1756,10 @@ impl WorktreeAuxStore for Db {
         retry: crate::merge_sweep::CleanupRetry,
     ) -> Result<bool> {
         use crate::merge_sweep::CleanupHold;
+        let missing_identity_repair = row.result_oid.as_deref().is_none_or(str::is_empty)
+            && matches!(retry.class_id.as_deref(), Some("identity" | "database"));
         if row.status != "landed"
-            || row.result_oid.as_deref().is_none_or(str::is_empty)
+            || (row.result_oid.as_deref().is_none_or(str::is_empty) && !missing_identity_repair)
             || CleanupHold::from_detail(row.error_detail.as_deref()).is_some()
         {
             return Ok(false);
@@ -1767,6 +1781,35 @@ impl WorktreeAuxStore for Db {
                FROM merge_queue ORDER BY queued_at"#,
         )?;
         let rows = stmt.query_map([], merge_queue_row)?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    fn list_merge_queue_with_enqueue_identity(
+        &self,
+    ) -> Result<Vec<(MergeQueueRow, Option<MergeEnqueueIdentity>)>> {
+        let mut stmt = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,
+                      enqueue_common_dir,enqueue_admin_dir
+               FROM merge_queue ORDER BY queued_at"#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let queue_row = merge_queue_row(row)?;
+            let common_dir = row.get::<_, Option<String>>(12)?;
+            let admin_dir = row.get::<_, Option<String>>(13)?;
+            let identity = match (common_dir, admin_dir) {
+                (Some(common_dir), Some(admin_dir)) => Some(MergeEnqueueIdentity {
+                    common_dir,
+                    admin_dir,
+                }),
+                _ => None,
+            };
+            Ok((queue_row, identity))
+        })?;
         let mut v = Vec::new();
         for row in rows {
             v.push(row?);
@@ -1814,7 +1857,7 @@ impl WorktreeAuxStore for Db {
         );
         let changed = tx.execute(
             "UPDATE merge_queue SET claim_lease_until_ms=?1 WHERE worktree=?2 AND claim_owner=?3 \
-             AND claim_generation=?4 AND claim_phase='claimed_no_child' AND claim_lease_until_ms>=?5",
+             AND claim_generation=?4 AND claim_phase='claimed_no_child' AND claim_lease_until_ms>?5",
             params![lease_until_ms, claim.worktree, claim.owner_token, claim.generation, now],
         )?;
         anyhow::ensure!(changed == 1, MERGE_CLAIM_LOST);
@@ -1862,7 +1905,7 @@ impl WorktreeAuxStore for Db {
         let changed = tx.execute(
             "UPDATE merge_queue SET agent_attempts=agent_attempts+1,updated_at=?1 WHERE worktree=?2 \
              AND claim_owner=?3 AND claim_generation=?4 AND claim_phase='claimed_no_child' \
-             AND claim_lease_until_ms>=?5 AND agent_attempts<?6",
+             AND claim_lease_until_ms>?5 AND agent_attempts<?6",
             params![util::now(), claim.worktree, claim.owner_token, claim.generation, now, max],
         )?;
         let result =
@@ -1876,7 +1919,7 @@ impl WorktreeAuxStore for Db {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
                 if row.is_some_and(|(lease, attempts)| {
-                    lease.is_some_and(|lease| lease >= now) && attempts.unwrap_or_default() >= max
+                    lease.is_some_and(|lease| lease > now) && attempts.unwrap_or_default() >= max
                 }) {
                     MergeAttemptResult::BudgetExhausted
                 } else {
@@ -1893,7 +1936,7 @@ impl WorktreeAuxStore for Db {
         let changed = tx.execute(
             "UPDATE merge_queue SET agent_attempts=agent_attempts-1,updated_at=?1 WHERE worktree=?2 \
              AND claim_owner=?3 AND claim_generation=?4 AND claim_phase='claimed_no_child' \
-             AND claim_lease_until_ms>=?5 AND agent_attempts>0",
+             AND claim_lease_until_ms>?5 AND agent_attempts>0",
             params![util::now(), claim.worktree, claim.owner_token, claim.generation, now],
         )?;
         tx.commit()?;

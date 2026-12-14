@@ -787,6 +787,10 @@ fn pausing_is_visible_in_the_chrome() {
     ch(&mut ov, ' ');
     let text = render_text(&ov, 120, 40);
     assert!(text.contains("paused"), "no pause indicator: {text}");
+    assert!(
+        !text.contains("paused 0s"),
+        "pause indicator must not show a stale elapsed counter: {text}"
+    );
     assert!(text.contains("resume"), "footer still says pause: {text}");
 }
 

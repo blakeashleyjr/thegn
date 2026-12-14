@@ -123,7 +123,7 @@ impl Query {
 
     fn parse_positive_term(&mut self, text: &str) -> Term {
         let Some((name, op, raw_value)) = split_field(text) else {
-            return Term::Bare(text.to_ascii_lowercase());
+            return Term::Bare(simple_case_fold(text));
         };
         if raw_value.is_empty() {
             self.invalid.push(InvalidTerm {
@@ -159,6 +159,13 @@ impl Query {
             });
             return Term::Ignored;
         }
+        if field == Field::State && !matches!(op, Op::Contains | Op::Equal) {
+            self.invalid.push(InvalidTerm {
+                text: text.to_string(),
+                reason: "operator not supported for field",
+            });
+            return Term::Ignored;
+        }
         let value = match field {
             Field::Cpu => parse_percent(raw_value).map(Value::Number),
             Field::Mem => parse_size(raw_value).map(Value::Number),
@@ -168,7 +175,7 @@ impl Query {
                 .ok()
                 .map(|n| Value::Number(f64::from(n))),
             Field::Owner | Field::User | Field::Worktree => {
-                Some(Value::Text(raw_value.to_ascii_lowercase()))
+                Some(Value::Text(simple_case_fold(raw_value)))
             }
             Field::State if matches!(op, Op::Contains | Op::Equal) => {
                 Some(Value::States(raw_value.to_ascii_uppercase()))
@@ -295,9 +302,9 @@ fn parse_duration(value: &str) -> Option<f64> {
 fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
     match term {
         Term::Bare(needle) => Some(
-            contains_ascii_case_insensitive(row.name(), needle)
+            contains_case_insensitive(row.name(), needle)
                 || number_contains(row.pid(), needle)
-                || row.owner_keywords().contains(needle)
+                || contains_case_insensitive(row.owner_keywords(), needle)
                 || row.owner_id().is_some_and(|id| number_contains(id, needle)),
         ),
         Term::Not(term) => matches_term(term, row).map(|matched| !matched),
@@ -317,20 +324,20 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
             }
             (Field::Owner, Value::Text(expected)) => match *op {
                 Op::Contains => Some(
-                    row.owner_keywords().contains(expected)
+                    contains_case_insensitive(row.owner_keywords(), expected)
                         || row
                             .owner_id()
                             .is_some_and(|id| number_contains(id, expected)),
                 ),
                 Op::Equal => Some(
-                    row.owner_keywords() == expected
+                    equals_case_insensitive(row.owner_keywords(), expected)
                         || row.owner_id().is_some_and(|id| number_equals(id, expected)),
                 ),
                 _ => Some(true),
             },
             (Field::User, Value::Text(expected)) => row
                 .user()
-                .map(|actual| contains_ascii_case_insensitive(actual, expected)),
+                .map(|actual| contains_case_insensitive(actual, expected)),
             (Field::State, Value::States(states)) => row
                 .state()
                 .map(|actual| states.contains(actual.to_ascii_uppercase())),
@@ -342,10 +349,10 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
             }
             (Field::Worktree, Value::Text(expected)) => {
                 let hit = row.worktree().is_some_and(|(name, base)| match *op {
-                    Op::Equal => name.eq_ignore_ascii_case(expected),
+                    Op::Equal => equals_case_insensitive(name, expected),
                     _ => {
-                        contains_ascii_case_insensitive(name, expected)
-                            || base.is_some_and(|b| contains_ascii_case_insensitive(b, expected))
+                        contains_case_insensitive(name, expected)
+                            || base.is_some_and(|b| contains_case_insensitive(b, expected))
                     }
                 });
                 Some(hit)
@@ -356,14 +363,46 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
     }
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
+fn contains_case_insensitive(haystack: &str, folded_needle: &str) -> bool {
+    if folded_needle.is_empty() {
         return true;
     }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    if haystack.is_ascii() && folded_needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(folded_needle.len())
+            .any(|window| window.eq_ignore_ascii_case(folded_needle.as_bytes()));
+    }
+    simple_case_fold(haystack).contains(folded_needle)
+}
+
+fn equals_case_insensitive(left: &str, folded_right: &str) -> bool {
+    if left.is_ascii() && folded_right.is_ascii() {
+        return left.eq_ignore_ascii_case(folded_right);
+    }
+    simple_case_fold(left) == folded_right
+}
+
+fn simple_case_fold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        // Uppercase then lowercase only when both mappings remain one scalar;
+        // this avoids the expansions used by full case folding.
+        let mut uppercase = ch.to_uppercase();
+        if let Some(upper_char) = uppercase.next()
+            && uppercase.next().is_none()
+        {
+            let mut lowercase = upper_char.to_lowercase();
+            if let Some(lower_char) = lowercase.next()
+                && lowercase.next().is_none()
+            {
+                folded.push(lower_char);
+                continue;
+            }
+        }
+        folded.push(ch);
+    }
+    folded
 }
 
 fn number_contains(number: u32, needle: &str) -> bool {
@@ -525,6 +564,54 @@ mod tests {
     }
 
     #[test]
+    fn text_matching_is_unicode_case_insensitive() {
+        let process = FakeRow {
+            name: "Ärger",
+            ..row()
+        };
+        assert!(Query::parse("ärger").matches(&process));
+
+        let worktree = FakeRow {
+            pane: Some(3),
+            wt: Some(("Ärger", Some("ÄRGER-dir"))),
+            ..row()
+        };
+        assert!(Query::parse("wt:ärger").matches(&worktree));
+        assert!(Query::parse("wt=ärger").matches(&worktree));
+        assert!(Query::parse("wt:ärger-dir").matches(&worktree));
+
+        let owned = FakeRow {
+            name: "bash",
+            owner: "Ärger",
+            ..row()
+        };
+        assert!(Query::parse("ärger").matches(&owned));
+        assert!(Query::parse("owner:ärger").matches(&owned));
+    }
+
+    #[test]
+    fn text_matching_uses_unicode_simple_case_folding() {
+        let process = FakeRow {
+            name: "ΟΣ",
+            ..row()
+        };
+        assert!(Query::parse("Σ").matches(&process));
+
+        let owned = FakeRow {
+            owner: "ΟΣ",
+            ..row()
+        };
+        assert!(Query::parse("owner=ος").matches(&owned));
+
+        let worktree = FakeRow {
+            pane: Some(3),
+            wt: Some(("ΟΣ", None)),
+            ..row()
+        };
+        assert!(Query::parse("wt=ος").matches(&worktree));
+    }
+
+    #[test]
     fn parse_reports_unknown_bad_value_empty_value_and_lone_negation() {
         let query = Query::parse("mystery:x mem>2XB user: pid:abc !");
         assert_eq!(query.invalid().len(), 5);
@@ -637,5 +724,15 @@ mod tests {
             assert_eq!(parsed.invalid()[0].reason, "not available yet", "{query}");
             assert!(parsed.matches(&row()), "{query}");
         }
+    }
+
+    #[test]
+    fn state_comparison_operator_reports_unsupported_operator() {
+        let query = Query::parse("s>R");
+        assert_eq!(query.invalid().len(), 1);
+        assert_eq!(
+            query.invalid()[0].reason,
+            "operator not supported for field"
+        );
     }
 }

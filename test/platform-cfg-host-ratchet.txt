@@ -186,3 +186,8 @@ drawer_state.rs
 # hibernator.rs (dint-2 integration, THE-442): path_authority encodes raw Unix path bytes
 # for snapshot authority keys; move behind a platform:: helper.
 hibernator.rs
+
+# THE-3584 / THE-3591 (eint-3): unix-only process-fixture tests (shell scripts,
+# file modes) behind #[cfg(unix)]; move behind platform:: helpers when touched next.
+gate_capture.rs
+handlers/merge_queue.rs

@@ -6,6 +6,7 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use thegn_svc::provider::ExecControl;
 
 const PANE: u32 = 9;
+const PANE_TWO: u32 = 10;
 
 /// A stamp `secs` in the past. `Instant`'s epoch is unspecified (boot time
 /// on Linux), so a machine up for less than `secs` cannot represent this —
@@ -270,6 +271,85 @@ fn degraded_remote_tab_extends_once_before_any_swap() {
         "still inside the doubled window: no fire"
     );
     assert_eq!(h.session.worktrees[0].tabs[0].center.pane_ids(), ids);
+}
+
+/// Two panes expiring in one remote tab both observe the pre-tick extension
+/// state, so neither is swapped on the tick that grants the shared extension.
+#[test]
+fn degraded_panes_due_together_share_the_remote_extension() {
+    let mut h = Harness::new();
+    let (ctrl_tx, _ctrl_rx_two) = tokio::sync::mpsc::channel::<ExecControl>(8);
+    h.panes
+        .table
+        .insert(PANE_TWO, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));
+    h.session.worktrees[0].tabs[0].center = crate::center::CenterTree::Split {
+        dir: crate::center::Dir::Row,
+        children: vec![
+            crate::center::Branch {
+                weight: 1.0,
+                child: crate::center::CenterTree::Leaf(PANE),
+            },
+            crate::center::Branch {
+                weight: 1.0,
+                child: crate::center::CenterTree::Leaf(PANE_TWO),
+            },
+        ],
+    };
+    h.loading_remote.insert(("app/home".into(), 0), true);
+    let stamp = stamp_ago(310);
+    h.degraded_at.insert(PANE, stamp);
+    h.degraded_at.insert(PANE_TWO, stamp);
+
+    h.tick();
+
+    assert!(h.extended.contains(&(0, 0)), "the tab extension latched");
+    assert!(h.degraded_at.contains_key(&PANE));
+    assert!(h.degraded_at.contains_key(&PANE_TWO));
+    assert_eq!(
+        h.session.worktrees[0].tabs[0].center.pane_ids(),
+        [PANE, PANE_TWO],
+        "both panes remain while the shared extended window begins"
+    );
+    h.panes.table.clear();
+    h.fixture
+        .close()
+        .expect("remove the owned watchdog fixture");
+}
+
+/// Repainted persisted history is context, not output from the fresh shell,
+/// and must neither block the watchdog nor prune its degrade record.
+#[cfg(unix)]
+#[test]
+fn degraded_pane_with_restored_scrollback_can_still_be_swapped() {
+    let mut h = Harness::new();
+    h.loading_remote.insert(("app/home".into(), 0), false);
+    h.panes
+        .table
+        .get_mut(&PANE)
+        .unwrap()
+        .repaint_scrollback(&"restored line\n".repeat(40));
+    assert!(
+        !h.panes.table[&PANE].history_tail(1).trim().is_empty(),
+        "fixture has visible restored history"
+    );
+    h.degraded_at.insert(PANE, stamp_ago(9));
+
+    crate::pty_drain::prune_output_degraded(&mut h.degraded_at, &h.panes);
+    assert!(
+        h.degraded_at.contains_key(&PANE),
+        "restored history is not fresh output"
+    );
+    h.tick();
+
+    assert!(!h.panes.table.contains_key(&PANE), "hung shell was swapped");
+    assert!(
+        !h.degraded_at.contains_key(&PANE),
+        "fired entry was removed"
+    );
+    h.panes.table.clear();
+    h.fixture
+        .close()
+        .expect("remove the owned watchdog fixture");
 }
 
 /// A degraded pane in a tab whose remoteness is unknown gets the safe long

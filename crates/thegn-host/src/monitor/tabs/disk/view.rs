@@ -914,8 +914,8 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             0,
             &format!(
                 "{}{read}  {}{write}",
-                crate::caps::active_glyphs().arrow_up,
-                crate::caps::active_glyphs().arrow_down
+                crate::caps::active_glyphs().arrow_down,
+                crate::caps::active_glyphs().arrow_up
             ),
             CellStyle::default(),
         );
@@ -978,11 +978,17 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             &write[..write_len],
         );
         let device_cols = (rect.cols / 2).saturating_sub(2);
-        for (row, device) in model.devices.iter().take(MAX_DEVICE_HISTORIES).enumerate() {
+        for (row, device) in model
+            .devices
+            .iter()
+            .filter(|device| device.physical)
+            .take(MAX_DEVICE_HISTORIES)
+            .enumerate()
+        {
             if let Some(history) = model
                 .device_history
                 .iter()
-                .find(|history| history.id == device.id && device.physical)
+                .find(|history| history.id == device.id)
             {
                 let mut read = [0.0; HISTORY];
                 let read_len = history.read.copy_normalized(&mut read).0;

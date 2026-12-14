@@ -109,8 +109,11 @@ pub enum MenuChoice {
     // sandbox bring-up failed (failover = "ask"): run this worktree on the host
     // for now instead of blocking on the unreachable env.
     SandboxRunOnHost,
-    /// Start a dormant container runtime (payload: its config-facing name).
-    SandboxStartRuntime(String),
+    /// Start a dormant container runtime with the command resolved for its prompt.
+    SandboxStartRuntime {
+        name: String,
+        start_argv: Option<Vec<String>>,
+    },
     // one-time model-credential answer for an unset Sprites env.
     ModelCredentialsForward(ModelCredentialTarget),
     ModelCredentialsNotNow(ModelCredentialTarget),
@@ -1180,23 +1183,27 @@ pub fn model_credentials_menu(
 
 /// The **dormant-runtime** variant: a runtime is installed but not running, so
 /// beside "run on host" there is a fix the user can take without leaving thegn.
-/// `start_cmd` is shown verbatim — someone about to hand thegn a subprocess is
-/// entitled to see exactly what it will run.
+/// `start_argv` is shown in the prompt and carried into the choice so the worker
+/// runs the command the user approved.
 pub fn sandbox_dormant_menu(
     title: impl Into<String>,
     body: impl Into<String>,
     runtime: &str,
-    start_cmd: Option<&str>,
+    start_argv: Option<&[String]>,
 ) -> MenuOverlay {
     let mut items = Vec::new();
-    if let Some(cmd) = start_cmd {
+    if let Some(argv) = start_argv {
+        let start_cmd = argv.join(" ");
         items.push(
             item(
                 Some('s'),
                 format!("start {runtime}"),
-                MenuChoice::SandboxStartRuntime(runtime.to_string()),
+                MenuChoice::SandboxStartRuntime {
+                    name: runtime.to_string(),
+                    start_argv: Some(argv.to_vec()),
+                },
             )
-            .note(cmd),
+            .note(start_cmd),
         );
     }
     items.push(item(Some('h'), "run on host", MenuChoice::SandboxRunOnHost));
@@ -1579,7 +1586,10 @@ pub fn custom_commands_menu(cmds: &[(char, String)]) -> MenuOverlay {
     let items = cmds
         .iter()
         .enumerate()
-        .map(|(i, (key, label))| item(Some(*key), label.clone(), MenuChoice::CustomCommand(i)))
+        .map(|(i, (key, label))| {
+            let key = (!RESERVED.contains(&key.to_ascii_lowercase())).then_some(*key);
+            item(key, label.clone(), MenuChoice::CustomCommand(i))
+        })
         .collect();
     MenuOverlay::new(MenuKindTag::CustomCommands, "custom commands", items)
 }
@@ -1873,7 +1883,8 @@ mod dormant_menu_tests {
 
     #[test]
     fn the_start_row_appears_only_with_a_command_and_shows_it() {
-        let with = sandbox_dormant_menu("t", "b", "docker", Some("colima start"));
+        let argv = vec!["colima".to_string(), "start".to_string()];
+        let with = sandbox_dormant_menu("t", "b", "docker", Some(argv.as_slice()));
         let labels: Vec<_> = with.items.iter().map(|i| i.label.clone()).collect();
         assert!(
             labels.iter().any(|l| l.contains("start docker")),
@@ -1885,6 +1896,13 @@ mod dormant_menu_tests {
                 .any(|i| i.note.as_deref() == Some("colima start")),
             "the exact command must be visible before it is approved"
         );
+        assert!(with.items.iter().any(|i| {
+            i.choice
+                == (MenuChoice::SandboxStartRuntime {
+                    name: "docker".to_string(),
+                    start_argv: Some(argv.clone()),
+                })
+        }));
         assert!(
             labels.iter().any(|l| l.contains("run on host")),
             "{labels:?}"
@@ -2617,6 +2635,17 @@ mod tests {
         assert_eq!(m.items()[0].choice, MenuChoice::CustomCommand(0));
         assert_eq!(m.items()[1].choice, MenuChoice::CustomCommand(1));
         assert_eq!(m.items()[1].label, "fmt");
+    }
+
+    #[test]
+    fn custom_commands_menu_keeps_reserved_key_rows_enter_selectable() {
+        let mut m = custom_commands_menu(&[('J', "safe command".into())]);
+        assert_eq!(m.items()[0].key, None);
+        assert_eq!(m.items()[0].label, "safe command");
+        assert_eq!(
+            m.handle_key(&KeyCode::Enter, NONE),
+            MenuOutcome::Pick(MenuChoice::CustomCommand(0))
+        );
     }
 
     #[test]

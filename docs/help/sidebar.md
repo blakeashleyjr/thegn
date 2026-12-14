@@ -107,7 +107,10 @@ easy to identify. Remote worktrees are not judged by a local path check.
 
 - `f` — move to a folder (or create one)
 - `r` / `F2` — rename
-- `p` — pin to top
+- `p` — pin to top; pinned rows keep the order you pinned them in, including
+  after restarting
+- Delete a folder from its row menu; a folder still being created must finish
+  its first save before it can be deleted.
 - `u` — mark unread: turn a hollow (seen) dot back to its filled amber/red
   state until you focus the tab again. Acts on every marked row, else the
   cursor row (on a batch row, every member of the batch); a row with no dot
@@ -120,7 +123,9 @@ easy to identify. Remote worktrees are not judged by a local path check.
   the `WORKSPACES` header, which you can also **click** to open this menu.
   The header drops the word rather than clipping it in a narrow column.
 - `Space` — mark rows for bulk actions (marks clear when you click or type
-  into a pane); `Shift-↑↓` — reorder manually
+  into a pane). Bulk close/delete acts on live worktrees; skipped project and
+  dormant worktree marks explain how to open or choose targets. `Shift-↑↓` —
+  reorder manually
 
 ## Reorder
 
@@ -156,7 +161,8 @@ gesture below has a keyboard equivalent.
   group (see Long groups below); the header mode chip and
   the rail's top glyph cycle the sidebar full → rail → hidden
 - **Right-click** opens that row's action menu, anchored under it; the menu
-  then takes clicks and the wheel until you pick an entry or click away
+  then takes clicks and the wheel until you pick an entry or click away. On a
+  short sidebar, the menu scrolls to keep the selected entry visible
 - **Wheel** scrolls the tree, walking the selection with it (and focuses
   the sidebar, like a click)
 - **Drag** a worktree to reorder it. Release **on** a row to put the dragged

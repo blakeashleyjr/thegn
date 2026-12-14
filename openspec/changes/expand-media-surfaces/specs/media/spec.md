@@ -2,6 +2,22 @@
 
 ## ADDED Requirements
 
+### Requirement: Coalesced Media panel positions receive a trailing repaint
+
+While the Media panel section is open, position-only snapshots SHALL update
+the model and schedule a repaint at the end of the 900 ms coalescing interval.
+The event loop SHALL include that deadline in its shared earliest-deadline
+calculation so the final position appears even when playback is paused and no
+later snapshot arrives.
+
+#### Scenario: A paused seek is coalesced
+
+- **WHEN** a position-only snapshot arrives inside the 900 ms interval after
+  the last full Media panel frame, and no further snapshot arrives
+- **THEN** the event loop repaints at the interval's trailing edge with the
+  updated position
+
+
 ### Requirement: Media display metadata is decoded and filtered safely
 
 MPD display metadata (`Title`, `Artist`, `Album`, and `AlbumArtist`) MAY
