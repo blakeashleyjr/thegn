@@ -548,22 +548,12 @@ record remains present.
 
 The board SHALL be read-only over dispatch state: rendering or activating it
 MUST NOT advance a stage or enforce a concurrency policy.
-Roster sample panics SHALL be reported as failed samples so the fence can
-release the in-flight request and retry. A dispatch whose literal stage is
-`unstaged` SHALL remain distinct from a row with no stage.
 
 #### Scenario: Wide and narrow layouts preserve stage meaning
 
 - **WHEN** the same roster is rendered at wide and narrow terminal widths
 - **THEN** the board uses columns and stacked groups respectively without
   dropping configured, unconfigured, or unstaged work
-
-#### Scenario: A literal reserved stage remains distinct from a missing stage
-
-- **WHEN** the roster contains one row with stage `unstaged` and one with no
-  stage
-- **THEN** the board shows separate groups for the named stage and the missing
-  stage
 
 #### Scenario: A refresh preserves a surviving selection
 

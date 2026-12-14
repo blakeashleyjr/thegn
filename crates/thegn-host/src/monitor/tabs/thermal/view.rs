@@ -261,8 +261,6 @@ impl ThermalModel {
     }
 
     pub(in crate::monitor) fn absorb_frame(&mut self, frame: &MonitorFrame) {
-        let sampled_hwmon = frame.sampled.contains(CollectorId::Hwmon);
-        let sampled_amd_smu = frame.sampled.contains(CollectorId::AmdSmu);
         let mut zone_count = 0;
         let mut smu_cores = None;
         for sensor in &mut self.sensors {
@@ -352,12 +350,10 @@ impl ThermalModel {
                     row.rpm = reading;
                     if let Some(rpm) = reading {
                         row.peak = Some(row.peak.map_or(rpm, |peak| peak.max(rpm)));
-                        if sampled_hwmon {
-                            row.history[row.history_next] = rpm;
-                            row.history_next = (row.history_next + 1) % HISTORY_CAP;
-                            row.history_len = row.history_len.saturating_add(1).min(HISTORY_CAP);
-                        }
-                    } else if sampled_hwmon && row.history_len > 0 {
+                        row.history[row.history_next] = rpm;
+                        row.history_next = (row.history_next + 1) % HISTORY_CAP;
+                        row.history_len = row.history_len.saturating_add(1).min(HISTORY_CAP);
+                    } else if row.history_len > 0 {
                         row.history[row.history_next] = f32::NAN;
                         row.history_next = (row.history_next + 1) % HISTORY_CAP;
                         row.history_len = row.history_len.saturating_add(1).min(HISTORY_CAP);
@@ -409,11 +405,9 @@ impl ThermalModel {
                     })
                 }) {
                     row.temp_c = None;
-                    if sampled_hwmon {
-                        row.history[row.history_next] = f32::NAN;
-                        row.history_next = (row.history_next + 1) % HISTORY_CAP;
-                        row.history_len = row.history_len.saturating_add(1).min(HISTORY_CAP);
-                    }
+                    row.history[row.history_next] = f32::NAN;
+                    row.history_next = (row.history_next + 1) % HISTORY_CAP;
+                    row.history_len = row.history_len.saturating_add(1).min(HISTORY_CAP);
                     continue;
                 }
                 let temp_c = value.flatten();
@@ -429,7 +423,7 @@ impl ThermalModel {
                 {
                     self.cores[core] = temp_c;
                 }
-                if sampled_hwmon && let Some(temp) = temp_c {
+                if let Some(temp) = temp_c {
                     row.history[row.history_next] = temp;
                     row.history_next = (row.history_next + 1) % HISTORY_CAP;
                     row.history_len = row.history_len.saturating_add(1).min(HISTORY_CAP);
@@ -480,10 +474,8 @@ impl ThermalModel {
         }
         self.cooling
             .truncate(frame.parts.thermal_zone.cooling.len().min(16));
-        if sampled_hwmon {
-            self.pair_samples = self.pair_samples.saturating_add(1);
-        }
-        if sampled_hwmon && self.pair_samples.is_multiple_of(PAIR_EVERY) {
+        self.pair_samples = self.pair_samples.saturating_add(1);
+        if self.pair_samples.is_multiple_of(PAIR_EVERY) {
             self.recompute_fan_pairs();
         }
 
@@ -493,7 +485,7 @@ impl ThermalModel {
             Some(self.sensors[index].key.as_str()) != self.package_history_key.as_deref()
         }) || (package_index.is_none()
             && self.package_history_key.is_some());
-        if sampled_hwmon && package_key_changed {
+        if package_key_changed {
             self.package_history_len = 0;
             self.package_history_next = 0;
             match package_index {
@@ -504,7 +496,7 @@ impl ThermalModel {
                 None => self.package_history_key = None,
             }
         }
-        if sampled_hwmon && let Some(temp) = package_temp {
+        if let Some(temp) = package_temp {
             self.package_history[self.package_history_next] = temp;
             self.package_history_next = (self.package_history_next + 1) % HISTORY_CAP;
             self.package_history_len = self.package_history_len.saturating_add(1).min(HISTORY_CAP);
@@ -594,13 +586,8 @@ impl ThermalModel {
         {
             self.cores = cores;
         }
-        let sampled_core_source = if self.core_source_hwmon {
-            sampled_hwmon
-        } else {
-            sampled_amd_smu
-        };
         for (index, temp) in self.cores.iter().enumerate() {
-            if !sampled_core_source || (temp.is_none() && self.core_history_len[index] == 0) {
+            if temp.is_none() && self.core_history_len[index] == 0 {
                 continue;
             }
             self.core_history[index][self.core_history_next[index]] = temp.unwrap_or(f32::NAN);
@@ -609,20 +596,14 @@ impl ThermalModel {
                 .saturating_add(1)
                 .min(HISTORY_CAP);
         }
-        let smu_gpu_temp = self.edge_c.or(self.gfx_c);
-        let gpu_temp = smu_gpu_temp.or_else(|| {
+        let gpu_temp = self.edge_c.or(self.gfx_c).or_else(|| {
             self.sensors
                 .iter()
                 .filter(|row| row.group == ChipGroup::Gpu)
                 .filter_map(|row| row.temp_c)
                 .max_by(f32::total_cmp)
         });
-        let sampled_gpu_source = if smu_gpu_temp.is_some() {
-            sampled_amd_smu
-        } else {
-            sampled_hwmon
-        };
-        if sampled_gpu_source && (gpu_temp.is_some() || self.gpu_history_len > 0) {
+        if gpu_temp.is_some() || self.gpu_history_len > 0 {
             self.gpu_history[self.gpu_history_next] = gpu_temp.unwrap_or(f32::NAN);
             self.gpu_history_next = (self.gpu_history_next + 1) % HISTORY_CAP;
             self.gpu_history_len = self.gpu_history_len.saturating_add(1).min(HISTORY_CAP);
@@ -692,13 +673,6 @@ impl ThermalModel {
             .filter(|(_, row)| row.group == ChipGroup::Cpu && is_package_label(&row.label))
             .min_by_key(|(_, row)| package_label_rank(&row.label))
             .map(|(index, _)| index)
-            .or_else(|| {
-                self.package_history_key.as_deref().and_then(|key| {
-                    self.sensors
-                        .iter()
-                        .position(|row| row.group == ChipGroup::Cpu && row.key == key)
-                })
-            })
             .or_else(|| {
                 self.sensors
                     .iter()
