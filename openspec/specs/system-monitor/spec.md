@@ -105,7 +105,8 @@ channel and pulse the terminal waker. The deep monitor sampler MUST exist only
 while the monitor is open and MUST park without a timed wait while the monitor
 is paused or covered. An open monitor surface MUST NOT add a timer or wake
 source of its own, and no sampling work may run on the event loop or before
-the first frame.
+the first frame. The pause indicator SHALL show a static paused marker without an
+elapsed-time counter.
 
 #### Scenario: Idle stays idle with the monitor open
 
