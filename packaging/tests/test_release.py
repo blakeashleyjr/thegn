@@ -2313,6 +2313,7 @@ class VerifiedBinaryConsumerTests(unittest.TestCase):
     TAG = "v1.2.3"
     REPOSITORY = "o/r"
     SOURCE = "e45b37fb590f7aac8d3580ab22be6cd2b450c43f"
+    RUN_HEAD = "c" * 40
     RUN_ID = "12345"
     TARGET = "x86_64-unknown-linux-gnu"
 
@@ -2374,7 +2375,7 @@ class VerifiedBinaryConsumerTests(unittest.TestCase):
                                 "https://github.com/o/r/.github/workflows/release.yml"
                                 "@refs/tags/v1.2.3"
                             ),
-                            "sourceRepositoryDigest": source or self.SOURCE,
+                            "sourceRepositoryDigest": source or self.RUN_HEAD,
                             "runnerEnvironment": "github-hosted",
                             "runInvocationURI": (
                                 "https://github.com/o/r/actions/runs/12345/attempts/1"
@@ -2418,7 +2419,7 @@ class VerifiedBinaryConsumerTests(unittest.TestCase):
                     "conclusion": "success",
                     "path": ".github/workflows/release.yml",
                     "head_repository": {"full_name": self.REPOSITORY},
-                    "head_sha": self.SOURCE,
+                    "head_sha": self.RUN_HEAD,
                 }
             elif command[1:3] == [
                 "api",
@@ -2460,8 +2461,17 @@ class VerifiedBinaryConsumerTests(unittest.TestCase):
             side_effect=self.gh_response(verification=verification),
         ) as run:
             metadata = self.verify()
+        attestation_call = next(
+            call.args[0]
+            for call in run.call_args_list
+            if call.args[0][:3] == ["gh", "attestation", "verify"]
+        )
         self.assertEqual(
-            ["gh", "attestation", "verify"], run.call_args_list[0].args[0][:3]
+            ["gh", "attestation", "verify"], attestation_call[:3]
+        )
+        self.assertEqual(
+            self.RUN_HEAD,
+            attestation_call[attestation_call.index("--source-digest") + 1],
         )
         self.assertEqual(self.SOURCE, metadata["release"]["source_commit"])
         self.assertEqual(self.archive_digest, metadata["archive"]["sha256"])
@@ -2494,8 +2504,19 @@ class VerifiedBinaryConsumerTests(unittest.TestCase):
 
     def test_source_or_target_mismatch_does_not_stage_binary(self) -> None:
         self.write_manifest(target=self.TARGET, commit="0" * 40)
-        with self.assertRaisesRegex(release.ReleaseError, "source commit"):
-            self.verify()
+        with mock.patch.object(
+            release.subprocess,
+            "run",
+            side_effect=self.gh_response(verification=self.attestation()),
+        ) as run:
+            with self.assertRaisesRegex(release.ReleaseError, "identity|source commit"):
+                self.verify()
+        self.assertTrue(
+            any(
+                call.args[0][:3] == ["gh", "attestation", "verify"]
+                for call in run.call_args_list
+            )
+        )
         self.assertFalse(self.output.exists())
 
         self.write_manifest(target="aarch64-apple-darwin")
@@ -2507,6 +2528,84 @@ class VerifiedBinaryConsumerTests(unittest.TestCase):
             with self.assertRaisesRegex(release.ReleaseError, "does not contain target archive"):
                 self.verify()
         self.assertFalse(self.output.exists())
+
+    def test_manifest_snapshot_is_used_when_source_changes_during_attestation(self) -> None:
+        verification = self.attestation()
+        gh_run = self.gh_response(verification=verification)
+        changed = False
+
+        def run_and_change_manifest(command, **kwargs):
+            nonlocal changed
+            result = gh_run(command, **kwargs)
+            if command[:3] == ["gh", "attestation", "verify"] and not changed:
+                changed = True
+                self.write_manifest(target=self.TARGET, commit="0" * 40)
+            return result
+
+        with mock.patch.object(release.subprocess, "run", side_effect=run_and_change_manifest):
+            metadata = self.verify()
+        self.assertTrue(changed)
+        self.assertEqual(self.SOURCE, metadata["release"]["source_commit"])
+        self.assertTrue(self.output.exists())
+
+    def test_archive_snapshot_is_staged_if_source_changes_during_verification(self) -> None:
+        verify_assets = release.verify_release_asset_files
+        original_archive = self.archive.read_bytes()
+
+        def verify_then_change(entries, paths, *, exact=False):
+            result = verify_assets(entries, paths, exact=exact)
+            self.archive.write_bytes(
+                original_archive[:-1] + bytes([original_archive[-1] ^ 1])
+            )
+            return result
+
+        with (
+            mock.patch.object(
+                release.subprocess,
+                "run",
+                side_effect=self.gh_response(verification=self.attestation()),
+            ),
+            mock.patch.object(
+                release, "verify_release_asset_files", side_effect=verify_then_change
+            ),
+        ):
+            metadata = self.verify()
+        self.assertNotEqual(original_archive, self.archive.read_bytes())
+        self.assertEqual(
+            hashlib.sha256(original_archive).hexdigest(), metadata["archive"]["sha256"]
+        )
+        self.assertEqual(b"verified fixture: thegn\n", (self.output / "thegn").read_bytes())
+
+    def test_competing_output_is_preserved_when_publication_loses_race(self) -> None:
+        stage = release.stage_archive
+
+        def stage_and_publish_winner(*args, **kwargs):
+            staged = stage(*args, **kwargs)
+            competing_stage = self.root / ".peer-staging"
+            competing_stage.mkdir()
+            (competing_stage / "candidate").write_text("peer candidate", encoding="utf-8")
+            self.output.mkdir()
+            (self.output / "winner").write_text("first invocation", encoding="utf-8")
+            return staged
+
+        with (
+            mock.patch.object(
+                release.subprocess,
+                "run",
+                side_effect=self.gh_response(verification=self.attestation()),
+            ),
+            mock.patch.object(release, "stage_archive", side_effect=stage_and_publish_winner),
+        ):
+            with self.assertRaisesRegex(release.ReleaseError, "already exists"):
+                self.verify()
+        self.assertEqual(
+            "first invocation", (self.output / "winner").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            "peer candidate",
+            (self.root / ".peer-staging" / "candidate").read_text(encoding="utf-8"),
+        )
+        self.assertEqual([], list(self.root.glob(".staged.verify-*")))
 
     def test_same_size_tampered_archive_does_not_stage_binary(self) -> None:
         original = self.archive.read_bytes()

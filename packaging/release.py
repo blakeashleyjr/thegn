@@ -1752,62 +1752,91 @@ def verify_and_stage_binary(
     if target_config["platform"] != "unix":
         raise ReleaseError(f"verified binary staging supports unix targets only: {target}")
 
-    record = load_release_manifest_record(release_manifest, tag)
-    if record["commit"] != source_digest:
-        raise ReleaseError("release manifest source commit does not match the pinned source")
-    manifest_digest = _sha256(release_manifest)
-    verification = verify_manifest_attestation(
-        release_manifest,
-        repository=repository,
-        release_workflow=release_workflow,
-        source_digest=source_digest,
-    )
-    check_attestation_verification(
-        verification,
-        archive_sha256=manifest_digest,
-        repository=repository,
-        server_url=server_url,
-        source_digest=source_digest,
-        run_id=record["run_id"],
-    )
-    workflow_run = _gh_json(
-        f"repos/{repository}/actions/runs/{record['run_id']}",
-        purpose="release workflow run",
-    )
-    tag_object, commit = _current_release_tag_identity(repository, tag)
-    check_publication_identity(
-        manifest_path=release_manifest,
-        verification=verification,
-        workflow_run=workflow_run,
-        tag=tag,
-        tag_object=tag_object,
-        commit=commit,
-        repository=repository,
-        server_url=server_url,
-    )
-
-    archive_name, _ = _asset_names(release, tag, target)
-    if (
-        load_release_manifest_record(release_manifest, tag) != record
-        or _sha256(release_manifest) != manifest_digest
-    ):
-        raise ReleaseError("release manifest changed during verification")
-    signed_assets = load_release_manifest(release_manifest, tag)
-    if _sha256(release_manifest) != manifest_digest:
-        raise ReleaseError("release manifest changed during asset verification")
-    if archive_name not in signed_assets:
-        raise ReleaseError(f"release manifest does not contain target archive {archive_name}")
-    archive_path = assets_dir / archive_name
-    verified = verify_release_asset_files(signed_assets, [archive_path])
     output_parent = output_dir.parent
-    candidate = output_dir.with_name(output_dir.name + ".verified")
-    if os.path.lexists(output_dir) or os.path.lexists(candidate):
-        raise ReleaseError(f"verified binary staging output already exists: {output_dir}")
     try:
+        parent_stat = output_parent.lstat()
+    except OSError as error:
+        raise ReleaseError(f"cannot inspect staging parent {output_parent}: {error}") from error
+    if not stat.S_ISDIR(parent_stat.st_mode):
+        raise ReleaseError(f"staging parent is not a real directory: {output_parent}")
+    if os.path.lexists(output_dir):
+        raise ReleaseError(f"verified binary staging output already exists: {output_dir}")
+
+    invocation_dir = Path(
+        tempfile.mkdtemp(prefix=f".{output_dir.name}.verify-", dir=output_parent)
+    )
+    candidate = invocation_dir / "binary"
+    try:
+        manifest_snapshot = invocation_dir / release_manifest.name
+        manifest_digest = _copy_verified_input(
+            release_manifest,
+            manifest_snapshot,
+            max_bytes=MAX_TRUSTED_DIGESTS_BYTES,
+            label="release manifest",
+        )
+        record = load_release_manifest_record(manifest_snapshot, tag)
+        signed_assets = {
+            item["name"]: (item["sha256"], item["size"])
+            for item in record["assets"]
+        }
+
+        workflow_run = _gh_json(
+            f"repos/{repository}/actions/runs/{record['run_id']}",
+            purpose="release workflow run",
+        )
+        if not isinstance(workflow_run, dict):
+            raise ReleaseError("malformed workflow run metadata")
+        run_head_sha = workflow_run.get("head_sha")
+        verification = verify_manifest_attestation(
+            manifest_snapshot,
+            repository=repository,
+            release_workflow=release_workflow,
+            source_digest=run_head_sha,
+        )
+        check_attestation_verification(
+            verification,
+            archive_sha256=manifest_digest,
+            repository=repository,
+            server_url=server_url,
+            source_digest=run_head_sha,
+            run_id=record["run_id"],
+            run_attempt=workflow_run.get("run_attempt"),
+        )
+        tag_object, commit = _current_release_tag_identity(repository, tag)
+        check_publication_identity(
+            manifest_path=manifest_snapshot,
+            verification=verification,
+            workflow_run=workflow_run,
+            tag=tag,
+            tag_object=tag_object,
+            commit=commit,
+            repository=repository,
+            server_url=server_url,
+            manifest_record=record,
+            manifest_sha256=manifest_digest,
+        )
+        if record["commit"] != source_digest:
+            raise ReleaseError("release manifest source commit does not match the pinned source")
+        if commit != source_digest:
+            raise ReleaseError("current release tag commit does not match the pinned source")
+
+        archive_name, _ = _asset_names(release, tag, target)
+        if archive_name not in signed_assets:
+            raise ReleaseError(f"release manifest does not contain target archive {archive_name}")
+        private_assets = invocation_dir / "assets"
+        private_assets.mkdir(mode=0o700)
+        archive_snapshot = private_assets / archive_name
+        _copy_verified_input(
+            assets_dir / archive_name,
+            archive_snapshot,
+            max_bytes=MAX_ARCHIVE_BYTES,
+            label="release archive",
+        )
+        verified = verify_release_asset_files(signed_assets, [archive_snapshot])
         staged = stage_archive(
             release,
             tag,
-            assets_dir,
+            private_assets,
             target,
             candidate,
             {archive_name: verified[archive_name]},
@@ -1845,16 +1874,61 @@ def verify_and_stage_binary(
             handle.write(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if os.path.lexists(output_dir):
-            raise ReleaseError(f"verified binary staging output already exists: {output_dir}")
-        os.rename(candidate, output_dir)
+        publish_lock = output_dir.with_name(f".{output_dir.name}.publish-lock")
+        try:
+            os.mkdir(publish_lock, mode=0o700)
+        except FileExistsError as error:
+            raise ReleaseError(
+                f"verified binary staging output already exists: {output_dir}"
+            ) from error
+        try:
+            if os.path.lexists(output_dir):
+                raise ReleaseError(f"verified binary staging output already exists: {output_dir}")
+            os.rename(candidate, output_dir)
+        finally:
+            os.rmdir(publish_lock)
         return metadata
     except (OSError, ReleaseError) as error:
-        if candidate.exists():
-            shutil.rmtree(candidate, ignore_errors=True)
         if isinstance(error, ReleaseError):
             raise
         raise ReleaseError(f"cannot stage verified release binary in {output_parent}: {error}") from error
+    finally:
+        shutil.rmtree(invocation_dir, ignore_errors=True)
+
+
+def _copy_verified_input(
+    source: Path, destination: Path, *, max_bytes: int, label: str
+) -> str:
+    descriptor: int | None = None
+    try:
+        source_metadata = source.lstat()
+        if not stat.S_ISREG(source_metadata.st_mode):
+            raise ReleaseError(f"{label} is not a regular file: {source}")
+        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ReleaseError(f"{label} is not a regular file: {source}")
+        if metadata.st_size > max_bytes:
+            raise ReleaseError(f"{label} {source} exceeds {max_bytes} bytes")
+        digest = hashlib.sha256()
+        copied = 0
+        with os.fdopen(descriptor, "rb") as source_handle:
+            descriptor = None
+            with destination.open("xb") as destination_handle:
+                while block := source_handle.read(1024 * 1024):
+                    copied += len(block)
+                    if copied > max_bytes:
+                        raise ReleaseError(f"{label} {source} exceeds {max_bytes} bytes")
+                    digest.update(block)
+                    destination_handle.write(block)
+                destination_handle.flush()
+                os.fsync(destination_handle.fileno())
+        return digest.hexdigest()
+    except OSError as error:
+        raise ReleaseError(f"cannot snapshot {label} {source}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def check_publication_identity(
@@ -1867,9 +1941,15 @@ def check_publication_identity(
     commit: str,
     repository: str,
     server_url: str,
+    manifest_record: Mapping[str, Any] | None = None,
+    manifest_sha256: str | None = None,
 ) -> str:
     """Bind a published manifest to its successful release run and current tag."""
-    record = load_release_manifest_record(manifest_path, tag)
+    record = (
+        load_release_manifest_record(manifest_path, tag)
+        if manifest_record is None
+        else manifest_record
+    )
     oid_pattern = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
     for name, value in (("tag object", tag_object), ("tag commit", commit)):
         if not isinstance(value, str) or oid_pattern.fullmatch(value) is None:
@@ -1902,7 +1982,9 @@ def check_publication_identity(
     run_attempt = workflow_run.get("run_attempt")
     check_attestation_verification(
         verification,
-        archive_sha256=_sha256(manifest_path),
+        archive_sha256=(
+            _sha256(manifest_path) if manifest_sha256 is None else manifest_sha256
+        ),
         repository=repository,
         server_url=server_url,
         source_digest=source_digest,
