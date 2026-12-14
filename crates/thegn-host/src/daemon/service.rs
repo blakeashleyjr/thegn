@@ -12527,6 +12527,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::disallowed_methods, reason = "synchronous Git fixture in a test")]
     async fn sessions_open_holds_prompt_file_through_prepare_until_actor_teardown() {
         use std::os::unix::fs::PermissionsExt;
 

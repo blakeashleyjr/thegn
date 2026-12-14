@@ -4662,6 +4662,7 @@ mod hunt_host_26_tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "synchronous Git fixture in a test")]
     fn production_clear_uses_workspace_selection_and_skips_sandbox_side_effects() {
         let _state = crate::testenv::IsolatedState::new();
         let root = tempfile::tempdir().expect("temporary repository");

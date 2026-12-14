@@ -140,10 +140,7 @@ pub fn search_collect(
                 truncated = true;
             }
             all.extend(hits);
-            if truncated {
-                return false;
-            }
-            true
+            !truncated
         },
         || false,
     );
@@ -229,10 +226,7 @@ pub fn spawn_search(
                     }
                     let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 }
-                if truncated {
-                    return false;
-                }
-                true
+                !truncated
             },
             is_stale,
         );
