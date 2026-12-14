@@ -707,9 +707,15 @@ not pulled back, the dialog MUST warn about those commits; the force choice
 MUST say that it skips the pull-back.
 
 When Alt-X targets the active group, it SHALL use the group that the session
-resolves for display, including when its stored active index is stale. The Lead
-terminal SHALL remain open when Alt-X is pressed while it is active, matching
-the sidebar row guard.
+resolves for display, including when its stored active index is stale. If the
+sidebar has focus and its cursor points to a live tab, Alt-X SHALL target that
+tab instead of the active group. The Lead terminal SHALL remain open when
+Alt-X targets it, matching the sidebar row guard.
+
+For a clean worktree, Alt-X confirmation SHALL follow `confirm_delete`; a dirty
+worktree SHALL always receive a warning confirmation. The sidebar delete
+chooser SHALL remain separate and SHALL always offer its close-or-delete
+choice.
 
 #### Scenario: d on a clean worktree defaults to the safe close
 
@@ -728,11 +734,17 @@ the sidebar row guard.
 - **THEN** the workspace is forgotten but every worktree directory stays on
   disk
 
-#### Scenario: Alt-X preserves the active Lead terminal
+#### Scenario: Alt-X preserves the Lead terminal when it targets the Lead
 
-- **WHEN** the Lead terminal is active and the user presses Alt-X
+- **WHEN** Alt-X targets the Lead terminal and the user presses the key
 - **THEN** the terminal stays open and the status says it can't be closed from
   the sidebar
+
+#### Scenario: Alt-X follows a live sidebar cursor target
+
+- **WHEN** the sidebar has focus, the cursor is over a live branch tab, and the
+  Lead terminal is active
+- **THEN** Alt-X targets the branch tab and does not post the Lead refusal
 
 ### Requirement: The context menu is the canonical action catalog
 

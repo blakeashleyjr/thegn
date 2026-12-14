@@ -23,6 +23,23 @@ fn active_group_index_clamps_stale_session_index_to_the_visible_group() {
 }
 
 #[test]
+fn close_worktree_action_uses_last_visible_group_when_active_index_is_stale() {
+    let session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/app-feat"),
+        ],
+        active: 99,
+    };
+
+    let targets = close_worktree_targets(&session, None);
+
+    assert_eq!(targets, vec![1]);
+    assert_eq!(session.worktrees[targets[0]].name, "app/feat");
+}
+
+#[test]
 fn deletable_group_targets_drop_missing_and_duplicate_indices() {
     let session = two_worktree_session();
     assert_eq!(

@@ -132,7 +132,7 @@ fn lead_terminal_close_refusal(
     let group = session.worktrees.get(*gi)?;
     (group.kind == crate::session::GroupKind::Terminal
         && crate::lead::group::is_lead_group(&group.name))
-        .then_some("The Lead can't be closed from the sidebar")
+    .then_some("The Lead can't be closed from the sidebar")
 }
 
 /// Resolve the sidebar's `d` into the close-or-delete chooser: a
@@ -886,10 +886,10 @@ fn landing_for_slug(session: &crate::session::Session, slug: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::{
-        TargetState, close_failure_notice, close_groups_durably, group_names_for,
+        DeleteCtx, TargetState, close_failure_notice, close_groups_durably, group_names_for,
         hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice, landing_for_slug,
-        lead_terminal_close_refusal, next_or_prev, pending_delete_refusal,
-        pending_target_refusal, remote_delete_description, resolve_group_indices, target_state,
+        lead_terminal_close_refusal, next_or_prev, pending_delete_refusal, pending_target_refusal,
+        remote_delete_description, request_group_delete, resolve_group_indices, target_state,
     };
     use crate::session::{GroupKind, Session, WorktreeGroup};
     use std::collections::HashSet;
@@ -1159,13 +1159,80 @@ mod tests {
 
     #[test]
     fn alt_x_lead_terminal_is_refused_with_the_sidebar_status() {
-        let session = session_with(vec![WorktreeGroup::terminal(crate::lead::group::LEAD_GROUP_NAME)]);
+        let session = session_with(vec![WorktreeGroup::terminal(
+            crate::lead::group::LEAD_GROUP_NAME,
+        )]);
         assert_eq!(
             lead_terminal_close_refusal(&session, &[0]),
             Some("The Lead can't be closed from the sidebar")
         );
         assert_eq!(lead_terminal_close_refusal(&session, &[4]), None);
         assert_eq!(lead_terminal_close_refusal(&session, &[0, 1]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_group_delete_refuses_lead_without_opening_confirmation_menu() {
+        use std::os::fd::FromRawFd;
+        use termwiz::terminal::Terminal;
+
+        let mut master_fd = -1;
+        let mut slave_fd = -1;
+        // SAFETY: openpty initializes both descriptors on success; each is
+        // immediately owned by a File below and remains live through waker creation.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        // Keep the PTY master alive while the terminal owns its duplicated slave.
+        let _master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+        let caps = termwiz::caps::Capabilities::new_from_env().unwrap();
+        let terminal =
+            termwiz::terminal::unix::UnixTerminal::new_with(caps, &slave, &slave).unwrap();
+        let waker = terminal.waker();
+
+        let mut session = session_with(vec![WorktreeGroup::terminal(
+            crate::lead::group::LEAD_GROUP_NAME,
+        )]);
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        let mut drawer_runtime = crate::drawer_state::DrawerRuntime::default();
+        let mut active_menu = None;
+        let mut pending = None;
+        let mut need_relayout = false;
+        let cfg = thegn_core::config::Config::default();
+
+        request_group_delete(
+            DeleteCtx {
+                session: &mut session,
+                panes: &mut panes,
+                model: &mut model,
+                sb: &mut sb,
+                drawer_runtime: &mut drawer_runtime,
+                active_menu: &mut active_menu,
+                pending: &mut pending,
+                need_relayout: &mut need_relayout,
+                waker: &waker,
+                cfg: &cfg,
+                center: crate::compositor::Rect::full(80, 24),
+                confirm_delete: true,
+            },
+            vec![0],
+        );
+
+        assert_eq!(model.status, "The Lead can't be closed from the sidebar");
+        assert!(active_menu.is_none());
     }
 
     #[test]

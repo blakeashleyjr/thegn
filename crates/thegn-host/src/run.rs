@@ -2352,6 +2352,16 @@ fn clamped_active_group_index(session: &crate::session::Session) -> Option<usize
     }
 }
 
+fn close_worktree_targets(
+    session: &crate::session::Session,
+    cursor_group: Option<usize>,
+) -> Vec<usize> {
+    cursor_group
+        .or_else(|| clamped_active_group_index(session))
+        .into_iter()
+        .collect()
+}
+
 pub(crate) fn forget_worktree_group(
     db: &thegn_core::db::Db,
     session_id: &str,
@@ -31541,10 +31551,7 @@ async fn event_loop<T: Terminal>(
                                         })
                                     })
                                     .flatten();
-                                let req = cursor_group
-                                    .or_else(|| clamped_active_group_index(&session))
-                                    .into_iter()
-                                    .collect();
+                                let req = close_worktree_targets(&session, cursor_group);
                                 crate::handlers::worktree_delete::request_group_delete(
                                     crate::handlers::worktree_delete::DeleteCtx {
                                         session: &mut session,
