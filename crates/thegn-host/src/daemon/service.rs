@@ -1006,6 +1006,7 @@ async fn probe(tx: &mpsc::Sender<SessionMsg>) -> Option<ProbeReply> {
 
 /// Block on the event feed until `session` reaches `want` (or ends).
 async fn await_state(
+    svc: &DaemonService,
     rx: &mut broadcast::Receiver<Arc<EventFrame>>,
     session: &str,
     want: PaneAgentState,
@@ -1038,9 +1039,25 @@ async fn await_state(
                 }
                 _ => {}
             },
-            // A lagging receiver skipped frames; the state is level-checked
-            // again by the next transition, and the feed is bounded generously.
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            // A lagging receiver skipped frames, possibly including this
+            // session's last transition or its exit. A corpse produces no
+            // further frame, so re-run the level checks now rather than wait
+            // for one (THE-3646).
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let Some(out) = svc.exit_level_check(session).await {
+                    return out;
+                }
+                if let Lookup::Live(tx) = svc.lookup(session).await
+                    && let Some(p) = probe(&tx).await
+                    && satisfied(&p, want)
+                {
+                    return WaitOutcome {
+                        matched: true,
+                        condition: label.into(),
+                        exit_code: None,
+                    };
+                }
+            }
             Err(broadcast::error::RecvError::Closed) => return exited(None),
         }
     }
@@ -1509,6 +1526,33 @@ impl DaemonService {
             matched: true,
             condition: "exited".into(),
             exit_code: t.exit_code,
+        }
+    }
+
+    /// Level check for "has `session` exited?", for a waiter whose event feed
+    /// lagged and may have dropped the `SessionExit` edge (THE-3646).
+    ///
+    /// `Some` when the session is known to be over. The actor closes its
+    /// mailbox, buries its tombstone, sends `SessionExit` and only then leaves
+    /// the live table, so a dropped exit frame always has a tombstone behind
+    /// it even while the entry still looks live: a closed mailbox plus a
+    /// tombstone is a corpse. `None` means it is still running, or is tearing
+    /// down but has not sent its exit frame yet, which the feed will deliver.
+    async fn exit_level_check(&self, session: &str) -> Option<WaitOutcome> {
+        match self.lookup(session).await {
+            Lookup::Dead(t) => Some(Self::exited_outcome(&t)),
+            Lookup::Live(tx) if tx.is_closed() => self
+                .tombstone(session)
+                .await
+                .map(|t| Self::exited_outcome(&t)),
+            Lookup::Live(_) => None,
+            // Live when the wait began, now in neither map: the corpse already
+            // outlived its TTL. Still over; the code is simply lost.
+            Lookup::Unknown => Some(WaitOutcome {
+                matched: true,
+                condition: "exited".into(),
+                exit_code: None,
+            }),
         }
     }
 
@@ -3447,8 +3491,14 @@ impl ControlApi for DaemonService {
                 // Event-driven, never polled: block on the feed until the
                 // target session exits.
                 WaitCondition::Exited => {
-                    // best-effort: registered-send that surfaces 404 via `?`; the discard drops only the success value
-                    let _ = self.entry_tx(session).await?; // 404 if already gone
+                    // Re-resolve rather than 404 on a live-table miss: the
+                    // actor may have left the table since the check above, and
+                    // its tombstone is already the answer.
+                    match self.lookup(session).await {
+                        Lookup::Live(_) => {}
+                        Lookup::Dead(t) => return Ok(Self::exited_outcome(&t)),
+                        Lookup::Unknown => return Err(Self::not_found(session)),
+                    }
                     let feed = async {
                         loop {
                             match rx.recv().await {
@@ -3463,10 +3513,15 @@ impl ControlApi for DaemonService {
                                         };
                                     }
                                 }
-                                // A lagging receiver skipped events; keep waiting
-                                // (an exit we missed would 404 on the next check,
-                                // but the feed is bounded generously).
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                // A lagging receiver skipped events, maybe this
+                                // session's exit. A corpse sends nothing more, so
+                                // level-check before going back to `recv`
+                                // (THE-3646).
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Some(out) = self.exit_level_check(session).await {
+                                        return out;
+                                    }
+                                }
                                 Err(broadcast::error::RecvError::Closed) => {
                                     return WaitOutcome {
                                         matched: true,
@@ -3515,7 +3570,7 @@ impl ControlApi for DaemonService {
                         });
                     }
 
-                    let feed = await_state(&mut rx, session, want, label);
+                    let feed = await_state(self, &mut rx, session, want, label);
                     Ok(with_timeout(feed, timeout_ms, label).await)
                 }
                 // Output matching lives in the actor: it owns the ANSI-stripped
@@ -8481,8 +8536,18 @@ mod tests {
         grace_ms: i64,
         config: thegn_core::config::Config,
     ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
+        service_with_feed_capacity(grace_ms, config, 64)
+    }
+
+    /// [`service_with_config`] with a chosen event-feed capacity, so a test can
+    /// make a waiter's receiver lag with a handful of frames.
+    fn service_with_feed_capacity(
+        grace_ms: i64,
+        config: thegn_core::config::Config,
+        capacity: usize,
+    ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
         static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let (events, rx) = broadcast::channel(64);
+        let (events, rx) = broadcast::channel(capacity);
         let (idle_tx, _idle_rx) = mpsc::unbounded_channel();
         let svc = DaemonService {
             daemon_id: "d0".into(),
@@ -9923,6 +9988,183 @@ mod tests {
             .expect("wait resolves");
         assert_eq!(out.condition, "exited", "it ended rather than matching");
         assert_eq!(out.exit_code, Some(9), "and the outcome survives");
+    }
+
+    /// A fake live entry for `id` whose mailbox the test drives by hand.
+    fn fake_live_entry(msg_tx: mpsc::Sender<SessionMsg>, id: &str) -> SessionEntry {
+        SessionEntry {
+            msg_tx,
+            meta: SessionMeta {
+                id: id.into(),
+                worktree: None,
+                program: "claude".into(),
+                cwd: None,
+                created_at_ms: 0,
+                pid: None,
+                forked_from: None,
+            },
+            live: Arc::new(Mutex::new(LiveMeta {
+                rows: 24,
+                cols: 80,
+                attached: 0,
+                ..Default::default()
+            })),
+            recipe: None,
+            process: None,
+            lead_opener: None,
+            draft: Default::default(),
+        }
+    }
+
+    /// Stand in for the actor's teardown in its real order (close mailbox,
+    /// bury, send `SessionExit`, leave the table), then flood the feed past
+    /// its capacity so a parked waiter's receiver lags over the exit frame.
+    async fn die_under_a_flood(
+        svc: &DaemonService,
+        msg_rx: &mut mpsc::Receiver<SessionMsg>,
+        id: &str,
+        code: Option<i32>,
+        flood: usize,
+    ) {
+        msg_rx.close();
+        svc.tombs.lock().await.insert(
+            id.into(),
+            super::super::tombstone::tests::tomb(id, code),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: id.into(),
+            code,
+        });
+        for _ in 0..flood {
+            svc.emit(EventFrame::Sessions);
+        }
+        svc.sessions.lock().await.remove(id);
+    }
+
+    /// Park a wait on the feed: spawn it, then let it subscribe and pass its
+    /// level checks before the test mutates anything.
+    async fn park_wait(
+        svc: &Arc<DaemonService>,
+        id: &'static str,
+        cond: WaitCondition,
+    ) -> tokio::task::JoinHandle<ControlResult<WaitOutcome>> {
+        let waiter = {
+            let svc = Arc::clone(svc);
+            tokio::spawn(async move { svc.wait(id, cond, Some(2_000)).await })
+        };
+        while svc.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waiter
+    }
+
+    /// THE-3646: a `wait --until exited` whose receiver lags past the session's
+    /// `SessionExit` frame must still resolve, from the tombstone, instead of
+    /// blocking until its timeout (forever without one).
+    #[tokio::test]
+    async fn an_exited_wait_resolves_when_the_feed_lags_past_the_exit_frame() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+
+        let waiter = park_wait(&svc, "s1", WaitCondition::Exited).await;
+        assert!(!waiter.is_finished(), "the session is still live");
+        die_under_a_flood(&svc, &mut msg_rx, "s1", Some(7), capacity * 4).await;
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(7), "the tombstone's code is reported");
+    }
+
+    /// THE-3646: the agent-state waits (`idle`/`blocked`/`done`) resolve as
+    /// `exited` too when the dropped frames include the session's exit.
+    #[tokio::test]
+    async fn a_state_wait_resolves_when_the_feed_lags_past_the_exit_frame() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        // Answer the wait's up-front probe: busy, not idle yet.
+        let actor = tokio::spawn(async move {
+            let Some(SessionMsg::Probe { reply }) = msg_rx.recv().await else {
+                panic!("the wait must probe first");
+            };
+            let _ = reply.send(ProbeReply {
+                state: PaneAgentState::Working,
+                ever_busy: true,
+            });
+            msg_rx
+        });
+        let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
+        let mut msg_rx = actor.await.expect("probe answered");
+        assert!(!waiter.is_finished(), "the agent is still busy");
+        die_under_a_flood(&svc, &mut msg_rx, "s1", Some(3), capacity * 4).await;
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(3));
+    }
+
+    /// THE-3646: a lag that dropped the session's transition into the wanted
+    /// state is caught by re-probing the still-live actor.
+    #[tokio::test]
+    async fn a_state_wait_reprobes_a_live_session_after_a_lag() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        // First probe: still working. Every later probe: finished its turn.
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Some(msg) = msg_rx.recv().await {
+                if let SessionMsg::Probe { reply } = msg {
+                    let state = if first {
+                        PaneAgentState::Working
+                    } else {
+                        PaneAgentState::Idle
+                    };
+                    first = false;
+                    let _ = reply.send(ProbeReply {
+                        state,
+                        ever_busy: true,
+                    });
+                }
+            }
+        });
+        let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
+        assert!(!waiter.is_finished(), "the agent is still busy");
+        // The `idle` activity frame itself is lost in the flood.
+        for _ in 0..capacity * 4 {
+            svc.emit(EventFrame::Sessions);
+        }
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "idle");
+        assert_eq!(out.exit_code, None);
     }
 
     /// An expired corpse is gone from the roster too — the graveyard's TTL is
