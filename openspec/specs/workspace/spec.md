@@ -130,6 +130,13 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
 - **WHEN** the user deletes the only remaining workspace
 - **THEN** the session falls back to an empty home rather than leaving no context
 
+#### Scenario: Delete a workspace with an already-missing registered worktree
+
+- **WHEN** the user deletes a workspace whose registered worktree directory
+  has already been removed outside thegn
+- **THEN** the missing directory is skipped, its registration is forgotten,
+  and it does not keep the workspace registered
+
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
 The offline `thegn repo forget` command SHALL resolve a nested path to a
@@ -323,6 +330,11 @@ thegn SHALL run `session_start` when a worktree's first pane of a UI session
 spawns and `session_end` when its last pane exits or the tab closes. Both are
 warn-only and MUST never delay or block pane spawn or close; per-pane setup
 remains `init_script`'s job.
+
+If scheduling `session_end` fails because its worker cannot be created, the
+end event SHALL remain pending for the next explicit worktree destruction.
+This pending event MUST NOT prevent a later `session_start` from being
+scheduled.
 
 #### Scenario: One session_start per session, not per pane
 

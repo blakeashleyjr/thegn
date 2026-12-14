@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex, OnceLock};
 use thegn_core::config::Config;
@@ -609,6 +610,9 @@ fn spawn_event_with_completion(
         // Holding this guard for the entire worker makes destructive
         // teardown wait for all hook/report/waker work. It also releases
         // the in-flight claim if the worker unwinds.
+        if let Some(guard) = completion.as_ref() {
+            guard.started.store(true, Ordering::Release);
+        }
         let _completion = completion;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let resolved_root = if matches!(event, HookEvent::SessionStart | HookEvent::SessionEnd) {
@@ -699,36 +703,63 @@ pub fn spawn_worktree_destroy(
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let cfg = crate::config_startup::cleanup_config();
         let db = Db::open().ok();
-        let (success, message) = thegn_core::repo::main_worktree(&worktree)
-            .map(|repo_root| {
-                let branch = match head_branch(&worktree) {
-                    Ok(branch) => branch,
-                    Err(e) => {
-                        return (
+        let (success, message) = if worktree_dir_missing(&worktree) {
+            match prune_missing_worktree_registration(db.as_ref(), &worktree) {
+                Ok(()) => (true, "worktree directory is already absent".to_owned()),
+                Err(error) => (false, error),
+            }
+        } else {
+            thegn_core::repo::main_worktree(&worktree)
+                .map(|repo_root| {
+                    let branch = match head_branch(&worktree) {
+                        Ok(branch) => branch,
+                        Err(e) => {
+                            if worktree_dir_missing(&worktree) {
+                                return match prune_missing_worktree_registration(
+                                    db.as_ref(),
+                                    &worktree,
+                                ) {
+                                    Ok(()) => {
+                                        (true, "worktree directory is already absent".into())
+                                    }
+                                    Err(error) => (false, error),
+                                };
+                            }
+                            return (
+                                false,
+                                format!(
+                                    "could not read the worktree branch: {e}; nothing was removed"
+                                ),
+                            );
+                        }
+                    };
+                    let workspace = thegn_core::repo::repo_slug(&repo_root);
+                    destroy_one(
+                        &cfg,
+                        &repo_root,
+                        &worktree,
+                        &branch,
+                        &workspace,
+                        keep_files,
+                        false,
+                        mode,
+                        db.as_ref(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if worktree_dir_missing(&worktree) {
+                        match prune_missing_worktree_registration(db.as_ref(), &worktree) {
+                            Ok(()) => (true, "worktree directory is already absent".into()),
+                            Err(error) => (false, error),
+                        }
+                    } else {
+                        (
                             false,
-                            format!("could not read the worktree branch: {e}; nothing was removed"),
-                        );
+                            format!("could not resolve repository for {}", worktree.display()),
+                        )
                     }
-                };
-                let workspace = thegn_core::repo::repo_slug(&repo_root);
-                destroy_one(
-                    &cfg,
-                    &repo_root,
-                    &worktree,
-                    &branch,
-                    &workspace,
-                    keep_files,
-                    false,
-                    mode,
-                    db.as_ref(),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    false,
-                    format!("could not resolve repository for {}", worktree.display()),
-                )
-            });
+                })
+        };
         if success && let Some(db) = db.as_ref() {
             crate::handlers::workspace_remove::forget_worktree_path_in_db(
                 db,
@@ -778,9 +809,75 @@ pub fn spawn_workspace_destroy(
         let (paths, claim_failures) = claim_destroy_candidates(candidates);
         failed_paths.extend(claim_failures);
         for path in paths {
+            if worktree_dir_missing(Path::new(&path)) {
+                let pruned = thegn_core::worktree::prune_registrations(&repo_root);
+                let (success, message) = match pruned {
+                    Ok(()) => {
+                        if let Some(db) = db.as_ref() {
+                            crate::handlers::workspace_remove::forget_worktree_path_in_db(
+                                db,
+                                &session_id,
+                                &path,
+                            );
+                        }
+                        (true, "worktree directory is already absent".into())
+                    }
+                    Err(error) => (
+                        false,
+                        format!("could not prune missing worktree registration: {error}"),
+                    ),
+                };
+                if !success {
+                    failed_paths.push(format!("{path}: {message}"));
+                }
+                complete(
+                    LifecycleCompletion::WorkspaceDelete {
+                        repo_path: repo_root.to_string_lossy().into_owned(),
+                        slug: slug.clone(),
+                        path,
+                        success,
+                        message,
+                    },
+                    waker.clone(),
+                );
+                continue;
+            }
             let branch = match head_branch(Path::new(&path)) {
                 Ok(branch) => branch,
                 Err(e) => {
+                    if worktree_dir_missing(Path::new(&path)) {
+                        let pruned = thegn_core::worktree::prune_registrations(&repo_root);
+                        let (success, message) = match pruned {
+                            Ok(()) => {
+                                if let Some(db) = db.as_ref() {
+                                    crate::handlers::workspace_remove::forget_worktree_path_in_db(
+                                        db,
+                                        &session_id,
+                                        &path,
+                                    );
+                                }
+                                (true, "worktree directory is already absent".into())
+                            }
+                            Err(error) => (
+                                false,
+                                format!("could not prune missing worktree registration: {error}"),
+                            ),
+                        };
+                        if !success {
+                            failed_paths.push(format!("{path}: {message}"));
+                        }
+                        complete(
+                            LifecycleCompletion::WorkspaceDelete {
+                                repo_path: repo_root.to_string_lossy().into_owned(),
+                                slug: slug.clone(),
+                                path,
+                                success,
+                                message,
+                            },
+                            waker.clone(),
+                        );
+                        continue;
+                    }
                     let message = format!("could not read the worktree branch: {e}");
                     failed_paths.push(format!("{path}: {message}"));
                     // The completion releases the claim taken for this path.
@@ -862,6 +959,27 @@ fn head_branch(worktree: &Path) -> Result<String, GitOutcome> {
         worktree,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
     ))
+}
+
+fn worktree_dir_missing(worktree: &Path) -> bool {
+    !worktree.exists()
+}
+
+fn prune_missing_worktree_registration(db: Option<&Db>, worktree: &Path) -> Result<(), String> {
+    let db = db.ok_or_else(|| {
+        "worktree registry unavailable; cannot prune missing worktree".to_owned()
+    })?;
+    let worktree_path = worktree.to_string_lossy();
+    let row = db
+        .worktree_record(&worktree_path)
+        .map_err(|error| format!("could not resolve missing worktree repository: {error}"))?;
+    if let Some(row) = row
+        && row.location.is_empty()
+        && !row.repo_root.is_empty()
+    {
+        thegn_core::worktree::prune_registrations(Path::new(&row.repo_root))?;
+    }
+    Ok(())
 }
 
 fn classify_head_branch(read: Result<String, GitOutcome>) -> Result<String, GitOutcome> {
@@ -1854,6 +1972,7 @@ type SessionKey = (String, String);
 #[derive(Default)]
 struct SessionRuntime {
     latches: HashSet<SessionKey>,
+    pending_ends: HashSet<SessionKey>,
     ending: HashMap<SessionKey, Vec<Arc<SessionEndInFlight>>>,
 }
 
@@ -1883,6 +2002,7 @@ impl SessionEndInFlight {
 struct SessionEndGuard {
     key: SessionKey,
     in_flight: Arc<SessionEndInFlight>,
+    started: Arc<AtomicBool>,
 }
 
 impl Drop for SessionEndGuard {
@@ -1894,6 +2014,9 @@ impl Drop for SessionEndGuard {
         let mut runtime = session_runtime()
             .lock()
             .expect("session runtime mutex poisoned");
+        if !self.started.load(Ordering::Acquire) {
+            runtime.pending_ends.insert(self.key.clone());
+        }
         if let Some(events) = runtime.ending.get_mut(&self.key) {
             events.retain(|event| !Arc::ptr_eq(event, &self.in_flight));
             if events.is_empty() {
@@ -2025,35 +2148,61 @@ pub(crate) fn drop_removed_worktrees(
     Vec<thegn_core::models::TabGroupRow>,
     Vec<thegn_core::models::GroupTabRow>,
 ) {
+    drop_removed_worktrees_with(groups, tabs, |path| Path::new(path).exists())
+}
+
+fn drop_removed_worktrees_with(
+    groups: &[thegn_core::models::TabGroupRow],
+    tabs: &[thegn_core::models::GroupTabRow],
+    path_exists: impl Fn(&str) -> bool,
+) -> (
+    Vec<thegn_core::models::TabGroupRow>,
+    Vec<thegn_core::models::GroupTabRow>,
+) {
     let Some(set) = REMOVED_WORKTREES.get() else {
         return (groups.to_vec(), tabs.to_vec());
     };
-    let mut dead: HashSet<&str> = HashSet::new();
-    {
-        let mut set = set.lock().expect("removed worktree mutex poisoned");
+    let candidates: HashSet<String> = {
+        let set = set.lock().expect("removed worktree mutex poisoned");
         if set.is_empty() {
             return (groups.to_vec(), tabs.to_vec());
         }
-        for g in groups {
-            if g.worktree.is_empty() || !set.iter().any(|k| *k == g.worktree) {
-                continue;
-            }
-            if Path::new(&g.worktree).exists() {
-                // Re-created: prune the stale tombstone.
-                set.retain(|k| *k != g.worktree);
-            } else {
-                dead.insert(g.name.as_str());
-            }
+        groups
+            .iter()
+            .filter(|g| !g.worktree.is_empty() && set.iter().any(|k| *k == g.worktree))
+            .map(|g| g.worktree.clone())
+            .collect()
+    };
+    // `write_layout` may run on the compositor loop. Keep filesystem latency
+    // out of the process-wide tombstone mutex even when the caller is sync.
+    let re_created: HashSet<String> = candidates
+        .iter()
+        .filter(|path| path_exists(path))
+        .cloned()
+        .collect();
+    let dead: HashSet<String> = {
+        let mut set = set.lock().expect("removed worktree mutex poisoned");
+        for path in &re_created {
+            set.retain(|key| key != path);
         }
-    }
+        groups
+            .iter()
+            .filter(|g| {
+                candidates.contains(&g.worktree)
+                    && !re_created.contains(&g.worktree)
+                    && set.iter().any(|key| key == &g.worktree)
+            })
+            .map(|g| g.name.clone())
+            .collect()
+    };
     (
         groups
             .iter()
-            .filter(|g| !dead.contains(g.name.as_str()))
+            .filter(|g| !dead.contains(&g.name))
             .cloned()
             .collect(),
         tabs.iter()
-            .filter(|t| !dead.contains(t.group_name.as_str()))
+            .filter(|t| !dead.contains(&t.group_name))
             .cloned()
             .collect(),
     )
@@ -2218,13 +2367,16 @@ pub fn session_end_once(
     let Some(guard) = claim_session_end(&key) else {
         return Ok(false);
     };
-    spawn_session_event(
+    match spawn_session_event(
         cfg.clone(),
         worktree.to_path_buf(),
         HookEvent::SessionEnd,
         waker,
         Some(guard),
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(error) => return Err(error),
+    }
     Ok(true)
 }
 
@@ -2251,7 +2403,14 @@ fn claim_session_end(key: &SessionKey) -> Option<SessionEndGuard> {
     Some(SessionEndGuard {
         key: key.clone(),
         in_flight,
+        started: Arc::new(AtomicBool::new(false)),
     })
+}
+
+fn claim_session_end_for_destroy(runtime: &mut SessionRuntime, key: &SessionKey) -> bool {
+    let was_latched = runtime.latches.remove(key);
+    let was_pending = runtime.pending_ends.remove(key);
+    was_latched || was_pending
 }
 
 /// Automatic collection must not take over an active/in-flight session hook.
@@ -2298,11 +2457,11 @@ fn end_session_before_destroy(
     db: Option<&Db>,
 ) {
     let key = session_key(worktree);
-    let (claimed, in_flight) = {
+    let (mut claimed, in_flight) = {
         let mut runtime = session_runtime()
             .lock()
             .expect("session runtime mutex poisoned");
-        let claimed = runtime.latches.remove(&key);
+        let claimed = claim_session_end_for_destroy(&mut runtime, &key);
         let in_flight = runtime.ending.get(&key).cloned().unwrap_or_default();
         (claimed, in_flight)
     };
@@ -2310,6 +2469,12 @@ fn end_session_before_destroy(
     // cwd ownership without ever blocking the compositor loop.
     for event in in_flight {
         event.wait();
+    }
+    if !claimed {
+        let mut runtime = session_runtime()
+            .lock()
+            .expect("session runtime mutex poisoned");
+        claimed = claim_session_end_for_destroy(&mut runtime, &key);
     }
     if !claimed {
         return;
@@ -2781,6 +2946,16 @@ mod tests {
     }
 
     #[test]
+    fn absent_worktree_directory_is_classified_for_registry_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("removed-worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        assert!(!worktree_dir_missing(&worktree));
+        std::fs::remove_dir(&worktree).unwrap();
+        assert!(worktree_dir_missing(&worktree));
+    }
+
+    #[test]
     fn cwd_contract_uses_repo_for_create_before_and_destroy_after() {
         assert_eq!(
             cwd(HookEvent::PreCreate, Path::new("r"), Path::new("w")),
@@ -2995,6 +3170,23 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_filesystem_check_runs_without_the_registry_lock() {
+        let (_td, path) = unique_tmp("tombstone-stat");
+        let raw = path.to_string_lossy().into_owned();
+        note_worktree_removed(&path);
+        let (group, tab) = layout_rows(&raw, "app/tombstone-stat");
+        let (groups, tabs) = drop_removed_worktrees_with(&[group], &[tab], |checked| {
+            assert_eq!(checked, raw);
+            // This takes the same mutex, so it also verifies the stat callback
+            // runs after the candidate snapshot releases the tombstone lock.
+            forget_removed_worktree(&path);
+            false
+        });
+        assert_eq!(groups.len(), 1);
+        assert_eq!(tabs.len(), 1);
+    }
+
+    #[test]
     fn missing_directory_never_removed_here_keeps_its_layout() {
         use thegn_core::store::WorkspaceStore;
         let (g, t) = layout_rows("/nonexistent/tg-689-remote", "app/remote");
@@ -3058,6 +3250,36 @@ mod tests {
         release_session_start(&worktree);
         assert!(session_start_once(&Config::default(), &worktree, None).unwrap());
         release_session_start(&worktree);
+    }
+
+    #[test]
+    fn failed_session_end_worker_spawn_preserves_end_for_destroy() {
+        let key = (
+            format!("missing-session-end-{}", thegn_core::util::now()),
+            std::process::id().to_string(),
+        );
+        let guard = {
+            let mut runtime = session_runtime()
+                .lock()
+                .expect("session runtime mutex poisoned");
+            runtime.latches.insert(key.clone());
+            claim_session_end(&key).expect("test session must be latched")
+        };
+        let in_flight = Arc::clone(&guard.in_flight);
+        let claimed_before_wait = {
+            let mut runtime = session_runtime()
+                .lock()
+                .expect("session runtime mutex poisoned");
+            claim_session_end_for_destroy(&mut runtime, &key)
+        };
+        assert!(!claimed_before_wait);
+        drop(guard); // A failed thread spawn drops the unstarted completion guard.
+        in_flight.wait();
+        let mut runtime = session_runtime()
+            .lock()
+            .expect("session runtime mutex poisoned");
+        assert!(claim_session_end_for_destroy(&mut runtime, &key));
+        assert!(!claim_session_end_for_destroy(&mut runtime, &key));
     }
 
     #[test]
