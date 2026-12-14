@@ -917,8 +917,8 @@ fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
 fn active_repo_candidate(session: &crate::session::Session) -> Option<PathBuf> {
     session
         .active_group()
-        .map(|g| g.path.clone())
-        .filter(|p| !p.is_empty())
+        .filter(|g| !g.path.is_empty())
+        .map(|g| PathBuf::from(&g.path))
         .or_else(|| std::env::current_dir().ok())
 }
 
