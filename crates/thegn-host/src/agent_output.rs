@@ -136,7 +136,7 @@ fn is_known_agent_program(
 
 /// The age of the pane's last *unsolicited* output, or `None` when there is no
 /// output, the output is echo (input within the configured gap before it), or
-/// the pane is still inside the spawn grace.
+/// the output stamp falls inside the spawn grace.
 ///
 /// A `Duration`-shaped adapter over [`thegn_core::session_activity::unsolicited_age`],
 /// which is where the rule itself lives — the pane daemon's per-session observer

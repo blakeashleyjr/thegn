@@ -49,7 +49,7 @@ const FUTURE_SLACK_SECS: f64 = 1.0;
 
 /// The age of the last **unsolicited** output, or `None` when there is no
 /// output, the output is echo (input within the configured gap before it), or
-/// the pane/session is still inside the spawn grace.
+/// the output stamp falls inside the spawn grace.
 ///
 /// Lifted out of the host's output-hint publisher so both observers share one
 /// rule — and so the `[activity] spawn_grace_secs` / `unsolicited_gap_secs`
@@ -62,9 +62,7 @@ pub fn unsolicited_age(
     cfg: &ActivityConfig,
 ) -> Option<f64> {
     let out = out_age?;
-    let Some(output_age_at_start) = age_since_start.map(|age| age - out) else {
-        return None;
-    };
+    let output_age_at_start = age_since_start? - out;
     if output_age_at_start < cfg.spawn_grace() {
         return None;
     }
@@ -510,7 +508,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            unsolicited_age(Some(1.0), Some(1.0001), Some(0.0), &c),
+            unsolicited_age(Some(1.0), Some(1.0001), Some(1.0), &c),
             Some(1.0),
             "a zero gap must not swallow output"
         );
