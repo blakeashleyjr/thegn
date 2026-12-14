@@ -112,6 +112,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 "usage tracking is off"
             },
         )])));
+        proxy_spend_rows(ctx, &mut rows);
         rows.push(hint_row(&[("\u{21b5}", "open"), ("r", "refresh")]));
         if ctx.deep() && !ctx.model.usage_cfg.allow_network {
             // The single most common reason for a permanently empty section:
@@ -142,6 +143,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             peak_only: !ctx.deep(),
         },
     );
+    // Keep the compact totals in the leading slice that the Normal panel can
+    // paint before its overflow row hides later account rows.
+    proxy_spend_rows(ctx, &mut rows);
     for (i, a) in view.accounts.iter().enumerate() {
         // A blank line between accounts, but not before the first — the
         // separator is between blocks, not a top margin.
@@ -164,9 +168,6 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.full() {
         token_rows(ctx, &mut rows);
     }
-    // Every tier: the resting width answers "what has the proxy cost me?" with
-    // one totals line; the deeper tiers add token counts and the route split.
-    proxy_spend_rows(ctx, &mut rows);
     if ctx.full() {
         // The legend closes the body, directly above the hint row: the reader
         // meets it after the numbers it explains. Not at Normal/Half — there
@@ -186,6 +187,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 /// Normal width shows cost and requests; Half adds token totals; Full adds the
 /// top routes.
 fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
+    if !ctx.model.usage_cfg.enabled {
+        return;
+    }
     let Some(r) = &ctx.model.model_proxy_spend else {
         return;
     };
@@ -552,6 +556,59 @@ mod tests {
             full.iter().any(|r| r.contains("fast-lane")),
             "routes at Full: {full:?}"
         );
+    }
+
+    #[test]
+    fn proxy_spend_renders_without_quota_accounts_or_visible_accounts() {
+        use thegn_core::proxy::stats::{Agg, Rollup};
+
+        let spend = Rollup {
+            totals: Agg {
+                requests: 2,
+                cost_usd: 0.42,
+                ..Agg::default()
+            },
+            ..Rollup::default()
+        };
+        let render = |usage: Vec<AccountUsage>, hidden: Vec<String>| {
+            let m = FrameModel {
+                usage,
+                usage_cfg: thegn_core::config::UsageConfig {
+                    enabled: true,
+                    hidden,
+                    ..Default::default()
+                },
+                model_proxy_spend: Some(spend.clone()),
+                ..FrameModel::default()
+            };
+            let u = PanelUi {
+                open: Section::Usage,
+                width: PanelWidth::Normal,
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                model: &m,
+                ui: &u,
+                cols: 39,
+                rows: 28,
+            };
+            content(&ctx)
+                .iter()
+                .map(|row| match &row.line {
+                    Line::Segs(segments) => segments.iter().map(|s| s.text.clone()).collect(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<String>>()
+        };
+        let proxy_only = render(Vec::new(), Vec::new());
+        assert!(
+            proxy_only.iter().any(|row| row.contains("$0.42")),
+            "{proxy_only:?}"
+        );
+
+        let account = ok("a", "Work", vec![UsageWindow::new("5h", 10.0, None)]);
+        let hidden = render(vec![account], vec!["Work".into()]);
+        assert!(hidden.iter().any(|row| row.contains("$0.42")), "{hidden:?}");
     }
 
     // ── alignment ──────────────────────────────────────────────────────────

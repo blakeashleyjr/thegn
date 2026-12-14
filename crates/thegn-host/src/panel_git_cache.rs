@@ -1,5 +1,5 @@
 //! Last-known `status` / `diff HEAD` / `stash list` reads for the watched
-//! worktree, reused while its change print (see [`crate::diff_watch`]) has not
+//! worktree, reused while its change print (see `crate::diff_watch`) has not
 //! moved (THE-718).
 //!
 //! Before this, every 5 s model tick re-ran those three reads per hydration
@@ -74,6 +74,10 @@ fn cache() -> &'static Mutex<Cache> {
 /// counts as a use for eviction order.
 pub(crate) fn get(path: &Path, key: PanelKey) -> Option<GitReads> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    get_from_cache(&mut c, path, key)
+}
+
+fn get_from_cache(c: &mut Cache, path: &Path, key: PanelKey) -> Option<GitReads> {
     let now = c.tick();
     let entry = c.map.get_mut(path).filter(|e| e.key == key)?;
     entry.used = now;
@@ -81,10 +85,14 @@ pub(crate) fn get(path: &Path, key: PanelKey) -> Option<GitReads> {
 }
 
 /// Store `reads`, taken at `key` (read BEFORE the reads ran).
-pub(crate) fn put(path: &Path, key: PanelKey, mut reads: GitReads) {
+pub(crate) fn put(path: &Path, key: PanelKey, reads: GitReads) {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    put_in_cache(&mut c, path, key, reads);
+}
+
+fn put_in_cache(c: &mut Cache, path: &Path, key: PanelKey, mut reads: GitReads) {
     reads.diff_entries.truncate(MAX_DIFF_ROWS);
     reads.status.truncate(MAX_STATUS_ROWS);
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     if c.map.len() >= CAP
         && !c.map.contains_key(path)
         && let Some(oldest) = c
@@ -119,6 +127,8 @@ pub(crate) fn remove_worktree(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     use super::*;
 
     fn reads(n: usize) -> GitReads {
@@ -130,6 +140,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_is_returned_only_for_the_exact_print() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = Path::new("/tmp/tg-panel-git-cache/a");
         let print = (WatchPrint::for_test(1, 1), 7);
         assert!(get(p, print).is_none());
@@ -154,6 +165,7 @@ mod tests {
 
     #[test]
     fn the_cache_is_bounded() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         for i in 0..(CAP + 3) {
             put(
                 Path::new(&format!("/tmp/tg-panel-git-cache/bound{i}")),
@@ -167,6 +179,7 @@ mod tests {
 
     #[test]
     fn registry_cleanup_evicts_closed_worktree_snapshots() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let kept = Path::new("/tmp/tg-panel-git-cache/registered");
         let closed = Path::new("/tmp/tg-panel-git-cache/closed");
         let key = (WatchPrint::for_test(1, 1), 0);
@@ -184,30 +197,40 @@ mod tests {
     /// while stale ones survived. Eviction must take the least-recently used.
     #[test]
     fn a_full_cache_evicts_the_least_recently_used_snapshot() {
-        cache().lock().unwrap().map.clear();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut cache = Cache::default();
         let key = (WatchPrint::for_test(3, 3), 0);
         let path = |i: usize| PathBuf::from(format!("/tmp/tg-panel-git-cache/lru{i}"));
         for i in 0..CAP {
-            put(&path(i), key, reads(i));
+            put_in_cache(&mut cache, &path(i), key, reads(i));
         }
-        // The active worktree (inserted first) is read on every tick.
-        assert!(get(&path(0), key).is_some());
-        // Each new worktree must push out exactly the oldest untouched one.
+        // Touch the actual first key just before each overflow, independent of
+        // HashMap iteration order; the oldest untouched entry must be evicted.
         for extra in 0..4 {
             let next = CAP + extra;
-            put(&path(next), key, reads(next));
-            assert!(get(&path(0), key).is_some(), "active snapshot evicted");
-            let victim = path(1 + extra);
+            let active = cache
+                .map
+                .keys()
+                .next()
+                .cloned()
+                .expect("full cache has a first key");
+            let victim = cache
+                .map
+                .iter()
+                .filter(|(candidate, _)| candidate.as_path() != active.as_path())
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(candidate, _)| candidate.clone())
+                .expect("full cache has an untouched key");
+            assert!(get_from_cache(&mut cache, &active, key).is_some());
+            put_in_cache(&mut cache, &path(next), key, reads(next));
             assert!(
-                !cache().lock().unwrap().map.contains_key(&victim),
+                cache.map.contains_key(&active),
+                "the touched key was evicted"
+            );
+            assert!(
+                !cache.map.contains_key(&victim),
                 "{victim:?} was the least-recently used"
             );
-            for i in (2 + extra)..=next {
-                assert!(
-                    cache().lock().unwrap().map.contains_key(&path(i)),
-                    "newer snapshot {i} evicted instead"
-                );
-            }
         }
     }
 }

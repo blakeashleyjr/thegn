@@ -6,7 +6,7 @@
 //!
 //! Opened by `Action::OpenUsage`: the loop paints a loading shell instantly,
 //! `crate::actions::spawn_usage` gathers each harness's local state off-loop
-//! (`thegn_svc::usage::gather`), and [`apply_usage`] fills the live overlay when
+//! (`thegn_svc::usage::gather`), and `apply_usage` fills the live overlay when
 //! the payload lands on the refresh channel — file reads / live fetches never
 //! touch the loop.
 
@@ -21,7 +21,7 @@ use thegn_core::theme::Hue;
 use thegn_core::usage::{AccountUsage, UsageReason, UsageTone};
 use thegn_core::usage_view::{self, MetricRow};
 
-/// The overlay title — also the marker [`apply_usage`] uses to recognise a
+/// The overlay title — also the marker `apply_usage` uses to recognise a
 /// still-open usage overlay when its async payload lands.
 const TITLE: &str = "Usage";
 
@@ -160,7 +160,7 @@ pub(crate) fn open_usage(
             false,
         );
     }
-    let overlay = if accounts.is_empty() {
+    let overlay = if !has_cached_usage(accounts, proxy_spend) {
         usage_loading(cols, rows)
     } else {
         usage_overlay(
@@ -175,6 +175,14 @@ pub(crate) fn open_usage(
         )
     };
     (overlay, true)
+}
+
+/// Whether cached quota or proxy-spend data can replace the Usage loading shell.
+pub(crate) fn has_cached_usage(
+    accounts: &[AccountUsage],
+    proxy_spend: Option<&thegn_core::proxy::stats::Rollup>,
+) -> bool {
+    !accounts.is_empty() || proxy_spend.is_some_and(|rollup| rollup.totals.requests > 0)
 }
 
 /// The overlay rendered straight from cached model state — a warm open shows
@@ -199,21 +207,17 @@ pub fn usage_overlay(
     if show_hidden {
         visible_cfg.hidden.clear();
     }
+    let payload = UsagePayload {
+        accounts: accounts.to_vec(),
+        history: history.clone(),
+        proxy_spend: None,
+    };
     shell(
         DetailContent::Sections(SectionsDetail {
             cursor: None,
-            sections: usage_sections(
-                &UsagePayload {
-                    accounts: accounts.to_vec(),
-                    history: history.clone(),
-                    // The loop's `model.model_proxy_spend`, so the overlay grows
-                    // the same spend block the panel's Usage section shows.
-                    proxy_spend: proxy_spend.cloned(),
-                },
-                tokens,
-                &visible_cfg,
-            )
-            .0,
+            // Borrow loop-owned spend during rendering; cloning the account
+            // payload must not copy backend and scope breakdowns on the UI loop.
+            sections: usage_sections_with_proxy(&payload, tokens, &visible_cfg, proxy_spend).0,
         }),
         cols.saturating_sub(4).min(BOX_COLS),
         rows,
@@ -438,6 +442,15 @@ fn usage_sections(
     tokens: Option<&TokenRollupView>,
     cfg: &UsageConfig,
 ) -> (Vec<Section>, Vec<RowActs>) {
+    usage_sections_with_proxy(p, tokens, cfg, p.proxy_spend.as_ref())
+}
+
+fn usage_sections_with_proxy(
+    p: &UsagePayload,
+    tokens: Option<&TokenRollupView>,
+    cfg: &UsageConfig,
+    proxy_spend: Option<&thegn_core::proxy::stats::Rollup>,
+) -> (Vec<Section>, Vec<RowActs>) {
     if !cfg.enabled {
         return (
             vec![Section::Heading {
@@ -462,28 +475,30 @@ fn usage_sections(
         .collect();
     if accounts.is_empty() {
         if !p.accounts.is_empty() {
-            return (
-                vec![Section::Heading {
-                    label: "all accounts hidden — press t to show".into(),
-                    note: None,
-                }],
-                Vec::new(),
-            );
-        }
-        return (
-            vec![Section::Heading {
-                label: if cfg.enabled {
-                    format!(
-                        "No AI accounts found. Searched: {}",
-                        cfg.profile_roots.join(", ")
-                    )
-                } else {
-                    "Usage is off ([usage] enabled)".into()
-                },
+            let mut secs = vec![Section::Heading {
+                label: "all accounts hidden — press t to show".into(),
                 note: None,
-            }],
-            Vec::new(),
-        );
+            }];
+            if let Some(r) = proxy_spend {
+                secs.extend(proxy_spend_sections(r));
+            }
+            return (secs, Vec::new());
+        }
+        let mut secs = vec![Section::Heading {
+            label: if cfg.enabled {
+                format!(
+                    "No AI accounts found. Searched: {}",
+                    cfg.profile_roots.join(", ")
+                )
+            } else {
+                "Usage is off ([usage] enabled)".into()
+            },
+            note: None,
+        }];
+        if let Some(r) = proxy_spend {
+            secs.extend(proxy_spend_sections(r));
+        }
+        return (secs, Vec::new());
     }
     let now = thegn_core::util::now();
     // Toned against the **caller's** configured thresholds, never the module
@@ -661,7 +676,7 @@ fn usage_sections(
     if let Some(v) = tokens {
         secs.extend(token_sections(v));
     }
-    if let Some(r) = &p.proxy_spend {
+    if let Some(r) = proxy_spend {
         secs.extend(proxy_spend_sections(r));
     }
     (secs, Vec::new())
@@ -856,6 +871,60 @@ mod tests {
             has_spend(Some(&idle)),
             (false, false, false),
             "absent when the proxy has served nothing"
+        );
+    }
+
+    #[test]
+    fn proxy_spend_renders_with_no_quota_accounts_or_all_accounts_hidden() {
+        use thegn_core::proxy::stats::{Agg, Rollup};
+        use thegn_core::usage::UsageWindow;
+
+        let spend = Rollup {
+            totals: Agg {
+                requests: 1,
+                cost_usd: 0.12,
+                ..Agg::default()
+            },
+            ..Rollup::default()
+        };
+        let has_spend = |accounts: &[AccountUsage], cfg: &UsageConfig| {
+            let overlay = usage_overlay(
+                accounts,
+                &Default::default(),
+                None,
+                Some(&spend),
+                cfg,
+                false,
+                120,
+                40,
+            );
+            let DetailContent::Sections(detail) = overlay.content else {
+                panic!("usage overlay should contain sections");
+            };
+            detail.sections.iter().any(|section| {
+                matches!(
+                    section,
+                    Section::HeadingToned { label, .. } if label.starts_with("model proxy")
+                )
+            })
+        };
+        assert!(
+            has_spend(&[], &cfg()),
+            "proxy-only poll has no quota accounts"
+        );
+        let account = AccountUsage::ok(
+            "claude",
+            "Work",
+            None,
+            vec![UsageWindow::new("5h", 12.0, None)],
+        );
+        let hidden = UsageConfig {
+            hidden: vec!["Work".into()],
+            ..cfg()
+        };
+        assert!(
+            has_spend(&[account], &hidden),
+            "hiding every quota account must not hide proxy spend"
         );
     }
 

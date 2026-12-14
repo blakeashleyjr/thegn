@@ -230,15 +230,17 @@ A non-executable `tgproxy` beside `thegn` is skipped in favour of `PATH`, and
 doctor names the skipped sibling. `thegn doctor --json` reports it as
 `model_proxy.tgproxy_skipped` (null when none is skipped).
 
-When the opt-in model proxy is enabled (`[model_proxy] enabled = true`), the
+When Usage is enabled and the opt-in model proxy is enabled
+(`[usage] enabled = true` and `[model_proxy] enabled = true`), the
 **System ▸ Usage** section and the `Alt-u` overlay grow a **model-proxy spend**
-block beside the per-account quota windows: cost and request totals for the
-trailing week at every panel width, token totals from half width, and a
-breakdown by route at full width and in the overlay. It is hydrated off the
-event loop from the proxy's audit tables on the same refresh cadence as the
-quota gauge, so it never blocks a frame, and it is **absent entirely when the
-proxy is disabled**. The numbers are the same rollup `thegn proxy stats` prints
-and the daemon's `/stats` endpoint serves — one calculation, three surfaces.
+block: trailing-week cost and request totals at every panel width, aggregate
+token totals from Half width, and cost for the top three routes at Full width
+and in the overlay. It remains visible when no quota accounts are found or all
+accounts are hidden. It is hydrated off the event loop from the proxy's audit
+tables on the same refresh cadence as the quota gauge, so it never blocks a
+frame, and it is **absent when either feature is disabled**. The numbers are the
+same rollup `thegn proxy stats` prints and the daemon's `/stats` endpoint serves
+— one calculation, three surfaces.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling

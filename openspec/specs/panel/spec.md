@@ -85,6 +85,27 @@ has no substantive content or the Help tab is active.
 - **WHEN** the panel shows a real section and the terminal has spare rows
 - **THEN** key-reference blocks do not occupy those rows
 
+### Requirement: Bounded panel caches retain recently used worktrees
+
+The bounded per-worktree Git snapshot, header and list caches SHALL track
+recency of use and, when admitting a new entry at capacity, evict the least
+recently used entry. A cache hit SHALL refresh recency, including a failed live
+read that returns a cached header or list. A failed read with no cached value
+SHALL NOT evict an existing entry.
+
+#### Scenario: An active worktree survives cache overflow
+
+- **WHEN** a worktree's cached Git snapshot, header or list is used while its
+  cache is full and a new worktree entry is admitted
+- **THEN** the touched entry remains cached and the least recently used
+  untouched entry is evicted
+
+#### Scenario: A failed read preserves and touches cached panel data
+
+- **WHEN** a header or list read fails for a worktree with a cached value
+- **THEN** the cached value is returned and its recency is refreshed for later
+  eviction decisions
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.

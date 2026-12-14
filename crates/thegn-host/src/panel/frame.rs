@@ -1166,6 +1166,62 @@ mod tests {
     }
 
     #[test]
+    fn normal_usage_frame_keeps_proxy_totals_before_overflowing_accounts() {
+        use crate::layout::PanelWidth;
+        use crate::panel::PanelTab;
+        use thegn_core::proxy::stats::{Agg, Rollup};
+        use thegn_core::usage::{AccountUsage, UsageWindow};
+
+        let model = FrameModel {
+            usage: (0..10)
+                .map(|index| {
+                    let label = format!("Account {index}");
+                    AccountUsage::ok(
+                        "claude",
+                        &label,
+                        None,
+                        vec![UsageWindow::new("5h", 10.0, None)],
+                    )
+                })
+                .collect(),
+            usage_cfg: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            model_proxy_spend: Some(Rollup {
+                totals: Agg {
+                    requests: 4,
+                    cost_usd: 1.25,
+                    ..Agg::default()
+                },
+                ..Rollup::default()
+            }),
+            ..FrameModel::default()
+        };
+        let ui = PanelUi {
+            open: Section::Usage,
+            tab: PanelTab::System,
+            width: PanelWidth::Normal,
+            ..Default::default()
+        };
+        let frame = build_panel(&model, &ui, 44, 20, true);
+        let text = frame
+            .rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("$1.25"),
+            "proxy totals must fit the visible slice:\n{text}"
+        );
+        assert!(
+            text.contains("+"),
+            "the account body should still overflow:\n{text}"
+        );
+    }
+
+    #[test]
     fn help_section_header_shows_right_aligned_search_field() {
         let model = FrameModel::default();
         let ui = PanelUi {
