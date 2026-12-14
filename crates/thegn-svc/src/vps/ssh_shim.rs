@@ -398,11 +398,7 @@ impl SshShim {
             Ok(()) => {}
             Err(error) => tracing::debug!(%error, "ssh stdin feeder task failed"),
         }
-        let stderr = match stderr_reader.await {
-            Ok(Ok((tail, _))) => String::from_utf8_lossy(&tail).into_owned(),
-            Ok(Err(error)) => format!("(stderr unreadable: {error})"),
-            Err(error) => format!("(stderr reader failed: {error})"),
-        };
+        drop(stderr_reader.await);
         let Some(bytes) = head.context("read ssh stdout")? else {
             anyhow::bail!("read {path}: the file exceeds the {max}-byte limit");
         };
@@ -410,7 +406,7 @@ impl SshShim {
         if code == 0 {
             Ok(bytes)
         } else {
-            Err(anyhow!("read {path}: exit {code}: {}", stderr.trim()))
+            Err(anyhow!("read {path}: exit {code}"))
         }
     }
 
