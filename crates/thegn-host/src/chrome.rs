@@ -4113,7 +4113,7 @@ impl ZoneCatalog {
         let pairs = db.workspace_zones();
         match (names, pairs) {
             (Ok(names), Ok(pairs)) => Self {
-                names: names.into_iter().map(|z| z.name).take(64).collect(),
+                names: names.into_iter().map(|z| z.name).collect(),
                 by_repo: pairs.into_iter().collect(),
                 read_failed: false,
             },

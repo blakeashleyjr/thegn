@@ -26,6 +26,18 @@ path rather than reporting that the worker exited without a final transcript.
 - **THEN** it emits a credential-free `Failed` event and the parent reports the
   failure through the voice session status
 
+### Requirement: Zone assignment picker reports every omitted zone
+
+The zone assignment picker SHALL show the true number of zones omitted by its
+visible row cap, including zones beyond any hydration display limit. The count
+SHALL include only eligible zones after excluding the reserved `-` name used
+to unassign a workspace.
+
+#### Scenario: The zone catalog contains more than sixty-four zones
+
+- **WHEN** the picker displays its capped zone list
+- **THEN** the `+N more` row counts every zone that is not displayed
+
 ### Requirement: HTTP session IDs stay within one URL path segment
 
 The typed HTTP control client SHALL percent-encode a session ID as one path
