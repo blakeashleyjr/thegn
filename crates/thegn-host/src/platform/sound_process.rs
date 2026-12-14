@@ -135,7 +135,10 @@ mod tests {
             &AtomicBool::new(false),
             Duration::from_secs(1),
         );
-        assert!(matches!(result, SoundProcessOutcome::Timeout));
+        assert!(
+            matches!(&result, SoundProcessOutcome::Timeout),
+            "expected timeout after killing the hung helper and its child, got {result:?}"
+        );
     }
 
     #[test]

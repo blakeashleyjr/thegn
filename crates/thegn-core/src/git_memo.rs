@@ -701,6 +701,9 @@ struct GitDiscoveryInput {
 
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
+    // The source ratchet treats `.ok();` as an ignored result, while clippy
+    // rejects this direct `Result::ok()` equivalent as manual_ok_err.
+    #[allow(clippy::manual_ok_err)]
     let dot_git_meta = match std::fs::metadata(&dot_git) {
         Ok(meta) => Some(meta),
         Err(_) => None,

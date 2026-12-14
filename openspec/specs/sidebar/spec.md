@@ -55,11 +55,12 @@ worktree marks SHALL continue into the close/delete confirmation.
 - **THEN** the live worktree enters confirmation and the status identifies a
   dormant worktree was skipped and says to open its project first
 
-#### Scenario: Marked workspace and dormant worktree rows are distinct
+#### Scenario: Marked workspace and dormant worktree rows are distinct beside an actionable worktree
 
-- **WHEN** the user marks a workspace row and a dormant worktree row, then
-  invokes close/delete
-- **THEN** the status reports the project and dormant worktree separately
+- **WHEN** the user marks a workspace row, a dormant worktree row, and a live
+  worktree, then invokes close/delete
+- **THEN** the live worktree enters confirmation, and the status reports the
+  project and dormant worktree separately
 
 ### Requirement: Missing local worktree folders remain recoverable
 

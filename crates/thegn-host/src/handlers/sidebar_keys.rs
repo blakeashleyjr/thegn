@@ -1177,7 +1177,11 @@ impl SidebarState {
                     concat!(
                         "{projects} {project_noun} and {dormant_worktrees} {worktree_noun} ",
                         "skipped — open projects first; select live worktrees to close/delete"
-                    )
+                    ),
+                    projects = projects,
+                    project_noun = project_noun,
+                    dormant_worktrees = dormant_worktrees,
+                    worktree_noun = worktree_noun,
                 );
             }
         }
@@ -1742,7 +1746,7 @@ mod tests {
 
     #[test]
     fn marked_dormant_worktree_hint_names_worktree_and_open_project_action() {
-        let mut dormant = worktree_row(
+        let dormant = worktree_row(
             crate::sidebar::RowKind::Worktree,
             "app/dormant",
             crate::sidebar::RowTarget::Workspace {
@@ -1755,7 +1759,6 @@ mod tests {
             "app/live",
             crate::sidebar::RowTarget::Tab(0, 0),
         );
-        dormant.workspace_slug = "app".into();
         let mut model = FrameModel {
             sidebar_rows: vec![dormant, live],
             ..FrameModel::default()

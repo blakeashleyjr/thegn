@@ -1916,6 +1916,62 @@ fn sidebar_multiselect_marks_and_bulk_delete_targets_marked() {
 }
 
 #[test]
+fn sidebar_delete_reports_skips_and_confirms_live_marked_worktree() {
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    let session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("lib/live", GroupKind::Branch, "/tmp/lib-live"),
+        ],
+        active: 0,
+    };
+    let mut model = build_initial_model(&session, None);
+    model.sidebar_workspaces = vec![
+        ("app".into(), "app".into(), "repo-app".into(), String::new()),
+        ("lib".into(), "lib".into(), "repo-lib".into(), String::new()),
+    ];
+    let mut sb = focused_state(&mut model, &session);
+    let mut dormant = crate::sidebar::SidebarRow::base(
+        crate::sidebar::RowKind::Worktree,
+        1,
+        "dormant",
+        "app",
+    );
+    dormant.pin_key = "app/dormant".into();
+    dormant.tab_target = Some(crate::sidebar::RowTarget::Workspace {
+        repo_path: "/tmp/app".into(),
+        group: Some("app/dormant".into()),
+    });
+    model.sidebar_rows.push(dormant);
+
+    let live_idx = model
+        .sidebar_rows
+        .iter()
+        .position(|row| row.pin_key == "lib/live")
+        .expect("the live worktree row is present");
+    sb.cursor = live_idx;
+    sb.marked
+        .extend(["app".into(), "app/dormant".into(), "lib/live".into()]);
+
+    let outcome = sb.handle_key(
+        &KeyCode::Char('d'),
+        Modifiers::NONE,
+        &mut model,
+        &session,
+    );
+    assert!(
+        matches!(outcome, SidebarOutcome::ConfirmCloseOrDelete(groups) if groups == vec![1]),
+        "expected confirmation for only the marked live group"
+    );
+    assert_eq!(
+        model.status,
+        "1 project and 1 dormant worktree skipped — open projects first; select live worktrees to close/delete"
+    );
+}
+
+#[test]
 fn sidebar_destructive_actions_reanchor_cursor_to_active_row() {
     let mut session = two_worktree_session();
     let mut model = build_initial_model(&session, None);

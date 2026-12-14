@@ -119,6 +119,9 @@ impl CpuFreqProbe {
         {
             // Without an online list (non-hotplug kernels, fixtures) the file
             // set stays as discovered.
+            // The source ratchet treats `.ok();` as an ignored result, while
+            // clippy rejects this direct `Result::ok()` equivalent.
+            #[allow(clippy::manual_ok_err)]
             let online = match std::fs::File::open(root.join("online")) {
                 Ok(file) => Some(file),
                 Err(_) => None,
