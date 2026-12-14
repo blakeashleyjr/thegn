@@ -39,7 +39,6 @@ pub(crate) const PREVIEW_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum prefix retained for a binary hex preview.
 const HEX_PREVIEW_BYTES: usize = 4096;
 const UNCONTAINED_MARKER: &str = "(renderer ran uncontained)";
-const CONTAINMENT_UNAVAILABLE_NOTE: &str = "(containment unavailable)";
 
 /// Read a file off the loop for the inline Files preview and route it by
 /// content type, sending text lines (always) and — when `kitty` and the route
@@ -165,21 +164,7 @@ fn route_and_render(
                 crate::rasterize::mermaid_with_status(abs, cancel)
                     .map(|rendered| (rendered.raster, rendered.uncontained))
             },
-            |reason| {
-                mermaid_source_fallback(
-                    abs,
-                    reason.is_some_and(|reason| {
-                        reason == crate::rasterize::RendererRefusal::ContainmentUnavailable.note()
-                    }) || (!kitty
-                        && matches!(
-                            crate::rasterize::containment_policy(
-                                std::env::consts::OS == "linux",
-                                false
-                            ),
-                            crate::rasterize::Policy::Refuse
-                        )),
-                )
-            },
+            |reason| mermaid_source_fallback(abs, reason),
         ),
         PreviewRoute::Pdf => graphical(
             abs,
@@ -188,18 +173,28 @@ fn route_and_render(
                 crate::rasterize::pdf_page1_with_status(abs, cancel)
                     .map(|rendered| (rendered.raster, rendered.uncontained))
             },
-            |_| {
+            |reason| {
                 // Fallback: extracted text, or a truthful note on why there is none.
                 Ok(match crate::rasterize::pdf_text_with_status(abs, cancel) {
                     Ok(rendered) => {
                         let mut lines = bounded_lines(&rendered.text);
+                        if let Some(reason) = reason {
+                            lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                            lines.push(bounded_line(&format!(
+                                "(PDF graphics renderer unavailable: {})",
+                                thegn_core::msg::terminal_safe(reason)
+                            )));
+                        }
                         if rendered.uncontained {
                             lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
                             lines.push(UNCONTAINED_MARKER.to_string());
                         }
                         lines
                     }
-                    Err(why) => vec![bounded_line(&format!("(PDF — {why})"))],
+                    Err(why) => vec![bounded_line(&format!(
+                        "(PDF — {why}; graphics renderer: {})",
+                        thegn_core::msg::terminal_safe(reason.unwrap_or("not attempted"))
+                    ))],
                 })
             },
         ),
@@ -240,12 +235,15 @@ fn graphical(
 
 fn mermaid_source_fallback(
     abs: &std::path::Path,
-    renderer_refused: bool,
+    renderer_failure: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut lines = read_text(abs)?;
-    if renderer_refused {
+    if let Some(reason) = renderer_failure {
         lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-        lines.push(CONTAINMENT_UNAVAILABLE_NOTE.to_string());
+        lines.push(bounded_line(&format!(
+            "(Mermaid renderer unavailable: {})",
+            thegn_core::msg::terminal_safe(reason)
+        )));
     }
     Ok(lines)
 }
@@ -779,11 +777,11 @@ mod tests {
         let path = dir.path().join("many-lines.mmd");
         std::fs::write(&path, "x\n".repeat(60_000)).unwrap();
 
-        let lines = mermaid_source_fallback(&path, true).unwrap();
+        let lines = mermaid_source_fallback(&path, Some("containment unavailable")).unwrap();
         assert!(lines.len() <= PREVIEW_MAX_LINES);
         assert_eq!(
             lines.last(),
-            Some(&CONTAINMENT_UNAVAILABLE_NOTE.to_string())
+            Some(&"(Mermaid renderer unavailable: containment unavailable)".to_string())
         );
     }
 
@@ -810,27 +808,20 @@ mod tests {
     }
 
     #[test]
-    fn mermaid_linux_source_fallback_explains_containment_refusal() {
+    fn mermaid_source_fallback_reports_only_an_actual_renderer_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("diagram.mmd");
         std::fs::write(&path, "graph TD\n  A-->B\n").unwrap();
 
-        let lines = mermaid_source_fallback(
-            &path,
-            matches!(
-                crate::rasterize::containment_policy(std::env::consts::OS == "linux", false),
-                crate::rasterize::Policy::Refuse
-            ),
-        )
-        .unwrap();
-        let policy = crate::rasterize::containment_policy(std::env::consts::OS == "linux", false);
+        let lines = mermaid_source_fallback(&path, None).unwrap();
         assert_eq!(
             lines.last().map(String::as_str),
-            if matches!(policy, crate::rasterize::Policy::Refuse) {
-                Some(CONTAINMENT_UNAVAILABLE_NOTE)
-            } else {
-                Some("  A-->B")
-            }
+            Some("  A-->B")
+        );
+        let refused = mermaid_source_fallback(&path, Some("containment unavailable")).unwrap();
+        assert_eq!(
+            refused.last().map(String::as_str),
+            Some("(Mermaid renderer unavailable: containment unavailable)")
         );
     }
 

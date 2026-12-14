@@ -1072,7 +1072,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Viewer and ranking foundations shipped; preview fallbacks and drag targets remain."
+      "summary": "Viewer and ranking foundations shipped; external PDF and Mermaid rendering requires usable containment and reports safe refusal fallbacks; drag targets remain."
     },
     {
       "change": "add-voice-mode",
