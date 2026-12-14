@@ -585,6 +585,62 @@ fn resident_release_pending_reports_a_closing_identity_without_blocking() {
 }
 
 #[test]
+fn nonblocking_release_admission_observes_replacement_after_probe() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+    let first = Shared::new();
+    let first_deadline = Instant::now() + Duration::from_secs(20);
+    first.close(CloseReason::Requested, first_deadline);
+    let first_handle = runtime.spawn(async {});
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "changing".into(),
+        Entry {
+            shared: first,
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: Some(first_handle),
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    assert_eq!(
+        supervisor.release_pending("changing"),
+        Some(first_deadline.into_std())
+    );
+
+    let replacement = Shared::new();
+    let replacement_deadline = Instant::now() + Duration::from_secs(30);
+    replacement.close(CloseReason::Requested, replacement_deadline);
+    let replacement_handle = runtime.spawn(async {});
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "changing".into(),
+        Entry {
+            shared: replacement,
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: Some(replacement_handle),
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    assert!(
+        matches!(
+            supervisor.try_wait_for_release("changing"),
+            Ok(Some(deadline)) if deadline == replacement_deadline.into_std()
+        ),
+        "admission must recheck the entry that currently owns the key"
+    );
+
+    supervisor.0.registry.lock().unwrap().entries.remove("changing");
+}
+
+#[test]
 fn resident_owner_abort_before_first_poll_retains_custody_for_cleanup() {
     // A current-thread runtime is deliberately not driven until after abort.
     let runtime = tokio::runtime::Builder::new_current_thread()

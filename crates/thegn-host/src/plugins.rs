@@ -398,6 +398,7 @@ const RESPAWN_RELEASE_RECHECK: Duration = Duration::from_millis(50);
 fn run_respawn_worker<P>(
     timers: &RespawnTimers<P>,
     stop: &StopSignal,
+    mut enabled: impl FnMut(&str) -> bool,
     mut fire: impl FnMut(&str, P) -> Option<(Instant, P)>,
 ) {
     let mut state = lock(&timers.state);
@@ -414,6 +415,7 @@ fn run_respawn_worker<P>(
             if let Some((at, payload)) = deferred
                 && !state.closed
                 && !stop.is_stopped()
+                && enabled(&id)
             {
                 state.queue.schedule_if_absent(id, at, payload);
             }
@@ -441,61 +443,17 @@ struct RespawnCtx {
     state_anchor: PathBuf,
 }
 
-/// Respawn `plugin` unless its previous process is still releasing; then hand
-/// it back for a short recheck so other plugins' restarts are not held behind
-/// its close budget. Past the budget the probe clears and `respawn_now`
-/// reports the outstanding cleanup like before.
+/// Respawn `plugin`, retrying on the shared worker when its previous process
+/// is still releasing so other plugins' restarts are not held behind its close
+/// budget.
 fn respawn_or_defer(plugin: LoadedPlugin, ctx: &RespawnCtx) -> Option<(Instant, LoadedPlugin)> {
-    let id = plugin.spec.manifest.id.as_str();
-    if let Some(deadline) = ctx.supervisor.release_pending(id) {
-        tracing::debug!(target: "thegn::plugin", plugin = %id, "previous session still closing; deferring respawn");
-        return Some((
-            (Instant::now() + RESPAWN_RELEASE_RECHECK).min(deadline),
-            plugin,
-        ));
-    }
-    respawn_now(plugin, ctx);
-    None
+    respawn_now(plugin, ctx)
 }
 
-fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
+fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) -> Option<(Instant, LoadedPlugin)> {
     let id = plugin.spec.manifest.id.as_str().to_string();
-    let mut session_gen = None;
-    let writer = match thegn_svc::plugin::resolve_launch(&plugin, &ctx.state_anchor) {
-        Ok(launch) => match spawn_session(&ctx.supervisor, &plugin, &launch, &ctx.tx, &ctx.waker) {
-            Ok((session, generation)) => {
-                let writer = session.writer();
-                let replaced = match admit_session(
-                    &ctx.sessions,
-                    &ctx.stop.flag,
-                    id.clone(),
-                    generation,
-                    session,
-                ) {
-                    Ok(replaced) => replaced,
-                    Err(session) => {
-                        session.kill();
-                        return;
-                    }
-                };
-                if let Some(replaced) = replaced {
-                    replaced.session.kill();
-                }
-                let disabled = lock(&ctx.disabled).contains(&id);
-                if disabled {
-                    if let Some(session) = remove_session(&ctx.sessions, &id, generation) {
-                        session.kill();
-                    }
-                    return;
-                }
-                session_gen = Some(generation);
-                Some(writer)
-            }
-            Err(error) => {
-                tracing::warn!(target: "thegn::plugin", plugin = %id, error = %error, "respawn failed");
-                None
-            }
-        },
+    let launch = match thegn_svc::plugin::resolve_launch(&plugin, &ctx.state_anchor) {
+        Ok(launch) => launch,
         Err(problem) => {
             if let Err(error) = ctx.tx.send(PluginMsg::Refused(vec![problem])) {
                 tracing::debug!(target: "thegn::plugin", %error, "refusal message consumer is gone");
@@ -503,10 +461,65 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
             if let Err(error) = ctx.waker.wake() {
                 tracing::debug!(target: "thegn::plugin", %error, "refusal message waker pulse failed");
             }
-            None
+            return None;
         }
     };
-    let admitted = writer.is_some();
+    let (session, generation) = match try_spawn_respawn_session(
+        &ctx.supervisor,
+        &plugin,
+        &launch,
+        &ctx.tx,
+        &ctx.waker,
+    ) {
+        Ok(session) => session,
+        Err(RespawnAdmissionError::Pending(deadline)) => {
+            tracing::debug!(target: "thegn::plugin", plugin = %id, "previous session still closing; deferring respawn");
+            return Some((
+                (Instant::now() + RESPAWN_RELEASE_RECHECK).min(deadline),
+                plugin,
+            ));
+        }
+        Err(RespawnAdmissionError::Plugin(error)) => {
+            tracing::warn!(target: "thegn::plugin", plugin = %id, error = %error, "respawn failed");
+            let session_gen = None;
+            if let Err(error) = ctx.tx.send(PluginMsg::Respawned {
+                plugin: id.clone(),
+                session: session_gen,
+                writer: None,
+            }) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, %error, "plugin loop is gone before respawn publish");
+            }
+            if let Err(error) = ctx.waker.wake() {
+                tracing::debug!(target: "thegn::plugin", %error, "respawn message waker pulse failed");
+            }
+            return None;
+        }
+    };
+    let writer = session.writer();
+    let replaced = match admit_session(
+        &ctx.sessions,
+        &ctx.stop.flag,
+        id.clone(),
+        generation,
+        session,
+    ) {
+        Ok(replaced) => replaced,
+        Err(session) => {
+            session.kill();
+            return None;
+        }
+    };
+    if let Some(replaced) = replaced {
+        replaced.session.kill();
+    }
+    if lock(&ctx.disabled).contains(&id) {
+        if let Some(session) = remove_session(&ctx.sessions, &id, generation) {
+            session.kill();
+        }
+        return None;
+    }
+    let session_gen = Some(generation);
+    let admitted = true;
     if let Err(error) = ctx.tx.send(PluginMsg::Respawned {
         plugin: id.clone(),
         session: session_gen,
@@ -519,12 +532,13 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
         {
             session.kill();
         }
-        return;
+        return None;
     }
     // best-effort: the loop may be shutting down.
     if let Err(error) = ctx.waker.wake() {
         tracing::debug!(target: "thegn::plugin", %error, "respawn message waker pulse failed");
     }
+    None
 }
 
 fn fire_if_enabled(disabled: &Disabled, id: &str, fire: impl FnOnce()) {
@@ -848,6 +862,7 @@ impl PluginsHost {
         let timers = self.respawns.clone();
         let stop = self.stop.clone();
         let disabled = self.disabled.clone();
+        let reinsert_disabled = disabled.clone();
         let ctx = RespawnCtx {
             stop: self.stop.clone(),
             sessions: self.sessions.clone(),
@@ -859,13 +874,18 @@ impl PluginsHost {
         };
         if let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-plug-resp", move || {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-            run_respawn_worker(&timers, &stop, move |id, plugin| {
-                let mut deferred = None;
-                fire_if_enabled(&disabled, id, || {
-                    deferred = respawn_or_defer(plugin, &ctx);
-                });
-                deferred
-            });
+            run_respawn_worker(
+                &timers,
+                &stop,
+                move |id| !lock(&reinsert_disabled).contains(id),
+                move |id, plugin| {
+                    let mut deferred = None;
+                    fire_if_enabled(&disabled, id, || {
+                        deferred = respawn_or_defer(plugin, &ctx);
+                    });
+                    deferred
+                },
+            );
         }) {
             tracing::warn!(target: "thegn::plugin", error = %error, "respawn worker failed to start");
             self.respawn_worker_failed(&id, &error);
@@ -1005,12 +1025,54 @@ fn spawn_session(
 ) -> Result<(ResidentSession, SessionGen), PluginError> {
     let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let id = plugin.spec.manifest.id.as_str().to_string();
+    supervisor.wait_for_release(&id)?;
+    spawn_session_after_release(supervisor, &id, launch, tx, waker, generation)
+}
+
+enum RespawnAdmissionError {
+    Pending(Instant),
+    Plugin(PluginError),
+}
+
+/// Worker-thread admission never waits for a closing identity. The result is
+/// tied to the registry entry present at this admission check; the subsequent
+/// `ResidentSession::spawn` still arbitrates ownership under the registry lock.
+fn try_spawn_respawn_session(
+    supervisor: &ResidentSupervisor,
+    plugin: &LoadedPlugin,
+    launch: &thegn_svc::plugin::PluginLaunch,
+    tx: &PluginTx,
+    waker: &TerminalWaker,
+) -> Result<(ResidentSession, SessionGen), RespawnAdmissionError> {
+    let id = plugin.spec.manifest.id.as_str().to_string();
+    match supervisor.try_wait_for_release(&id) {
+        Ok(Some(deadline)) => return Err(RespawnAdmissionError::Pending(deadline)),
+        Ok(None) | Err(_) => {}
+    }
+    let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    match spawn_session_after_release(supervisor, &id, launch, tx, waker, generation) {
+        Ok(session) => Ok(session),
+        Err(error) => match supervisor.try_wait_for_release(&id) {
+            Ok(Some(deadline)) => Err(RespawnAdmissionError::Pending(deadline)),
+            Ok(None) | Err(_) => Err(RespawnAdmissionError::Plugin(error)),
+        },
+    }
+}
+
+fn spawn_session_after_release(
+    supervisor: &ResidentSupervisor,
+    id: &str,
+    launch: &thegn_svc::plugin::PluginLaunch,
+    tx: &PluginTx,
+    waker: &TerminalWaker,
+    generation: SessionGen,
+) -> Result<(ResidentSession, SessionGen), PluginError> {
+    let id = id.to_string();
     let tx = tx.clone();
     let waker = waker.clone();
-    supervisor.wait_for_release(&id)?;
     ResidentSession::spawn(
         supervisor,
-        &id.clone(),
+        &id,
         &launch.argv,
         &launch.env,
         launch.cwd.as_deref(),
@@ -2174,7 +2236,7 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
+            run_respawn_worker(&worker_timers, &worker_stop, |_| true, move |id, payload| {
                 fired_tx.send((id.to_string(), payload)).unwrap();
                 None
             });
@@ -2208,7 +2270,7 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
+            run_respawn_worker(&worker_timers, &worker_stop, |_| true, move |id, payload| {
                 fired_tx.send((id.to_string(), payload)).unwrap();
                 None
             });
@@ -2248,7 +2310,7 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
+            run_respawn_worker(&worker_timers, &worker_stop, |_| true, move |id, payload| {
                 fired_tx.send((id.to_string(), payload)).unwrap();
                 None
             });
@@ -2262,6 +2324,53 @@ mod tests {
         timers.close();
         stop.stop();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn respawn_worker_does_not_reinsert_when_disabled_during_deferral() {
+        let timers = Arc::new(RespawnTimers::<u32>::default());
+        {
+            let mut state = lock(&timers.state);
+            state
+                .queue
+                .schedule("plugin".into(), Instant::now(), 1);
+        }
+        let stop = Arc::new(StopSignal::default());
+        let disabled: Disabled = Arc::new(Mutex::new(Default::default()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let (again_tx, again_rx) = std::sync::mpsc::channel();
+        let worker_timers = timers.clone();
+        let worker_stop = stop.clone();
+        let worker_disabled = disabled.clone();
+        let worker = std::thread::spawn(move || {
+            let mut first = true;
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                move |id| !lock(&worker_disabled).contains(id),
+                move |id, payload| {
+                    if first {
+                        first = false;
+                        entered_tx.send(()).unwrap();
+                        continue_rx.recv().unwrap();
+                        Some((Instant::now(), payload))
+                    } else {
+                        again_tx.send(id.to_string()).unwrap();
+                        None
+                    }
+                },
+            );
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        lock(&disabled).insert("plugin".into());
+        continue_tx.send(()).unwrap();
+        assert!(again_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        timers.close();
+        stop.stop();
+        worker.join().unwrap();
+        assert!(lock(&timers.state).queue.is_empty());
     }
 
     #[test]
@@ -2420,7 +2529,10 @@ mod tests {
         let report = runtime.block_on(
             supervisor.shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5)),
         );
-        drop(report);
+        assert!(
+            report.is_settled(),
+            "supervisor teardown left unsettled sessions: {report:?}"
+        );
         wait_for_pidfile_and_exit(&pidfile);
         wait_for_pidfile_and_exit(&slow_pidfile);
     }
@@ -3046,7 +3158,7 @@ mod tests {
             state_anchor: tmp.path().join("state"),
         };
 
-        respawn_now(plugin, &ctx);
+        assert_eq!(respawn_now(plugin, &ctx), None);
 
         assert!(lock(&sessions).is_empty());
         assert!(probe.wait_for_release("hello").is_ok());

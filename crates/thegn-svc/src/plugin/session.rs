@@ -192,6 +192,64 @@ impl ResidentSupervisor {
             }
         })
     }
+    /// Non-blocking admission check for a closing identity. `Some(deadline)`
+    /// means cleanup is still pending and the caller may retry after the
+    /// deadline; errors retain the blocking wait's refusal classifications.
+    pub fn try_wait_for_release(
+        &self,
+        key: &str,
+    ) -> Result<Option<std::time::Instant>, PluginError> {
+        let entry = {
+            let registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if registry.closed {
+                return Err(PluginError::Spawn("resident supervisor closing".into()));
+            }
+            registry
+                .entries
+                .get(key)
+                .map(|entry| (entry.shared.clone(), entry.task.clone()))
+        };
+        let Some((shared, task)) = entry else {
+            return Ok(None);
+        };
+        let Some((_, deadline)) = shared.closing() else {
+            return Err(PluginError::Spawn(
+                "resident identity already running".into(),
+            ));
+        };
+        if deadline <= Instant::now() {
+            return Err(PluginError::Spawn(
+                "old resident cleanup remains outstanding".into(),
+            ));
+        }
+        let Some(outcome) = shared.outcome.borrow().clone() else {
+            return Ok(Some(deadline.into_std()));
+        };
+        if !outcome.settled() {
+            return Err(PluginError::Spawn(
+                "old resident retains unsettled resources".into(),
+            ));
+        }
+        let Ok(mut task) = task.try_lock() else {
+            return Ok(Some(deadline.into_std()));
+        };
+        if let Some(handle) = task.handle.as_mut() {
+            if !handle.is_finished() {
+                return Ok(Some(deadline.into_std()));
+            }
+            if let Some(result) = handle.now_or_never() {
+                task.joined = Some(result.map_err(|error| error.to_string()));
+                task.handle = None;
+            } else {
+                return Ok(Some(deadline.into_std()));
+            }
+        }
+        if matches!(task.joined, Some(Ok(()))) {
+            Ok(None)
+        } else {
+            Err(PluginError::Spawn("old resident owner failed".into()))
+        }
+    }
     /// Non-blocking probe for `wait_for_release`: `Some(deadline)` while the
     /// old closing identity for `key` is still settling inside its close
     /// budget, so a shared restart lane can defer this key and serve others.

@@ -58,6 +58,18 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **AND** another plugin's restart is due on the same restart worker
 - **THEN** the worker defers the first restart on its queue with a short recheck instead of waiting for the release, and the other plugin restarts without waiting behind it
 
+#### Scenario: Admission rechecks a replaced closing identity
+
+- **WHEN** another setup path replaces the supervisor entry for a plugin after its restart was probed
+- **AND** the replacement entry is still closing when the respawn worker admits the launch
+- **THEN** admission returns a retryable pending result for the current entry without waiting on its close budget
+- **AND** the worker keeps servicing other due plugin restarts
+
+#### Scenario: Disable cancels a deferred respawn
+
+- **WHEN** a plugin is disabled after its due respawn has been popped while release cleanup is being checked
+- **THEN** the worker does not reinsert that deferred respawn into the queue
+
 ### Requirement: Verbs apply to the negotiated model
 
 Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.
