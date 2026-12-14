@@ -87,14 +87,23 @@ fn collect_with_layers(
         .into_iter()
         .map(|b| Row {
             // Palette-only actions have no chord but are still bindable — list
-            // them so users can see the id they'd put in `[keybinds]`.
-            chord: b.chords.first().cloned().unwrap_or_else(|| "—".to_string()),
+            // them so users can see the id they'd put in `[keybinds]`. Keep
+            // every default chord on multi-chord host specs visible as well.
+            chord: display_chords(&b.chords),
             id: b.id,
             label: b.label,
             zone: b.zone,
             source: b.source.as_str(),
         })
         .collect()
+}
+
+fn display_chords(chords: &[String]) -> String {
+    if chords.is_empty() {
+        "—".to_string()
+    } else {
+        chords.join(" / ")
+    }
 }
 
 fn list(
@@ -309,6 +318,14 @@ mod tests {
             .find(|r| r.id == "toggle-sidebar")
             .expect("toggle-sidebar listed");
         assert_eq!(row.chord, "Ctrl-Alt-d");
+    }
+
+    #[test]
+    fn list_rows_display_every_chord() {
+        assert_eq!(
+            display_chords(&["Ctrl-Left".to_string(), "Ctrl-h".to_string()]),
+            "Ctrl-Left / Ctrl-h"
+        );
     }
 
     #[test]

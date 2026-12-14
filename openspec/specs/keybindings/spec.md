@@ -47,6 +47,12 @@ Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` �
 - **THEN** the hint strip, cheatsheet, `thegn keys list` and `thegn keys validate` show that chord and report the conflicts it creates, applying the layers in the same order as the host keymap
 - **AND** `leader` and `space` are one key in both, so `Ctrl leader` collides with `Ctrl Space`
 
+#### Scenario: Host-only actions show every default chord
+
+- **WHEN** a host-only action declares multiple default chords and has no configured override
+- **THEN** `thegn keys list` and the generated keybindings help page show every default chord
+- **AND** a configured override replaces the defaults with its effective chord
+
 #### Scenario: IDE presets map file keys to palette modes
 
 - **WHEN** the `vscode` keymap preset is active
