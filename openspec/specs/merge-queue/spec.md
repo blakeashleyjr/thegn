@@ -452,7 +452,8 @@ the next drain.
 - **WHEN** a drain sweeps ingest refs and live queued rows precede an orphan in
   the ref listing
 - **THEN** live refs remain and the sweep continues until it deletes up to 64
-  orphaned refs or reaches its bounded scan limit
+  orphaned refs or scans 16,384 refs; the scan pages past a full page of kept
+  refs so a later orphan can still be reached
 
 ### Requirement: The drain is anchored to the target repo's host
 

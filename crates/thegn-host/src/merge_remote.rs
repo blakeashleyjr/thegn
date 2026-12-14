@@ -21,7 +21,6 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
-use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -426,7 +425,8 @@ pub(crate) struct SweepReport {
 }
 
 pub(crate) const ORPHAN_SWEEP_LIMIT: usize = 64;
-const ORPHAN_SWEEP_SCAN_LIMIT: usize = 4096;
+const ORPHAN_SWEEP_SCAN_LIMIT: usize = 16_384;
+const ORPHAN_SWEEP_PAGE_SIZE: usize = 256;
 
 pub(crate) fn sweep_orphan_ingest_refs(
     target: &GitLoc,
@@ -436,28 +436,48 @@ pub(crate) fn sweep_orphan_ingest_refs(
         anyhow::bail!("cannot sweep merge-queue ingest refs in a remote target store");
     }
 
-    let outcome = target.git_run(
-        &[
-            "for-each-ref",
-            &format!("--count={}", ORPHAN_SWEEP_SCAN_LIMIT + 1),
-            "--format=%(refname)",
-            "refs/thegn/mq/",
-        ],
-        &thegn_core::git_run::GitPolicy::read(crate::integrate::DRIVER_SUBPROCESS_TIMEOUT),
-        &AtomicBool::new(false),
-    );
-    let refs = match outcome {
-        thegn_core::git_run::GitOutcome::Ok(stdout) => parse_ref_listing(&stdout)?,
-        thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
-        other => anyhow::bail!("git for-each-ref failed: {other}"),
-    };
+    let mut refs = Vec::new();
+    let mut cursor: Option<String> = None;
+    while refs.len() <= ORPHAN_SWEEP_SCAN_LIMIT {
+        let count = ORPHAN_SWEEP_PAGE_SIZE.min(ORPHAN_SWEEP_SCAN_LIMIT + 1 - refs.len());
+        let count_arg = format!("--count={count}");
+        let cursor_arg = cursor.as_ref().map(|name| format!("--start-after={name}"));
+        let mut args = vec!["for-each-ref", count_arg.as_str(), "--format=%(refname)"];
+        if let Some(cursor_arg) = cursor_arg.as_deref() {
+            args.push(cursor_arg);
+        }
+        args.push("refs/thegn/mq/");
+        let outcome = target.git_run(
+            &args,
+            &thegn_core::git_run::GitPolicy::read(crate::integrate::DRIVER_SUBPROCESS_TIMEOUT),
+            &AtomicBool::new(false),
+        );
+        let page = match outcome {
+            thegn_core::git_run::GitOutcome::Ok(stdout) => parse_ref_listing(&stdout)?,
+            thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
+            other => anyhow::bail!("git for-each-ref failed: {other}"),
+        };
+        if page.is_empty() {
+            break;
+        }
+        if let Some(last_ref) = page.last() {
+            cursor = Some(last_ref.clone());
+        }
+        let page_len = page.len();
+        refs.extend(page);
+        if page_len < count {
+            break;
+        }
+    }
+    let limit_reached = refs.len() > ORPHAN_SWEEP_SCAN_LIMIT;
+    refs.truncate(ORPHAN_SWEEP_SCAN_LIMIT);
 
     let live_keys: HashSet<String> = live_rows()?
         .iter()
         .map(|(loc, branch)| row_key(loc, branch))
         .collect();
     let mut report = SweepReport {
-        limit_reached: refs.len() > ORPHAN_SWEEP_SCAN_LIMIT,
+        limit_reached,
         ..SweepReport::default()
     };
     for (index, name) in refs.iter().take(ORPHAN_SWEEP_SCAN_LIMIT).enumerate() {
@@ -1013,32 +1033,39 @@ fn stream_bundle(
     Ok(bytes)
 }
 
-fn bounded_stderr_text(mut tail: String, diagnostic: Option<String>, max_bytes: usize) -> String {
-    let Some(diagnostic) = diagnostic else {
-        let mut end = max_bytes.min(tail.len());
-        while !tail.is_char_boundary(end) {
-            end -= 1;
-        }
-        tail.truncate(end);
-        return tail;
+fn bounded_stderr_text(tail: String, diagnostic: Option<String>, max_bytes: usize) -> String {
+    const TRUNCATION_MARKER: &str = "[... stderr truncated ...]";
+    let (marker, tail) = match tail.strip_prefix(TRUNCATION_MARKER) {
+        Some(tail) => (TRUNCATION_MARKER, tail),
+        None => ("", tail.as_str()),
     };
-    if diagnostic.len() >= max_bytes {
-        let mut start = diagnostic.len().saturating_sub(max_bytes);
-        while !diagnostic.is_char_boundary(start) {
-            start += 1;
-        }
-        return diagnostic[start..].to_string();
+    let diagnostic = diagnostic.unwrap_or_default();
+    let (diagnostic_prefix, diagnostic_detail) = match diagnostic.find(": ") {
+        Some(index) => (&diagnostic[..index + 2], &diagnostic[index + 2..]),
+        None => (diagnostic.as_str(), ""),
+    };
+    let fixed_bytes = marker.len().saturating_add(diagnostic_prefix.len());
+    let detail_budget = max_bytes.saturating_sub(fixed_bytes).min(diagnostic_detail.len());
+    let diagnostic_detail = suffix_within_bytes(diagnostic_detail, detail_budget);
+    let tail_budget = max_bytes
+        .saturating_sub(fixed_bytes)
+        .saturating_sub(diagnostic_detail.len());
+    let tail = suffix_within_bytes(tail, tail_budget);
+
+    let mut output = String::new();
+    output.push_str(marker);
+    output.push_str(diagnostic_prefix);
+    output.push_str(tail);
+    output.push_str(diagnostic_detail);
+    output
+}
+
+fn suffix_within_bytes(text: &str, max_bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
     }
-    let tail_budget = max_bytes - diagnostic.len();
-    if tail.len() > tail_budget {
-        let mut start = tail.len() - tail_budget;
-        while !tail.is_char_boundary(start) {
-            start += 1;
-        }
-        tail = tail[start..].to_string();
-    }
-    tail.push_str(&diagnostic);
-    tail
+    &text[start..]
 }
 
 /// Materialize the bundle on the target host and fetch its branch ref into the
@@ -1215,6 +1242,7 @@ fn run_fetch_cancellable(mut cmd: Command, deadline: Duration) -> thegn_core::gi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::path::PathBuf;
     use thegn_core::remote::{GitLoc, SshTarget};
 
@@ -1302,6 +1330,24 @@ mod tests {
             .map(|o| o.status.success())
             .unwrap_or(false);
         assert!(ok, "git {} failed in {}", args.join(" "), dir.display());
+    }
+
+    #[expect(clippy::disallowed_methods)] // test-only batched ref plumbing
+    fn git_update_refs(dir: &std::path::Path, refs: &[String], oid: &str) {
+        let mut child = thegn_core::util::git_cmd(dir)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for name in refs {
+            writeln!(stdin, "update {name} {oid}").unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git update-ref failed: {output:?}");
     }
 
     struct Stores {
@@ -1707,12 +1753,33 @@ mod tests {
     fn bundle_stream_keeps_trailing_stderr_read_diagnostic() {
         let diagnostic = format!("; stderr read failed: {}", "read-error-".repeat(8));
         let bounded = bounded_stderr_text(
-            "producer-tail-data".to_string(),
+            "producer-tail-data".repeat(8),
             Some(diagnostic.clone()),
             120,
         );
 
-        assert!(bounded.len() <= 32);
+        assert!(bounded.len() <= 120);
+        assert!(bounded.ends_with(&diagnostic));
+    }
+
+    #[test]
+    fn bundle_stream_bounds_oversized_stderr_error_after_its_label() {
+        let diagnostic = format!("; stderr read failed: {}", "é".repeat(100));
+        let bounded = bounded_stderr_text("producer-tail".to_string(), Some(diagnostic), 120);
+
+        assert!(bounded.len() <= 120);
+        assert!(bounded.starts_with("; stderr read failed: "));
+        assert!(bounded.ends_with(&"é".repeat(49)));
+    }
+
+    #[test]
+    fn bundle_stream_preserves_stderr_truncation_marker_when_bounding_tail() {
+        let tail = format!("[... stderr truncated ...]{}", "producer-".repeat(32));
+        let diagnostic = "; stderr read failed: tail-read-error".to_string();
+        let bounded = bounded_stderr_text(tail, Some(diagnostic.clone()), 120);
+
+        assert!(bounded.len() <= 120);
+        assert!(bounded.starts_with("[... stderr truncated ...]"));
         assert!(bounded.ends_with(&diagnostic));
     }
 
@@ -2355,13 +2422,9 @@ mod tests {
     fn sweep_counts_only_deleted_refs_toward_its_limit() {
         let fixture = stores("source");
         let target = GitLoc::Local(fixture.target.clone());
-        let live_loc = GitLoc::Local(fixture.source.clone());
+        let live_loc = remote("build-host-1");
         let live_key = row_key(&live_loc, "feat");
-        let orphan_loc = (0..10_000)
-            .map(|index| GitLoc::Local(PathBuf::from(format!("/gone-{index}"))))
-            .find(|loc| row_key(loc, "gone") > live_key)
-            .expect("fixture should provide a lexically later orphan key");
-        let orphan_key = row_key(&orphan_loc, "gone");
+        let orphan_key = "f".repeat(16);
         let target_oid =
             thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
         for generation in 0..ORPHAN_SWEEP_LIMIT {
@@ -2383,12 +2446,58 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_tip_error_keeps_cleanup_failure_context() {
-        let error = mismatched_tip_error(Err(io::Error::other("injected cleanup failure")));
+    fn sweep_advances_past_a_page_of_live_refs_to_find_later_orphans() {
+        let fixture = stores("source");
+        let target = GitLoc::Local(fixture.target.clone());
+        let live_loc = remote("build-host-1");
+        let live_key = row_key(&live_loc, "feat");
+        let orphan_key = "f".repeat(16);
+        assert!(live_key < orphan_key);
+        let target_oid =
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        let live_refs: Vec<String> = (0..4096)
+            .map(|generation| format!("refs/thegn/mq/{live_key}/{generation:016x}"))
+            .collect();
+        git_update_refs(&fixture.target, &live_refs, &target_oid);
+        let orphan_ref = format!("refs/thegn/mq/{orphan_key}/0000000000000000");
+        git(&fixture.target, &["update-ref", &orphan_ref, &target_oid]);
+
+        let report = sweep_orphan_ingest_refs(&target, || {
+            Ok(vec![(live_loc, "feat".to_string())])
+        })
+        .unwrap();
+
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.failed, 0);
+        assert!(!report.limit_reached);
+        assert_eq!(list_refs(&fixture.target), live_refs);
+    }
+
+    #[test]
+    fn fetch_from_custody_keeps_tip_mismatch_when_cleanup_fails() {
+        let fixture = stores("source");
+        let custody_root = tempfile::tempdir().unwrap();
+        let (custody, target_ref) = custody_for_fixture(&fixture, custody_root.path());
+        let extra = custody
+            .path()
+            .parent()
+            .expect("bundle path has its private parent")
+            .join("extra");
+        std::fs::write(extra, b"prevent nonrecursive parent cleanup").unwrap();
+
+        let error = fetch_from_custody(
+            &GitLoc::Local(fixture.target.clone()),
+            "feat",
+            custody,
+            &target_ref,
+            "0000000000000000000000000000000000000000",
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
         let message = format!("{error:#}");
 
         assert!(message.contains("bundled tip differs from the branch-host tip; retry"));
-        assert!(message.contains("bundle custody cleanup failed: injected cleanup failure"));
+        assert!(message.contains("bundle custody cleanup failed"));
     }
 
     #[test]
