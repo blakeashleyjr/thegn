@@ -325,6 +325,17 @@ pub fn mount_plan(
     state_dir: &Path,
     chdir: &Path,
 ) -> Result<LeadMountPlan, String> {
+    mount_plan_with_plugin_dir(host, needs, own, state_dir, chdir, None)
+}
+
+fn mount_plan_with_plugin_dir(
+    host: &SandboxHost,
+    needs: &SandboxNeeds,
+    own: &[PathBuf],
+    state_dir: &Path,
+    chdir: &Path,
+    plugin_dir: Option<&Path>,
+) -> Result<LeadMountPlan, String> {
     let home = match existing(&host.home) {
         Some(home) if home.parent().is_some() => home,
         _ => {
@@ -340,18 +351,34 @@ pub fn mount_plan(
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
     tmpfs_roots.extend(control.iter().chain(&private).cloned());
 
+    // Directory plugins are stored below the otherwise-private config dir.
+    // Only that discovered directory and its descendants may overlap it.
+    let config_dir = existing(&thegn_core::util::thegn_config_dir());
+    let plugin_root = config_dir
+        .as_ref()
+        .and_then(|config| existing(&config.join("plugins")));
+    let plugin_dir = plugin_dir
+        .and_then(existing)
+        .filter(|dir| plugin_root.as_ref().is_some_and(|root| dir.starts_with(root)));
+
     let mut readable: Vec<PathBuf> = Vec::new();
     for given in own {
         let Some(path) = existing(given) else {
             return Err(format!("plugin path {} does not exist", given.display()));
         };
-        let hidden = control.iter().find(|c| path.starts_with(c)).or_else(|| {
-            control
-                .iter()
-                .chain(&private)
-                .chain(std::iter::once(&home))
-                .find(|c| c.starts_with(&path))
-        });
+        let hidden = control
+            .iter()
+            .find(|c| overlaps(&path, c))
+            .or_else(|| {
+                private.iter().find(|c| {
+                    overlaps(&path, c)
+                        && !(Some(*c) == config_dir.as_ref()
+                            && plugin_dir
+                                .as_ref()
+                                .is_some_and(|dir| path.starts_with(dir)))
+                })
+            })
+            .or_else(|| home.starts_with(&path).then_some(&home));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "plugin path {} would expose {}, which the plugin sandbox hides",
@@ -699,7 +726,15 @@ pub fn resolve_launch_in(
         .clone()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
-    let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    let plan = mount_plan_with_plugin_dir(
+        host,
+        &needs,
+        &own_paths(plugin),
+        &state_dir,
+        &chdir,
+        plugin.dir.as_deref(),
+    )
+    .map_err(refuse)?;
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
             wrap_argv(launcher, &plan, &plugin.spec.command).map_err(refuse)?,

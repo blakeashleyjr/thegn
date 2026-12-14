@@ -422,6 +422,24 @@ fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
 }
 
 #[test]
+fn plan_refuses_own_paths_inside_private_dirs() {
+    let fx = fixture();
+    let private_subdir = fx.home.join(".local/state/thegn/plugin");
+    std::fs::create_dir_all(&private_subdir).unwrap();
+
+    let why = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&private_subdir),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
+
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[test]
 fn sandboxed_plugin_without_fs_cannot_read_a_file_in_home() {
     let Some(backend) = live_backend() else {
         return;

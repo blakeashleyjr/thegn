@@ -185,6 +185,12 @@ back to an unsandboxed process. Invalid plugin specifications SHALL retain
 their validation diagnostics. A `trusted_native` value from a plugin directory
 manifest SHALL NOT grant trust.
 
+Every own path (the effective cwd, plugin directory and resolved program)
+SHALL be refused when it overlaps a hidden control or private directory. The
+only private-directory exception is a discovered directory plugin and paths
+inside its canonical directory below `<config>/plugins/<id>`; that exception
+does not apply to home, control directories or other private directories.
+
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
@@ -192,6 +198,19 @@ manifest SHALL NOT grant trust.
 - **THEN** admission accepts it and it launches under bwrap or sandbox-exec
 - **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
   a host binary the sandbox hides
+
+#### Scenario: A plugin own path cannot re-expose a private directory
+
+- **WHEN** a plugin cwd or program path is inside or contains a hidden private
+  directory
+- **THEN** the plugin launch is refused before the path is bound read-only
+
+#### Scenario: A directory plugin re-exposes only its own config subtree
+
+- **WHEN** a discovered directory plugin's own path is inside its canonical
+  `<config>/plugins/<id>` directory
+- **THEN** the path may be bound read-only
+- **AND** another private directory remains hidden
 
 #### Scenario: A missing backend refuses with the escape hatch
 
