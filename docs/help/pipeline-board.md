@@ -247,9 +247,31 @@ a reason.
 A pipeline row's handoff that contains a well-known credential format (a private
 key block, a URL with a password, a JWT, an AWS access key id or a provider
 token) is also refused; the reason names the kind and never echoes the value.
-The check does not prove a handoff is free of secrets.
+This is a bounded deny-list scan, not a redaction service or proof that a
+handoff is free of secrets. Workers must omit credentials and personal data;
+replace any necessary example with a clearly synthetic value or `[REDACTED]`.
+If the verifier recognizes a credential format, it refuses completion, but
+verification happens after the artifact is already committed. The verifier
+does not prevent `dispatch commit` from publishing the value. Remove or redact
+sensitive data before committing; if a credential was committed, treat it as
+exposed and follow the repository's credential-rotation and history-remediation
+process. Never use `--force` to mark a handoff containing known sensitive data
+as verified.
 Symlinked handoff files are not followed, and a handoff path reached through a
 symlinked or `..` parent directory is refused too.
+
+Handoffs are ordinary tracked files under `.thegn/pipeline`. The current tree
+retains them until a user removes them; there is no automatic compaction or
+external audit export. Removing a handoff from the current tree does not erase
+committed copies from Git history. Treat every committed handoff as durable
+repository data and follow the repository's normal history-retention policy.
+
+Stage prompts include a generated `thegn.pipeline-handoff/v1` YAML envelope
+with issue, stage, row, verdict, summary, changed-scope, validation, and
+provenance fields. The completion gate currently checks bounded text and
+credential patterns but does not validate those envelope fields or bind an
+envelope to the worker run generation. Review the committed handoff and report
+before advancing a stage.
 
 `thegn dispatch verify` reads the worktree's HEAD before and after it collects
 its facts and re-reads the handoff at the end. If HEAD or the handoff changed
@@ -267,7 +289,10 @@ files and fails the first attempt, the verb re-stages and retries exactly once;
 a second failure shows the hook output and exits non-zero. It never skips hooks.
 It refuses a row with no worktree, a missing worktree, or a worker that is still
 `spawning` or `running`. With nothing to commit it prints `nothing to commit` and
-exits 0. `--json` prints `{committed, sha, retried}`.
+exits 0. `--json` prints `{committed, sha, retried}`. This command publishes
+before the artifact verifier runs and does not scan or redact handoff contents.
+Review and redact sensitive content before invoking it; a refusal by the later
+completion gate cannot remove a credential from the new commit.
 
 A parent row must belong to the same issue as its child. Issue ids are compared
 case-insensitively and a missing provider prefix matches any provider, so
