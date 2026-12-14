@@ -15,6 +15,11 @@ an optional leaf crate and SHALL be omitted from static remote bridge builds.
   close the device on stop and replace partials with the complete-recording final
 - **AND** paste normalized final text through existing pane input without submission
 
+#### Scenario: Removed annotations preserve word boundaries
+
+- **WHEN** final transcript cleanup removes an annotation between word characters
+- **THEN** preserve a single separating space between the surrounding words
+
 #### Scenario: Cancel, stale results, focus and pane lifecycle
 
 - **WHEN** a session is cancelled, config changes, the pane closes during capture, or UI exits

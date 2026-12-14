@@ -96,7 +96,9 @@ fn poll(
 
     // Rule 2: whatever is cached goes to the UI before any network work is
     // considered, so a cold launch paints from disk.
-    let cached = db.as_ref().and_then(|db| read_cache(db, &key));
+    let cached = db
+        .as_ref()
+        .and_then(|db| read_cache_for_config(db, &cfg, &key, units));
     if let Some(snap) = &cached {
         deliver(tx, waker, snap.clone(), &key, generation.as_ref());
     }
@@ -207,6 +209,35 @@ fn read_cache(db: &Db, key: &str) -> Option<WeatherSnapshot> {
         }
     };
     serde_json::from_str(&json).ok()
+}
+
+/// Read the canonical cache row, then the pre-normalization row if it exists.
+/// The legacy order keeps whitespace that a dropped control character shielded
+/// from `trim`, preserving snapshots written before the cache key fix.
+fn read_cache_for_config(
+    db: &Db,
+    cfg: &WeatherConfig,
+    key: &str,
+    units: thegn_core::weather::Units,
+) -> Option<WeatherSnapshot> {
+    read_cache(db, key).or_else(|| {
+        let location: String = cfg
+            .location
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let legacy_key = format!(
+            "{}|{}|{}",
+            cfg.provider.as_str(),
+            location,
+            units.as_str()
+        );
+        (legacy_key != key)
+            .then(|| read_cache(db, &legacy_key))
+            .flatten()
+    })
 }
 
 /// Persist a fresh reading. Best-effort in both directions: the provider is the
