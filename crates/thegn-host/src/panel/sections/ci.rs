@@ -345,7 +345,10 @@ mod tests {
             },
         ];
 
-        let text = format!("{:?}", summary_line("CI ", &model.panel, 0));
+        let Line::Split { l, .. } = summary_line("CI ", &model.panel, 0) else {
+            panic!("CI summary should split state counts from the age");
+        };
+        let text: String = l.iter().map(|segment| segment.text.as_str()).collect();
 
         assert!(
             text.contains("2⊘"),

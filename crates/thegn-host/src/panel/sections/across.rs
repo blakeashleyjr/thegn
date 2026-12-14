@@ -49,16 +49,32 @@ fn group_label(agg: &Aggregation, label: &str, occurrence: usize) -> String {
         return label.to_string();
     }
 
-    let worktree = worktrees.get(occurrence).copied().unwrap_or_default();
-    let path = std::path::Path::new(worktree);
-    let name = path.file_name().and_then(|name| name.to_str());
-    let hint = if name == Some(label) {
-        path.parent()
-            .and_then(std::path::Path::file_name)
-            .and_then(|name| name.to_str())
-            .unwrap_or(worktree)
+    let hints: Vec<String> = worktrees
+        .iter()
+        .map(|worktree| {
+            let path = std::path::Path::new(worktree);
+            let name = path.file_name().and_then(|name| name.to_str());
+            if name == Some(label) {
+                path.parent()
+                    .and_then(std::path::Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(worktree)
+                    .to_string()
+            } else {
+                name.unwrap_or(worktree).to_string()
+            }
+        })
+        .collect();
+    let hint = hints.get(occurrence).map_or_else(String::new, Clone::clone);
+    let hint_collides = hints.iter().filter(|candidate| **candidate == hint).count() > 1;
+    let hint = if hint_collides {
+        worktrees
+            .get(occurrence)
+            .map_or_else(String::new, |worktree| {
+                std::path::Path::new(worktree).display().to_string()
+            })
     } else {
-        name.unwrap_or(worktree)
+        hint
     };
     format!("{label} · {hint}")
 }
@@ -280,6 +296,8 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome::FrameModel;
+    use crate::panel::PanelUi;
     use thegn_core::aggregate::Excerpt;
 
     fn ex(label: &str, kind: ExcerptKind, file: &str, text: &str) -> Excerpt {
@@ -355,14 +373,43 @@ mod tests {
     #[test]
     fn disambiguates_group_headers_when_worktree_labels_collide() {
         let mut first = ex("main", ExcerptKind::CiFailure, "", "build");
-        first.worktree = "/repos/project-a/main".into();
+        first.worktree = "/team-a/service".into();
         let mut second = ex("main", ExcerptKind::CiFailure, "", "test");
-        second.worktree = "/repos/project-b/main".into();
+        second.worktree = "/team-b/service".into();
         let agg = Aggregation::from_excerpts(vec![first, second]);
 
         let rows = build_rows(&agg, false);
 
-        assert_eq!(row_text(&rows[1]), "main · project-a ·1");
-        assert_eq!(row_text(&rows[3]), "main · project-b ·1");
+        let compact_headers: Vec<String> = rows
+            .iter()
+            .map(row_text)
+            .filter(|text| text.starts_with("main ·"))
+            .collect();
+        assert_eq!(
+            compact_headers,
+            vec!["main · /team-a/service ·1", "main · /team-b/service ·1"]
+        );
+
+        let mut model = FrameModel::default();
+        model.panel.across = agg;
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let full_headers: Vec<String> = rows
+            .iter()
+            .map(row_text)
+            .filter(|text| text.starts_with("main ·"))
+            .collect();
+        assert_eq!(
+            full_headers,
+            vec!["main · /team-a/service ·1", "main · /team-b/service ·1"]
+        );
     }
 }
