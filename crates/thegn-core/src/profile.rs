@@ -1112,10 +1112,9 @@ pub mod order {
     /// Atomic replace: the JSON goes to a unique temporary in the same
     /// directory and is renamed over `path`, so a concurrent reader (or a
     /// second process saving at the same time) sees either the old or the new
-    /// complete file, never a truncated one that [`load_from`] would read as
+    /// complete file, never a truncated one that `load_from` would read as
     /// empty and the next save would then overwrite with the fallback order.
     fn save_to(path: &std::path::Path, order: &[String]) -> std::io::Result<()> {
-        use std::io::Write as _;
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1129,24 +1128,42 @@ pub mod order {
         };
         let json =
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{\"order\":[]}".to_string());
-        let tmp = dir.join(format!(
-            ".profiles-order.json.{}.{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut file| {
-                file.write_all(json.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if written.is_err() {
-            std::fs::remove_file(&tmp).ok(); // best-effort: the temp may not exist; the write error is what the caller needs
+        save_atomic(path, json.as_bytes(), || {
+            dir.join(format!(
+                ".profiles-order.json.{}.{}.tmp",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        })
+    }
+
+    fn save_atomic(
+        path: &std::path::Path,
+        bytes: &[u8],
+        mut next_temp: impl FnMut() -> PathBuf,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        loop {
+            let tmp = next_temp();
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let written = file
+                .write_all(bytes)
+                .and_then(|()| std::fs::rename(&tmp, path));
+            if written.is_err() {
+                // This path is ours: create_new succeeded above.
+                std::fs::remove_file(&tmp).ok();
+            }
+            return written;
         }
-        written
     }
 
     /// The persisted profile order from the shared config sidecar (empty when
@@ -1234,6 +1251,28 @@ pub mod order {
             assert!(load_from(&path).is_empty(), "missing file ⇒ empty");
             save_to(&path, &v(&["school", "default", "personal"])).unwrap();
             assert_eq!(load_from(&path), v(&["school", "default", "personal"]));
+            std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+        }
+
+        #[test]
+        fn save_retries_existing_temp_without_removing_it() {
+            let dir = std::env::temp_dir().join(format!(
+                "tg-order-collision-{}-{}",
+                std::process::id(),
+                crate::util::now()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("profiles-order.json");
+            let collided = dir.join(".profiles-order.json.shared.0.tmp");
+            let retry = dir.join(".profiles-order.json.shared.1.tmp");
+            std::fs::write(&collided, b"owned by another writer").unwrap();
+            let mut candidates = [collided.clone(), retry].into_iter();
+            save_atomic(&path, br#"{"order":["work"]}"#, || {
+                candidates.next().expect("two temp names")
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&collided).unwrap(), b"owned by another writer");
+            assert_eq!(load_from(&path), v(&["work"]));
             std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
         }
 
@@ -1440,6 +1479,62 @@ mod tests {
         let bare = |_: &str| None;
         let edits = default_restore_env("default", Some("work"), &root, &bare);
         assert!(edits.contains(&("XDG_STATE_HOME", None)));
+    }
+
+    #[test]
+    fn reroot_default_from_named_pane_applies_restoration_in_fresh_process() {
+        const CHILD: &str = "THEGN_PROFILE_REROOT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            reroot(Some("default")).unwrap();
+            let base = PathBuf::from(std::env::var_os("THEGN_PROFILE_REROOT_TEST_BASE").unwrap());
+            assert_eq!(active().root, base);
+            assert_eq!(default_state_home(), PathBuf::from("/test/default-state"));
+            assert_eq!(std::env::var_os("THEGN_DIR"), Some(base.into_os_string()));
+            assert_eq!(
+                std::env::var_os("XDG_STATE_HOME"),
+                Some(PathBuf::from("/test/default-state").into_os_string())
+            );
+            assert_eq!(std::env::var_os("THEGN_PROFILE"), None);
+            assert_eq!(std::env::var_os(DEFAULT_STATE_HOME_ENV), None);
+            for var in [
+                "GIT_CONFIG_GLOBAL",
+                "GH_CONFIG_DIR",
+                "GNUPGHOME",
+                "GIT_SSH_COMMAND",
+            ] {
+                assert_eq!(std::env::var_os(var), None, "{var} remains pinned");
+            }
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "thegn-reroot-default-{}-{}",
+            std::process::id(),
+            util::now()
+        ));
+        let root = profile_root(&base, "work").unwrap();
+        let key = root.join("ssh/id");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(executable);
+        child
+            .arg("--exact")
+            .arg("profile::tests::reroot_default_from_named_pane_applies_restoration_in_fresh_process")
+            .arg("--nocapture")
+            .env_clear()
+            .env(CHILD, "1")
+            .env("THEGN_PROFILE_REROOT_TEST_BASE", &base)
+            .env("THEGN_DIR", &root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("THEGN_DEFAULT_STATE_HOME", "/test/default-state")
+            .env("THEGN_PROFILE", "work");
+        for (var, value) in credential_env(&root, Some(&key)) {
+            if let Some(value) = value {
+                child.env(var, value);
+            }
+        }
+        let status = child.status().unwrap();
+        assert!(status.success(), "fresh-process reroot assertion failed");
+        let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
     #[test]
