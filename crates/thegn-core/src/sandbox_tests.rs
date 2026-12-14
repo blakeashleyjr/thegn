@@ -165,7 +165,10 @@ fn executed_prune_reports_only_resources_whose_removal_succeeded() {
         |backend, sub| {
             assert_eq!(backend, Backend::Docker);
             let target = sub.last().unwrap().clone();
-            let ok = !matches!(target.as_str(), "thegn-stuck" | "bbb" | "thegn-tmp-b");
+            let ok = !matches!(
+                target.as_str(),
+                "thegn-stuck" | "localhost/thegn/base:two" | "thegn-tmp-b"
+            );
             attempted.borrow_mut().push(target);
             ok
         },
@@ -176,8 +179,8 @@ fn executed_prune_reports_only_resources_whose_removal_succeeded() {
         vec![
             "thegn-gone",
             "thegn-stuck",
-            "aaa",
-            "bbb",
+            "localhost/thegn/base:one",
+            "localhost/thegn/base:two",
             "thegn-tmp-a",
             "thegn-tmp-b"
         ]
