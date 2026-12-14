@@ -585,11 +585,11 @@ fn refresh_repo_inner(
     let yield_to_daemon = site == RefreshSite::Ui
         && report.is_none()
         && crate::producer_yield::daemon_owns(thegn_core::producer_lease::ProducerKind::Tracker);
-    let plugin_accounts: std::collections::HashSet<String> =
-        crate::plugin_providers::issue_backends()
-            .into_iter()
-            .map(|(account, _)| account)
-            .collect();
+    let cfg = app_cfg.repo_issues(Some(&repo_root));
+    // Only plugins this repo's account scope admits count as live providers;
+    // an excluded one must not block the daemon yield or the fresh-cache
+    // early return (THE-3496).
+    let plugin_accounts = crate::plugin_providers::scoped_issue_accounts(&cfg);
     if site == RefreshSite::Ui {
         // The daemon refreshes each repo's main checkout, so it only keeps
         // THIS cache key warm when the UI is on that checkout; a linked
@@ -604,7 +604,6 @@ fn refresh_repo_inner(
             return RefreshSummary::YIELDED;
         }
     }
-    let cfg = app_cfg.repo_issues(Some(&repo_root));
     let accounts = cfg.active_accounts();
     if accounts.is_empty() && plugin_accounts.is_empty() {
         if let Some(report) = report {

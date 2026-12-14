@@ -1495,17 +1495,19 @@ mod desktop_child_tests {
 pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => return,
+        let listen = |kind| {
+            signal(kind).map(|mut s| -> super::ShutdownEvent {
+                Box::pin(async move {
+                    s.recv().await;
+                })
+            })
         };
-        let mut hup = match signal(SignalKind::hangup()) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
+        let events = vec![
+            ("SIGTERM", listen(SignalKind::terminate())),
+            ("SIGHUP", listen(SignalKind::hangup())),
+        ];
+        if !super::first_shutdown_event(events).await {
+            return;
         }
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path

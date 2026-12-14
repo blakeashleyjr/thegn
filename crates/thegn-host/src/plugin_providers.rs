@@ -166,6 +166,22 @@ pub(crate) fn issue_backends() -> Vec<(String, Box<dyn IssueBackend>)> {
         .collect()
 }
 
+/// The account labels of the live plugin issue providers that `cfg`'s
+/// account scope admits: the plugins a router built for that repo (see
+/// [`daemon_issue_router`]) would enroll. An out-of-scope plugin never
+/// counts as a live provider for the repo.
+pub(crate) fn scoped_issue_accounts(
+    cfg: &thegn_core::config::IssuesConfig,
+) -> std::collections::HashSet<String> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.iter()
+        .filter(|(plugin, account, _, _)| {
+            plugin_allowed_by_scope(cfg, plugin, account, &format!("plugin-{plugin}"))
+        })
+        .map(|(_, account, _, _)| account.clone())
+        .collect()
+}
+
 fn issue_backends_with_ids() -> Vec<(String, String, Box<dyn IssueBackend>)> {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.iter()
@@ -334,6 +350,17 @@ mod tests {
             daemon_issue_router(&excluded_scope)
                 .provider_ids()
                 .is_empty()
+        );
+        // THE-3496: the hydrate tracker's live-plugin check is scoped the
+        // same way, so an excluded plugin cannot block the daemon yield.
+        assert_eq!(
+            scoped_issue_accounts(&allowed_scope),
+            ["Team tracker".to_string()].into()
+        );
+        assert!(scoped_issue_accounts(&excluded_scope).is_empty());
+        assert_eq!(
+            scoped_issue_accounts(&thegn_core::config::IssuesConfig::default()),
+            ["Team tracker".to_string()].into()
         );
 
         // Replacing the registry generation makes an already-built daemon
