@@ -954,6 +954,7 @@ mod tests {
             alt_screen: false,
             app_cursor: false,
             bracketed_paste: false,
+            modify_other_keys: 0,
             mouse: 0,
             sgr_mouse: false,
             title: String::new(),

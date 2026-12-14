@@ -60,6 +60,9 @@ pub struct ScreenSnapshot {
     pub alt_screen: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    /// Exact xterm modifyOtherKeys level active when this snapshot was taken.
+    #[serde(default)]
+    pub modify_other_keys: u8,
     #[serde(default)]
     pub mouse: u16,
     #[serde(default)]
@@ -178,6 +181,7 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
     if s.bracketed_paste {
         out.extend_from_slice(b"\x1b[?2004h");
     }
+    out.extend_from_slice(format!("\x1b[>4;{}m", s.modify_other_keys.min(3)).as_bytes());
     if s.mouse != 0 {
         out.extend_from_slice(format!("\x1b[?{}h", s.mouse).as_bytes());
     }
@@ -225,6 +229,7 @@ mod tests {
             alt_screen: false,
             app_cursor: false,
             bracketed_paste: false,
+            modify_other_keys: 0,
             mouse: 0,
             sgr_mouse: false,
             title: String::new(),
@@ -268,7 +273,17 @@ mod tests {
     #[test]
     fn empty_grid_is_just_clear_home_and_cursor() {
         let s = blank_snapshot(3, 4);
-        assert_eq!(ansi(&s), "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[?25h\x1b[0m");
+        assert_eq!(
+            ansi(&s),
+            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[1;1H\x1b[?25h\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn modify_other_keys_level_is_restored_exactly() {
+        let mut s = blank_snapshot(1, 1);
+        s.modify_other_keys = 2;
+        assert!(ansi(&s).contains("\x1b[>4;2m"));
     }
 
     #[test]
@@ -282,7 +297,9 @@ mod tests {
         // skipped, row closed with a reset.
         assert_eq!(
             out,
-            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mhi\x1b[0m\x1b[1;3H\x1b[?25h\x1b[0m"
+            // Snapshot mode restoration deliberately emits the level-0
+            // sequence even when the pane has no modifyOtherKeys mode enabled.
+            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mhi\x1b[0m\x1b[>4;0m\x1b[1;3H\x1b[?25h\x1b[0m"
         );
     }
 
@@ -390,7 +407,7 @@ mod tests {
 
         assert_eq!(
             ansi(&s),
-            "\x1b[0m\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
+            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
         );
     }
 

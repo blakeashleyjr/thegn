@@ -317,6 +317,7 @@ mod tests {
             alt_screen: true,
             app_cursor: true,
             bracketed_paste: true,
+            modify_other_keys: 0,
             mouse: 1002,
             sgr_mouse: true,
             title: "test title".into(),

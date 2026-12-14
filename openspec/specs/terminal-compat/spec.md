@@ -129,6 +129,39 @@ explicit user-gesture path.
 - **WHEN** the user invokes a host copy action
 - **THEN** the host MAY send its own bounded OSC 52 clipboard write
 
+### Requirement: Pane snapshots restore modifyOtherKeys state
+
+The daemon SHALL track each pane's exact xterm modifyOtherKeys level on the
+ordered PTY output path and include that level in snapshots at the same output
+sequence point as the screen. Tracking SHALL retain partial control sequences
+across reads, clear on an explicit level reset or RIS, remain pane-local, and
+produce no PTY reply. During a DEC synchronized update, mode state SHALL become
+visible to snapshots only when the emulator applies that update. Interactive
+CLI attach SHALL preserve its own terminal's keyboard mode when replaying a pane
+snapshot; native snapshot consumers SHALL continue receiving the pane level.
+
+#### Scenario: Split modifyOtherKeys setting is snapshotted
+
+- **WHEN** a pane emits a modifyOtherKeys setting split across PTY reads
+- **THEN** the next snapshot SHALL restore its exact level at that snapshot's sequence
+
+#### Scenario: Synchronized output is snapshotted at its applied boundary
+
+- **WHEN** a pane changes modifyOtherKeys inside a DEC synchronized update
+- **THEN** snapshots before the update ends SHALL pair the prior screen with the prior level
+- **AND** snapshots after the update ends SHALL pair the applied screen with the new level
+
+#### Scenario: One pane changes its level
+
+- **WHEN** one pane changes its modifyOtherKeys level
+- **THEN** snapshots for other panes SHALL retain their own levels
+
+#### Scenario: CLI snapshot replay preserves its input decoder mode
+
+- **WHEN** interactive CLI attach replays a pane snapshot
+- **THEN** it SHALL omit the pane's modifyOtherKeys control from its outer terminal
+- **AND** native snapshot consumers SHALL still receive the pane's exact level
+
 ### Requirement: Bounded linear corner APC framing
 
 The corner relay SHALL examine newly received bytes in amortized linear time, retain at most 4 MiB for one APC, and emit completed pieces incrementally.

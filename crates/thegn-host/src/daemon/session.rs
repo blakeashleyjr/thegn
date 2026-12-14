@@ -40,6 +40,7 @@ use thegn_svc::control::{
 use crate::emulator::{AlacrittyEmulator, CellColor, MouseMode, PaneEmulator};
 use crate::pane::PaneEvent;
 use crate::pane_pty::PtyHandle;
+use crate::queries::QueryParser;
 
 use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 
@@ -227,6 +228,9 @@ pub(crate) struct SessionActor {
     live: Arc<Mutex<LiveMeta>>,
     pty: PtyHandle,
     emulator: Box<dyn PaneEmulator>,
+    /// Streaming keyboard mode state belongs to this pane and is folded at the
+    /// same output chunk boundary as the authoritative emulator.
+    mode_parser: QueryParser,
     history: HistoryBuffer,
     history_partial: Vec<u8>,
     history_stripper: AnsiStripper,
@@ -369,6 +373,7 @@ impl SessionActor {
         };
         Self {
             emulator: Box::new(AlacrittyEmulator::new(rows, cols, 10_000)),
+            mode_parser: QueryParser::default(),
             history: HistoryBuffer::new(10_000),
             history_partial: Vec::new(),
             history_stripper: AnsiStripper::default(),
@@ -757,6 +762,7 @@ impl SessionActor {
         // The scanner never consumes or rewrites, so the sequence still reaches
         // the emulator and the scrollback exactly as it arrived.
         self.osc.feed(bytes, &mut self.osc_signals);
+        self.mode_parser.track_modes(bytes);
         if !self.osc_signals.is_empty() {
             // A chunk carrying several signals: the last one is what the agent
             // most recently asked for.
@@ -1037,6 +1043,7 @@ impl SessionActor {
             &self.history,
             history_lines,
             self.seq,
+            self.mode_parser.modify_other_keys_level(),
         );
         EventFrame::PaneSnapshot {
             session: self.meta.id.clone(),
@@ -1640,6 +1647,7 @@ pub(crate) fn snapshot_of(
     history: &HistoryBuffer,
     history_lines: usize,
     seq: u64,
+    modify_other_keys: u8,
 ) -> ScreenSnapshot {
     let (rows, cols) = emu.size();
     let alt_screen = emu.alt_screen();
@@ -1692,6 +1700,7 @@ pub(crate) fn snapshot_of(
         alt_screen,
         app_cursor: emu.application_cursor(),
         bracketed_paste: emu.bracketed_paste(),
+        modify_other_keys,
         mouse,
         sgr_mouse,
         title: emu.title().unwrap_or_default(),
@@ -1934,6 +1943,46 @@ mod tests {
         let live = built.harness.live.lock().unwrap();
         assert!(live.agent);
         assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
+    }
+
+    #[test]
+    fn daemon_snapshots_keep_modify_other_keys_levels_per_pane() {
+        let BuiltActor { actor: mut first, .. } =
+            build_actor_cfg("cat", None, "sh", Config::default());
+        let BuiltActor { actor: mut second, .. } =
+            build_actor_cfg("cat", None, "sh", Config::default());
+
+        first.on_output(b"\x1b[>4;");
+        let (partial_seq, partial) = snapshot_parts(&first.snapshot_frame(false));
+        assert_eq!(partial_seq, 1);
+        assert!(partial.contains("\x1b[>4;0m"));
+
+        first.on_output(b"1m");
+        second.on_output(b"\x1b[>4;2m");
+        let (first_seq, first_snapshot) = snapshot_parts(&first.snapshot_frame(false));
+        let (second_seq, second_snapshot) = snapshot_parts(&second.snapshot_frame(false));
+        assert_eq!(first_seq, 2);
+        assert_eq!(second_seq, 1);
+        assert!(first_snapshot.contains("\x1b[>4;1m"));
+        assert!(second_snapshot.contains("\x1b[>4;2m"));
+    }
+
+    #[test]
+    fn daemon_snapshot_keeps_screen_and_keyboard_mode_at_applied_boundary() {
+        let BuiltActor { actor: mut actor, .. } =
+            build_actor_cfg("cat", None, "sh", Config::default());
+
+        actor.on_output(b"\x1b[?2026hnew\x1b[>4;2m");
+        let (before_seq, before) = snapshot_parts(&actor.snapshot_frame(false));
+        assert_eq!(before_seq, 1);
+        assert!(!before.contains("new"), "synchronized text is not applied yet");
+        assert!(before.contains("\x1b[>4;0m"));
+
+        actor.on_output(b"\x1b[?2026l");
+        let (after_seq, after) = snapshot_parts(&actor.snapshot_frame(false));
+        assert_eq!(after_seq, 2);
+        assert!(after.contains("new"), "text is applied when synchronization ends");
+        assert!(after.contains("\x1b[>4;2m"));
     }
 
     /// `on_resize` clamps a geometry past the shared bound instead of letting
@@ -2405,13 +2454,13 @@ mod tests {
             &mut partial,
             &mut stripper,
         );
-        let with = snapshot_of(&emu, &history, 2_000, 1);
+        let with = snapshot_of(&emu, &history, 2_000, 1, 0);
         assert!(
             with.history_tail.contains("old-line"),
             "full snapshot carries the tail: {:?}",
             with.history_tail
         );
-        let without = snapshot_of(&emu, &history, 0, 1);
+        let without = snapshot_of(&emu, &history, 0, 1, 0);
         assert!(
             without.history_tail.is_empty(),
             "no-history snapshot must omit the tail: {:?}",
@@ -2431,7 +2480,7 @@ mod tests {
         let mut stripper = AnsiStripper::default();
         feed_bytes_to_history(b"ring-only\n", &mut history, &mut partial, &mut stripper);
 
-        let snapshot = snapshot_of(&emu, &history, 2_000, 1);
+        let snapshot = snapshot_of(&emu, &history, 2_000, 1, 0);
         assert!(snapshot.history_tail.contains("grid-1"));
         assert!(!snapshot.history_tail.contains("ring-only"));
     }
@@ -2733,7 +2782,7 @@ mod tests {
         a.advance(b"third line");
         a.advance(b"\x1b[?1002h\x1b[?1006h\x1b]2;round-trip\x07");
         let history = HistoryBuffer::new(100);
-        let snap = snapshot_of(&a, &history, 0, 7);
+        let snap = snapshot_of(&a, &history, 0, 7, 0);
         assert_eq!(snap.seq, 7);
         let bytes = encode_ansi(&snap);
 

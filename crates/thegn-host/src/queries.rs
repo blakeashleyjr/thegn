@@ -54,11 +54,12 @@ pub(crate) struct QueryParser {
     state: StreamState,
     body: Vec<u8>,
     keyboard: KeyboardOptIn,
+    synchronized_keyboard: Option<KeyboardOptIn>,
 }
 
 /// Keyboard modes requested by one pane. Kitty's stack is intentionally
 /// bounded: a misbehaving child cannot make the host retain unbounded state.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct KeyboardOptIn {
     modify_other_keys: u8,
     base: u8,
@@ -188,10 +189,31 @@ impl QueryParser {
         self.state = StreamState::Text;
         self.body.clear();
         self.keyboard.reset();
+        self.synchronized_keyboard = None;
     }
 
     pub(crate) fn extended_keys(&self) -> bool {
         self.keyboard.extended_keys()
+    }
+
+    /// The exact xterm modifyOtherKeys level requested by this pane.
+    pub(crate) fn modify_other_keys_level(&self) -> u8 {
+        self.keyboard.modify_other_keys
+    }
+
+    /// Track streaming terminal modes without producing terminal query replies.
+    /// The daemon snapshot path uses this parser state but has no PTY reply path.
+    pub(crate) fn track_modes(&mut self, bytes: &[u8]) {
+        drop(self.feed_inner(
+            bytes,
+            (0, 0),
+            (0, 0),
+            PaneColors {
+                fg: (0, 0, 0),
+                bg: (0, 0, 0),
+            },
+            false,
+        ));
     }
 
     pub(crate) fn feed(
@@ -200,6 +222,17 @@ impl QueryParser {
         cursor: (u16, u16),
         size: (u16, u16),
         colors: PaneColors,
+    ) -> Vec<u8> {
+        self.feed_inner(bytes, cursor, size, colors, true)
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        cursor: (u16, u16),
+        size: (u16, u16),
+        colors: PaneColors,
+        answer_queries: bool,
     ) -> Vec<u8> {
         let mut out = Vec::new();
         for &byte in bytes {
@@ -229,6 +262,7 @@ impl QueryParser {
                     0x1b => StreamState::Escape,
                     b'c' => {
                         self.keyboard.reset();
+                        self.synchronized_keyboard = None;
                         StreamState::Text
                     }
                     _ => StreamState::Text,
@@ -237,8 +271,28 @@ impl QueryParser {
                     if (0x40..=0x7e).contains(&byte) {
                         if self.body.len() < MAX_QUERY_CONTROL {
                             self.body.push(byte);
-                            self.keyboard.update_csi(&self.body);
-                            respond_csi(&self.body, cursor, size, &mut out);
+                            match self.body.as_slice() {
+                                b"?2026h" => {
+                                    if self.synchronized_keyboard.is_none() {
+                                        self.synchronized_keyboard = Some(self.keyboard.clone());
+                                    }
+                                }
+                                b"?2026l" => {
+                                    if let Some(keyboard) = self.synchronized_keyboard.take() {
+                                        self.keyboard = keyboard;
+                                    }
+                                }
+                                _ => {
+                                    if let Some(keyboard) = &mut self.synchronized_keyboard {
+                                        keyboard.update_csi(&self.body);
+                                    } else {
+                                        self.keyboard.update_csi(&self.body);
+                                    }
+                                }
+                            }
+                            if answer_queries {
+                                respond_csi(&self.body, cursor, size, &mut out);
+                            }
                         }
                         self.body.clear();
                         StreamState::Text
@@ -268,7 +322,9 @@ impl QueryParser {
                         self.body.push(byte);
                         if ended {
                             let end = self.body.len() - if byte == 7 { 1 } else { 2 };
-                            respond_osc(&self.body[..end], colors, &mut out);
+                            if answer_queries {
+                                respond_osc(&self.body[..end], colors, &mut out);
+                            }
                             self.body.clear();
                             StreamState::Text
                         } else if byte.is_ascii_control() && byte != 0x1b {
@@ -296,7 +352,9 @@ impl QueryParser {
                         self.body.push(byte);
                         if ended {
                             let end = self.body.len() - 2;
-                            respond_apc(&self.body[..end], &mut out);
+                            if answer_queries {
+                                respond_apc(&self.body[..end], &mut out);
+                            }
                             self.body.clear();
                             StreamState::Text
                         } else {
@@ -307,7 +365,10 @@ impl QueryParser {
                     }
                 }
                 StreamState::DiscardCsi => {
-                    if (0x40..=0x7e).contains(&byte) {
+                    if byte == 0x1b {
+                        self.body.clear();
+                        StreamState::Escape
+                    } else if (0x40..=0x7e).contains(&byte) {
                         StreamState::Text
                     } else {
                         StreamState::DiscardCsi
@@ -668,8 +729,10 @@ mod tests {
     fn xterm_modify_other_keys_opts_in_and_clears() {
         let mut parser = QueryParser::default();
         assert!(feed_mode(&mut parser, b"\x1b[>4;2m").is_empty());
+        assert_eq!(parser.modify_other_keys_level(), 2);
         assert!(parser.extended_keys());
         assert!(feed_mode(&mut parser, b"\x1b[>4m").is_empty());
+        assert_eq!(parser.modify_other_keys_level(), 0);
         assert!(!parser.extended_keys());
         assert!(feed_mode(&mut parser, b"\x1b[>4;2m").is_empty());
         assert!(parser.extended_keys());
@@ -680,9 +743,52 @@ mod tests {
         assert!(!parser.extended_keys());
 
         assert!(feed_mode(&mut parser, b"\x1b[>4;9m").is_empty());
+        assert_eq!(parser.modify_other_keys_level(), 3);
         assert!(parser.extended_keys(), "levels above 3 clamp to level 3");
         assert!(feed_mode(&mut parser, b"\x1b[>1;2m").is_empty());
         assert!(parser.extended_keys(), "other xterm resources are ignored");
+    }
+
+    #[test]
+    fn mode_tracking_is_chunk_safe_and_resettable() {
+        for (sequence, level) in [(b"\x1b[>4;1m".as_slice(), 1), (b"\x1b[>4;2m", 2)] {
+            for split in 0..=sequence.len() {
+                let mut parser = QueryParser::default();
+                parser.track_modes(&sequence[..split]);
+                parser.track_modes(&sequence[split..]);
+                assert_eq!(parser.modify_other_keys_level(), level, "split {split}");
+            }
+        }
+
+        let mut parser = QueryParser::default();
+        parser.track_modes(b"\x1b[>4;2m");
+        parser.track_modes(b"\x1b[>4;0m");
+        assert_eq!(parser.modify_other_keys_level(), 0);
+        parser.track_modes(b"\x1b[>4;1m");
+        parser.track_modes(b"\x1bc");
+        assert_eq!(parser.modify_other_keys_level(), 0);
+    }
+
+    #[test]
+    fn fresh_escape_aborts_oversized_csi_and_split_ris_resets_modes() {
+        let mut parser = QueryParser::default();
+        parser.track_modes(b"\x1b[>4;2m");
+        let mut oversized = b"\x1b[".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', MAX_QUERY_CONTROL + 1));
+        parser.track_modes(&oversized);
+        assert!(matches!(parser.state, StreamState::DiscardCsi));
+        parser.track_modes(b"\x1b");
+        parser.track_modes(b"c");
+        assert_eq!(parser.modify_other_keys_level(), 0);
+    }
+
+    #[test]
+    fn synchronized_update_commits_keyboard_modes_at_its_end() {
+        let mut parser = QueryParser::default();
+        parser.track_modes(b"\x1b[?2026hnew\x1b[>4;2m");
+        assert_eq!(parser.modify_other_keys_level(), 0);
+        parser.track_modes(b"\x1b[?2026l");
+        assert_eq!(parser.modify_other_keys_level(), 2);
     }
 
     #[test]
