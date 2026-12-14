@@ -280,6 +280,9 @@ pub enum ProcError {
     TimedOut,
     Cancelled,
     OutputLimit(Which),
+    Read {
+        which: Which,
+    },
     Supervise {
         message: String,
     },
@@ -298,6 +301,12 @@ impl std::fmt::Display for ProcError {
             Self::Cancelled => formatter.write_str("cancelled"),
             Self::OutputLimit(Which::Stdout) => formatter.write_str("stdout exceeded its byte cap"),
             Self::OutputLimit(Which::Stderr) => formatter.write_str("stderr exceeded its byte cap"),
+            Self::Read {
+                which: Which::Stdout,
+            } => formatter.write_str("could not read stdout to EOF"),
+            Self::Read {
+                which: Which::Stderr,
+            } => formatter.write_str("could not read stderr to EOF"),
             Self::Supervise { message } => {
                 write!(formatter, "could not observe the process: {message}")
             }

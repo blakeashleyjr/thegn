@@ -20,14 +20,15 @@
 use crate::config::FileAccess;
 use crate::sandbox::{PROBE_TIMEOUT, SandboxSpec, oci_prefix};
 
-pub(crate) type PreflightRunner = dyn Fn(&[String]) -> Option<(bool, String)>;
+pub(crate) type PreflightRunner =
+    dyn Fn(&[String]) -> Result<(bool, String), thegn_proc::ProcError>;
 
 /// The exec argv the preflight probe runs. It mirrors the OCI arm of
 /// `backend_enter_argv` exactly — same `oci_prefix` (so it targets the right
 /// local/remote daemon), same `--workdir <worktree>` gated on file access, same
 /// `<name> /bin/sh -lc <body>` shape — with two deliberate differences: the body
-/// is `true` (cheap, always succeeds *if the container can exec at all*) and
-/// there is no `-it` (a capture probe has no controlling TTY). Wrapped through
+/// is a cheap probe (`true`, with optional mount sentinels) and there is no `-it`
+/// (a capture probe has no controlling TTY). Wrapped through
 /// the placement so a remote OCI target is probed on its own host.
 pub(crate) fn preflight_exec_argv(spec: &SandboxSpec) -> Result<Vec<String>, String> {
     // Seam: the only fs touch. `mount_sentinels` is pure over `host_exists`, and
@@ -80,10 +81,10 @@ pub(crate) fn preflight_exec_argv_with(
 
 /// Verify the pane's exec path works before we spawn the (doomed) pane.
 ///
-/// `Ok(())` when a trivial `exec` into the container succeeds — the real pane
-/// will too. `Err(reason)` carries the container/runtime stderr (trimmed) on
-/// failure, or a synthetic message on timeout. No-op (`Ok`) for non-OCI backends,
-/// which have no container to exec into.
+/// `Ok(())` when the exec probe succeeds — the real pane will too.
+/// `Err(reason)` carries container/runtime stderr (trimmed) or the typed cause
+/// of a spawn, timeout, output-limit, supervision, wait, or read failure. No-op
+/// (`Ok`) for non-OCI backends, which have no container to exec into.
 ///
 /// Subprocess seam (`cov_ignore`, like the rest of the sandbox runtime); the pure
 /// argv builder above is unit-tested.
@@ -101,8 +102,8 @@ pub(crate) fn preflight_exec_with(spec: &SandboxSpec, run: &PreflightRunner) -> 
     }
     let argv = preflight_exec_argv(spec)?;
     match run(&argv) {
-        Some((true, _)) => Ok(()),
-        Some((false, stderr)) => {
+        Ok((true, _)) => Ok(()),
+        Ok((false, stderr)) => {
             // A verified mount failure is its own class, with its own remedy.
             if let Some(missing) = crate::sandbox_mountcheck::parse_missing_sentinel(&stderr) {
                 // MUST remove the container. Its binds were fixed at create, and
@@ -149,9 +150,17 @@ pub(crate) fn preflight_exec_with(spec: &SandboxSpec, run: &PreflightRunner) -> 
                 )
             })
         }
-        None => Err(format!(
+        Err(thegn_proc::ProcError::TimedOut) => Err(format!(
             "exec probe timed out after {}s for container '{}'",
             PROBE_TIMEOUT.as_secs(),
+            spec.name
+        )),
+        Err(thegn_proc::ProcError::OutputLimit(_)) => Err(format!(
+            "exec probe output exceeded its size limit for container '{}'",
+            spec.name
+        )),
+        Err(error) => Err(format!(
+            "exec probe could not run for container '{}': {error}",
             spec.name
         )),
     }
@@ -203,12 +212,13 @@ fn compose_exec_failure(stderr: &str) -> Option<String> {
 
 /// Like `sandbox::output_with_timeout` but captures **stderr** (where a container
 /// runtime writes its failure text) instead of stdout. Returns `(success, stderr)`
-/// or `None` on spawn failure or timeout (child killed + reaped). The probed
-/// command is `true`, so its output is tiny — reading after exit can't deadlock.
+/// or a typed process error on spawn, timeout, output-limit, supervision, wait,
+/// or read failure. The shared runner drains pipes while supervising; the probe
+/// body may include mount checks and is not always just `true`.
 fn output_stderr_with_timeout(
     argv: &[String],
     timeout: std::time::Duration,
-) -> Option<(bool, String)> {
+) -> Result<(bool, String), thegn_proc::ProcError> {
     crate::sandbox::proc::run_bounded(
         argv,
         timeout,
@@ -217,7 +227,7 @@ fn output_stderr_with_timeout(
             stderr: Some(256 * 1024),
         },
     )
-    .into_stderr()
+    .try_into_stderr()
 }
 
 /// The worktree path with symlinks resolved, for the remedy's share-root guess.
@@ -369,7 +379,7 @@ mod tests {
         let runner_observed = std::sync::Arc::clone(&observed);
         let result = preflight_exec_with(&spec, &move |argv| {
             *runner_observed.lock().unwrap() = argv.to_vec();
-            Some((true, String::new()))
+            Ok((true, String::new()))
         });
         assert_eq!(result, Ok(()));
         let observed = observed.lock().unwrap();
@@ -406,7 +416,7 @@ mod tests {
         let runner_called = std::sync::Arc::clone(&called);
         let result = preflight_exec_with(&spec, &move |_| {
             runner_called.store(true, std::sync::atomic::Ordering::Relaxed);
-            Some((true, String::new()))
+            Ok((true, String::new()))
         });
         assert!(
             result
@@ -483,12 +493,29 @@ mod tests {
         spec.name = "thegn-x".into();
         spec.compose = Some(compose.encode());
         let result = preflight_exec_with(&spec, &|_argv| {
-            Some((
+            Ok((
                 false,
                 "service \"app\" is not running container #1\n".into(),
             ))
         });
 
         assert!(result.unwrap_err().contains("replica 1"));
+    }
+
+    #[test]
+    fn preflight_output_limit_remains_a_fail_closed_refusal() {
+        let mut spec = base_spec(Backend::Docker);
+        spec.name = "thegn-x".into();
+        let result = preflight_exec_with(&spec, &|_argv| {
+            Err(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stderr,
+            ))
+        });
+
+        assert!(
+            result
+                .unwrap_err()
+                .contains("output exceeded its size limit")
+        );
     }
 }
