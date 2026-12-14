@@ -93,6 +93,22 @@ async fn read_tail_capped<R: AsyncRead + Unpin>(
     Ok((tail.make_contiguous().to_vec(), dropped))
 }
 
+/// Retained stderr of a bounded file read (for its error message only).
+const READ_STDERR_CAP: usize = 64 * 1024;
+
+/// Read `reader` to its end unless it holds more than `max` bytes: `Some(bytes)`
+/// when it fits, `None` as soon as byte `max + 1` arrives (nothing past it is
+/// read or buffered).
+pub(crate) async fn read_head_limited<R: AsyncRead + Unpin>(
+    reader: R,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    reader.take(limit).read_to_end(&mut bytes).await?;
+    Ok((bytes.len() <= max).then_some(bytes))
+}
+
 /// Normalize a provider-exec argv into one shell script. The provisioning
 /// pipeline always sends `["/bin/sh", "-lc", script]`; anything else is
 /// quote-joined verbatim. Pure (unit-tested).
@@ -342,6 +358,58 @@ impl SshShim {
         }
     }
 
+    /// Read a remote file's bytes, refusing one larger than `max` bytes. The
+    /// file streams from `cat` and the read stops (killing ssh) as soon as it
+    /// passes `max`, so a file that grows after it was sized cannot make the
+    /// host buffer more than `max + 1` bytes.
+    pub async fn read_limited(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let p = thegn_core::util::sh_quote(path);
+        self.prepare_known_hosts()?;
+        let mut argv = self.base_argv()?;
+        argv.push("--".into());
+        argv.push("/bin/sh".into());
+        argv.push("-s".into());
+        let mut child = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("spawn ssh")?;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ssh stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("ssh stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow!("ssh stderr"))?;
+        let payload = format!("cat -- {p}\n").into_bytes();
+        let feeder = tokio::spawn(async move {
+            let _ = stdin.write_all(&payload).await; // best-effort: ssh may have exited early
+            let _ = stdin.shutdown().await; // best-effort: same
+        });
+        let stderr_reader = tokio::spawn(read_tail_capped(stderr, READ_STDERR_CAP));
+        let head = read_head_limited(stdout, max).await;
+        let over = !matches!(head, Ok(Some(_)));
+        if over {
+            // Past the limit (or a broken pipe): stop the transfer now rather
+            // than waiting for the remote side to finish sending.
+            let _ = child.start_kill(); // best-effort: it may already have exited
+        }
+        let status = child.wait().await.context("ssh wait")?;
+        match feeder.await {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(%error, "ssh stdin feeder task failed"),
+        }
+        drop(stderr_reader.await);
+        let Some(bytes) = head.context("read ssh stdout")? else {
+            anyhow::bail!("read {path}: the file exceeds the {max}-byte limit");
+        };
+        let code = status.code().unwrap_or(-1);
+        if code == 0 {
+            Ok(bytes)
+        } else {
+            Err(anyhow!("read {path}: exit {code}"))
+        }
+    }
+
     /// Write `data` to a remote path (parents created), with `mode`. The payload
     /// is base64-embedded *in the script* (decoded remotely with `base64 -d`), so
     /// it rides the single stdin channel to `sh -s` — binary-safe, and never on
@@ -556,6 +624,32 @@ mod tests {
                 std::path::Path::new("managed"),
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn read_head_limited_stops_an_endless_stream_past_the_limit() {
+        // A remote file that keeps growing (sandbox code appending to it) must
+        // not be buffered past the limit: the read stops at byte `max + 1`.
+        let endless = tokio::io::repeat(b'x');
+        let head = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_head_limited(endless, 64 * 1024),
+        )
+        .await
+        .expect("a bounded read must finish on an endless stream")
+        .unwrap();
+        assert_eq!(head, None);
+
+        assert_eq!(
+            read_head_limited(&b"0123"[..], 4).await.unwrap(),
+            Some(b"0123".to_vec()),
+            "a file of exactly the limit fits"
+        );
+        assert_eq!(read_head_limited(&b"01234"[..], 4).await.unwrap(), None);
+        assert_eq!(
+            read_head_limited(&b""[..], 0).await.unwrap(),
+            Some(Vec::new())
         );
     }
 

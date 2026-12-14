@@ -2,10 +2,10 @@
 //!
 //! **In:** provisioning seeds the sandbox repository from a host-side
 //! `git bundle` of the worktree's branch, uploaded over the provider files API
-//! ([`seed_from_bundle`], the plan's `bundle_seed` step). The sandbox needs no
+//! (`seed_from_bundle`, the plan's `bundle_seed` step). The sandbox needs no
 //! ssh key or token to get the code, and no vendor CLI is involved.
 //!
-//! **Back:** `thegn env pull` ([`pull_back`]) bundles the commits made inside
+//! **Back:** `thegn env pull` (`pull_back`) bundles the commits made inside
 //! the sandbox, downloads the bundle, fetches it into a scratch ref
 //! (`refs/thegn/pull/<worktree>`) and fast-forwards the lane's own branch when
 //! that is safe. Anything else (a diverged sandbox branch, a dirty local
@@ -85,7 +85,7 @@ impl PullOutcome {
     }
 }
 
-/// A [`PullOutcome`] with the branch it applies to.
+/// A `PullOutcome` with the branch it applies to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PullReport {
     pub branch: String,
@@ -416,7 +416,9 @@ fn bundle_branch(worktree: &Path, branch: &str, out: &Path) -> anyhow::Result<()
 
 /// Write a shallow repository's reachable objects as a fetchable pack. Bundles
 /// omit the repository's shallow boundary, so consumers try to read parents
-/// that were never present in the source clone.
+/// that were never present in the source clone. `git pack-objects` streams
+/// straight into `out`: the pack is never held in host memory here, so the
+/// caller can size it on disk before reading it.
 fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
@@ -430,10 +432,12 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
     };
     let boundaries = std::fs::read(&shallow_path)
         .with_context(|| format!("read shallow boundary {}", shallow_path.display()))?;
+    let pack_file = std::fs::File::create(out)
+        .with_context(|| format!("create shallow seed pack {}", out.display()))?;
     let mut child = thegn_core::util::git_cmd(worktree)
         .args(["pack-objects", "--stdout", "--revs", "--shallow"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(pack_file))
         .stderr(Stdio::piped())
         .spawn()
         .context("git pack-objects: could not run git")?;
@@ -458,9 +462,27 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
             crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&output.stderr))
         );
     }
-    std::fs::write(out, &output.stdout)
-        .with_context(|| format!("write shallow seed pack {}", out.display()))?;
     Ok(boundaries)
+}
+
+/// Read a local seed artifact (bundle or pack), sizing it on disk first so one
+/// over `cap` bytes is refused before any of it is loaded into memory.
+fn read_seed_artifact(path: &Path, cap: u64) -> anyhow::Result<Vec<u8>> {
+    read_seed_artifact_with(path, cap, std::fs::read)
+}
+
+fn read_seed_artifact_with(
+    path: &Path,
+    cap: u64,
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if size > cap {
+        anyhow::bail!(seed_cap_message(size));
+    }
+    read(path).with_context(|| format!("read {}", path.display()))
 }
 
 /// Run one `/bin/sh` script in the sandbox (login PATH, stderr folded).
@@ -527,7 +549,7 @@ fn remove_stage_dir_with(t: &dyn SeedTransport, dir: &str) {
 
 /// How the bundle seed reaches the remote side: run a `/bin/sh` script there
 /// (stderr folded into the output) and write a file there. Implemented by a
-/// managed provider ([`ProviderSeed`]) and by a plain ssh host
+/// managed provider (`ProviderSeed`) and by a plain ssh host
 /// (`crate::ssh_seed::SshSeed`), so both seed through one code path.
 pub(crate) trait SeedTransport {
     /// Run `script` remotely; returns `(exit code, combined output)`.
@@ -538,7 +560,7 @@ pub(crate) trait SeedTransport {
     fn label(&self) -> String;
 }
 
-/// [`SeedTransport`] over a managed provider's exec + files API.
+/// `SeedTransport` over a managed provider's exec + files API.
 pub(crate) struct ProviderSeed<'a> {
     pub(crate) provider: &'a Provider,
     pub(crate) id: &'a str,
@@ -593,7 +615,7 @@ pub(crate) fn seed_from_bundle(
     seed_from_bundle_with(&t, worktree, workdir, branch)
 }
 
-/// [`seed_from_bundle`] over any [`SeedTransport`]: bundle the local branch,
+/// `seed_from_bundle` over any `SeedTransport`: bundle the local branch,
 /// stage it remotely, run [`syncstate::bundle_seed_script`] and fail on
 /// anything but a clean exit (the `TG-SEED-ERROR:` marker names the step).
 // off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
@@ -602,6 +624,27 @@ pub(crate) fn seed_from_bundle_with(
     worktree: &str,
     workdir: &str,
     branch: &str,
+) -> anyhow::Result<()> {
+    seed_from_bundle_with_cap(t, worktree, workdir, branch, MAX_SEED_BUNDLE_BYTES)
+}
+
+fn seed_from_bundle_with_cap(
+    t: &dyn SeedTransport,
+    worktree: &str,
+    workdir: &str,
+    branch: &str,
+    cap: u64,
+) -> anyhow::Result<()> {
+    seed_from_bundle_with_reader(t, worktree, workdir, branch, cap, read_seed_artifact)
+}
+
+fn seed_from_bundle_with_reader(
+    t: &dyn SeedTransport,
+    worktree: &str,
+    workdir: &str,
+    branch: &str,
+    cap: u64,
+    mut read_artifact: impl FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let mut tip = String::new();
     let result = (|| {
@@ -619,10 +662,7 @@ pub(crate) fn seed_from_bundle_with(
         if shallow_path.is_file() {
             let pack = tmp.path().join("seed.pack");
             let boundaries = shallow_pack(wt, &tip, &pack)?;
-            let bytes = std::fs::read(&pack).with_context(|| format!("read {}", pack.display()))?;
-            if bytes.len() as u64 > MAX_SEED_BUNDLE_BYTES {
-                anyhow::bail!(seed_cap_message(bytes.len() as u64));
-            }
+            let bytes = read_artifact(&pack, cap)?;
             let dir = stage_dir_with(t)?;
             let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
             let staged_shallow = syncstate::staged_artifact_path(&dir, "seed.shallow");
@@ -664,13 +704,7 @@ pub(crate) fn seed_from_bundle_with(
         }
         let bundle = tmp.path().join("seed.bundle");
         bundle_branch(wt, branch, &bundle)?;
-        let size = std::fs::metadata(&bundle)
-            .with_context(|| format!("stat {}", bundle.display()))?
-            .len();
-        if size > MAX_SEED_BUNDLE_BYTES {
-            anyhow::bail!(seed_cap_message(size));
-        }
-        let bytes = std::fs::read(&bundle).with_context(|| format!("read {}", bundle.display()))?;
+        let bytes = read_artifact(&bundle, cap)?;
 
         let dir = stage_dir_with(t)?;
         let staged = syncstate::staged_artifact_path(&dir, "seed.bundle");
@@ -696,7 +730,7 @@ pub(crate) fn seed_from_bundle_with(
             worktree,
             branch,
             to = %tip,
-            bytes = size,
+            bytes = bytes.len(),
             outcome = "seeded",
             "sandbox repository seeded from a git bundle"
         );
@@ -848,7 +882,7 @@ fn provider_target(
 }
 
 /// The explicit merge target for the repo whose main checkout is `repo_root`,
-/// resolved as [`pull_back`] does (per-repo workspace overlay over the global
+/// resolved as `pull_back` does (per-repo workspace overlay over the global
 /// `merge_queue.target_branch`). `refs/heads/` is stripped; `auto`/empty is
 /// `None` so the sandbox mount plan falls back to the default-branch rule.
 fn explicit_merge_target(cfg: &Config, repo_root: &Path) -> Option<String> {
@@ -873,7 +907,7 @@ pub(crate) fn merge_target_lookup(boot: &Config) -> thegn_core::sandbox::MergeTa
     })
 }
 
-/// Register [`merge_target_lookup`] with core once, at process start, so every
+/// Register `merge_target_lookup` with core once, at process start, so every
 /// entry point that resolves sandboxes protects an explicit merge target.
 pub(crate) fn install_merge_target_lookup(boot: &Config) {
     thegn_core::sandbox::set_merge_target_lookup(merge_target_lookup(boot));
@@ -1159,12 +1193,12 @@ pub(crate) fn try_begin_pull(worktree: &str) -> Option<PullFlight> {
         })
 }
 
-/// How long a [`pull_back`] waits for another process's pull of the same
+/// How long `pull_back` waits for another process's pull of the same
 /// worktree before failing.
 pub(crate) const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The cross-process claim on one worktree's pull (an exclusive advisory file
-/// lock); released when dropped. [`try_begin_pull`] stays the in-process guard.
+/// lock); released when dropped. `try_begin_pull` stays the in-process guard.
 #[derive(Debug)]
 pub(crate) struct PullLock {
     _file: std::fs::File,
@@ -1189,7 +1223,7 @@ fn pull_lock_path_in(dir: &Path, worktree: &str) -> std::path::PathBuf {
 }
 
 /// Take `worktree`'s cross-process pull lock, waiting up to
-/// [`PULL_LOCK_WAIT`] for another process's pull to finish.
+/// `PULL_LOCK_WAIT` for another process's pull to finish.
 // off-loop: CLI land/pull and the daemon's blocking-pool exit pull.
 pub(crate) fn pull_lock(worktree: &str) -> anyhow::Result<PullLock> {
     pull_lock_in(&pull_lock_dir(), worktree, PULL_LOCK_WAIT)
@@ -1246,15 +1280,15 @@ pub(crate) enum PreLand {
     Refused(String),
 }
 
-/// The I/O [`pull_before_land`] needs, as a seam for tests.
+/// The I/O `pull_before_land` needs, as a seam for tests.
 pub(crate) trait PreLandOps {
     /// Is the worktree bound to a provider sandbox for `thegn land`? This is
     /// true for a stored provider location, or for a resolved provider env
     /// whose sandbox exists locally or in a complete provider inventory.
     fn is_provider(&self, worktree: &str) -> anyhow::Result<bool>;
-    /// [`pull_back_if_provider`].
+    /// `pull_back_if_provider`.
     fn pull(&self, worktree: &str) -> anyhow::Result<Option<PullReport>>;
-    /// [`Self::pull`] plus the sandbox's dirty-path count (`None` = unknown).
+    /// `Self::pull` plus the sandbox's dirty-path count (`None` = unknown).
     fn pull_counted(&self, worktree: &str) -> anyhow::Result<Option<CountedPull>> {
         self.pull(worktree)
             .map(|report| report.map(|report| (report, None)))
@@ -1597,7 +1631,7 @@ pub(crate) fn destroy_guard(
 }
 
 /// The offline answer to "is a provider sandbox bound to this worktree"
-/// ([`land_binding`] with no listing; never wakes a sandbox).
+/// (`land_binding` with no listing; never wakes a sandbox).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OfflineBinding {
     Unbound,
@@ -1636,7 +1670,7 @@ pub(crate) fn bound_offline(cfg: &Config, worktree: &str) -> anyhow::Result<Offl
     }
 }
 
-/// [`pull_back`] for a worktree whose recorded location is a provider
+/// `pull_back` for a worktree whose recorded location is a provider
 /// location and whose env resolves to a provider placement; `Ok(None)` for
 /// anything else (nothing to pull). Blocks on the DB, git and the provider:
 /// the daemon runs it on the blocking pool after the last session exits.
@@ -1655,7 +1689,7 @@ pub(crate) fn pull_back_if_provider(
     pull_back_resolved(cfg, worktree)
 }
 
-/// [`pull_back`] for a worktree whose resolved env is provider-placed,
+/// `pull_back` for a worktree whose resolved env is provider-placed,
 /// without the stored-location gate (`thegn land` has already proven the
 /// sandbox exists); `Ok(None)` for a non-provider env or a `read-only` policy.
 pub(crate) fn pull_back_resolved(
@@ -1690,14 +1724,59 @@ fn pull_from_sandbox(
     local_tip: &str,
 ) -> anyhow::Result<(PullOutcome, Option<u64>)> {
     let dir = stage_dir(provider, id, &[])?;
-    let result = download_and_apply(provider, id, workdir, &dir, wt, branch, local_tip);
+    let transport = ProviderPullTransport { provider, id };
+    let result = download_and_apply(&transport, workdir, &dir, wt, branch, local_tip);
     remove_stage_dir(provider, id, &dir, &[]);
     result
 }
 
+/// Download a pull-back bundle the sandbox reported as `size` bytes through
+/// `read(limit)`, which must refuse (and stop transferring) a file over
+/// `limit` bytes. The limit is the reported size, itself within
+/// `MAX_PULL_BUNDLE_BYTES`: sandbox code can grow the file after reporting
+/// it, and the host must not buffer more than it agreed to.
+fn fetch_pull_bundle(
+    size: u64,
+    read: impl FnOnce(usize) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        size <= MAX_PULL_BUNDLE_BYTES,
+        "the sandbox bundle is {} MiB, over the {} MiB pull cap",
+        size.div_ceil(MIB),
+        MAX_PULL_BUNDLE_BYTES / MIB
+    );
+    let limit = usize::try_from(size).context("the sandbox bundle size does not fit in memory")?;
+    let bytes = read(limit)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == size,
+        "the downloaded bundle is {} bytes, the sandbox reported {size}",
+        bytes.len()
+    );
+    Ok(bytes)
+}
+
+trait PullTransport {
+    fn sh(&self, script: &str) -> anyhow::Result<(i32, String)>;
+    fn read_limited(&self, path: &str, limit: usize) -> anyhow::Result<Vec<u8>>;
+}
+
+struct ProviderPullTransport<'a> {
+    provider: &'a Provider,
+    id: &'a str,
+}
+
+impl PullTransport for ProviderPullTransport<'_> {
+    fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+        sandbox_sh(self.provider, self.id, script, &[])
+    }
+
+    fn read_limited(&self, path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+        block_on_provider(|| async { self.provider.read_limited(self.id, path, limit).await })
+    }
+}
+
 fn download_and_apply(
-    provider: &Provider,
-    id: &str,
+    transport: &dyn PullTransport,
     workdir: &str,
     dir: &str,
     wt: &Path,
@@ -1706,8 +1785,7 @@ fn download_and_apply(
 ) -> anyhow::Result<(PullOutcome, Option<u64>)> {
     let out_path = syncstate::staged_artifact_path(dir, "pull.bundle");
     let script = syncstate::pull_back_script(workdir, local_tip, &out_path);
-    let (code, out) =
-        sandbox_sh(provider, id, &script, &[]).context("bundle the sandbox commits")?;
+    let (code, out) = transport.sh(&script).context("bundle the sandbox commits")?;
     let markers = syncstate::parse_pull_markers(&out).map_err(|reason| {
         anyhow::anyhow!(
             "{reason} (exit {code}): {}",
@@ -1722,19 +1800,11 @@ fn download_and_apply(
     let Some(size) = markers.bundle_bytes else {
         return Ok((PullOutcome::UpToDate, markers.dirty));
     };
-    anyhow::ensure!(
-        size <= MAX_PULL_BUNDLE_BYTES,
-        "the sandbox bundle is {} MiB, over the {} MiB pull cap",
-        size.div_ceil(MIB),
-        MAX_PULL_BUNDLE_BYTES / MIB
-    );
-    let bytes = block_on_provider(|| async { provider.read(id, &out_path).await })
-        .with_context(|| format!("download {out_path} from the sandbox"))?;
-    anyhow::ensure!(
-        bytes.len() as u64 == size,
-        "the downloaded bundle is {} bytes, the sandbox reported {size}",
-        bytes.len()
-    );
+    let bytes = fetch_pull_bundle(size, |limit| {
+        transport
+            .read_limited(&out_path, limit)
+            .with_context(|| format!("download {out_path} from the sandbox"))
+    })?;
     let tmp = tempfile::Builder::new().prefix("tg-pull-").tempdir()?;
     let local_bundle = tmp.path().join("pull.bundle");
     std::fs::write(&local_bundle, &bytes)
@@ -1746,11 +1816,13 @@ fn download_and_apply(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome, PullReport, SeedTransport,
-        apply_pulled_bundle, branch_tip, bundle_branch, check_pull_policy, check_pull_target,
-        classify_pull, git_ignore_case_with, is_protected_branch, land_binding,
-        no_exec_channel_message, pull_back_ssh, pull_ref_for, push_decision, seed_cap_message,
-        seed_from_bundle_with, should_pull_on_exit, try_begin_pull,
+        MAX_PULL_BUNDLE_BYTES, MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome,
+        PullReport, SeedTransport, apply_pulled_bundle, branch_tip, bundle_branch,
+        PullTransport, check_pull_policy, check_pull_target, classify_pull, download_and_apply, git_ignore_case_with,
+        fetch_pull_bundle,
+        is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh, pull_ref_for,
+        push_decision, read_seed_artifact, seed_cap_message, seed_from_bundle_with,
+        should_pull_on_exit, try_begin_pull,
     };
     use std::path::Path;
     use thegn_core::config::{SandboxGitConfig, SandboxGitMode};
@@ -1989,6 +2061,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pull_bundle_download_is_bounded_by_the_reported_size() {
+        // The sandbox reported 100 bytes, then grew pull.bundle. The download
+        // must be asked to stop at the reported size, so the host never
+        // buffers the grown file.
+        let grown = vec![0_u8; 10_000];
+        let mut asked = None;
+        let error = fetch_pull_bundle(100, |limit| {
+            asked = Some(limit);
+            anyhow::ensure!(
+                grown.len() <= limit,
+                "the file exceeds the {limit}-byte limit"
+            );
+            Ok(grown.clone())
+        })
+        .expect_err("a bundle grown past its reported size must be refused");
+        assert_eq!(asked, Some(100));
+        assert!(format!("{error:#}").contains("100-byte limit"), "{error:#}");
+
+        let bytes = fetch_pull_bundle(4, |limit| {
+            assert_eq!(limit, 4);
+            Ok(b"PACK".to_vec())
+        })
+        .unwrap();
+        assert_eq!(bytes, b"PACK");
+
+        let short = fetch_pull_bundle(4, |_| Ok(b"PA".to_vec())).unwrap_err();
+        assert!(
+            short.to_string().contains("the sandbox reported 4"),
+            "{short}"
+        );
+    }
+
+    struct GrowingPullTransport {
+        limited_bytes: std::cell::Cell<usize>,
+    }
+
+    impl PullTransport for GrowingPullTransport {
+        fn sh(&self, _script: &str) -> anyhow::Result<(i32, String)> {
+            Ok((0, format!("TG-PULL-HEAD {A}\nTG-PULL-BUNDLE 4\n")))
+        }
+
+        fn read_limited(&self, _path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+            let transferred = limit.saturating_add(1).min(16);
+            self.limited_bytes.set(transferred);
+            anyhow::ensure!(
+                transferred <= limit,
+                "the file exceeds the {limit}-byte limit"
+            );
+            Ok(vec![b'P'; transferred])
+        }
+    }
+
+    #[test]
+    fn provider_pull_back_stops_a_growing_bundle_before_applying_it() {
+        let transport = GrowingPullTransport {
+            limited_bytes: std::cell::Cell::new(0),
+        };
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q", "-b", "lane"]);
+        git(root.path(), &["config", "user.name", "Pull Test"]);
+        git(root.path(), &["config", "user.email", "pull@example.invalid"]);
+        std::fs::write(root.path().join("local.txt"), "local\n").unwrap();
+        git(root.path(), &["add", "local.txt"]);
+        git(root.path(), &["commit", "-q", "-m", "local"]);
+        let head_before = git(root.path(), &["rev-parse", "HEAD"]);
+        let error = download_and_apply(
+            &transport,
+            "/workspace",
+            "/tmp/stage",
+            root.path(),
+            "lane",
+            A,
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("4-byte limit"), "{error:#}");
+        assert_eq!(transport.limited_bytes.get(), 5);
+        assert_eq!(git(root.path(), &["rev-parse", "HEAD"]), head_before);
+    }
+
+    #[test]
+    fn pull_bundle_over_the_cap_is_refused_before_any_download() {
+        let error = fetch_pull_bundle(MAX_PULL_BUNDLE_BYTES + 1, |_| {
+            panic!("an over-cap bundle must not be downloaded")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("pull cap"), "{error}");
+    }
+
+    #[test]
+    fn seed_artifact_is_sized_on_disk_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seed.pack");
+        // Sparse, so the over-cap file costs no disk; the refusal comes from
+        // its size on disk, not from reading it into memory.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_SEED_BUNDLE_BYTES + 1).unwrap();
+        drop(file);
+        let error = read_seed_artifact(&path, MAX_SEED_BUNDLE_BYTES).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            seed_cap_message(MAX_SEED_BUNDLE_BYTES + 1)
+        );
+
+        std::fs::write(&path, b"PACK").unwrap();
+        assert_eq!(read_seed_artifact(&path, 4).unwrap(), b"PACK");
+        assert!(read_seed_artifact(&path, 3).is_err());
+    }
+
     struct FakeSeedTransport;
 
     impl SeedTransport for FakeSeedTransport {
@@ -2061,6 +2243,27 @@ mod tests {
         run(&mut clone);
         assert_eq!(git(&shallow, &["rev-list", "--count", "HEAD"]), "1");
         let tip = branch_tip(&shallow, "lane").unwrap();
+
+        let read_called = std::cell::Cell::new(false);
+        let pack_size = std::cell::Cell::new(0_u64);
+        let error = super::seed_from_bundle_with_reader(
+            &LocalSeedTransport,
+            shallow.to_str().unwrap(),
+            "/workspace",
+            "lane",
+            0,
+            |path, cap| {
+                pack_size.set(std::fs::metadata(path)?.len());
+                super::read_seed_artifact_with(path, cap, |_| {
+                    read_called.set(true);
+                    Ok(Vec::new())
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("seed cap"), "{error:#}");
+        assert!(pack_size.get() > 0, "shallow pack was streamed to disk");
+        assert!(!read_called.get(), "over-cap pack contents were not read");
 
         let sandbox = root.path().join("sandbox");
         seed_from_bundle_with(
