@@ -6,6 +6,40 @@ TBD - created by archiving change add-placement-engine. Update Purpose after arc
 
 ## Requirements
 
+### Requirement: Placement lifecycle commands are bounded
+
+thegn SHALL run configured provider bring-up and teardown commands and
+Kubernetes apply/run/wait/delete commands with a finite deadline and null
+stdin. A timeout SHALL fail the lifecycle operation with an error naming the
+command that timed out. Kubernetes bring-up SHALL continue to check readiness
+when apply/run exits with an ordinary already-exists error.
+
+#### Scenario: A stalled Kubernetes bring-up reports the command that stalled
+
+- **WHEN** `kubectl apply` or `kubectl run` exceeds the placement lifecycle
+  deadline
+- **THEN** bring-up fails with that command named and does not start a second
+  readiness wait
+
+#### Scenario: An existing Kubernetes pod is still checked for readiness
+
+- **WHEN** `kubectl apply` or `kubectl run` reports that the pod already
+  exists
+- **THEN** bring-up proceeds to the bounded readiness check
+
+#### Scenario: A lifecycle command cannot wait for terminal input
+
+- **WHEN** a provider lifecycle command or Kubernetes credential plugin tries
+  to read from stdin
+- **THEN** it receives EOF rather than waiting on the interactive terminal
+
+#### Scenario: A successful lifecycle command may leave a detached helper
+
+- **WHEN** the lifecycle leader exits successfully after starting a background
+  helper with redirected standard streams
+- **THEN** the helper remains running, while a command that exceeds its
+  deadline still has its process group terminated
+
 ### Requirement: Placement decisions are pure, deterministic, and explainable
 
 thegn SHALL compute every placement decision (dedicated / packed /

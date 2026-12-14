@@ -104,7 +104,6 @@ crates/thegn-core/src/models.rs
 crates/thegn-core/src/notification_route.rs
 crates/thegn-core/src/out.rs
 crates/thegn-core/src/picker.rs
-crates/thegn-core/src/placement.rs
 crates/thegn-core/src/plugin_api.rs
 crates/thegn-core/src/profile.rs
 crates/thegn-core/src/remote.rs

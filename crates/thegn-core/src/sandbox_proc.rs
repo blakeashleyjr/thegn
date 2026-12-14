@@ -47,6 +47,13 @@ pub(crate) enum ProcOutcome {
 }
 
 impl ProcOutcome {
+    pub(crate) fn exit_success(&self) -> Option<bool> {
+        match self {
+            Self::Exited { status, .. } => Some(status.success()),
+            Self::Spawn | Self::Timeout | Self::Wait | Self::Read => None,
+        }
+    }
+
     pub(crate) fn into_stdout_and_stderr(self) -> Option<(bool, String, String)> {
         match self {
             Self::Exited {
@@ -90,7 +97,24 @@ pub(crate) enum InputDelivery {
 }
 
 pub(crate) fn run_bounded(argv: &[String], timeout: Duration, capture: Capture) -> ProcOutcome {
-    run_inner(argv, timeout, capture, None).0
+    run_inner(
+        argv,
+        timeout,
+        capture,
+        None,
+        thegn_proc::LeaderExit::Quiesce,
+    )
+    .0
+}
+
+/// Bounded lifecycle runner: after the command leader exits, leave any
+/// deliberately detached background helpers running, matching `Command::output`.
+pub(crate) fn run_bounded_detached(
+    argv: &[String],
+    timeout: Duration,
+    capture: Capture,
+) -> ProcOutcome {
+    run_inner(argv, timeout, capture, None, thegn_proc::LeaderExit::Detach).0
 }
 
 pub(crate) fn run_bounded_with_input(
@@ -99,7 +123,13 @@ pub(crate) fn run_bounded_with_input(
     capture: Capture,
     input: Vec<u8>,
 ) -> (ProcOutcome, InputDelivery) {
-    run_inner(argv, timeout, capture, Some(input))
+    run_inner(
+        argv,
+        timeout,
+        capture,
+        Some(input),
+        thegn_proc::LeaderExit::Quiesce,
+    )
 }
 
 fn stream_for(cap: Option<usize>) -> thegn_proc::Stream {
@@ -147,6 +177,7 @@ fn run_inner(
     timeout: Duration,
     capture: Capture,
     input: Option<Vec<u8>>,
+    leader_exit: thegn_proc::LeaderExit,
 ) -> (ProcOutcome, InputDelivery) {
     let Some(program) = argv.first() else {
         return (ProcOutcome::Spawn, InputDelivery::Failed);
@@ -154,6 +185,7 @@ fn run_inner(
     let mut command = Command::new(program);
     command.args(&argv[1..]);
     let limits = thegn_proc::Limits {
+        leader_exit,
         kill_settle: KILL_REAP_BUDGET,
         reader_grace: READER_REAP_BUDGET,
         stdout: stream_for(capture.stdout),

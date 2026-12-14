@@ -28675,7 +28675,7 @@ async fn event_loop<T: Terminal>(
                                                 dirty = true;
                                                 continue;
                                             }
-                                            let dir = match placement {
+                                            let split_dir = match placement {
                                                 crate::keymap::PanePlacement::Down => {
                                                     crate::center::Dir::Col
                                                 }
@@ -28708,17 +28708,77 @@ async fn event_loop<T: Terminal>(
                                                         chrome.center,
                                                     )
                                                 }
-                                                None => spawn_worktree_shell_pane(
-                                                    &mut panes,
-                                                    keymap.config(),
-                                                    pane_cwd.as_deref(),
-                                                    chrome.center,
-                                                ),
+                                                None => {
+                                                    if let Some(dir) = pane_cwd
+                                                        .as_deref()
+                                                        .filter(|dir| dir.is_dir())
+                                                    {
+                                                        let spawn_root = dir.to_path_buf();
+                                                        let worktree =
+                                                            dir.to_string_lossy().into_owned();
+                                                        if let Some(halt) =
+                                                            crate::agent::env_halt_reason(
+                                                                keymap.config(),
+                                                                &worktree,
+                                                            )
+                                                        {
+                                                            active_menu =
+                                                                Some(sandbox_halt_overlay(&halt));
+                                                            model.status = format!(
+                                                                "{} unavailable: {}",
+                                                                halt.placement, halt.reason
+                                                            );
+                                                            dirty = true;
+                                                            continue;
+                                                        }
+                                                        let Some(group) = session
+                                                            .active_group()
+                                                            .map(|group| group.name.clone())
+                                                        else {
+                                                            model.status = "No active worktree".into();
+                                                            dirty = true;
+                                                            continue;
+                                                        };
+                                                        let Some(tab) = session.active_tab() else {
+                                                            model.status = "No active tab".into();
+                                                            dirty = true;
+                                                            continue;
+                                                        };
+                                                        let split_target =
+                                                            crate::handlers::launch::SplitTarget {
+                                                                group,
+                                                                tab: session
+                                                                    .active_group()
+                                                                    .map(|g| g.active_tab)
+                                                                    .unwrap_or(0),
+                                                                focused_pane: tab.focused_pane,
+                                                                dir: split_dir,
+                                                                cwd: pane_cwd,
+                                                                worktree: Some(spawn_root),
+                                                            };
+                                                        crate::handlers::launch::spawn_resolve(
+                                                            launch_tx.clone(),
+                                                            waker.clone(),
+                                                            keymap.config().clone(),
+                                                            split_target.group.clone(),
+                                                            worktree,
+                                                            crate::handlers::launch::LaunchRequest::SplitShell(split_target),
+                                                        );
+                                                        model.status = "Resolving shell pane…".into();
+                                                        dirty = true;
+                                                        continue;
+                                                    }
+                                                    panes.spawn(
+                                                        keymap.config(),
+                                                        pane_cwd.as_deref(),
+                                                        chrome.center,
+                                                    )
+                                                }
                                             };
                                             match spawned {
                                                 Ok(new) => {
                                                     if let Some(tab) = session.active_tab_mut() {
-                                                        if tab.split_focused(dir, new) {
+                                                        if tab.split_focused(split_dir, new) {
                                                             need_relayout = true;
                                                         } else {
                                                             panes.table.remove(&new);
