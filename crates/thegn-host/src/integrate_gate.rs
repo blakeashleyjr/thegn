@@ -953,6 +953,8 @@ impl Workspace {
                         &[
                             "-c",
                             "core.fsmonitor=false",
+                            "-c",
+                            "worktree.useRelativePaths=false",
                             "worktree",
                             "add",
                             "--detach",
@@ -1188,6 +1190,16 @@ struct NativeWorkspace {
     common: Option<PathBuf>,
 }
 
+fn quarantine_failed_native_prepare<T>(worktree: &Path, result: Result<T>) -> Result<T> {
+    if let Err(error) = &result {
+        record_external_quarantine(
+            worktree,
+            &format!("isolated gate preparation failed after worktree registration: {error}"),
+        );
+    }
+    result
+}
+
 impl NativeWorkspace {
     #[expect(
         clippy::disallowed_methods,
@@ -1204,6 +1216,8 @@ impl NativeWorkspace {
             .args([
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "worktree.useRelativePaths=false",
                 "worktree",
                 "add",
                 "--detach",
@@ -1220,28 +1234,31 @@ impl NativeWorkspace {
             worktree.display(),
             output_tail(&output)
         );
-        let tracked_snapshot = TrackedSnapshot::capture(&worktree)?;
-        if !config.gate_target_dir.is_empty() {
-            tracing::info!(
-                target: "thegn::merge_gate",
-                configured = %config.gate_target_dir,
-                "isolated gate ignores gate_target_dir; it builds in a private target"
-            );
-        }
-        let (target, _) = gate_target_for(&config.gate_target_dir, None, &parent)?;
-        let this = Self {
-            repo,
-            parent,
-            worktree,
-            oid: oid.to_owned(),
-            target,
-            tracked_snapshot,
-            exec: GateExec::Host,
-            common: None,
-        };
-        this.verify()?;
-        this.verify_no_workspace_inputs()?;
-        Ok(this)
+        let prepared = (|| {
+            let tracked_snapshot = TrackedSnapshot::capture(&worktree)?;
+            if !config.gate_target_dir.is_empty() {
+                tracing::info!(
+                    target: "thegn::merge_gate",
+                    configured = %config.gate_target_dir,
+                    "isolated gate ignores gate_target_dir; it builds in a private target"
+                );
+            }
+            let (target, _) = gate_target_for(&config.gate_target_dir, None, &parent)?;
+            let this = Self {
+                repo,
+                parent,
+                worktree: worktree.clone(),
+                oid: oid.to_owned(),
+                target,
+                tracked_snapshot,
+                exec: GateExec::Host,
+                common: None,
+            };
+            this.verify()?;
+            this.verify_no_workspace_inputs()?;
+            Ok(this)
+        })();
+        quarantine_failed_native_prepare(&worktree, prepared)
     }
 
     #[expect(

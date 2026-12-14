@@ -13,6 +13,36 @@ fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
 }
 
 #[test]
+fn gate_checkout_uses_absolute_registration_paths_when_git_prefers_relative_paths() {
+    let f = Fixture::new();
+    git(&f.repo, &["config", "worktree.useRelativePaths", "true"]);
+    let mut config = f.config.clone();
+    config.gate_reuse_worktree = false;
+
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &config).unwrap(),
+        GateVerdict::Passed
+    ));
+}
+
+#[test]
+fn failed_native_prepare_records_the_registered_worktree_for_quarantine() {
+    let f = Fixture::new();
+    let worktree = f.root.path().join("registered-worktree");
+    let result = quarantine_failed_native_prepare(
+        &worktree,
+        Err::<(), _>(anyhow::anyhow!("injected")),
+    );
+
+    assert!(result.is_err());
+    assert!(
+        poisoned_gate_workspaces()
+            .iter()
+            .any(|(path, _)| path == &worktree)
+    );
+}
+
+#[test]
 #[expect(clippy::disallowed_methods)]
 fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
     fn assert_explicit_no_replace(command: &std::process::Command) {
