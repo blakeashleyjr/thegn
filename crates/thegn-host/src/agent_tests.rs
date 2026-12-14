@@ -1588,10 +1588,7 @@ fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
     // tolerant loads retain the fail-closed fallback. A resolved provider with
     // a recent connect failure must halt through the shell launch path under auto.
     {
-        let _state = crate::testenv::IsolatedState::with_env_unset(
-            &[],
-            &["TG_TEST_M0A_TOKEN"],
-        );
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["TG_TEST_M0A_TOKEN"]);
         let cfg: Config = toml::from_str(
             "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
         )
@@ -2505,13 +2502,13 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
         "should probe for shell availability"
     );
     // The `$sel` selector execs the probed shell (/bin/sh when nothing matched),
-    // and the snippet ends by running that selector in the base env.
+    // and the snippet returns the selected shell's status after the base fallback.
     assert!(
         oci.contains("exec \"$tgsh\" -l'") && oci.contains("${tgsh:=/bin/sh}"),
         "the $sel selector must exec the probed shell (with a /bin/sh last resort)"
     );
     assert!(
-        oci.ends_with("exec sh -lc \"$sel\""),
+        oci.ends_with("exit \"$status\""),
         "must end by running the selector in the base env"
     );
     // bash must always appear in the chain (present in every Debian image).
@@ -2527,7 +2524,9 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
         "OCI shell must enter the devShell env when an .envrc is present: {oci}"
     );
     let devshell_at = oci.find("direnv exec").unwrap();
-    let shell_at = oci.find("exec sh -lc \"$sel\"").unwrap();
+    let shell_at = oci
+        .find("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?")
+        .unwrap();
     assert!(
         devshell_at < shell_at,
         "devShell entry must come BEFORE the base-env selector"
@@ -2538,7 +2537,7 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     assert!(
         oci.contains("[ -e devenv.nix ] && command -v devenv")
             && oci.contains("devenv shell -- sh -lc \"$sel\"")
-            && oci.contains("&& exit"),
+            && oci.contains("thegn-shell \"$tg_marker\""),
         "OCI shell must fall back to `devenv shell` for a pure-devenv repo: {oci}"
     );
     // Non-OCI: a simple "<shell> -l", not a chain.

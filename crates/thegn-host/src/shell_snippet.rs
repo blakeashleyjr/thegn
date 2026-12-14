@@ -2,7 +2,7 @@
 //! (god-file ratchet). Builds the POSIX `sh` program a container/native pane runs
 //! to land the user in their real login shell *with the project toolchain loaded*.
 
-/// The `in_oci` program string for [`crate::agent::shell_inner`]: a POSIX `sh`
+/// The `in_oci` program string for `crate::agent::shell_inner`: a POSIX `sh`
 /// snippet that (1) primes PATH with the nix profile dirs, (2) loads the project
 /// toolchain (direnv `.envrc`, else a pure `devenv.nix`, else the flake
 /// devShell), and — crucially — (3) selects and execs the login shell
@@ -21,7 +21,11 @@ pub(crate) fn oci_login_snippet() -> String {
     // Preference order: honour the host shell name if it's a known shell, then try
     // zsh/bash/fish/sh. The outer `/bin/sh -lc` already gives a POSIX context.
     let host_shell = std::env::var("SHELL").unwrap_or_default();
-    let preferred = std::path::Path::new(&host_shell)
+    oci_login_snippet_for(&host_shell)
+}
+
+fn oci_login_snippet_for(host_shell: &str) -> String {
+    let preferred = std::path::Path::new(host_shell)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
@@ -58,11 +62,12 @@ pub(crate) fn oci_login_snippet() -> String {
         .map(|s| format!("[ -z \"$tgsh\" ] && command -v {s} >/dev/null 2>&1 && tgsh={s}; "))
         .collect();
     let sel = format!(
-        "tgsh=\"\"; {probe}: \"${{tgsh:=/bin/sh}}\"; : > \"$THEGN_SHELL_MARKER/ran\"; exec \"$tgsh\" -l"
+        "tgsh=\"\"; {probe}: \"${{tgsh:=/bin/sh}}\"; \
+         if [ -n \"$1\" ]; then : > \"$1/ran\" 2>/dev/null || :; fi; exec \"$tgsh\" -l"
     );
     // Toolchain entries, most-specific first; each runs the selector `$sel` WITH
     // the project env loaded, so the login shell is chosen from inside it, and
-    // The marker closes the pane after any selected-shell exit. A toolchain
+    // The positional marker closes the pane after any selected-shell exit. A toolchain
     // load failure leaves it absent and falls through to the next entry:
     //  - `.envrc` ⇒ `direnv exec . sh -lc "$sel"` (covers `use flake`, `use
     //    devenv`, …): direnv applies the env itself — flavor-proof, no eval.
@@ -73,26 +78,40 @@ pub(crate) fn oci_login_snippet() -> String {
     //    already-active devShell isn't re-entered.
     // `$sel` carries a `"` (`exec "$tgsh" -l`), so it is single-quoted for the
     // `-lc` argument; the selector itself uses no single quotes.
-    let devshell = "tg_marker=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-shell.XXXXXX\") || exit; \
-         export THEGN_SHELL_MARKER=\"$tg_marker\"; \
-         if command -v direnv >/dev/null 2>&1 && [ -e .envrc ]; then \
-             direnv exec . sh -lc \"$sel\"; \
+    let devshell = "tg_marker=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-shell.XXXXXX\" 2>/dev/null) || tg_marker=; \
+         if [ -n \"$tg_marker\" ] && command -v direnv >/dev/null 2>&1 && [ -e .envrc ]; then \
+             direnv exec . sh -lc \"$sel\" thegn-shell \"$tg_marker\"; \
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; \
-         if [ -e devenv.nix ] && command -v devenv >/dev/null 2>&1; then \
-             devenv shell -- sh -lc \"$sel\"; \
+         if [ -n \"$tg_marker\" ] && [ -e devenv.nix ] && command -v devenv >/dev/null 2>&1; then \
+             devenv shell -- sh -lc \"$sel\" thegn-shell \"$tg_marker\"; \
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; \
-         if [ -z \"$IN_NIX_SHELL\" ] && [ -e flake.nix ] && command -v nix >/dev/null 2>&1; then \
-             nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\"; \
+         if [ -n \"$tg_marker\" ] && [ -z \"$IN_NIX_SHELL\" ] && [ -e flake.nix ] && command -v nix >/dev/null 2>&1; then \
+             nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\" thegn-shell \"$tg_marker\"; \
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; ";
-    format!("{path_export}sel='{sel}'; {devshell}sh -lc \"$sel\"; status=$?; rm -rf \"$tg_marker\"; exit \"$status\"")
+    format!(
+        "{path_export}sel='{sel}'; {devshell}sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn write_tool(dir: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write shell stub");
+        let mut permissions = std::fs::metadata(&path)
+            .expect("stat shell stub")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("make shell stub executable");
+    }
 
     #[test]
     fn oci_snippet_falls_through_only_before_the_selected_shell_runs() {
@@ -114,7 +133,7 @@ mod tests {
         );
         // Ends by running the selector in the base env when no toolchain loaded.
         assert!(
-            s.ends_with("sh -lc \"$sel\"; status=$?; rm -rf \"$tg_marker\"; exit \"$status\""),
+            s.ends_with("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""),
             "base-env fallback runs the selector: {s}"
         );
         // Each toolchain entry runs the SELECTOR as its `--command`, so the shell
@@ -126,7 +145,7 @@ mod tests {
         // pane crash-loop).
         assert!(
             s.contains("[ -e .envrc ]")
-                && s.contains("direnv exec . sh -lc \"$sel\";")
+                && s.contains("direnv exec . sh -lc \"$sel\" thegn-shell \"$tg_marker\";")
                 && s.contains("if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi"),
             "direnv entry runs the selector: {s}"
         );
@@ -140,26 +159,129 @@ mod tests {
         );
         // Pure-devenv fallback, guarded so any failure falls through.
         assert!(
-            s.contains("[ -e devenv.nix ] && command -v devenv")
-                && s.contains("devenv shell -- sh -lc \"$sel\";")
-                && s.contains("export THEGN_SHELL_MARKER=\"$tg_marker\""),
+            s.contains("[ -n \"$tg_marker\" ] && [ -e devenv.nix ] && command -v devenv")
+                && s.contains("devenv shell -- sh -lc \"$sel\" thegn-shell \"$tg_marker\";")
+                && s.contains("sh -lc \"$sel\" thegn-shell \"$tg_marker\""),
             "devenv fallback runs the selector: {s}"
         );
         // Direct flake-devShell fallback when there's no .envrc: `nix develop
         // --command`, guarded on IN_NIX_SHELL so it no-ops when already active.
         assert!(
-            s.contains("[ -z \"$IN_NIX_SHELL\" ]")
+            s.contains("[ -n \"$tg_marker\" ] && [ -z \"$IN_NIX_SHELL\" ]")
                 && s.contains(
-                    "nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\";"
+                    "nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\" thegn-shell \"$tg_marker\";"
                 ),
             "flake nix-develop fallback runs the selector: {s}"
         );
-        assert!(s.contains(": > \"$THEGN_SHELL_MARKER/ran\"; exec \"$tgsh\" -l"));
-        assert!(!s.contains("&& exit"), "shell exit status must not control fallback: {s}");
+        assert!(s.contains(
+            "if [ -n \"$1\" ]; then : > \"$1/ran\" 2>/dev/null || :; fi; exec \"$tgsh\" -l"
+        ));
+        assert!(
+            !s.contains("&& exit"),
+            "shell exit status must not control fallback: {s}"
+        );
         // Entry order: direnv → devenv → flake → bare selector.
         let pos = |needle: &str| s.find(needle).unwrap();
         assert!(pos(".envrc") < pos("devenv.nix"));
         assert!(pos("devenv.nix") < pos("flake.nix"));
-        assert!(pos("flake.nix") < pos("sh -lc \"$sel\"; status=$?"));
+        assert!(pos("flake.nix") < pos("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_script_launches_once_after_toolchain_entry_and_failure() {
+        let root = tempfile::tempdir().expect("temporary shell fixture");
+        let bin = root.path().join(".nix-profile/bin");
+        std::fs::create_dir_all(&bin).expect("create fixture bin");
+        let launched = root.path().join("launches");
+        std::fs::write(root.path().join(".envrc"), "").expect("create envrc");
+        write_tool(
+            &bin,
+            "fish",
+            "#!/bin/sh\nprintf x >> \"$THEGN_TEST_LAUNCH_COUNT\"\nexit 23\n",
+        );
+        write_tool(
+            &bin,
+            "direnv",
+            "#!/bin/sh\nunset THEGN_SHELL_MARKER\nshift 2\nexec \"$@\"\n",
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(oci_login_snippet_for("fish"))
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PATH", format!("{}:/bin", bin.display()))
+            .env("SHELL", "/bin/sh")
+            .env("THEGN_TEST_LAUNCH_COUNT", &launched)
+            .status()
+            .expect("run generated shell script");
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read(&launched).expect("read launch count").len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_script_falls_back_when_loader_fails() {
+        let root = tempfile::tempdir().expect("temporary shell fixture");
+        let bin = root.path().join(".nix-profile/bin");
+        std::fs::create_dir_all(&bin).expect("create fixture bin");
+        let launched = root.path().join("launches");
+        std::fs::write(root.path().join(".envrc"), "").expect("create envrc");
+        write_tool(
+            &bin,
+            "fish",
+            "#!/bin/sh\nprintf x >> \"$THEGN_TEST_LAUNCH_COUNT\"\nexit 23\n",
+        );
+        write_tool(&bin, "direnv", "#!/bin/sh\nexit 19\n");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(oci_login_snippet_for("fish"))
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PATH", format!("{}:/bin", bin.display()))
+            .env("SHELL", "/bin/sh")
+            .env("THEGN_TEST_LAUNCH_COUNT", &launched)
+            .status()
+            .expect("run generated shell script");
+        assert!(!status.success());
+        assert_eq!(
+            std::fs::read(&launched).expect("read launch count").len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_script_launches_bare_shell_when_marker_creation_fails() {
+        let root = tempfile::tempdir().expect("temporary shell fixture");
+        let bin = root.path().join(".nix-profile/bin");
+        std::fs::create_dir_all(&bin).expect("create fixture bin");
+        let launched = root.path().join("launches");
+        std::fs::write(root.path().join(".envrc"), "").expect("create envrc");
+        write_tool(
+            &bin,
+            "fish",
+            "#!/bin/sh\nprintf x >> \"$THEGN_TEST_LAUNCH_COUNT\"\nexit 23\n",
+        );
+        write_tool(&bin, "mktemp", "#!/bin/sh\nexit 1\n");
+        write_tool(&bin, "direnv", "#!/bin/sh\nexit 19\n");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(oci_login_snippet_for("fish"))
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PATH", format!("{}:/bin", bin.display()))
+            .env("SHELL", "/bin/sh")
+            .env("THEGN_TEST_LAUNCH_COUNT", &launched)
+            .status()
+            .expect("run generated shell script");
+        assert!(!status.success());
+        assert_eq!(
+            std::fs::read(&launched).expect("read launch count").len(),
+            1
+        );
     }
 }
