@@ -788,6 +788,20 @@ the agent entry: `model` replaces, `env` overlays key by key, a non-empty
 - WHEN `coder` has `model = "a"` and stage `review` has `model = "b"`
 - THEN `session open --agent coder` runs with `a` and `session open --agent coder --stage review` runs with `b`
 
+### Requirement: Unattended stage validations use a sealed environment
+
+The stage executor SHALL clear the daemon's inherited environment before
+starting worker-written validation commands. It SHALL restore only the sealed
+sandbox environment allowlist and the sandbox spec's environment keys, while
+filtering sensitive keys and Git redirection variables.
+
+#### Scenario: A daemon token is present during validation
+
+- WHEN the daemon environment contains `FOO_API_TOKEN` and a stage validation
+  prints its environment
+- THEN the validation output SHALL NOT contain the token or other sensitive
+  daemon environment values
+
 ### Requirement: pi is a launchable harness
 
 The closed harness registry SHALL include `pi` with headless form `pi -p

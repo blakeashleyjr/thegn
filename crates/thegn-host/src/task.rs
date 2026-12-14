@@ -317,12 +317,10 @@ fn scrubs_credentials(job_name: &str) -> bool {
     job_name.starts_with(crate::daemon::stage_executor::SLOT_PREFIX)
 }
 
-/// Remove the drain's scrubbed variables from a local executor validation.
+/// Give a local executor validation the sealed gate's allowlisted environment.
 fn scrub_credentials(cmd: &mut Command, job_name: &str, remote: bool) {
     if scrubs_credentials(job_name) && !remote {
-        for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
-            cmd.env_remove(var);
-        }
+        crate::gate_sandbox::scrub_sealed_env(cmd, &[]);
     }
 }
 
@@ -1848,28 +1846,26 @@ mod tests {
     }
 
     #[test]
-    fn executor_validation_jobs_scrub_the_drain_credentials() {
-        let removed = |cmd: &Command| -> Vec<String> {
-            cmd.get_envs()
-                .filter(|(_, value)| value.is_none())
-                .map(|(key, _)| key.to_string_lossy().into_owned())
-                .collect()
-        };
+    fn executor_validation_jobs_use_the_sealed_environment() {
         let mut validation = Command::new("true");
+        validation.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut validation, "validate:test", false);
-        let gone = removed(&validation);
-        for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
-            assert!(gone.iter().any(|g| g == var), "{var} kept: {gone:?}");
-        }
+        assert!(validation
+            .get_envs()
+            .all(|(key, _)| key != std::ffi::OsStr::new("FOO_API_TOKEN")));
         let mut user_job = Command::new("true");
+        user_job.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut user_job, "test", false);
-        assert!(removed(&user_job).is_empty());
+        assert!(user_job
+            .get_envs()
+            .any(|(key, value)| key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()));
         let mut remote = Command::new("true");
+        remote.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut remote, "validate:test", true);
-        assert!(
-            removed(&remote).is_empty(),
-            "remote transport keeps its env"
-        );
+        assert!(remote
+            .get_envs()
+            .any(|(key, value)| key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()),
+            "remote transport keeps its env");
     }
 
     #[test]

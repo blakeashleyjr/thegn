@@ -889,6 +889,7 @@ mod tests {
     fn the_sealed_env_scrub_drops_explicit_and_listed_credentials() {
         let mut command = std::process::Command::new("true");
         command
+            .env("FOO_API_TOKEN", "sentinel")
             .env("FOO_API_KEY", "x")
             .env("AWS_ACCESS_KEY_ID", "AKIA")
             .env("GIT_SSH_COMMAND", "ssh -i k")
@@ -917,6 +918,7 @@ mod tests {
                 .and_then(|(_, v)| v.clone())
         };
         for key in [
+            "FOO_API_TOKEN",
             "FOO_API_KEY",
             "AWS_ACCESS_KEY_ID",
             "GIT_SSH_COMMAND",

@@ -613,7 +613,7 @@ async fn validation_sandbox(
 /// Run `command` inside `spec` (blocking): the guarded sandbox entry (which
 /// masks the daemon control socket dir, the state run dir, the runtime dir and
 /// the Lead control dir exactly as for worker panes), the `thegn.slice` CPU
-/// cap, the drain's credential scrub and a git-env scrub, in the lane's own
+/// cap, the sealed environment scrub and a git-env scrub, in the lane's own
 /// worktree, with the configured timeout. The child's process group is owned
 /// by the platform's bounded runner (`platform::bounded_validation`): waited
 /// on, killed on timeout or cancel, fully reaped. Where no bounded runner
@@ -651,17 +651,19 @@ fn run_in_sandbox(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
-        cmd.env_remove(var);
-    }
-    for var in thegn_core::util::GIT_ENV_VARS {
-        cmd.env_remove(var);
-    }
+    scrub_validation_env(&mut cmd, &spec.env);
     let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
     if let Some(reason) = scope_setup_failure(&argv, &run.end, &run.text) {
         return SandboxedRun::Refused(reason);
     }
     sandboxed_end(run.end, timeout_secs, run.text)
+}
+
+fn scrub_validation_env(cmd: &mut std::process::Command, keep: &[(String, String)]) {
+    crate::gate_sandbox::scrub_sealed_env(cmd, keep);
+    for var in thegn_core::util::GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
 }
 
 fn scope_setup_failure(
@@ -1277,6 +1279,31 @@ mod tests {
         assert!(!enabled(&staged(true, vec![])));
         assert!(!enabled(&staged(false, vec![stage("code", None)])));
         assert!(enabled(&staged(true, vec![stage("code", None)])));
+    }
+
+    #[test]
+    fn validation_environment_drops_a_sensitive_parent_token() {
+        let mut command = std::process::Command::new("true");
+        command
+            .env("FOO_API_TOKEN", "sentinel")
+            .env("PATH", "/bin")
+            .env("GIT_DIR", "/tmp/other-repo");
+        scrub_validation_env(&mut command, &[]);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter().all(|(key, _)| key != "FOO_API_TOKEN"),
+            "sensitive parent token reached validation: {envs:?}"
+        );
+        assert!(envs.iter().all(|(key, _)| key != "GIT_DIR"));
+        assert!(envs.iter().any(|(key, value)| key == "PATH" && value.as_deref() == Some("/bin")));
     }
 
     #[test]
