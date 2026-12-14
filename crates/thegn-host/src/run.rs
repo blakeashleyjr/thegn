@@ -2308,12 +2308,7 @@ fn run_quit_body(
 }
 
 fn shutdown_shares(share_supervisor: &mut crate::share::ShareSupervisor) {
-    for (worktree, port, generation) in share_supervisor.shutdown_all() {
-        let op = crate::share::SharePersist::DeleteIfOwned {
-            worktree,
-            port,
-            generation,
-        };
+    for op in share_supervisor.shutdown_all() {
         crate::db_task::persist_critical(move |db| crate::share::apply_share_persist(db, op));
     }
 }

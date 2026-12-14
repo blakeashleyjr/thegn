@@ -57,12 +57,13 @@ pub(crate) fn oci_login_snippet() -> String {
         .iter()
         .map(|s| format!("[ -z \"$tgsh\" ] && command -v {s} >/dev/null 2>&1 && tgsh={s}; "))
         .collect();
-    let sel = format!("tgsh=\"\"; {probe}: \"${{tgsh:=/bin/sh}}\"; exec \"$tgsh\" -l");
+    let sel = format!(
+        "tgsh=\"\"; {probe}: \"${{tgsh:=/bin/sh}}\"; : > \"$THEGN_SHELL_MARKER/ran\"; exec \"$tgsh\" -l"
+    );
     // Toolchain entries, most-specific first; each runs the selector `$sel` WITH
     // the project env loaded, so the login shell is chosen from inside it, and
-    // `&& exit` closes the pane on a clean shell exit. ANY failure to LOAD the
-    // toolchain (build error, missing/old tool) returns non-zero before `$sel`
-    // runs and falls through to the next entry — never worse than a bare shell:
+    // The marker closes the pane after any selected-shell exit. A toolchain
+    // load failure leaves it absent and falls through to the next entry:
     //  - `.envrc` ⇒ `direnv exec . sh -lc "$sel"` (covers `use flake`, `use
     //    devenv`, …): direnv applies the env itself — flavor-proof, no eval.
     //    Build progress (stderr) still shows in the pane.
@@ -72,16 +73,21 @@ pub(crate) fn oci_login_snippet() -> String {
     //    already-active devShell isn't re-entered.
     // `$sel` carries a `"` (`exec "$tgsh" -l`), so it is single-quoted for the
     // `-lc` argument; the selector itself uses no single quotes.
-    let devshell = "if command -v direnv >/dev/null 2>&1 && [ -e .envrc ]; then \
-             direnv exec . sh -lc \"$sel\" && exit; \
+    let devshell = "tg_marker=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-shell.XXXXXX\") || exit; \
+         export THEGN_SHELL_MARKER=\"$tg_marker\"; \
+         if command -v direnv >/dev/null 2>&1 && [ -e .envrc ]; then \
+             direnv exec . sh -lc \"$sel\"; \
+             if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; \
          if [ -e devenv.nix ] && command -v devenv >/dev/null 2>&1; then \
-             devenv shell -- sh -lc \"$sel\" && exit; \
+             devenv shell -- sh -lc \"$sel\"; \
+             if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; \
          if [ -z \"$IN_NIX_SHELL\" ] && [ -e flake.nix ] && command -v nix >/dev/null 2>&1; then \
-             nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\" && exit; \
+             nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\"; \
+             if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; ";
-    format!("{path_export}sel='{sel}'; {devshell}exec sh -lc \"$sel\"")
+    format!("{path_export}sel='{sel}'; {devshell}sh -lc \"$sel\"; status=$?; rm -rf \"$tg_marker\"; exit \"$status\"")
 }
 
 #[cfg(test)]
@@ -89,7 +95,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oci_snippet_selects_shell_inside_the_loaded_toolchain() {
+    fn oci_snippet_falls_through_only_before_the_selected_shell_runs() {
         let s = oci_login_snippet();
         // The selector is defined ONCE into `$sel` and re-runs the first-match
         // probe (host-preferred → zsh → bash → sh, else /bin/sh) then execs the
@@ -108,7 +114,7 @@ mod tests {
         );
         // Ends by running the selector in the base env when no toolchain loaded.
         assert!(
-            s.ends_with("exec sh -lc \"$sel\""),
+            s.ends_with("sh -lc \"$sel\"; status=$?; rm -rf \"$tg_marker\"; exit \"$status\""),
             "base-env fallback runs the selector: {s}"
         );
         // Each toolchain entry runs the SELECTOR as its `--command`, so the shell
@@ -119,7 +125,9 @@ mod tests {
         // flake devShell evaluates (`export: …: bad variable name` → exit 2 →
         // pane crash-loop).
         assert!(
-            s.contains("[ -e .envrc ]") && s.contains("direnv exec . sh -lc \"$sel\" && exit"),
+            s.contains("[ -e .envrc ]")
+                && s.contains("direnv exec . sh -lc \"$sel\";")
+                && s.contains("if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi"),
             "direnv entry runs the selector: {s}"
         );
         assert!(
@@ -133,7 +141,8 @@ mod tests {
         // Pure-devenv fallback, guarded so any failure falls through.
         assert!(
             s.contains("[ -e devenv.nix ] && command -v devenv")
-                && s.contains("devenv shell -- sh -lc \"$sel\" && exit"),
+                && s.contains("devenv shell -- sh -lc \"$sel\";")
+                && s.contains("export THEGN_SHELL_MARKER=\"$tg_marker\""),
             "devenv fallback runs the selector: {s}"
         );
         // Direct flake-devShell fallback when there's no .envrc: `nix develop
@@ -141,14 +150,16 @@ mod tests {
         assert!(
             s.contains("[ -z \"$IN_NIX_SHELL\" ]")
                 && s.contains(
-                    "nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\""
+                    "nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\";"
                 ),
             "flake nix-develop fallback runs the selector: {s}"
         );
+        assert!(s.contains(": > \"$THEGN_SHELL_MARKER/ran\"; exec \"$tgsh\" -l"));
+        assert!(!s.contains("&& exit"), "shell exit status must not control fallback: {s}");
         // Entry order: direnv → devenv → flake → bare selector.
         let pos = |needle: &str| s.find(needle).unwrap();
         assert!(pos(".envrc") < pos("devenv.nix"));
         assert!(pos("devenv.nix") < pos("flake.nix"));
-        assert!(pos("flake.nix") < pos("exec sh -lc \"$sel\""));
+        assert!(pos("flake.nix") < pos("sh -lc \"$sel\"; status=$?"));
     }
 }

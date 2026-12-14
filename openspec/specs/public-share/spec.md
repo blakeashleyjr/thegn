@@ -173,3 +173,34 @@ credentials.
 - **THEN** it is materialized with private permissions before spawn and removed
   after a failed start or normal stop
 - **AND** the serialized plan and cleanup diagnostics redact its contents
+
+### Requirement: Preserve uncertain sidecar teardown during host shutdown
+
+The host SHALL allow only one owner to claim a sidecar serve teardown. It SHALL
+not hold the teardown mutex while invoking the blocking sidecar operation. On
+host shutdown, a Tailscale share whose teardown may still be running SHALL keep
+a saved `stopping` row so startup does not restore it as active.
+
+#### Scenario: Stop races with sidecar serve startup
+
+- **WHEN** stop arrives while `serve up` is in flight
+- **THEN** either the stop worker or the supervisor claims and runs teardown
+- **AND** the other path does not run teardown again
+- **AND** the teardown mutex remains available while the sidecar command runs
+
+#### Scenario: Host exits during sidecar teardown
+
+- **WHEN** host shutdown occurs before sidecar teardown is confirmed
+- **THEN** the saved share row remains in `stopping` state
+- **AND** startup does not restore it as an active share
+
+### Requirement: Do not respawn a shell after a selected login shell exits
+
+The interactive pane snippet SHALL fall through to another toolchain only when
+the toolchain failed before executing the selected login shell. Any selected
+login shell exit, including a nonzero exit, SHALL close the pane.
+
+#### Scenario: Login shell exits nonzero inside a toolchain
+
+- **WHEN** the selected login shell exits nonzero under direnv, devenv or nix
+- **THEN** the pane does not try another toolchain or start a bare shell

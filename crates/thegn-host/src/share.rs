@@ -63,6 +63,12 @@ pub(crate) enum SharePersist {
         provider: String,
         url: String,
     },
+    MarkStopping {
+        worktree: String,
+        port: u16,
+        generation: u64,
+        provider: String,
+    },
     DeleteIfOwned {
         worktree: String,
         port: u16,
@@ -146,6 +152,18 @@ pub(crate) fn apply_share_persist(db: &thegn_core::db::Db, op: SharePersist) {
                 db.upsert_share(&worktree, port, generation, &provider, Some(&url), "up")
             {
                 tracing::debug!(target: "thegn::db", %error, "share persist failed");
+            }
+        }
+        SharePersist::MarkStopping {
+            worktree,
+            port,
+            generation,
+            provider,
+        } => {
+            if let Err(error) =
+                db.upsert_share(&worktree, port, generation, &provider, None, "stopping")
+            {
+                tracing::debug!(target: "thegn::db", %error, "share stopping persist failed");
             }
         }
         SharePersist::DeleteIfOwned {
@@ -340,6 +358,10 @@ struct Shared {
     teardown: Mutex<Option<ServeTeardown>>,
 }
 
+fn take_teardown(shared: &Shared) -> Option<ServeTeardown> {
+    shared.teardown.lock().unwrap().take()
+}
+
 impl Shared {
     fn new() -> Arc<Self> {
         Arc::new(Shared {
@@ -394,7 +416,7 @@ impl ShareInstance {
             }
         }
         // Sidecar-serve teardown shells into the VPN sidecar; do it off the loop.
-        if let Some(td) = self.shared.teardown.lock().unwrap().clone() {
+        if let Some(td) = take_teardown(&self.shared) {
             let tx = self.event_tx.clone();
             let waker = self.event_waker.clone();
             let worker_tx = tx.clone();
@@ -858,17 +880,27 @@ impl ShareSupervisor {
     }
 
     /// Immediately kill every child (teardown on quit).
-    pub fn shutdown_all(&mut self) -> Vec<(String, u16, u64)> {
+    pub(crate) fn shutdown_all(&mut self) -> Vec<SharePersist> {
         let stopping = self
             .instances
             .iter()
-            .filter(|instance| matches!(instance.state, ShareState::Stopping))
-            .map(|instance| {
-                (
-                    instance.worktree.clone(),
-                    instance.port,
-                    instance.generation,
-                )
+            .filter_map(|instance| {
+                if provider_teardown_is_shared(instance.provider) {
+                    Some(SharePersist::MarkStopping {
+                        worktree: instance.worktree.clone(),
+                        port: instance.port,
+                        generation: instance.generation,
+                        provider: instance.provider.to_string(),
+                    })
+                } else if matches!(instance.state, ShareState::Stopping) {
+                    Some(SharePersist::DeleteIfOwned {
+                        worktree: instance.worktree.clone(),
+                        port: instance.port,
+                        generation: instance.generation,
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
         for i in &self.instances {
@@ -1059,15 +1091,20 @@ fn supervise(
             );
             match share::serve_up_for_worktree(&sidecar, std::path::Path::new(&worktree), &serve) {
                 Ok(url) => {
-                    *shared.teardown.lock().unwrap() = Some(ServeTeardown {
-                        sidecar,
+                    let teardown = ServeTeardown {
+                        sidecar: sidecar.clone(),
                         serve: serve.clone(),
-                    });
+                    };
+                    *shared.teardown.lock().unwrap() = Some(teardown);
                     if shared.shutdown.load(Ordering::SeqCst) {
+                        let Some(teardown) = take_teardown(&shared) else {
+                            // The stop path already claimed teardown and will report its result.
+                            return;
+                        };
                         match share::serve_down_for_worktree(
-                            &shared.teardown.lock().unwrap().as_ref().unwrap().sidecar,
+                            &teardown.sidecar,
                             std::path::Path::new(&worktree),
-                            &serve,
+                            &teardown.serve,
                         ) {
                             Ok(()) => emit(ShareEvent::Down {
                                 worktree,
@@ -1231,6 +1268,26 @@ mod tests {
         // The reaped flag protects against PID reuse; the svc test
         // `stop_handle_is_idempotent_and_never_signals_a_reaped_child` covers
         // that behavior directly.
+    }
+
+    #[test]
+    fn sidecar_teardown_has_one_claimant_and_releases_the_mutex_before_work() {
+        let shared = Shared::new();
+        *shared.teardown.lock().unwrap() = Some(ServeTeardown {
+            sidecar: "example-sidecar".into(),
+            serve: thegn_svc::share::ServePlan {
+                up_argv: Vec::new(),
+                down_argv: Vec::new(),
+                scheme: "https".into(),
+                port: 3000,
+            },
+        });
+
+        let claimed = take_teardown(&shared).expect("first teardown claimant");
+        // A teardown operation can reacquire the mutex while using the cloned data.
+        assert!(shared.teardown.lock().unwrap().is_none());
+        assert_eq!(claimed.sidecar, "example-sidecar");
+        assert!(take_teardown(&shared).is_none());
     }
 
     #[test]
@@ -1992,7 +2049,7 @@ mod tests {
     }
 
     #[test]
-    fn stopping_share_is_deleted_on_quit_before_down_and_not_restored() {
+    fn stopping_sidecar_share_is_retained_as_stopping_on_quit() {
         let db = thegn_core::db::Db::open_memory().expect("in-memory database");
         let generation = 102;
         apply_share_persist(
@@ -2001,7 +2058,7 @@ mod tests {
                 worktree: "/wt".into(),
                 port: 3000,
                 generation,
-                provider: "bore".into(),
+                provider: "tailscale".into(),
                 url: "https://a.test".into(),
             },
         );
@@ -2010,7 +2067,7 @@ mod tests {
             worktree: "/wt".into(),
             port: 3000,
             generation,
-            provider: "bore",
+            provider: "tailscale",
             public: true,
             state: ShareState::Up(PublicEndpoint::parse_url("https://a.test").expect("valid URL")),
             shared: Shared::new(),
@@ -2021,22 +2078,23 @@ mod tests {
         let stopped = sup.stop_with("/wt", Some(3000), |_| Ok(()));
         assert_eq!(stopped.pending, vec![(3000, generation)]);
 
-        // Quit may run before the worker's Down reaches the loop. shutdown_all
-        // returns exactly the stopping owner, and startup only restores "up" rows.
+        // Quit may happen while the detached sidecar teardown is still running.
+        // Preserve a retryable row so startup will not resurrect the share as up.
         let stopping = sup.shutdown_all();
-        assert_eq!(stopping, vec![("/wt".to_string(), 3000, generation)]);
-        for (worktree, port, generation) in stopping {
-            apply_share_persist(
-                &db,
-                SharePersist::DeleteIfOwned {
-                    worktree,
-                    port,
-                    generation,
-                },
-            );
+        assert!(matches!(
+            stopping.as_slice(),
+            [SharePersist::MarkStopping { generation: g, .. }] if *g == generation
+        ));
+        for op in stopping {
+            apply_share_persist(&db, op);
         }
         let rows = db.list_shares().expect("list saved shares");
-        assert!(!rows.iter().any(|row| row.state == "up"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "stopping");
+        assert_eq!(
+            restore_plan(&rows[0], std::process::id(), |_| None),
+            RestorePlan::Leave
+        );
     }
 
     #[test]
