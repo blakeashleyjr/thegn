@@ -368,7 +368,7 @@
       "issue": "THE-325",
       "project": "Client API & Remote Access",
       "changes": [],
-      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work \u2014 keeping secrets out of public-share client argv \u2014 is still In Progress and has no proposal yet."
+      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
     },
     {
       "issue": "THE-375",
@@ -891,7 +891,7 @@
     },
     {
       "issue": "THE-2332",
-      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
         "add-sqlite-attempt-recovery"
       ]
@@ -1110,7 +1110,7 @@
     },
     {
       "issue": "THE-2575",
-      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
         "add-job-contract-v0"
       ]
@@ -1443,14 +1443,14 @@
     },
     {
       "issue": "THE-2874",
-      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
         "add-cloud-workers"
       ]
     },
     {
       "issue": "THE-2876",
-      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
         "add-cloud-workers"
       ]
@@ -1648,6 +1648,27 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
+      ]
+    },
+    {
+      "issue": "THE-3128",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "provide-android-sdk-dev-shell"
+      ]
+    },
+    {
+      "issue": "THE-3144",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-session-list-live-state"
+      ]
+    },
+    {
+      "issue": "THE-3192",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-session-input-idempotency"
       ]
     },
     {
@@ -2057,24 +2078,10 @@
       ]
     },
     {
-      "issue": "THE-3128",
-      "project": "Cross-Platform Support & Verification",
+      "issue": "THE-3530",
+      "project": "Sandbox & Remote 01: Truth and fixes",
       "changes": [
-        "provide-android-sdk-dev-shell"
-      ]
-    },
-    {
-      "issue": "THE-3144",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-session-list-live-state"
-      ]
-    },
-    {
-      "issue": "THE-3192",
-      "project": "Client API & Remote Access",
-      "changes": [
-        "add-session-input-idempotency"
+        "the-3530-remote-control-plane-hardening"
       ]
     }
   ]

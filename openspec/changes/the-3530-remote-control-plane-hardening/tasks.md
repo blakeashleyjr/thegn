@@ -1,5 +1,6 @@
-- [x] Refuse option-shaped ssh hosts read from `worktrees.location`; end ssh options with `--`.
+- [x] Refuse option-shaped SSH destinations in checked resolution while preserving remote row classification; end ssh options with `--`.
 - [x] Bound remote/provider gitdir reads and writes with a deadline, killing and reaping on expiry.
-- [x] Make the ControlPath the literal destination and port so doctor and hygiene find the socket.
-- [x] Publish remote exclusive gitdir writes by hard link from a length-checked temporary.
-- [x] Regression tests for each in `remote.rs`.
+- [x] Derive ControlPath from the SSH-resolved user, host and port; share SSH-ready and concrete paths with doctor and hygiene.
+- [x] Publish exclusive remote gitdir writes with exact-name hard links, and validate overwrite and compare-and-swap payload lengths.
+- [x] Add regressions for config alias isolation, SSH control argv, refused-row pruning classification, raced-in directories, and short payloads.
+- [ ] Run central compile and focused regression tests after integration.
