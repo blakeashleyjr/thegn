@@ -9232,14 +9232,18 @@ fn prune_fixture_list(_b: Backend, argv: &[String]) -> Option<String> {
 
 #[test]
 fn prune_execute_reports_only_resources_whose_rm_succeeded() {
-    // The runtime refuses to remove image `aaa` and the volume; everything else
-    // succeeds. Before the fix every listed resource was reported removed.
+    // The runtime refuses to remove image `aaa` (by its managed tag) and the
+    // volume; everything else succeeds. Before the fix every listed resource
+    // was reported removed.
     let rep = prune_with(
         PruneKinds::all(),
         true,
         &[Backend::Podman],
         prune_fixture_list,
-        |_b, sub| !sub.iter().any(|a| a == "aaa" || a == "thegn-scratch"),
+        |_b, sub| {
+            !sub.iter()
+                .any(|a| a == "localhost/thegn/base:one" || a == "thegn-scratch")
+        },
     );
     assert_eq!(rep.containers, vec!["thegn-wt-gone"]);
     assert_eq!(rep.images, vec!["localhost/thegn/base:two"]);

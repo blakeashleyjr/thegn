@@ -429,7 +429,7 @@ fn image_reference_from_podman_names_array() {
     let owned = parse_owned_images(podman);
     assert_eq!(owned.len(), 1);
     assert_eq!(owned[0].reference, "localhost/thegn/base:abc");
-    assert_eq!(owned[0].remove_ref(), "deadbeef");
+    assert_eq!(owned[0].remove_ref(), "localhost/thegn/base:abc");
     assert_eq!(owned[0].size_bytes, Some(120_000_000));
 }
 

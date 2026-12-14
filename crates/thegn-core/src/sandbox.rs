@@ -925,7 +925,11 @@ impl EnterError {
                 "sandbox entry refused [{}]{}: {}",
                 refusal.class.label(),
                 match refusal.path.as_deref() {
-                    Some(path) => format!(" at `{}`", path.escape_debug()),
+                    // escape_debug keeps U+FFFD; spell it out so a lossy path is visible.
+                    Some(path) => format!(
+                        " at `{}`",
+                        path.escape_debug().to_string().replace('\u{fffd}', "\\u{fffd}")
+                    ),
                     None => String::new(),
                 },
                 refusal.class.remediation()

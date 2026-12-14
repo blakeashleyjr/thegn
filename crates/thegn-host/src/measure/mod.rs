@@ -650,7 +650,7 @@ mod lane_tests {
 
     #[test]
     fn lane_submit_retries_startup_after_backoff_and_runs_the_job() {
-        let lane = Lane::new("thegn-msr-injected-retry");
+        let lane = Lane::new("thegn-msr-inj");
         let attempts = AtomicU64::new(0);
         let first = lane.submit_with(
             Box::new(|| {}),
@@ -681,7 +681,7 @@ mod lane_tests {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = mpsc::sync_channel::<Job>(1);
                 let thread = std::thread::Builder::new()
-                    .name("thegn-msr-injected-retry".into())
+                    .name("thegn-msr-inj".into())
                     .spawn(move || {
                         while let Ok(job) = rx.recv() {
                             job();

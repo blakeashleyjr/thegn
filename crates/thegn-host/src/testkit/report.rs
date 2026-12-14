@@ -12,11 +12,16 @@ use crate::panel::{self, TestNode, TestNodeKind, TestState};
 
 /// Read reports matching `glob` that were modified at or after the run start.
 pub fn parse_glob_since(worktree: &Path, glob: &str, started_at: SystemTime) -> Vec<TestNode> {
+    // File mtimes come from a coarse kernel clock and can read slightly earlier
+    // than a fine-grained `now()` taken before the write; allow for that.
+    let since = started_at
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or(started_at);
     let mut nodes = Vec::new();
     for path in glob_files(worktree, glob) {
         if !std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| modified >= started_at)
+            .is_ok_and(|modified| modified >= since)
         {
             continue;
         }

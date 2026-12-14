@@ -403,7 +403,7 @@ mod tests {
                 "--filter",
                 "event=exec",
                 "--filter",
-                "event=die",
+                "event=exec_died",
             ]
         );
         assert_eq!(

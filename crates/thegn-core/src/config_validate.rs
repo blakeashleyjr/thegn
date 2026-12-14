@@ -3674,7 +3674,8 @@ sidebar_workspace_sort = "attention"
         std::fs::create_dir_all(&runtime).unwrap();
         let mut cfg = Config::default();
         cfg.sandbox.mounts = vec![fixture.path().display().to_string()];
-        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), fixture.real_path());
+        let home = std::path::Path::new("/nonexistent-home");
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), home);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
     }
@@ -3686,7 +3687,8 @@ sidebar_workspace_sort = "attention"
         std::fs::create_dir_all(&runtime).unwrap();
         let mut cfg = Config::default();
         cfg.sandbox.mounts = vec![fixture.real_path().display().to_string()];
-        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), fixture.real_path());
+        let home = std::path::Path::new("/nonexistent-home");
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), home);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
     }

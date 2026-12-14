@@ -1039,7 +1039,11 @@ mod tests {
 
     #[test]
     fn literal_mode_help_documents_ascii_case_and_word_boundaries() {
-        let help = include_str!("../../../docs/help/search-replace.md");
+        // Compare across the formatter's line wrapping.
+        let help = include_str!("../../../docs/help/search-replace.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(help.contains("Literal mode folds ASCII letters only"));
         assert!(help.contains("Literal whole-word boundaries always use ASCII `\\w` characters"));
         assert!(help.contains("regardless of the case option"));

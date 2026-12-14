@@ -1435,14 +1435,16 @@ mod tests {
             vec![8, 6],
             "fixture: older copy 8 lines back, newer 6"
         );
-        let newer = e.locate_line_span("needle", 6).expect("newer copy");
-        let older = e.locate_line_span("needle", 8).expect("older copy");
+        // THE-3536: search ordinals also count the live cursor row (the "$ "
+        // prompt), which the history ring omits, so each hint is one higher.
+        let newer = e.locate_line_span("needle", 7).expect("newer copy");
+        let older = e.locate_line_span("needle", 9).expect("older copy");
         assert_ne!(newer.1, older.1, "fixture has two distinct matches");
         // Physical offsets are 3 (newer) and 24 (older): the old row-distance
-        // rule would send hint 8 to the newer copy (|3-8| < |24-8|).
+        // rule would send hint 9 to the newer copy (|3-9| < |24-9|).
         assert_eq!(newer.1, -3);
         assert_eq!(older.1, -24);
-        assert_eq!(e.locate_line_span("needle", 7).expect("tie").1, newer.1);
+        assert_eq!(e.locate_line_span("needle", 8).expect("tie").1, newer.1);
     }
 
     #[test]

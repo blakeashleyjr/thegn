@@ -2094,10 +2094,8 @@ mod tests {
                 [wt.to_str().unwrap()],
             )
             .unwrap();
-        assert!(
-            db.worktrees().unwrap().is_empty(),
-            "exercise hidden legacy row"
-        );
+        // THE-3574: the registry list propagates row decode errors.
+        assert!(db.worktrees().is_err(), "exercise malformed legacy row");
         assert!(db.worktree_record(wt.to_str().unwrap()).is_err());
         let refs = || {
             let output = isolation

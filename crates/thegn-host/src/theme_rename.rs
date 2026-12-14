@@ -304,7 +304,7 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let expected: [u8; 32] = Sha256::digest(b"original").into();
         assert_eq!(
-            remove_if_unchanged(&path, expected, |_| Ok(())),
+            remove_if_unchanged(&path, expected, |path| std::fs::remove_file(path)),
             OldFileRemoval::Removed
         );
         assert!(!path.exists());

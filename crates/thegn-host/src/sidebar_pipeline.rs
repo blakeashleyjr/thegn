@@ -689,7 +689,7 @@ mod tests {
         let second = lanes_with_persisted_paths(&[], &paths);
         assert_eq!(first, second);
         assert_eq!(first.len(), 1, "duplicate durable paths collapse");
-        assert_eq!(first[0].key, "worktree:/repo/worktrees/old-pipeline");
+        assert_eq!(first[0].key, "durable worktree:/repo/worktrees/old-pipeline");
         assert_eq!(first[0].worktrees[0].path, paths[0]);
     }
 

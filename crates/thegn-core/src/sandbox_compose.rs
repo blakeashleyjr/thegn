@@ -4078,8 +4078,8 @@ mod tests {
             Backend::Docker,
             Some("tcp://example-host:2376"),
         );
-        crate::fsperm::write_owner_only_atomic(
-            &redirected.path().join(filename),
+        std::fs::write(
+            redirected.path().join(filename),
             worktree.to_string_lossy().as_bytes(),
         )
         .unwrap();

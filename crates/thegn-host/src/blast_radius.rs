@@ -1006,15 +1006,17 @@ mod tests {
             &a,
             "keeps",
             thegn_core::semantic::EntityKind::Function,
-            2,
+            1,
         );
         let drops = entity_id_at(
             &root_s,
             &a,
             "drops",
             thegn_core::semantic::EntityKind::Function,
-            3,
+            2,
         );
+        // Edges were recorded against the indexed (old) entity ids; the edited
+        // file moves both functions down a line.
         let edge = |src: &str| SemEdgeRow {
             src_id: src.to_string(),
             dst_id: g.clone(),
