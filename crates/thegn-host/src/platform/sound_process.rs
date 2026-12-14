@@ -34,18 +34,44 @@ pub(crate) fn run(
     args: &[String],
     cancellation: &std::sync::atomic::AtomicBool,
 ) -> SoundProcessOutcome {
-    run_bounded(program, args, cancellation, SOUND_HELPER_DEADLINE)
+    run_with_env(program, args, &[], cancellation)
 }
 
-/// Shared bounded subprocess implementation used by sound notification actions.
+/// `run` with extra environment variables. Players that cannot take a path
+/// as a plain argv item (PowerShell's `-Command` swallows every later argument
+/// as script text) receive it through `env` instead.
+pub(crate) fn run_with_env(
+    program: &str,
+    args: &[String],
+    env: &[(&'static str, std::ffi::OsString)],
+    cancellation: &std::sync::atomic::AtomicBool,
+) -> SoundProcessOutcome {
+    run_bounded_env(program, args, env, cancellation, SOUND_HELPER_DEADLINE)
+}
+
+/// `run_bounded_env` without extra environment, for tests that pick their own
+/// deadline.
+#[cfg(test)]
 pub(crate) fn run_bounded(
     program: &str,
     args: &[String],
     cancellation: &std::sync::atomic::AtomicBool,
     timeout: Duration,
 ) -> SoundProcessOutcome {
+    run_bounded_env(program, args, &[], cancellation, timeout)
+}
+
+/// Shared bounded subprocess implementation used by sound notification actions.
+fn run_bounded_env(
+    program: &str,
+    args: &[String],
+    env: &[(&'static str, std::ffi::OsString)],
+    cancellation: &std::sync::atomic::AtomicBool,
+    timeout: Duration,
+) -> SoundProcessOutcome {
     let mut command = std::process::Command::new(program);
     command.args(args);
+    command.envs(env.iter().map(|(k, v)| (k, v)));
     let limits = thegn_proc::Limits {
         kill_settle: CLEANUP_GRACE,
         ..thegn_proc::Limits::silent(timeout.checked_sub(CLEANUP_GRACE).unwrap_or(timeout))

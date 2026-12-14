@@ -56,6 +56,14 @@ pub(crate) trait SoundPlayer: Send + Sync {
     ) -> Result<(), SoundError>;
 }
 
+/// Environment variable carrying the sound file path to the PowerShell player.
+const POWERSHELL_PATH_VAR: &str = "THEGN_SOUND_PATH";
+
+/// The PowerShell player's whole `-Command` script. It reads the path from
+/// `POWERSHELL_PATH_VAR` so no caller-controlled text is ever parsed.
+const POWERSHELL_SCRIPT: &str =
+    "$p = New-Object Media.SoundPlayer $env:THEGN_SOUND_PATH; $p.PlaySync()";
+
 struct Player {
     id: &'static str,
     program: &'static str,
@@ -73,16 +81,27 @@ impl Player {
         }
     }
 
+    /// Environment the player needs on top of `Self::argv`. PowerShell's
+    /// `-Command` treats every argument after the script as more script text,
+    /// so the path cannot follow as an argv item (it would be parsed as
+    /// PowerShell); it travels in `THEGN_SOUND_PATH` and the script reads it
+    /// as data.
+    fn env(&self, path: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+        if self.powershell {
+            vec![(POWERSHELL_PATH_VAR, path.as_os_str().to_owned())]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn argv(&self, path: &Path, volume: f32) -> Vec<String> {
         if self.powershell {
-            // The path is a separate argv item after `--`; it is never shell
-            // quoted or interpolated into a command line.
+            // A fixed script: the path is never part of the command text.
             return vec![
                 "-NoProfile".into(),
+                "-NonInteractive".into(),
                 "-Command".into(),
-                "$p = New-Object Media.SoundPlayer $args[0]; $p.PlaySync()".into(),
-                "--".into(),
-                path.to_string_lossy().into_owned(),
+                POWERSHELL_SCRIPT.into(),
             ];
         }
         let mut args = self
@@ -133,8 +152,13 @@ impl SoundPlayer for Player {
         volume: f32,
         cancellation: &std::sync::atomic::AtomicBool,
     ) -> Result<(), SoundError> {
-        use super::sound_process::{SoundProcessOutcome as Outcome, run};
-        match run(self.program, &self.argv(path, volume), cancellation) {
+        use super::sound_process::{SoundProcessOutcome as Outcome, run_with_env};
+        match run_with_env(
+            self.program,
+            &self.argv(path, volume),
+            &self.env(path),
+            cancellation,
+        ) {
             Outcome::Exited(status) if status.success() => Ok(()),
             Outcome::Exited(_) => Err(SoundError::Failed),
             Outcome::Spawn(error) => Err(SoundError::Spawn(error)),
@@ -263,20 +287,79 @@ mod tests {
         );
     }
 
-    #[test]
-    fn powershell_provider_uses_a_fixed_script_and_path_argv() {
-        let player = Player {
+    fn powershell_player() -> Player {
+        Player {
             id: "powershell",
             program: "powershell",
             args: &[],
             formats: &["wav"],
             volume: false,
             powershell: true,
+        }
+    }
+
+    /// Regression (THE-3494): powershell.exe treats every argument after
+    /// `-Command <script>` as more script text, so a path passed as a trailing
+    /// argv item was parsed as PowerShell and the sound never played. The
+    /// script must be the last argument and the path must arrive via env.
+    #[test]
+    fn powershell_provider_passes_the_path_through_env_not_argv() {
+        let player = powershell_player();
+        let path = Path::new(r"C:\sounds\a b; Remove-Item x.wav");
+        let argv = player.argv(path, 1.0);
+        assert_eq!(argv.last().map(String::as_str), Some(POWERSHELL_SCRIPT));
+        assert_eq!(argv[argv.len() - 2], "-Command");
+        assert!(
+            argv.iter().all(|a| !a.contains("sounds") && a != "--"),
+            "path or separator leaked into the command line: {argv:?}"
+        );
+        assert!(POWERSHELL_SCRIPT.contains(&format!("$env:{POWERSHELL_PATH_VAR}")));
+        assert_eq!(
+            player.env(path),
+            [(POWERSHELL_PATH_VAR, path.as_os_str().to_owned())]
+        );
+    }
+
+    #[test]
+    fn non_powershell_providers_need_no_env() {
+        let player = Player {
+            powershell: false,
+            ..powershell_player()
         };
-        let argv = player.argv(Path::new("C:\\sounds\\a b.wav"), 1.0);
-        assert_eq!(argv[0], "-NoProfile");
-        assert_eq!(argv[3], "--");
-        assert_eq!(argv[4], r"C:\sounds\a b.wav");
-        assert!(!argv[2].contains("C:\\sounds"));
+        assert!(player.env(Path::new("/tmp/a.wav")).is_empty());
+    }
+
+    /// Plays a real (silent) WAV through the PowerShell player end to end.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_provider_plays_a_real_wav_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a b'; $x.wav");
+        std::fs::write(&path, silent_wav()).expect("write wav");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        powershell_player()
+            .play(&path, 1.0, &cancel)
+            .expect("powershell plays the wav");
+    }
+
+    /// A 10 ms mono 8 kHz 8-bit PCM WAV of silence.
+    #[cfg(windows)]
+    fn silent_wav() -> Vec<u8> {
+        let samples = 80u32;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + samples).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // mono
+        v.extend_from_slice(&8000u32.to_le_bytes()); // sample rate
+        v.extend_from_slice(&8000u32.to_le_bytes()); // byte rate
+        v.extend_from_slice(&1u16.to_le_bytes()); // block align
+        v.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&samples.to_le_bytes());
+        v.extend(std::iter::repeat_n(0x80u8, samples as usize));
+        v
     }
 }

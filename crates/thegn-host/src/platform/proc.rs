@@ -245,16 +245,28 @@ pub(crate) fn descendants_under(pid: u32) -> Option<Vec<ProcSample>> {
         let Some(ticks) = stat_starttime(pid) else {
             continue;
         };
-        let age_secs = uptime - ticks as f64 / ticks_per_sec;
-        if age_secs < 0.0 {
-            continue;
-        }
-        let Some(started) = now.checked_sub(std::time::Duration::from_secs_f64(age_secs)) else {
+        let Some(started) = started_at(now, uptime, ticks, ticks_per_sec) else {
             continue;
         };
         out.push(ProcSample { argv, started });
     }
     Some(out)
+}
+
+/// When a process with `starttime` `ticks` started, given the current
+/// `/proc/uptime` reading. `None` for an age that is negative or not finite
+/// (a broken or faked `/proc/uptime` can read NaN or infinity, and
+/// `Duration::from_secs_f64` panics on those) or that predates `now`'s epoch.
+#[cfg(any(target_os = "linux", test))]
+fn started_at(
+    now: std::time::Instant,
+    uptime: f64,
+    ticks: u64,
+    ticks_per_sec: f64,
+) -> Option<std::time::Instant> {
+    let age_secs = uptime - ticks as f64 / ticks_per_sec;
+    let age = std::time::Duration::try_from_secs_f64(age_secs).ok()?;
+    now.checked_sub(age)
 }
 
 /// `starttime` (field 22 of `/proc/<pid>/stat`, ticks since boot), parsed
@@ -1052,5 +1064,22 @@ mod tests {
         assert_eq!(tokens.len(), 20);
         let stat = format!("1234 (foo (bar)) {}", tokens.join(" "));
         assert_eq!(parse_stat_starttime(&stat), Some(42));
+    }
+
+    /// Regression (THE-3494): a NaN or infinite `/proc/uptime` reading made
+    /// `descendants_under` panic in `Duration::from_secs_f64`, because
+    /// `age_secs < 0.0` lets NaN through. Bad readings must skip the process.
+    #[test]
+    fn started_at_rejects_non_finite_and_negative_ages_without_panicking() {
+        let now = std::time::Instant::now();
+        assert_eq!(started_at(now, f64::NAN, 100, 100.0), None);
+        assert_eq!(started_at(now, f64::INFINITY, 100, 100.0), None);
+        assert_eq!(started_at(now, f64::NEG_INFINITY, 100, 100.0), None);
+        assert_eq!(started_at(now, 10.0, 100, f64::NAN), None);
+        assert_eq!(started_at(now, 0.5, 100, 100.0), None, "negative age");
+        assert_eq!(
+            started_at(now, 3.0, 100, 100.0),
+            now.checked_sub(std::time::Duration::from_secs(2))
+        );
     }
 }
