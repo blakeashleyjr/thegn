@@ -272,9 +272,6 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Read when `thegn job run` starts and when the daemon reconciles at start.
     ("jobs.*", NextUse, H::None),
     ("pipeline.*", NextUse, H::None),
-    ("workflow.paused", Live, H::None),
-    ("workflow.*", NextUse, H::None),
-    ("workflows.*", NextUse, H::None),
     ("skills.*", NextUse, H::None),
     // Newly spawned panes pick up the reloaded replay settings.
     ("replay.*", NextUse, H::None),

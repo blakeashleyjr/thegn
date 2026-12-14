@@ -104,7 +104,6 @@ pub mod config_ui;
 pub mod config_validate;
 pub mod config_voice;
 pub mod config_vpn;
-pub mod config_workflow;
 pub mod config_workers;
 pub mod config_weather;
 pub mod config_write;

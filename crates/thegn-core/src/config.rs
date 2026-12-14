@@ -393,9 +393,6 @@ pub use crate::config_notifications::{
     SoundConfig, SoundMode,
 };
 pub use crate::config_voice::{VoiceConfig, VoiceKind};
-pub use crate::config_workflow::{
-    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection, Workflows,
-};
 
 config_enum! {
     /// Where worktrees live on disk.
@@ -5787,10 +5784,6 @@ pub struct Config {
     /// displays it and never advances a stage itself. Empty by default.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
-    /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
-    /// The workflow planner validates and executes these declarative contracts.
-    pub workflow: WorkflowConfig,
-    pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
     pub skills: SkillsConfig,
@@ -6009,8 +6002,6 @@ impl Default for Config {
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
             pipeline: Pipeline::default(),
-            workflow: WorkflowConfig::default(),
-            workflows: Workflows::default(),
             skills: SkillsConfig::default(),
             replay: ReplayConfig::default(),
             recording: RecordingConfig::default(),
