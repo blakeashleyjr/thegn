@@ -535,18 +535,59 @@ fn kaneo_label_input_preserves_attach_and_detach_intent() {
 }
 
 #[test]
-fn branch_from_issue_uses_the_hydrated_session_root_without_git_lookup() {
+fn branch_from_issue_accepts_the_hydrated_home_path_for_named_sessions() {
     let session = crate::session::Session {
-        id: "/repo/main".into(),
+        id: "named-session".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "repo/home",
+            crate::session::GroupKind::Home,
+            "/repo/main/subdir",
+        )],
         ..Default::default()
     };
-    assert_eq!(active_repo_root(&session), Some(PathBuf::from("/repo/main")));
+    assert_eq!(
+        active_repo_root(&session),
+        Some(PathBuf::from("/repo/main/subdir"))
+    );
 
-    let legacy = crate::session::Session {
-        id: "default".into(),
+    let first_run = crate::session::Session {
+        id: "/repo/main/subdir".into(),
         ..Default::default()
     };
-    assert_eq!(active_repo_root(&legacy), None);
+    assert_eq!(
+        active_repo_root(&first_run),
+        Some(PathBuf::from("/repo/main/subdir"))
+    );
+}
+
+#[test]
+fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("main");
+    let linked = root.join(".worktrees/issue-1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+
+    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    let run_git = |args: &[&str]| {
+        assert!(
+            thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?}"
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let linked_arg = linked.to_string_lossy().into_owned();
+    run_git(&["worktree", "add", "-q", "-b", "issue-1", &linked_arg]);
+
+    assert_eq!(resolve_issue_branch_root(&linked).unwrap(), root);
 }
 
 #[test]
@@ -556,20 +597,42 @@ fn pending_issue_links_are_isolated_by_creation_generation() {
         (12, "issue-b".to_string()),
     ]);
 
+    // Completion order is independent of creation order: each terminal event
+    // consumes only its own generation's issue link.
+    assert_eq!(
+        take_pending_issue_link(&mut pending, 12),
+        Some("issue-b".into())
+    );
     assert_eq!(
         take_pending_issue_link(&mut pending, 11),
         Some("issue-a".into())
     );
-    assert_eq!(pending.get(&12).map(String::as_str), Some("issue-b"));
-    discard_pending_issue_link(&mut pending, 12);
+    pending.insert(13, "issue-c".into());
+    pending.insert(14, "issue-d".into());
+    assert_eq!(
+        take_pending_issue_link_for_halted(&mut pending, 13, Some("/repo/retained")),
+        Some(("/repo/retained".into(), "issue-c".into()))
+    );
+    assert_eq!(take_pending_issue_link_for_halted(&mut pending, 14, None), None);
+    pending.extend([
+        (15, "issue-e".into()),
+        (16, "issue-f".into()),
+    ]);
+    discard_pending_issue_link(&mut pending, 15);
+    assert_eq!(take_pending_issue_link(&mut pending, 16), Some("issue-f".into()));
     assert!(pending.is_empty());
 }
 
 #[test]
 fn agent_dispatch_failures_are_alert_notifications() {
-    let (message, priority) = dispatch_failure_alert("agent dispatch: failed".into());
-    assert_eq!(message, "agent dispatch: failed");
-    assert_eq!(priority, thegn_core::notification::Priority::Alert);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    send_dispatch_failure_alert(&tx, "agent dispatch: pre-create hook blocked".into());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::hydrate::RefreshKind::Toast { message, priority })
+            if message == "agent dispatch: pre-create hook blocked"
+                && priority == thegn_core::notification::Priority::Alert
+    ));
 }
 
 #[test]

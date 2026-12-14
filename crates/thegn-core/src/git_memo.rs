@@ -701,6 +701,10 @@ struct GitDiscoveryInput {
 
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
+    #[expect(
+        clippy::manual_ok_err,
+        reason = "the ignored-result ratchet rejects a bare `.ok()` here"
+    )]
     let dot_git_meta = match std::fs::metadata(&dot_git) {
         Ok(metadata) => Some(metadata),
         Err(_) => None,

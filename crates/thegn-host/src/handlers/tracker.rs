@@ -17,7 +17,6 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::actions::open_url_detached;
 use crate::chrome::FrameModel;
 use crate::hydrate::active_tab_path;
-use crate::naming::issue_branch_tail;
 
 pub(crate) fn panel_issue_router(
     app_cfg: &thegn_core::config::Config,
@@ -261,7 +260,13 @@ fn parse_kaneo_label_input(text: &str) -> Result<(bool, String), &'static str> {
 }
 
 fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
-    session.repo_root().map(Path::to_path_buf)
+    session.repo_root().map(Path::to_path_buf).or_else(|| {
+        session
+            .worktrees
+            .iter()
+            .find(|group| group.kind == crate::session::GroupKind::Home)
+            .map(|group| PathBuf::from(&group.path))
+    })
 }
 
 pub(crate) fn discard_pending_issue_link(
@@ -271,6 +276,11 @@ pub(crate) fn discard_pending_issue_link(
     pending_issue_link.remove(&generation);
 }
 
+pub(crate) fn resolve_issue_branch_root(candidate: &Path) -> Result<PathBuf, String> {
+    thegn_core::repo::main_worktree(candidate)
+        .ok_or_else(|| "branch-from-issue: repository root could not be resolved".to_string())
+}
+
 fn take_pending_issue_link(
     pending_issue_link: &mut std::collections::HashMap<u64, String>,
     generation: u64,
@@ -278,8 +288,29 @@ fn take_pending_issue_link(
     pending_issue_link.remove(&generation)
 }
 
-fn dispatch_failure_alert(message: String) -> (String, thegn_core::notification::Priority) {
-    (message, thegn_core::notification::Priority::Alert)
+pub(crate) fn take_pending_issue_link_for_halted(
+    pending_issue_link: &mut std::collections::HashMap<u64, String>,
+    generation: u64,
+    retained_path: Option<&str>,
+) -> Option<(String, String)> {
+    let Some(path) = retained_path else {
+        discard_pending_issue_link(pending_issue_link, generation);
+        return None;
+    };
+    take_pending_issue_link(pending_issue_link, generation)
+        .map(|issue_id| (path.to_string(), issue_id))
+}
+
+fn send_dispatch_failure_alert(
+    refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    message: String,
+) {
+    if let Err(error) = refresh_tx.send(crate::hydrate::RefreshKind::Toast {
+        message: crate::hydrate_tracker::prepare_tracker_toast_message(&message),
+        priority: thegn_core::notification::Priority::Alert,
+    }) {
+        tracing::debug!(%error, "failed to send tracker toast");
+    }
 }
 
 pub(crate) fn next_issue_project_filter(
@@ -869,24 +900,27 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
             active_root.ok_or_else(|| "branch-from-issue: not inside a git repository".to_string())
         };
         match root_result {
-            Ok(root) => {
-                let tail = issue_branch_tail(&number, &title, hint.as_deref());
-                crate::run::begin_worktree_preset(
-                    root,
-                    crate::keymap::NameSpec::Fixed(tail),
-                    None,
-                    None,
-                    None,
-                    ctx.cfg,
-                    ctx.create_gen,
-                    ctx.create_tx,
-                    ctx.waker,
-                    ctx.inflight,
-                    ctx.wizard_ui,
-                    ctx.model,
-                );
-                ctx.pending_issue_link.insert(*ctx.create_gen, issue_id);
-                ctx.model.status = format!("Branching worktree for {number}…");
+            Ok(candidate) => {
+                let tx = ctx.refresh_tx.clone();
+                let waker = ctx.waker.clone();
+                ctx.model.status = format!("Resolving repository for {number}…");
+                tokio::task::spawn_blocking(move || {
+                    let result = resolve_issue_branch_root(&candidate);
+                    if let Err(error) =
+                        tx.send(crate::hydrate::RefreshKind::IssueBranchRootResolved {
+                            issue_id,
+                            number,
+                            title,
+                            hint,
+                            result,
+                        })
+                    {
+                        tracing::debug!(%error, "failed to send branch-from-issue root");
+                    }
+                    if let Err(error) = waker.wake() {
+                        tracing::debug!(%error, "failed to wake after branch-from-issue root");
+                    }
+                });
             }
             Err(error) => ctx.model.status = error,
         }
@@ -1086,13 +1120,10 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
 
             let fail = |message: &str| {
                 thegn_core::msg::warn(message);
-                let (message, priority) = dispatch_failure_alert(message.to_string());
-                crate::hydrate_tracker::send_tracker_toast(
-                    &refresh_tx,
-                    &wk2,
-                    message,
-                    priority,
-                );
+                send_dispatch_failure_alert(&refresh_tx, message.to_string());
+                if let Err(error) = wk2.wake() {
+                    tracing::debug!(%error, "failed to wake after tracker toast");
+                }
             };
 
             // Find the repo root from the active worktree path.
@@ -1398,14 +1429,22 @@ pub(crate) fn on_worktree_created(
     waker: TerminalWaker,
 ) {
     if let Some(issue_id) = take_pending_issue_link(pending_issue_link, generation) {
-        let path = path.to_owned();
-        crate::db_task::persist(move |db| {
-            if let Err(error) = db.link_issue(&path, &issue_id) {
-                tracing::debug!(target: "thegn::db", %error, "created-worktree issue link failed");
-            }
-            pulse_model_refresh(refresh_tx, waker);
-        });
+        persist_issue_link(path.to_owned(), issue_id, refresh_tx, waker);
     }
+}
+
+pub(crate) fn persist_issue_link(
+    path: String,
+    issue_id: String,
+    refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: TerminalWaker,
+) {
+    crate::db_task::persist(move |db| {
+        if let Err(error) = db.link_issue(&path, &issue_id) {
+            tracing::debug!(target: "thegn::db", %error, "created-worktree issue link failed");
+        }
+        pulse_model_refresh(refresh_tx, waker);
+    });
 }
 
 fn pulse_model_refresh(
