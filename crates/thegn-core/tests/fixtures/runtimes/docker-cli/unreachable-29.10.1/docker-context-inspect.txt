@@ -1,0 +1,5 @@
+$ docker context inspect default --format json
+WARNING: Error loading config file: open <HOME>/.docker/config.json: permission denied
+[{"Name":"default","Metadata":{},"Endpoints":{"docker":{"Host":"unix:///run/user/1000/podman/podman.sock","SkipTLSVerify":false}},"TLSMaterial":{},"Storage":{"MetadataPath":"\u003cIN MEMORY\u003e","TLSPath":"\u003cIN MEMORY\u003e"}}]
+
+[rc=0]
