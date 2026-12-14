@@ -2126,6 +2126,29 @@ runtime's verbs in order to clear the mark.
 - **WHEN** a backend whose runtime has been verified is reported
 - **THEN** no verification caveat appears and no warning is emitted
 
+### Requirement: SSH worktree sync failures retain transport outcomes
+
+Remote OCI worktree synchronization SHALL preserve SSH transport failure
+classification through the streaming boundary. Unreachable hosts, rejected
+authentication, deadlines, and interrupted transfers SHALL produce distinct
+redacted outcomes with retryability derived from the shared transport
+classifier. An unreachable host SHALL be surfaced through the environment
+warning path as degraded, and the SSH status cache used by `env status` SHALL
+record the environment as unreachable until its normal refresh interval expires.
+
+#### Scenario: SSH transfer is unreachable
+
+- **WHEN** the SSH host cannot be reached during a worktree transfer
+- **THEN** the warning identifies the environment as degraded and says whether
+  the failure is retryable, and `env status` reports the SSH environment as
+  unreachable
+
+#### Scenario: SSH authentication is rejected
+
+- **WHEN** SSH rejects authentication during a worktree transfer
+- **THEN** the warning reports authentication rejection as a non-retryable
+  failure without exposing raw SSH stderr
+
 ### Requirement: Host-sourced secrets never ride a command line
 
 thegn SHALL treat an env pair whose value equals the launcher's own environment
