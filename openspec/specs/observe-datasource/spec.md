@@ -36,6 +36,11 @@ Data sources are the backend abstraction behind every Observe query. Each implem
 - **THEN** the diagnostic is retained for the user, with parse failures classified as syntax errors and execution failures classified separately
 - **AND** reading the optional diagnostic is bounded so status-only failures do not wait for an open response body
 
+#### Scenario: Whitespace around an endpoint URL is ignored
+
+- **WHEN** a configured Prometheus or Loki base URL has surrounding whitespace
+- **THEN** Observe trims that whitespace before registering the source and constructing requests
+
 ### Requirement: Built-in sources
 
 [M] Observe SHALL ship Prometheus (instant + range, step derived from panel width), Loki (LogQL range + tail), a `host` source backed by `thegn-metrics`, and a synthetic test source; [S] a generic SQL source via `sqlx`; [S] result caching keyed by (source, query, range, step) with TTL and [S] label/metric discovery for autocomplete.
