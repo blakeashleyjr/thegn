@@ -174,6 +174,12 @@ is a shell or a configured tool MUST NOT count.
   with no user keystrokes
 - **THEN** the worktree's activity stays busy rather than flipping to waiting
 
+#### Scenario: Delayed observation preserves the spawn grace
+
+- **WHEN** unsolicited output is stamped inside a pane's spawn grace but first
+  observed after the grace expires
+- **THEN** that output does not count as a busy signal
+
 #### Scenario: A quiet agent flips to waiting
 
 - **WHEN** the agent stops emitting output and its CPU signal is quiet past

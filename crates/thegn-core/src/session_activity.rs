@@ -62,7 +62,10 @@ pub fn unsolicited_age(
     cfg: &ActivityConfig,
 ) -> Option<f64> {
     let out = out_age?;
-    if age_since_start.is_none_or(|a| a < cfg.spawn_grace()) {
+    let Some(output_age_at_start) = age_since_start.map(|age| age - out) else {
+        return None;
+    };
+    if output_age_at_start < cfg.spawn_grace() {
         return None;
     }
     // Timestamp form "output later than input + gap", in age space: the input
@@ -375,6 +378,15 @@ mod tests {
     }
 
     #[test]
+    fn delayed_observation_uses_output_time_for_spawn_grace() {
+        let c = cfg(); // spawn grace 5.0
+        let mut a = SessionActivity::new(T0);
+        a.note_output(T0 + 4.9);
+        assert_eq!(a.observe(obs(T0 + 5.1), &c), ActivityKind::None);
+        assert!(!a.ever_busy());
+    }
+
+    #[test]
     fn a_busy_blip_restarts_the_quiet_streak() {
         let c = cfg();
         let mut a = started();
@@ -474,6 +486,8 @@ mod tests {
         assert_eq!(unsolicited_age(None, None, Some(100.0), &c), None);
         // Inside the spawn grace.
         assert_eq!(unsolicited_age(Some(0.5), None, Some(1.0), &c), None);
+        // First observed after grace, but the output itself landed inside it.
+        assert_eq!(unsolicited_age(Some(0.2), None, Some(5.1), &c), None);
         // No session age known yet.
         assert_eq!(unsolicited_age(Some(0.5), None, None, &c), None);
         // Echo: input 0.5s older than the output, inside the 1.0s gap.

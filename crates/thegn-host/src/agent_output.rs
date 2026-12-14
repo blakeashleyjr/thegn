@@ -386,6 +386,15 @@ mod tests {
         assert_eq!(unsolicited_age(None, None, Some(S(60.0)), &acfg()), None);
     }
 
+    #[test]
+    fn delayed_pane_observation_uses_output_time_for_spawn_grace() {
+        // The pane is 5.1s old, but its output stamp was only 4.9s after spawn.
+        assert_eq!(
+            unsolicited_age(Some(S(0.2)), None, Some(S(5.1)), &acfg()),
+            None
+        );
+    }
+
     /// The positive test that makes a hand-started agent count. `bound` is the
     /// worktree's DB agent; `cfg` carries `[[agents]]` + `[activity]`.
     #[test]
