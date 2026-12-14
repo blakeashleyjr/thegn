@@ -143,7 +143,7 @@ impl RowState {
             Some(_) if fleet_cost::is_stopped_state(state) => Self::Asleep,
             Some(s) => match s.as_str() {
                 "starting" | "creating" | "booting" | "pending" => Self::Booting,
-                "running" | "started" | "active" | "ready" | "up" | "live" => Self::Run,
+                "running" | "started" | "active" => Self::Run,
                 "error" | "errored" | "failed" | "build_failed" | "crashed" | "unhealthy" => {
                     Self::Failed
                 }
@@ -991,6 +991,18 @@ mod tests {
         let t = Thresholds::default();
         for word in ["running", "Started", "active"] {
             assert_eq!(RowState::from_provider(Some(word)), RowState::Run, "{word}");
+        }
+        for word in ["stopped", "starting"] {
+            let state = RowState::from_provider(Some(word));
+            assert_ne!(state, RowState::Run, "{word}");
+            assert_ne!(state, RowState::Unknown, "{word}");
+        }
+        for word in ["ready", "up", "live"] {
+            assert_eq!(
+                RowState::from_provider(Some(word)),
+                RowState::Unknown,
+                "{word} is not an established inventory state"
+            );
         }
         for word in ["error", "failed", "build_failed", "ERROR"] {
             let state = RowState::from_provider(Some(word));

@@ -74,9 +74,11 @@ The Remotes table SHALL mark a filesystem critical for low free space (under
 1 GiB) only when it is larger than four times that floor; smaller filesystems,
 such as a cloud image's `/boot/efi`, SHALL be graded by used percent alone. It
 SHALL show a remote as running only for a known running state word
-(`running`, `started`, `active`, `ready`, `up`, `live`); provider failure words
-(`error`, `failed`, `build_failed`, …) SHALL show as `failed` and count as a
-warning, and any other word SHALL show as unknown.
+(`running`, `started`, `active`); provider failure words (`error`, `failed`,
+`build_failed`, …) SHALL show as `failed` and count as a warning. Stopped
+states such as `stopped` SHALL show as asleep, and transitional states such as
+`starting` SHALL show as booting. Only an unrecognised state word SHALL show as
+unknown.
 
 #### Scenario: Small EFI partition
 
