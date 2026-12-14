@@ -611,12 +611,15 @@ fn deprovision(
                 .env
                 .get(name)
                 .ok_or_else(|| anyhow::anyhow!("no [env.{name}] defined"))?;
-            crate::provider_factory::provider_for_named(&envc.provider, name).ok_or_else(|| {
-                anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
-                    &envc.provider,
-                    name
-                ))
-            })?
+            crate::provider_factory::try_provider_for_named(&envc.provider, name).map_err(
+                |why| {
+                    anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
+                        &envc.provider,
+                        name,
+                        &why
+                    ))
+                },
+            )?
         }
         None => api_provider(cfg, worktree.clone())?,
     };
@@ -837,10 +840,11 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("no [env.{name}] defined"))?;
     let provider =
-        crate::provider_factory::provider_for_named(&envc.provider, name).ok_or_else(|| {
+        crate::provider_factory::try_provider_for_named(&envc.provider, name).map_err(|why| {
             anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
                 &envc.provider,
-                name
+                name,
+                &why
             ))
         })?;
     let n = crate::agent::block_on_provider(|| async { provider.list().await })
@@ -853,7 +857,7 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
 /// Build the generic API provider ([`thegn_svc::provider::Provider`]) for a
 /// worktree's resolved env, or explain why not.
 fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::provider::Provider> {
-    use thegn_svc::provider::{DaytonaProvider, Provider, SpritesProvider};
+    use thegn_svc::provider::Provider;
     let diagnostic_worktree = worktree.clone();
     let env = resolve_for(cfg, worktree)?;
     if let Some(reason) = env.placement.transport_refusal() {
@@ -863,133 +867,39 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
         .env
         .get(&env.name)
         .ok_or_else(|| anyhow::anyhow!("the default env has no API provider configured"))?;
-    let pc = &envc.provider;
-    match pc.provider.as_str() {
-        "daytona" => {
-            if pc.api_base.trim().is_empty() {
-                anyhow::bail!(
-                    "[env.{}.provider] needs `api_base` (and `api_key_env`) for API provisioning",
-                    env.name
-                );
-            }
-            let token = crate::secret::resolve(pc.api_key_env.trim()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "the API token {:?} (api_key_env) could not be resolved",
-                    pc.api_key_env
-                )
-            })?;
-            Ok(Provider::Daytona(DaytonaProvider::new(
-                &pc.api_base,
-                &token,
-                &pc.template,
-            )))
-        }
-        "sprites" => {
-            // api_base may be empty (the provider uses the documented default);
-            // the token env var defaults to SPRITES_TOKEN when unset.
-            let key_env = if pc.api_key_env.trim().is_empty() {
-                "SPRITES_TOKEN"
-            } else {
-                pc.api_key_env.trim()
-            };
-            let token = crate::secret::resolve(key_env).ok_or_else(|| {
-                anyhow::anyhow!("the Sprites API token {key_env:?} could not be resolved")
-            })?;
-            Ok(Provider::Sprites(crate::provider_factory::sprites_policy(
-                SpritesProvider::new(&pc.api_base, &token, &pc.id)
-                    .with_custody_accounts(crate::provider_factory::managed_custody_accounts(pc)),
-                pc,
-                key_env,
-            )))
-        }
-        vps if thegn_core::config::vps_provider_kind(vps) => {
-            // The per-worktree resolved sandbox id (the placement bakes it) —
-            // creates/destroys must name the same instance the panes attach to.
-            let id = match &env.placement {
-                thegn_core::placement::Placement::Provider(p) => p.id.clone(),
-                _ => String::new(),
-            };
-            crate::provider_factory::vps_provider_for(pc, &id)
-                .map(thegn_svc::provider::Provider::Vps)
-                .ok_or_else(|| {
-                    let key = if pc.api_key_env.trim().is_empty() {
-                        thegn_svc::vps::VpsKind::parse(vps)
-                            .map(|k| k.token_env_default())
-                            .unwrap_or("<token env>")
-                            .to_string()
-                    } else {
-                        pc.api_key_env.trim().to_string()
-                    };
-                    anyhow::anyhow!("the {vps} API token env var {key:?} is not set")
-                })
-        }
-        "fly" => {
-            // Same resolved-id contract as the VPS arm: create/destroy must name
-            // the machine the panes attach to.
-            let id = match &env.placement {
-                thegn_core::placement::Placement::Provider(p) => p.id.clone(),
-                _ => String::new(),
-            };
-            crate::provider_factory::provider_for_named(pc, &id).ok_or_else(|| {
-                let key = if pc.api_key_env.trim().is_empty() {
-                    "FLY_API_TOKEN"
-                } else {
-                    pc.api_key_env.trim()
-                };
-                anyhow::anyhow!("the Fly API token env var {key:?} is not set")
-            })
-        }
-        "machine0" => {
-            // Same resolved-id contract as the VPS/Fly arms: create/destroy must
-            // name the VM the panes attach to.
-            let id = match &env.placement {
-                thegn_core::placement::Placement::Provider(p) => p.id.clone(),
-                _ => String::new(),
-            };
-            crate::provider_factory::machine0_provider_for(pc, &id)
-                .map(Provider::Machine0)
-                .ok_or_else(|| {
-                    let key = if pc.api_key_env.trim().is_empty() {
-                        "MACHINE0_API_KEY"
-                    } else {
-                        pc.api_key_env.trim()
-                    };
-                    anyhow::anyhow!("the machine0 API key env var {key:?} is not set")
-                })
-        }
-        "vercel" => {
-            let id = match &env.placement {
-                thegn_core::placement::Placement::Provider(p) => p.id.clone(),
-                _ => String::new(),
-            };
-            crate::provider_factory::vercel_provider_for(pc, &id)
-                .map(|provider| {
-                    Provider::Vercel(
-                        provider.with_worktree(diagnostic_worktree.clone().unwrap_or_default()),
-                    )
-                })
-                .ok_or_else(|| vercel_token_error(pc))
-        }
-        other => anyhow::bail!(
-            "API provisioning supports 'daytona', 'sprites', 'fly', 'machine0', 'vercel', and VPS kinds \
-             (hetzner, digitalocean); env {} uses {:?}",
-            env.name,
-            other
-        ),
-    }
+    let id = match &env.placement {
+        thegn_core::placement::Placement::Provider(provider) => provider.id.as_str(),
+        _ => envc.provider.id.as_str(),
+    };
+    api_provider_for(&envc.provider, &env.name, id, diagnostic_worktree)
 }
 
-/// The error for an unbuildable Vercel provider: names the token REF (or the
-/// default var), never a value.
-fn vercel_token_error(pc: &thegn_core::config::EnvProviderConfig) -> anyhow::Error {
-    let key = if pc.api_key_env.trim().is_empty() {
-        "VERCEL_TOKEN"
-    } else {
-        pc.api_key_env.trim()
-    };
-    anyhow::anyhow!(
-        "the Vercel API token {key:?} could not be resolved (or team_id/project_id is invalid)"
-    )
+fn api_provider_for(
+    pc: &thegn_core::config::EnvProviderConfig,
+    env_name: &str,
+    id: &str,
+    worktree: Option<String>,
+) -> Result<thegn_svc::provider::Provider> {
+    use thegn_svc::provider::Provider;
+    if thegn_core::config::EnvProviderKind::of(&pc.provider)
+        == thegn_core::config::EnvProviderKind::Daytona
+        && pc.api_base.trim().is_empty()
+    {
+        anyhow::bail!(
+            "[env.{env_name}.provider] needs `api_base` (and `api_key_env`) for API provisioning"
+        );
+    }
+    let provider = crate::provider_factory::try_provider_for_named(pc, id).map_err(|why| {
+        anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
+            pc, env_name, &why
+        ))
+    })?;
+    Ok(match provider {
+        Provider::Vercel(provider) => Provider::Vercel(
+            provider.with_worktree(worktree.unwrap_or_default()),
+        ),
+        provider => provider,
+    })
 }
 
 /// Create a managed sandbox via the API provider and print its id. When the
@@ -3176,16 +3086,20 @@ mod vercel_surface_tests {
     }
 
     #[test]
-    fn vercel_token_error_names_the_ref_never_a_value() {
+    fn api_provider_preserves_a_resolved_token_factory_failure() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_3503_CLI_TOKEN", "tok")]);
         let pc = thegn_core::config::EnvProviderConfig {
             provider: "vercel".into(),
-            api_key_env: "env:MY_VERCEL_REF".into(),
+            api_key_env: "TG_TEST_3503_CLI_TOKEN".into(),
             ..Default::default()
         };
-        let msg = vercel_token_error(&pc).to_string();
-        assert!(msg.contains("env:MY_VERCEL_REF"), "{msg}");
-        let default = vercel_token_error(&thegn_core::config::EnvProviderConfig::default());
-        assert!(default.to_string().contains("VERCEL_TOKEN"));
+        let error = api_provider_for(&pc, "v", "sandbox-v", None)
+            .err()
+            .expect("factory refusal")
+            .to_string();
+        assert!(error.contains("team_id"), "{error}");
+        assert!(!error.contains("could not be resolved"), "{error}");
+        assert!(!error.contains("tok"), "never the token value: {error}");
     }
 }
 

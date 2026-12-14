@@ -4316,7 +4316,7 @@ fn provision_provider_env_inner_run(
             let account = crate::provider_factory::managed_key_account(pc);
             managed_ssh_keypair(
                 cfg.credentials.ssh.managed_key_scope,
-                &pc.provider,
+                crate::provider_factory::canonical_provider_name(pc),
                 &account,
             )
             .map(|(key, public)| {
@@ -4641,8 +4641,11 @@ fn provision_provider_env_inner_run(
                     pc.provider
                 );
             }
-            thegn_core::managed_ssh::record_authorized_with_proxy_worktree(
-                pc.provider.trim(),
+            // Keyed by the canonical kind: the service layer reads custody as
+            // e.g. `"sprites"`, so a `provider = "Sprites"` config must not
+            // write a row only the host can find.
+            crate::provider_factory::record_managed_ssh_custody(
+                pc,
                 account,
                 &id,
                 key,

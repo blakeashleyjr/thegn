@@ -157,7 +157,14 @@ thegn-managed SSH keys SHALL support per-provider-account scoping
 (`[credentials.ssh] managed_key_scope = "shared" | "per-account"`, default
 `per-account`): with `per-account`, newly provisioned instances
 are authorized against a key private to that provider account, while existing
-instances keep working against the shared key. `thegn secret ssh rotate` SHALL
+instances keep working against the shared key. Provider kind casing SHALL NOT
+change the per-account key basename, custody account, or service-visible
+provider identity. Host custody lookup SHALL continue to find legacy records
+written with the configured provider's previous casing, including after a
+casing-only config edit. Reprovisioning a recreated sandbox SHALL publish its
+canonical custody tuple and reconcile casing-only legacy tuples for that same
+instance; pending rotation recovery SHALL remain intact and block reconciliation.
+`thegn secret ssh rotate` SHALL
 generate a replacement key, authorize it on every recorded live instance in
 scope, verify connectivity with the new key before de-authorizing the old one,
 and roll back replacement authorization on authorization/verification failure.
