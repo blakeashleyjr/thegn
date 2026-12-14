@@ -123,7 +123,7 @@ impl Query {
 
     fn parse_positive_term(&mut self, text: &str) -> Term {
         let Some((name, op, raw_value)) = split_field(text) else {
-            return Term::Bare(text.to_lowercase());
+            return Term::Bare(simple_case_fold(text));
         };
         if raw_value.is_empty() {
             self.invalid.push(InvalidTerm {
@@ -175,7 +175,7 @@ impl Query {
                 .ok()
                 .map(|n| Value::Number(f64::from(n))),
             Field::Owner | Field::User | Field::Worktree => {
-                Some(Value::Text(raw_value.to_lowercase()))
+                Some(Value::Text(simple_case_fold(raw_value)))
             }
             Field::State if matches!(op, Op::Contains | Op::Equal) => {
                 Some(Value::States(raw_value.to_ascii_uppercase()))
@@ -330,7 +330,7 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
                             .is_some_and(|id| number_contains(id, expected)),
                 ),
                 Op::Equal => Some(
-                    row.owner_keywords().to_lowercase() == *expected
+                    equals_case_insensitive(row.owner_keywords(), expected)
                         || row.owner_id().is_some_and(|id| number_equals(id, expected)),
                 ),
                 _ => Some(true),
@@ -349,7 +349,7 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
             }
             (Field::Worktree, Value::Text(expected)) => {
                 let hit = row.worktree().is_some_and(|(name, base)| match *op {
-                    Op::Equal => name.to_lowercase() == *expected,
+                    Op::Equal => equals_case_insensitive(name, expected),
                     _ => {
                         contains_case_insensitive(name, expected)
                             || base.is_some_and(|b| contains_case_insensitive(b, expected))
@@ -363,11 +363,46 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
     }
 }
 
-fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
-    if lowercase_needle.is_empty() {
+fn contains_case_insensitive(haystack: &str, folded_needle: &str) -> bool {
+    if folded_needle.is_empty() {
         return true;
     }
-    haystack.to_lowercase().contains(lowercase_needle)
+    if haystack.is_ascii() && folded_needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(folded_needle.len())
+            .any(|window| window.eq_ignore_ascii_case(folded_needle.as_bytes()));
+    }
+    simple_case_fold(haystack).contains(folded_needle)
+}
+
+fn equals_case_insensitive(left: &str, folded_right: &str) -> bool {
+    if left.is_ascii() && folded_right.is_ascii() {
+        return left.eq_ignore_ascii_case(folded_right);
+    }
+    simple_case_fold(left) == folded_right
+}
+
+fn simple_case_fold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        // Uppercase then lowercase only when both mappings remain one scalar;
+        // this avoids the expansions used by full case folding.
+        let mut uppercase = ch.to_uppercase();
+        if let Some(upper_char) = uppercase.next()
+            && uppercase.next().is_none()
+        {
+            let mut lowercase = upper_char.to_lowercase();
+            if let Some(lower_char) = lowercase.next()
+                && lowercase.next().is_none()
+            {
+                folded.push(lower_char);
+                continue;
+            }
+        }
+        folded.push(ch);
+    }
+    folded
 }
 
 fn number_contains(number: u32, needle: &str) -> bool {
@@ -552,6 +587,28 @@ mod tests {
         };
         assert!(Query::parse("ärger").matches(&owned));
         assert!(Query::parse("owner:ärger").matches(&owned));
+    }
+
+    #[test]
+    fn text_matching_uses_unicode_simple_case_folding() {
+        let process = FakeRow {
+            name: "ΟΣ",
+            ..row()
+        };
+        assert!(Query::parse("Σ").matches(&process));
+
+        let owned = FakeRow {
+            owner: "ΟΣ",
+            ..row()
+        };
+        assert!(Query::parse("owner=ος").matches(&owned));
+
+        let worktree = FakeRow {
+            pane: Some(3),
+            wt: Some(("ΟΣ", None)),
+            ..row()
+        };
+        assert!(Query::parse("wt=ος").matches(&worktree));
     }
 
     #[test]

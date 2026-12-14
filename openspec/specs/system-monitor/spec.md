@@ -287,8 +287,8 @@ signal failures (no such process, permission denied) rather than swallowing
 them. The signal action MUST be a TUI-only surface — it SHALL NOT be projected
 to the CLI, control API, MCP, or plugin surfaces, and therefore adds no
 capability-catalog row. Text fragments in process names, owner attribution,
-and worktree names SHALL be matched case-insensitively using Unicode lowercase;
-exact worktree-name matching SHALL use the same comparison.
+and worktree names SHALL be matched using Unicode simple case folding; exact
+owner and worktree-name matching SHALL use the same comparison.
 
 #### Scenario: Filtering the process list
 
@@ -300,6 +300,17 @@ exact worktree-name matching SHALL use the same comparison.
 
 - **WHEN** a process is named `Ärger` and the user filters for `ärger`
 - **THEN** the process remains in the filtered results
+
+#### Scenario: Greek sigma text filter matching
+
+- **WHEN** a process is named `ΟΣ` and the user filters for `Σ`
+- **THEN** the process remains in the filtered results because both forms of
+  sigma have the same Unicode simple case fold
+
+#### Scenario: State comparison operator diagnostic
+
+- **WHEN** the user enters `s>R` in the process filter
+- **THEN** the term is ignored and reported as `operator not supported for field`
 
 #### Scenario: Killing a runaway build
 
