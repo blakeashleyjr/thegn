@@ -232,8 +232,9 @@ doctor names the skipped sibling. `thegn doctor --json` reports it as
 
 When the opt-in model proxy is enabled (`[model_proxy] enabled = true`), the
 **System ▸ Usage** section and the `Alt-u` overlay grow a **model-proxy spend**
-block beside the per-account quota windows: cost and token totals for the
-trailing week, with a breakdown by route at full width. It is hydrated off the
+block beside the per-account quota windows: cost and request totals for the
+trailing week at every panel width, token totals from half width, and a
+breakdown by route at full width and in the overlay. It is hydrated off the
 event loop from the proxy's audit tables on the same refresh cadence as the
 quota gauge, so it never blocks a frame, and it is **absent entirely when the
 proxy is disabled**. The numbers are the same rollup `thegn proxy stats` prints

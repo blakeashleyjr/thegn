@@ -512,6 +512,19 @@ the e2e determinism freeze the proxy and its UI are disabled.
 - **THEN** per-route spend/token totals render alongside the per-account quota
   windows without blocking the UI loop
 
+#### Scenario: Spend totals at every panel width
+
+- **WHEN** the proxy has served requests and System ▸ Usage is at its resting
+  (Normal) width
+- **THEN** the block shows the trailing-week cost and request totals; token
+  totals join at Half width and the top routes at Full width
+
+#### Scenario: The Alt-u overlay shows the same spend
+
+- **WHEN** the proxy has served requests and the user opens the usage overlay
+- **THEN** the overlay renders the same rollup's cost, request and token totals
+  and its top routes, from the model's last spend rollup
+
 #### Scenario: Disabled means invisible
 
 - **WHEN** `[model_proxy]` is absent

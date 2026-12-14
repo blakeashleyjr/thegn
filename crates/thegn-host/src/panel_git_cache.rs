@@ -42,20 +42,42 @@ const CAP: usize = 8;
 const MAX_DIFF_ROWS: usize = 2_000;
 const MAX_STATUS_ROWS: usize = 2_000;
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, (PanelKey, GitReads)>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, (PanelKey, GitReads)>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// One stored snapshot plus its last-use stamp, so a full cache evicts the
+/// least-recently used worktree rather than whichever key `HashMap` order yields
+/// first (which could be the active worktree's snapshot).
+struct Entry {
+    key: PanelKey,
+    reads: GitReads,
+    used: u64,
 }
 
-/// The stored reads for `path` iff they were taken at exactly `key`.
+#[derive(Default)]
+struct Cache {
+    map: HashMap<PathBuf, Entry>,
+    /// Monotonic use counter; only advanced under the mutex.
+    clock: u64,
+}
+
+impl Cache {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: std::sync::OnceLock<Mutex<Cache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::default()))
+}
+
+/// The stored reads for `path` iff they were taken at exactly `key`. A hit
+/// counts as a use for eviction order.
 pub(crate) fn get(path: &Path, key: PanelKey) -> Option<GitReads> {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .filter(|(k, _)| *k == key)
-        .map(|(_, r)| r.clone())
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = c.tick();
+    let entry = c.map.get_mut(path).filter(|e| e.key == key)?;
+    entry.used = now;
+    Some(entry.reads.clone())
 }
 
 /// Store `reads`, taken at `key` (read BEFORE the reads ran).
@@ -63,13 +85,18 @@ pub(crate) fn put(path: &Path, key: PanelKey, mut reads: GitReads) {
     reads.diff_entries.truncate(MAX_DIFF_ROWS);
     reads.status.truncate(MAX_STATUS_ROWS);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.len() >= CAP
-        && !c.contains_key(path)
-        && let Some(oldest) = c.keys().next().cloned()
+    if c.map.len() >= CAP
+        && !c.map.contains_key(path)
+        && let Some(oldest) = c
+            .map
+            .iter()
+            .min_by_key(|(_, e)| e.used)
+            .map(|(p, _)| p.clone())
     {
-        c.remove(&oldest);
+        c.map.remove(&oldest);
     }
-    c.insert(path.to_path_buf(), (key, reads));
+    let used = c.tick();
+    c.map.insert(path.to_path_buf(), Entry { key, reads, used });
 }
 
 /// Drop snapshots for worktrees no longer present in the registry.
@@ -77,6 +104,7 @@ pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .map
         .retain(|path, _| keep.contains(path.to_string_lossy().as_ref()));
 }
 
@@ -85,6 +113,7 @@ pub(crate) fn remove_worktree(path: &Path) {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .map
         .remove(path);
 }
 
@@ -132,7 +161,7 @@ mod tests {
                 reads(i),
             );
         }
-        let n = cache().lock().unwrap().len();
+        let n = cache().lock().unwrap().map.len();
         assert!(n <= CAP, "{n} entries");
     }
 
@@ -148,5 +177,37 @@ mod tests {
 
         assert!(get(kept, key).is_some());
         assert!(get(closed, key).is_none());
+    }
+
+    /// Regression: at capacity the victim was `keys().next()` (arbitrary
+    /// `HashMap` order), so the active worktree's snapshot could be dropped
+    /// while stale ones survived. Eviction must take the least-recently used.
+    #[test]
+    fn a_full_cache_evicts_the_least_recently_used_snapshot() {
+        cache().lock().unwrap().map.clear();
+        let key = (WatchPrint::for_test(3, 3), 0);
+        let path = |i: usize| PathBuf::from(format!("/tmp/tg-panel-git-cache/lru{i}"));
+        for i in 0..CAP {
+            put(&path(i), key, reads(i));
+        }
+        // The active worktree (inserted first) is read on every tick.
+        assert!(get(&path(0), key).is_some());
+        // Each new worktree must push out exactly the oldest untouched one.
+        for extra in 0..4 {
+            let next = CAP + extra;
+            put(&path(next), key, reads(next));
+            assert!(get(&path(0), key).is_some(), "active snapshot evicted");
+            let victim = path(1 + extra);
+            assert!(
+                !cache().lock().unwrap().map.contains_key(&victim),
+                "{victim:?} was the least-recently used"
+            );
+            for i in (2 + extra)..=next {
+                assert!(
+                    cache().lock().unwrap().map.contains_key(&path(i)),
+                    "newer snapshot {i} evicted instead"
+                );
+            }
+        }
     }
 }

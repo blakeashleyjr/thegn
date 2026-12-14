@@ -37,6 +37,23 @@ struct HeaderRow {
     /// An ahead/behind read has succeeded at least once (even to "no upstream").
     ahead_behind_known: bool,
     merge: Option<MergeInfo>,
+    /// Last-use stamp from [`tick`]; the full cache evicts the smallest.
+    used: u64,
+}
+
+/// Monotonic use counter shared by both caches. A full cache evicts the entry
+/// with the oldest stamp — never an arbitrary `HashMap`-order key, which could
+/// be the active worktree's last-known-good header.
+fn tick() -> u64 {
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// The key of the least-recently used entry, if any.
+fn lru_key<V>(map: &HashMap<String, V>, used: impl Fn(&V) -> u64) -> Option<String> {
+    map.iter()
+        .min_by_key(|(_, v)| used(v))
+        .map(|(k, _)| k.clone())
 }
 
 /// Result of [`merge_header`]: the adopted fields plus the upstream read state.
@@ -60,6 +77,8 @@ struct ListRow {
     status: Vec<FileStatus>,
     log: Vec<LogRow>,
     incoming: std::collections::HashSet<String>,
+    /// Last-use stamp from [`tick`]; the full cache evicts the smallest.
+    used: u64,
 }
 
 fn list_cache() -> &'static Mutex<HashMap<String, ListRow>> {
@@ -134,12 +153,17 @@ pub(crate) fn merge_lists(
     if !map.contains_key(path)
         && map.len() >= CACHE_CAPACITY
         && any_success
-        && let Some(oldest) = map.keys().next().cloned()
+        && let Some(oldest) = lru_key(&map, |row| row.used)
     {
         map.remove(&oldest);
     }
+    if let Some(row) = map.get_mut(path) {
+        // A failed pass still served this entry's rows: it is in use.
+        row.used = tick();
+    }
     if any_success {
         let row = map.entry(path.to_string()).or_default();
+        row.used = tick();
         if !status_unavailable {
             row.status.clone_from(&status);
         }
@@ -199,9 +223,13 @@ pub(crate) fn merge_header(
     if !map.contains_key(path)
         && map.len() >= CACHE_CAPACITY
         && any_success
-        && let Some(oldest) = map.keys().next().cloned()
+        && let Some(oldest) = lru_key(&map, |row| row.used)
     {
         map.remove(&oldest);
+    }
+    if let Some(row) = map.get_mut(path) {
+        // A failed read still served this entry's header: it is in use.
+        row.used = tick();
     }
     if any_success {
         map.insert(
@@ -211,6 +239,7 @@ pub(crate) fn merge_header(
                 ahead_behind,
                 ahead_behind_known: known,
                 merge: merge.clone(),
+                used: tick(),
             },
         );
     }
@@ -525,5 +554,43 @@ mod tests {
         let before = cache().lock().unwrap().len();
         merge_header("/panel-overflow/failed", Err(()), Err(()), Err(()));
         assert_eq!(cache().lock().unwrap().len(), before);
+    }
+
+    /// Regression: at capacity the victim was `keys().next()` (arbitrary
+    /// `HashMap` order), so the active worktree's last-known-good header or
+    /// list rows could be evicted, flashing the header to "—" on the next
+    /// failed read. Both caches must evict the least-recently used entry.
+    #[test]
+    fn full_caches_evict_the_least_recently_used_worktree() {
+        cache().lock().unwrap().clear();
+        list_cache().lock().unwrap().clear();
+        let path = |i: usize| format!("/panel-lru/{i}");
+        for i in 0..CACHE_CAPACITY {
+            merge_header(&path(i), Ok(format!("b{i}")), Ok(None), Ok(None));
+            merge_lists(&path(i), Ok(Vec::new()), None, Ok(Default::default()));
+        }
+        // The active worktree (inserted first) is hydrated again, but its git
+        // reads fail: it is still in use and must keep its last-known header.
+        merge_header(&path(0), Err(()), Err(()), Err(()));
+        merge_lists(&path(0), Err(()), None, Err(()));
+        for extra in 0..4 {
+            let next = CACHE_CAPACITY + extra;
+            merge_header(&path(next), Ok("new".into()), Ok(None), Ok(None));
+            merge_lists(&path(next), Ok(Vec::new()), None, Ok(Default::default()));
+            let victim = path(1 + extra);
+            let in_header: fn(&str) -> bool = |k| cache().lock().unwrap().contains_key(k);
+            let in_list: fn(&str) -> bool = |k| list_cache().lock().unwrap().contains_key(k);
+            for (name, has) in [("header", in_header), ("list", in_list)] {
+                assert!(has(&path(0)), "{name}: active worktree evicted");
+                assert!(!has(&victim), "{name}: {victim} was least-recently used");
+                for i in (2 + extra)..=next {
+                    assert!(has(&path(i)), "{name}: newer entry {i} evicted instead");
+                }
+            }
+        }
+        assert_eq!(
+            merge_header(&path(0), Err(()), Err(()), Err(())).branch,
+            "b0"
+        );
     }
 }
