@@ -567,9 +567,12 @@ enum SandboxedRun {
     Refused(String),
     /// Cancelled by pause/halt: record nothing.
     Cancelled,
-    /// The command ran to an end (a timeout reads as exit 124).
+    /// The command ran to an end (a timeout reads as exit 124, with
+    /// `timed_out` set so the classifier never reads its partial output as a
+    /// verdict about the code).
     Done {
         exit_code: Option<i32>,
+        timed_out: bool,
         text: String,
     },
 }
@@ -698,11 +701,19 @@ fn sandboxed_end(
         ValidationEnd::Exited(Some(125)) => {
             SandboxedRun::Refused("the validation sandbox refused to start (exit 125)".to_owned())
         }
-        ValidationEnd::Exited(exit_code) => SandboxedRun::Done { exit_code, text },
+        ValidationEnd::Exited(exit_code) => SandboxedRun::Done {
+            exit_code,
+            timed_out: false,
+            text,
+        },
+        // The note goes LAST: a timed-out run classifies as an environment
+        // error, whose digest is the output's tail, so the reason it stopped
+        // must be in that tail rather than buried above the partial output.
         ValidationEnd::TimedOut => SandboxedRun::Done {
             exit_code: Some(124),
+            timed_out: true,
             text: format!(
-                "validation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped\n{text}"
+                "{text}\nvalidation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped"
             ),
         },
         ValidationEnd::Cancelled => SandboxedRun::Cancelled,
@@ -786,10 +797,15 @@ async fn validate(
                         log_action(issue, row, "validate", "cancelled");
                         return Step::Stop;
                     }
-                    SandboxedRun::Done { exit_code, text } => {
-                        let class = thegn_core::pipeline_validate::classify(
+                    SandboxedRun::Done {
+                        exit_code,
+                        timed_out,
+                        text,
+                    } => {
+                        let class = thegn_core::pipeline_validate::classify_run(
                             exit_code,
                             false,
+                            timed_out,
                             Some(&matcher),
                             &text,
                         );
@@ -1300,6 +1316,7 @@ mod tests {
             sandboxed_end(ValidationEnd::Exited(Some(0)), 60, "ok".into()),
             SandboxedRun::Done {
                 exit_code: Some(0),
+                timed_out: false,
                 text: "ok".into()
             }
         );
@@ -1307,10 +1324,34 @@ mod tests {
             sandboxed_end(ValidationEnd::Exited(Some(125)), 60, String::new()),
             SandboxedRun::Refused(_)
         ));
+        // THE-3511: the timeout is flagged (so the classifier treats it as an
+        // environment error) and its note ends the text (so the tail digest
+        // says why the run stopped). The note used to lead the text.
         match sandboxed_end(ValidationEnd::TimedOut, 60, "out".into()) {
-            SandboxedRun::Done { exit_code, text } => {
+            SandboxedRun::Done {
+                exit_code,
+                timed_out,
+                text,
+            } => {
                 assert_eq!(exit_code, Some(124));
-                assert!(text.contains("60s") && text.ends_with("out"));
+                assert!(timed_out, "a timeout must be flagged as one");
+                assert!(text.starts_with("out") && text.ends_with("and was stopped"));
+                let partial =
+                    format!("        FAIL [  59.9s] thegn-core slow::under_contention\n{text}");
+                let class = thegn_core::pipeline_validate::classify_run(
+                    exit_code,
+                    false,
+                    timed_out,
+                    Some("nextest"),
+                    &partial,
+                );
+                assert_eq!(class, ValidationClass::EnvironmentError);
+                let digest =
+                    thegn_core::pipeline_validate::digest(&partial, class, Some("nextest"));
+                assert!(
+                    digest.contains("exceeded 60s"),
+                    "digest lost the cause: {digest}"
+                );
             }
             other => panic!("a timeout is a failed run, got {other:?}"),
         }

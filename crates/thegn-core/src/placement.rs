@@ -914,20 +914,53 @@ impl Placement {
     }
 }
 
-/// Run an argv to completion, mapping a non-zero exit (or spawn failure) to an
-/// `Err` with the captured stderr — the shared runner for placement lifecycle.
+/// Ceiling for one placement lifecycle command (`kubectl run`/`apply`/
+/// `wait`/`delete`, a provider's `up_command`/`down_command`). Above the
+/// `kubectl wait --timeout=120s` it bounds, so a slow-but-progressing pod
+/// still reports its own readiness error; but finite, so an exec credential
+/// plugin waiting on a prompt or a black-holed API server fails `ensure()`
+/// instead of blocking pane-spawn resolution or `thegn env up` forever.
+const LIFECYCLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Run an argv to completion, mapping a non-zero exit, spawn failure or
+/// timeout to an `Err` naming the command — the shared runner for placement
+/// lifecycle.
 fn run_argv(argv: &[String]) -> Result<(), String> {
-    let Some((cmd, rest)) = argv.split_first() else {
+    run_argv_bounded(argv, LIFECYCLE_TIMEOUT)
+}
+
+/// `run_argv` with an explicit deadline. Runs through the sandbox's bounded
+/// runner: stdin is `/dev/null` (a command that wants to prompt reads EOF
+/// rather than the host's terminal) and the process group is killed and
+/// reaped at the deadline.
+fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(), String> {
+    use crate::sandbox::proc;
+    if argv.is_empty() {
         return Err("empty command".into());
-    };
-    match std::process::Command::new(cmd).args(rest).output() {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "`{}` failed: {}",
+    }
+    let outcome = proc::run_bounded(
+        argv,
+        timeout,
+        proc::Capture {
+            stdout: None,
+            stderr: Some(64 * 1024),
+        },
+    );
+    match outcome {
+        proc::ProcOutcome::Timeout => Err(format!(
+            "`{}` timed out after {}s",
             argv.join(" "),
-            String::from_utf8_lossy(&o.stderr).trim()
+            timeout.as_secs()
         )),
-        Err(e) => Err(format!("`{}` could not run: {e}", argv.join(" "))),
+        proc::ProcOutcome::Spawn => Err(format!("`{}` could not run", argv.join(" "))),
+        other => match other.into_stderr() {
+            Some((true, _)) => Ok(()),
+            Some((false, stderr)) => Err(format!("`{}` failed: {}", argv.join(" "), stderr.trim())),
+            None => Err(format!(
+                "`{}` failed (its exit could not be read cleanly)",
+                argv.join(" ")
+            )),
+        },
     }
 }
 
@@ -938,6 +971,81 @@ pub use crate::retry::ReconnectPolicy;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- lifecycle runner (THE-3511) ------------------------------------------
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_string()).collect()
+    }
+
+    #[test]
+    fn a_hung_lifecycle_command_times_out_with_an_error_naming_it() {
+        // A provider `up_command` (or `kubectl run` whose API server
+        // black-holes) used to block `ensure()` forever: no deadline at all.
+        let started = std::time::Instant::now();
+        let err = run_argv_bounded(
+            &argv(&["sleep", "30"]),
+            std::time::Duration::from_millis(300),
+        )
+        .expect_err("a hung lifecycle command must fail, not block");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the deadline was not enforced: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("`sleep 30`"),
+            "error must name the command: {err}"
+        );
+        assert!(
+            err.contains("timed out"),
+            "error must say it timed out: {err}"
+        );
+    }
+
+    #[test]
+    fn a_lifecycle_command_that_prompts_reads_eof_not_the_terminal() {
+        // An exec credential plugin that prompts must see EOF on stdin (and
+        // fail) rather than wait on the host's inherited terminal.
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", "read -r answer || exit 7; exit 0"]),
+            std::time::Duration::from_secs(20),
+        )
+        .expect_err("stdin must be at EOF, so the prompt fails");
+        assert!(
+            err.contains("failed"),
+            "expected a non-zero exit, got: {err}"
+        );
+        assert!(
+            !err.contains("timed out"),
+            "the prompt blocked on stdin: {err}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_failures_keep_their_stderr_and_success_is_ok() {
+        assert_eq!(
+            run_argv_bounded(&argv(&["true"]), LIFECYCLE_TIMEOUT),
+            Ok(())
+        );
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", "echo pod exists >&2; exit 1"]),
+            LIFECYCLE_TIMEOUT,
+        )
+        .expect_err("non-zero exit is an error");
+        assert!(err.contains("failed: pod exists"), "stderr lost: {err}");
+        let err = run_argv_bounded(&argv(&["/nonexistent/thegn-up"]), LIFECYCLE_TIMEOUT)
+            .expect_err("spawn failure is an error");
+        assert!(err.contains("could not run"), "{err}");
+        assert_eq!(run_argv(&[]), Err("empty command".to_string()));
+    }
+
+    #[test]
+    fn the_lifecycle_deadline_outlasts_the_kubectl_wait_it_bounds() {
+        // `kubectl wait --timeout=120s` must report its own readiness error
+        // before the outer deadline fires.
+        assert!(LIFECYCLE_TIMEOUT > std::time::Duration::from_secs(120));
+    }
 
     /// Regression pin (THE-2044): EVERY provider kind, with default config
     /// (no exec_command), either reaches its sandbox through a non-host
