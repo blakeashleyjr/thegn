@@ -1,0 +1,5 @@
+- [x] Refuse option-shaped ssh hosts read from `worktrees.location`; end ssh options with `--`.
+- [x] Bound remote/provider gitdir reads and writes with a deadline, killing and reaping on expiry.
+- [x] Make the ControlPath the literal destination and port so doctor and hygiene find the socket.
+- [x] Publish remote exclusive gitdir writes by hard link from a length-checked temporary.
+- [x] Regression tests for each in `remote.rs`.
