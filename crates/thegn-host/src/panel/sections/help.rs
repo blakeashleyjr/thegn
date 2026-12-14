@@ -263,6 +263,7 @@ mod tests {
                 hl_start: 0,
                 hl_len: 8,
                 section: Some("Navigation".into()),
+                section_ordinal: None,
             }),
         }];
         let rendered = text(&content(&ctx(&model, &ui, 39)));
