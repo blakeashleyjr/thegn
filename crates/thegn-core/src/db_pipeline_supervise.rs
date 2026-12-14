@@ -81,15 +81,34 @@ impl Db {
         let commit_sha = commit_sha.trim();
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
-        let existing: Option<u32> = tx
-            .query_row(
-                "SELECT attempts FROM pipeline_validations \
-                 WHERE dispatch_id=?1 AND task=?2 AND commit_sha=?3",
-                rusqlite::params![dispatch_id, task, commit_sha],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let attempts = existing.unwrap_or(0).saturating_add(1);
+        // Older writers could store surrounding whitespace. The planner has
+        // always trimmed both sides, so count any matching legacy key before
+        // writing the normalized key or retries would restart at one.
+        let existing: Vec<(String, u32)> = {
+            let mut stmt = tx.prepare(
+                "SELECT commit_sha, attempts FROM pipeline_validations \
+                 WHERE dispatch_id=?1 AND task=?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![dispatch_id, task], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let matching_attempts = existing
+            .iter()
+            .filter(|(stored_sha, _)| stored_sha.trim() == commit_sha)
+            .map(|(_, attempts)| *attempts)
+            .max();
+        for (stored_sha, _) in &existing {
+            if stored_sha.trim() == commit_sha && stored_sha != commit_sha {
+                tx.execute(
+                    "DELETE FROM pipeline_validations \\
+                     WHERE dispatch_id=?1 AND task=?2 AND commit_sha=?3",
+                    rusqlite::params![dispatch_id, task, stored_sha],
+                )?;
+            }
+        }
+        let attempts = matching_attempts.unwrap_or(0).saturating_add(1);
         tx.execute(
             "INSERT INTO pipeline_validations \
                (dispatch_id, task, commit_sha, class, exit_code, digest, attempts, ran_at_ms) \
@@ -111,7 +130,7 @@ impl Db {
         tx.commit()?;
         Ok(ValidationWrite {
             attempts,
-            replaced: existing.is_some(),
+            replaced: matching_attempts.is_some(),
         })
     }
 
@@ -386,6 +405,41 @@ mod tests {
         let got = db.validations_for_dispatch(7).unwrap();
         assert_eq!(got.len(), 1, "a second row was appended: {got:?}");
         assert_eq!(got[0].commit_sha, HEAD);
+    }
+
+    #[test]
+    fn a_retry_preserves_attempts_from_a_legacy_padded_sha() {
+        let db = db();
+        let padded_head = format!(" {HEAD}\n");
+        db.conn()
+            .execute(
+                "INSERT INTO pipeline_validations \
+                   (dispatch_id, task, commit_sha, class, digest, attempts, ran_at_ms) \
+                 VALUES (7, 'nextest', ?1, 'environment-error', 'old', 1, ?2)",
+                rusqlite::params![padded_head, NOW],
+            )
+            .unwrap();
+
+        let write = db
+            .record_validation(
+                &run(
+                    7,
+                    "nextest",
+                    HEAD,
+                    ValidationClass::EnvironmentError,
+                    None,
+                    "retry",
+                ),
+                NOW + 1,
+            )
+            .unwrap();
+
+        assert_eq!(write.attempts, 2);
+        assert!(write.replaced);
+        let got = db.validations_for_dispatch(7).unwrap();
+        assert_eq!(got.len(), 1, "legacy and normalized rows were not reconciled");
+        assert_eq!(got[0].commit_sha, HEAD);
+        assert_eq!(got[0].attempts, 2);
     }
 
     #[test]

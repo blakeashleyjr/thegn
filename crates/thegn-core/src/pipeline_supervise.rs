@@ -685,7 +685,7 @@ fn unmet(lane: &LaneFacts, req: Requirement, sup: &Supervisor) -> EscalationReas
 
 /// Do two RECORDED commit strings name the same commit?
 ///
-/// Exact (case-insensitive) equality, deliberately **unlike**
+/// Exact case-sensitive equality after trimming, deliberately **unlike**
 /// [`crate::pipeline_approval`]'s prefix-aware comparison, and the difference
 /// is the point:
 ///
