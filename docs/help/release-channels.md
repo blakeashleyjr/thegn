@@ -58,6 +58,12 @@ stable channel. If a worktree's `[sandbox] default_env` names an env that is
 missing, its pane halts with a hint; `failover = "ask"` prompts
 instead. `failover = "auto"` halts too: it never falls back to the host.
 
+Cloud workers remain experimental and require `THEGN_CHANNEL=dev`; stable
+clamps agent-only environments until the Claude Cloud worker adapter and two
+green live release proofs on different days are recorded. These environments
+have no shell transport and are not listed by `thegn fleet`; see
+[[configuration]] for `[workers]` routing settings.
+
 Issue trackers including Linear, Jira, Kaneo, and GitHub are available in both
 channels. GitHub PR viewing is also stable. See [[review-a-pr]].
 

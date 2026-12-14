@@ -3649,6 +3649,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
         "workers": worker_doctor_json(&worker_doctor(cfg)),
+        "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
@@ -4467,6 +4468,7 @@ pub fn run(
 
     outln!("");
     provider_cache_report(cfg);
+    worker_readiness_report(cfg);
     super::doctor_remote::report(cfg);
     worker_doctor_report(&worker_doctor(cfg));
 
@@ -5269,19 +5271,60 @@ fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// Sorted names of every `[env.*]` that declares a provider.
-/// Sandbox provider envs. Agent-only envs are not sandboxes: they get the
-/// worker doctor section instead and never the sandbox lifecycle notes.
+/// Sorted names of managed-sandbox `[env.*]` entries that declare a provider.
+/// Agent-only workers are reported separately and are not sandbox cache
+/// participants.
 fn provider_env_names(cfg: &Config) -> Vec<&String> {
     let mut names: Vec<&String> = cfg
         .env
         .iter()
-        .filter(|(_, e)| !e.provider.provider.trim().is_empty())
-        .filter(|(_, e)| e.placement != thegn_core::config::PlacementMode::AgentOnly)
+        .filter(|(_, e)| {
+            e.placement != thegn_core::config::PlacementMode::AgentOnly
+                && !e.provider.provider.trim().is_empty()
+        })
         .map(|(n, _)| n)
         .collect();
     names.sort();
     names
+}
+
+/// Readiness facts for agent-only Claude Cloud environments. The worker
+/// adapter is not integrated yet, so these environments cannot run workers.
+fn worker_readiness_json(cfg: &Config) -> serde_json::Value {
+    serde_json::Value::Array(
+        cfg.env
+            .iter()
+            .filter(|(_, env)| {
+                env.placement == thegn_core::config::PlacementMode::AgentOnly
+                    && env.provider.provider.trim() == "claude-cloud"
+            })
+            .map(|(name, _)| {
+                serde_json::json!({
+                    "env": name,
+                    "provider": "claude-cloud",
+                    "ready": false,
+                    "reason": "Claude Cloud worker adapter is not integrated",
+                })
+            })
+            .collect(),
+    )
+}
+
+fn worker_readiness_report(cfg: &Config) {
+    let readiness = worker_readiness_json(cfg);
+    let Some(rows) = readiness.as_array() else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    outln!("Cloud worker readiness");
+    for row in rows {
+        outln!(
+            "  {} unavailable — Claude Cloud worker adapter is not integrated",
+            row["env"].as_str().unwrap_or("agent-only env")
+        );
+    }
 }
 
 /// The flake devShell attr a sandbox for this env enters: the per-env
@@ -10434,6 +10477,29 @@ args = ["--verbose"]
         let cfg = Config::default();
         assert!(provider_env_names(&cfg).is_empty());
         assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+
+        cfg.env.insert(
+            "cloud-worker".into(),
+            EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(provider_env_names(&cfg).is_empty());
+        assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+        assert_eq!(
+            worker_readiness_json(&cfg),
+            serde_json::json!([{
+                "env": "cloud-worker",
+                "provider": "claude-cloud",
+                "ready": false,
+                "reason": "Claude Cloud worker adapter is not integrated",
+            }])
+        );
 
         // A provider env with host_cache + a per-env devshell override is reported;
         // `host_cache_effective` is exactly `host_cache && bridge_present` (we don't

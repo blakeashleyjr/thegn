@@ -121,10 +121,7 @@ const OMITTED: &[(&str, &str)] = &[
     ("media.mpd.password", "credentials are not exposed"),
     ("voice", "voice input is not exposed"),
     ("lead", "Lead meta agent is experimental and not exposed"),
-    (
-        "workers",
-        "cloud workers are dev-channel only and not exposed",
-    ),
+    ("workers", "cloud workers are experimental and not exposed"),
     (
         "usage.allow_network",
         "network opt-in awaits an owner decision",

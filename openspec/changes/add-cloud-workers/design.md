@@ -78,12 +78,12 @@ that acquire a placement must call it before effects.
 
 ## Channel and event loop
 
-`Feature::CloudWorkers` is Experimental until a provider graduates. Stable
-config admission removes `agent-only` envs and surfaces the shared standard
-channel-disabled message; dev keeps them. Provider kinds remain owned by their
-provider issues. The base change adds no event-loop work or render damage
-path. Polling and all adapter I/O stay outside core and return through existing
-service boundaries.
+`Feature::CloudWorkers` remains experimental until the Claude Cloud adapter is
+integrated and two green live runs on different days are recorded on the
+owner's account (THE-2868). Stable config clamping removes `agent-only` envs;
+dev retains them. Other provider kinds remain owned by their provider issues.
+The base change adds no event-loop work or render damage path. Polling and all
+adapter I/O stay outside core and return through existing service boundaries.
 
 ## Runtime, ledger and driver (THE-2877)
 

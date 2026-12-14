@@ -2269,6 +2269,13 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
+    },
+    {
+      "issue": "THE-2868",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
     }
   ]
 }
