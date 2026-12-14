@@ -1333,6 +1333,7 @@ impl SidebarState {
         model: &mut FrameModel,
         session: &crate::session::Session,
     ) -> SidebarOutcome {
+        let mut newly_added = Vec::new();
         for key in keys {
             if key.is_empty() {
                 continue;
@@ -1342,10 +1343,13 @@ impl SidebarState {
                 // Unpinned is the default state: delete the key, don't tombstone.
                 self.unpersist(&format!("pin:{key}"));
             } else {
-                self.view.pins.push(key.clone());
-                self.persist(&format!("pin:{key}"), "1");
+                newly_added.push(key.clone());
+                self.view.pins.push(key);
             }
         }
+        // Reindex the surviving pins atomically, and never recreate pins that
+        // workspace removal already pruned from persistence.
+        self.persist_pin_order(&newly_added);
         self.rebuild(model, session);
         SidebarOutcome::Redraw
     }

@@ -738,7 +738,10 @@ MUST say that it skips the pull-back.
 Every sidebar action SHALL be reachable from the row context menu (`m` or
 right-click), grouped per row kind, with each entry showing the keyboard
 shortcut that fires it directly and destructive entries rendered as danger.
-The menu and the keyboard MUST dispatch through the same outcome path.
+The menu and the keyboard MUST dispatch through the same outcome path. If the
+entries exceed the sidebar height, keyboard and wheel navigation MUST keep the
+selected action visible, and clicking a menu row MUST run the action displayed
+on that row.
 
 #### Scenario: The menu teaches the keys
 
@@ -751,6 +754,13 @@ The menu and the keyboard MUST dispatch through the same outcome path.
 - **WHEN** the user opens a folder row's menu
 - **THEN** rename, new-worktree-here and delete-folder (keeps worktrees) are
   offered
+
+#### Scenario: A short sidebar keeps the selected menu action visible
+
+- **WHEN** the menu has more entries than the sidebar has rows and the user
+  navigates with the keyboard or wheel
+- **THEN** the selected action stays visible, and clicking its row runs that
+  displayed action
 
 ### Requirement: Creation and organization are reachable from the sidebar
 
@@ -958,17 +968,25 @@ applied atomically: it can never leave a partially-reordered state.
 ### Requirement: Persisted sidebar view state is tombstone-free and pruned
 
 The sidebar's persisted view state SHALL live in the single global `ui_state`
-scope `sidebar`, and boolean keys (`collapse:*`, `pin:*`) MUST be deleted —
-never tombstoned with a `"0"` value — when they return to their default
-state. Loading MUST sweep legacy tombstone rows and rewrite legacy sort-mode
-spellings (`activity`) to the canonical value. Removing a workspace,
-worktree, or folder MUST prune its `collapse:`/`pin:` keys by prefix so
-`ui_state` never accumulates orphans.
+scope `sidebar`. Collapse keys are boolean; pin keys store their ordinal in
+the pin order. Both MUST be deleted when they return to their default state,
+never tombstoned with a `"0"` value. Loading MUST sweep legacy tombstone rows,
+accept legacy `pin:* = "1"` values, and rewrite legacy sort-mode spellings
+(`activity`) to the canonical value. Removing a workspace, worktree, or folder
+MUST prune its `collapse:`/`pin:` keys by prefix so `ui_state` never
+accumulates orphans.
 
 #### Scenario: Unpinning deletes the key
 
 - **WHEN** the user unpins a row
 - **THEN** its `pin:` key is removed from `ui_state` rather than set to `"0"`
+
+#### Scenario: Pin order survives restart
+
+- **WHEN** the user pins rows in a chosen order and the sidebar state is loaded
+  after restart
+- **THEN** the pinned rows retain that order regardless of their key order in
+  `ui_state`
 
 #### Scenario: Removing a workspace prunes its view keys
 
