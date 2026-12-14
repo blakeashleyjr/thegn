@@ -2151,6 +2151,141 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_bwrap_process_hides_active_and_dev_state_but_keeps_repo_read_only() {
+        use std::process::Command;
+
+        if !thegn_core::testenv::require_or_skip(
+            "THEGN_REQUIRE_SECURITY_TESTS=1",
+            std::env::var("THEGN_REQUIRE_SECURITY_TESTS").as_deref() == Ok("1"),
+        ) {
+            return;
+        }
+        let path = std::env::var_os("PATH").expect("PATH is required to locate bwrap");
+        let bwrap = std::env::split_paths(&path)
+            .map(|dir| dir.join("bwrap"))
+            .find(|candidate| candidate.is_file());
+        let Some(bwrap) = bwrap else {
+            if !thegn_core::testenv::require_or_skip("bwrap on PATH", false) {
+                return;
+            }
+            return;
+        };
+        let userns = Command::new(&bwrap)
+            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+            .output()
+            .expect("run bwrap user-namespace prerequisite");
+        assert!(
+            userns.status.success(),
+            "required bwrap user namespaces are unavailable: {}",
+            String::from_utf8_lossy(&userns.stderr)
+        );
+
+        let mut fx = fixture();
+        let active = fx.root.join("state/thegn");
+        let dev_state = fx.root.join("home/.thegn-devel/state/thegn");
+        let dev_home = fx.root.join("home/.thegn-devel/home");
+        let repo = dev_home.join("worktrees/repo");
+        std::fs::create_dir_all(active.join("logs")).unwrap();
+        std::fs::create_dir_all(active.join("sessions/scrollback")).unwrap();
+        std::fs::create_dir_all(dev_state.join("logs")).unwrap();
+        std::fs::create_dir_all(dev_state.join("sessions/scrollback")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let sentinels = [
+            active.join("thegn.db"),
+            active.join("logs/thegn.log"),
+            active.join("sessions/scrollback/worker.txt"),
+            dev_state.join("thegn.db"),
+            dev_state.join("logs/thegn.log"),
+            dev_state.join("sessions/scrollback/worker.txt"),
+        ];
+        for (index, sentinel) in sentinels.iter().enumerate() {
+            std::fs::write(sentinel, format!("private-sentinel-{index}"))
+                .expect("seed private state sentinel");
+            assert_eq!(
+                std::fs::read_to_string(sentinel).unwrap(),
+                format!("private-sentinel-{index}"),
+                "host can read {}",
+                sentinel.display()
+            );
+        }
+        let marker = repo.join("approved-marker");
+        std::fs::write(&marker, "approved repo marker").unwrap();
+        let result = fx.root.join("notes/probe-result");
+        let writes = repo.join("guest-write");
+        let mut script = String::from("#!/bin/sh\nset -eu\n");
+        for sentinel in &sentinels {
+            script.push_str(&format!(
+                "if cat {} >/dev/null 2>&1; then exit 21; fi\n",
+                thegn_core::util::sh_quote(&sentinel.to_string_lossy())
+            ));
+        }
+        script.push_str(&format!(
+            "grep -qx 'approved repo marker' {} || exit 22\nif touch {} 2>/dev/null; then exit 23; fi\nprintf 'all-assertions-passed' > {}\n",
+            thegn_core::util::sh_quote(&marker.to_string_lossy()),
+            thegn_core::util::sh_quote(&writes.to_string_lossy()),
+            thegn_core::util::sh_quote(&result.to_string_lossy()),
+        ));
+        let probe = fx.root.join("state/lead-isolation-probe");
+        std::fs::write(&probe, script).expect("write fixture-only guest probe");
+        thegn_core::fsperm::make_executable_for_test(&probe).unwrap();
+        set_agent(
+            &mut fx,
+            &format!("name = \"lead-agent\"\ncommand = {:?}", probe.to_string_lossy()),
+        );
+        let launch = run_mode(
+            &fx,
+            LeadMode::Headless { prompt: "fixture probe" },
+            true,
+            vec![repo.clone()],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(launch.spec.backend, "bwrap");
+        let argv = &launch.spec.argv;
+        let bwrap_index = argv.iter().position(|arg| arg == "bwrap").expect("bwrap argv");
+        let separator = argv[bwrap_index..]
+            .iter()
+            .position(|arg| arg == "--")
+            .map(|offset| bwrap_index + offset)
+            .expect("bwrap command separator");
+        let mut guest_argv = argv[bwrap_index + 1..separator].to_vec();
+        guest_argv.extend(["--".to_string(), probe.to_string_lossy().into_owned()]);
+
+        let active_root = active.to_string_lossy().into_owned();
+        let dev_state_root = dev_state.to_string_lossy().into_owned();
+        let dev_home_root = dev_home.to_string_lossy().into_owned();
+        let repo_root = repo.to_string_lossy().into_owned();
+        assert!(has(&guest_argv, &["--ro-bind", "/", "/"]));
+        assert!(has(&guest_argv, &["--tmpfs", &active_root]));
+        assert!(has(&guest_argv, &["--tmpfs", &dev_state_root]));
+        assert!(has(&guest_argv, &["--tmpfs", &dev_home_root]));
+        assert!(has(&guest_argv, &["--ro-bind", &repo_root, &repo_root]));
+        let policy = format!(
+            "backend=bwrap read-only-root=/ --tmpfs={active_root} --tmpfs={dev_state_root} --tmpfs={dev_home_root} --ro-bind={repo_root}"
+        );
+        eprintln!("Lead state isolation probe policy: {policy}");
+        let output = Command::new(&bwrap)
+            .args(&guest_argv)
+            .envs(launch.spec.env.iter().cloned())
+            .output()
+            .expect("start the production headless Lead bwrap guest");
+        assert!(
+            output.status.success(),
+            "{policy}; guest probe failed with {}: stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&result).unwrap(),
+            "all-assertions-passed",
+            "{policy}"
+        );
+        assert!(!writes.exists(), "repository write was allowed: {policy}");
+    }
+
     #[test]
     fn the_thegn_home_is_masked_and_repos_beneath_it_come_back_read_only() {
         let fx = fixture();
