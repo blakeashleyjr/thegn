@@ -388,7 +388,7 @@ impl fmt::Display for Verdict {
 /// shapes vary in practice — `PASS`, `PASS (ready for the merge queue)`,
 /// `verdict: done`, `done; commits: …`, `REVISE; …`, `PASSED`, `**PASS**`,
 /// `Verdict - PASS`. Leading markdown emphasis (`*`, `_`, `` ` ``) and a
-/// `verdict` lead-in separated by `:`, a dash or whitespace are ignored; the
+/// `verdict` lead-in separated by `:` or a dash are ignored; the
 /// accepted tokens are `pass`, `passed`, `approved`, `done`, `complete`,
 /// `revise`, `fail`, `failed` and `blocked`. Only the FIRST line is
 /// considered, and only its leading token: a report body that merely discusses
@@ -408,11 +408,18 @@ pub fn verdict_of(report: Option<&str>) -> Verdict {
     let rest = match line.get(..7) {
         Some(head) if head.eq_ignore_ascii_case("verdict") => {
             let after = &line[7..];
-            let body = after.trim_start_matches(|c: char| {
-                EMPHASIS.contains(&c) || c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—')
-            });
-            // `verdicts`/`verdicted` is not a lead-in: require a separator.
-            if body.len() < after.len() { body } else { line }
+            let after_label = after.trim_start_matches(EMPHASIS).trim_start();
+            let delimiter = after_label
+                .chars()
+                .next()
+                .filter(|c| matches!(c, ':' | '-' | '–' | '—'));
+            if delimiter.is_some() {
+                after_label[delimiter.map_or(0, char::len_utf8)..].trim_start()
+            } else {
+                // `verdicts`/`verdicted` and prose such as `Verdict passed`
+                // are not labels: whitespace alone is not a delimiter.
+                line
+            }
         }
         _ => line,
     };
@@ -1034,6 +1041,9 @@ mod tests {
             ("**PASS** — gate green", Verdict::Pass),
             ("Verdict - PASS", Verdict::Pass),
             ("**Verdict:** PASS", Verdict::Pass),
+            ("**Verdict**: PASS", Verdict::Pass),
+            ("Verdict : PASS", Verdict::Pass),
+            ("Verdict passed to the Lead for review", Verdict::None),
             ("verdict: **FAIL**", Verdict::Fail),
             ("_BLOCKED_ on credentials", Verdict::Blocked),
             // A word that merely starts with `verdict` is not a lead-in.

@@ -950,18 +950,6 @@
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
     },
     {
-      "change": "add-session-list-live-state",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3144",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
-    },
-    {
       "change": "add-session-input-idempotency",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -972,6 +960,18 @@
         }
       ],
       "summary": "Add bounded in-memory Idempotency-Key replay protection to HTTP sessions.input."
+    },
+    {
+      "change": "add-session-list-live-state",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3144",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
     },
     {
       "change": "add-skills-registry",
@@ -2560,6 +2560,19 @@
         }
       ],
       "summary": "THE-2148 (WS11-P3-02) pins objects/info/alternates and http-alternates read-only under [sandbox.git] and probes the object store at launch (alternates, symlinks in objects/, an outside commondir): sealed and sealed-tunnel refuse, other profiles warn; remote build and tests remain unchecked."
+    },
+    {
+      "change": "pipeline-report-verdict-syntax",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-12-14",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3509",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Specify first-line dispatch report verdict tokens and require colon or dash separators after an optional verdict label."
     },
     {
       "change": "pipeline-stage-exec-env",
