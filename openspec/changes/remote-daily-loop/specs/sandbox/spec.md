@@ -28,6 +28,11 @@ MUST do no I/O when no env opts in.
 - **WHEN** the org listing is partial or unknown
 - **THEN** nothing is deleted
 
+#### Scenario: A sibling environment cannot be resolved
+
+- **WHEN** any Sprites environment has no buildable provider or ownership scope
+- **THEN** the lifetime reaper skips lifetime destruction for every account in that pass
+
 ### Requirement: Land local then release
 
 `thegn land` on a provider worktree SHALL pull, land the local branch, and keep

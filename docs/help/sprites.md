@@ -156,7 +156,8 @@ whose API status is `cold` or `warm`; it keeps worktree-bound sprites and
 sprites with unresolved worktree bindings. For environments sharing one
 account, every environment must opt in with a valid positive ceiling, and the
 largest configured ceiling applies. Without the opt-in, age does not trigger
-automatic destruction.
+automatic destruction. If an environment's provider or ownership scope cannot
+be resolved for a pass, that pass skips lifetime destruction across all accounts.
 
 ## Capacity and spend visibility
 

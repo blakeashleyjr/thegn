@@ -49,6 +49,17 @@ pub(crate) const WAKE_NOTICE_AFTER: Duration = Duration::from_secs(3);
 
 const STDERR_TAIL_CAP: u64 = 8 * 1024;
 
+/// Keep remote exit codes representable by the local process status. Unix
+/// exposes only the low eight bits, so an out-of-range code could otherwise
+/// turn into success (for example, 256 becomes 0).
+fn process_exit_code(code: i32) -> i32 {
+    if (0..=255).contains(&code) {
+        code
+    } else {
+        1
+    }
+}
+
 fn tty_mode(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
 }
@@ -143,13 +154,13 @@ pub fn run(cfg: &Config, id: &str, cmd: &[String], hold: Option<Duration>) -> Re
         std::io::stdout().is_terminal(),
     ) {
         let code = run_tty(&provider, &env_name, id, argv)?;
-        std::process::exit(code);
+        std::process::exit(process_exit_code(code));
     }
     // Current-thread: one network call does not need a worker per core.
     // See `agent::provider_runtime`.
     let rt = crate::agent::provider_runtime()?;
     let code = rt.block_on(run_streaming(&provider, &env_name, id, argv))?;
-    std::process::exit(code);
+    std::process::exit(process_exit_code(code));
 }
 
 /// The sprites provider that owns sprite `id`, with its env name.
@@ -257,7 +268,7 @@ pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
         )
         .await
     })?;
-    std::process::exit(code);
+    std::process::exit(process_exit_code(code));
 }
 
 /// `thegn sprite-exec <id> --status <session>`: print whether a detached
@@ -271,7 +282,7 @@ pub fn run_status(cfg: &Config, id: &str, session: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("sprite-exec --status: only Sprites sessions have a status"))?;
     let (line, code) = status_line(session, state);
     write_stdout_line(&line);
-    std::process::exit(code);
+    std::process::exit(process_exit_code(code));
 }
 
 /// The one status line and the exit code for a session state.
@@ -1287,6 +1298,14 @@ mod tests {
         let (line, code) = super::status_line("7", S::Absent);
         assert!(line.contains("not found"), "{line}");
         assert_eq!(code, EXIT_REMOTE_LOST);
+    }
+
+    #[test]
+    fn process_exit_code_preserves_only_representable_statuses() {
+        assert_eq!(super::process_exit_code(0), 0);
+        assert_eq!(super::process_exit_code(255), 255);
+        assert_eq!(super::process_exit_code(256), 1);
+        assert_eq!(super::process_exit_code(-1), 1);
     }
 
     #[test]

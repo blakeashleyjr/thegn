@@ -86,3 +86,14 @@ MUST retain their existing detach semantics.
 - **WHEN** a provider-backed pane closes without being marked detached
 - **THEN** the provider's persistent exec session is killed, with an already
   absent session treated as success
+
+### Requirement: Sprite-exec returns a representable process status
+
+The sprite-exec bridge SHALL preserve remote exit codes from 0 through 255.
+For a remote exit code outside that range, it SHALL exit with status 1 so the
+remote failure cannot be truncated into local success.
+
+#### Scenario: Remote exit code exceeds the process status range
+
+- **WHEN** a remote command or finished session reports exit code 256
+- **THEN** sprite-exec exits with status 1
