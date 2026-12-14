@@ -83,6 +83,27 @@ The source is the output buffer thegn keeps for each pane: a bounded in-memory
 ring of the lines the pane printed. It is not your shell history, and it is not
 the terminal's own scrollback. A pane with no output yet shows "no output yet".
 
+Command capture needs OSC 133 prompt marks from the shell. For zsh, add this
+snippet to `.zshrc` to emit the prompt and command boundaries:
+
+```zsh
+autoload -Uz add-zsh-hook
+__thegn_prompt_end() { print -Pn '\e]133;D\a'; }
+__thegn_command_start() { print -Pn '\e]133;C\a'; }
+add-zsh-hook precmd __thegn_prompt_end
+add-zsh-hook preexec __thegn_command_start
+PROMPT=$'%{\e]133;A\a%}'$PROMPT$'%{\e]133;B\a%}'
+PS2=$'%{\e]133;A;k=s\a%}'$PS2$'%{\e]133;B\a%}'
+```
+
+Command records become available after the shell emits OSC 133 `B`, the
+input-boundary mark immediately before a command. Prompt-start marks alone do
+not enable capture. The snippet marks zsh continuation prompts so they are
+excluded from multiline commands. Captured commands apply backspace editing and
+are marked truncated if they exceed the 4 KiB capture limit. Records follow the
+pane's bounded output history and are removed when their history position is
+evicted.
+
 `[search] max_results` caps how many hits are collected — raise it for a
 big scrollback, lower it if searching feels heavy. When the cap is reached
 the footer shows `N of M+ · too many results` — the count is a lower bound, so

@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use portable_pty::{MasterPty, PtySize};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use termwiz::terminal::TerminalWaker;
@@ -30,6 +31,226 @@ const REPLAY_STAMP_WINDOW: std::time::Duration = std::time::Duration::from_milli
 
 const STREAM_STDIN_CHUNK: usize = 32 << 10;
 const STREAM_STDIN_MAX_CHUNKS: usize = 64;
+const COMMAND_HISTORY_CAPACITY: usize = 1_000;
+const MAX_CAPTURED_COMMAND_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc133Mark {
+    PromptStart,
+    PromptEnd,
+    CommandStart,
+    CommandFinished,
+    SecondaryPrompt,
+}
+
+#[derive(Default)]
+struct Osc133Parser {
+    state: u8,
+    payload: Vec<u8>,
+    overflow: bool,
+}
+
+impl Osc133Parser {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<(usize, Osc133Mark)> {
+        let mut marks = Vec::new();
+        for (index, &byte) in bytes.iter().enumerate() {
+            match self.state {
+                0 => {
+                    if byte == 0x1b {
+                        self.state = 1;
+                    }
+                }
+                1 => match byte {
+                    b']' => {
+                        self.state = 2;
+                        self.payload.clear();
+                        self.overflow = false;
+                    }
+                    _ => self.state = if byte == 0x1b { 1 } else { 0 },
+                },
+                2 => match byte {
+                    0x18 | 0x1a => self.reset(),
+                    0x07 => {
+                        if !self.overflow
+                            && let Some(mark) = parse_osc133(&self.payload)
+                        {
+                            marks.push((index + 1, mark));
+                        }
+                        self.state = 0;
+                    }
+                    0x1b => self.state = 3,
+                    _ => self.push_payload(byte),
+                },
+                3 => match byte {
+                    0x18 | 0x1a => self.reset(),
+                    b'\\' => {
+                        if !self.overflow
+                            && let Some(mark) = parse_osc133(&self.payload)
+                        {
+                            marks.push((index + 1, mark));
+                        }
+                        self.state = 0;
+                    }
+                    _ => {
+                        self.push_payload(0x1b);
+                        self.push_payload(byte);
+                        self.state = 2;
+                    }
+                },
+                _ => self.reset(),
+            }
+        }
+        marks
+    }
+
+    fn reset(&mut self) {
+        self.state = 0;
+        self.payload.clear();
+        self.overflow = false;
+    }
+
+    fn push_payload(&mut self, byte: u8) {
+        if self.payload.len() < 128 {
+            self.payload.push(byte);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
+fn parse_osc133(payload: &[u8]) -> Option<Osc133Mark> {
+    if payload.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return None;
+    }
+    let fields: Vec<_> = payload.split(|byte| *byte == b';').collect();
+    if *fields.first()? != b"133" || fields.len() < 2 {
+        return None;
+    }
+    let marker = fields[1];
+    let mut has_kind = false;
+    let mut has_aid = false;
+    let mut has_status = false;
+    let valid = match marker {
+        b"A" | b"N" => fields[2..].iter().all(|field| {
+            if field.starts_with(b"k=") {
+                let kind = &field[2..];
+                if has_kind
+                    || !(kind == b"i" || kind == b"s" || kind == b"c" || kind == b"r")
+                {
+                    return false;
+                }
+                has_kind = true;
+                true
+            } else if valid_aid(field) && !has_aid {
+                has_aid = true;
+                true
+            } else {
+                false
+            }
+        }),
+        b"B" | b"C" => fields[2..].iter().all(|field| {
+            if valid_aid(field) && !has_aid {
+                has_aid = true;
+                true
+            } else {
+                false
+            }
+        }),
+        b"D" => fields[2..].iter().all(|field| {
+            if valid_aid(field) && !has_aid {
+                has_aid = true;
+                true
+            } else if !has_status
+                && !field.is_empty()
+                && field.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(field)
+                    .ok()
+                    .and_then(|status| status.parse::<u16>().ok())
+                    .is_some_and(|status| status <= 255)
+            {
+                has_status = true;
+                true
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    match marker {
+        b"A" | b"N"
+            if fields[2..]
+                .iter()
+                .any(|field| *field == b"k=s" || *field == b"k=c" || *field == b"k=r") =>
+        {
+            Some(Osc133Mark::SecondaryPrompt)
+        }
+        b"A" | b"N" => Some(Osc133Mark::PromptStart),
+        b"B" => Some(Osc133Mark::PromptEnd),
+        b"C" => Some(Osc133Mark::CommandStart),
+        b"D" => Some(Osc133Mark::CommandFinished),
+        _ => None,
+    }
+}
+
+fn valid_aid(field: &[u8]) -> bool {
+    field.strip_prefix(b"aid=").is_some_and(|value| {
+        !value.is_empty()
+            && value
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte))
+    })
+}
+
+fn decode_edited_command(bytes: &[u8]) -> String {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\x08' | b'\x7f' => {
+                if output.last().is_some_and(|byte| *byte != b'\n') {
+                    output.pop();
+                }
+                // Common terminal echo for erase is BS, space, BS.
+                if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08') {
+                    index += 2;
+                }
+            }
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                output.push(b'\n');
+                index += 1;
+            }
+            b'\r' => {
+                let line_start = output.iter().rposition(|byte| *byte == b'\n').map_or(0, |i| i + 1);
+                output.truncate(line_start);
+            }
+            byte => output.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).trim().to_string()
+}
+
+/// One completed command captured between OSC 133 prompt-end and command-start
+/// marks. `history_position` is the absolute line count at B.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRecord {
+    #[allow(dead_code)]
+    pub command: String,
+    pub history_position: u64,
+    /// True when capture stopped at the configured byte limit.
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+struct CommandCapture {
+    history_position: u64,
+    bytes: Vec<u8>,
+    truncated: bool,
+    ignore_prompt: bool,
+}
 
 #[cfg(test)]
 #[path = "platform/pty_drop_witness.rs"]
@@ -128,6 +349,11 @@ pub struct PtyPane {
     /// Stateful ANSI stripper carried across PTY read chunks so sequences that
     /// arrive split at a chunk boundary are handled correctly.
     history_stripper: AnsiStripper,
+    command_mark_parser: Osc133Parser,
+    command_capture_stripper: AnsiStripper,
+    command_capture: Option<CommandCapture>,
+    command_history: VecDeque<CommandRecord>,
+    command_integration_seen: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
     /// [`crate::platform::proc::cwd_of`]) at persist time so a resurrected pane
@@ -421,6 +647,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: pty.pid,
             child_process: Some(pty.process),
             pending_relaunch: None,
@@ -511,6 +742,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -715,6 +951,10 @@ impl PtyPane {
     /// the plain-text history ring. Drain-without-render is just this without
     /// a subsequent compose.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_generation(bytes, true);
+    }
+
+    pub(crate) fn feed_generation(&mut self, bytes: &[u8], admit_capture: bool) {
         self.last_output_at = Some(std::time::Instant::now());
         if self.loop_fed.load(std::sync::atomic::Ordering::Relaxed) {
             self.emulator.advance(bytes);
@@ -732,6 +972,65 @@ impl PtyPane {
         self.predictor
             .on_server_output(now, (cursor.0 as usize, cursor.1 as usize), &cell);
         let stamp = self.capture_stamp();
+        if !admit_capture {
+            self.feed_history_segment(bytes, stamp);
+            self.prune_command_history();
+            if let Some(rec) = &mut self.record {
+                rec.push_bytes(bytes, std::time::Instant::now());
+            }
+            return;
+        }
+        let marks = self.command_mark_parser.feed(bytes);
+        let mut start = 0;
+        for (end, mark) in marks {
+            self.feed_history_segment(&bytes[start..end], stamp);
+            self.handle_command_mark(mark);
+            start = end;
+        }
+        self.feed_history_segment(&bytes[start..], stamp);
+        self.prune_command_history();
+        // Time-travel recording tap: a third sink beside the emulator and the
+        // history ring. `None` (replay disabled) ⇒ one null check, zero alloc.
+        if let Some(rec) = &mut self.record {
+            rec.push_bytes(bytes, std::time::Instant::now());
+        }
+    }
+
+    fn feed_history_segment(&mut self, bytes: &[u8], stamp: std::time::SystemTime) {
+        if let Some(capture) = &mut self.command_capture
+            && !capture.ignore_prompt
+            && !capture.truncated
+        {
+            // Decode a byte at a time so cursor-forward operations cannot
+            // expand a single PTY slice into an unbounded temporary buffer.
+            let mut decoded = Vec::with_capacity(256);
+            let mut index = 0;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if byte == b'\x08' || byte == b'\x7f' {
+                    if capture.bytes.last().is_some_and(|previous| *previous != b'\n') {
+                        capture.bytes.pop();
+                    }
+                    if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08') {
+                        index += 2;
+                    }
+                    index += 1;
+                    continue;
+                }
+                let before = capture.bytes.len();
+                decoded.clear();
+                self.command_capture_stripper
+                    .strip_into(std::slice::from_ref(&byte), &mut decoded);
+                let remaining = MAX_CAPTURED_COMMAND_BYTES.saturating_sub(before);
+                let copied = decoded.len().min(remaining);
+                capture.bytes.extend_from_slice(&decoded[..copied]);
+                if copied < decoded.len() {
+                    capture.truncated = true;
+                    break;
+                }
+                index += 1;
+            }
+        }
         feed_bytes_to_history_at(
             bytes,
             &mut self.history,
@@ -739,11 +1038,87 @@ impl PtyPane {
             &mut self.history_stripper,
             stamp,
         );
-        // Time-travel recording tap: a third sink beside the emulator and the
-        // history ring. `None` (replay disabled) ⇒ one null check, zero alloc.
-        if let Some(rec) = &mut self.record {
-            rec.push_bytes(bytes, std::time::Instant::now());
+    }
+
+    fn handle_command_mark(&mut self, mark: Osc133Mark) {
+        match mark {
+            Osc133Mark::PromptEnd => {
+                self.command_integration_seen = true;
+                let continuation = self
+                    .command_capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.ignore_prompt);
+                if continuation {
+                    match self.command_capture.as_mut() {
+                        Some(capture) => capture.ignore_prompt = false,
+                        None => {}
+                    }
+                } else {
+                    self.command_capture = Some(CommandCapture {
+                        history_position: self
+                            .history_stripper
+                            .current_line_position(&self.history),
+                        ..CommandCapture::default()
+                    });
+                    self.command_capture_stripper = AnsiStripper::default();
+                }
+            }
+            Osc133Mark::CommandStart => {
+                if let Some(capture) = self.command_capture.take() {
+                    let command = decode_edited_command(&capture.bytes);
+                    if !command.is_empty() {
+                        if self.command_history.len() == COMMAND_HISTORY_CAPACITY {
+                            self.command_history.pop_front();
+                        }
+                        self.command_history.push_back(CommandRecord {
+                            command,
+                            history_position: capture.history_position,
+                            truncated: capture.truncated,
+                        });
+                    }
+                }
+            }
+            Osc133Mark::SecondaryPrompt => {
+                if let Some(capture) = &mut self.command_capture {
+                    capture.ignore_prompt = true;
+                }
+            }
+            Osc133Mark::PromptStart | Osc133Mark::CommandFinished => {
+                self.command_capture = None;
+            }
         }
+    }
+
+    pub(crate) fn reset_command_capture(&mut self, reset_availability: bool) {
+        self.command_mark_parser.reset();
+        self.command_capture = None;
+        self.command_capture_stripper = AnsiStripper::default();
+        if reset_availability {
+            self.command_integration_seen = false;
+        }
+    }
+
+    fn prune_command_history(&mut self) {
+        let oldest_history_position = self.history.oldest_line_position();
+        while self
+            .command_history
+            .front()
+            .is_some_and(|record| record.history_position < oldest_history_position)
+        {
+            self.command_history.pop_front();
+        }
+    }
+
+    /// Whether this pane has received a valid OSC 133 shell-integration mark.
+    #[allow(dead_code)]
+    pub fn command_capture_available(&self) -> bool {
+        self.command_integration_seen
+    }
+
+    /// Completed command records still covered by the pane's retained history.
+    #[allow(dead_code)]
+    pub fn command_history(&self) -> &VecDeque<CommandRecord> {
+        &self.command_history
     }
 
     /// Route this pane's grid parsing back onto the event loop (the corner
@@ -1034,6 +1409,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -1989,6 +2369,138 @@ mod tests {
             pane.write_reply(b"third"),
             Err(StdinSendError::Closed)
         ));
+    }
+
+    #[test]
+    fn osc_133_captures_only_completed_command_spans() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"cargo test\r\n");
+        assert!(!pane.command_capture_available());
+        pane.feed(
+            b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07build output cargo test\r\n",
+        );
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history().len(), 2);
+        assert!(
+            pane.command_history()
+                .iter()
+                .all(|record| record.command == "cargo test")
+        );
+        assert_eq!(pane.command_history()[0].history_position, 1);
+    }
+
+    #[test]
+    fn osc_133_scanner_handles_fragments_invalid_fields_and_cancellation() {
+        let mut parser = Osc133Parser::default();
+        assert!(parser.feed(b"\x1b]13").is_empty());
+        assert_eq!(parser.feed(b"3;B\x07"), vec![(4, Osc133Mark::PromptEnd)]);
+        assert!(parser.feed(b"\x1b]133;D;256\x07").is_empty());
+        assert!(parser.feed(b"\x1b]133;B;aid=ok\x18").is_empty());
+        assert_eq!(
+            parser.feed(b"\x1b]133;D;255;aid=zsh\x07"),
+            vec![(20, Osc133Mark::CommandFinished)]
+        );
+        assert_eq!(
+            parser.feed(b"\x1b]133;A;k=s;aid=zsh\x1b\\"),
+            vec![(21, Osc133Mark::SecondaryPrompt)]
+        );
+    }
+
+    #[test]
+    fn osc_133_captures_multiline_commands_and_prunes_evicted_positions() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(2);
+        pane.feed(b"before\n");
+        pane.feed(b"\x1b]133;B\x07cargo test \\\n--lib\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command, "cargo test \\\n--lib");
+        pane.feed(b"one\ntwo\nthree\n");
+        assert!(pane.command_history().is_empty());
+    }
+
+    #[test]
+    fn osc_133_capture_uses_edited_input_and_skips_zsh_secondary_prompt() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07echo a\x08b\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command, "echo b");
+
+        pane.feed(b"\x1b]133;B\x07echo one\n");
+        pane.feed(b"\x1b]133;A;k=s\x07% ");
+        pane.feed(b"\x1b]133;B\x07echo two\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[1].command, "echo one\necho two");
+    }
+
+    #[test]
+    fn osc_133_cancelled_input_and_new_prompt_discard_open_capture() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07cancel this\x1b]133;D\x07ordinary\x1b]133;C\x07");
+        assert!(pane.command_history().is_empty());
+        pane.feed(b"\x1b]133;B\x07fresh command\x1b]133;C\x07");
+        assert_eq!(pane.command_history().len(), 1);
+        assert_eq!(pane.command_history()[0].command, "fresh command");
+    }
+
+    #[test]
+    fn osc_133_requires_input_boundary_and_recovers_from_bad_or_cancelled_marks() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;D;bad\x07");
+        assert!(!pane.command_capture_available());
+        assert!(pane.command_history().is_empty());
+
+        pane.feed(b"\x1b]133;B;bad=field\x07\x1b]133;B;0\x01\x07\x1b]133;B\x18");
+        assert!(!pane.command_capture_available());
+        pane.feed(b"\x1b]133;");
+        pane.feed(b"B\x07valid input\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history()[0].command, "valid input");
+    }
+
+    #[test]
+    fn osc_133_uses_rewritten_row_position_and_prunes_on_next_append() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(1);
+        pane.feed(b"old row\n");
+        pane.feed(b"\x1b[1A\x1b[2K\x1b]133;B\x07rewritten command\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].history_position, 0);
+        pane.feed(b"next append\n");
+        assert!(pane.command_history().is_empty());
+    }
+
+    #[test]
+    fn osc_133_capture_marks_command_truncated_at_byte_limit() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(8);
+        pane.feed(b"\x1b]133;B\x07");
+        pane.feed(&vec![b'x'; MAX_CAPTURED_COMMAND_BYTES + 128]);
+        pane.feed(b"\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command.len(), MAX_CAPTURED_COMMAND_BYTES);
+        assert!(pane.command_history()[0].truncated);
+        assert!(!pane.history.is_empty());
+        assert!(pane.command_history()[0].history_position >= pane.history.oldest_line_position());
+    }
+
+    #[test]
+    fn osc_133_state_does_not_cross_stream_generation_boundary() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07old input\x1b]133;");
+        pane.reset_command_capture(true);
+        // Chunks still queued from the old generation update history but do not
+        // feed the reset scanner or capture state.
+        pane.feed_generation(b"B\x07\x1b]133;C\x07", false);
+        assert!(!pane.command_capture_available());
+        assert!(pane.command_history().is_empty());
+        pane.feed(b"\x1b]133;B\x07fresh input\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history().len(), 1);
+        assert_eq!(pane.command_history()[0].command, "fresh input");
     }
 
     #[test]
