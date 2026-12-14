@@ -1935,6 +1935,43 @@ pub(super) async fn issues_list(
     }
 }
 
+pub(super) async fn issue_create(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<IssueRepoQuery>,
+    body: axum::Json<thegn_core::issue::IssueDraft>,
+) -> Response {
+    let ctx = match authed_shaped(
+        &state,
+        &headers,
+        Verb::IssuesCreate,
+        "tracker",
+        &issue_shape(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let created = if ctx.lead_confined {
+        let caller = super::LeadCaller {
+            pairing_id: ctx.pairing_id,
+            label: ctx.label,
+        };
+        state
+            .api
+            .issues_create_confined(&body.0, q.repo.as_deref(), q.account.as_deref(), caller)
+            .await
+    } else {
+        state
+            .api
+            .issues_create(&body.0, q.repo.as_deref(), q.account.as_deref())
+            .await
+    };
+    match created {
+        Ok(issue) => axum::Json(issue).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod issue_status_filter_tests {
     use super::parse_issue_statuses;

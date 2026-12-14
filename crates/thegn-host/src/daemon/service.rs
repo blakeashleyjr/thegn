@@ -4831,6 +4831,21 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn issues_create_confined<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            let body = serde_json::json!({ "draft": draft, "repo": repo, "account": account });
+            super::lead_caps::outward::gate(self, "issues.create", "tracker", body, &caller)
+                .await?;
+            self.issues_create(draft, repo, account).await
+        })
+    }
+
     fn issues_comment_confined<'a>(
         &'a self,
         id: &'a str,
@@ -4959,6 +4974,24 @@ impl ControlApi for DaemonService {
                 None => router.update_issue(id, patch).await,
             }
             .map_err(|e| issue_router_control_error("update", &shown_id, e))
+        })
+    }
+
+    fn issues_create<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            let issues_cfg = self.issue_config_for_repo(repo).await?;
+            let (router, target) =
+                thegn_svc::issue::IssueRouter::for_create(&issues_cfg, None, "linear", account)
+                    .map_err(|error| issue_router_control_error("create", "tracker", error))?;
+            router
+                .create_issue_on(&target, draft)
+                .await
+                .map_err(|error| issue_router_control_error("create", "tracker", error))
         })
     }
 

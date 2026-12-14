@@ -234,6 +234,18 @@ required). `update` takes `--status`, `--title`, `--priority` and
 are served only by the running UI. The forge verbs `issue view` and
 `issue comment <number>` are unchanged.
 
+Create a Linear tracker issue with `thegn issue tracker create --title TITLE
+--body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
+[--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
+array of issue drafts and can be paired with `--parent linear:KEY`, or with
+`--title` to create a parent first. Batches are limited to 50 children. A dry
+run prints the selected account and prepared payloads without writing; `--json`
+emits machine-readable output. `thegn issue tracker close linear:KEY
+--account NAME [--comment TEXT-or-@FILE]` marks the issue Done, then posts the
+optional comment. A comment error reports that the issue was already closed.
+Agent callers need the `issues.create` tracker-write grant; it is denied by
+default unless the sandbox tracker policy grants it.
+
 The multi-repo group commands use the canonical `thegn program` namespace.
 `thegn project` remains a deprecated, behavior-identical alias for three
 stable releases and warns with the replacement. Likewise, `wt new --program`

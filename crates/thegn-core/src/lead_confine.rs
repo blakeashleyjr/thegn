@@ -131,6 +131,7 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProjectList
         | Verb::IssuesList
         | Verb::IssuesGet
+        | Verb::IssuesCreate
         | Verb::DispatchesList
         | Verb::DispatchesVerify
         | Verb::DispatchesWait
@@ -729,6 +730,7 @@ mod tests {
         (Verb::ProjectNewFeature, Refuse),
         (Verb::IssuesList, Allow),
         (Verb::IssuesGet, Allow),
+        (Verb::IssuesCreate, AllowIf),
         (Verb::IssuesUpdate, AllowIf),
         (Verb::IssuesComment, AllowIf),
         (Verb::DispatchesList, Allow),

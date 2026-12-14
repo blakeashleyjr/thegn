@@ -2311,6 +2311,13 @@
       "changes": [
         "the-2976-privacy-scrub"
       ]
+    },
+    {
+      "issue": "THE-2974",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2974-tracker-issue-creation"
+      ]
     }
   ]
 }

@@ -1913,6 +1913,27 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async { Err(ControlError::Unimplemented("no issue tracker configured")) })
     }
 
+    /// Create one issue through the repo-bound tracker account (`issues.create`).
+    fn issues_create<'a>(
+        &'a self,
+        _draft: &'a thegn_core::issue::IssueDraft,
+        _repo: Option<&'a str>,
+        _account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async { Err(ControlError::Unimplemented("no issue tracker configured")) })
+    }
+
+    /// [`Self::issues_create`] for a Lead-confined caller; fails closed by default.
+    fn issues_create_confined<'a>(
+        &'a self,
+        _draft: &'a thegn_core::issue::IssueDraft,
+        _repo: Option<&'a str>,
+        _account: Option<&'a str>,
+        _caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async { Err(ControlError::Unimplemented("issues.create (Lead-confined)")) })
+    }
+
     /// Patch an issue (`issues.update`); returns the updated issue. `account`
     /// names the configured tracker account that owns the issue; it routes by
     /// exact provider + account instead of by id prefix.

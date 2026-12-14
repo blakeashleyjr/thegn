@@ -4194,6 +4194,18 @@
         }
       ],
       "summary": "Check and rewrite private literals in worktree files and lane outputs."
+    },
+    {
+      "change": "the-2974-tracker-issue-creation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2974",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Linear create schema and label lookup, selected-account keyring lookup, bounded draft validation, CLI batch and close paths are in progress; control/MCP grants, complete batch preflight, and acceptance tests remain open."
     }
   ]
 }

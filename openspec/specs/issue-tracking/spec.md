@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define the shared behavior for issue listings exposed through control surfaces.
+Define shared provider behavior for issue listings, reads and writes.
 
 ## Requirements
 
@@ -144,3 +144,23 @@ the failure detail.
 
 - **WHEN** the label action receives `-` or `- `
 - **THEN** it reports that the label is empty without calling the provider
+
+### Requirement: Linear issue creation supports parent, project and labels
+
+Linear issue creation SHALL use the configured account credential and team.
+Creation SHALL accept a title, optional body, project, parent issue and label
+names, and priority. Label names SHALL be resolved before the create mutation;
+an unknown label SHALL fail without creating an issue. Parent identifiers
+SHALL be resolved to the provider's issue id before the create mutation.
+
+#### Scenario: Create a labeled child issue
+
+- **WHEN** a caller creates an issue with a parent, project, labels and priority
+- **THEN** the provider sends those fields in the issue creation mutation
+- **AND** user supplied values are sent as GraphQL variables
+
+#### Scenario: Reject an unknown label before writing
+
+- **WHEN** a caller requests a label that does not exist in the configured
+  Linear account
+- **THEN** creation returns an error before sending the create mutation

@@ -78,6 +78,17 @@ with `--tokens`, host-wide token totals from local transcripts.
 
 `thegn worker spawn --env <agent-only-env> (--prompt <text>|--prompt-file <path>)
 [--worktree <path>] [--billing included|metered] [--model <m>] [--effort <e>]
+`issue tracker create --title TITLE [--body-file PATH]` creates a Linear
+tracker issue through the repo-selected account. Optional `--children-file`
+accepts a JSON array of up to 50 child drafts; use `--parent` for an existing
+parent or `--title` to create the parent first. `--account`, `--project`,
+`--parent`, repeatable `--label`, `--priority`, `--dry-run` and `--json` select
+the account and issue fields or print prepared payloads without writing.
+`issue tracker close <provider:key> --account NAME [--comment TEXT-or-@FILE]`
+marks the issue Done before posting the optional comment. A comment failure
+reports the completed close. Agent calls to `issues.create` require an explicit
+sandbox tracker-write grant and are denied by default.
+
 [--budget-usd <usd>] [--issue <id>] [--wait [--timeout <secs>]] [--json]` starts
 a cloud worker: an agent running on a cloud provider that thegn cannot shell
 into. `thegn worker list [--env <env>] [--active]`, `status <id>`,

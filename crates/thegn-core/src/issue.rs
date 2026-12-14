@@ -286,8 +286,12 @@ pub struct IssueDraft {
     pub title: String,
     pub body: Option<String>,
     pub priority: IssuePriority,
-    /// Provider-specific project/team id to create under (uses provider default when None).
+    /// Provider-specific project id to create under (uses provider default when None).
     pub project_id: Option<String>,
+    /// Parent issue id, when the provider supports sub-issues.
+    pub parent_id: Option<String>,
+    /// Label names to apply to the new issue.
+    pub labels: Vec<String>,
 }
 
 /// Partial update applied to an existing issue.
@@ -1195,9 +1199,13 @@ mod spec {
             body: Some("details".into()),
             priority: IssuePriority::Urgent,
             project_id: Some("team-1".into()),
+            parent_id: Some("linear:THE-1".into()),
+            labels: vec!["bug".into()],
         };
         assert_eq!(draft.priority, IssuePriority::Urgent);
         assert_eq!(draft.project_id.as_deref(), Some("team-1"));
+        assert_eq!(draft.parent_id.as_deref(), Some("linear:THE-1"));
+        assert_eq!(draft.labels, vec!["bug".to_string()]);
 
         let patch = IssuePatch {
             status: Some(IssueStatus::Done),
