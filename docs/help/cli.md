@@ -689,7 +689,9 @@ reports an error if it cannot read recorded state instead of showing an empty
 result. `thegn placement plan` uses the worktree's pinned
 environment or its workspace default; if that selection or the state database
 cannot be read, it exits with the cause when a non-local environment, pinned
-host or placement engine is configured.
+host or placement engine is configured. If the environment pins a `host` that resolves
+to no host, the plan exits with an error naming the environment and the host
+instead of reporting an empty pinned host.
 
 When `[placement]` autoscale creates a host, the worktree
 is reserved there. If the host definition cannot be read or it has no free

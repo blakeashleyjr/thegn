@@ -828,7 +828,7 @@ fn plan_selection(
 
 /// Pure dry-run for `thegn placement plan`. `None` ⇒ engine off / env not
 /// engine-placeable (pinned envs report a `pinned` plan); `Err` ⇒ selection
-/// or DB read failed.
+/// or DB read failed, or a pinned host resolves to no binding.
 pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOutput>> {
     let db = match Db::open() {
         Ok(db) => db,
@@ -855,10 +855,17 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
     let environment = cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
     let envc = cfg.env.get(&environment.name);
     if let Some(e) = envc.filter(|e| !e.host.trim().is_empty()) {
-        let chosen = cfg
-            .resolve_host_binding(&environment.name, e)
-            .map(|b| b.id.to_string())
-            .unwrap_or_default();
+        // An unresolvable pin is a misconfiguration: say so instead of
+        // reporting `pinned` with an empty host.
+        let Some(binding) = cfg.resolve_host_binding(&environment.name, e) else {
+            let environment = terminal_safe_identifier(&environment.name);
+            let host = terminal_safe_identifier(e.host.trim());
+            return Err(crate::public_refusal(format!(
+                "[env.{environment}] is pinned to host = {host}, but the pin has no host binding \
+                 (no usable host entry and no inline placement to fall back to)"
+            )));
+        };
+        let chosen = binding.id.to_string();
         return Ok(Some(PlanOutput {
             decision: "pinned".into(),
             chosen,
@@ -915,6 +922,27 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
             })
             .collect(),
     }))
+}
+
+/// Keep configured identifiers readable in a terminal refusal without
+/// allowing control characters or escape sequences into the message.
+fn terminal_safe_identifier(value: &str) -> String {
+    let safe = value
+        .chars()
+        .take(64)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if safe.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        safe
+    }
 }
 
 /// The paid-lane budget verdict for this worktree's zone.
@@ -1530,13 +1558,60 @@ mod tests {
                     ..EnvConfig::default()
                 },
             )]),
+            host: std::collections::BTreeMap::from([(
+                "h1".to_string(),
+                thegn_core::host_config::HostConfig {
+                    reach: thegn_core::host_config::HostReach::Local,
+                    ..thegn_core::host_config::HostConfig::default()
+                },
+            )]),
             ..Config::default()
         };
 
-        assert_eq!(
-            plan(&cfg, &wt).unwrap().map(|plan| plan.decision),
-            Some("pinned".to_string())
-        );
+        let planned = plan(&cfg, &wt).unwrap().expect("a pinned env plans");
+        assert_eq!(planned.decision, "pinned");
+        assert!(!planned.chosen.is_empty(), "a resolved pin names its host");
+    }
+
+    #[test]
+    fn plan_refuses_a_pin_that_resolves_to_no_host() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "pinned").unwrap();
+        drop(db);
+        // `host` names no [host.*] and the env's inline placement is local,
+        // so the pin binds nothing.
+        let cfg = Config {
+            env: std::collections::BTreeMap::from([(
+                "pinned".to_string(),
+                EnvConfig {
+                    host: "nowhere".into(),
+                    ..EnvConfig::default()
+                },
+            )]),
+            ..Config::default()
+        };
+
+        let error = match plan(&cfg, &wt) {
+            Err(error) => crate::user_error_message(&error),
+            Ok(out) => panic!(
+                "an unresolvable pin must not plan as pinned: {:?}",
+                out.map(|o| (o.decision, o.chosen))
+            ),
+        };
+        assert!(error.contains("pinned"), "{error}");
+        assert!(error.contains("nowhere"), "{error}");
+        assert!(error.contains("no host binding"), "{error}");
+    }
+
+    #[test]
+    fn terminal_safe_identifier_replaces_control_and_escape_characters() {
+        let identifier = terminal_safe_identifier("env\u{1b}[31mname");
+        assert_eq!(identifier, "env__31mname");
     }
 
     #[test]

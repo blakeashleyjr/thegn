@@ -565,6 +565,7 @@ enum SandboxedRun {
         exit_code: Option<i32>,
         timed_out: bool,
         text: String,
+        truncated: bool,
     },
 }
 
@@ -655,7 +656,7 @@ fn run_in_sandbox(
     if let Some(reason) = scope_setup_failure(&argv, &run.end, run.truncated, &run.text) {
         return SandboxedRun::Refused(reason);
     }
-    sandboxed_end(run.end, timeout_secs, run.text)
+    sandboxed_end(run.end, timeout_secs, run.text, run.truncated)
 }
 
 fn scope_setup_failure(
@@ -692,6 +693,7 @@ fn sandboxed_end(
     end: crate::platform::bounded_validation::ValidationEnd,
     timeout_secs: u64,
     text: String,
+    truncated: bool,
 ) -> SandboxedRun {
     use crate::platform::bounded_validation::ValidationEnd;
     match end {
@@ -702,6 +704,7 @@ fn sandboxed_end(
             exit_code,
             timed_out: false,
             text,
+            truncated,
         },
         // The note goes LAST: a timed-out run classifies as an environment
         // error, whose digest is the output's tail, so the reason it stopped
@@ -715,9 +718,36 @@ fn sandboxed_end(
                 "{}\nvalidation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped",
                 thegn_core::ci_log::redact(&text)
             ),
+            truncated,
         },
         ValidationEnd::Cancelled => SandboxedRun::Cancelled,
         ValidationEnd::Failed(why) => SandboxedRun::Refused(why),
+    }
+}
+
+/// Build the stored report digest while keeping bounded-run truncation
+/// visible. The marker consumes one slot from the digest's existing line cap.
+fn validation_digest(
+    text: &str,
+    class: thegn_core::pipeline_validate::ValidationClass,
+    matcher: Option<&str>,
+    truncated: bool,
+) -> String {
+    use thegn_core::pipeline_validate::{DIGEST_MAX_LINES, digest};
+
+    let digest = digest(text, class, matcher);
+    if !truncated || digest.is_empty() {
+        return digest;
+    }
+    let details = digest
+        .lines()
+        .take(DIGEST_MAX_LINES.saturating_sub(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if details.is_empty() {
+        "[earlier output truncated]".to_owned()
+    } else {
+        format!("[earlier output truncated]\n{details}")
     }
 }
 
@@ -798,6 +828,7 @@ async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_s
                         exit_code,
                         timed_out,
                         text,
+                        truncated,
                     } => {
                         let class = thegn_core::pipeline_validate::classify_run(
                             exit_code,
@@ -806,8 +837,7 @@ async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_s
                             Some(&matcher),
                             &text,
                         );
-                        let digest =
-                            thegn_core::pipeline_validate::digest(&text, class, Some(&matcher));
+                        let digest = validation_digest(&text, class, Some(&matcher), truncated);
                         (class, exit_code, digest)
                     }
                 }
@@ -1337,28 +1367,31 @@ mod tests {
     fn a_sandboxed_validation_end_maps_timeouts_refusals_and_cancels() {
         use crate::platform::bounded_validation::ValidationEnd;
         assert_eq!(
-            sandboxed_end(ValidationEnd::Exited(Some(0)), 60, "ok".into()),
+            sandboxed_end(ValidationEnd::Exited(Some(0)), 60, "ok".into(), false),
             SandboxedRun::Done {
                 exit_code: Some(0),
                 timed_out: false,
-                text: "ok".into()
+                text: "ok".into(),
+                truncated: false,
             }
         );
         assert!(matches!(
-            sandboxed_end(ValidationEnd::Exited(Some(125)), 60, String::new()),
+            sandboxed_end(ValidationEnd::Exited(Some(125)), 60, String::new(), false),
             SandboxedRun::Refused(_)
         ));
         // THE-3511: the timeout is flagged (so the classifier treats it as an
         // environment error) and its note ends the text (so the tail digest
         // says why the run stopped). The note used to lead the text.
-        match sandboxed_end(ValidationEnd::TimedOut, 60, "out".into()) {
+        match sandboxed_end(ValidationEnd::TimedOut, 60, "out".into(), true) {
             SandboxedRun::Done {
                 exit_code,
                 timed_out,
                 text,
+                truncated,
             } => {
                 assert_eq!(exit_code, Some(124));
                 assert!(timed_out, "a timeout must be flagged as one");
+                assert!(truncated);
                 assert!(text.starts_with("out") && text.ends_with("and was stopped"));
                 let partial =
                     format!("        FAIL [  59.9s] thegn-core slow::under_contention\n{text}");
@@ -1380,13 +1413,38 @@ mod tests {
             other => panic!("a timeout is a failed run, got {other:?}"),
         }
         assert_eq!(
-            sandboxed_end(ValidationEnd::Cancelled, 60, String::new()),
+            sandboxed_end(ValidationEnd::Cancelled, 60, String::new(), false),
             SandboxedRun::Cancelled
         );
         assert!(matches!(
-            sandboxed_end(ValidationEnd::Failed("unsettled".into()), 60, String::new()),
+            sandboxed_end(
+                ValidationEnd::Failed("unsettled".into()),
+                60,
+                String::new(),
+                false
+            ),
             SandboxedRun::Refused(_)
         ));
+    }
+
+    #[test]
+    fn truncated_failed_validation_digest_keeps_marker_within_line_cap() {
+        use thegn_core::pipeline_validate::{DIGEST_MAX_LINES, ValidationClass};
+
+        let output = (0..DIGEST_MAX_LINES)
+            .map(|line| format!("test result: FAILED finding {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let digest = validation_digest(
+            &output,
+            ValidationClass::TestFailure,
+            Some("cargo-test"),
+            true,
+        );
+
+        assert!(digest.starts_with("[earlier output truncated]\n"));
+        assert_eq!(digest.lines().count(), DIGEST_MAX_LINES);
+        assert!(digest.contains("test result: FAILED finding 0"));
     }
 
     #[test]
