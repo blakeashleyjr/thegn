@@ -118,6 +118,58 @@ mod machine {
         }
     }
 
+    /// How [`deliver`] handled one toggle request.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Delivery {
+        /// Queued on the live worker.
+        Sent,
+        /// The queue was full; the request was coalesced into a queued one.
+        Coalesced,
+        /// The worker had died; a new one was spawned and the request resent.
+        Respawned,
+        /// The worker had died and could not be replaced; the request is lost.
+        Lost,
+        /// No worker could be spawned at all.
+        Unavailable,
+    }
+
+    /// Forward one toggle request to the profiler worker behind `slot`,
+    /// spawning it on first use. A worker that has died (a panic in the
+    /// backend drops its receiver) is respawned and the request resent once,
+    /// so the toggle is never silently discarded.
+    pub fn deliver(
+        slot: &mut Option<std::sync::mpsc::SyncSender<()>>,
+        mut spawn: impl FnMut() -> Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> Delivery {
+        use std::sync::mpsc::TrySendError;
+        if slot.is_none() {
+            *slot = spawn();
+        }
+        let mut respawned = false;
+        loop {
+            let Some(tx) = slot.as_ref() else {
+                return if respawned {
+                    Delivery::Lost
+                } else {
+                    Delivery::Unavailable
+                };
+            };
+            match tx.try_send(()) {
+                Ok(()) if respawned => return Delivery::Respawned,
+                Ok(()) => return Delivery::Sent,
+                Err(TrySendError::Full(())) => return Delivery::Coalesced,
+                Err(TrySendError::Disconnected(())) => {
+                    *slot = None;
+                    if respawned {
+                        return Delivery::Lost;
+                    }
+                    respawned = true;
+                    *slot = spawn();
+                }
+            }
+        }
+    }
+
     /// Create (or validate) the owner-only output directory.
     fn prepare_dir(dir: &Path) -> Result<(), String> {
         std::fs::DirBuilder::new()
@@ -203,6 +255,60 @@ mod machine {
                 },
                 dir.to_path_buf(),
             )
+        }
+
+        #[test]
+        fn toggle_to_a_dead_worker_respawns_and_resends_once() {
+            use std::sync::mpsc::{Receiver, sync_channel};
+            // A worker that panicked has dropped its receiver.
+            let (dead_tx, dead_rx) = sync_channel::<()>(2);
+            drop(dead_rx);
+            let mut slot = Some(dead_tx);
+            let mut live: Vec<Receiver<()>> = Vec::new();
+            let mut spawns = 0;
+            let got = deliver(&mut slot, || {
+                spawns += 1;
+                let (tx, rx) = sync_channel::<()>(2);
+                live.push(rx);
+                Some(tx)
+            });
+            assert_eq!(got, Delivery::Respawned);
+            assert_eq!(spawns, 1);
+            assert!(slot.is_some(), "the replacement worker is kept");
+            assert!(
+                live[0].try_recv().is_ok(),
+                "the toggle reached the new worker instead of being dropped"
+            );
+
+            // A replacement that cannot be spawned (or dies at once) is reported
+            // lost, and the respawn is attempted only once per request.
+            let (dead_tx, dead_rx) = sync_channel::<()>(2);
+            drop(dead_rx);
+            let mut slot = Some(dead_tx);
+            let mut spawns = 0;
+            let got = deliver(&mut slot, || {
+                spawns += 1;
+                let (tx, rx) = sync_channel::<()>(2);
+                drop(rx);
+                Some(tx)
+            });
+            assert_eq!(got, Delivery::Lost);
+            assert_eq!(spawns, 1);
+            assert!(slot.is_none());
+            assert_eq!(deliver(&mut None, || None), Delivery::Unavailable);
+        }
+
+        #[test]
+        fn toggle_to_a_live_worker_sends_then_coalesces() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let mut slot = Some(tx);
+            assert_eq!(deliver(&mut slot, || unreachable!()), Delivery::Sent);
+            assert_eq!(deliver(&mut slot, || unreachable!()), Delivery::Coalesced);
+            assert!(rx.try_recv().is_ok());
+            let mut empty = None;
+            let (tx, _rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let mut once = Some(tx);
+            assert_eq!(deliver(&mut empty, || once.take()), Delivery::Sent);
         }
 
         #[test]
@@ -324,9 +430,9 @@ mod machine {
 
 #[cfg(all(feature = "profiling", unix))]
 mod imp {
-    use super::machine::{Backend, Machine, Outcome};
+    use super::machine::{Backend, Delivery, Machine, Outcome, deliver};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    use std::sync::mpsc::{SyncSender, sync_channel};
     use std::sync::{Mutex, OnceLock, PoisonError};
 
     static REQUEST: AtomicBool = AtomicBool::new(false);
@@ -398,18 +504,21 @@ mod imp {
             return;
         }
         let mut slot = worker().lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = spawn_worker();
-        }
-        let Some(tx) = slot.as_ref() else {
-            return;
-        };
-        match tx.try_send(()) {
-            Ok(()) => {}
-            Err(TrySendError::Full(())) => {
+        match deliver(&mut *slot, spawn_worker) {
+            Delivery::Sent => {}
+            // spawn_worker already warned.
+            Delivery::Unavailable => {}
+            Delivery::Coalesced => {
                 tracing::info!(target: "thegn::perf", "profiler busy; SIGUSR2 coalesced");
             }
-            Err(TrySendError::Disconnected(())) => *slot = None,
+            Delivery::Respawned => tracing::warn!(
+                target: "thegn::perf",
+                "profiler worker had died (any in-flight capture is lost); respawned it and resent the SIGUSR2 toggle"
+            ),
+            Delivery::Lost => tracing::warn!(
+                target: "thegn::perf",
+                "profiler worker had died and could not be respawned; SIGUSR2 toggle dropped"
+            ),
         }
     }
 

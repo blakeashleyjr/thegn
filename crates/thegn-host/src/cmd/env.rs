@@ -525,12 +525,15 @@ fn deprovision(
                 .env
                 .get(name)
                 .ok_or_else(|| anyhow::anyhow!("no [env.{name}] defined"))?;
-            crate::provider_factory::provider_for_named(&envc.provider, name).ok_or_else(|| {
-                anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
-                    &envc.provider,
-                    name
-                ))
-            })?
+            crate::provider_factory::try_provider_for_named(&envc.provider, name).map_err(
+                |why| {
+                    anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
+                        &envc.provider,
+                        name,
+                        &why
+                    ))
+                },
+            )?
         }
         None => api_provider(cfg, worktree.clone())?,
     };
@@ -751,10 +754,11 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("no [env.{name}] defined"))?;
     let provider =
-        crate::provider_factory::provider_for_named(&envc.provider, name).ok_or_else(|| {
+        crate::provider_factory::try_provider_for_named(&envc.provider, name).map_err(|why| {
             anyhow::anyhow!(crate::provider_factory::provider_unavailable_reason(
                 &envc.provider,
-                name
+                name,
+                &why
             ))
         })?;
     let n = crate::agent::block_on_provider(|| async { provider.list().await })
