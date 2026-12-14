@@ -330,6 +330,50 @@ fn create_without_a_scope_is_refused_before_any_request() {
 }
 
 #[test]
+fn create_refused_at_concurrent_cap_without_api_call() {
+    let (base, posts) = start_create_mock(0);
+    let (provider, ledger) = scoped(&base, "newone");
+    thegn_svc::sprites::ledger::reserve_at(
+        ledger.path(),
+        &scope(),
+        "existing",
+        1,
+    )
+    .unwrap()
+    .preserve();
+
+    let error = rt()
+        .block_on(provider.with_max_instances(1).create())
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("max_instances"), "{error:#}");
+    assert_eq!(*posts.lock().unwrap(), 0, "refused before POST /sprites");
+}
+
+#[test]
+fn limits_message_names_the_cap() {
+    let (base, posts) = start_create_mock(0);
+    let (provider, ledger) = scoped(&base, "newone");
+    thegn_svc::sprites::ledger::reserve_at(
+        ledger.path(),
+        &scope(),
+        "existing",
+        1,
+    )
+    .unwrap()
+    .preserve();
+
+    let error = rt()
+        .block_on(provider.with_max_instances(1).create())
+        .unwrap_err();
+    let message = format!("{error:#}");
+
+    assert!(message.contains("cap 1"), "{message}");
+    assert!(message.contains("refusing to create newone"), "{message}");
+    assert_eq!(*posts.lock().unwrap(), 0, "refused before POST /sprites");
+}
+
+#[test]
 fn create_with_a_scope_sends_exactly_one_post() {
     let (base, posts) = start_create_mock(0);
     let (p, _ledger) = scoped(&base, "newone");
