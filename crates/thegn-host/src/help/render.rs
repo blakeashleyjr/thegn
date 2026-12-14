@@ -7,8 +7,6 @@
 //! (spaces in its label swap to NBSP), so one link maps to one seg on one
 //! known line.
 
-use unicode_width::UnicodeWidthStr;
-
 use crate::chrome::S;
 use crate::seg::{Line, Seg, Tok, Under, seg, sp};
 use thegn_core::help::{Block, Inline, LinkTarget, markdown};
@@ -686,7 +684,14 @@ mod tests {
             Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => {
                 crate::seg::seg_width(l) + crate::seg::seg_width(r)
             }
-            Line::Fill { ch, .. } => UnicodeWidthStr::width(ch.to_string().as_str()) * width,
+            Line::Fill { ch, .. } => {
+                let fill_width = crate::seg::fill_char_width(*ch);
+                if fill_width == 0 {
+                    width
+                } else {
+                    (width / fill_width) * fill_width + width % fill_width
+                }
+            }
         }
     }
 
@@ -764,7 +769,7 @@ mod tests {
             ch: '界',
             fg: Tok::Slot(S::Text),
         };
-        assert_eq!(line_width(&fill, 3), 6, "three repeated wide glyphs");
+        assert_eq!(line_width(&fill, 3), 3, "one wide glyph and one pad cell");
     }
 
     #[test]

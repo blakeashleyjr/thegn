@@ -7,14 +7,15 @@
 //! bg) is painted in the line's pad background — so a tinted row colors its
 //! whole width with one call.
 //!
-//! Cell math is **display width** (`unicode-width`): a wide glyph (CJK, many
-//! emoji) advances two cells, so a line that measures `w` paints exactly `w`
-//! columns and truncation never splits a wide glyph across the right edge. The
-//! viz primitives (blocks, braille, box drawing) are width-1.
+//! Segment fitting uses `Seg::width`'s display-cell count, and partial segments
+//! are clipped on grapheme boundaries by `take_cols`. `seg()` sanitizes
+//! terminal controls before either calculation. Padding uses saturating
+//! subtraction as a safeguard if a width difference still occurs. The viz
+//! primitives (blocks, braille, box drawing) are width-1.
 #![allow(dead_code)] // the full mockup style vocabulary (italic/strike/Rgb/underline) — kept whole even where chrome hasn't adopted a token yet
 
 use finl_unicode::grapheme_clusters::Graphemes;
-use termwiz::cell::{CellAttributes, Intensity, Underline};
+use termwiz::cell::{Cell, CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
 use unicode_width::UnicodeWidthChar;
@@ -204,6 +205,13 @@ pub fn seg(fg: Tok, text: impl Into<String>) -> Seg {
     }
 }
 
+/// Width termwiz assigns to a sanitized fill character when it paints it as a
+/// grapheme cell.
+pub(crate) fn fill_char_width(ch: char) -> usize {
+    let sanitized = seg(Tok::Slot(S::Text), ch.to_string());
+    Cell::new_grapheme(&sanitized.text, CellAttributes::default(), None).width()
+}
+
 /// The caret for a focused text field — the `▏` bar, plus a claim on the real
 /// terminal cursor.
 ///
@@ -315,7 +323,7 @@ pub enum Line {
         r: Vec<Seg>,
         min_l: usize,
     },
-    /// A horizontal rule: `ch` repeated across the width.
+    /// A horizontal rule: `ch` repeated to fill the width in display cells.
     Fill { ch: char, fg: Tok },
 }
 
@@ -601,17 +609,11 @@ fn emit(surface: &mut Surface, x: usize, y: usize, segs: &[Seg], p: &Palette, pa
 /// Render one line spec into exactly `w` cells at `(x, y)`. Padding and
 /// bg-less segs are painted in `pad_bg`.
 ///
-/// **The pad computations saturate.** [`cut`] fits by summing
-/// `UnicodeWidthChar::width`, where a control character is `None` ⇒ 0, while
-/// [`seg_width`] measures the result with `UnicodeWidthStr::width`, which
-/// counts that same character as 1 (termwiz agrees: it nerfs it to a space and
-/// gives it a cell). So a run carrying control characters measures *wider*
-/// after truncation than the budget `cut` fitted it to, and a plain `w - used`
-/// underflows — a panic in the render path in debug, a `" ".repeat(usize::MAX)`
-/// in release. Text from a network source can reach here, so this must clip
-/// rather than abort; the width models should still be reconciled (the
-/// `\r`-in-a-weather-`place` case that found it is filtered at its decode seam,
-/// but ICS event titles carry the same shape).
+/// **The pad computations saturate.** `cut` measures segments through
+/// `Seg::width` and clips a partial segment with `take_cols`, which counts
+/// grapheme clusters using `UnicodeWidthStr`. `seg()` sanitizes terminal
+/// controls before layout. Saturating padding remains a safeguard against any
+/// difference between the layout and rendering width models.
 pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Line, pad_bg: Tok) {
     if w == 0 {
         return;
@@ -621,7 +623,14 @@ pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Lin
         let fitted: Vec<Seg> = match line {
             Line::Blank => vec![pad(w)],
             Line::Fill { ch, fg } => {
-                vec![seg(*fg, ch.to_string().repeat(w))]
+                let ch_width = fill_char_width(*ch);
+                if ch_width == 0 {
+                    vec![pad(w)]
+                } else {
+                    let mut text = ch.to_string().repeat(w / ch_width);
+                    text.push_str(&" ".repeat(w % ch_width));
+                    vec![seg(*fg, text)]
+                }
             }
             Line::Segs(l) => {
                 let l = cut(l, w);
@@ -793,15 +802,9 @@ mod tests {
         assert_eq!(clip_end(s, 10), s);
     }
 
-    /// An over-wide run carrying control characters clips instead of aborting.
-    ///
-    /// `cut` fits by `UnicodeWidthChar::width` (control ⇒ `None` ⇒ 0) while
-    /// `seg_width` measures by `UnicodeWidthStr::width` (control ⇒ 1), so the
-    /// truncated run measures wider than the budget it was cut to. The pads
-    /// saturate for exactly this reason: text from a network source reaches
-    /// these draw sites, and a panic here takes the whole compositor down.
+    /// A long run containing controls is sanitized and clips without aborting.
     #[test]
-    fn a_control_char_run_wider_than_the_line_clips_rather_than_panicking() {
+    fn a_sanitized_control_char_run_clips_without_panicking() {
         let mut s = Surface::new(20, 3);
         let text = format!("{}\u{1b}\u{7}\r\n{}", "x".repeat(40), "y".repeat(40));
         draw_line(
@@ -980,6 +983,47 @@ mod tests {
         };
         draw_line(&mut s, 0, 0, 6, &line, PAD);
         assert_eq!(row_text(&mut s, 0), "──────");
+    }
+
+    #[test]
+    fn fill_line_wide_char_stays_within_width_and_pads_remainder() {
+        let mut s = Surface::new(7, 1);
+        let line = Line::Fill {
+            ch: '\u{754c}',
+            fg: Tok::Slot(S::Ghost3),
+        };
+
+        draw_line(&mut s, 0, 0, 5, &line, PAD);
+
+        let cells = s.screen_cells();
+        assert_eq!(cells[0][0].str(), "界");
+        assert_eq!(cells[0][2].str(), "界");
+        assert_eq!(cells[0][4].str(), " ", "odd remainder is padded");
+        assert_eq!(cells[0][5].str(), " ", "fill does not overrun its width");
+        assert_eq!(cells[0][6].str(), " ", "the following column is untouched");
+    }
+
+    #[test]
+    fn fill_line_emoji_presentation_does_not_overwrite_adjacent_cell() {
+        let mut s = Surface::new(4, 1);
+        draw_line(
+            &mut s,
+            1,
+            0,
+            1,
+            &Line::segs(vec![seg(Tok::Slot(S::Text), "x")]),
+            PAD,
+        );
+        let line = Line::Fill {
+            ch: '\u{1F1E6}',
+            fg: Tok::Slot(S::Ghost3),
+        };
+
+        draw_line(&mut s, 0, 0, 1, &line, PAD);
+
+        let cells = s.screen_cells();
+        assert_eq!(cells[0][0].str(), " ", "the two-cell fill cannot fit");
+        assert_eq!(cells[0][1].str(), "x", "the adjacent column survives");
     }
 
     #[test]
