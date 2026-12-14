@@ -183,9 +183,7 @@ mod tests {
     ) {
         let (tx, rx) = mpsc::channel();
         (
-            move |outcome| {
-                let _ = tx.send(outcome); // best-effort: test receiver may be gone
-            },
+            move |outcome| tx.send(outcome).expect("test keeps the receiver"),
             rx,
         )
     }
