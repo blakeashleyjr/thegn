@@ -399,4 +399,74 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_directory_keeps_replacement_inside_selected_entry_after_swap() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("sub/a.txt"), "foo\n").unwrap();
+        std::fs::write(outside.join("a.txt"), "foo\n").unwrap();
+
+        let dir = open_dir_beneath(&root, Path::new("sub")).unwrap();
+        std::fs::rename(root.join("sub"), root.join("sub.orig")).unwrap();
+        crate::platform::symlink_dir_for_test(&outside, &root.join("sub")).unwrap();
+
+        let (content, perms) = dir.read_regular(std::ffi::OsStr::new("a.txt")).unwrap();
+        assert_eq!(content, b"foo\n");
+        dir.replace_atomically(
+            std::ffi::OsStr::new("a.txt"),
+            std::ffi::OsStr::new(".a.txt.test.tmp"),
+            b"BAR\n",
+            Some(&perms),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(outside.join("a.txt")).unwrap(), b"foo\n");
+        assert_eq!(
+            std::fs::read(root.join("sub.orig/a.txt")).unwrap(),
+            b"BAR\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_swap_before_checked_directory_is_opened() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::rename(root.join("sub"), root.join("sub.orig")).unwrap();
+        crate::platform::symlink_dir_for_test(&outside, &root.join("sub")).unwrap();
+
+        assert!(open_dir_beneath(&root, Path::new("sub")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_fallback_replaces_file_in_selected_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/a.txt"), "foo\n").unwrap();
+
+        let dir = open_dir_beneath(root.path(), Path::new("sub")).unwrap();
+        let (content, perms) = dir.read_regular(std::ffi::OsStr::new("a.txt")).unwrap();
+        assert_eq!(content, b"foo\n");
+        dir.replace_atomically(
+            std::ffi::OsStr::new("a.txt"),
+            std::ffi::OsStr::new(".a.txt.test.tmp"),
+            b"BAR\n",
+            Some(&perms),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(root.path().join("sub/a.txt")).unwrap(),
+            b"BAR\n"
+        );
+    }
 }

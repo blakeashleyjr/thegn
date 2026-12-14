@@ -60,21 +60,12 @@ pub fn apply(root: &Path, files: Vec<(String, FileEdits)>) -> ApplyReport {
         }
     };
     for (rel, edits) in files {
-        report.push(apply_one(root, &canon_root, &rel, edits, &mut || {}));
+        report.push(apply_one(root, &canon_root, &rel, edits));
     }
     report
 }
 
-/// `before_write` runs after the containment check and edit computation and
-/// immediately before the write; production passes a no-op, and tests use it to
-/// stage a concurrent path swap inside the check-to-write window.
-fn apply_one(
-    root: &Path,
-    canon_root: &Path,
-    rel: &str,
-    edits: FileEdits,
-    before_write: &mut dyn FnMut(),
-) -> FileApplyResult {
+fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> FileApplyResult {
     let mut result = FileApplyResult {
         path: rel.to_string(),
         applied: 0,
@@ -107,19 +98,15 @@ fn apply_one(
         }
     };
 
-    // 3. Pin the checked parent directory. The walk from the canonical root
-    //    follows no symlink (the canonical path holds none), so a component
-    //    swapped for a symlink after the check is refused here, and every read
-    //    and write below is relative to this descriptor — a later swap cannot
-    //    redirect it.
-    let (parent_rel, name) = match canon
-        .strip_prefix(canon_root)
-        .ok()
-        .and_then(|inner| Some((inner.parent()?, inner.file_name()?)))
-    {
+    // 3. Pin the selected parent directory and keep the selected filename.
+    //    The canonical path is only a containment check: using its parent or
+    //    filename would follow a selected final symlink and could replace a
+    //    different entry (including one under `.git`).
+    let selected = Path::new(rel);
+    let (parent_rel, name) = match selected.parent().zip(selected.file_name()) {
         Some(split) => split,
         None => {
-            result.error = Some("path does not name a file under the worktree root".to_string());
+            result.error = Some("path does not name a selected file".to_string());
             return result;
         }
     };
@@ -155,7 +142,6 @@ fn apply_one(
     // 6. Write atomically only if something actually changed: temp file and
     //    rename both inside the pinned directory, permissions preserved
     //    (best-effort, see `DirBeneath::replace_atomically`).
-    before_write();
     if out.applied > 0
         && out.content != content
         && let Err(e) =
@@ -338,45 +324,37 @@ mod tests {
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
-    /// THE-3534: a directory component swapped for a symlink between the
-    /// containment check and the write must not redirect the write outside
-    /// the worktree. Unix only: other platforms keep the path-based write.
-    #[cfg(unix)]
+    /// A selected final symlink is refused instead of replacing its resolved
+    /// target, including when that target is under the excluded `.git` tree.
     #[test]
-    fn symlink_swapped_in_after_check_cannot_redirect_write() {
+    fn final_symlink_to_git_is_refused_without_changing_target() {
         let base = tmpdir();
         let root = base.join("root");
-        let outside = base.join("outside");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(root.join("sub/a.txt"), "foo\n").unwrap();
-        std::fs::write(outside.join("a.txt"), "foo\n").unwrap();
-        let canon_root = root.canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let protected = root.join(".git/config");
+        std::fs::write(&protected, "foo\n").unwrap();
+        if crate::platform::symlink_file_for_test(&protected, &root.join("selected.txt")).is_err() {
+            std::fs::remove_dir_all(&base).ok();
+            return;
+        }
         let h = fnv1a_64(b"foo");
-        let edits = FileEdits::Line(vec![Edit {
-            line: 1,
-            byte_start: 0,
-            byte_end: 3,
-            content_hash: h,
-            replacement: "BAR".into(),
-        }]);
-        let mut swap = || {
-            std::fs::rename(root.join("sub"), root.join("sub.orig")).unwrap();
-            crate::platform::symlink_dir_for_test(&outside, &root.join("sub")).unwrap();
-        };
-        let result = apply_one(&root, &canon_root, "sub/a.txt", edits, &mut swap);
-        assert_eq!(
-            std::fs::read_to_string(outside.join("a.txt")).unwrap(),
-            "foo\n",
-            "write escaped the worktree through the swapped symlink: {result:?}"
+        let report = apply(
+            &root,
+            vec![(
+                "selected.txt".into(),
+                FileEdits::Line(vec![Edit {
+                    line: 1,
+                    byte_start: 0,
+                    byte_end: 3,
+                    content_hash: h,
+                    replacement: "BAR".into(),
+                }]),
+            )],
         );
-        // The write stays bound to the directory that passed the check.
-        assert_eq!(result.error, None);
-        assert_eq!(result.applied, 1);
-        assert_eq!(
-            std::fs::read_to_string(root.join("sub.orig/a.txt")).unwrap(),
-            "BAR\n"
-        );
+        assert_eq!(report.total_applied(), 0);
+        assert_eq!(report.files_failed(), 1);
+        assert!(report.files[0].error.is_some());
+        assert_eq!(std::fs::read(&protected).unwrap(), b"foo\n");
         std::fs::remove_dir_all(&base).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 

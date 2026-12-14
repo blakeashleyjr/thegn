@@ -83,6 +83,14 @@ surfaced — never silently swallowed.
   check (the read, temp create and rename go through one descriptor for the
   checked parent directory, opened without following symlinks), and nothing
   outside the worktree is written
+- **AND** if the swap happens before that checked directory is opened, that
+  file is refused and reported without writing through the symlink
+
+The Unix guarantee is implemented with directory-relative operations. Windows
+currently retains path-based temporary-file creation and rename after the
+canonical containment and final-component no-follow checks. A parent swap in
+that interval can still redirect a write on Windows; parent-handle-relative
+replacement is deferred from THE-3534 and remains platform work.
 
 ### Requirement: Structural search is an optional provider seam
 
