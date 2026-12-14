@@ -44,6 +44,12 @@ NOT fall back to a host shell.
 - **WHEN** the Lead's shell tries to connect to the daemon socket
 - **THEN** the path is not present inside the sandbox
 
+#### Scenario: Quoted agent executable is checked against masks
+
+- **WHEN** the configured Lead command quotes an executable path containing spaces
+- **AND** that executable is beneath a path the sandbox masks
+- **THEN** the launch is refused before starting the agent
+
 ### Requirement: The admitted Lead cannot reach host-local services
 
 On Linux the Lead SHALL run in an isolated network namespace. On macOS Seatbelt

@@ -318,11 +318,7 @@ fn launch_spec_with(
     let kept = reexposed_repos(&repo_roots, &masks.state_dirs);
     let mut reexposed = writable.clone();
     reexposed.extend(kept.iter().cloned());
-    let program_name = if backend == SandboxBackend::Seatbelt {
-        split_lead_argv(&command).and_then(|argv| argv.into_iter().next())
-    } else {
-        command.split_whitespace().next().map(str::to_owned)
-    };
+    let program_name = lead_program_word(&command)?;
     let program = program_name
         .as_deref()
         .and_then(|word| (host.agent_program)(word));
@@ -609,6 +605,27 @@ impl Drop for McpTokenCleanup<'_> {
 /// Split a shell-quoted command into argv without evaluating shell syntax.
 /// This accepts the quoting emitted by the Lead's command and prompt helpers,
 /// while refusing expansions and operators that would require a shell.
+pub(super) fn lead_program_word(command: &str) -> anyhow::Result<Option<String>> {
+    let Some(argv) = split_lead_argv(command) else {
+        return Ok(None);
+    };
+    if argv.first().is_some_and(|word| is_env_assignment(word)) {
+        anyhow::bail!("the Lead command must not start with an environment assignment");
+    }
+    Ok(argv.into_iter().next())
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
 fn split_lead_argv(command: &str) -> Option<Vec<String>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
@@ -1378,6 +1395,15 @@ mod tests {
         );
         assert!(split_lead_argv("claude && touch marker").is_none());
         assert!(split_lead_argv("claude $HOME").is_none());
+    }
+
+    #[test]
+    fn lead_program_word_unquotes_paths_and_rejects_env_assignments() {
+        assert_eq!(
+            lead_program_word("'/opt/My Tools/claude' --flag").unwrap(),
+            Some("/opt/My Tools/claude".to_owned())
+        );
+        assert!(lead_program_word("FOO=1 claude").is_err());
     }
 
     struct Fixture {
@@ -2400,10 +2426,14 @@ mod tests {
     #[test]
     fn launch_refuses_an_agent_binary_under_the_masked_claude_home() {
         let mut fx = fixture();
-        let local = fx.root.join("home/.claude/local");
+        let local = fx.root.join("home/.claude/local bin");
         std::fs::create_dir_all(&local).unwrap();
         std::fs::write(local.join("claude"), "").unwrap();
         fx.program = Some(local.join("claude"));
+        fx.cfg.agents[0].command = format!(
+            "{} --flag",
+            thegn_core::util::sh_quote(&local.join("claude").to_string_lossy())
+        );
         let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
         assert!(err.starts_with("the Lead's agent binary "), "{err}");
         assert!(
@@ -2414,6 +2444,18 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("~/.local/bin"), "{err}");
+    }
+
+    #[test]
+    fn launch_refuses_a_leading_environment_assignment() {
+        let mut fx = fixture();
+        fx.cfg.agents[0].command = "FOO=1 claude".into();
+
+        let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
+        assert!(
+            err.contains("must not start with an environment assignment"),
+            "{err}"
+        );
     }
 
     #[test]
