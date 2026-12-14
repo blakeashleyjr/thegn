@@ -116,6 +116,12 @@ When repositories exist under the configured root directories, the native create
   cursor at the end
 - **AND** when both fields differ, the field being switched from takes priority
 
+#### Scenario: Pasted control characters are removed from picker fields
+
+- **WHEN** the user pastes text containing tabs, escape characters, or other
+  control characters into either picker field
+- **THEN** the picker inserts only the printable characters as one line
+
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
 Deleting a workspace SHALL require confirmation and MUST remove the database registration while leaving the workspace's worktree files on disk when the user chooses to keep them, reporting how many worktrees remain, and MUST switch to the next available workspace or fall back to an empty home when none remain; a destructive option that also deletes the branch worktree directories from disk MAY be offered as an explicit confirmed choice.
