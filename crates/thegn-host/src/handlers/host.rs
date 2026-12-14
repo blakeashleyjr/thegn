@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use thegn_core::host::HostFailure;
+use thegn_core::host_config::InstallConsent;
 use thegn_core::store::HostStore;
 
 use crate::agent::ProvisionStepView;
@@ -381,6 +382,16 @@ pub(crate) fn intercept_menu_choice(
             tag: "host-grant",
             arg,
         } => {
+            let name = arg.strip_prefix("host:").unwrap_or(arg);
+            if cfg
+                .host
+                .get(name)
+                .is_some_and(|host| host.install_runtime == InstallConsent::Never)
+            {
+                return Some(format!(
+                    "host {name}: install grant refused (install_runtime = \"never\")"
+                ));
+            }
             resolve_consent(arg, true);
             spawn_host_db("grant", arg.clone(), |db, host| {
                 let Some(id) = thegn_core::host::HostId::parse(host) else {
@@ -404,7 +415,6 @@ pub(crate) fn intercept_menu_choice(
                     thegn_core::msg::warn(&format!("host grant failed: {e}"));
                 }
             });
-            let name = arg.strip_prefix("host:").unwrap_or(arg);
             Some(format!("host {name}: install grant recorded"))
         }
         // The panel's rm-cache confirm: drop the row + inventory + events; the
@@ -606,6 +616,34 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn menu_interception_refuses_grant_for_never_configured_host() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.host.insert(
+            "a".into(),
+            thegn_core::host_config::HostConfig {
+                install_runtime: InstallConsent::Never,
+                ..Default::default()
+            },
+        );
+        let mut pending = None;
+        let status = intercept_menu_choice(
+            &MenuChoice::Confirm {
+                tag: "host-grant",
+                arg: "host:a".into(),
+            },
+            &mut pending,
+            &cfg,
+            None,
+            None,
+        )
+        .expect("grant choice is consumed");
+
+        assert!(status.contains("refused"));
+        assert!(status.contains("never"));
+        assert!(pending.is_none());
     }
 
     #[test]
