@@ -90,7 +90,8 @@ when the Help tab is active, so they do not take space from section content.
 - `F1` — open the full help overlay; git-family sections also show their
   own gitui cheatsheet on `?`
 - Long lists show `↑N above` and `+N more` at every width. At Full width,
-  the list sits beside a detail column pinned to the cursor row.
+  the list sits beside a detail column pinned to the cursor row. `j`/`k`
+  navigate the actionable rows visible in the current list window.
 
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.

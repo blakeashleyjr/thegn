@@ -47,11 +47,22 @@ the internal cherry-pick clipboard.
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
 
+For cursor-windowed section lists, row navigation SHALL use the same header and
+body height as rendering so its actionable row count matches the rendered row
+hits.
+
 #### Scenario: Switch panel tab
 
 - **WHEN** the user switches the panel tab
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
+
+#### Scenario: Navigate a cursor-windowed list with a short header
+
+- **WHEN** a section list is windowed in a panel whose header has fewer than
+  four rows
+- **THEN** `j` and `k` navigate exactly the actionable rows rendered in the
+  list window
 
 ### Requirement: Plain terminal contexts omit Git noise
 

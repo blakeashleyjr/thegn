@@ -990,6 +990,7 @@ pub fn section_rows(
     cols: usize,
     rows: usize,
 ) -> usize {
+    let header_len = header_rows(model, false, cols).len();
     // At Full width, and at Half for the commit/branch/stash homes, git-family
     // sections are rendered by the lazygit frame
     // (`gitfull::build_git_full`, see `build_panel`), NOT by
@@ -1015,13 +1016,13 @@ pub fn section_rows(
     if (ui.width == crate::layout::PanelWidth::Full || section == crate::panel::Section::Files)
         && let Some(count) = sections::list_len(
             section,
-            &section_ctx(model, ui, cols, rows.saturating_sub(1), 4),
+            &section_ctx(model, ui, cols, rows.saturating_sub(1), header_len),
         )
     {
         return count;
     }
     // Subtract 1 for the tab bar row in the row estimate.
-    let ctx = section_ctx(model, ui, cols, rows.saturating_sub(1), 4);
+    let ctx = section_ctx(model, ui, cols, rows.saturating_sub(1), header_len);
     sections::content(section, &ctx)
         .iter()
         .filter(|r| matches!(r.hit, Some(PanelHit::Row(_, _))))
@@ -1645,6 +1646,50 @@ mod tests {
         assert!(rendered.contains("+"), "{rendered}");
         assert!(rendered.contains("more"), "{rendered}");
         assert!(frame.rows.len() <= 15);
+    }
+
+    #[test]
+    fn section_row_count_matches_rendered_window_with_short_header() {
+        let model = model_with(PanelData {
+            diagnostics: (0..40)
+                .map(|i| crate::panel::DiagnosticItem {
+                    file: format!("src/{i}.rs"),
+                    line: i,
+                    col: None,
+                    severity: crate::panel::Severity::Error,
+                    message: format!("diagnostic-{i}"),
+                    source: "test".into(),
+                    code: None,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Normal,
+            tab: crate::panel::PanelTab::Work,
+            open: Section::Problems,
+            problems_cursor: 35,
+            cursor: 35,
+            row_mode: true,
+            order: vec![Section::Problems],
+            ..Default::default()
+        };
+        let header_len = header_rows(&model, false, 44).len();
+        assert_ne!(header_len, 4, "fixture should exercise a non-four-row header");
+
+        let frame = build_panel(&model, &ui, 44, 15, true);
+        let rendered_hits = frame
+            .rows
+            .iter()
+            .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Problems, _))))
+            .count();
+
+        assert!(rendered_hits > 0, "the windowed list must render actionable rows");
+        assert_eq!(
+            section_rows(Section::Problems, &model, &ui, 44, 15),
+            rendered_hits,
+            "cursor row count must match the list window shown by the panel"
+        );
     }
 
     #[test]
