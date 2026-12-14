@@ -260,11 +260,22 @@ pub(crate) fn lanes_with_persisted_paths(
     let mut durable_only: Vec<&str> = persisted_paths
         .iter()
         .map(String::as_str)
-        .filter(|path| !path.trim().is_empty() && seen_paths.insert(path_identity(path)))
+        .filter(|path| !path.trim().is_empty())
         .collect();
     durable_only.sort_unstable();
+    durable_only.retain(|path| seen_paths.insert(path_identity(path)));
+    let roster_keys: HashSet<String> = lanes.iter().map(|lane| lane.key.clone()).collect();
     lanes.extend(durable_only.into_iter().map(|path| Lane {
-        key: format!("worktree:{path}"),
+        // Preserve existing durable keys unless one collides with a roster
+        // lane. Whitespace cannot occur in a canonical provider id.
+        key: {
+            let legacy = format!("worktree:{path}");
+            if roster_keys.contains(&legacy) {
+                format!("durable {legacy}")
+            } else {
+                legacy
+            }
+        },
         label: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
         finished: false,
         last_ms: 0,
@@ -670,6 +681,37 @@ mod tests {
         assert_eq!(first.len(), 1, "duplicate durable paths collapse");
         assert_eq!(first[0].key, "worktree:/repo/worktrees/old-pipeline");
         assert_eq!(first[0].worktrees[0].path, paths[0]);
+    }
+
+    #[test]
+    fn durable_path_lane_keys_cannot_collide_with_roster_issue_keys() {
+        let roster = vec![dispatch(
+            1,
+            "worktree:/x",
+            "/wt/roster",
+            AgentDispatchStatus::Running,
+            1_000,
+        )];
+        let out = lanes_with_persisted_paths(&roster, &["/x".to_string()]);
+
+        assert_eq!(out.len(), 2);
+        assert_ne!(out[0].key, out[1].key);
+        assert!(out.iter().any(|lane| lane.key == "durable worktree:/x"));
+    }
+
+    #[test]
+    fn durable_path_alias_key_is_independent_of_input_order() {
+        let first = lanes_with_persisted_paths(
+            &[],
+            &["/r/./wt".to_string(), "/r/wt".to_string()],
+        );
+        let reversed = lanes_with_persisted_paths(
+            &[],
+            &["/r/wt".to_string(), "/r/./wt".to_string()],
+        );
+
+        assert_eq!(first, reversed);
+        assert_eq!(first[0].worktrees[0].path, "/r/./wt");
     }
 
     #[test]

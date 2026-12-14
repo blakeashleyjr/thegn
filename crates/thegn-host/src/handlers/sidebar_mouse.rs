@@ -689,7 +689,7 @@ pub(crate) fn spot_for_hover(
                     };
                     // Home is anchored at the head of the loose run: its slot is
                     // not a destination, whatever part of the row you are over.
-                    if h == 0 && runs[dest_ri].members[0].home {
+                    if runs[dest_ri].members[h].home {
                         return Spot::Invalid;
                     }
                     // The hovered row's own run is the destination — this is what
@@ -1134,6 +1134,24 @@ mod tests {
             spot_on(&model, rect, &src_feat(), "app/home"),
             Spot::Invalid,
             "nothing may displace home"
+        );
+    }
+
+    #[test]
+    fn spot_worktree_rejects_home_even_when_pins_precede_it() {
+        let (mut model, rect) = fixture();
+        model.sidebar_rows.insert(
+            1,
+            SidebarRow {
+                pin_key: "app/pinned".into(),
+                ..wt_row("app", "pinned", 4)
+            },
+        );
+
+        assert_eq!(
+            spot_on(&model, rect, &src_feat(), "app/home"),
+            Spot::Invalid,
+            "hovering home must never show a drop target even when it is not first in the run"
         );
     }
 

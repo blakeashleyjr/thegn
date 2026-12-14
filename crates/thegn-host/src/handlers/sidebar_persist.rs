@@ -367,6 +367,39 @@ pub(crate) fn read_sidebar_state_from_writer() -> anyhow::Result<Vec<(String, St
 }
 
 #[cfg(test)]
+static SIDEBAR_WRITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct SidebarWriterTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl SidebarWriterTestGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            _lock: SIDEBAR_WRITER_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        assert!(
+            crate::db_task::flush(std::time::Duration::from_secs(10)),
+            "sidebar test writes must drain before releasing the shared writer lock"
+        );
+    }
+}
+
+#[cfg(test)]
+impl Drop for SidebarWriterTestGuard {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -429,6 +462,7 @@ mod tests {
     #[test]
     fn persist_does_not_block_on_a_held_write_lock() {
         let state = crate::testenv::IsolatedState::new();
+        let _writer = SidebarWriterTestGuard::new();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
         let db_path = state.state_home().join("thegn/thegn.db");
@@ -451,6 +485,7 @@ mod tests {
     #[test]
     fn persist_then_unpersist_keeps_order() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = SidebarWriterTestGuard::new();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -484,6 +519,7 @@ mod tests {
     #[test]
     fn other_open_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = SidebarWriterTestGuard::new();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -526,6 +562,7 @@ mod tests {
     #[test]
     fn more_open_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = SidebarWriterTestGuard::new();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -565,6 +602,7 @@ mod tests {
     #[test]
     fn finished_cleared_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = SidebarWriterTestGuard::new();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 
@@ -627,6 +665,7 @@ mod tests {
     #[test]
     fn batch_open_round_trips_through_ui_state() {
         let _state = crate::testenv::IsolatedState::new();
+        let _writer = SidebarWriterTestGuard::new();
         let db = thegn_core::db::Db::open().unwrap();
         drop(db);
 

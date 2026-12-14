@@ -2063,6 +2063,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2099,6 +2100,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     assert!(!sb.expanded);
 
     // SAFETY: test is single-threaded.
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2112,6 +2114,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2144,6 +2147,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     reloaded.load(&db, SIDEBAR_SCOPE);
     assert_eq!(reloaded.focus_detail_override, Some(FocusDetail::Cursor));
 
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
