@@ -284,7 +284,10 @@ fn unterminated_osc_tail(bytes: &[u8]) -> &[u8] {
     while i < bytes.len() {
         if bytes[i] == 0x1b {
             match bytes.get(i + 1) {
-                None => tail = &bytes[i..],
+                // A lone trailing ESC inside an already-open OSC belongs to it
+                // (it may start the `ESC \` terminator); keep the earlier start.
+                None if tail.is_empty() => tail = &bytes[i..],
+                None => {}
                 Some(b']') => {
                     if let Some(offset) = interrupted_osc_offset(&bytes[i + 2..]) {
                         i += 2 + offset;
@@ -420,10 +423,22 @@ pub(super) fn scan_drawer_controls(bytes: &[u8]) -> Vec<DrawerCmd> {
     commands
 }
 
+/// Offset of a fresh `ESC` (not the start of `ESC \\`) that interrupts this OSC
+/// before its own terminator. An ESC after the terminator belongs to the next
+/// sequence, so the scan stops at the first `BEL` or `ESC \\`.
 fn interrupted_osc_offset(body: &[u8]) -> Option<usize> {
-    body.iter().enumerate().find_map(|(i, byte)| {
-        (*byte == 0x1b && body.get(i + 1).is_some_and(|next| *next != b'\\')).then_some(i)
-    })
+    for (i, byte) in body.iter().enumerate() {
+        match *byte {
+            0x07 => return None,
+            0x1b => match body.get(i + 1) {
+                Some(b'\\') => return None,
+                Some(_) => return Some(i),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Read one OSC sequence body up to its terminator (`BEL` or `ESC \`),

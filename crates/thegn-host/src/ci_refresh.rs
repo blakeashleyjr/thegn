@@ -1364,6 +1364,15 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
         {
             continue;
         }
+        // A failed or incomplete detail fetch backs this run attempt off; a run
+        // cut short only by the per-run log ceiling is never backed off.
+        if ingest_memo()
+            .lock()
+            .ok()
+            .is_some_and(|memo| memo.blocked(&run_key, now))
+        {
+            continue;
+        }
         if !call_budget.take() {
             tracing::debug!(target: "thegn::ci", budget = MAX_LOG_INGEST_CALLS, "CI log ingestion provider-call budget exhausted");
             break;
@@ -1904,7 +1913,9 @@ mod tests {
         record_failure(&stale, "boom", failed_at, 5);
         assert!(note_for(&stale).is_some());
 
-        record_success(&successful, failed_at + HEALTH_STALE_SECS + 1);
+        // Stale once its backoff (armed at the failure) expired HEALTH_STALE_SECS ago.
+        let backoff_until = failed_at + backoff_secs(1, 5) as i64;
+        record_success(&successful, backoff_until + HEALTH_STALE_SECS + 1);
 
         assert!(note_for(&stale).is_none());
     }

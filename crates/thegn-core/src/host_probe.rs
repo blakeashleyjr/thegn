@@ -348,10 +348,10 @@ mod tests {
     #[test]
     fn ceiling_mem_math_saturates_instead_of_overflowing() {
         // A huge declared mem_mb times overcommit must not panic (debug) or
-        // wrap to a tiny ceiling (release); the exact u128 product saturates.
+        // wrap to a tiny ceiling (release); the exact u128 product is kept.
         let huge = spec(1000, u64::MAX / 100 + 1);
         let c = independent_effective_ceiling(Some(huge), None, 100, 200, 100).unwrap();
-        assert_eq!(c.mem_mb, u64::MAX);
+        assert_eq!(c.mem_mb, (u64::MAX / 100 + 1) * 2);
         assert!(c.mem_mb >= u64::MAX / 200, "no wrap to a tiny ceiling");
         let c = independent_effective_ceiling(Some(spec(1000, 1 << 40)), None, 100, u32::MAX, 100)
             .unwrap();

@@ -20,6 +20,9 @@ bundle.rs
 # per-OS `OsStr` constructors, so only the two identity fixtures are cfg-gated.
 config_daemon.rs
 config_write.rs
+# TEST-ONLY cfg (THE-3359): the nested-worktree ownership regression creates a
+# real symlinked alias of a crawl root; std has no portable symlink API.
+db_semantic.rs
 fsperm.rs
 merge_guard.rs
 profile.rs

@@ -2083,9 +2083,10 @@ fn byweekno_boundaries_work_at_chrono_date_limits() {
         vec![jan4]
     );
 
-    // This last representable year has week 53 with a Friday week start.
+    // This last representable year has week 53 with a Friday week start; its
+    // Friday (Dec 28) is in range, while DTSTART's Thursday would fall past MAX.
     let yearly = Recurrence {
-        rules: vec![RRule::parse("FREQ=YEARLY;BYWEEKNO=53;WKST=FR").unwrap()],
+        rules: vec![RRule::parse("FREQ=YEARLY;BYWEEKNO=53;BYDAY=FR;WKST=FR").unwrap()],
         ..Default::default()
     };
     let mut budget = ExpansionBudget::default();

@@ -204,7 +204,8 @@ mod tests {
             started_at,
             autonomy: None,
         };
-        db.start_automation_run(&run("wake-lead", "lead.wake", now_secs - 3_600))
+        // The in-flight wake is older than the last finished action.
+        db.start_automation_run(&run("wake-lead", "lead.wake", now_secs - 5_000))
             .unwrap();
         let last = db
             .start_automation_run(&run("lead:older", "sessions.open", now_secs - 4_000))

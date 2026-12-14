@@ -2093,7 +2093,8 @@ mod tests {
         db.set_worktree_env(&wt, "spr").expect("bind env");
         assert_eq!(run_harness(&cfg, "coder", Some("pi-main")), "pi");
         assert_eq!(run_harness(&cfg, "coder", Some("claude-main")), "claude");
-        assert_eq!(run_harness(&cfg, "coder", None), "coder");
+        // No backend: the agent's own command decides the harness.
+        assert_eq!(run_harness(&cfg, "coder", None), "pi");
         let alias_cfg: Config = toml::from_str(
             "[[agents]]\nname = \"reviewer\"\ncommand = \"claude\"\nharness = \"claude\"\n",
         )

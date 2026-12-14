@@ -3356,13 +3356,10 @@ mod tests {
     #[test]
     fn rename_intent_reconciles_journal_from_the_legacy_common_dir_path() {
         let repo = temp_repo("rename-intent-legacy-path");
-        let intent = RenameIntent {
-            version: 1,
-            old_branch: "old".into(),
-            new_branch: "new".into(),
-            old_path: repo.join("wt-old").to_string_lossy().into_owned(),
-            new_path: repo.join("wt-new").to_string_lossy().into_owned(),
-        };
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
         let legacy = legacy_rename_intent_path(&repo);
         std::fs::write(&legacy, serde_json::to_vec(&intent).unwrap()).unwrap();
 
@@ -3385,13 +3382,10 @@ mod tests {
         let common_dir = util::git_common_dir(&repo);
         std::fs::set_permissions(&common_dir, std::fs::Permissions::from_mode(0o2775)).unwrap();
         let before = std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777;
-        let intent = RenameIntent {
-            version: 1,
-            old_branch: "old".into(),
-            new_branch: "new".into(),
-            old_path: repo.join("wt-old").to_string_lossy().into_owned(),
-            new_path: repo.join("wt-new").to_string_lossy().into_owned(),
-        };
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
 
         write_rename_intent(&repo, &intent).unwrap();
 

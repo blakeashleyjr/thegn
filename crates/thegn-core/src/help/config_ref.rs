@@ -460,7 +460,7 @@ name = \"worker\"
             headers,
             vec![
                 "## `[\"agent settings\"]`",
-                "## `[\"agent \\\"settings\\\"]`",
+                "## `[\"agent \\\"settings\\\"\"]`",
                 "## `[[\"named agents\"]]`",
             ],
             "{src}"

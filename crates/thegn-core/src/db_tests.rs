@@ -1767,14 +1767,14 @@ fn accounts_crud_roundtrips() {
 }
 
 #[test]
-fn list_accounts_errors_on_an_undecodable_row_instead_of_dropping_it() {
+fn list_accounts_skips_an_undecodable_row_and_keeps_readable_ones() {
     let db = db();
     db.put_account("codex", "work", "/creds/work", true, 10)
         .unwrap();
     db.put_account("codex", "bad", "/creds/bad", true, 10)
         .unwrap();
-    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, so the
-    // list must too rather than silently hiding the account.
+    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, while the
+    // list logs and skips that row so the readable account stays usable.
     db.conn()
         .execute(
             "UPDATE accounts SET dir=X'FF00' WHERE provider='codex' AND name='bad'",
@@ -1782,7 +1782,13 @@ fn list_accounts_errors_on_an_undecodable_row_instead_of_dropping_it() {
         )
         .unwrap();
     assert!(db.account_dir("codex", "bad").is_err());
-    assert!(db.list_accounts("codex").is_err());
+    let names: Vec<String> = db
+        .list_accounts("codex")
+        .unwrap()
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    assert_eq!(names, ["work"]);
 }
 
 #[test]

@@ -30,7 +30,7 @@ fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
         chdir: p("/home/u/.local/state/thegn/lead"),
         ..LeadMountPlan::default()
     };
-    let temp_path = p("/private/var/tmp/lead-tmp");
+    let temp_path = p("/private/var/tmp/lead-tmp-parent/tmp");
     let mut path_aliases: Vec<(PathBuf, PathBuf)> = plan
         .masked
         .iter()
@@ -107,7 +107,7 @@ fn seatbelt_profile_skips_empty_path_rules() {
         &LeadSeatbeltNet {
             proxy_port: 4567,
             control_port: 4568,
-            temp_dir: p("/tmp/lead-empty-rules"),
+            temp_dir: p("/tmp/lead-empty-rules-parent/tmp"),
             runtime_dir: p("/tmp/lead-empty-rules-parent"),
         },
         &LeadSeatbeltAliases::default(),

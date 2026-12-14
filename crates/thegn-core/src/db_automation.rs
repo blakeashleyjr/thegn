@@ -1279,10 +1279,12 @@ mod tests {
         // Neither a near-miss prefix nor a LIKE wildcard counts.
         db.start_automation_run(&run("leader:x", "n", 200)).unwrap();
         db.start_automation_run(&run("leadx", "n2", 201)).unwrap();
-        let rows = db.lead_automation_runs(20, 10_000).unwrap();
+        // Past the wake's flight window, so the unfinished wake is history only.
+        let now = crate::lead_bar::HEADLESS_FLIGHT_SECS + 10_000;
+        let rows = db.lead_automation_runs(20, now).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.rule_id.as_str()).collect();
         assert_eq!(ids, ["lead:triage", "wake-lead"]);
-        assert_eq!(db.lead_automation_runs(1, 10_000).unwrap().len(), 1);
+        assert_eq!(db.lead_automation_runs(1, now).unwrap().len(), 1);
     }
 
     #[test]

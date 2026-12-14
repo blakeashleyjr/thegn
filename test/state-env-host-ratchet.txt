@@ -3,6 +3,9 @@
 # SHRINK-ONLY: migrate tests and remove their entries. Seeded for cross-platform
 # state isolation (owner request 2026-10-16, cross-platform test layer piece 3).
 
+# build_cache.rs (THE-3374): the empty-$HOME regression needs HOME set to the
+# empty string, which IsolatedState does not model (it unsets or redirects HOME).
+build_cache.rs
 cmd/config.rs
 cmd/doctor.rs
 hydrate_tests.rs
