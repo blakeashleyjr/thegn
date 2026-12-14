@@ -7,6 +7,14 @@
 
 use std::path::Path;
 
+/// Normalize registry paths to the same physical path representation returned
+/// by `repo::worktree_root_for_cwd`. Call from the connect-root worker.
+pub(crate) fn canonicalize_registered_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| path.to_string())
+}
+
 /// Resolve a worktree path against the session and hydrated sidebar registry.
 /// This is deliberately pure so panel dispatch never needs a DB read.
 pub(crate) fn worktree_row_target(
@@ -208,6 +216,22 @@ mod tests {
         assert_eq!(t, Some(ConnectTarget::OfferAdd("/plain/dir".into())));
         // No cwd at all: nothing to do.
         assert_eq!(connect_target(None, None, &groups, &wts, &wss), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_registered_path_resolves_symlinked_prefix() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let actual = dir.path().join("actual");
+        std::fs::create_dir(&actual).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&actual, &alias).unwrap();
+        assert_eq!(
+            canonicalize_registered_path(alias.to_str().unwrap()),
+            actual.display().to_string()
+        );
     }
 
     #[test]

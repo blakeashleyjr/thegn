@@ -107,6 +107,12 @@ offer to add it rather than failing silently.
   worktree and the user invokes connect-to-root
 - **THEN** thegn switches focus to that worktree's tab
 
+#### Scenario: Symlinked workspace paths still jump to the open worktree
+
+- **WHEN** the focused pane's cwd reaches a registered worktree through a
+  symlinked path prefix and the user invokes connect-to-root
+- **THEN** thegn switches to the matching open worktree tab
+
 #### Scenario: Cwd outside any workspace offers to add it
 
 - **WHEN** the focused pane's cwd is not under any registered workspace and the

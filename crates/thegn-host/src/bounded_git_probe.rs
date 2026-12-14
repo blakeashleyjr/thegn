@@ -88,6 +88,15 @@ pub(crate) fn capture_capability(
     timeout: std::time::Duration,
     byte_limit: usize,
 ) -> Result<std::process::Output, ProbeError> {
+    capture_capability_with_input(command, None, timeout, byte_limit)
+}
+
+pub(crate) fn capture_capability_with_input(
+    command: std::process::Command,
+    input: Option<String>,
+    timeout: std::time::Duration,
+    byte_limit: usize,
+) -> Result<std::process::Output, ProbeError> {
     if timeout > std::time::Duration::from_secs(5) || byte_limit > 16 * 1024 {
         return Err(probe_error(
             "capability capture exceeds its fixed safety policy",
@@ -95,7 +104,7 @@ pub(crate) fn capture_capability(
     }
     capture_output_with(
         command,
-        None,
+        input,
         timeout,
         byte_limit,
         &CAPABILITY_IN_FLIGHT,

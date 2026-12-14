@@ -49,30 +49,45 @@ static NAR_SEM: Semaphore = Semaphore::const_new(8);
 
 #[derive(Default)]
 struct CacheTrust {
-    install_key_name: OnceCell<Option<String>>,
+    install_key_name: OnceCell<String>,
 }
 
 impl CacheTrust {
     async fn install_key_name(&self) -> Option<String> {
-        self.install_key_name
-            .get_or_init(|| async {
-                match tokio::task::spawn_blocking(crate::nix_signing::ensure_install_key).await {
-                    Ok(Ok(key)) => crate::nix_signing::install_key_name(&key).or_else(|| {
-                        tracing::warn!(target: "thegn::nixcache", "installation signing key has no valid key name; host cache is closed");
-                        None
-                    }),
-                    Ok(Err(error)) => {
-                        tracing::warn!(target: "thegn::nixcache", %error, "installation signing key unavailable; host cache is closed");
-                        None
-                    }
-                    Err(error) => {
-                        tracing::warn!(target: "thegn::nixcache", %error, "installation signing key worker failed; host cache is closed");
-                        None
-                    }
+        self.install_key_name_with(|| async {
+            let key_result =
+                tokio::task::spawn_blocking(crate::nix_signing::ensure_install_key).await;
+            let result = match key_result {
+                Ok(Ok(key)) => crate::nix_signing::install_key_name(&key).ok_or_else(|| {
+                    tracing::warn!(target: "thegn::nixcache", "installation signing key has no valid key name; host cache is closed");
+                }),
+                Ok(Err(error)) => {
+                    tracing::warn!(target: "thegn::nixcache", %error, "installation signing key unavailable; host cache is closed");
+                    Err(())
                 }
-            })
+                Err(error) => {
+                    tracing::warn!(target: "thegn::nixcache", %error, "installation signing key worker failed; host cache is closed");
+                    Err(())
+                }
+            };
+            if result.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            result
+        })
+        .await
+    }
+
+    async fn install_key_name_with<F, Fut>(&self, initialize: F) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, ()>>,
+    {
+        self.install_key_name
+            .get_or_try_init(initialize)
             .await
-            .clone()
+            .ok()
+            .cloned()
     }
 }
 
@@ -141,22 +156,39 @@ fn valid_hash(h: &str) -> bool {
         )
 }
 
-/// Resolve a store-path hash to its full path by finding the single
-/// `/nix/store/<hash>-*` entry. `None` if the host store lacks it (→ 404, so nix
-/// falls through to other substituters).
-fn resolve_hash(hash: &str) -> Option<PathBuf> {
+fn hash_candidates_in(store_dir: &std::path::Path, hash: &str) -> Option<Vec<PathBuf>> {
     if !valid_hash(hash) {
         return None;
     }
     let prefix = format!("{hash}-");
-    std::fs::read_dir(STORE_DIR).ok()?.find_map(|e| {
-        let e = e.ok()?;
-        let name = e.file_name();
-        let name = name.to_str()?;
-        // Match the store dir itself, not files under it (.narinfo etc. live in the
-        // cache, not the store; store entries are `<hash>-<name>`).
-        (name.starts_with(&prefix) && !name.ends_with(".drv")).then(|| e.path())
+    let entries = std::fs::read_dir(store_dir).ok()?;
+    Some(
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.starts_with(&prefix) && !name.ends_with(".drv")).then(|| entry.path())
+            })
+            .collect(),
+    )
+}
+
+/// Scan off the async runtime, then ask Nix to validate every matching name.
+/// Store siblings such as `.lock` can share a hash prefix with a real path.
+async fn admitted_path(hash: &str, key_name: &str) -> Option<(PathBuf, String)> {
+    let hash_owned = hash.to_string();
+    let candidates = tokio::task::spawn_blocking(move || {
+        hash_candidates_in(std::path::Path::new(STORE_DIR), &hash_owned)
     })
+    .await
+    .ok()??;
+    for path in candidates {
+        if let Ok(text) = narinfo_text(hash, &path, key_name).await {
+            return Some((path, text));
+        }
+    }
+    None
 }
 
 /// Root dispatch: `GET /nix-cache-info` or `GET /{hash}.narinfo`.
@@ -170,19 +202,16 @@ async fn root_file(
     let Some(hash) = file.strip_suffix(".narinfo") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(path) = resolve_hash(hash) else {
+    if !valid_hash(hash) {
         return StatusCode::NOT_FOUND.into_response();
-    };
+    }
     let Some(key_name) = trust.install_key_name().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match narinfo_text(hash, &path, &key_name).await {
-        Ok(text) => ([(header::CONTENT_TYPE, "text/x-nix-narinfo")], text).into_response(),
-        Err(e) => {
-            tracing::debug!(target: "thegn::nixcache", %hash, error = %e, "narinfo failed");
-            StatusCode::NOT_FOUND.into_response()
-        }
-    }
+    let Some((_, text)) = admitted_path(hash, &key_name).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    ([(header::CONTENT_TYPE, "text/x-nix-narinfo")], text).into_response()
 }
 
 /// Build a signed narinfo from `nix path-info --json`. Only signatures whose
@@ -206,7 +235,7 @@ async fn narinfo_text(
             crate::bounded_git_probe::capture_capability(
                 command,
                 std::time::Duration::from_secs(5),
-                256 * 1024,
+                16 * 1024,
             )
         }),
     )
@@ -307,16 +336,15 @@ async fn nar(
     AxumPath(name): AxumPath<String>,
 ) -> Response {
     let hash = name.strip_suffix(".nar").unwrap_or(&name);
-    let Some(path) = resolve_hash(hash) else {
+    if !valid_hash(hash) {
         return StatusCode::NOT_FOUND.into_response();
-    };
+    }
     let Some(key_name) = trust.install_key_name().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if let Err(error) = narinfo_text(hash, &path, &key_name).await {
-        tracing::debug!(target: "thegn::nixcache", %hash, %error, "NAR refused by cache admission");
+    let Some((path, _)) = admitted_path(hash, &key_name).await else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     // Bound concurrent dumps; the permit lives as long as the stream.
     let Ok(permit) = NAR_SEM.acquire().await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -475,6 +503,35 @@ mod tests {
         assert!(!valid_hash("0123456789abcdefghijklmnopqrstuv")); // contains e,o
         assert!(!valid_hash("../../etc/passwd"));
         assert!(!valid_hash(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn hash_candidates_keep_valid_store_names_while_exposing_prefix_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "0123456789abcdef0123456789abcdef";
+        for name in [format!("{hash}-Cargo.lock"), format!("{hash}-package.lock")] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let candidates = hash_candidates_in(dir.path(), hash).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().any(|path| path.ends_with("Cargo.lock")));
+        assert!(candidates.iter().any(|path| path.ends_with("package.lock")));
+    }
+
+    #[tokio::test]
+    async fn cache_trust_retries_after_a_failed_key_load() {
+        let trust = CacheTrust::default();
+        assert_eq!(
+            trust.install_key_name_with(|| async { Err(()) }).await,
+            None
+        );
+        assert_eq!(
+            trust
+                .install_key_name_with(|| async { Ok("thegn-test-1".to_string()) })
+                .await
+                .as_deref(),
+            Some("thegn-test-1")
+        );
     }
 
     #[test]

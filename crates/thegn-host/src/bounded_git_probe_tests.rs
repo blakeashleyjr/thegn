@@ -49,6 +49,26 @@ fn capability_fixed_policy_refuses_invalid_limits_before_spawn() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn capability_capture_enforces_deadline_and_forwards_stdin() {
+    let mut slow = std::process::Command::new("/bin/sh");
+    slow.args(["-c", "sleep 10"]);
+    let error = capture_capability(slow, std::time::Duration::from_millis(100), 1024).unwrap_err();
+    assert_eq!(error.kind(), ProbeErrorKind::Timeout);
+
+    let echo = std::process::Command::new("/bin/cat");
+    let output = capture_capability_with_input(
+        echo,
+        Some("key-material".to_string()),
+        std::time::Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"key-material");
+}
+
 #[test]
 fn capability_budget_is_independent_of_git_budget() {
     static GIT: AtomicUsize = AtomicUsize::new(0);

@@ -453,11 +453,21 @@ pub(crate) fn request_connect_root(
     let wake = waker.clone();
     tokio::spawn(async move {
         let root_cwd = cwd.clone();
-        let root = match tokio::task::spawn_blocking(move || resolve_connect_root(root_cwd)).await {
-            Ok(root) => root,
+        let group_paths_for_worker = group_paths.clone();
+        let (root, group_paths) = match tokio::task::spawn_blocking(move || {
+            let root = resolve_connect_root(root_cwd);
+            let group_paths = group_paths_for_worker
+                .iter()
+                .map(|path| crate::nav::canonicalize_registered_path(path))
+                .collect();
+            (root, group_paths)
+        })
+        .await
+        {
+            Ok(result) => result,
             Err(error) => {
                 tracing::debug!(target: "thegn::workspace_switch", %error, "connect-root root lookup worker failed");
-                None
+                (None, group_paths)
             }
         };
         crate::db_task::persist_critical(move |db| {
@@ -489,12 +499,18 @@ fn read_connect_registry(db: &thegn_core::db::Db) -> anyhow::Result<ConnectRegis
     let worktrees = db
         .worktrees()?
         .into_iter()
-        .map(|row| (row.worktree, row.repo_root, row.tab_name))
+        .map(|row| {
+            (
+                crate::nav::canonicalize_registered_path(&row.worktree),
+                crate::nav::canonicalize_registered_path(&row.repo_root),
+                row.tab_name,
+            )
+        })
         .collect();
     let workspaces = db
         .workspaces()?
         .into_iter()
-        .map(|row| row.repo_path)
+        .map(|row| crate::nav::canonicalize_registered_path(&row.repo_path))
         .collect();
     Ok((worktrees, workspaces))
 }
