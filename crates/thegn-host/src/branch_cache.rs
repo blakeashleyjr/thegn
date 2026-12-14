@@ -4,15 +4,15 @@
 //! same `.git` object/ref store, so `git for-each-ref refs/heads` returns an
 //! identical list from any worktree. The only per-worktree difference is which
 //! branch is `HEAD` (`is_head`), and that is recomputed locally from the cheap
-//! per-worktree `current_branch` at the [`crate::hydrate::build_panel`] join.
+//! per-worktree `current_branch` at the `crate::hydrate::build_panel` join.
 //!
 //! So the (comparatively heavy) `branches_full` subprocess only needs to run
 //! **once per repo**, not once per tab per hydration. This cache holds the last
 //! fetched list keyed by repo root and shares it across every worktree tab.
-//! Mirrors the global-state shape of [`crate::hydrate::glyph_cache`] /
-//! [`crate::panel_header_cache`], so it needs no threading through
+//! Mirrors the global-state shape of `crate::hydrate::glyph_cache` /
+//! `crate::panel_header_cache`, so it needs no threading through
 //! `build_panel`'s call sites. In-memory only (session-scoped); the
-//! `refs/heads/*` fs-watcher ([`crate::hydrate::RefreshKind::MainRefMoved`])
+//! `refs/heads/*` fs-watcher (`crate::hydrate::RefreshKind::MainRefMoved`)
 //! invalidates it on branch create/delete/commit/fetch, with the TTL as a
 //! backstop.
 
@@ -47,6 +47,12 @@ struct BranchCache {
 fn cache() -> &'static Mutex<BranchCache> {
     static CACHE: OnceLock<Mutex<BranchCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BranchCache::default()))
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
 }
 
 /// `(branch, worktree path)` for every worktree of a repo holding a branch
@@ -98,11 +104,7 @@ pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
 }
 
 /// Store a branch list only if no ref invalidation occurred during its fetch.
-pub(crate) fn put_if_current(
-    repo_root: &Path,
-    branches: Vec<BranchInfo>,
-    generation: u64,
-) -> bool {
+pub(crate) fn put_if_current(repo_root: &Path, branches: Vec<BranchInfo>, generation: u64) -> bool {
     let mut map = cache().lock().unwrap();
     if map.generation != generation {
         return false;
@@ -145,7 +147,7 @@ pub(crate) fn ref_moved(want_main_sync: &mut bool) {
 /// watcher vouches for the active worktree, a request at a print the last
 /// SPAWNED heal already saw is the backstop firing with nothing to catch.
 ///
-/// The record is made when the heal is spawned ([`HealGate::spawned`]), NOT when
+/// The record is made when the heal is spawned (`HealGate::spawned`), NOT when
 /// the request is handled: the loop's 2 s heal throttle can drop a request after
 /// it was accepted, and marking at acceptance would then suppress the backstop
 /// forever while the main checkout stays stale.
@@ -171,7 +173,7 @@ impl HealGate {
     }
 
     /// Whether a request for `path` at `print` / `ref_gen` should be acted on.
-    /// Acting on it parks what was seen until [`spawned`](Self::spawned).
+    /// Acting on it parks what was seen until `spawned`.
     pub(crate) fn request(
         &self,
         path: &std::path::Path,
@@ -226,7 +228,7 @@ impl HealGate {
 
 static HEAL_GATE: HealGate = HealGate::new();
 
-/// [`ref_moved`] for the loop's `MainRefMoved` arm; see [`HealGate`].
+/// `ref_moved` for the loop's `MainRefMoved` arm; see `HealGate`.
 pub(crate) fn ref_moved_unless_unchanged(want_main_sync: &mut bool, active: &std::path::Path) {
     let print = crate::diff_watch::current_print(active);
     let ref_gen = crate::diff_watch::current_ref_generation(active);
@@ -270,7 +272,7 @@ pub(crate) fn maybe_spawn_heal_with(
     }
 }
 
-/// [`maybe_spawn_heal_with`] on the process-wide gate (the loop's call).
+/// `maybe_spawn_heal_with` on the process-wide gate (the loop's call).
 pub(crate) fn maybe_spawn_heal(
     want: bool,
     last: &mut Option<std::time::Instant>,
@@ -282,7 +284,7 @@ pub(crate) fn maybe_spawn_heal(
 /// Whether the branch list must be re-fetched now, or can be served from cache.
 /// Pure, so it is unit-tested. A missing entry always fetches; a present entry
 /// fetches only once it is at least `ttl` old. There is deliberately no
-/// `is_active` case (cf. [`crate::hydrate::should_rescan_glyphs`]) — the list is
+/// `is_active` case (cf. `crate::hydrate::should_rescan_glyphs`) — the list is
 /// repo-global, so sharing it across the active tab is the whole point;
 /// `is_head` is recomputed per-worktree regardless.
 pub(crate) fn should_refetch(cached_age: Option<Duration>, ttl: Duration) -> bool {
@@ -401,6 +403,7 @@ mod tests {
 
     #[test]
     fn put_get_invalidate_round_trip() {
+        let _lock = test_lock();
         let root = PathBuf::from("/tmp/thegn-branch-cache-test-repo");
         let branches = vec![BranchInfo {
             name: "main".into(),
@@ -423,6 +426,7 @@ mod tests {
 
     #[test]
     fn invalidation_rejects_a_branch_list_fetched_before_the_ref_move() {
+        let _lock = test_lock();
         let root = PathBuf::from("/tmp/thegn-branch-cache-inflight-test-repo");
         let fetched_generation = generation();
         invalidate_all();

@@ -2501,6 +2501,7 @@ fn failed_branch_fetch_preserves_cached_observation() {
 
 #[test]
 fn failed_branch_fetch_does_not_poison_shared_cache() {
+    let _lock = crate::branch_cache::test_lock();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let good = vec![test_branch("main")];
@@ -2529,6 +2530,33 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     assert!(branch_failure_age(root, std::time::Instant::now()).is_none());
     let (cached, _) = crate::branch_cache::get(root).expect("successful refresh updates cache");
     assert_eq!(cached, fresh);
+}
+
+#[test]
+fn stale_branch_refresh_is_not_stored_after_ref_invalidation() {
+    let _lock = crate::branch_cache::test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fetched_generation = crate::branch_cache::generation();
+    crate::branch_cache::invalidate_all();
+
+    let fetched = vec![test_branch("stale-feature")];
+    let returned = apply_branch_refresh(
+        Some(root),
+        true,
+        Some(fetched_generation),
+        Some(Ok(fetched.clone())),
+        None,
+    );
+
+    assert_eq!(
+        returned, fetched,
+        "the completed fetch may still serve this caller"
+    );
+    assert!(
+        crate::branch_cache::get(root).is_none(),
+        "a stale completion must not repopulate the shared list"
+    );
 }
 
 #[test]

@@ -15,7 +15,9 @@ remote sessions warm across disconnects.
 ### Requirement: Zone assignment picker reports every omitted zone
 
 The zone assignment picker SHALL show the true number of zones omitted by its
-visible row cap, including zones beyond any hydration display limit.
+visible row cap, including zones beyond any hydration display limit. The count
+SHALL include only eligible zones after excluding the reserved `-` name used
+to unassign a workspace.
 
 #### Scenario: The zone catalog contains more than sixty-four zones
 

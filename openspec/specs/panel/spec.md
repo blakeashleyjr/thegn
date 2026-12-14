@@ -82,7 +82,9 @@ the CLI backend. Cheap hydration observations SHALL preserve that absence rather
 than presenting the symbolic unborn target as a checked-out branch. Branch-list
 cache writes SHALL be rejected when a ref invalidation occurred after the fetch
 began, and bounded HEAD-read caches SHALL retain live entries when they reach
-capacity.
+capacity. When a fixed-order scan exceeds cache capacity, new misses SHALL NOT
+evict live observations that the scan has not reached yet, so a repeated scan
+reuses entries within their TTL.
 
 #### Scenario: Hydrate a repository before its first commit
 

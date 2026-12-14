@@ -479,13 +479,11 @@ impl<'a> Utf8Env<'a> {
     }
 
     fn get(&self, k: &str) -> Option<String> {
-        match (self.raw)(k)?.into_string() {
-            Ok(v) => Some(v),
-            Err(_) => {
-                self.non_utf8.set(true);
-                None
-            }
+        let value = (self.raw)(k)?.into_string();
+        if value.is_err() {
+            self.non_utf8.set(true);
         }
+        Result::ok(value)
     }
 
     fn saw_non_utf8(&self) -> bool {

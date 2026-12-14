@@ -3248,10 +3248,11 @@ impl GitBackend for GixGit {
             return self.fallback.current_branch(loc);
         }
         let repo = gix::discover(loc.path()).context("gix discover")?;
-        if repo.head().context("gix head")?.is_unborn() {
+        let head = repo.head().context("gix head")?;
+        if head.is_unborn() {
             anyhow::bail!("unborn HEAD has no current branch");
         }
-        match repo.head_name().context("gix head_name")? {
+        match head.referent_name() {
             Some(name) => Ok(name.shorten().to_string()),
             None => Ok("HEAD".to_string()), // detached
         }

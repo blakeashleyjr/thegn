@@ -179,11 +179,11 @@ pub(crate) fn observe_rows_cached(
 /// a glyph read that errored), and each read is a repository open (~0.2-1 ms
 /// of CPU plus a dozen file reads) repeated on every 5 s idle hydration. A
 /// minute bounds that to ~1/12 of the ticks; staleness is bounded by the TTL
-/// and by [`invalidate_head_reads`], which the ref-move signal
-/// ([`crate::branch_cache::invalidate_all`]) calls.
+/// and by `invalidate_head_reads`, which the ref-move signal
+/// (`crate::branch_cache::invalidate_all`) calls.
 pub(crate) const HEAD_READ_TTL: Duration = Duration::from_secs(60);
 
-/// Hard bound on the map; past it the whole map is dropped (it is a cache).
+/// Hard bound on the map; new misses are not admitted while it is full.
 const HEAD_READ_CAP: usize = 4096;
 
 /// Path-keyed memo of local `current_branch` answers, including failures and
@@ -191,7 +191,8 @@ const HEAD_READ_CAP: usize = 4096;
 #[derive(Default)]
 struct HeadReadState {
     map: HashMap<String, (BranchObservation, Instant)>,
-    next_prune_at: usize,
+    puts_since_prune: usize,
+    prune_after: usize,
 }
 
 #[derive(Default)]
@@ -202,7 +203,8 @@ pub(crate) struct HeadReadCache {
 impl HeadReadCache {
     fn get(&self, path: &str, ttl: Duration) -> Option<BranchObservation> {
         let state = self.state.lock().unwrap();
-        state.map
+        state
+            .map
             .get(path)
             .filter(|(_, at)| at.elapsed() < ttl)
             .map(|(obs, _)| obs.clone())
@@ -210,39 +212,32 @@ impl HeadReadCache {
 
     fn put(&self, path: &str, obs: BranchObservation, ttl: Duration) {
         let mut state = self.state.lock().unwrap();
-        if !state.map.contains_key(path)
-            && state.map.len() >= 64
-            && state.map.len() >= state.next_prune_at
-        {
-            // Prune at geometrically growing thresholds, not on every insert.
-            state.map.retain(|_, (_, at)| at.elapsed() < ttl);
-            if state.map.len() >= HEAD_READ_CAP {
-                // At the hard limit, remove the oldest half so subsequent
-                // inserts have room without clearing live observations.
-                let mut oldest: Vec<_> = state
-                    .map
-                    .iter()
-                    .map(|(key, (_, at))| (key.clone(), *at))
-                    .collect();
-                oldest.sort_unstable_by_key(|(_, at)| *at);
-                for (key, _) in oldest.into_iter().take(HEAD_READ_CAP / 2) {
-                    state.map.remove(&key);
-                }
-            }
-            state.next_prune_at = state
-                .map
-                .len()
-                .saturating_mul(2)
-                .max(64)
-                .min(HEAD_READ_CAP);
+        let exists = state.map.contains_key(path);
+        if !exists {
+            state.puts_since_prune = state.puts_since_prune.saturating_add(1);
         }
-        state
-            .map
-            .insert(path.to_string(), (obs, Instant::now()));
+        if !exists && state.map.len() >= 64 && state.puts_since_prune >= state.prune_after.max(64) {
+            // Prune at geometrically growing intervals, not on every insert.
+            // At capacity, reject new misses rather than evicting live rows
+            // that a fixed-order scan has not reached yet.
+            state.map.retain(|_, (_, at)| at.elapsed() < ttl);
+            state.puts_since_prune = 0;
+            state.prune_after = if state.map.len() >= HEAD_READ_CAP {
+                HEAD_READ_CAP
+            } else {
+                state.map.len().max(64)
+            };
+        }
+        if exists || state.map.len() < HEAD_READ_CAP {
+            state.map.insert(path.to_string(), (obs, Instant::now()));
+        }
     }
 
     pub(crate) fn clear(&self) {
-        self.state.lock().unwrap().map.clear();
+        let mut state = self.state.lock().unwrap();
+        state.map.clear();
+        state.puts_since_prune = 0;
+        state.prune_after = 0;
     }
 }
 
@@ -286,7 +281,7 @@ fn observe_rows_cheap_in(
         .collect()
 }
 
-/// Where [`observe_rows`] reads one row's branch from.
+/// Where `observe_rows` reads one row's branch from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowSource {
     /// The host checkout at `row.worktree`.
@@ -319,7 +314,7 @@ fn has_local_checkout(path: &str) -> bool {
 
 /// Take one Git worktree-list snapshot per local repository and read remote
 /// rows per `remote`. For explicit commands / control calls, never the
-/// hydration tick (see [`observe_rows_cheap`]).
+/// hydration tick (see `observe_rows_cheap`).
 pub(crate) fn observe_rows(
     git: &(impl GitBackend + ?Sized),
     rows: &[WorktreeRow],
@@ -617,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn head_read_cache_evicts_incrementally_without_clearing_live_rows() {
+    fn head_read_cache_stays_bounded_without_evicting_live_rows() {
         let memo = HeadReadCache::default();
         let ttl = Duration::from_secs(60);
         for index in 0..(HEAD_READ_CAP + 256) {
@@ -631,13 +626,47 @@ mod tests {
         let state = memo.state.lock().unwrap();
         assert!(state.map.len() <= HEAD_READ_CAP);
         assert!(
-            state.map.contains_key(&format!("/repo/wt-{}", HEAD_READ_CAP + 255)),
-            "the newest observation should survive capacity pressure"
+            !state
+                .map
+                .contains_key(&format!("/repo/wt-{}", HEAD_READ_CAP + 255)),
+            "new misses should not displace live observations at capacity"
         );
         assert!(
-            state.map.contains_key(&format!("/repo/wt-{}", HEAD_READ_CAP - 1)),
-            "crossing the old cap must not clear all live observations"
+            state
+                .map
+                .contains_key(&format!("/repo/wt-{}", HEAD_READ_CAP - 1)),
+            "live observations should remain cached at capacity"
         );
+    }
+
+    #[test]
+    fn head_read_cache_reuses_live_rows_on_a_second_fixed_order_scan() {
+        use std::cell::Cell;
+
+        let memo = HeadReadCache::default();
+        let ttl = Duration::from_secs(60);
+        let gix = crate::git_handle::get();
+        let rows: Vec<_> = (0..(HEAD_READ_CAP + 256))
+            .map(|index| row(&format!("/repo/wt-{index}"), "registry"))
+            .collect();
+        let reads = Cell::new(0);
+        let read = |_: &thegn_core::remote::GitLoc| {
+            reads.set(reads.get() + 1);
+            Ok("feature/x".to_string())
+        };
+
+        let first = observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
+        assert_eq!(first.len(), HEAD_READ_CAP + 256);
+        assert_eq!(reads.get(), HEAD_READ_CAP + 256);
+
+        let second = observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
+        assert_eq!(second, first);
+        assert_eq!(
+            reads.get(),
+            (HEAD_READ_CAP + 256) + 256,
+            "the second scan should reuse every live cached observation"
+        );
+        assert!(memo.state.lock().unwrap().map.len() <= HEAD_READ_CAP);
     }
 
     fn provider_location() -> String {
