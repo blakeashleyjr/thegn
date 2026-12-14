@@ -495,11 +495,8 @@ impl SpawnSamplerHub {
 ///
 /// `tick` runs on the ticker thread — off-loop — and must stay cheap at
 /// 4 Hz: sample the hub's targets, send `RefreshKind::SpawnProgressTick`,
-/// pulse the loop's `TerminalWaker`. The benign race from the splash ticker
-/// is inherited deliberately: a false→true flip landing exactly as the old
-/// thread exits can miss a replacement for one frame; the loop calls
-/// `set_visible` after every derive pass while a pane waits, so the next
-/// frame respawns it — a 250 ms hiccup, nothing more.
+/// pulse the loop's `TerminalWaker`. The exit handshake shares the splash
+/// ticker's visibility-recheck logic, so visibility cannot be stranded.
 pub(crate) struct SpawnTicker {
     active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -536,11 +533,11 @@ impl SpawnTicker {
     /// itself out of existence (no send, no wake) within one period of
     /// `false`.
     pub(crate) fn set_visible(&self, visible: bool) {
-        self.active.store(visible, Ordering::Relaxed);
+        self.active.store(visible, Ordering::SeqCst);
         if visible
             && self
                 .running
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
             let active = self.active.clone();
@@ -551,15 +548,17 @@ impl SpawnTicker {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
                 loop {
                     std::thread::sleep(period);
-                    if !active.load(Ordering::Relaxed) {
-                        running.store(false, Ordering::Release);
+                    if !active.load(Ordering::SeqCst) {
+                        if crate::loading::ticker::release_or_reclaim(&active, &running) {
+                            continue;
+                        }
                         return;
                     }
                     tick();
                 }
             })
             .map(|_| ())
-            .unwrap_or_else(|_| self.running.store(false, Ordering::Release));
+            .unwrap_or_else(|_| self.running.store(false, Ordering::SeqCst));
         }
     }
 }

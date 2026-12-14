@@ -481,3 +481,22 @@ fn ticker_never_spawns_when_invisible() {
     assert_eq!(count.load(Ordering::Relaxed), 0);
     assert!(!t.running.load(Ordering::Relaxed));
 }
+
+#[test]
+fn ticker_exit_reclaims_ownership_when_visibility_returns() {
+    let active = std::sync::atomic::AtomicBool::new(true);
+    let running = std::sync::atomic::AtomicBool::new(true);
+
+    // Models visibility returning after the exiting thread's inactive check,
+    // while that thread still owns `running`.
+    assert!(crate::loading::ticker::release_or_reclaim(
+        &active, &running
+    ));
+    assert!(running.load(Ordering::SeqCst));
+
+    active.store(false, Ordering::SeqCst);
+    assert!(!crate::loading::ticker::release_or_reclaim(
+        &active, &running
+    ));
+    assert!(!running.load(Ordering::SeqCst));
+}

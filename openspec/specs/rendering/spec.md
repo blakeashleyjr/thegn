@@ -166,6 +166,23 @@ On a genuine first launch or fresh workspace the center SHALL start dormant — 
 - **WHEN** no visible leaf has a live emulator
 - **THEN** the splash replaces the empty center while chrome continues to draw
 
+### Requirement: Loading progress remains bounded and signals omitted text
+
+Compact loading progress SHALL clamp reported completion to 100%, matching
+the full progress bar. Wrapped loading hints and details SHALL end the last
+visible line with the active caps ellipsis when content exceeds the line
+limit.
+
+#### Scenario: An underestimated total does not show over-completion
+
+- **WHEN** a loading producer reports more completed work than its total
+- **THEN** compact progress displays at most 100%
+
+#### Scenario: A capped loading detail marks omitted content
+
+- **WHEN** a loading hint or detail exceeds its available wrapped lines
+- **THEN** the last visible line ends with the active caps ellipsis
+
 ### Requirement: No stale cells survive a geometry change
 
 When computed geometry differs from the previous frame, or a terminal resize is observed, the host SHALL force a full repaint (explicit screen clear + front-buffer diff) so that no cell from the previous geometry survives.

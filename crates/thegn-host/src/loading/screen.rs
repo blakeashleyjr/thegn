@@ -350,11 +350,9 @@ pub(crate) fn compact_line(
     if let Some((d, Some(t))) = step.progress
         && t > 0
     {
+        let percent = (d as f64 / t as f64).clamp(0.0, 1.0) * 100.0;
         parts.push((
-            format!(
-                " {middot} {}%",
-                (d as f64 / t as f64 * 100.0).round() as u64
-            ),
+            format!(" {middot} {}%", percent.round() as u64),
             col(S::Dim),
         ));
     }
@@ -369,6 +367,11 @@ fn truncate(s: &str, width: usize) -> String {
     if UnicodeWidthStr::width(s) <= width {
         return s.to_string();
     }
+    ellipsize(s, width)
+}
+
+/// Keep a prefix of `s` that fits before the caps ellipsis, then add it.
+fn ellipsize(s: &str, width: usize) -> String {
     let ell = crate::caps::active_glyphs().ellipsis;
     let ell_w = UnicodeWidthStr::width(ell);
     let mut out = String::new();
@@ -393,31 +396,37 @@ fn wrap(s: &str, width: usize, max_lines: usize) -> Vec<String> {
     }
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for word in s.split_whitespace() {
+    'words: for word in s.split_whitespace() {
         if UnicodeWidthStr::width(word) > width {
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
+                if lines.len() > max_lines {
+                    break;
+                }
             }
             let mut part = String::new();
             for ch in word.chars() {
                 let ch_width = UnicodeWidthStr::width(ch.to_string().as_str());
                 if !part.is_empty() && UnicodeWidthStr::width(part.as_str()) + ch_width > width {
                     lines.push(std::mem::take(&mut part));
+                    if lines.len() > max_lines {
+                        break 'words;
+                    }
                 }
                 part.push(ch);
             }
             if !part.is_empty() {
                 lines.push(part);
-            }
-            if lines.len() >= max_lines {
-                return lines.into_iter().take(max_lines).collect();
+                if lines.len() > max_lines {
+                    break;
+                }
             }
             continue;
         }
         let need = if cur.is_empty() { 0 } else { 1 } + UnicodeWidthStr::width(word);
         if !cur.is_empty() && UnicodeWidthStr::width(cur.as_str()) + need > width {
             lines.push(std::mem::take(&mut cur));
-            if lines.len() == max_lines {
+            if lines.len() > max_lines {
                 break;
             }
         }
@@ -426,8 +435,14 @@ fn wrap(s: &str, width: usize, max_lines: usize) -> Vec<String> {
         }
         cur.push_str(word);
     }
-    if !cur.is_empty() && lines.len() < max_lines {
+    if !cur.is_empty() {
         lines.push(cur);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            *last = ellipsize(last, width);
+        }
     }
     lines
 }
@@ -663,6 +678,18 @@ mod tests {
     }
 
     #[test]
+    fn compact_progress_percent_is_clamped_to_the_estimate() {
+        let mut steps = plan_steps(1, false);
+        steps[1].progress = Some((137, Some(100)));
+        let text: String = compact_line(&steps, ColorAttribute::Default)
+            .iter()
+            .map(|(part, _)| part.as_str())
+            .collect();
+        assert!(text.contains("100%"), "{text}");
+        assert!(!text.contains("137%"), "{text}");
+    }
+
+    #[test]
     fn wrap_and_truncate_are_width_disciplined() {
         assert_eq!(wrap("a b c", 10, 2), vec!["a b c"]);
         let w = wrap("manifest unknown: tag not found in registry", 20, 2);
@@ -671,6 +698,23 @@ mod tests {
         let t = truncate("a-very-long-label-that-overflows", 10);
         assert!(UnicodeWidthStr::width(t.as_str()) <= 10);
         assert!(t.ends_with(crate::caps::active_glyphs().ellipsis));
+    }
+
+    #[test]
+    fn wrap_ellipsizes_the_last_line_when_text_exceeds_the_line_limit() {
+        let wrapped = wrap("one two three four", 7, 2);
+        let ellipsis = crate::caps::active_glyphs().ellipsis;
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0], "one two");
+        assert!(wrapped[1].ends_with(ellipsis), "{wrapped:?}");
+        assert!(wrapped
+            .iter()
+            .all(|line| UnicodeWidthStr::width(line.as_str()) <= 7));
+
+        let split_word = wrap("abcdefghij", 4, 1);
+        assert_eq!(split_word.len(), 1);
+        assert!(split_word[0].ends_with(ellipsis), "{split_word:?}");
+        assert!(UnicodeWidthStr::width(split_word[0].as_str()) <= 4);
     }
 
     #[test]
