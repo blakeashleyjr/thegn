@@ -190,7 +190,9 @@ missing or unavailable; presence checks do not cache that result as absent.
   is a slot count, while `max_load` is an absolute one-minute load-average
   ceiling. `max_load` must be finite and non-negative in the global table and
   in every `[profiles.<name>.sandbox.limits]` / `[env.<name>.sandbox.limits]`
-  overlay.
+  overlay. `memory_total` accepts a systemd memory size such as `16G`, a bare
+  byte count, or a percentage greater than `0%` and at most `100%` of installed
+  memory; `0%` disables the aggregate memory cap.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.

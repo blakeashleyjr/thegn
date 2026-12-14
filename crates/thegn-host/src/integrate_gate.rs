@@ -1142,8 +1142,12 @@ impl Workspace {
                 worktree: self.repo.root.path().to_string_lossy().into_owned(),
             },
         );
-        let exec_confirmed =
-            direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let exec_confirmed = direct.is_some()
+            && !matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            );
         let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
@@ -1323,8 +1327,12 @@ impl NativeWorkspace {
                 worktree: self.repo.to_string_lossy().into_owned(),
             },
         );
-        let exec_confirmed =
-            direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let exec_confirmed = direct.is_some()
+            && !matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            );
         let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command

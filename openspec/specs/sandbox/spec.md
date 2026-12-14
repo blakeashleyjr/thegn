@@ -1329,7 +1329,9 @@ trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
 and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
 absolute trusted ceiling and is denied with a reason saying so. For
 `memory_high`, `%` is relative to the pane's `memory` limit, but repo clamp
-comparison still requires an absolute size.
+comparison still requires an absolute size. Trusted `memory_total` accepts a
+systemd byte size, a bare byte count, or a percentage from greater than `0%`
+through `100%` of installed memory; `0%` disables the aggregate cap.
 Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]

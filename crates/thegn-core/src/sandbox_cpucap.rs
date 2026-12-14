@@ -620,14 +620,26 @@ fn parse_systemd_timespan_usec(v: &str) -> Option<u64> {
 /// for [`CPU_SLICE`]. Empty / `"off"` / `"none"` ⇒ no aggregate memory cap,
 /// which is also the default (unlike `cpu_total`, there is no `"auto"` — there
 /// is no defensible fraction of a machine's RAM to claim without being told).
-/// The value is passed through verbatim, so systemd's own suffixes (`G`, `M`,
-/// `%`) all work.
+/// Systemd accepts byte sizes, bare byte counts, and percentages of installed
+/// memory. Sizes are normalized to uppercase units; percentages are preserved.
 pub fn resolve_memory_total(value: &str) -> Option<String> {
     let v = value.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+    if v.is_empty()
+        || v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("none")
+    {
         return None;
     }
-    systemd_bytes(v)
+    if let Some(percent) = v.strip_suffix('%') {
+        let percent = percent.parse::<f64>().ok()?;
+        if percent == 0.0 {
+            return None;
+        }
+        return (percent.is_finite() && (0.0..=100.0).contains(&percent))
+            .then(|| v.to_string());
+    }
+    systemd_mem_arg(v)
 }
 
 /// A `[sandbox.limits]` memory value as **systemd** spells it.
@@ -1130,8 +1142,10 @@ pub fn wrap_background_argv(argv: Vec<String>) -> Vec<String> {
 /// How a background/control argv was wrapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundWrap {
-    /// Joined the aggregate slice (scope or nice prefix applied).
+    /// Joined the aggregate systemd slice.
     Wrapped,
+    /// The process did not join the aggregate systemd slice.
+    NotInSlice,
     /// The caller declared the argv already capped.
     AlreadyCapped,
     /// No resource policy was published.
@@ -1152,6 +1166,8 @@ fn background_wrap_outcome(
         BackgroundWrap::NoPolicy
     } else if wraps_with_scope && !scope_usable {
         BackgroundWrap::ScopeUnusable
+    } else if !wraps_with_scope {
+        BackgroundWrap::NotInSlice
     } else {
         BackgroundWrap::Wrapped
     }
@@ -1754,9 +1770,16 @@ mod tests {
         assert_eq!(resolve_memory_total(""), None);
         assert_eq!(resolve_memory_total("off"), None);
         assert_eq!(resolve_memory_total("NONE"), None);
+        assert_eq!(resolve_memory_total("0"), None);
+        assert_eq!(resolve_memory_total("1073741824").as_deref(), Some("1073741824"));
+        assert_eq!(resolve_memory_total("50%").as_deref(), Some("50%"));
+        assert_eq!(resolve_memory_total("100%").as_deref(), Some("100%"));
+        assert_eq!(resolve_memory_total("0%"), None);
         // Junk omits ONE property rather than poisoning the transaction.
         assert_eq!(resolve_memory_total("lots"), None);
-        assert_eq!(resolve_memory_total("12%"), None);
+        assert_eq!(resolve_memory_total("101%"), None);
+        assert_eq!(resolve_memory_total("-1%"), None);
+        assert_eq!(resolve_memory_total("twelve%"), None);
     }
 
     #[test]
@@ -2790,7 +2813,7 @@ mod tests {
         );
         assert_eq!(
             background_wrap_outcome(false, true, false, false),
-            BackgroundWrap::Wrapped
+            BackgroundWrap::NotInSlice
         );
         assert_eq!(
             background_wrap_outcome(false, true, true, false),

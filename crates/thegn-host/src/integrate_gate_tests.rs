@@ -2078,7 +2078,11 @@ fn host_mode_gate_command_is_unchanged() {
     );
     assert_eq!(
         exec_confirmed,
-        wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+        !matches!(
+            wrap,
+            thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+        )
     );
     let mut actual = vec![command.get_program().to_string_lossy().into_owned()];
     actual.extend(
