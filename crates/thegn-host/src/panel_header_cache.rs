@@ -8,8 +8,8 @@
 //! the header collapses to `branch = "—"` with no divergence and no banner — the
 //! "git status glitches to -" symptom.
 //!
-//! This mirrors the sidebar-glyph pattern ([`crate::hydrate::glyph_cache`] +
-//! [`crate::hydrate::merge_glyph_scan`]): keep the last successful value per
+//! This mirrors the sidebar-glyph pattern (`crate::hydrate::glyph_cache` +
+//! `crate::hydrate::merge_glyph_scan`): keep the last successful value per
 //! worktree path and, when a read errors, reuse it instead of a placeholder.
 //! Only successful reads overwrite the cache, so a worktree whose git reads are
 //! failing freezes at its last real header until they recover.
@@ -48,7 +48,7 @@ pub(crate) struct HeaderMerge {
 }
 
 /// Process-global last-known-good header cache, keyed by worktree path. Mirrors
-/// [`crate::hydrate::glyph_cache`]'s global-state shape so it needs no threading
+/// `crate::hydrate::glyph_cache`'s global-state shape so it needs no threading
 /// through hydration's call sites; the `Mutex` covers overlapping hydrations.
 fn cache() -> &'static Mutex<HashMap<String, HeaderRow>> {
     static CACHE: OnceLock<Mutex<HashMap<String, HeaderRow>>> = OnceLock::new();
@@ -169,7 +169,7 @@ pub(crate) fn merge_lists(
 /// failed read. The first-ever failure with no prior falls back to `"—"` /
 /// `None`, matching the old behavior. Modelled with `()` as the error so the
 /// helper stays free of the git backend's error type, exactly like
-/// [`crate::hydrate::merge_glyph_scan`].
+/// `crate::hydrate::merge_glyph_scan`.
 pub(crate) fn merge_header(
     path: &str,
     branch: Result<String, ()>,

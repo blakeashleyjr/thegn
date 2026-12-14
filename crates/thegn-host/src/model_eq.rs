@@ -102,7 +102,7 @@ impl FrameModel {
     /// `sidebar_rows` over the model swap instead of an on-loop `build_rows`),
     /// keeping idle CPU at ~0%.
     ///
-    /// Compares exactly the fields [`crate::hydrate::build_model`] populates,
+    /// Compares exactly the fields `crate::hydrate::build_model` populates,
     /// and nothing else (`status` is loop-owned — `handlers::status_line`): stats/metrics/containers/accent/
     /// bars/pins/app-tabs are owned by other handlers or config and have their
     /// own dirty triggers, while the session-derived tab/sidebar fields are

@@ -193,7 +193,7 @@ fn unix_now() -> i64 {
 ///    truthful — but the broker is never consulted.
 /// 2. **Placement engine** — with `[placement] enabled = true`, an unpinned
 ///    local-placement (or implicit) env is placed by the broker
-///    ([`crate::placement_flow::place`]): `Commit` decides + reserves;
+///    (`crate::placement_flow::place`): `Commit` decides + reserves;
 ///    `Query` only reads the sticky tenancy. Engine off ⇒ byte-identical to
 ///    the old behavior. `Err` = a loud placement halt
 ///    (`on_exhaustion = "error"`).

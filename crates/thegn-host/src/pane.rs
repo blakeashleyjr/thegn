@@ -374,7 +374,7 @@ pub struct PtyPane {
     command_integration_seen: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
-    /// [`crate::platform::proc::cwd_of`]) at persist time so a resurrected pane
+    /// `crate::platform::proc::cwd_of`) at persist time so a resurrected pane
     /// can respawn where it was.
     pid: Option<u32>,
     /// The PTY child's shared process/group owner. `None` for Stream panes.
@@ -1264,7 +1264,7 @@ impl PtyPane {
     }
 
     /// [`Self::write_input`] taking ownership of the buffer — the paste path
-    /// builds one large chunk ([`crate::pane_writer::build_paste_bytes`]) and
+    /// builds one large chunk (`crate::pane_writer::build_paste_bytes`) and
     /// must not copy it a second time on the way into the queue.
     pub fn write_input_owned(&mut self, bytes: Vec<u8>) -> Result<(), StdinSendError> {
         let now = std::time::Instant::now();

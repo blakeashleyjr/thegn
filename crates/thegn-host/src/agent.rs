@@ -7998,9 +7998,9 @@ pub fn launch_spec(
 /// terminal started over" failure. `launch_spec` (⇒ `daemon_persistent =
 /// false`) is correct only for panes that really do die with the compositor.
 ///
-/// The off-loop sibling is [`crate::direnv_warm::launch_spec_synced_with`]; both
+/// The off-loop sibling is `crate::direnv_warm::launch_spec_synced_with`; both
 /// resolve the flag from the one source of truth,
-/// [`crate::handlers::startup::daemon_active`].
+/// `crate::handlers::startup::daemon_active`.
 pub fn launch_spec_center(
     cfg: &Config,
     worktree: &str,

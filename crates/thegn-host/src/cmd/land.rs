@@ -9,12 +9,12 @@
 //! target checked out — main or linked — and prints the exact resync command for
 //! any it had to leave alone (see `thegn_core::util::resync_branch_checkouts`).
 //! A running instance also self-heals on the ref move (see
-//! [`crate::git_watch::spawn_main_checkout_heal`]), but that is a belt-and-braces
+//! `crate::git_watch::spawn_main_checkout_heal`), but that is a belt-and-braces
 //! second path: the CLI must not depend on an instance being up.
 //!
 //! Unlike `thegn merge land`, this neither requires `[merge_queue] enabled`
 //! nor uses the queue to select work; it shares the fold/gate/CAS core
-//! ([`crate::integrate::attempt_land`]) and records its final landed projection
+//! (`crate::integrate::attempt_land`) and records its final landed projection
 //! so the normal sweep lifecycle can collect the worktree.
 
 use anyhow::{Context, Result, bail};
@@ -157,7 +157,7 @@ pub(crate) fn land_branch_pinned_pulled(
 /// The loc `attempt_land` folds from. `thegn land` lands the branch checked
 /// out in `worktree`; its stored loc tells attempt_land whether that worktree is
 /// on this host (no ingest) or remote. An override (a provider worktree whose
-/// sandbox commits [`crate::provider_git::pull_before_land`] already brought
+/// sandbox commits `crate::provider_git::pull_before_land` already brought
 /// home) skips the lookup.
 fn branch_loc_for(
     worktree: &Path,

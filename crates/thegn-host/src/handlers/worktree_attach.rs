@@ -150,7 +150,7 @@ pub(crate) fn plan(leaves: &[u32], targets: Vec<AttachTarget>, max_new_panes: us
 }
 
 /// Probe the daemon for `worktree`'s live sessions. **Connect-only** —
-/// [`crate::daemon::client::connect_daemon`], never `ensure_daemon`: asking a
+/// `crate::daemon::client::connect_daemon`, never `ensure_daemon`: asking a
 /// question must not spawn a daemon as a side effect. Any failure (no daemon,
 /// socket error, a session list that won't decode) yields an empty vec —
 /// fresh shells are the honest fallback; logged at debug.

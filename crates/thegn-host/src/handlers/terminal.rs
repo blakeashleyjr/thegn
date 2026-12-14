@@ -101,7 +101,7 @@ pub(crate) fn record_observed(name: &str, backend: &str) {
 
 /// This session's wizard-submitted `(connection, sandbox)` choices, keyed by
 /// the unique terminal name. The off-thread materialize/prewarm workers consult
-/// this BEFORE the DB row ([`crate::run::terminal_launch_for`]) so a failed
+/// this BEFORE the DB row (`crate::run::terminal_launch_for`) so a failed
 /// best-effort [`persist`] can never silently downgrade what actually spawns in
 /// the live session (e.g. a remote-ssh or sandboxed terminal to a plain host
 /// shell). Process-wide for the same reason as `agent::request_force_host`: the
@@ -179,7 +179,7 @@ pub(crate) fn fresh_group(name: &str, panes: &mut Panes) -> crate::session::Work
 /// what every re-open used to do — throws both away.
 ///
 /// Ids are remapped onto a fresh disjoint range (with all four id-keyed side
-/// maps, via [`crate::workspace_pool::remap_group_ids`]) so a persisted id can't
+/// maps, via `crate::workspace_pool::remap_group_ids`) so a persisted id can't
 /// alias a live pane of some other resident workspace.
 ///
 /// The indexed SELECT runs on `spawn_blocking`; only the owned rows cross back

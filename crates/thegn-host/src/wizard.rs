@@ -226,7 +226,7 @@ fn rollback_registered_creation(
 /// Sentinel env key for the wizard's "+ add host…" row.
 pub const ADD_HOST_KEY: &str = "__add_host__";
 /// Key prefix of the "+ set up `<kind>`…" provider-discovery rows
-/// ([`crate::palette::build_env_palette`] appends them for unconfigured kinds).
+/// (`crate::palette::build_env_palette` appends them for unconfigured kinds).
 pub const ENV_SETUP_PREFIX: &str = "env-setup:";
 
 #[derive(Debug)]

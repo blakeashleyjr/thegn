@@ -1,7 +1,7 @@
 //! The masthead `fleet` badge's read, off the event loop.
 //!
 //! Threading contract: one `tokio::task::spawn_blocking` pass runs
-//! [`crate::fleet_read::read`] (a provider API round trip per env, 20 s budget
+//! `crate::fleet_read::read` (a provider API round trip per env, 20 s budget
 //! each, plus a DB read for the worktree join), sends one
 //! [`RefreshKind::Fleet`] through the schedule fence and pulses the waker.
 //! No new thread and no new wake source: the poll is asked for by the shared
@@ -121,7 +121,7 @@ impl Drop for FlightGuard {
     }
 }
 
-/// [`crate::fleet_read::read`], with a whole-read failure folded into the
+/// `crate::fleet_read::read`, with a whole-read failure folded into the
 /// snapshot (rule 3).
 fn read_or_partial(cfg: &Config) -> FleetSnapshot {
     match crate::fleet_read::read(cfg) {

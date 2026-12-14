@@ -355,7 +355,7 @@ impl ReverseTunnelSupervisor {
     /// whose port is no longer requested (a removed `reverse_forwards` spec or
     /// a missing host-cache port) are stopped first.
     ///
-    /// Unlike [`crate::agent::native_bridge_provider`], this deliberately ignores
+    /// Unlike `crate::agent::native_bridge_provider`, this deliberately ignores
     /// the provider's *transient* native-exec health cooldown: that gate is right
     /// for a one-shot control-plane call, but a reverse tunnel is a persistent
     /// supervisor that already reconnects with bounded backoff. Gating it on the

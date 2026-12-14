@@ -207,7 +207,7 @@ impl SidebarState {
     /// the live session groups to match, then persist off-loop.
     ///
     /// The optimistic-model + deferred-write shape mirrors
-    /// [`crate::handlers::sidebar_folder::file_worktree_path`]; unlike that path
+    /// `crate::handlers::sidebar_folder::file_worktree_path`; unlike that path
     /// it does **not** fire a `RefreshKind::Model` afterwards, because a reorder
     /// only ever targets folders that already exist (no synthetic id to
     /// reconcile) and a held-down arrow key must not queue a full hydration per

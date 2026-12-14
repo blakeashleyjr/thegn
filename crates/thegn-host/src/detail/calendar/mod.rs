@@ -53,7 +53,7 @@ pub(crate) struct CalState {
     pub events: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>>,
     pub loaded: BTreeSet<(i32, u32)>,
     /// Months whose last delivery failed or was incomplete (see
-    /// [`crate::calendar_docs::fold_month`]).
+    /// `crate::calendar_docs::fold_month`).
     pub errors: BTreeMap<(i32, u32), CalendarViewError>,
     /// The month whose fetch is in flight. Guards against firing a second
     /// request for a month already being fetched, and lets a late payload for a
