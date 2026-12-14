@@ -191,6 +191,18 @@ fn tail_file(
 fn watch_log_directory(
     path: &Path,
 ) -> notify::Result<(notify::RecommendedWatcher, Receiver<()>, Arc<AtomicBool>)> {
+    watch_log_directory_with(path, |watcher, directory| {
+        watcher.watch(directory, notify::RecursiveMode::NonRecursive)
+    })
+}
+
+fn watch_log_directory_with(
+    path: &Path,
+    mut register: impl FnMut(
+        &mut notify::RecommendedWatcher,
+        &Path,
+    ) -> notify::Result<()>,
+) -> notify::Result<(notify::RecommendedWatcher, Receiver<()>, Arc<AtomicBool>)> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().map(std::ffi::OsStr::to_os_string);
     let parent_path = parent.to_path_buf();
@@ -246,11 +258,13 @@ fn watch_log_directory(
     // Watch the canonical spelling: FSEvents handed a symlinked path (`/var/..` ->
     // `/private/var/..`) can silently deliver nothing for it.
     let watch_parent = watch_parent_buf.as_path();
-    watcher.watch(watch_parent, notify::RecursiveMode::NonRecursive)?;
+    register(&mut watcher, watch_parent)?;
     if let Some(grandparent) = watch_parent.parent()
         && grandparent.is_dir()
     {
-        watcher.watch(grandparent, notify::RecursiveMode::NonRecursive)?;
+        if let Err(error) = register(&mut watcher, grandparent) {
+            tracing::debug!(target: "thegn::log", %error, "could not watch log directory ancestor");
+        }
     }
     Ok((watcher, receiver, reset_requested))
 }
@@ -592,6 +606,46 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "append never nudged the watcher");
         }
+    }
+
+    #[test]
+    fn grandparent_watch_failure_keeps_primary_watcher_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        std::fs::write(&path, b"initial\n").unwrap();
+        let grandparent = dir.path().parent().unwrap().to_path_buf();
+        let (_watcher, events, _reset_requested) = watch_log_directory_with(
+            &path,
+            |watcher, directory| {
+                if directory == grandparent {
+                    Err(notify::Error::generic("injected grandparent failure"))
+                } else {
+                    watcher.watch(directory, notify::RecursiveMode::NonRecursive)
+                }
+            },
+        )
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(500));
+        while events.try_recv().is_ok() {}
+        std::fs::write(&path, b"updated\n").unwrap();
+        assert!(
+            events.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "primary directory watcher did not nudge after a grandparent failure"
+        );
+    }
+
+    #[test]
+    fn primary_watch_failure_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        std::fs::write(&path, b"initial\n").unwrap();
+
+        let result = watch_log_directory_with(&path, |_, _| {
+            Err(notify::Error::generic("injected primary failure"))
+        });
+
+        assert!(result.is_err(), "primary registration failure must propagate");
     }
 
     #[test]

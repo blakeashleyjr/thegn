@@ -106,3 +106,22 @@ redaction before they are written.
   header, URL userinfo, or PEM private key
 - **THEN** the state DB SHALL omit each sentinel secret while retaining
   surrounding safe text
+
+### Requirement: Log tailing keeps a working directory watch
+
+The log tailer SHALL keep its log-directory watch when registering the optional
+grandparent watch fails. A failed primary log-directory watch SHALL remain an
+error so the tailer can retry, and a successfully registered grandparent watch
+SHALL continue to detect log-directory resets.
+
+#### Scenario: The grandparent watch cannot be registered
+
+- **WHEN** the log directory watch succeeds and the optional grandparent watch
+  fails
+- **THEN** the primary watch SHALL remain active and continue to nudge the
+  tailer on log-file changes
+
+#### Scenario: The primary watch cannot be registered
+
+- **WHEN** registration of the log directory watch fails
+- **THEN** watcher setup SHALL fail so the tailer can retry
