@@ -592,10 +592,10 @@ mod tests {
         if let Some(all_of) = schema.get("allOf").and_then(serde_json::Value::as_array) {
             for subschema in all_of {
                 if let Some(condition) = subschema.get("if") {
-                    if schema_matches(condition, instance) {
-                        if let Some(then_schema) = subschema.get("then") {
-                            assert_schema_accepts(then_schema, instance);
-                        }
+                    if schema_matches(condition, instance)
+                        && let Some(then_schema) = subschema.get("then")
+                    {
+                        assert_schema_accepts(then_schema, instance);
                     }
                 } else {
                     assert_schema_accepts(subschema, instance);
@@ -667,28 +667,33 @@ mod tests {
     }
 
     fn schema_matches(schema: &serde_json::Value, instance: &serde_json::Value) -> bool {
-        if let Some(expected) = schema.get("const") {
-            if instance != expected {
-                return false;
-            }
+        if let Some(expected) = schema.get("const")
+            && instance != expected
+        {
+            return false;
         }
-        if let Some(pattern) = schema.get("pattern").and_then(serde_json::Value::as_str) {
-            if !instance.as_str().is_some_and(|text| regex::Regex::new(pattern).unwrap().is_match(text)) {
-                return false;
-            }
+        if let Some(pattern) = schema.get("pattern").and_then(serde_json::Value::as_str)
+            && !instance
+                .as_str()
+                .is_some_and(|text| regex::Regex::new(pattern).unwrap().is_match(text))
+        {
+            return false;
         }
         if let Some(object) = instance.as_object() {
-            if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
-                if required.iter().filter_map(serde_json::Value::as_str).any(|key| !object.contains_key(key)) {
-                    return false;
-                }
+            if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array)
+                && required
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|key| !object.contains_key(key))
+            {
+                return false;
             }
             if let Some(properties) = schema.get("properties").and_then(serde_json::Value::as_object) {
                 for (key, subschema) in properties {
-                    if let Some(value) = object.get(key) {
-                        if !schema_matches(subschema, value) {
-                            return false;
-                        }
+                    if let Some(value) = object.get(key)
+                        && !schema_matches(subschema, value)
+                    {
+                        return false;
                     }
                 }
             }
