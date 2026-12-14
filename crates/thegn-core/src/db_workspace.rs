@@ -71,6 +71,7 @@ pub(crate) fn delete_worktree_cache_rows(db: &Db, wt: &str) -> Result<()> {
         "test_cache",
         "diff_cache",
         "undo_marks",
+        "pr_file_views",
     ] {
         let column = if matches!(table, "attention_acks" | "session_attention") {
             "worktree_path"
@@ -135,6 +136,7 @@ impl Db {
             "SELECT worktree FROM test_cache",
             "SELECT worktree FROM diff_cache",
             "SELECT worktree FROM undo_marks",
+            "SELECT worktree FROM pr_file_views",
         ];
         if table_exists(conn, "glyph_cache")? {
             cache_queries.push("SELECT worktree FROM glyph_cache");
@@ -776,6 +778,16 @@ impl WorkspaceStore for Db {
         conn.execute(
             "UPDATE worktrees SET worktree=?2, tab_name=?3, branch=?4 WHERE worktree=?1",
             params![old_path, new_path, new_tab, new_branch],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO pr_file_views(worktree, pr_number, file_path, viewed_at)
+             SELECT ?2, pr_number, file_path, viewed_at
+             FROM pr_file_views WHERE worktree=?1",
+            params![old_path, new_path],
+        )?;
+        conn.execute(
+            "DELETE FROM pr_file_views WHERE worktree=?1",
+            params![old_path],
         )?;
         // Audit events follow their queue row, so keep them while the row is keyed at the old path.
         conn.execute(
@@ -2852,6 +2864,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(marks, 0);
+    }
+
+    #[test]
+    fn deleting_worktree_clears_only_its_pr_file_views() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/one", "one", None, None)
+            .unwrap();
+        db.put_worktree("tab", "/repo", "/wt/two", "two", None, None)
+            .unwrap();
+        db.put_pr_file_viewed("/wt/one", 17, "src/one.rs")
+            .unwrap();
+        db.put_pr_file_viewed("/wt/two", 17, "src/two.rs")
+            .unwrap();
+
+        db.del_worktree("/wt/one").unwrap();
+
+        assert!(db.get_pr_files_viewed("/wt/one", 17).unwrap().is_empty());
+        assert_eq!(
+            db.get_pr_files_viewed("/wt/two", 17).unwrap(),
+            vec!["src/two.rs"]
+        );
+    }
+
+    #[test]
+    fn renaming_worktree_moves_only_its_pr_file_views() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/old", "old", None, None)
+            .unwrap();
+        db.put_worktree("tab", "/repo", "/wt/other", "other", None, None)
+            .unwrap();
+        db.put_pr_file_viewed("/wt/old", 17, "src/old.rs")
+            .unwrap();
+        db.put_pr_file_viewed("/wt/other", 17, "src/other.rs")
+            .unwrap();
+
+        db.rename_worktree("/wt/old", "/wt/new", "new", "new")
+            .unwrap();
+
+        assert!(db.get_pr_files_viewed("/wt/old", 17).unwrap().is_empty());
+        assert_eq!(
+            db.get_pr_files_viewed("/wt/new", 17).unwrap(),
+            vec!["src/old.rs"]
+        );
+        assert_eq!(
+            db.get_pr_files_viewed("/wt/other", 17).unwrap(),
+            vec!["src/other.rs"]
+        );
     }
 
     #[test]

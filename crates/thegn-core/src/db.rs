@@ -265,7 +265,8 @@ mod db_open_memo;
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
 /// v131: indexes notification identity lookups used to deduplicate source events.
 /// v132: durable route-to-host credential publication progress (THE-528).
-pub const SCHEMA_VERSION: i64 = 132;
+/// v133: per-worktree pull-request file viewed state (THE-128).
+pub const SCHEMA_VERSION: i64 = 133;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2257,6 +2258,7 @@ impl Db {
                     crate::db_migrate::verify_v129_schema(&conn)?;
                     crate::db_migrate::verify_v130_schema(&conn)?;
                     crate::db_control::verify_v132_schema(&conn)?;
+                    crate::db_migrate::verify_v133_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3145,6 +3147,7 @@ impl Db {
             crate::db_migrate::verify_v129_schema(&conn)?;
             crate::db_migrate::verify_v130_schema(&conn)?;
             crate::db_control::verify_v132_schema(&conn)?;
+            crate::db_migrate::verify_v133_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
