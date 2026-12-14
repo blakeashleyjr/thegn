@@ -203,7 +203,9 @@ The network masthead chip expands into this tab.
 ## Disk
 
 The Disk tab is a panel board. `disk.io` shows aggregate read/write throughput
-and its selected-window history with the actual peak values and units. `disk.pressure`
+with ↓ for reads and ↑ for writes, plus its selected-window history with the
+actual peak values and units. Per-device history rows follow physical devices,
+so virtual devices do not leave empty rows. `disk.pressure`
 shows I/O PSI on a 0–100% scale. `disk.devices` shows device rates and utilization
 with each trend's peak labeled. `disk.filesystems` shows each mount point,
 filesystem type, used/total space, and a fill gauge; it does not show available
@@ -244,8 +246,9 @@ on a labelled 0–100% scale, alongside engine busy history. Memory and clocks
 panels plot each device's VRAM/GTT use, clock level, and power against its
 reported cap on labelled 0–100% scales when readings are available. A runtime-
 suspended card is not woken to sample it; its values are shown as unavailable
-rather than zero. Missing per-sample readings leave gaps in the history plots
-instead of being drawn as zero. On APUs, shared memory is labelled `shared vram`.
+rather than zero, with a gap in each history plot for the suspended interval.
+Missing per-sample readings also leave gaps instead of being drawn as zero. On
+APUs, shared memory is labelled `shared vram`.
 
 On NVIDIA and Intel, the tab keeps the legacy GPU readings because this board's
 engine counters are AMDGPU-only. The GPU masthead chip expands into the tab. When
