@@ -46,6 +46,13 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting uses the shared UI-core cell measure, and the terminal
   frontend paints the surviving rows within the same measured cell budget
 
+#### Scenario: Statusbar clusters fit across terminal widths
+
+- **WHEN** the statusbar is laid out from 10 through 200 columns
+- **THEN** the right cluster sheds optional items from lowest priority first,
+  the left and right clusters never overlap, and clipping keeps wide glyphs
+  whole without leaving padding before an ellipsis
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position

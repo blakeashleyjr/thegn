@@ -5792,6 +5792,120 @@ fn statusbar_overflow_sheds_widgets_first_and_spans_match_paint() {
     }
 }
 
+#[test]
+fn statusbar_never_overlaps() {
+    use unicode_width::UnicodeWidthStr;
+
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_left: vec!["help".into(), "keyhints".into()],
+            bottom_right: vec!["loc".into(), "disk".into(), "status".into()],
+            ..Default::default()
+        },
+        loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+        status: "workspace 界 status text with enough padding to clip ".into(),
+        keyhints: vec![("Alt-x".into(), "close pane".into())],
+        ..Default::default()
+    };
+    for cols in 10..=200 {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let items = crate::chrome::statusbar_items_fitted(&model, cols);
+        let (right, _) = crate::chrome::statusbar_right_layout(&items, None);
+        let right_width = crate::seg::seg_width(&right);
+        let left_budget = crate::chrome::statusbar_left_budget(&model, rect);
+        let (left, _) = crate::statusbar_left::left_layout(&model, left_budget);
+        let left_width = crate::seg::seg_width(&left);
+        assert!(
+            left_width + right_width + usize::from(right_width > 0) <= cols,
+            "clusters overlap at width {cols}: left={left_width}, right={right_width}"
+        );
+        for (_, span) in crate::chrome::statusbar_item_spans(&model, rect) {
+            assert!(
+                span.x + span.cols <= cols,
+                "right item span exceeds width {cols}: {span:?}"
+            );
+        }
+        for (_, span) in crate::statusbar_left::left_item_spans(&model, rect) {
+            assert!(
+                span.x + span.cols <= cols,
+                "left item span exceeds width {cols}: {span:?}"
+            );
+        }
+        let mut surface = Surface::new(cols, 1);
+        draw_statusbar(&mut surface, rect, &model);
+        let row = surface.screen_chars_to_string();
+        let row = row.lines().next().unwrap_or_default();
+        assert_eq!(
+            UnicodeWidthStr::width(row),
+            cols,
+            "painted row width at {cols}: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn statusbar_badge_golden_set() {
+    use unicode_width::UnicodeWidthStr;
+
+    let mut model = FrameModel::default();
+    model.sidebar_status.attention.insert(
+        "/wt/blocked".into(),
+        thegn_core::attention::AttentionScore {
+            tier: thegn_core::attention::AttentionTier::Blocked,
+            sub: 0,
+            reason: thegn_core::attention::AttentionReason::AgentNeedsInput,
+            since: None,
+            episode: 0,
+        },
+    );
+    let glyphs = crate::caps::active_glyphs();
+    for cols in [30usize, 80, 200] {
+        let items = crate::chrome::statusbar_items_fitted(&model, cols);
+        let badges: Vec<_> = items
+            .iter()
+            .filter_map(|(id, segs)| match id {
+                BarItemId::Badge(badge) => Some((
+                    *badge,
+                    segs.iter().map(|seg| seg.text.as_str()).collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            badges,
+            vec![
+                (
+                    BarBadge::Attention,
+                    format!(" {} 1 ", glyphs.attention)
+                ),
+                (BarBadge::Persist, format!(" {} ", glyphs.dot_hollow)),
+            ],
+            "badge frame at width {cols}"
+        );
+        let expected = format!("  {} 1   {}  ", glyphs.attention, glyphs.dot_hollow);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        draw_statusbar(&mut surface, rect, &model);
+        let row = surface.screen_chars_to_string();
+        let row = row.lines().next().unwrap_or_default();
+        assert!(
+            row.ends_with(expected.as_str()),
+            "badge frame at width {cols}: {row:?}"
+        );
+        assert_eq!(UnicodeWidthStr::width(row), cols);
+    }
+}
+
 /// Regression: with the *shipped* `top_right` (nine stats, five of which the
 /// old fit could never shed) the masthead at laptop widths ate the brand and
 /// the active app chip — ` þ theg…` with no `work`/`observe` pill at all.

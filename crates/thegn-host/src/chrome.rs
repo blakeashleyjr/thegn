@@ -3034,9 +3034,9 @@ fn statusbar_right_layout(
 }
 
 /// Cells the right cluster must leave for the left cluster's `?` chip (its
-/// leading pad + ` ? ` + the `Line::split` gutter) when the help chip is
-/// configured — so shedding never paints the badges over the one always-on
-/// pointer at the help system.
+/// leading pad + ` ? ` + following pad + the `Line::split` gutter) when the
+/// help chip is configured — so shedding never paints badges over the one
+/// always-on pointer at the help system.
 fn statusbar_left_reserve(model: &FrameModel) -> usize {
     if model
         .bars
@@ -3044,7 +3044,7 @@ fn statusbar_left_reserve(model: &FrameModel) -> usize {
         .iter()
         .any(|id| id == crate::statusbar_left::HELP_ID)
     {
-        5
+        6
     } else {
         0
     }

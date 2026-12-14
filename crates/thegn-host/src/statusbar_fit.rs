@@ -105,7 +105,20 @@ pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemI
         let cur = seg_width(&items[pos].1);
         let target = cur.saturating_sub(excess).max(STATUS_MIN_COLS.min(cur));
         if target < cur {
-            items[pos].1 = crate::seg::cut(&items[pos].1, target);
+            let mut clipped = crate::seg::cut(&items[pos].1, target);
+            // A status message often ends in a pad cell. If that cell is the
+            // last thing retained before the ellipsis, it reads as a stray
+            // space after a wide glyph. The ellipsis already marks the cut,
+            // so discard that padding cell.
+            if clipped.len() > 1 {
+                let last = clipped.len() - 2;
+                if let Some(ch) = clipped[last].text.chars().last()
+                    && ch == ' '
+                {
+                    clipped[last].text.pop();
+                }
+            }
+            items[pos].1 = clipped;
         }
     }
     // 2. Shed whole items, lowest priority first, until the cluster fits.
@@ -184,6 +197,34 @@ mod tests {
     }
 
     #[test]
+    fn statusbar_drops_lowest_priority_first() {
+        let items = vec![
+            widget("loc", "LLLL"),
+            widget("tests", "TTTT"),
+            badge(BarBadge::Media, " m "),
+            badge(BarBadge::Notifications, " n "),
+            badge(BarBadge::Attention, " ! "),
+            badge(BarBadge::Lock, " L "),
+        ];
+        let full_width = cluster_width(&items);
+        for avail in (1..full_width).rev() {
+            let kept = ids(&fit(items.clone(), avail));
+            for (shed, _) in &items {
+                if !kept.contains(shed) {
+                    let shed_priority = priority(shed);
+                    assert!(
+                        items
+                            .iter()
+                            .filter(|(id, _)| priority(id) < shed_priority)
+                            .all(|(id, _)| !kept.contains(id)),
+                        "priority {shed_priority} was shed while a lower priority survived: {kept:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn merge_queue_widget_has_an_explicit_optional_widget_priority() {
         let items = vec![
             widget("loc", "12.3k LOC"),
@@ -252,6 +293,25 @@ mod tests {
         );
         assert_ne!(rendered_text, text, "status is clipped to fit");
         assert_eq!(thegn_core::ui_text::text_cells(&rendered_text), 16);
+    }
+
+    #[test]
+    fn clipped_status_drops_padding_before_the_ellipsis() {
+        let text = "123456789012345678界 你好后续文本";
+        let fitted = fit(vec![widget("status", text)], 23);
+        let status = fitted
+            .iter()
+            .find(|(id, _)| *id == BarItemId::Widget("status".into()))
+            .expect("status survives fitting");
+        let clipped = status.1.iter().map(|seg| seg.text.as_str()).collect::<String>();
+        let marker = crate::caps::active_glyphs().ellipsis;
+        let padded_marker = format!("界 {marker}");
+        assert!(clipped.ends_with(marker), "clipped status: {clipped:?}");
+        assert!(
+            !clipped.contains(padded_marker.as_str()),
+            "padding before marker: {clipped:?}"
+        );
+        assert!(seg_width(&status.1) <= 23);
     }
 
     /// The documented shed order (docs/help/bars.md): widgets first, quiet
