@@ -1117,3 +1117,45 @@ prompt SHALL use that form with the prompt inside it.
 - **WHEN** an agent launch carries `resume` with a valid session id,
   `headless: true` and an empty or whitespace prompt
 - **THEN** the launch is refused and no interactive resume command is rendered
+
+### Requirement: SSH headless agent runs refuse a missing remote executable
+
+Before opening a headless agent session that executes on an SSH placement,
+`agent run` SHALL probe the effective launch executable through the remote
+login shell, including a selected backend or a bare harness ID. A worktree
+projected to a local mountpoint (`data = "sshfs"` or `"sync"`) executes locally
+and SHALL NOT be refused because the storage host lacks the executable. If the
+execution host is reachable and the executable is absent, the command SHALL
+refuse with a nonzero exit status; text mode SHALL show the sanitized
+diagnostic, and `--json` SHALL emit exactly one
+`agent_executable_missing` error object on stdout. An unreachable host SHALL
+NOT be reported as a missing executable.
+
+A waited JSON `agent run` SHALL emit exactly one JSON object on command
+failure, including failures while pinning the environment, opening a retry, or
+observing a session. These failures SHALL use a nonzero exit status and SHALL
+preserve a more specific refusal object when one has already been selected.
+
+#### Scenario: SSH host has no configured agent CLI
+
+- WHEN a waited JSON `agent run` targets a reachable SSH environment that
+  does not have the configured agent executable
+- THEN no agent session is opened, the command exits nonzero, and stdout
+  contains an `agent_executable_missing` error object naming the environment
+
+#### Scenario: SSH host cannot be reached during the preflight
+
+- WHEN the SSH executable probe cannot reach the configured host
+- THEN the run does not claim that the agent executable is missing
+
+#### Scenario: SSH storage host with locally projected worktree
+
+- WHEN a waited JSON run uses an SSH environment with `data = "sshfs"` or
+  `"sync"` and the executable exists on the local host but not the storage host
+- THEN the run does not probe or refuse based on the storage host executable
+
+#### Scenario: Waited JSON observer failure
+
+- WHEN a waited JSON run opens a session but cannot attach or recover its exit
+- THEN stdout contains exactly one `agent_run_failed` object and the command
+  exits nonzero
