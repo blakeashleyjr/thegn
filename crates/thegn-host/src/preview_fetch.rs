@@ -203,7 +203,8 @@ fn diagnostics(include: bool, diagnostic: Option<String>) -> (Vec<String>, Strin
 fn redact_line(line: &str) -> String {
     let mut redacted = Vec::new();
     let mut redact_next = false;
-    for token in line.split_whitespace() {
+    let mut tokens = line.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
         if redact_next {
             redacted.push(thegn_core::log_redact::REDACTED.to_string());
             redact_next = false;
@@ -235,6 +236,23 @@ fn redact_line(line: &str) -> String {
                 }
                 continue;
             }
+        }
+
+        // A detached `password : hunter2` / `token =abc` shape splits the key
+        // from its separator, so no single token carries both. Treat it like
+        // the key-only shape above: redact and drop the remainder.
+        let bare_key =
+            token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
+        if !bare_key.is_empty()
+            && thegn_core::log_redact::is_sensitive_key(bare_key)
+            && let Some(separator) = tokens
+                .peek()
+                .and_then(|next| next.chars().next())
+                .filter(|ch| matches!(ch, ':' | '='))
+        {
+            redacted.push(token.to_string());
+            redacted.push(format!("{separator}{}", thegn_core::log_redact::REDACTED));
+            break;
         }
 
         let flag_key = token.trim_start_matches('-');
@@ -454,5 +472,34 @@ mod tests {
         for secret in ["sekrit", "topsecret", "hunter2", "oauth-secret"] {
             assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
         }
+    }
+
+    #[test]
+    fn diagnostics_redact_detached_key_value_separator() {
+        let (errors, _) = diagnostics(
+            true,
+            Some(
+                "ERROR password : hunter2 extra\n\
+                 ERROR token = abc123\n\
+                 failed api_key :leaked1\n\
+                 ERROR secret =leaked2\n"
+                    .into(),
+            ),
+        );
+        assert_eq!(errors.len(), 4);
+        let rendered = errors.join("\n");
+        for secret in ["hunter2", "extra", "abc123", "leaked1", "leaked2"] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+        assert!(
+            errors
+                .iter()
+                .all(|line| line.contains(thegn_core::log_redact::REDACTED)),
+            "{rendered}"
+        );
+        assert_eq!(
+            errors[0],
+            format!("ERROR password :{}", thegn_core::log_redact::REDACTED)
+        );
     }
 }

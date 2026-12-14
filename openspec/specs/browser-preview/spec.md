@@ -114,8 +114,9 @@ and waker path, and failure SHALL preserve UI responsiveness.
 #### Scenario: Oversized response is bounded
 
 - **WHEN** a preview response exceeds the configured maximum size
-- **THEN** the fetch stops at the bound and reports a stable error without
-  blocking the event loop
+- **THEN** the fetch stops reading at the bound, returns the body cut to the
+  configured maximum with the reply's `truncated` flag set, and does not block
+  the event loop
 
 #### Scenario: Disabled preview is idle
 
