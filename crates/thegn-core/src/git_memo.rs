@@ -9,7 +9,7 @@
 //!
 //! **Fail toward today's behaviour, never toward staleness**: when a complete
 //! fingerprint cannot be computed (no `.git` entry at the path, unreadable
-//! files) [`fingerprint`] returns `None` and the caller runs the subprocess
+//! files) `fingerprint` returns `None` and the caller runs the subprocess
 //! every time, exactly as before.
 
 use std::collections::{HashMap, VecDeque};
@@ -703,7 +703,10 @@ fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscov
     let dot_git = dir.join(".git");
     let dot_git_meta = match std::fs::metadata(&dot_git) {
         Ok(metadata) => Some(metadata),
-        Err(_) => None,
+        Err(error) => {
+            tracing::trace!(path = %dot_git.display(), %error, "could not stat git marker");
+            None
+        }
     };
     let dot_git_content = dot_git_meta
         .as_ref()

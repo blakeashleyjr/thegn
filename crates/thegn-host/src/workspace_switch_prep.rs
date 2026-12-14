@@ -550,6 +550,11 @@ pub(crate) fn adopt_sidebar_entry(
     }
 }
 
+pub(crate) type SidebarWorkspace = (String, String, String, String);
+
+/// The sequence and row currently owned by a create preview.
+pub(crate) type CreatePreview = Option<(u64, SidebarWorkspace)>;
+
 /// Build the row shown while a newly-created repository is still switching.
 pub(crate) fn preview_entry(
     root: &std::path::Path,
@@ -600,11 +605,44 @@ pub(crate) fn remove_preview_entry(
     true
 }
 
+/// Clear preview ownership once hydration and the displayed list both contain
+/// the same row. The row then belongs to the registered workspace, not preview
+/// cleanup.
+pub(crate) fn clear_hydrated_preview(
+    preview: &mut CreatePreview,
+    hydrated_contains_entry: bool,
+    displayed: &[SidebarWorkspace],
+) -> bool {
+    if hydrated_contains_entry
+        && preview
+            .as_ref()
+            .is_some_and(|(_, entry)| displayed.iter().any(|row| row == entry))
+    {
+        *preview = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply stale-create cleanup to its still-owned preview row, if any.
+pub(crate) fn clear_stale_create_preview(
+    list: &mut Vec<SidebarWorkspace>,
+    preview: &mut CreatePreview,
+    seq: u64,
+) -> bool {
+    if let Some((_, entry)) = preview.take_if(|(preview_seq, _)| *preview_seq == seq) {
+        remove_preview_entry(list, &entry)
+    } else {
+        false
+    }
+}
+
 /// Clear a create preview when another request lands, removing only a row
 /// owned by a different request. A matching create keeps its landed row.
 pub(crate) fn clear_preview_for_cold_switch(
-    list: &mut Vec<(String, String, String, String)>,
-    preview: &mut Option<(u64, (String, String, String, String))>,
+    list: &mut Vec<SidebarWorkspace>,
+    preview: &mut CreatePreview,
     applied_seq: u64,
 ) -> bool {
     match preview.take() {
@@ -1220,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_preview_entry_removes_only_that_root() {
+    fn remove_preview_entry_removes_only_that_preview_identity() {
         let mut list = vec![
             ("one".into(), "One".into(), "repo".into(), "/same".into()),
             ("two".into(), "Two".into(), "repo".into(), "/other".into()),
@@ -1253,6 +1291,29 @@ mod tests {
         assert!(!remove_preview_entry(&mut list, &preview));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].1, "project");
+    }
+
+    #[test]
+    fn identical_hydrated_row_is_preserved_by_later_stale_cleanup() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut marker = Some((7, preview.clone()));
+        let mut list = vec![preview.clone()];
+        let hydrated = vec![preview.clone()];
+        let hydrated_contains_entry = hydrated.iter().any(|row| row == &preview);
+
+        assert!(clear_hydrated_preview(
+            &mut marker,
+            hydrated_contains_entry,
+            &list
+        ));
+        assert!(!clear_stale_create_preview(&mut list, &mut marker, 7));
+        assert!(marker.is_none());
+        assert_eq!(list, vec![preview]);
     }
 
     #[test]

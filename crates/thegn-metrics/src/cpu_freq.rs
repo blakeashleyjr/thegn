@@ -121,7 +121,14 @@ impl CpuFreqProbe {
             // set stays as discovered.
             let online = match std::fs::File::open(root.join("online")) {
                 Ok(file) => Some(file),
-                Err(_) => None,
+                Err(error) => {
+                    tracing::trace!(
+                        path = %root.join("online").display(),
+                        %error,
+                        "could not open online CPU list"
+                    );
+                    None
+                }
             };
             let online_raw = online.as_ref().and_then(read_online).unwrap_or_default();
             Self {
