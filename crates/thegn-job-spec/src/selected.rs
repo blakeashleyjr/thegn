@@ -139,8 +139,27 @@ impl SelectedCancel {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *guard)
         };
+        // Every hook must run even if an earlier one panics: the list was
+        // drained above, so a skipped hook would never wake its runner.
+        let mut panic = None;
         for hook in hooks {
-            hook();
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
+                if panic.is_some() {
+                    // A panic payload can itself panic when dropped. Contain
+                    // that cleanup panic so it cannot skip later hooks or
+                    // replace the first hook's panic.
+                    if let Err(cleanup_panic) = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| drop(payload)),
+                    ) {
+                        std::mem::forget(cleanup_panic);
+                    }
+                } else {
+                    panic = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
         }
     }
 
