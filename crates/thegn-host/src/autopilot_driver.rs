@@ -529,7 +529,13 @@ fn drive_claim(
     let fail = |reason: &str| mark_needs_human(db, run_id, AutopilotState::Claimed, None, reason);
 
     let branch_seed =
-        thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue.number);
+        match thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue.number) {
+            Ok(seed) => seed,
+            Err(error) => {
+                fail(&format!("no usable branch name: {error}"));
+                return;
+            }
+        };
     let taken = match thegn_core::worktree::BranchSet::load_checked(repo_root) {
         Ok(taken) => taken,
         Err(error) => {
@@ -1387,11 +1393,14 @@ fn mark_worker_failed(db: &Db, run_id: i64, dispatch_id: i64, reason: &str) {
 /// row transition.  The caller is already on a blocking worker.
 pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
     let Ok(db) = Db::open() else { return };
-    let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_root.to_string_lossy(), number) else {
-        return;
-    };
-    let policy = cfg.repo_autopilot(repo_root);
-    if policy.done_on_merge {
+    close_merged_run(cfg, &db, repo_root, number);
+}
+
+/// `on_pr_merged` against an open database. Only `PrOpened` and `Shepherding`
+/// runs are eligible for tracker sync and closure; all other states remain
+/// untouched.
+fn close_merged_run(cfg: &Config, db: &Db, repo_root: &Path, number: u64) {
+    close_merged_run_with(cfg, db, repo_root, number, |run| {
         let tracker_cfg = tracker_config_for_account(cfg, repo_root, &run.key.account);
         let router = autopilot_issue_router(
             &tracker_cfg,
@@ -1400,42 +1409,54 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
             crate::plugin_providers::issue_backends(),
         );
         if !router.is_configured() {
-            mark_needs_human(
-                &db,
-                run.id,
-                run.state,
-                run.dispatch_id,
-                &format!("no tracker route for autopilot account {}", run.key.account),
-            );
-            return;
+            return Err(format!(
+                "no tracker route for autopilot account {}",
+                run.key.account
+            ));
         }
         let patch = IssuePatch {
             status: Some(thegn_core::issue::IssueStatus::Done),
             ..Default::default()
         };
         match thegn_svc::issue::block_on_tracker(router.update_issue(&run.key.issue_id, &patch)) {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                mark_needs_human(
-                    &db,
-                    run.id,
-                    run.state,
-                    run.dispatch_id,
-                    &format!("done sync failed: {error}"),
-                );
-                return;
-            }
-            Err(error) => {
-                mark_needs_human(
-                    &db,
-                    run.id,
-                    run.state,
-                    run.dispatch_id,
-                    &format!("issue runtime build failed: {error}"),
-                );
-                return;
-            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(format!("done sync failed: {error}")),
+            Err(error) => Err(format!("issue runtime build failed: {error}")),
         }
+    });
+}
+
+fn close_merged_run_with(
+    cfg: &Config,
+    db: &Db,
+    repo_root: &Path,
+    number: u64,
+    sync_tracker: impl FnOnce(
+        &thegn_core::autopilot::AutopilotSummary,
+    ) -> std::result::Result<(), String>,
+) {
+    let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_root.to_string_lossy(), number) else {
+        return;
+    };
+    if !matches!(
+        run.state,
+        AutopilotState::PrOpened | AutopilotState::Shepherding
+    ) {
+        tracing::debug!(
+            target: "thegn::autopilot",
+            run_id = run.id,
+            number,
+            state = run.state.as_str(),
+            "merged PR belongs to an ineligible autopilot run; leaving its tracker issue alone"
+        );
+        return;
+    }
+    let policy = cfg.repo_autopilot(repo_root);
+    if policy.done_on_merge
+        && let Err(error) = sync_tracker(&run)
+    {
+        mark_needs_human(db, run.id, run.state, run.dispatch_id, &error);
+        return;
     }
     let next = match run.state {
         AutopilotState::PrOpened | AutopilotState::Shepherding => AutopilotState::Done,
@@ -1469,7 +1490,7 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at,
+        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at, close_merged_run_with,
         autopilot_rule_id, budget_warn_due, finish_pickup_row, rule_target, run_from_rule,
     };
     use super::{
@@ -1956,6 +1977,108 @@ mod tests {
             };
             assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, expected);
         }
+    }
+
+    #[test]
+    fn merged_pr_of_a_stopped_run_leaves_tracker_and_dispatch_alone() {
+        use thegn_core::autopilot::AutopilotState;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let dispatch_id = dispatch(&db);
+        set_status(&db, dispatch_id, Status::Done);
+        let key = AutopilotIssueKey::new("linear", "work", "THE-956");
+        let run_id = match db
+            .claim_autopilot(&key, "/repo/956", 1, 1, 1)
+            .expect("claim autopilot run")
+        {
+            thegn_core::store::ClaimOutcome::Claimed(run) => run.id,
+            outcome => panic!("expected autopilot run claim, got {outcome:?}"),
+        };
+        assert!(
+            db.attach_autopilot_dispatch(run_id, dispatch_id, 2)
+                .unwrap()
+        );
+        assert!(
+            db.set_autopilot_pr(run_id, 956, "abc", "https://forge.invalid/pr/956", 3)
+                .unwrap()
+        );
+        assert!(
+            db.transition_autopilot(
+                run_id,
+                AutopilotState::Claimed,
+                AutopilotState::Stopped,
+                Some("stopped by user"),
+                None,
+                4,
+            )
+            .unwrap()
+        );
+        // done_on_merge with no tracker route: before the fix this reached
+        // mark_needs_human from Stopped, flipping the finished dispatch.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.autopilot.done_on_merge = true;
+
+        super::close_merged_run(&cfg, &db, Path::new("/repo/956"), 956);
+
+        let run = db.get_autopilot_run(run_id).unwrap().unwrap();
+        assert_eq!(run.state, AutopilotState::Stopped);
+        assert_eq!(
+            db.get_dispatch(dispatch_id).unwrap().unwrap().status,
+            Status::Done,
+            "a stopped run's dispatch must not be moved to WaitingHuman by a merge"
+        );
+    }
+
+    #[test]
+    fn merged_pr_for_working_run_does_not_sync_configured_tracker() {
+        use thegn_core::autopilot::AutopilotState;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let dispatch_id = dispatch(&db);
+        let key = AutopilotIssueKey::new("linear", "work", "THE-957");
+        let run_id = match db
+            .claim_autopilot(&key, "/repo/957", 1, 1, 1)
+            .expect("claim autopilot run")
+        {
+            thegn_core::store::ClaimOutcome::Claimed(run) => run.id,
+            outcome => panic!("expected autopilot run claim, got {outcome:?}"),
+        };
+        assert!(
+            db.attach_autopilot_dispatch(run_id, dispatch_id, 2)
+                .unwrap()
+        );
+        assert!(
+            db.transition_autopilot(
+                run_id,
+                AutopilotState::Claimed,
+                AutopilotState::Working,
+                Some("worker running"),
+                None,
+                3,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.set_autopilot_pr(run_id, 957, "abc", "https://forge.invalid/pr/957", 4)
+                .unwrap()
+        );
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.autopilot.done_on_merge = true;
+        let mut tracker_updates = 0;
+
+        close_merged_run_with(&cfg, &db, Path::new("/repo/957"), 957, |_| {
+            tracker_updates += 1;
+            Ok(())
+        });
+
+        assert_eq!(
+            tracker_updates, 0,
+            "the configured tracker is not called for Working runs"
+        );
+        assert_eq!(
+            db.get_autopilot_run(run_id).unwrap().unwrap().state,
+            AutopilotState::Working
+        );
     }
 
     #[test]

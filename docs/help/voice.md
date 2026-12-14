@@ -109,6 +109,9 @@ thegn voice setup --kind http --language en --model Systran/faster-whisper-small
   --credential env:STT_TOKEN
 ```
 
+Rerunning setup for an HTTP, command or Hex provider without `--model` keeps
+the configured model, and `--endpoint` is validated whatever the `--kind`.
+
 Credentials use the existing secret broker (`env:`, `file:`, `keyring:`). HTTP
 previews send overlapping audio repeatedly and may incur repeated billing; pass
 `--final-only` during setup or set `live_preview = false`. Authentication,

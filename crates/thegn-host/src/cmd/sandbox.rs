@@ -264,7 +264,7 @@ fn prune_local(kinds: PruneKinds, yes: bool, dry_run: bool) -> Result<()> {
     }
     let done = sandbox::prune_local(kinds, true);
     print_removed("local", &done);
-    Ok(())
+    fail_on_prune_failures("local", &done)
 }
 
 fn confirm_or_bail(yes: bool) -> Result<bool> {
@@ -300,6 +300,21 @@ fn print_plan(location: &str, plan: &PruneReport) {
     }
 }
 
+/// Name every resource the runtime refused to remove and fail the command, so a
+/// partial prune never exits 0.
+fn fail_on_prune_failures(location: &str, done: &PruneReport) -> Result<()> {
+    if done.failed.is_empty() {
+        return Ok(());
+    }
+    for f in &done.failed {
+        outln!("  failed     {f}");
+    }
+    anyhow::bail!(
+        "sandbox prune ({location}): {} resource(s) could not be removed",
+        done.failed.len()
+    )
+}
+
 fn print_removed(location: &str, done: &PruneReport) {
     outln!(
         "sandbox prune ({location}): removed {} container(s), {} image(s), {} volume(s){}",
@@ -320,14 +335,24 @@ fn prune_host(cfg: &Config, name: &str, kinds: PruneKinds, yes: bool, dry_run: b
     let binding = cfg.host_binding(name).ok_or_else(|| {
         anyhow::anyhow!("no usable [host.{name}] in the global config (see `thegn config path`)")
     })?;
-    let runner = thegn_svc::host::oci_runner_for(&binding.reach)
-        .map_err(|e| anyhow::anyhow!("cannot reach host {name}: {e}"))?;
-    let Some(backend) = detect_host_backend(&runner)? else {
-        anyhow::bail!("no podman/docker runtime found on host {name}");
+    let runner = thegn_svc::host::oci_runner_for(&binding.reach).map_err(|_| {
+        crate::public_refusal(format!(
+            "cannot reach host {name}: host transport setup failed; check the host connection and retry"
+        ))
+    })?;
+    let Some(backend) = detect_host_backend(&runner).map_err(|_| {
+        crate::public_refusal(format!(
+            "host runtime probe failed for {name}: host transport failed; check the host connection and retry"
+        ))
+    })? else {
+        return Err(crate::public_refusal(format!(
+            "no podman/docker runtime found on host {name}"
+        )));
     };
 
     // Plan from ownership-filtered listings run on the host.
-    let plan = host_plan(&runner, backend, kinds)?;
+    let exec = |cmd: &str| runner.host_exec(cmd, HOST_TIMEOUT);
+    let plan = host_plan(&exec, backend, kinds)?;
     print_plan(name, &plan);
     if dry_run {
         outln!("dry run — nothing removed on {name}");
@@ -340,26 +365,35 @@ fn prune_host(cfg: &Config, name: &str, kinds: PruneKinds, yes: bool, dry_run: b
         outln!("aborted");
         return Ok(());
     }
-    let done = host_execute(&runner, backend, &plan)?;
+    let done = host_execute(&exec, backend, &plan);
     print_removed(name, &done);
-    Ok(())
+    fail_on_prune_failures(name, &done)
 }
 
 /// Which container runtime the host has, as a [`Backend`] whose `sandbox_manage`
 /// argv dialect matches. Podman preferred (the provisioning default).
 fn detect_host_backend(runner: &thegn_svc::host::OciRunner) -> Result<Option<Backend>> {
-    let (_ok, out, _err) = runner
+    let (ok, out, _err) = runner
         .host_exec(
             "command -v podman >/dev/null 2>&1 && echo podman || \
              (command -v docker >/dev/null 2>&1 && echo docker || echo none)",
             HOST_TIMEOUT,
         )
-        .map_err(|e| anyhow::anyhow!("host runtime probe failed: {e}"))?;
+        .map_err(|_| host_runtime_probe_failure())?;
+    if !ok {
+        return Err(host_runtime_probe_failure());
+    }
     Ok(match out.trim() {
         "podman" => Some(Backend::Podman),
         "docker" => Some(Backend::Docker),
         _ => None,
     })
+}
+
+fn host_runtime_probe_failure() -> anyhow::Error {
+    crate::public_refusal(
+        "host runtime probe failed: host transport or runtime lookup was unsuccessful",
+    )
 }
 
 /// The host `bin` for `backend` (no `sudo` wrap over the control channel).
@@ -371,36 +405,48 @@ fn host_bin(backend: Backend) -> &'static str {
     }
 }
 
-/// Run a management argv on the host, returning stdout (or `None` on failure).
+/// One command over the host control channel: `Ok((exit_ok, stdout, stderr))`,
+/// or `Err` when the transport itself failed (`OciRunner::host_exec`'s shape).
+type HostExecResult = std::result::Result<(bool, String, String), String>;
+
+/// Run a management argv on the host, returning stdout. Failures carry a safe
+/// diagnostic and the requested listing kind, never raw remote output.
 fn host_run(
-    runner: &thegn_svc::host::OciRunner,
+    exec: &dyn Fn(&str) -> HostExecResult,
     backend: Backend,
+    kind: &str,
     argv: &[String],
-) -> Option<String> {
+) -> Result<String> {
     let cmd = std::iter::once(host_bin(backend).to_string())
         .chain(argv.iter().map(|a| sh_quote(a)))
         .collect::<Vec<_>>()
         .join(" ");
-    runner
-        .host_exec(&cmd, HOST_TIMEOUT)
-        .ok()
-        .and_then(|(ok, out, _err)| ok.then_some(out))
+    match exec(&cmd) {
+        Ok((true, out, _err)) => Ok(out),
+        Ok((false, _out, _err)) => Err(crate::public_refusal(format!(
+            "host {kind} listing failed: command exited unsuccessfully on the host"
+        ))),
+        Err(_e) => Err(crate::public_refusal(format!(
+            "host {kind} listing failed: host transport failed; check the host connection and retry"
+        ))),
+    }
 }
 
 /// Build the host prune plan (list only) via ownership-filtered listings. Only
 /// owned resources are ever parsed (label filter for volumes, managed-repo tag
 /// for images, `thegn-` name prefix for containers), so the plan can name
-/// nothing foreign.
+/// nothing foreign. A failed listing for a requested kind is an error — an
+/// unreachable host or broken runtime must not read as "nothing to remove".
 fn host_plan(
-    runner: &thegn_svc::host::OciRunner,
+    exec: &dyn Fn(&str) -> HostExecResult,
     backend: Backend,
     kinds: PruneKinds,
 ) -> Result<PruneReport> {
     let mut rep = PruneReport::default();
     if kinds.containers
         && let Some(argv) = manage::mgmt_list_argv(backend)
-        && let Some(out) = host_run(runner, backend, &argv)
     {
+        let out = host_run(exec, backend, "containers", &argv)?;
         let rows = if backend == Backend::Docker {
             thegn_core::sandbox::parse_docker_ps(&out)
         } else {
@@ -415,8 +461,8 @@ fn host_plan(
     }
     if kinds.images
         && let Some(argv) = manage::mgmt_image_list_argv(backend)
-        && let Some(out) = host_run(runner, backend, &argv)
     {
+        let out = host_run(exec, backend, "images", &argv)?;
         for img in manage::parse_owned_images(&out) {
             rep.bytes += img.size_bytes.unwrap_or(0);
             rep.images.push(img.reference);
@@ -424,8 +470,8 @@ fn host_plan(
     }
     if kinds.volumes
         && let Some(argv) = manage::mgmt_volume_list_argv(backend)
-        && let Some(out) = host_run(runner, backend, &argv)
     {
+        let out = host_run(exec, backend, "volumes", &argv)?;
         for vol in manage::parse_owned_volumes(&out) {
             if vol.is_persistent() {
                 rep.kept_volumes.push(vol.name().to_string());
@@ -440,37 +486,46 @@ fn host_plan(
 
 /// Execute the host prune plan (rm each planned resource over the control
 /// channel). Every name came from an ownership-filtered listing, so nothing
-/// foreign can be targeted.
+/// foreign can be targeted. A resource counts as removed only when its `rm`
+/// ran and exited zero; anything else lands in `failed`. `bytes` keeps the
+/// plan's estimate only when every removal succeeded (per-resource sizes are
+/// not carried in the plan), else it is zero rather than overstated.
 fn host_execute(
-    runner: &thegn_svc::host::OciRunner,
+    exec: &dyn Fn(&str) -> HostExecResult,
     backend: Backend,
     plan: &PruneReport,
-) -> Result<PruneReport> {
+) -> PruneReport {
     let bin = host_bin(backend);
     let mut done = PruneReport {
         kept_volumes: plan.kept_volumes.clone(),
         ..Default::default()
     };
+    let removed = |cmd: String| matches!(exec(&cmd), Ok((true, _, _)));
     for c in &plan.containers {
-        let cmd = format!("{bin} rm -f {}", sh_quote(c));
-        if runner.host_exec(&cmd, HOST_TIMEOUT).is_ok() {
+        if removed(format!("{bin} rm -f {}", sh_quote(c))) {
             done.containers.push(c.clone());
+        } else {
+            done.failed.push(format!("container {c}"));
         }
     }
     for i in &plan.images {
-        let cmd = format!("{bin} image rm {}", sh_quote(i));
-        if runner.host_exec(&cmd, HOST_TIMEOUT).is_ok() {
+        if removed(format!("{bin} image rm {}", sh_quote(i))) {
             done.images.push(i.clone());
+        } else {
+            done.failed.push(format!("image {i}"));
         }
     }
     for v in &plan.volumes {
-        let cmd = format!("{bin} volume rm {}", sh_quote(v));
-        if runner.host_exec(&cmd, HOST_TIMEOUT).is_ok() {
+        if removed(format!("{bin} volume rm {}", sh_quote(v))) {
             done.volumes.push(v.clone());
+        } else {
+            done.failed.push(format!("volume {v}"));
         }
     }
-    done.bytes = plan.bytes;
-    Ok(done)
+    if done.failed.is_empty() {
+        done.bytes = plan.bytes;
+    }
+    done
 }
 
 /// Single-quote a shell argument (for the `sh -lc` host exec). Container names,
@@ -494,6 +549,95 @@ mod tests {
                 action: Action::WarmDevshell { json: true }
             })
         ));
+    }
+
+    fn podman_listing(cmd: &str) -> HostExecResult {
+        if cmd.starts_with("podman 'ps'") {
+            Ok((
+                true,
+                r#"[{"Names":["thegn-wt-gone"],"Status":"Exited (0)"}]"#.into(),
+                String::new(),
+            ))
+        } else if cmd.starts_with("podman 'images'") {
+            Ok((
+                true,
+                r#"[{"Id":"aaa","Names":["localhost/thegn/base:one"],"Size":100}]"#.into(),
+                String::new(),
+            ))
+        } else {
+            Ok((true, "[]".into(), String::new()))
+        }
+    }
+
+    #[test]
+    fn host_plan_fails_when_a_requested_listing_fails() {
+        // Non-zero listing exit identifies its kind without exposing raw host output.
+        let broken = |cmd: &str| -> HostExecResult {
+            if cmd.starts_with("podman 'images'") {
+                Ok((false, String::new(), "Error: database is locked".into()))
+            } else {
+                podman_listing(cmd)
+            }
+        };
+        let err = host_plan(&broken, Backend::Podman, PruneKinds::all()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("host images listing failed"), "{msg}");
+        assert!(!msg.contains("database is locked"), "{msg}");
+        let rendered = crate::user_error_message(&err);
+        assert!(rendered.contains("host images listing failed"), "{rendered}");
+        assert!(!rendered.contains("database is locked"), "{rendered}");
+
+        // Transport failure is an error too.
+        let unreachable = |_cmd: &str| -> HostExecResult { Err("ssh: connect refused".into()) };
+        let err = host_plan(&unreachable, Backend::Podman, PruneKinds::all()).unwrap_err();
+        assert!(format!("{err:#}").contains("host transport failed"), "{err:#}");
+        let rendered = crate::user_error_message(&err);
+        assert!(rendered.contains("host transport failed"), "{rendered}");
+    }
+
+    #[test]
+    fn runtime_probe_failure_is_rendered_safely() {
+        let error = host_runtime_probe_failure();
+        let rendered = crate::user_error_message(&error);
+        assert!(rendered.contains("runtime probe failed"), "{rendered}");
+        assert!(!rendered.contains("ssh:"), "{rendered}");
+    }
+
+    #[test]
+    fn host_plan_ignores_listings_for_unrequested_kinds() {
+        let images_broken = |cmd: &str| -> HostExecResult {
+            if cmd.starts_with("podman 'images'") {
+                Ok((false, String::new(), "boom".into()))
+            } else {
+                podman_listing(cmd)
+            }
+        };
+        let kinds = PruneKinds {
+            containers: true,
+            images: false,
+            volumes: true,
+        };
+        let plan = host_plan(&images_broken, Backend::Podman, kinds).unwrap();
+        assert_eq!(plan.containers, vec!["thegn-wt-gone"]);
+    }
+
+    #[test]
+    fn host_execute_reports_only_zero_exit_removals() {
+        let plan = host_plan(&podman_listing, Backend::Podman, PruneKinds::all()).unwrap();
+        assert_eq!(plan.images.len(), 1);
+        // The image rm exits non-zero (image in use); the container rm succeeds.
+        let exec = |cmd: &str| -> HostExecResult {
+            Ok((!cmd.contains("image rm"), String::new(), String::new()))
+        };
+        let done = host_execute(&exec, Backend::Podman, &plan);
+        assert_eq!(done.containers, vec!["thegn-wt-gone"]);
+        assert!(done.images.is_empty());
+        assert_eq!(done.failed, vec!["image localhost/thegn/base:one"]);
+        assert_eq!(
+            done.bytes, 0,
+            "a partial prune never claims the plan's bytes"
+        );
+        assert!(fail_on_prune_failures("build-host-1", &done).is_err());
     }
 
     #[test]

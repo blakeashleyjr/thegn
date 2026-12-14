@@ -1033,6 +1033,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
         batch!(lead.validate(&cfg.agents));
     }
     batch!(cfg.mcp_proxy.validate(&cfg.mcp_servers));
+    batch!(crate::mcp::config::validate_grants(&cfg.mcp_servers));
     for (name, profile) in &cfg.profiles {
         if profile.automations.is_empty() {
             continue;
@@ -1992,6 +1993,23 @@ mod tests {
                 "{key}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_server_grant_kind_typo_is_reported() {
+        let errors = validate_str(
+            "[mcp_servers.git]\ncommand = [\"npx\"]\ngrants = [{ kind = \"npm-install\", scope = \"**\" }]\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mcp_servers.git.grants[0].kind") && e.contains("npm-install")),
+            "{errors:?}"
+        );
+        let ok = validate_str(
+            "[mcp_servers.git]\ncommand = [\"npx\"]\ngrants = [{ kind = \"npm:install\", scope = \"**\" }]\n",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
     }
 
     #[test]

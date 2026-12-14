@@ -343,7 +343,7 @@ fn status_code(element: &Element<'_>) -> Result<u16, CalendarError> {
     let code = fields.next().unwrap_or("");
     if version
         .strip_prefix("HTTP/")
-        .is_none_or(|version| version.is_empty())
+        .is_none_or(str::is_empty)
         || code.len() != 3
         || !code.bytes().all(|b| b.is_ascii_digit())
     {

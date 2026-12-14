@@ -458,6 +458,52 @@ mod tests {
     }
 
     #[test]
+    fn extreme_spec_times_overcommit_saturates_after_scaling() {
+        // The unscaled product can exceed u64 even when division by 100
+        // brings the ceiling back into range.
+        let huge = HostCapacity {
+            ownership: HostOwnership::Managed,
+            spec: Some(HostSpec {
+                cpu_milli: u32::MAX,
+                mem_mb: u64::MAX,
+            }),
+            overcommit_cpu_pct: u32::MAX,
+            overcommit_mem_pct: u32::MAX,
+            reserved: ReservedTotals::default(),
+            measured: None,
+        };
+        let (cpu, mem) = huge.ceilings().unwrap();
+        assert_eq!(cpu, u64::from(u32::MAX) * u64::from(u32::MAX) / 100);
+        assert_eq!(mem, u64::MAX);
+        assert!(fits(&huge, &req(1, 1)));
+
+        let exact_i64_max = HostCapacity {
+            spec: Some(HostSpec {
+                cpu_milli: 1,
+                mem_mb: i64::MAX as u64,
+            }),
+            overcommit_cpu_pct: 100,
+            overcommit_mem_pct: 100,
+            ..huge
+        };
+        assert_eq!(exact_i64_max.ceilings(), Some((1, i64::MAX as u64)));
+
+        let half_max_at_200 = HostCapacity {
+            spec: Some(HostSpec {
+                cpu_milli: 1,
+                mem_mb: u64::MAX / 2,
+            }),
+            overcommit_cpu_pct: 100,
+            overcommit_mem_pct: 200,
+            ..exact_i64_max
+        };
+        assert_eq!(
+            half_max_at_200.ceilings(),
+            Some((1, (u64::MAX / 2) * 2))
+        );
+    }
+
+    #[test]
     fn utilization_takes_the_hotter_axis() {
         let c = cap(Some((4000, 8192)), 100, 100, (1000, 6144, 2));
         // cpu 25%, mem 75% ⇒ 750‰.

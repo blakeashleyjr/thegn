@@ -3,7 +3,6 @@
 //! Critical jobs whose database cannot be opened remain retained for retry, so their pending UI status
 //! stays until the database returns; this is intentional because those writes have not been lost.
 
-use std::path::Path;
 use thegn_core::store::{AccountStore, WorkspaceStore};
 
 /// Sends a terminal failure if a pending-result job disappears before its
@@ -664,23 +663,7 @@ fn set_account_binding(
     provider: &str,
     name: &str,
 ) -> anyhow::Result<()> {
-    let repo_root = match db.repo_root_for(worktree) {
-        Ok(root) => root.filter(|root| !root.is_empty()),
-        Err(error) => {
-            tracing::debug!(target: "thegn::db", %error, "account binding workspace lookup failed; using global scope");
-            None
-        }
-    };
-    let slug = repo_root.and_then(|root| {
-        let base = Path::new(&root).file_name()?.to_string_lossy().into_owned();
-        match db.slug_for_repo(&root, &base) {
-            Ok(slug) => Some(slug),
-            Err(error) => {
-                tracing::debug!(target: "thegn::db", %error, "account binding slug lookup failed; using global scope");
-                None
-            }
-        }
-    });
+    let slug = super::bundle_scope_slug(db, worktree)?;
     let bind = if slug.is_some() {
         thegn_core::account::Bind::Workspace
     } else {
@@ -691,42 +674,52 @@ fn set_account_binding(
 
 pub(crate) fn persist_bundle_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::bundle::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::bundle::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_bundle_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "bundle binding persist failed");
         }
     });
 }
 
+fn set_bundle_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree)?;
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::bundle::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::bundle::clear_active(db, bind, worktree, slug.as_deref()),
+    }
+}
+
 pub(crate) fn persist_identity_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::identity::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::identity::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_identity_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "identity binding persist failed");
         }
     });
+}
+
+fn set_identity_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree)?;
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::identity::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::identity::clear_active(db, bind, worktree, slug.as_deref()),
+    }
 }
 
 #[cfg(test)]
@@ -937,6 +930,75 @@ mod tests {
                 "claude"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn binding_writes_preserve_global_bindings_when_repo_slug_decode_fails() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("bindings.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.put_worktree("repo/main", "/repo", "/repo/main", "main", None, None)
+            .unwrap();
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/repo/main",
+            None,
+            "claude",
+            "global-account",
+        )
+        .unwrap();
+        thegn_core::bundle::set_active(
+            &db,
+            thegn_core::bundle::Bind::Global,
+            "/repo/main",
+            None,
+            "global-bundle",
+        )
+        .unwrap();
+        thegn_core::identity::set_active(
+            &db,
+            thegn_core::bundle::Bind::Global,
+            "/repo/main",
+            None,
+            "global-identity",
+        )
+        .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO repo_slugs(repo_path, slug) VALUES('/other', X'00ff')",
+                [],
+            )
+            .unwrap();
+
+        assert!(set_account_binding(&db, "/repo/main", "claude", "workspace-account").is_err());
+        assert!(set_bundle_binding(&db, "/repo/main", Some("workspace-bundle")).is_err());
+        assert!(set_identity_binding(&db, "/repo/main", None).is_err());
+
+        assert_eq!(
+            thegn_core::account::active_name(
+                &thegn_core::config::Config::default(),
+                &db,
+                "/repo/main",
+                None,
+                "claude"
+            ),
+            Some("global-account".to_string())
+        );
+        assert_eq!(
+            thegn_core::bundle::active_name(
+                &thegn_core::config::Config::default(),
+                &db,
+                "/repo/main",
+                None
+            ),
+            Some("global-bundle".to_string())
+        );
+        assert_eq!(
+            thegn_core::identity::active_name(&db, "/repo/main", None),
+            Some("global-identity".to_string())
         );
     }
 

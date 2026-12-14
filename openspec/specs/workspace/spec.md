@@ -177,12 +177,37 @@ implicitly recursing repo-controlled submodule URLs during the clone itself.
 Remote/provider creation SHALL provide the same accepted/pending/degraded
 outcome semantics.
 
+When a staged clone is promoted, its directory mode SHALL match a directory
+created normally in the same parent under the current umask, including setgid
+or sticky bits inherited by `mkdir` on that platform.
+
 #### Scenario: Clone succeeds while init degrades
 
 - **WHEN** the superproject clone succeeds but an approved recursive submodule
   update fails
 - **THEN** the workspace remains registered and the initialization failure is
   surfaced for recovery
+
+#### Scenario: Promoted clone preserves the parent’s normal directory mode
+
+- **WHEN** a staged clone is promoted beneath a parent with inherited directory
+  permission bits
+- **THEN** the promoted workspace has the same mode as a fresh directory made
+  in that parent under the current umask
+
+### Requirement: Worktree rename recovery journals are private in shared repositories
+
+Worktree rename recovery SHALL keep its journal in an owner-specific,
+owner-only directory opened and used through a held directory handle. Writing
+or recovering a journal MUST leave the Git common directory's permissions
+unchanged, and recovery MUST read the journal without following a symlink.
+
+#### Scenario: Rename journal is written in a group-shared Git common directory
+
+- **WHEN** a worktree rename writes its recovery journal while the Git common
+  directory is group-writable
+- **THEN** the common directory mode remains unchanged and the journal is
+  published and recovered through the private owner-only directory
 
 ### Requirement: Worktree lifecycle hooks run at defined points
 
@@ -413,6 +438,28 @@ with diagnostics excluded from machine-readable output.
 - **WHEN** a compatibility alias is used with machine-readable output
 - **THEN** the documented JSON schema/fields are unchanged and no warning is
   mixed into the JSON stream
+
+### Requirement: Worktree info reports independently measured Git facts
+
+Worktree info SHALL report dirty files, ahead of base, upstream name and ahead
+of upstream as independent facts. A failure to measure one fact MUST NOT erase
+other measured values. An upstream with no configured tracking branch SHALL be
+shown as unset, while a failed upstream read SHALL be shown as unknown; ahead of
+upstream SHALL be not measured only when no upstream is configured.
+
+#### Scenario: Base comparison fails while the worktree has a tracking branch
+
+- **WHEN** the base comparison cannot resolve its ref but Git reports a dirty
+  worktree and a configured upstream
+- **THEN** dirty state, upstream name and ahead-of-upstream count remain visible,
+  while only ahead of base is unknown
+
+#### Scenario: Worktree Git metadata cannot be read
+
+- **WHEN** the registered worktree directory has disappeared before its
+  upstream facts can be read
+- **THEN** upstream and ahead-of-upstream are unknown rather than unset and not
+  measured
 
 ### Requirement: Merged worktree pruning skips missing or broken worktrees
 

@@ -237,3 +237,27 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
     editor.join().unwrap();
     assert_eq!(writes.load(Ordering::Relaxed), 100);
 }
+
+#[test]
+fn tracked_path_under_directory_replaced_by_file_is_a_deletion() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("a")).unwrap();
+    fs::write(worktree.path().join("a/b"), b"tracked").unwrap();
+    git(worktree.path(), &["add", "a/b"]);
+    fs::remove_dir_all(worktree.path().join("a")).unwrap();
+    fs::write(worktree.path().join("a"), b"now a file").unwrap();
+
+    // `a/b` stays in the index, so its stat fails with NotADirectory.
+    let captured = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
+
+    let expected = thegn_cas::encode_directory(vec![(
+        "a".to_owned(),
+        thegn_cas::Entry::File {
+            digest: Digest::of(b"now a file"),
+            executable: false,
+        },
+    )])
+    .unwrap();
+    assert_eq!(captured.root(), &Digest::of(&expected));
+}

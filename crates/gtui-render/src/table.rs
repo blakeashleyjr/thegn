@@ -16,13 +16,19 @@ impl TableRenderer {
         width: usize,
         colors: &crate::RenderColors,
     ) -> Table<'a> {
-        let headers: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
+        let budget = crate::clip_budget(width);
+        // Header names are clipped like data cells so a huge field name cannot
+        // make layout cost proportional to its length.
+        let headers: Vec<&str> = frame
+            .fields
+            .iter()
+            .map(|f| crate::clip_chars(&f.name, budget))
+            .collect();
 
         let mut out_rows = Vec::new();
         if !frame.fields.is_empty() {
             // Find max length among all series
             let max_len = frame.fields.iter().map(|f| f.len()).max().unwrap_or(0);
-            let budget = crate::clip_budget(width);
 
             for i in 0..max_len.min(rows) {
                 let row_data: Vec<Cow<'a, str>> = frame
@@ -111,6 +117,7 @@ mod tests {
             // ragged: shorter column
             Field::new_str("s", (0..n / 2).map(|i| format!("row {i} 日本")).collect()),
             Field::new_str("long", vec!["y".repeat(9000); n]),
+            Field::new_str(&"h".repeat(9000), vec!["z".to_string(); n]),
         ]);
         for (w, h) in [(60u16, 12u16), (9, 4), (120, 30), (3, 3)] {
             let area = Rect::new(0, 0, w, h);
@@ -138,5 +145,29 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         TableRenderer::render(&frame, "T", 2, 12, &colors).render(area, &mut buffer);
         assert_eq!(buffer.cell((1, 1)).unwrap().fg, colors.header);
+    }
+
+    #[test]
+    fn huge_header_name_is_clipped_to_the_width_budget() {
+        let name = "h".repeat(1 << 20);
+        let frame = Frame::new(vec![Field::new(&name, FieldType::Float64, vec![1.0])]);
+        let t = TableRenderer::render(&frame, "T", 3, 20, &crate::RenderColors::default());
+        let colors = crate::RenderColors::default();
+        let expected = Table::new(
+            vec![Row::new(vec!["1"])],
+            vec![ratatui::layout::Constraint::Ratio(1, 1)],
+        )
+        .header(
+            Row::new(vec!["h".repeat(crate::clip_budget(20))])
+                .style(Style::default().fg(colors.header)),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(colors.border))
+                .title_style(Style::default().fg(colors.title))
+                .title("T".to_string()),
+        );
+        assert_eq!(t, expected);
     }
 }

@@ -438,27 +438,22 @@ fn validate_dashboard(
             "dashboard title or description exceeds {MAX_LABEL_BYTES} bytes"
         )));
     }
-    let mut ids = HashSet::new();
+    // Structural invariants (unique ids, non-zero sizes, no u32 edge overflow)
+    // live in core so every loader shares them.
+    dashboard
+        .validate()
+        .map_err(|error| DashboardLoadError::Invalid(error.to_string()))?;
     for panel in &dashboard.panels {
-        if !ids.insert(panel.id) {
-            return Err(DashboardLoadError::Invalid(format!(
-                "duplicate panel id {}",
-                panel.id
-            )));
-        }
         if panel.title.len() > MAX_LABEL_BYTES {
             return Err(DashboardLoadError::Invalid(format!(
                 "panel {} title exceeds {MAX_LABEL_BYTES} bytes",
                 panel.id
             )));
         }
-        let right = panel.grid_pos.x.checked_add(panel.grid_pos.w);
-        let bottom = panel.grid_pos.y.checked_add(panel.grid_pos.h);
-        if right.is_none_or(|right| right > GRID_COLS)
-            || bottom.is_none_or(|bottom| bottom > MAX_DASHBOARD_ROWS)
-            || panel.grid_pos.w == 0
-            || panel.grid_pos.h == 0
-        {
+        // `validate` above guarantees non-zero sizes and no edge overflow.
+        let right = panel.grid_pos.x.saturating_add(panel.grid_pos.w);
+        let bottom = panel.grid_pos.y.saturating_add(panel.grid_pos.h);
+        if right > GRID_COLS || bottom > MAX_DASHBOARD_ROWS {
             return Err(DashboardLoadError::Invalid(format!(
                 "panel {} has invalid grid bounds",
                 panel.id
@@ -1352,7 +1347,12 @@ mod tests {
         let control_alias = valid_toml(1, "host")
             .replace("expr = \"x\"", "expr = \"x\"\nalias = \"bad\\u0001label\"");
 
+        let zero_width = valid_toml(1, "host").replace("w = 24", "w = 0");
+        let zero_height = valid_toml(1, "host").replace("h = 8", "h = 0");
+
         for (toml, expected) in [
+            (zero_width, "invalid grid bounds"),
+            (zero_height, "invalid grid bounds"),
             (too_many_targets, "target count"),
             (oversized_expr, "expression"),
             (oversized_title, "title"),

@@ -58,6 +58,16 @@ pub trait CacheStore {
     fn put_ci_log(&self, entry: &crate::ci_log::CiLogEntry) -> Result<()>;
     /// Retain only logs belonging to the supplied newest terminal run ids.
     fn retain_ci_logs(&self, worktree: &str, run_ids: &[String]) -> Result<usize>;
+    /// Persist a provider-verified failed job name independently of evictable logs.
+    fn record_ci_run_failed_job(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        job_name: &str,
+    ) -> Result<()>;
+    /// Names of verified failed jobs previously observed for this run.
+    fn list_ci_run_failed_jobs(&self, worktree: &str, run_id: &str) -> Result<Vec<String>>;
     /// Atomically claim an autofix candidate; false means another refresh won.
     fn claim_ci_autofix(&self, candidate: &crate::ci_log::CiLogCandidate) -> Result<bool>;
 

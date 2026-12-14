@@ -10,6 +10,20 @@ use thegn_core::outln;
 use thegn_svc::control::client::ControlClient;
 use thegn_svc::control::{ForkSpec, WorktreeCreateReq};
 
+/// Refuse a relative `--cwd` before anything is sent (THE-3310). The daemon
+/// would open the child PTY relative to its *own* working directory, and the
+/// `--fork-worktree` remap could never match it against the source root, so it
+/// silently fell back to the new worktree root. Resolving it against the CLI's
+/// cwd is wrong too: the daemon may be remote.
+pub(crate) fn refuse_relative_cwd(cwd: &str) -> Result<()> {
+    if Path::new(cwd).is_absolute() {
+        return Ok(());
+    }
+    Err(crate::public_refusal(format!(
+        "session fork --cwd must be an absolute path (got `{cwd}`)"
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     client: &ControlClient,
@@ -118,8 +132,36 @@ fn remap_cwd(old_root: &Path, new_root: &Path, cwd: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::remap_cwd;
+    use super::{refuse_relative_cwd, remap_cwd};
     use std::path::Path;
+
+    #[test]
+    fn relative_cwd_is_refused_with_a_public_message() {
+        let error = refuse_relative_cwd("src").expect_err("relative --cwd must be refused");
+        let shown = crate::user_error_message(&error);
+        assert!(shown.contains("--cwd must be an absolute path"), "{shown}");
+        assert!(shown.contains("`src`"), "{shown}");
+        let absolute = std::env::current_dir().unwrap().join("old/src");
+        refuse_relative_cwd(absolute.to_str().expect("native absolute path"))
+            .expect("absolute --cwd is accepted");
+    }
+
+    #[test]
+    fn fork_worktree_conflicts_with_an_explicit_worktree() {
+        use clap::Parser as _;
+
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["thegn", "session", "fork", "s1"];
+            argv.extend_from_slice(extra);
+            crate::Cli::try_parse_from(argv)
+        };
+        let error = parse(&["--fork-worktree", "--worktree", "/x"])
+            .err()
+            .expect("--fork-worktree must refuse an explicit --worktree");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(parse(&["--fork-worktree"]).is_ok());
+        assert!(parse(&["--worktree", "/x"]).is_ok());
+    }
 
     #[test]
     fn remaps_a_cwd_inside_the_source_worktree() {

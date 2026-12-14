@@ -44,50 +44,72 @@ impl FieldInventory {
     }
 }
 
-/// The exhaustive recognized-key table. Keys parsed into the normalized model
-/// are still listed as applied even when a later phase owns their execution.
-pub fn disposition(key: &str) -> FieldDisposition {
-    match key {
-        "image"
-        | "build"
-        | "dockerComposeFile"
-        | "dockerFile"
-        | "dockerfile"
-        | "context"
-        | "service"
-        | "runServices"
-        | "features"
-        | "overrideFeatureInstallOrder"
-        | "mounts"
-        | "forwardPorts"
-        | "containerEnv"
-        | "remoteEnv"
-        | "workspaceFolder"
-        | "initializeCommand"
-        | "onCreateCommand"
-        | "updateContentCommand"
-        | "postCreateCommand"
-        | "postStartCommand"
-        | "postAttachCommand" => FieldDisposition::Applied,
-        "privileged" | "capAdd" | "securityOpt" | "runArgs" | "init" => FieldDisposition::Refused,
-        "hostRequirements"
-        | "portsAttributes"
-        | "otherPortsAttributes"
-        | "waitFor"
-        | "userEnvProbe"
-        | "shutdownAction"
-        | "updateRemoteUID"
-        | "updateRemoteUserUID"
-        | "secrets"
-        | "workspaceMount"
-        | "overrideCommand"
-        | "remoteUser"
-        | "containerUser"
-        | "dockerComposeOverrideFile"
-        | "remoteUserUID" => FieldDisposition::Reserved,
-        "customizations" => FieldDisposition::EditorOnly,
-        _ => FieldDisposition::Unknown,
-    }
+/// Declares the recognized-key table once and generates both [`disposition`]
+/// and [`RECOGNIZED_KEYS`] from it, so the list cannot drift from the match.
+macro_rules! field_table {
+    ($($disposition:ident => [$($key:literal),+ $(,)?]),+ $(,)?) => {
+        /// The exhaustive recognized-key table. Keys parsed into the normalized
+        /// model are still listed as applied even when a later phase owns their
+        /// execution.
+        pub fn disposition(key: &str) -> FieldDisposition {
+            match key {
+                $($($key)|+ => FieldDisposition::$disposition,)+
+                _ => FieldDisposition::Unknown,
+            }
+        }
+
+        /// All keys known by the parser/inventory contract, generated from the
+        /// same table as [`disposition`].
+        pub const RECOGNIZED_KEYS: &[&str] = &[$($($key),+),+];
+    };
+}
+
+field_table! {
+    Applied => [
+        "image",
+        "build",
+        "dockerComposeFile",
+        "dockerFile",
+        "dockerfile",
+        "context",
+        "service",
+        "runServices",
+        "features",
+        "overrideFeatureInstallOrder",
+        "mounts",
+        "forwardPorts",
+        "containerEnv",
+        "remoteEnv",
+        "workspaceFolder",
+        "initializeCommand",
+        "onCreateCommand",
+        "updateContentCommand",
+        "postCreateCommand",
+        "postStartCommand",
+        "postAttachCommand",
+    ],
+    Refused => ["privileged", "capAdd", "securityOpt", "runArgs", "init"],
+    Reserved => [
+        "hostRequirements",
+        "portsAttributes",
+        "otherPortsAttributes",
+        "waitFor",
+        "userEnvProbe",
+        "shutdownAction",
+        "updateRemoteUID",
+        "updateRemoteUserUID",
+        "secrets",
+        "workspaceMount",
+        "overrideCommand",
+        "remoteUser",
+        "containerUser",
+        "dockerComposeOverrideFile",
+        "remoteUserUID",
+    ],
+    // `name` (display name) and `$schema` (editor validation hint) are
+    // descriptive metadata with no execution effect: silent, like
+    // `customizations`.
+    EditorOnly => ["customizations", "name", "$schema"],
 }
 
 /// Classify source keys exactly once, preserving lexicographic order and
@@ -110,52 +132,6 @@ pub fn classify_keys<'a>(keys: impl IntoIterator<Item = &'a String>) -> FieldInv
     out
 }
 
-/// All keys known by the parser/inventory contract. The test below is the
-/// ratchet: adding a parser field without adding a disposition is impossible
-/// to miss.
-pub const RECOGNIZED_KEYS: &[&str] = &[
-    "image",
-    "dockerFile",
-    "dockerfile",
-    "context",
-    "build",
-    "dockerComposeFile",
-    "service",
-    "runServices",
-    "features",
-    "overrideFeatureInstallOrder",
-    "mounts",
-    "forwardPorts",
-    "containerEnv",
-    "remoteEnv",
-    "workspaceFolder",
-    "initializeCommand",
-    "onCreateCommand",
-    "updateContentCommand",
-    "postCreateCommand",
-    "postStartCommand",
-    "postAttachCommand",
-    "privileged",
-    "capAdd",
-    "securityOpt",
-    "runArgs",
-    "init",
-    "hostRequirements",
-    "portsAttributes",
-    "otherPortsAttributes",
-    "waitFor",
-    "userEnvProbe",
-    "shutdownAction",
-    "updateRemoteUID",
-    "updateRemoteUserUID",
-    "secrets",
-    "workspaceMount",
-    "overrideCommand",
-    "remoteUser",
-    "containerUser",
-    "customizations",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +151,33 @@ mod tests {
                 .warnings()
                 .iter()
                 .all(|warning| !warning.contains("customizations"))
+        );
+    }
+
+    #[test]
+    fn reserved_compose_override_and_uid_keys_are_recognized() {
+        for key in ["dockerComposeOverrideFile", "remoteUserUID"] {
+            assert_eq!(disposition(key), FieldDisposition::Reserved, "{key}");
+            assert!(RECOGNIZED_KEYS.contains(&key), "{key} missing from list");
+        }
+        let unique = RECOGNIZED_KEYS.iter().collect::<BTreeSet<_>>();
+        assert_eq!(unique.len(), RECOGNIZED_KEYS.len(), "duplicate key");
+    }
+
+    #[test]
+    fn name_and_schema_metadata_are_silent_and_not_unknown() {
+        let keys = ["name", "$schema", "image"]
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect::<BTreeSet<_>>();
+        let inventory = classify_keys(&keys);
+        assert!(inventory.unknown.is_empty(), "{inventory:?}");
+        assert!(inventory.reserved.is_empty(), "{inventory:?}");
+        assert!(inventory.refused.is_empty(), "{inventory:?}");
+        assert!(
+            inventory.warnings().is_empty(),
+            "{:?}",
+            inventory.warnings()
         );
     }
 }

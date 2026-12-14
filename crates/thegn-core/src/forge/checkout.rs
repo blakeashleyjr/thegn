@@ -65,10 +65,18 @@ fn checkout_scope_uncached(
     loc: &GitLoc,
     transient: &std::cell::Cell<bool>,
 ) -> Result<ForgeCheckoutScope, ForgeError> {
-    let branch = out(loc, &["rev-parse", "--abbrev-ref", "HEAD"], transient)
-        .ok_or(ForgeError::NotConfigured("checkout branch".into()))?;
-    let branch = branch.trim().to_string();
-    scope_for_branch(loc, &branch, transient)
+    // `--abbrev-ref` prints `heads/<branch>` when a tag shares the branch's
+    // name, so read the full ref and strip `refs/heads/` ourselves. A detached
+    // HEAD prints `HEAD`, which `scope_for_branch` rejects as before.
+    let full = out(
+        loc,
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+        transient,
+    )
+    .ok_or(ForgeError::NotConfigured("checkout branch".into()))?;
+    let full = full.trim();
+    let branch = full.strip_prefix("refs/heads/").unwrap_or(full);
+    scope_for_branch(loc, branch, transient)
 }
 
 /// Capture repository scope for an explicitly named branch. This is used by
@@ -352,12 +360,14 @@ mod tests {
             &["remote", "add", "extra", "https://github.com/org/extra.git"],
         );
         assert_eq!(checkout_scope(&loc).unwrap().base.path, "org/extra");
-        // A tag named like the branch makes `--abbrev-ref` print `heads/other`.
+        // THE-3378: a tag named like the branch (which makes `--abbrev-ref`
+        // print `heads/other`) must not change the branch or its config scope.
         git(dir.path(), &["tag", "other"]);
+        let tagged = checkout_scope(&loc).unwrap();
         assert_eq!(
-            checkout_scope(&loc).unwrap().branch,
-            "heads/other",
-            "ambiguity is part of the answer, so it is part of the print"
+            (tagged.branch.as_str(), tagged.base.path.as_str()),
+            ("other", "org/extra"),
+            "same-named tag keeps branch.other.remote in force"
         );
         // Detached HEAD has no checkout scope.
         git(dir.path(), &["tag", "-d", "other"]);

@@ -63,6 +63,21 @@ class AgentWorkflowTests(unittest.TestCase):
                     )
                     self.assertNotIn("Handoffs: .thegn/pipeline", out.getvalue())
 
+    def test_task_progress_counts_indented_checkboxes(self):
+        # Regression: nested `  - [ ]` subtasks were skipped, so a change with
+        # unticked subtasks counted as complete.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tasks = root / "openspec/changes/demo/tasks.md"
+            tasks.parent.mkdir(parents=True)
+            tasks.write_text(
+                "- [x] 9.1 parent\n"
+                "  - [ ] 9.2 run the gates\n"
+                "\t* [X] 9.3 star\n"
+                "\u00a0- [ ] 9.4 non-breaking-space child\n"
+            )
+            self.assertEqual((2, 1), delivery_state.task_progress(root, "demo"))
+
     def test_issue_handoff_directory_is_scoped_to_the_worktree(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

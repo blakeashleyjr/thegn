@@ -11,6 +11,7 @@ pub enum LocaleSource {
     Freeze,
     Config,
     LcAll,
+    LcMessages,
     Lang,
     Default,
     Pseudolocale,
@@ -25,9 +26,13 @@ pub struct LocaleResolution {
 }
 
 /// Resolve the startup locale without reading process state.
+///
+/// With `auto` config, the POSIX precedence for message text applies:
+/// `LC_ALL`, then `LC_MESSAGES`, then `LANG`.
 pub fn resolve_locale(
     config_language: Option<&str>,
     lc_all: Option<&str>,
+    lc_messages: Option<&str>,
     lang: Option<&str>,
     freeze: bool,
     pseudolocale_requested: bool,
@@ -51,6 +56,9 @@ pub fn resolve_locale(
     if let Some(value) = non_empty(lc_all) {
         return parse_or_default(value, LocaleSource::LcAll);
     }
+    if let Some(value) = non_empty(lc_messages) {
+        return parse_or_default(value, LocaleSource::LcMessages);
+    }
     if let Some(value) = non_empty(lang) {
         return parse_or_default(value, LocaleSource::Lang);
     }
@@ -62,11 +70,13 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 fn parse_or_default(value: &str, source: LocaleSource) -> LocaleResolution {
-    // Config is documented as BCP-47, while LC_ALL/LANG conventionally carry
+    // Config is documented as BCP-47, while LC_ALL/LC_MESSAGES/LANG carry
     // POSIX spellings such as `ja_JP.UTF-8`. The removed `sys-locale` adapter
     // performed this conversion; keep it at the pure resolver boundary.
     let parse_value = match source {
-        LocaleSource::LcAll | LocaleSource::Lang => normalize_posix_locale(value),
+        LocaleSource::LcAll | LocaleSource::LcMessages | LocaleSource::Lang => {
+            normalize_posix_locale(value)
+        }
         _ => Cow::Borrowed(value),
     };
     match parse_value.parse::<LanguageIdentifier>() {
@@ -138,7 +148,7 @@ mod tests {
     use super::*;
 
     fn resolve(config: Option<&str>, lc_all: Option<&str>, lang: Option<&str>) -> LocaleResolution {
-        resolve_locale(config, lc_all, lang, false, false)
+        resolve_locale(config, lc_all, None, lang, false, false)
     }
 
     #[test]
@@ -158,6 +168,41 @@ mod tests {
         let lang = resolve(Some("auto"), Some("  "), Some("ja-JP"));
         assert_eq!(lang.language.to_string(), "ja-JP");
         assert_eq!(lang.source, LocaleSource::Lang);
+    }
+
+    #[test]
+    fn auto_uses_lc_messages_between_lc_all_and_lang() {
+        let msgs = resolve_locale(
+            Some("auto"),
+            None,
+            Some("ja_JP.UTF-8"),
+            Some("en_US.UTF-8"),
+            false,
+            false,
+        );
+        assert_eq!(msgs.language.to_string(), "ja-JP");
+        assert_eq!(msgs.source, LocaleSource::LcMessages);
+        assert!(msgs.diagnostic.is_none());
+
+        let all = resolve_locale(
+            Some("auto"),
+            Some("de-DE"),
+            Some("ja-JP"),
+            Some("en-US"),
+            false,
+            false,
+        );
+        assert_eq!(all.source, LocaleSource::LcAll, "LC_ALL beats LC_MESSAGES");
+
+        let blank = resolve_locale(Some("auto"), None, Some(" "), Some("ja-JP"), false, false);
+        assert_eq!(
+            blank.source,
+            LocaleSource::Lang,
+            "empty LC_MESSAGES is skipped"
+        );
+
+        let config = resolve_locale(Some("fr-FR"), None, Some("ja-JP"), None, false, false);
+        assert_eq!(config.source, LocaleSource::Config);
     }
 
     #[test]
@@ -197,7 +242,14 @@ mod tests {
 
     #[test]
     fn freeze_beats_every_input_and_the_pseudolocale() {
-        let got = resolve_locale(Some("ja-JP"), Some("de-DE"), Some("fr-FR"), true, true);
+        let got = resolve_locale(
+            Some("ja-JP"),
+            Some("de-DE"),
+            Some("it-IT"),
+            Some("fr-FR"),
+            true,
+            true,
+        );
         assert_eq!(got.language.to_string(), DEFAULT_LOCALE);
         assert_eq!(got.source, LocaleSource::Freeze);
         assert!(!got.pseudolocale);
@@ -205,7 +257,7 @@ mod tests {
 
     #[test]
     fn pseudolocale_is_a_hook_not_a_selectable_language() {
-        let requested = resolve_locale(Some("ja-JP"), None, None, false, true);
+        let requested = resolve_locale(Some("ja-JP"), None, None, None, false, true);
         assert!(requested.pseudolocale);
         assert_eq!(requested.source, LocaleSource::Pseudolocale);
 

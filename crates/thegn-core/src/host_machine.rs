@@ -311,7 +311,8 @@ fn enter_image(ctx: &MachineCtx) -> Transition {
 
 /// THE pure transition function. Total over (state, event): pairs the machine
 /// doesn't expect land on `Failed { retryable: true }` (a driver bug or a
-/// stale event must never wedge a host forever).
+/// stale event must never wedge a host forever), except that a non-retryable
+/// `Failed` absorbs every event unchanged so it stays failed until a reset.
 pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transition {
     match (state, ev) {
         // ── draining ───────────────────────────────────────────────────────
@@ -558,6 +559,15 @@ pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transitio
                 .filter(|v| v.name != volume)
                 .cloned()
                 .collect();
+            // A name not in `remaining` removed nothing: re-issuing the same
+            // head would loop forever on a driver that spells it differently.
+            if rest.len() == remaining.len() {
+                return fail(
+                    HostStep::SeedVolume,
+                    format!("unexpected seeded volume {volume:?} (not pending)"),
+                    true,
+                );
+            }
             match rest.first() {
                 None => Transition {
                     next: HostState::Ready,
@@ -596,6 +606,13 @@ pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transitio
             ],
         },
         (HostState::Failed(f), HostEvent::Start) => Transition {
+            next: HostState::Failed(f.clone()),
+            effects: vec![],
+        },
+        // A non-retryable failure stays failed until an explicit user reset
+        // (see `resume`): a stale or duplicated event must not downgrade it
+        // to retryable through the totality arm below.
+        (HostState::Failed(f), _) if !f.retryable => Transition {
             next: HostState::Failed(f.clone()),
             effects: vec![],
         },
@@ -1049,6 +1066,54 @@ mod tests {
         let t = step(&fatal, &mut c, HostEvent::Start);
         assert_eq!(t.next, fatal);
         assert!(t.effects.is_empty());
+    }
+
+    #[test]
+    fn non_retryable_failure_absorbs_stale_events() {
+        // THE-3385: a stale/duplicated event must not turn a failure that
+        // `resume()` keeps until an explicit user reset into a retryable one.
+        let mut c = ctx(InstallConsent::Ask, vols());
+        let fatal = HostState::Failed(HostFailure {
+            step: HostStep::Consent,
+            error: "declined".into(),
+            retryable: false,
+        });
+        for ev in [
+            HostEvent::ConsentDenied,
+            HostEvent::Connected,
+            HostEvent::ImageAbsent,
+            HostEvent::VolumeSeeded {
+                volume: crate::host::VOLUME_CARGO.into(),
+            },
+        ] {
+            let t = step(&fatal, &mut c, ev);
+            assert_eq!(t.next, fatal);
+            assert!(t.effects.is_empty(), "no checkpoint: {:?}", t.effects);
+        }
+    }
+
+    #[test]
+    fn volume_seeded_with_unknown_name_fails_instead_of_reseeding() {
+        // THE-3385: a driver reporting a name not in `remaining` must not
+        // re-issue the same head forever.
+        let mut c = ctx(InstallConsent::Ask, vols());
+        let t = step(
+            &HostState::VolumeSeeding { remaining: vols() },
+            &mut c,
+            HostEvent::VolumeSeeded {
+                volume: "not-a-wanted-volume".into(),
+            },
+        );
+        assert!(!has_effect(&t, |e| matches!(
+            e,
+            HostEffect::SeedVolume { .. }
+        )));
+        let HostState::Failed(f) = t.next else {
+            panic!("expected Failed, got {:?}", t.next);
+        };
+        assert_eq!(f.step, HostStep::SeedVolume);
+        assert!(f.retryable);
+        assert!(f.error.contains("not-a-wanted-volume"));
     }
 
     #[test]

@@ -85,16 +85,30 @@ pub fn display_cell(s: &str) -> String {
     crate::terminal_text::display_text(s).into_owned()
 }
 
-/// Escape control and Unicode format characters in a compact JSON document
-/// produced by serde_json. The returned document parses to the same value;
-/// terminal-sensitive characters are represented with lowercase `\u` escapes
-/// so they are never sent raw to a terminal.
+/// Escape control and Unicode format characters inside the strings of a JSON
+/// document produced by serde_json (compact or pretty). The returned document
+/// parses to the same value; terminal-sensitive characters are represented
+/// with lowercase `\u` escapes so they are never sent raw to a terminal, while
+/// the layout whitespace between tokens is kept.
 pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
     let mut output = None::<String>;
     let mut copied_until = 0;
+    let mut in_string = false;
+    let mut after_backslash = false;
 
     for (byte_index, c) in json.char_indices() {
-        if crate::terminal_text::is_terminal_sensitive(c) {
+        if in_string {
+            if after_backslash {
+                after_backslash = false;
+            } else if c == '\\' {
+                after_backslash = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        }
+        if in_string && crate::terminal_text::is_terminal_sensitive(c) {
             let escaped =
                 output.get_or_insert_with(|| String::with_capacity(json.len().saturating_add(16)));
             escaped.push_str(&json[copied_until..byte_index]);
@@ -757,7 +771,7 @@ mod tests {
         assert!(
             encoded
                 .chars()
-                .all(|c| (!c.is_control() || c == '\n') && !is_format_control(c))
+                .all(|c| !(is_format_control(c) || c.is_control() && c != '\n'))
         );
     }
 

@@ -19,8 +19,15 @@ impl WorkerCaps {
     pub const SEND_MESSAGE: Self = Self(1 << 4);
     pub const BUNDLE_INPUT: Self = Self(1 << 5);
     pub const BRANCH_OUTPUT: Self = Self(1 << 6);
+    /// Replayable event log (`events(since)`).
+    pub const EVENTS: Self = Self(1 << 7);
+    pub const INTERRUPT: Self = Self(1 << 8);
+    pub const APPROVE: Self = Self(1 << 9);
+    /// Lists the provider's workers (`inventory`), for crash-window recovery.
+    pub const INVENTORY: Self = Self(1 << 10);
+    pub const ARCHIVE: Self = Self(1 << 11);
     /// Provider can enforce a worker network egress policy.
-    pub const EGRESS_CONTROL: Self = Self(1 << 7);
+    pub const EGRESS_CONTROL: Self = Self(1 << 12);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -83,6 +90,34 @@ pub enum WorkerState {
 }
 
 impl WorkerState {
+    /// Stable storage spelling; `parse` is its inverse.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "queued" => Self::Queued,
+            "starting" => Self::Starting,
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        self.legal_transitions().is_empty()
+    }
+
     /// The states this state may transition to. Terminal states have no exits.
     pub const fn legal_transitions(self) -> &'static [WorkerState] {
         use WorkerState::*;

@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use gtui_core::datasource::{DataSource, Query, QueryError};
+use gtui_core::datasource::{DataSource, Query, QueryError, TimeRange};
 use gtui_core::frame::Frame;
 
 use crate::http::read_limited;
@@ -65,10 +65,7 @@ impl DataSource for LokiSource {
             let url = format!("{base}/loki/api/v1/query_range");
             let mut frames = Vec::new();
             for q in queries {
-                // Loki wants nanosecond timestamps.
-                let start_ns = q.time_range.from.timestamp_nanos_opt().unwrap_or(0);
-                let end_ns = q.time_range.to.timestamp_nanos_opt().unwrap_or(0);
-                let (start_s, end_s) = (start_ns.to_string(), end_ns.to_string());
+                let (start_s, end_s) = nanosecond_window(&q.time_range)?;
                 let mut req = client.get(&url).query(&[
                     ("query", q.expr.as_str()),
                     ("start", start_s.as_str()),
@@ -97,6 +94,22 @@ impl DataSource for LokiSource {
     }
 }
 
+/// Loki wants nanosecond timestamps. A bound outside the `i64` nanosecond
+/// range (before 1677 or after 2262) is an error rather than a silent `0`,
+/// which would query a bogus window starting or ending at the Unix epoch.
+fn nanosecond_window(range: &TimeRange) -> Result<(String, String), QueryError> {
+    let nanos = |label: &str, at: &chrono::DateTime<chrono::Utc>| {
+        at.timestamp_nanos_opt().ok_or_else(|| {
+            QueryError::Other(format!(
+                "Loki {label} time {at} is outside the nanosecond timestamp range"
+            ))
+        })
+    };
+    let start = nanos("start", &range.from)?;
+    let end = nanos("end", &range.to)?;
+    Ok((start.to_string(), end.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +120,46 @@ mod tests {
         let s = LokiSource::new("http://localhost:3100", "tok");
         assert_eq!(s.base_url, "http://localhost:3100");
         assert_eq!(s.token, "tok");
+    }
+
+    #[test]
+    fn out_of_range_bounds_are_errors_not_epoch_zero() {
+        let now = Utc::now();
+        let far = chrono::DateTime::<Utc>::MAX_UTC;
+        for range in [
+            TimeRange { from: now, to: far },
+            TimeRange {
+                from: chrono::DateTime::<Utc>::MIN_UTC,
+                to: now,
+            },
+        ] {
+            assert!(matches!(
+                nanosecond_window(&range),
+                Err(QueryError::Other(message)) if message.contains("nanosecond")
+            ));
+        }
+        let (start, end) = nanosecond_window(&TimeRange { from: now, to: now }).unwrap();
+        assert_eq!(start, now.timestamp_nanos_opt().unwrap().to_string());
+        assert_eq!(start, end);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_end_fails_before_any_request() {
+        // Nothing serves Loki here: had a request been attempted, the error
+        // would be Network (or a timeout), not Other.
+        let source = LokiSource::new("http://127.0.0.1:9", "");
+        let error = source
+            .query(vec![Query {
+                ref_id: "A".into(),
+                expr: "{job=\"test\"}".into(),
+                time_range: TimeRange {
+                    from: Utc::now(),
+                    to: chrono::DateTime::<Utc>::MAX_UTC,
+                },
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, QueryError::Other(_)), "{error:?}");
     }
 
     #[tokio::test]

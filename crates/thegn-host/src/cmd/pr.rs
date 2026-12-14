@@ -339,7 +339,8 @@ fn create(
     match forges().for_loc(&loc).create_pr(&loc, &opts) {
         Ok(out) => {
             if !out.is_empty() {
-                outln!("{out}");
+                // The forge CLI's echo is never meant for a pipe; always make it inert.
+                outln!("{}", create_echo_text(&out));
             }
             msg::info("PR created");
         }
@@ -540,7 +541,7 @@ fn rerun(worktree: Option<String>) -> Result<()> {
 fn reviews(worktree: Option<String>) -> Result<()> {
     let loc = GitLoc::for_worktree(&target_worktree(worktree)?);
     match forges().for_loc(&loc).reviews_json(&loc) {
-        Ok(json) => outln!("{json}"),
+        Ok(json) => outln!("{}", reviews_json_text(&json, stdout_is_terminal())),
         Err(e) => msg::die(&format!("pr reviews failed: {}", e.describe())),
     }
     Ok(())
@@ -590,17 +591,54 @@ fn diff(worktree: Option<String>, json: bool) -> Result<()> {
     let loc = GitLoc::for_worktree(&target_worktree(worktree)?);
     if json {
         match forges().for_loc(&loc).pr_diff(&loc, PrRef::Current) {
-            Ok(d) => outln!("{}", serde_json::to_string_pretty(&d).unwrap_or_default()),
+            Ok(d) => {
+                let json = serde_json::to_string_pretty(&d).unwrap_or_default();
+                outln!("{}", diff_json_text(&json, stdout_is_terminal()));
+            }
             Err(e) => msg::die(&format!("pr diff failed: {}", e.describe())),
         }
     } else {
         // Raw unified diff text from the forge.
         match forges().for_loc(&loc).pr_diff_raw(&loc, PrRef::Current) {
-            Ok(raw) => outln!("{raw}"),
+            // Piped output bypasses the sanitizer so `git apply` gets the raw diff.
+            Ok(raw) => outln!("{}", raw_diff_text(&raw, stdout_is_terminal())),
             Err(e) => msg::die(&format!("pr diff failed: {}", e.describe())),
         }
     }
     Ok(())
+}
+
+fn stdout_is_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
+}
+
+/// The create command's echo is always intended for people, never a data pipe.
+fn create_echo_text(text: &str) -> std::borrow::Cow<'_, str> {
+    thegn_core::terminal_text::display_text(text)
+}
+
+/// Keep forge JSON parseable and lossless while escaping terminal-sensitive
+/// string values. Structural whitespace remains unchanged.
+fn reviews_json_text(text: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
+    if terminal {
+        thegn_core::pipeline_report::json_terminal_safe(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn diff_json_text(text: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
+    reviews_json_text(text, terminal)
+}
+
+/// Raw unified diff output bypasses the sanitizer when piped so it remains
+/// usable as patch input; terminal output is rendered as safe text.
+fn raw_diff_text(text: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
+    if terminal {
+        thegn_core::terminal_text::log_text(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 fn ready(worktree: Option<String>, undo: bool) -> Result<()> {
@@ -630,8 +668,8 @@ fn auto_merge(worktree: Option<String>, disable: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReviewedPr, merge_outcome_text, merge_reviewed_head, review_reviewed_head,
-        target_worktree_with,
+        ReviewedPr, create_echo_text, diff_json_text, merge_outcome_text, merge_reviewed_head,
+        raw_diff_text, review_reviewed_head, reviews_json_text, target_worktree_with,
     };
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -1174,5 +1212,69 @@ mod tests {
         assert!(body.contains(".put_pr_cache_if("));
         assert!(body.contains("&json, None)"));
         assert!(!body.contains(".put_pr_cache("));
+    }
+
+    #[test]
+    fn raw_diff_terminal_output_is_safe_and_piped_output_is_exact() {
+        let diff = "+title \u{1b}]52;c;cHduZWQ=\u{7}\n+\u{1b}]0;owned\u{7}\r\n\tctx\n";
+        let shown = raw_diff_text(diff, true);
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(!shown.contains('\u{7}'), "{shown:?}");
+        assert!(shown.contains("^[]52;c;"), "{shown:?}");
+        assert!(
+            shown.contains("\r\n\tctx\n"),
+            "line structure is kept: {shown:?}"
+        );
+        assert_eq!(raw_diff_text(diff, false), diff);
+    }
+
+    #[test]
+    fn reviews_and_json_diff_escape_terminal_characters_losslessly() {
+        let value = serde_json::json!({
+            "review": "a\u{9b}b\u{202e}c",
+            "nested": {"note": "line\nfeed"},
+        });
+        let json = serde_json::to_string_pretty(&value).unwrap();
+        for rendered in [reviews_json_text(&json, true), diff_json_text(&json, true)] {
+            assert!(rendered.contains("{\n"));
+            assert!(rendered.contains("\\n"));
+            assert!(rendered.contains("\\u009b"));
+            assert!(rendered.contains("\\u202e"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&rendered).unwrap(),
+                value
+            );
+        }
+        assert_eq!(reviews_json_text(&json, false), json);
+        assert_eq!(diff_json_text(&json, false), json);
+    }
+
+    #[test]
+    fn create_echo_is_safe_even_when_stdout_is_piped() {
+        let echo = "created \u{1b}]52;c;clipboard\u{7} \u{202e}PR";
+        let shown = create_echo_text(echo);
+        assert!(!shown
+            .chars()
+            .any(thegn_core::terminal_text::is_terminal_sensitive));
+        assert!(!shown.contains('\u{1b}'));
+        assert!(!shown.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn forge_output_commands_use_their_boundary_helpers() {
+        let source = include_str!("pr.rs");
+        let create_start = source.find("fn create(").unwrap();
+        let create_end = create_start + source[create_start..].find("fn open(").unwrap();
+        assert!(source[create_start..create_end].contains("create_echo_text(&out)"));
+
+        let reviews_start = source.find("fn reviews(").unwrap();
+        let reviews_end = reviews_start + source[reviews_start..].find("fn comment(").unwrap();
+        assert!(source[reviews_start..reviews_end].contains("reviews_json_text(&json"));
+
+        let diff_start = source.find("fn diff(").unwrap();
+        let diff_end = diff_start + source[diff_start..].find("fn stdout_is_terminal(").unwrap();
+        let diff_body = &source[diff_start..diff_end];
+        assert!(diff_body.contains("diff_json_text(&json"));
+        assert!(diff_body.contains("raw_diff_text(&raw"));
     }
 }

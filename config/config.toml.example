@@ -122,8 +122,8 @@ migration_executable = ""
 [ui]
 # TUI language: a BCP-47 code (e.g. "en-US", "ja-JP") or "auto". Selection
 # happens once at startup (restart to apply changes). Precedence is an explicit
-# value here, then non-empty LC_ALL, then non-empty LANG, then en-US. This does
-# not localize CLI or machine-readable output.
+# value here, then non-empty LC_ALL, then non-empty LC_MESSAGES, then non-empty
+# LANG, then en-US. This does not localize CLI or machine-readable output.
 language = "auto"
 # Ask before removing a project (Alt+Shift+X, or the sidebar "Remove
 # project" action — both share one modal). The modal pre-selects the safe
@@ -1467,8 +1467,9 @@ command = "aider --model sonnet"
 # [mcp_servers.git]
 # command = ["npx", "-y", "@modelcontextprotocol/server-git"]  # launch argv
 # args    = ["--repo", "."]                                     # extra args
-# source  = { type = "npm", package = "@modelcontextprotocol/server-git", version = "0.5.0" }
+# source  = { type = "npm", package = "@modelcontextprotocol/server-git", version = "0.5.0", bin = "mcp-server-git" }
 #                                 # optional: acquire the binary (type = npm | cargo)
+#                                 # bin selects the installed executable; defaults to "git"
 # Capability grants gate acquisition (Zed-style, least-privilege): an install is
 # refused unless a matching grant covers it. Kinds: process:exec, download_file,
 # npm:install, cargo:install. `scope` is a glob (`*` within a path segment, `**`
@@ -2111,8 +2112,10 @@ command = "git diff"
 #                              #   running slots and held .cargo-lock profiles
 #                              #   are skipped. 0 = immediately beyond those two.
 # reclaim_on_low_disk = true   # under real disk pressure evict least-recently-touched
-#                              #   target/ dirs until free space is back above
-#                              #   [stats] disk_free_warn. Engages only at/below
+#                              #   target/ dirs until the planned free-space
+#                              #   target of [stats] disk_free_warn plus 5 percentage
+#                              #   is reached, bounded by eligible candidates.
+#                              #   Engages only at/below
 #                              #   [stats] disk_free_critical, so it is silent on a roomy
 #                              #   disk. Unlike idle_clean_days it does NOT exempt
 #                              #   uncommitted work, but it still skips the active worktree,
@@ -3512,16 +3515,17 @@ on_floor_miss = "fail"
 # heal_backoff_secs = [15, 30, 60, 300]  # failed-host re-probe cadence (last repeats)
 
 # ── Offline detection ─────────────────────────────────────────────────────────
-# thegn auto-detects when the network is unreachable and pauses remote features
-# (GitHub PR/CI/issue refreshes, network-acquired MCP servers) rather than
-# hammering unreachable endpoints. Local git/DB caches are served stale. It
-# restores automatically the moment a network call succeeds.
+# thegn auto-detects when the network is unreachable and pauses remote feature
+# refreshes (GitHub PR/CI/issue refreshes) rather than hammering unreachable
+# endpoints. MCP processes may still need network access. Local git/DB caches
+# are served stale. It restores automatically when a network call succeeds.
 [network]
 # mode:
 #   auto    — passive detection (default): flip offline after repeated failures,
 #             restore on the next success.
 #   online  — never auto-disable (opt out of detection).
-#   offline — force airplane mode: skip all remote refreshes + network MCPs.
+#   offline — force offline detection: skip remote refreshes; MCPs may still
+#             attempt network access.
 # mode = "auto"
 # offline_after_failures = 3   # consecutive failures before concluding offline
 # recovery_probe_secs = 30     # while offline, re-probe at most this often

@@ -791,7 +791,17 @@ pub fn auto_resume_id(cfg: &Config, agent: &str, latest_session: Option<&str>) -
         .agents
         .iter()
         .chain(cfg.tools.iter())
-        .find(|a| a.name == agent)?;
+        .find(|a| a.name == agent)
+        .or_else(|| {
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            cfg.agents
+                .iter()
+                .chain(cfg.tools.iter())
+                .find(|a| a.name == trimmed)
+        })?;
     if !entry.resume {
         return None;
     }
@@ -840,11 +850,13 @@ impl EffectiveAgent {
     /// model flag and the command-scoped permission grant. Substitute with
     /// [`substitute_command`].
     pub fn headless_template(&self) -> Result<String, String> {
-        let cmd = with_model(
-            &headless_command(&self.harness, &self.command),
-            &self.harness,
-            self.model.as_deref(),
-        )?;
+        // The model flag is literal text in a template (a model may contain
+        // braces): render it alone and escape it, unlike the harness command
+        // that carries the real `{prompt}` placeholder.
+        let model = with_model("", &self.harness, self.model.as_deref())?
+            .replace('{', "{{")
+            .replace('}', "}}");
+        let cmd = format!("{}{model}", headless_command(&self.harness, &self.command));
         // The grant is literal text in a template: escape its braces (a JSON
         // object) so substitution renders it verbatim instead of reading a
         // placeholder out of it.
@@ -1180,12 +1192,11 @@ pub fn validate_agent_models(cfg: &Config) -> Vec<String> {
 /// The provider id for an entry: its explicit `provider` field, else the
 /// command's program basename (`/usr/bin/aider --foo` → `aider`).
 pub fn provider_id(entry: &crate::config::NamedCommand) -> String {
-    if let Some(p) = entry
-        .harness
-        .as_deref()
-        .or(entry.provider.as_deref())
+    if let Some(p) = [entry.harness.as_deref(), entry.provider.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .find(|p| !p.is_empty())
     {
         return p.to_string();
     }
@@ -1299,6 +1310,14 @@ mod tests {
             drawer_scope: None,
             drawer_cwd: None,
         }
+    }
+
+    #[test]
+    fn provider_id_skips_blank_harness_and_uses_provider() {
+        let mut e = entry("x", "/opt/wrap");
+        e.harness = Some("  ".into());
+        e.provider = Some("pi".into());
+        assert_eq!(provider_id(&e), "pi");
     }
 
     #[test]
@@ -2427,6 +2446,48 @@ mod tests {
         assert_eq!(auto_resume_id(&cfg, "aider", Some("sess-abc")), None);
         // An unknown agent name is not resumable.
         assert_eq!(auto_resume_id(&cfg, "nope", Some("sess-abc")), None);
+    }
+
+    #[test]
+    fn auto_resume_trims_the_agent_name_like_resolve_agent() {
+        let cfg = cfg_with_resume("claude", "claude", true);
+        assert_eq!(
+            auto_resume_id(&cfg, "  claude\n", Some("sess-abc")).as_deref(),
+            Some("sess-abc")
+        );
+    }
+
+    #[test]
+    fn auto_resume_prefers_an_exact_padded_agent_name() {
+        let mut cfg = cfg_with_resume("claude", "claude", false);
+        let mut padded = cfg.agents[0].clone();
+        padded.name = "claude ".to_string();
+        padded.resume = true;
+        cfg.agents.push(padded);
+
+        assert_eq!(
+            auto_resume_id(&cfg, "claude ", Some("sess-abc")).as_deref(),
+            Some("sess-abc")
+        );
+    }
+
+    #[test]
+    fn headless_template_escapes_braces_in_the_model() {
+        let eff = EffectiveAgent {
+            name: "claude".into(),
+            command: "claude".into(),
+            harness: "claude".into(),
+            model: Some("weird{x}model".into()),
+            ..EffectiveAgent::default()
+        };
+        let rendered =
+            substitute_command(&eff.headless_template().unwrap(), "do it", &TaskVars::new())
+                .unwrap();
+        assert!(
+            rendered.contains("--model 'weird{x}model'"),
+            "model braces must render verbatim: {rendered}"
+        );
+        assert!(rendered.contains("'do it'"), "{rendered}");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! ledger state, and current time; the result contains either an auditable skip
 //! or a rendered catalog action plus the exact ledger transition to persist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -557,7 +557,9 @@ pub struct RuleState {
     pub last_fired_at: Option<i64>,
     pub recent_fires: Vec<i64>,
     pub action_fires: BTreeMap<String, Vec<i64>>,
-    pub once_keys: BTreeSet<EventKey>,
+    /// Keys already fired by a `once_per_key` rule, oldest first. Bounded at
+    /// 2048; the oldest key is evicted.
+    pub once_keys: Vec<EventKey>,
 }
 
 pub type EvaluationState = BTreeMap<String, RuleState>;
@@ -615,6 +617,15 @@ pub enum EvaluationDecision {
     },
 }
 
+/// Whether `rule` is a candidate for `event` at all: its target (when the
+/// event names one), event kind and predicate all match. Rules that fail this
+/// produce no decision in [`evaluate`].
+pub fn rule_matches_event(rule: &AutomationRule, event: &AutomationEvent) -> bool {
+    event.target_rule.as_ref().is_none_or(|id| id == &rule.id)
+        && rule.event == event.kind
+        && rule.predicate.matches(event)
+}
+
 /// Evaluate matching rules in config order using only injected state and time.
 /// Non-matching rules produce no decision; every policy drop after a match is
 /// explicit so the caller can audit it without re-running policy.
@@ -629,11 +640,7 @@ pub fn evaluate(
     // capability in one event, and mirrors the transactional runtime admission.
     let mut scratch = state.clone();
     let mut decisions = Vec::new();
-    for rule in rules.iter().filter(|rule| {
-        event.target_rule.as_ref().is_none_or(|id| id == &rule.id)
-            && rule.event == event.kind
-            && rule.predicate.matches(event)
-    }) {
+    for rule in rules.iter().filter(|rule| rule_matches_event(rule, event)) {
         let decision = evaluate_one(rule, event, &scratch, now_secs);
         if let EvaluationDecision::Planned(action) = &decision {
             scratch.insert(
@@ -671,8 +678,11 @@ fn evaluate_one(
     if rule.once_per_key && current.once_keys.contains(&event.key) {
         return skip(SkipReason::OncePerKey);
     }
+    // A last fire in the future means the wall clock stepped back; treat it
+    // as not debounced rather than holding the rule until the clock catches up.
     if current.last_fired_at.is_some_and(|last| {
-        now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
+        last <= now_secs
+            && now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
     }) {
         return skip(SkipReason::Debounced);
     }
@@ -723,13 +733,10 @@ fn evaluate_one(
         .or_default()
         .push(now_secs);
     if rule.once_per_key {
-        next.once_keys.insert(event.key.clone());
-        while next.once_keys.len() > MAX_ONCE_KEYS {
-            let Some(oldest) = next.once_keys.first().cloned() else {
-                break;
-            };
-            next.once_keys.remove(&oldest);
-        }
+        // The earlier once-per-key check guarantees this key is absent.
+        next.once_keys.push(event.key.clone());
+        let excess = next.once_keys.len().saturating_sub(MAX_ONCE_KEYS);
+        next.once_keys.drain(..excess);
     }
 
     EvaluationDecision::Planned(PlannedAction {
@@ -938,13 +945,61 @@ mod tests {
     }
 
     #[test]
+    fn debounce_ignores_last_fire_in_the_future_after_clock_step_back() {
+        let mut r = rule("a");
+        r.debounce_secs = 60;
+        let state = BTreeMap::from([(
+            "a".into(),
+            RuleState {
+                last_fired_at: Some(5_000),
+                ..RuleState::default()
+            },
+        )]);
+        // Wall clock stepped back past the last fire: must not stay debounced
+        // until the clock catches up.
+        let decisions = evaluate(&[r], &event(), &state, 1_000);
+        assert_eq!(
+            planned(&decisions).transition.state.last_fired_at,
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn once_keys_evict_oldest_not_smallest() {
+        let mut r = rule("a");
+        r.once_per_key = true;
+        let full: Vec<EventKey> = (0..MAX_ONCE_KEYS)
+            .map(|n| EventKey(format!("z-{n:05}")))
+            .collect();
+        let state = BTreeMap::from([(
+            "a".into(),
+            RuleState {
+                once_keys: full.into_iter().collect(),
+                ..RuleState::default()
+            },
+        )]);
+        let mut low = event();
+        low.key = EventKey("a-new".into());
+        let decisions = evaluate(&[r.clone()], &low, &state, 2_000);
+        let next = planned(&decisions).transition.state.clone();
+        assert_eq!(next.once_keys.len(), MAX_ONCE_KEYS);
+        assert!(next.once_keys.contains(&low.key), "newest key evicted");
+        assert!(!next.once_keys.contains(&EventKey("z-00000".into())));
+        let state = BTreeMap::from([("a".into(), next)]);
+        assert_eq!(
+            reason(&evaluate(&[r], &low, &state, 2_001)),
+            &SkipReason::OncePerKey
+        );
+    }
+
+    #[test]
     fn once_per_key_is_stable() {
         let mut r = rule("a");
         r.once_per_key = true;
         let state = BTreeMap::from([(
             "a".into(),
             RuleState {
-                once_keys: BTreeSet::from([event().key]),
+                once_keys: vec![event().key],
                 ..RuleState::default()
             },
         )]);
@@ -1121,7 +1176,7 @@ mod tests {
 
     #[test]
     fn every_kind_round_trips_and_all_covers_every_name() {
-        let names: BTreeSet<&str> = AutomationEventKind::ALL
+        let names: std::collections::BTreeSet<&str> = AutomationEventKind::ALL
             .into_iter()
             .map(AutomationEventKind::as_str)
             .collect();

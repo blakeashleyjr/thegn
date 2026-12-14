@@ -23,23 +23,33 @@ impl AccountStore for Db {
         Ok(r)
     }
 
-    /// Every managed account for a provider, as `(name, dir, managed)`.
+    /// Every readable account for a provider, as `(name, dir, managed)`. A
+    /// row that fails to decode is logged and skipped; other rows remain
+    /// available for ownership checks.
     fn list_accounts(&self, provider: &str) -> Result<Vec<(String, String, bool)>> {
         let mut stmt = self.conn().prepare(
             "SELECT name, dir, managed FROM accounts WHERE provider=?1 \
              ORDER BY last_used DESC, name",
         )?;
-        let rows = stmt
-            .query_map(params![provider], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map(params![provider], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        let mut accounts = Vec::new();
+        for row in rows {
+            match row {
+                Ok(account) => accounts.push(account),
+                Err(error) => tracing::warn!(
+                    provider = provider,
+                    error = %error,
+                    "stored account row is unreadable; skipping it"
+                ),
+            }
+        }
+        Ok(accounts)
     }
 
     /// Register (or update) an account's credential-home dir.

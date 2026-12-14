@@ -48,7 +48,29 @@ fn stage_local_archive(
     digest: &Digest,
 ) -> Result<(PathBuf, Digest, u64), String> {
     let dir = local_cache_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("archive cache: {e}"))?;
+    stage_local_archive_with(
+        &dir,
+        image,
+        digest,
+        &mut super::local_containers_storage_prefix,
+        &mut |cmd| {
+            exec_argv(
+                &["sh".into(), "-lc".into(), cmd.to_string()],
+                Duration::from_secs(1800),
+            )
+            .is_ok_and(|out| out.ok)
+        },
+    )
+}
+
+fn stage_local_archive_with(
+    dir: &Path,
+    image: &ImageRef,
+    digest: &Digest,
+    local_storage: &mut dyn FnMut() -> Option<String>,
+    exec: &mut dyn FnMut(&str) -> bool,
+) -> Result<(PathBuf, Digest, u64), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("archive cache: {e}"))?;
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
@@ -63,6 +85,7 @@ fn stage_local_archive(
     let name_tag = image.name_tag();
     let tmp = dir.join(format!("{hex}.tar.tmp"));
     let _ = std::fs::remove_file(&tmp); // best-effort: stale partial cleanup
+    let local_storage = local_storage();
     // LOCAL container storage FIRST, by name:tag — a `just image-build`-loaded
     // image has no RepoDigest, so a `name@digest` pull would miss; staging the
     // local image directly is the fully-local, registry-free path. `podman save`
@@ -70,39 +93,45 @@ fn stage_local_archive(
     // `local_containers_storage_prefix`); docker-daemon covers a docker host.
     // Then the registry: skopeo streams straight to an archive; podman via store.
     let mut attempts: Vec<String> = Vec::new();
+    let quote = thegn_core::util::sh_quote;
     attempts.push(format!(
-        "podman image exists {name_tag} && podman save --format oci-archive -o {} {name_tag}",
-        tmp.display()
+        "podman image exists {} && podman save --format oci-archive -o {} {}",
+        quote(&name_tag),
+        quote(&tmp.to_string_lossy()),
+        quote(&name_tag)
     ));
-    if let Some(cs) = super::local_containers_storage_prefix() {
+    if let Some(cs) = local_storage.as_deref() {
         attempts.push(format!(
-            "skopeo copy {cs}{name_tag} oci-archive:{}",
-            tmp.display()
+            "skopeo copy {} {}",
+            quote(&format!("{cs}{name_tag}")),
+            quote(&format!("oci-archive:{}", tmp.display()))
         ));
     }
     attempts.push(format!(
-        "skopeo copy docker-daemon:{name_tag} oci-archive:{}",
-        tmp.display()
+        "skopeo copy {} {}",
+        quote(&format!("docker-daemon:{name_tag}")),
+        quote(&format!("oci-archive:{}", tmp.display()))
     ));
     attempts.push(format!(
-        "skopeo copy docker://{target} oci-archive:{}",
-        tmp.display()
+        "skopeo copy {} {}",
+        quote(&format!("docker://{target}")),
+        quote(&format!("oci-archive:{}", tmp.display()))
     ));
     attempts.push(format!(
-        "podman image exists {target} || podman pull -q {target}; \
-         podman save --format oci-archive -o {} {target}",
-        tmp.display()
+        "podman image exists {} || podman pull -q {}; \
+         podman save --format oci-archive -o {} {}",
+        quote(&target),
+        quote(&target),
+        quote(&tmp.to_string_lossy()),
+        quote(&target)
     ));
     let mut staged = false;
     for cmd in attempts {
-        match exec_argv(&["sh".into(), "-lc".into(), cmd], Duration::from_secs(1800)) {
-            Ok(o) if o.ok && tmp.is_file() => {
-                staged = true;
-                break;
-            }
-            _ => {
-                let _ = std::fs::remove_file(&tmp); // best-effort: cleanup on the error path; primary error returned above
-            }
+        if exec(&cmd) && tmp.is_file() {
+            staged = true;
+            break;
+        } else {
+            let _ = std::fs::remove_file(&tmp); // best-effort: cleanup on the error path; primary error returned above
         }
     }
     if !staged {
@@ -453,6 +482,7 @@ pub fn stream_archive_over_ssh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn local_cache_dir_is_thegn_scoped() {
@@ -472,6 +502,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d); // best-effort: test tmp cleanup
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn run_staging_command(cmd: &str, functions: &str) -> bool {
+        if !cfg!(unix) {
+            return false;
+        }
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{functions}\n{cmd}"))
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn stage_local_archive_preserves_podman_argv_for_quoted_cache_path() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("archive cache 'quoted");
+        let log = temp.path().join("podman argv.log");
+        let log_literal = thegn_core::util::sh_quote(&log.to_string_lossy());
+        let functions = format!(
+            "podman() {{\n  printf '%s\\n' \"$@\" >> {log_literal}\n  \
+             if [ \"$1\" = image ]; then return 0; fi\n  \
+             if [ \"$1\" = save ]; then\n    \
+               shift; while [ \"$1\" != -o ]; do shift; done; shift\n    \
+               printf archive > \"$1\"; return 0\n  \
+             fi\n  return 1\n}}"
+        );
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+
+        let staged = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
+            run_staging_command(cmd, &functions)
+        })
+        .unwrap();
+
+        let args: Vec<String> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let expected_save = [
+            "save".to_string(),
+            "--format".to_string(),
+            "oci-archive".to_string(),
+            "-o".to_string(),
+            staged
+                .0
+                .with_extension("tar.tmp")
+                .to_string_lossy()
+                .to_string(),
+            "registry.example/team/image:tag".to_string(),
+        ];
+        assert!(
+            args.windows(expected_save.len())
+                .any(|window| window == expected_save.as_slice()),
+            "podman save arguments were split or changed: {args:?}"
+        );
+        assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn stage_local_archive_preserves_composed_skopeo_argv_operands() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("archive cache 'quoted");
+        let log = temp.path().join("skopeo argv.log");
+        let log_literal = thegn_core::util::sh_quote(&log.to_string_lossy());
+        let functions = format!(
+            "podman() {{ return 1; }}\nskopeo() {{\n  \
+             printf '%s\\n' \"$@\" >> {log_literal}\n  \
+             for arg do last=$arg; done\n  \
+             out=${{last#oci-archive:}}\n  \
+             printf archive > \"$out\"\n}}"
+        );
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        .unwrap();
+        let source = "containers-storage:[overlay@/graph's root+run root]";
+
+        let staged = stage_local_archive_with(
+            &cache,
+            &image,
+            &digest,
+            &mut || Some(source.to_string()),
+            &mut |cmd| run_staging_command(cmd, &functions),
+        )
+        .unwrap();
+
+        let args: Vec<String> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(args[0], "copy");
+        assert_eq!(args[1], format!("{source}registry.example/team/image:tag"));
+        assert_eq!(
+            args[2],
+            format!(
+                "oci-archive:{}",
+                staged.0.with_extension("tar.tmp").display()
+            )
+        );
+        assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn stage_local_archive_parses_digest_for_backslash_cache_path() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("archive\\cache");
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let functions = "podman() {\n  if [ \"$1\" = image ]; then return 0; fi\n  \
+            if [ \"$1\" = save ]; then\n    \
+              shift; while [ \"$1\" != -o ]; do shift; done; shift\n    \
+              printf archive > \"$1\"; return 0\n  \
+            fi\n  return 1\n}";
+
+        let staged = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
+            run_staging_command(cmd, functions)
+        })
+        .unwrap();
+
+        assert!(staged.0.is_file());
+        let recorded = std::fs::read_to_string(cache.join(format!(
+            "{}.tar.sha256",
+            &digest.as_str()["sha256:".len()..]
+        )))
+        .unwrap();
+        assert!(Digest::parse(recorded.trim()).is_ok());
     }
 
     #[test]

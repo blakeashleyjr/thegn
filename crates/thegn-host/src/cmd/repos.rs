@@ -25,7 +25,8 @@ pub enum Action {
     },
     /// List recently opened repos, most-recent first.
     Recent {
-        count: Option<i64>,
+        /// How many repos to list (default 20).
+        count: Option<u32>,
         /// Emit one JSON array of paths instead of plain lines.
         #[arg(long)]
         json: bool,
@@ -122,9 +123,9 @@ pub fn repos(cfg: &Config, json: bool) -> Result<()> {
 }
 
 /// Recently opened repos, most-recent first.
-pub fn recent(count: Option<i64>, json: bool) -> Result<()> {
+pub fn recent(count: Option<u32>, json: bool) -> Result<()> {
     let db = Db::open()?;
-    let paths = db.recent_repos(count.unwrap_or(20))?;
+    let paths = db.recent_repos(i64::from(count.unwrap_or(20)))?;
     if json {
         return super::emit_json(&paths);
     }
@@ -382,6 +383,26 @@ mod tests {
     use thegn_core::db_clone_provenance::{CloneProvenanceState, NewCloneProvenance};
     use thegn_core::hooks::{HookContext, HookEvent, HookExecutionMode};
     use thegn_core::store::RepoTrustStore;
+
+    #[test]
+    fn repo_recent_rejects_a_negative_count() {
+        // A negative count used to reach `LIMIT ?1`, which SQLite reads as
+        // "unlimited" (THE-3308).
+        use clap::Parser as _;
+        for argv in [
+            &["thegn", "repo", "recent", "--", "-1"][..],
+            &["thegn", "recent", "--", "-1"][..],
+        ] {
+            assert!(crate::Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+        let cli = crate::Cli::try_parse_from(["thegn", "repo", "recent", "3"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Repo {
+                action: Action::Recent { count: Some(3), .. }
+            })
+        ));
+    }
 
     #[test]
     fn repo_trust_lists_approves_and_executes_pending_hook() {

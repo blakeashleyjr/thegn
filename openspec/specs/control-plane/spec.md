@@ -12,6 +12,25 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: HTTP session IDs stay within one URL path segment
+
+The typed HTTP control client SHALL percent-encode a session ID as one path
+segment for session-scoped requests. It SHALL refuse an empty ID and the exact
+dot-segment IDs `.` and `..` locally, because HTTP stacks may normalize those
+segments even when percent-encoded.
+
+#### Scenario: A session ID contains path or query delimiters
+
+- **WHEN** a session-scoped HTTP request uses an ID containing `/`, `?`, `#`,
+  or `%`
+- **THEN** the client sends that ID as one encoded path segment and preserves
+  the verb's intended endpoint
+
+#### Scenario: A session ID is empty or an exact dot segment
+
+- **WHEN** a session-scoped HTTP request uses an empty ID, `.` or `..`
+- **THEN** the client refuses locally without sending a request
+
 ### Requirement: Client-side surface placement is explicit and pure
 
 The client configuration SHALL declare an optional `host_label` string,
@@ -779,11 +798,22 @@ operations are plain tracker, git, and roster reads/writes).
 - **THEN** both return machine-readable rows from the tracker router and the
   durable roster, without spawning anything
 
+Issue branch hints MUST pass local branch-creation name validation. Invalid
+hints, including `HEAD`, MUST fall back to the slugified issue number. If that
+fallback is also unusable, the operation MUST refuse before creating a branch.
+
 #### Scenario: Creating a worktree from an issue
 
 - **WHEN** a caller with git scope creates a worktree naming an issue id
 - **THEN** the branch derives from the tracker's branch hint (with the naming
   fallback), the worktree is registered, and the issue is linked to it
+
+#### Scenario: An unusable issue branch hint
+
+- **WHEN** a tracker returns a branch hint that cannot be created as a local
+  branch, including the reserved name `HEAD`
+- **THEN** the slugified issue number is used when it is a valid branch name,
+  and the operation is refused when no usable seed exists
 
 #### Scenario: A write without write scope is refused
 
@@ -997,11 +1027,15 @@ intent — a running compositor grafts it as a split beside the source pane, or
 a new tab on request; with no compositor attached the fork simply exists in
 the daemon. A worktree fork SHALL first create a new worktree branched from
 the source session's worktree via the existing worktree-creation path, then
-fork the session with cwd and worktree remapped into it (relative cwd
-preserved); a worktree-creation failure MUST leave the source session and
+fork the session with an absolute cwd inside the source worktree remapped
+into it; a worktree-creation failure MUST leave the source session and
 layout untouched, and a fork failure after worktree creation MUST report the
 surviving worktree rather than deleting it. With the daemon disabled, fork
-MUST degrade with a clear message that it requires the daemon.
+MUST degrade with a clear message that it requires the daemon. The CLI MUST
+refuse a relative `--cwd` before contacting the daemon (the daemon, possibly
+remote, would resolve it against its own working directory), and MUST refuse
+`--fork-worktree` combined with an explicit `--worktree` rather than silently
+dropping one.
 
 #### Scenario: Fork lands beside its source
 
@@ -1016,6 +1050,20 @@ MUST degrade with a clear message that it requires the daemon.
   `src/api` inside worktree `feat-x`
 - **THEN** a new worktree is branched from `feat-x`, and the fork starts in
   the new worktree's `src/api`
+
+#### Scenario: Relative cwd is refused before daemon contact
+
+- **WHEN** the user runs `thegn session fork s1 --cwd src` or
+  `thegn session fork s1 --fork-worktree --cwd src`
+- **THEN** the command names `--cwd` in its refusal before contacting the
+  daemon, and creates or spawns nothing
+
+#### Scenario: Explicit worktree conflicts with worktree fork
+
+- **WHEN** the user runs
+  `thegn session fork s1 --fork-worktree --worktree /x`
+- **THEN** the command is refused with a message naming the offending option,
+  and nothing is created or spawned
 
 #### Scenario: No daemon, clear answer
 
@@ -1291,6 +1339,8 @@ kind filters against one canonical set containing only frames the observer
 broadcast can emit. Pane-attach-only `snapshot` and `delta` kinds MUST NOT be
 accepted by generic observer filters. Rejection SHALL use the stable bad-request
 taxonomy and identify the supported observer kinds.
+The binary WebSocket observer SHALL skip an event that exceeds the wire payload
+limit and continue delivering later events on the same subscription.
 
 #### Scenario: Attach frame requested from observer feed
 
@@ -1324,6 +1374,10 @@ unless one is implemented with defined consistency semantics.
 The authenticated session-attach path SHALL continue to deliver an initial pane
 snapshot followed by live pane deltas using its attach-specific vocabulary;
 clarifying the generic observer contract MUST NOT remove or rename those frames.
+Daemon-created session ids SHALL be limited to 256 bytes so pane headers fit the
+binary wire protocol. An attach stream SHALL send a successfully encoded and
+sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
+daemon SHALL close the stream and release its attachment and layout admission.
 
 #### Scenario: Session reattach
 

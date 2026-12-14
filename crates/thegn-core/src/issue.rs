@@ -348,15 +348,26 @@ pub struct IssueComment {
 
 /// The branch name a worktree for this issue should take, **before**
 /// de-duplication against existing branches: the provider's `branch_hint` when
-/// it has one, else a slug of the issue number. The single rule both the TUI
-/// `D`-key dispatch and the headless `worktrees.create` door use, so the two
-/// can never derive a different branch for the same issue.
-pub fn issue_branch_seed(branch_hint: Option<&str>, number: &str) -> String {
-    branch_hint
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate::util::slugify(number))
+/// it has one that passes [`crate::git_operand::branch_name`], else a slug of
+/// the issue number. The single rule the TUI `D`-key dispatch, autopilot,
+/// `wt new --from-issue` and the headless `worktrees.create` door all use, so
+/// they can never derive a different branch for the same issue.
+///
+/// A hint git would refuse (`feat..x`, `-x`, …) falls back to the slug. Errors
+/// only when that slug is itself not a valid branch name (e.g. a number with no
+/// alphanumerics slugifies to `""`), so callers refuse before `git worktree add`.
+pub fn issue_branch_seed(
+    branch_hint: Option<&str>,
+    number: &str,
+) -> Result<String, crate::git_operand::OperandError> {
+    if let Some(hint) = branch_hint.map(str::trim).filter(|h| !h.is_empty())
+        && crate::git_operand::branch_name(hint).is_ok()
+    {
+        return Ok(hint.to_owned());
+    }
+    let slug = crate::util::slugify(number);
+    crate::git_operand::branch_name(&slug)?;
+    Ok(slug)
 }
 
 /// An agent dispatch record: one AI coding agent working on one issue
@@ -1202,18 +1213,41 @@ mod spec {
     fn issue_branch_seed_prefers_the_hint_then_slugs_the_number() {
         // A provider hint wins verbatim (trimmed).
         assert_eq!(
-            issue_branch_seed(Some("  abc-42-fix-foo  "), "ABC-42"),
+            issue_branch_seed(Some("  abc-42-fix-foo  "), "ABC-42").unwrap(),
             "abc-42-fix-foo"
         );
         // No hint (or an empty/whitespace one) ⇒ slug of the number.
         assert_eq!(
-            issue_branch_seed(None, "ABC-42"),
+            issue_branch_seed(None, "ABC-42").unwrap(),
             crate::util::slugify("ABC-42")
         );
         assert_eq!(
-            issue_branch_seed(Some("   "), "PROJ-7"),
+            issue_branch_seed(Some("   "), "PROJ-7").unwrap(),
             crate::util::slugify("PROJ-7")
         );
+    }
+
+    #[test]
+    fn issue_branch_seed_rejects_hints_git_would_refuse() {
+        // THE-3388: the hint was only trimmed, so an invalid ref name reached
+        // `git worktree add -b` from the TUI, autopilot and `wt new
+        // --from-issue`, failing late with a raw git error. Such a hint now
+        // falls back to the slugified number.
+        for bad in ["feat..x", "-x", "a b", "x.lock", "@", "x//y", "HEAD"] {
+            assert_eq!(
+                issue_branch_seed(Some(bad), "ABC-42").unwrap(),
+                "abc-42",
+                "hint {bad:?} must fall back to the slug"
+            );
+        }
+        // Every Ok seed is a valid branch name.
+        let seed = issue_branch_seed(Some("feat/abc-42"), "ABC-42").unwrap();
+        assert!(crate::git_operand::branch_name(&seed).is_ok());
+        // A number that slugifies to "" with no usable hint is refused rather
+        // than yielding an empty branch name.
+        assert!(issue_branch_seed(None, "###").is_err());
+        assert!(issue_branch_seed(Some("-bad"), "!!").is_err());
+        assert!(issue_branch_seed(Some("HEAD"), "###").is_err());
     }
 
     #[test]

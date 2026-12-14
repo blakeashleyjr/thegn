@@ -73,13 +73,14 @@ impl AutopilotIssueKey {
         }
     }
 
-    /// Stable storage key, intentionally length-delimited so component values
-    /// containing `:` cannot be ambiguous.
+    /// Stable storage key. Each component is prefixed with its byte length
+    /// (`<len>:<value>`), so the encoding is injective whatever bytes the
+    /// components contain, separators included.
     pub fn storage_key(&self) -> String {
-        format!(
-            "{}\u{001f}{}\u{001f}{}",
-            self.provider, self.account, self.issue_id
-        )
+        [&self.provider, &self.account, &self.issue_id]
+            .iter()
+            .map(|part| format!("{}:{part}", part.len()))
+            .collect()
     }
 }
 
@@ -204,6 +205,21 @@ pub fn transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_key_is_injective_when_components_contain_the_separator() {
+        // THE-3290: joining with U+001F let these two distinct keys share a
+        // storage row.
+        let a = AutopilotIssueKey::new("a\u{1f}b", "c", "d");
+        let b = AutopilotIssueKey::new("a", "b\u{1f}c", "d");
+        assert_ne!(a, b);
+        assert_ne!(a.storage_key(), b.storage_key());
+        let c = AutopilotIssueKey::new("a", "b", "c\u{1f}d");
+        assert_ne!(b.storage_key(), c.storage_key());
+        let empty = AutopilotIssueKey::new("", "", "1:x");
+        let shifted = AutopilotIssueKey::new("", "1:x", "");
+        assert_ne!(empty.storage_key(), shifted.storage_key());
+    }
 
     fn issue() -> Issue {
         Issue {

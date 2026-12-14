@@ -173,6 +173,15 @@ unopenable paths are ignored.
 log line, while `thegn logs tail --json` escapes them, so hostile log messages
 cannot drive your terminal.
 
+`thegn logs tail --run <id>` looks up that process run id in either plain-text
+Brand log file, `thegn.log` or `thegn-daemon.log`, and merges matches by
+timestamp. Run ids are per-process; this lookup does not correlate a client
+session across processes. Without `--run`, `tail` and `count` read `thegn.log`
+only. JSON-formatted file sinks are not parsed by this command. A record that
+spans several lines (a backtrace or pretty-printed error) is kept whole, so
+`--filter` can match its later lines, and an invalid byte from a torn write is
+shown as the U+FFFD replacement character instead of failing the command.
+
 `THEGN_SYNC_WRITER=1`, and the stock renderer selected with
 `THEGN_RENDERER=termwiz`, make terminal writes wait for completion in FIFO
 order on the writer thread. Each wait is capped at three seconds. If a write
@@ -268,7 +277,9 @@ adds a platform note, and succeeds there. `setup` takes no config and installs
 or verifies the managed copy regardless of an override or `bs` on `PATH`.
 `path`, `run`, and `attach` use this executable order: the existing
 `[managed_tools.bugstalker].path` override, `PATH`, then the managed BugStalker
-`0.4.6` pin. Run a session in a thegn pane when the program needs that pane's
+`0.4.6` pin. When the override wins, its `args` are passed to `bs` before the
+program (or the attach flags), for example `args = ["--theme", "none"]`. Run a
+session in a thegn pane when the program needs that pane's
 sandbox or placement. The command inherits the invoking process context; it
 does not create a separate remote placement.
 

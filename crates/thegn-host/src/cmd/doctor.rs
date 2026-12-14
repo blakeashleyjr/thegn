@@ -7946,6 +7946,10 @@ fn connectivity_str(c: thegn_core::connectivity::Connectivity) -> &'static str {
     }
 }
 
+fn offline_network_summary() -> &'static str {
+    "when offline  pause PR/CI/issue refreshes; MCPs may still need network (caches served stale)"
+}
+
 fn network_report(cfg: &Config) {
     // `cfg` is post-processed, so the forced mode is already installed into the
     // holder; `current()` reflects `[network] mode` here.
@@ -7963,7 +7967,7 @@ fn network_report(cfg: &Config) {
         "  recovery probe every {}s while offline",
         cfg.network.recovery_probe_secs
     );
-    outln!("  when offline  pause PR/CI/issue refreshes + skip network MCPs (caches served stale)");
+    outln!("  {}", offline_network_summary());
 }
 
 fn network_json(cfg: &Config) -> serde_json::Value {
@@ -8164,6 +8168,13 @@ mod pins;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_diagnostic_does_not_claim_network_mcps_are_skipped() {
+        let diagnostic = offline_network_summary();
+        assert!(diagnostic.contains("MCPs may still need network"));
+        assert!(!diagnostic.contains("skip network MCPs"));
+    }
 
     #[test]
     fn macos_doctor_reports_configured_memory_and_unenforced_matrix_cells() {

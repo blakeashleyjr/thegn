@@ -12,23 +12,48 @@ use crate::agent::default_dotfiles;
 /// are inlined (so no upload is needed); otherwise it's treated as an in-sandbox
 /// path and run with `sh`. Bring-your-own escape hatch (agent CLIs, internal
 /// tooling, anything not a package).
-pub(crate) fn resolve_setup(home: &thegn_core::config::HomeConfig) -> Vec<String> {
+///
+/// Only a host path that does not exist falls back to the in-sandbox `sh`
+/// form. A host file that exists but cannot be read (permissions, a
+/// directory, non-UTF-8 contents) is an `Err` naming the path, so a broken
+/// host script is reported instead of silently running something else in
+/// the sandbox. `~` and `~/…` expand against the host `$HOME`.
+pub(crate) fn resolve_setup(home: &thegn_core::config::HomeConfig) -> anyhow::Result<Vec<String>> {
+    let host_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    resolve_setup_with_home(home, host_home.as_deref().and_then(|path| path.to_str()))
+}
+
+fn resolve_setup_with_home(
+    home: &thegn_core::config::HomeConfig,
+    host_home: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let mut cmds = home.setup.clone();
     let script = home.setup_script.trim();
     if !script.is_empty() {
-        let host_path = if let Some(rest) = script.strip_prefix("~/") {
-            std::env::var("HOME")
-                .map(|h| format!("{h}/{rest}"))
-                .unwrap_or_else(|_| script.to_string())
-        } else {
-            script.to_string()
+        let host_path = match (script, host_home) {
+            ("~", Some(h)) => h.to_string(),
+            (_, Some(h)) if script.starts_with("~/") => {
+                format!("{}/{}", h.trim_end_matches('/'), &script[2..])
+            }
+            _ => script.to_string(),
         };
         match std::fs::read_to_string(&host_path) {
             Ok(body) => cmds.push(body),
-            Err(_) => cmds.push(format!("sh {}", thegn_core::util::sh_quote(script))),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                cmds.push(format!("sh {}", thegn_core::util::sh_quote(script)));
+            }
+            Err(error) => anyhow::bail!(
+                "[sandbox.home] setup_script {script:?}: host file {host_path:?} exists but \
+                 cannot be read: {error}"
+            ),
         }
     }
-    cmds
+    Ok(cmds)
 }
 
 /// Resolve which host dotfiles to upload under the env's `ShellStrategy`, and
@@ -210,6 +235,62 @@ mod tests {
         } else {
             assert!(roots.is_empty());
         }
+    }
+
+    fn setup_config(script: &str) -> thegn_core::config::HomeConfig {
+        thegn_core::config::HomeConfig {
+            setup: vec!["echo inline".into()],
+            setup_script: script.into(),
+            ..thegn_core::config::HomeConfig::default()
+        }
+    }
+
+    #[test]
+    fn setup_script_inlines_host_file_and_falls_back_only_when_missing() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("setup.sh"), "echo host\n").unwrap();
+        let home_str = home.path().to_str().unwrap();
+
+        let cmds = resolve_setup_with_home(&setup_config("~/setup.sh"), Some(home_str)).unwrap();
+        assert_eq!(cmds, vec!["echo inline".to_string(), "echo host\n".into()]);
+
+        let cmds =
+            resolve_setup_with_home(&setup_config("/opt/in-sandbox.sh"), Some(home_str)).unwrap();
+        assert_eq!(cmds[1], "sh /opt/in-sandbox.sh");
+    }
+
+    #[test]
+    fn setup_script_that_exists_but_is_unreadable_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let script = home.path().join("setup.sh");
+        std::fs::write(&script, [0xff_u8, 0xfe, 0x00, b'\n']).unwrap();
+        let home_str = home.path().to_str().unwrap();
+
+        let error = resolve_setup_with_home(&setup_config("~/setup.sh"), Some(home_str))
+            .expect_err("a non-UTF-8 host script must not fall back to `sh <path>`");
+        assert!(error.to_string().contains("setup.sh"), "{error}");
+    }
+
+    #[test]
+    fn sandbox_only_setup_path_survives_host_file_in_intermediate_component() {
+        let root = tempfile::tempdir().unwrap();
+        let component = root.path().join("tool");
+        std::fs::write(&component, "host file").unwrap();
+        let script = format!("{}/tool/setup.sh", root.path().display());
+        let cmds = resolve_setup_with_home(&setup_config(&script), None).unwrap();
+        assert_eq!(cmds[1], format!("sh {}", thegn_core::util::sh_quote(&script)));
+    }
+
+    #[test]
+    fn bare_tilde_setup_script_expands_to_host_home() {
+        let home = tempfile::tempdir().unwrap();
+        let home_str = home.path().to_str().unwrap();
+
+        // `~` names the host HOME (a directory): reading it fails, which is
+        // reported rather than shipped as `sh '~'` into the sandbox.
+        let error = resolve_setup_with_home(&setup_config("~"), Some(home_str))
+            .expect_err("bare ~ must resolve against the host HOME");
+        assert!(error.to_string().contains(home_str), "{error}");
     }
 
     #[test]

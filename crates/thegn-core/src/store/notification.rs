@@ -58,6 +58,27 @@ pub trait NotificationStore {
         worktree_path: &str,
     ) -> Result<usize>;
 
+    /// Insert or replace the single notification for a source in one immediate
+    /// transaction. Existing read state is preserved and legacy duplicate rows
+    /// are consolidated, so concurrent producers cannot create competing rows.
+    fn upsert_notification_by_source(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<()>;
+
+    /// Insert only when no notification exists for the source. The check and
+    /// insert are serialized; existing message and read state stay untouched.
+    fn put_notification_if_source_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<bool>;
+
     /// Emit-once variant returning the inserted row identity. `None` means an
     /// identical row already existed. Normalized automation events use this id
     /// so repeated appends can never collide at whole-second resolution.
@@ -84,6 +105,14 @@ pub trait NotificationStore {
     fn get_all_notifications(&self, limit: usize)
     -> Result<Vec<crate::notification::Notification>>;
 
+    /// All `inbox_item` notifications (read and unread), newest first, capped
+    /// at `limit`. The kind filter runs in SQL so a flood of newer agent or
+    /// pipeline rows can never crowd older inbox items out of the cap.
+    fn get_inbox_item_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>>;
+
     /// Unread first, then read; each newest first with an `id DESC` tie-break,
     /// capped at `limit`.
     fn get_inbox_notifications(
@@ -91,8 +120,10 @@ pub trait NotificationStore {
         limit: usize,
     ) -> Result<Vec<crate::notification::Notification>>;
 
-    /// Mark a single notification as read.
-    fn mark_notification_read(&self, id: i64) -> Result<()>;
+    /// Mark a single notification as read. Returns the number of rows matched
+    /// (0 when no notification has `id`), so callers can tell "marked" from
+    /// "nothing there".
+    fn mark_notification_read(&self, id: i64) -> Result<usize>;
 
     /// Mark matching source notifications read after a successful rerun.
     fn mark_notification_read_by_source(
@@ -150,8 +181,13 @@ pub trait NotificationStore {
         alert_kinds: &[&str],
     ) -> Result<std::collections::BTreeMap<String, usize>>;
 
-    /// Delete a single notification row (dismiss).
-    fn delete_notification(&self, id: i64) -> Result<()>;
+    /// Delete a single notification row (dismiss). Returns the number of rows
+    /// deleted (0 when no notification has `id`).
+    fn delete_notification(&self, id: i64) -> Result<usize>;
+
+    /// Delete every notification row in one statement (so a concurrent push
+    /// cannot interleave with a partial dismissal). Returns the rows deleted.
+    fn delete_all_notifications(&self) -> Result<usize>;
 
     /// Acknowledge (quiet) a worktree's live "Needs you" signal: UPSERT the
     /// `(reason, since, episode)` currently showing so it's suppressed until that

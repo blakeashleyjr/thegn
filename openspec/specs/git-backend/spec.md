@@ -9,6 +9,18 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Staged stash support follows the detected Git version
+
+thegn SHALL determine whether `git stash push --staged` is supported from the
+Git major and minor version, ignoring vendor suffixes in version output.
+
+#### Scenario: Vendor-suffixed version enables staged stash
+
+- **WHEN** Git reports a supported version with a vendor suffix, such as
+  `git version 2.50 (Vendor 1.2.3)`
+- **THEN** the detected version is `(2, 50, 0)` and staged stash support is
+  enabled
+
 ### Requirement: Byte-exact persistent bridge stdout
 
 The persistent bridge SHALL preserve captured stdout bytes in its response

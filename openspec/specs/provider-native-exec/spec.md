@@ -20,6 +20,13 @@ A managed-sandbox provider SHALL declare an `exec_api` capability and, when set,
 - **WHEN** `open_exec` is called on a provider whose `exec_api` is false
 - **THEN** it returns a clear unsupported error rather than a partial session
 
+#### Scenario: Iroh rejects an oversized exec request locally
+
+- **WHEN** `open_exec` receives argv or environment data whose encoded request
+  exceeds the Iroh wire payload limit
+- **THEN** it returns an `exec request too large` diagnostic before waiting for
+  bidirectional stream capacity
+
 ### Requirement: An interactive pane can be backed by a provider exec session
 
 A pane SHALL support a stream transport whose bytes come from a provider exec session instead of a local PTY, and it MUST feed the same emulator/grid and emit the same pane output/exit events as a PTY pane so the event loop and renderer are transport-blind.

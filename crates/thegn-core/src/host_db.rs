@@ -186,6 +186,47 @@ impl HostStore for Db {
         }))
     }
 
+    fn host_migrate_legacy_cloud_drain(
+        &self,
+        provider: &str,
+        canonical_id: &HostId,
+    ) -> Result<bool> {
+        let legacy_id = format!("cloud:{provider}/");
+        let tx = self.conn().unchecked_transaction()?;
+        let legacy: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT name, reach_kind, updated_at FROM hosts
+                  WHERE host_id=?1 AND state='draining'",
+                params![legacy_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((name, reach_kind, updated_at)) = legacy else {
+            tx.commit()?;
+            return Ok(false);
+        };
+
+        let updated = tx.execute(
+            "UPDATE hosts SET state='draining', state_meta=NULL,
+                              updated_at=MAX(updated_at, ?2)
+              WHERE host_id=?1",
+            params![canonical_id.as_str(), updated_at],
+        )?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO hosts (host_id, name, reach_kind, state, updated_at)
+                 VALUES (?1, ?2, ?3, 'draining', ?4)",
+                params![canonical_id.as_str(), name, reach_kind, updated_at],
+            )?;
+        }
+        tx.execute(
+            "UPDATE hosts SET state='unknown', state_meta=NULL WHERE host_id=?1",
+            params![legacy_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn hosts_all(&self) -> Result<Vec<HostRow>> {
         let mut stmt = self
             .conn()

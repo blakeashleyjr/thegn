@@ -105,8 +105,10 @@ fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacit
             }),
             _ => None,
         },
-        overcommit_cpu_pct: r.get::<_, i64>(4)? as u32,
-        overcommit_mem_pct: r.get::<_, i64>(5)? as u32,
+        // A negative or oversized stored percentage reads as 0 (inherit the
+        // resolved configuration) instead of wrapping to ~4.29e9.
+        overcommit_cpu_pct: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        overcommit_mem_pct: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
         provider: r.get(6)?,
         template: r.get(7)?,
         created_at: r.get(8)?,
@@ -352,13 +354,13 @@ impl PlacementStore for Db {
         Ok(())
     }
 
-    fn tenancy_release(&self, sandbox: &str, now: i64) -> Result<()> {
-        self.conn().execute(
+    fn tenancy_release(&self, sandbox: &str, now: i64) -> Result<bool> {
+        let changed = self.conn().execute(
             "UPDATE host_tenancy SET state='released', released_at=?2
               WHERE sandbox=?1 AND state != 'released'",
             params![sandbox, now],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     fn tenancy_rebind(&self, sandbox: &str, worktree: &str) -> Result<()> {
@@ -454,10 +456,11 @@ impl PlacementStore for Db {
         Ok(())
     }
 
-    fn health_clear(&self, key: &str) -> Result<()> {
-        self.conn()
+    fn health_clear(&self, key: &str) -> Result<bool> {
+        let changed = self
+            .conn()
             .execute("DELETE FROM placement_health WHERE key=?1", params![key])?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     fn health_get(&self, key: &str) -> Result<Option<HealthMarker>> {
@@ -502,7 +505,19 @@ impl PlacementStore for Db {
                 consecutive: r.get::<_, i64>(5)? as u32,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        // A row that fails to decode (e.g. written by another build) is
+        // skipped, not propagated: the caller treats an error as "no markers
+        // at all". Log it so a template that silently stops cooling is
+        // visible.
+        Ok(rows
+            .filter_map(|r| match r {
+                Ok(m) => Some(m),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping undecodable placement cooldown marker");
+                    None
+                }
+            })
+            .collect())
     }
 
     fn placement_event_put(&self, e: &PlacementEventRow) -> Result<()> {
@@ -613,6 +628,73 @@ mod tests {
             activated_at: None,
             released_at: None,
         }
+    }
+
+    #[test]
+    fn a_negative_stored_overcommit_reads_as_the_default() {
+        let db = db();
+        let id = HostId::named("box");
+        db.capacity_put(&cap_row(&id, 4000, u64::MAX / 2)).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE host_capacity SET overcommit_cpu_pct=-1, overcommit_mem_pct=-150",
+                [],
+            )
+            .unwrap();
+        let got = db.capacity_get(&id).unwrap().unwrap();
+        assert_eq!(got.overcommit_cpu_pct, 0);
+        assert_eq!(got.overcommit_mem_pct, 0);
+    }
+
+    #[test]
+    fn an_undecodable_cooldown_marker_is_logged_not_silently_dropped() {
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = db();
+        let good = HealthMarker {
+            key: "tpl:hetzner/cx32".into(),
+            kind: "create_failure".into(),
+            reason: "api 500".into(),
+            since_ms: 1000,
+            retry_at_ms: 5000,
+            consecutive: 2,
+        };
+        db.health_mark(&good).unwrap();
+        // Another build stored a non-integer `consecutive`.
+        db.conn()
+            .execute(
+                "INSERT INTO placement_health(key, kind, reason, since_ms, retry_at_ms, consecutive)
+                 VALUES('tpl:hetzner/bad', 'create_failure', '', 1000, 5000, 'many')",
+                [],
+            )
+            .unwrap();
+
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        let cooling =
+            tracing::subscriber::with_default(subscriber, || db.health_cooling(4000)).unwrap();
+        assert_eq!(cooling, vec![good], "the good marker survives the bad row");
+        let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("undecodable placement cooldown marker"),
+            "{log}"
+        );
     }
 
     #[test]
@@ -898,13 +980,14 @@ mod tests {
         let before = db.reserved_totals(&host).unwrap();
         assert_eq!(before.tenants, 1, "rebind adds nothing");
 
-        db.tenancy_release("spare-1", 30).unwrap();
+        assert!(db.tenancy_release("spare-1", 30).unwrap());
         assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
         let row = db.tenancy_for("spare-1").unwrap().unwrap();
         assert_eq!(row.state, TenancyState::Released);
         assert_eq!(row.released_at, Some(30));
         // Releasing again is a no-op (released_at unchanged).
-        db.tenancy_release("spare-1", 40).unwrap();
+        assert!(!db.tenancy_release("spare-1", 40).unwrap());
+        assert!(!db.tenancy_release("missing", 40).unwrap());
         assert_eq!(
             db.tenancy_for("spare-1").unwrap().unwrap().released_at,
             Some(30)
@@ -995,7 +1078,8 @@ mod tests {
         assert_eq!(db.health_get("tpl:hetzner/cx32").unwrap(), None);
 
         db.health_mark(&m).unwrap();
-        db.health_clear(&m.key).unwrap();
+        assert!(db.health_clear(&m.key).unwrap());
+        assert!(!db.health_clear(&m.key).unwrap());
         assert!(db.health_cooling(0).unwrap().is_empty());
     }
 

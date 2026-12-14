@@ -195,16 +195,30 @@ impl CommandQueue {
                WHERE a.run_id=command_queue.run_id AND a.state='leased')",
             [],
         )?;
+        // A queued command past its deadline can never be claimed again, so
+        // close it here; otherwise it would sit in 'queued' with no event.
+        tx.execute(
+            "INSERT INTO command_outbox(run_id,kind,payload)
+             SELECT run_id,'timed_out','{}' FROM command_queue
+             WHERE state='queued' AND deadline_ms<=?1",
+            [now_ms],
+        )?;
+        tx.execute(
+            "UPDATE command_queue SET state='timed_out'
+             WHERE state='queued' AND deadline_ms<=?1",
+            [now_ms],
+        )?;
         Ok(expired)
     }
 
-    /// Close expired physical attempts and make eligible commands visible to
-    /// the scheduler. Claim also runs this sweep transactionally.
+    /// Close expired physical attempts, time out queued commands past their
+    /// deadline, and make eligible commands visible to the scheduler. Claim
+    /// also runs this sweep transactionally. Returns the expired-attempt count.
     pub fn reap_expired(&mut self) -> Result<usize, QueueError> {
-        let now = sqlite_integer((self.clock)())?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = sqlite_integer((self.clock)())?;
         let expired = Self::sweep_expired(&tx, now)?;
         tx.commit()?;
         Ok(expired)
@@ -399,9 +413,15 @@ impl CommandQueue {
             .collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Mark one outbox event delivered. Re-acknowledging a delivered event is
+    /// harmless; an id the outbox never issued is `Invalid`.
     pub fn acknowledge_outbox(&mut self, id: i64) -> Result<(), QueueError> {
-        self.conn
+        let changed = self
+            .conn
             .execute("UPDATE command_outbox SET delivered=1 WHERE id=?1", [id])?;
+        if changed == 0 {
+            return Err(QueueError::Invalid);
+        }
         Ok(())
     }
 
@@ -836,5 +856,104 @@ mod tests {
         assert_eq!(restarted.pending_outbox(10).unwrap()[0].id, event.id);
         restarted.acknowledge_outbox(event.id).unwrap();
         assert!(restarted.pending_outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_command_past_deadline_times_out_with_outbox_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("a-never-claimed", "key-a", "body", 50).unwrap();
+        store.admit("b-released", "key-b", "body", 100).unwrap();
+        store.admit("c-live", "key-c", "body", 1_000).unwrap();
+
+        // `b-released` goes back to 'queued' through a live release.
+        now.store(60, Ordering::SeqCst);
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+        assert_eq!(attempt.run_id, "b-released");
+        assert_eq!(
+            store.state("a-never-claimed").unwrap().as_deref(),
+            Some("timed_out")
+        );
+        store.release(&attempt).unwrap();
+
+        now.store(100, Ordering::SeqCst);
+        assert_eq!(store.wake_scan(10).unwrap(), vec!["c-live".to_owned()]);
+        assert_eq!(
+            store.state("b-released").unwrap().as_deref(),
+            Some("timed_out")
+        );
+        let timed_out: Vec<_> = store
+            .pending_outbox(10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "timed_out")
+            .map(|e| e.run_id)
+            .collect();
+        assert_eq!(timed_out, vec!["a-never-claimed", "b-released"]);
+
+        // Terminal: a later sweep neither re-emits nor revives them.
+        assert_eq!(store.reap_expired().unwrap(), 0);
+        assert!(matches!(
+            store.cancel("b-released"),
+            Err(QueueError::Conflict)
+        ));
+        let claimed = store.claim("other", 8, 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].run_id, "c-live");
+        assert_eq!(
+            store
+                .pending_outbox(10)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "timed_out")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn leased_command_past_deadline_times_out_after_lease_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 1_000).unwrap().remove(0);
+        assert_eq!(attempt.expires_at_ms, 100);
+
+        now.store(100, Ordering::SeqCst);
+        assert_eq!(store.reap_expired().unwrap(), 1);
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("timed_out"));
+        let kinds: Vec<_> = store
+            .pending_outbox(10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, vec!["expired".to_owned(), "timed_out".to_owned()]);
+    }
+
+    #[test]
+    fn acknowledge_outbox_rejects_unknown_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now);
+        assert!(matches!(
+            store.acknowledge_outbox(42),
+            Err(QueueError::Invalid)
+        ));
+        store.admit("run", "key", "body", 100).unwrap();
+        store.cancel("run").unwrap();
+        let event = store.pending_outbox(10).unwrap().remove(0);
+        store.acknowledge_outbox(event.id).unwrap();
+        // Re-acknowledging a delivered event stays idempotent.
+        store.acknowledge_outbox(event.id).unwrap();
+        assert!(matches!(
+            store.acknowledge_outbox(event.id + 1),
+            Err(QueueError::Invalid)
+        ));
     }
 }

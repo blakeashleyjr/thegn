@@ -621,7 +621,8 @@ pub enum Command {
     /// Hidden legacy spelling of `repo recent` (kept working forever).
     #[command(hide = true)]
     Recent {
-        count: Option<i64>,
+        /// How many repos to list (default 20).
+        count: Option<u32>,
         /// Emit one JSON array of paths instead of plain lines.
         #[arg(long)]
         json: bool,
@@ -1321,6 +1322,27 @@ mod user_error_tests {
         let error = super::public_refusal("the refusal names a validated row 42");
         let message = user_error_message(&error);
         assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn typed_not_found_is_displayed_at_the_cli_boundary() {
+        let message = "no notification with id 999999";
+        let error = super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
+        assert_eq!(user_error_message(&error), "no notification with id 999999");
+        assert_eq!(
+            error.downcast_ref::<crate::cmd::NotFound>().map(|_| crate::cmd::EXIT_NOT_FOUND),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn unrelated_not_found_details_remain_generic() {
+        let error = anyhow::Error::new(crate::cmd::NotFound(
+            "internal path /private/worktree".to_string(),
+        ));
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("/private/worktree"));
     }
 
     #[test]
@@ -2113,7 +2135,19 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Api { action } => cmd::api::run(&cfg, action),
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
-        Command::Keys { action } => cmd::keys::run(&cfg, &action),
+        Command::Keys { action } => {
+            let repo_root = repo_context
+                .as_deref()
+                .and_then(thegn_core::repo::toplevel);
+            let root = repo_root.as_deref();
+            let slug = root.and_then(|path| {
+                let db = thegn_core::db::Db::open_read_only_current().ok().flatten()?;
+                thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
+                    .ok()
+                    .flatten()
+            });
+            cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
+        }
         Command::Db { action } => cmd::db::run(action),
         Command::Doctor {
             json,

@@ -46,10 +46,14 @@ impl HealSchedule {
     }
 
     /// The wait (seconds) before heal attempt `attempt` (0-based: the wait
-    /// after the `attempt`-th failure). Clamps to the last step.
+    /// after the `attempt`-th failure). Clamps to the last step; an empty
+    /// schedule (constructible directly, bypassing `from_config`) uses the
+    /// default cadence rather than panicking.
     pub fn wait_secs(&self, attempt: u32) -> u64 {
-        let i = (attempt as usize).min(self.steps_secs.len() - 1);
-        self.steps_secs[i]
+        let Some(last) = self.steps_secs.len().checked_sub(1) else {
+            return HealSchedule::default().wait_secs(attempt);
+        };
+        self.steps_secs[(attempt as usize).min(last)]
     }
 
     /// Is heal attempt number `attempt` (0-based count of attempts already
@@ -87,6 +91,19 @@ mod tests {
         assert!(s.due(50, 1000, 1300), "capped cadence repeats forever");
         // Clock skew (now < last) never fires early.
         assert!(!s.due(0, 1000, 900));
+    }
+
+    #[test]
+    fn empty_schedule_uses_the_default_cadence_instead_of_panicking() {
+        // `steps_secs` is `pub`, so an empty schedule is constructible without
+        // going through `from_config` — it must not underflow `len() - 1`.
+        let empty = HealSchedule { steps_secs: vec![] };
+        let default = HealSchedule::default();
+        for attempt in [0, 1, 3, 4, 100] {
+            assert_eq!(empty.wait_secs(attempt), default.wait_secs(attempt));
+        }
+        assert!(!empty.due(0, 1000, 1010));
+        assert!(empty.due(0, 1000, 1015));
     }
 
     #[test]

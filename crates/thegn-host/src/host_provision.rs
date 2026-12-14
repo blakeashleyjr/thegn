@@ -231,13 +231,23 @@ pub(crate) fn provision_worktree_on_host(
     let host_dotfiles = if sealed { dotfiles.clone() } else { Vec::new() };
     let dropped_dotfiles = host_dotfiles.len();
     let (dotfiles, atuin) = personal_host_layer(sealed, dotfiles, home_cfg.atuin);
+    let (setup, setup_resolution_error) = if home_cfg.strategy
+        == thegn_core::config::ShellStrategy::Clean
+    {
+        (Vec::new(), None)
+    } else {
+        match crate::agent_home::resolve_setup(home_cfg) {
+            Ok(setup) => (setup, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        }
+    };
     let opts = envplan::PlanOpts {
         workdir: worktree.to_string(),
         origin: None,
         dotfiles,
         tools: home_cfg.tools.clone(),
         dotfiles_repo: home_cfg.dotfiles_repo.clone(),
-        setup: crate::agent_home::resolve_setup(home_cfg),
+        setup,
         agents: crate::agent::provisioned_agent_kinds(cfg),
         allow_nix: true,
         checkpoint: false,
@@ -247,6 +257,16 @@ pub(crate) fn provision_worktree_on_host(
         ..envplan::PlanOpts::default()
     };
     let mut plan = envplan::plan(&req, &opts);
+    if let Some(error) = setup_resolution_error {
+        plan.steps.insert(
+            0,
+            envplan::ProvisionStep {
+                id: "personal_setup_resolution".into(),
+                label: "Resolve personal setup".into(),
+                kind: StepKind::Exec(error),
+            },
+        );
+    }
     // `envplan` intentionally contains no vendor command. A ToolVersions tier
     // therefore gets a typed-in-practice provider step here, after target
     // detection and before personal files. A detection failure is retained as
@@ -334,7 +354,12 @@ pub(crate) fn provision_worktree_on_host(
     for (i, step) in plan.steps.iter().enumerate() {
         views[i].state = ProvisionState::Active;
         progress(&views);
-        let result: Result<(), String> = if let Some(refusal) =
+        let result: Result<(), String> = if step.id == "personal_setup_resolution" {
+            Err(match &step.kind {
+                StepKind::Exec(error) => error.clone(),
+                _ => "personal setup resolution failed".to_string(),
+            })
+        } else if let Some(refusal) =
             host_credential_step_refusal(&step.kind, sealed)
         {
             Err(refusal)

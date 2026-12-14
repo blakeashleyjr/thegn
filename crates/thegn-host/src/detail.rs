@@ -2567,7 +2567,7 @@ fn badge_detail(
             "Offline",
             vec![(
                 "state".into(),
-                "network unreachable — remote refreshes + network MCPs paused; caches served stale"
+                "network unreachable — remote refreshes paused; MCPs may still need network; caches served stale"
                     .into(),
                 Tok::Hue(Hue::Amber),
             )],

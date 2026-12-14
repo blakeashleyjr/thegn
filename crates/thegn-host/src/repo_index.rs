@@ -143,7 +143,14 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
             })
             .collect();
         // best-effort: the index is derived state (a fresh DB rebuilds it).
-        if db.replace_file_entities(&abs_s, &rows).is_ok() {
+        // A file with no entities still records its hash, or every crawl would
+        // re-parse it and report a change.
+        let written = if rows.is_empty() {
+            db.replace_file_without_entities(&abs_s, &hash)
+        } else {
+            db.replace_file_entities(&abs_s, &rows)
+        };
+        if written.is_ok() {
             outcome.changed = true;
         }
     }
@@ -252,7 +259,8 @@ fn load_map_from_rows(
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let root_prefix = format!("{root_s}/");
+
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let want_file = file_filter.map(|f| f.trim_start_matches("./").to_string());
     let mut entities: Vec<MapEntity> = Vec::new();
     for r in rows {
@@ -390,7 +398,7 @@ pub fn index_symbol_matches(
     db: &Db,
 ) -> Vec<(String, u64, String, &'static str)> {
     let root_s = root.to_string_lossy().into_owned();
-    let root_prefix = format!("{root_s}/");
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let needle = query.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
@@ -522,5 +530,60 @@ mod tests {
             Ok(_) => panic!("an unrelated semantic schema error must propagate"),
         };
         assert!(!missing_sem_entity_table(&error));
+    }
+
+    /// THE-3359: a tree-sitter file with no entities must record its hash so an
+    /// unchanged re-crawl neither re-parses it nor reports a change (wake).
+    #[test]
+    fn crawl_skips_unchanged_file_with_zero_entities() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("mod.rs"), "").unwrap();
+        assert!(git(&root, &["add", "mod.rs"]).success());
+
+        let db = Db::open_memory().unwrap();
+        let first = crawl_worktree(&root, 100, &db);
+        assert!(first.listed);
+        assert_eq!(first.indexed, 1);
+        assert!(first.changed, "the first crawl records the empty file");
+        assert!(
+            db.entities_under(&root.to_string_lossy())
+                .unwrap()
+                .is_empty(),
+            "the hash marker is not an entity"
+        );
+
+        let second = crawl_worktree(&root, 100, &db);
+        assert!(
+            !second.changed,
+            "an unchanged zero-entity file must not wake the UI on every crawl"
+        );
+    }
+
+    #[test]
+    fn readers_relativize_rows_for_a_trailing_slash_root() {
+        use thegn_core::semantic::EntityKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let root = PathBuf::from(format!("{}/", canonical.display()));
+        let file = canonical.join("src/lib.rs").to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&SemEntityRow {
+            id: "lib-fn".into(),
+            file,
+            name: "library_fn".into(),
+            kind: EntityKind::Function,
+            start_line: 7,
+            end_line: 7,
+            source_hash: "hash".into(),
+        })
+        .unwrap();
+
+        let filtered = load_repo_map(&root, 100, &db, Some("src/lib.rs"));
+        assert_eq!(filtered.map.rows(10)[0].file, "src/lib.rs");
+        let symbols = index_symbol_matches(&root, "library_fn", 10, &db);
+        assert_eq!(symbols[0].0, "src/lib.rs");
     }
 }

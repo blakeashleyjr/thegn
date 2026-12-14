@@ -278,7 +278,9 @@ impl ScopeClamp {
 /// (and no flag), the safe `default_when_unset` applies (today's `read`).
 ///
 /// Returns the effective set and the innermost level that narrowed it — the
-/// "clamped by" the operator sees.
+/// "clamped by" the operator sees. When levels are present but none narrows
+/// (each grants every scope), the outermost present level is reported:
+/// [`ScopeClamp::Default`] means only that nothing was configured.
 pub fn resolve_serve_scopes(
     global: Option<ScopeSet>,
     profile: Option<ScopeSet>,
@@ -296,16 +298,24 @@ pub fn resolve_serve_scopes(
         return (default_when_unset, ScopeClamp::Default);
     }
     let mut eff = ScopeSet::universe();
-    let mut clamp = ScopeClamp::Default;
+    // `None` until a level actually narrows the running set; the outermost
+    // present level is the fallback so a configured-but-non-narrowing grant
+    // (e.g. all six scopes) is never misreported as the built-in `Default`.
+    let mut narrowed_by = None;
+    let mut outermost_present = None;
     for (level, which) in levels {
         if let Some(s) = level {
+            outermost_present.get_or_insert(which);
             let narrowed = eff.intersect(s);
             if narrowed != eff {
-                clamp = which;
+                narrowed_by = Some(which);
             }
             eff = narrowed;
         }
     }
+    let clamp = narrowed_by
+        .or(outermost_present)
+        .expect("at least one level is present here");
     (eff, clamp)
 }
 
@@ -1468,6 +1478,29 @@ mod tests {
         );
         assert_eq!(eff.to_csv(), "read");
         assert_eq!(clamp, ScopeClamp::Flag);
+    }
+
+    #[test]
+    fn serve_scopes_non_narrowing_level_is_not_reported_as_default() {
+        // THE-3357: a configured level granting every scope leaves the
+        // universe, but the grant came from config, not the built-in `read`
+        // default — "clamped by: default" would mislead the operator.
+        let read = ScopeSet::of(&[Scope::Read]);
+        let all = Some(ScopeSet::universe());
+        let (eff, clamp) = resolve_serve_scopes(all, None, None, None, read);
+        assert_eq!(eff, ScopeSet::universe());
+        assert_eq!(clamp, ScopeClamp::Global);
+        let (eff, clamp) = resolve_serve_scopes(None, None, None, all, read);
+        assert_eq!(eff, ScopeSet::universe());
+        assert_eq!(clamp, ScopeClamp::Flag);
+        // Several non-narrowing levels → the outermost present one.
+        let (_, clamp) = resolve_serve_scopes(None, all, all, all, read);
+        assert_eq!(clamp, ScopeClamp::Profile);
+        // A narrowing inner level still wins over the outer fallback.
+        let (eff, clamp) =
+            resolve_serve_scopes(all, None, Some(ScopeSet::of(&[Scope::Read])), None, read);
+        assert_eq!(eff.to_csv(), "read");
+        assert_eq!(clamp, ScopeClamp::Workspace);
     }
 
     #[test]

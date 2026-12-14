@@ -483,7 +483,7 @@ fn sticky_binding(
         return Ok(StickyBinding::Found(binding));
     }
     let Some(name) = tenancy.host.config_name() else {
-        if let Err(error) = db.tenancy_release(&tenancy.sandbox, unix_now()) {
+        if let Err(error) = crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now()) {
             tracing::debug!(%error, "release tenancy for host missing from config");
         }
         return Ok(StickyBinding::Missing);
@@ -491,7 +491,8 @@ fn sticky_binding(
     match crate::autoscale::db_host_def(db, name) {
         Ok(Some((_, binding))) => Ok(StickyBinding::Found(binding)),
         Ok(None) => {
-            if let Err(error) = db.tenancy_release(&tenancy.sandbox, unix_now()) {
+            if let Err(error) = crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now())
+            {
                 tracing::debug!(%error, "release tenancy for host missing from config");
             }
             Ok(StickyBinding::Missing)
@@ -595,12 +596,13 @@ pub(crate) fn place(
                 for candidate in std::iter::once(host.clone()).chain(alternates) {
                     if try_reserve(&db, &hosts, &candidate, worktree, &zone, mode, &resolved) {
                         record_event(&db, worktree, mode_tag(mode), candidate.as_str(), &trace);
+                        crate::autoscale::forget_queued_worktree(worktree);
                         if let Some(b) = binding_for(cfg, &candidate) {
                             return Ok(Some(b));
                         }
                         // Unresolvable binding (config changed mid-flight):
                         // release + fall to the next candidate.
-                        let _ = db.tenancy_release(worktree, unix_now()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                        let _ = crate::autoscale::release_tenancy(&db, worktree, unix_now()); // best-effort cache write
                     }
                 }
                 // Lost every race this round: re-snapshot + re-decide.
@@ -682,6 +684,7 @@ pub(crate) fn place(
                             TenancyMode::Packed,
                             &resolved,
                         ) {
+                            crate::autoscale::forget_queued_worktree(worktree);
                             record_event(
                                 &db,
                                 worktree,
@@ -968,6 +971,7 @@ fn try_spillover(
     if db.set_worktree_env(worktree, &env).is_err() {
         return false;
     }
+    crate::autoscale::forget_queued_worktree(worktree);
     record_event(db, worktree, "spillover", &format!("env:{env}"), trace);
     thegn_core::msg::info(&format!(
         "placement: pool exhausted — spilling {worktree} to provider env {env}"
@@ -1025,9 +1029,10 @@ pub(crate) fn mark_active(worktree: &str) {
 
 /// Release this worktree's tenancy (provision failure / worktree delete).
 pub(crate) fn release(worktree: &str) {
+    crate::autoscale::forget_queued_worktree(worktree);
     if let Ok(db) = Db::open() {
         // best-effort: the sweep is the backstop
-        let _ = db.tenancy_release(worktree, unix_now());
+        let _ = crate::autoscale::release_tenancy(&db, worktree, unix_now());
     }
 }
 
@@ -1038,6 +1043,7 @@ pub(crate) fn sweep_stale() {
         && n > 0
     {
         tracing::info!(target: "thegn::placement", swept = n, "released stale reservations");
+        crate::autoscale::note_capacity_freed();
     }
 }
 

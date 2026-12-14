@@ -522,6 +522,18 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 - **WHEN** the worktree closes
 - **THEN** the `-tgvpn` sidecar is removed and the ephemeral node de-registers
 
+### Requirement: Background close reports unreadable environment selections
+
+When a background close cannot read a worktree's environment selection, it
+SHALL send the warning through the shared close warning path before performing
+path-only sandbox cleanup.
+
+#### Scenario: An unreadable selection warns before path-only cleanup
+
+- **WHEN** a background close cannot read the worktree's environment selection
+- **THEN** the warning is delivered through the shared close warning path
+- **AND** cleanup proceeds by worktree path only
+
 ### Requirement: SealedTunnel profile has no direct host egress
 
 The `SealedTunnel` profile SHALL apply the same lockdown as `sealed` but route egress through the tunnel, MUST degrade to `network=none` when no VPN is configured, and plain `sealed` MUST refuse a VPN.
@@ -911,6 +923,22 @@ headlessly.
 - **THEN** the env is written to global config, the token is stored via the
   secret writer, and no secret is printed
 
+#### Scenario: `env create` refuses an empty token reference
+
+- **WHEN** `thegn env create <name> --provider fly --token-env ""` (or
+  `--token-file` with an empty or whitespace-only value) runs
+- **THEN** it fails naming the flag and writes no `api_key_env = "env:"` /
+  `"file:"` reference
+
+#### Scenario: A failed config write does not orphan a stored token
+
+- **WHEN** `thegn env create <name> --token <value>` stores a token but the
+  config write then fails, including while rewriting an env whose prior token
+  reference points to `env:` or another backend
+- **THEN** only the secret account owned by that create attempt is forgotten;
+  existing or concurrently committed credentials remain intact, and an
+  unreadable or invalid config fails before any token is stored
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -940,6 +968,13 @@ back over the refresh channel and pulse the waker (no idle polling).
   a token, and submits with bind-to-current-worktree
 - **THEN** the env is written, the token stored, and the current worktree is
   bound to that env
+
+#### Scenario: The wizard writes the env off the event loop
+
+- **WHEN** the user submits the Add-environment wizard
+- **THEN** the status line reads "creating environment …" at once, the config
+  write and secret store run on a blocking worker, and the worker posts the
+  created/failed status back over the refresh channel and pulses the waker
 
 #### Scenario: The Environments panel row actions manage a live env
 
@@ -1101,6 +1136,13 @@ location so a later `env up` can seed it again.
 - **THEN** `thegn env down` reports the pull result and whether the remote
   directory was removed, and clears the recorded remote location
 
+#### Scenario: A refused `--stop` leaves the sshfs projection mounted
+
+- **WHEN** `thegn env down --stop` runs on an SSH or local env (with or without
+  `data = "sshfs"`)
+- **THEN** it refuses before unmounting anything, so the projection stays
+  mounted
+
 ### Requirement: Host state is inspectable and failures are actionable
 
 thegn SHALL surface each host's state (state-machine position, runtime info,
@@ -1189,6 +1231,13 @@ setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
+When setup is enabled, a configured setup script that exists on the host MUST
+be read as host-backed setup content; unreadable or non-UTF-8 host scripts
+MUST be reported as a failed best-effort setup step. A missing host path, or
+a path that cannot exist on the host because an intermediate component is a
+file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
+setup-script resolution entirely. A resolution failure MUST NOT skip other
+host provisioning steps or record the success marker.
 
 #### Scenario: Agent logins ride into a host sandbox
 
@@ -1203,6 +1252,13 @@ blocking the pane).
 - **THEN** thegn removes only its marked MCP entries because the in-environment
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
+
+#### Scenario: Host parity without Nix skips Nix-dependent personal-layer steps
+
+- **WHEN** a host-backed sandbox uses the host-parity shell strategy with
+  `allow_nix = false`
+- **THEN** its plan omits closure transfer, profile installation, substitution,
+  and home-manager activation steps that require Nix
 
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
@@ -1812,7 +1868,23 @@ sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
-because the optional cache is absent.
+because the optional cache is absent. The fail-soft wrapper a sandbox executes
+SHALL be private to that launch identity and bound read-only; its host source
+SHALL not be inside any writable sandbox mount. Only its own fallback log
+directory SHALL be writable. If effective file access or a conflicting mount
+prevents that protection, auto mode SHALL use direct rustc. Private cache
+sources SHALL stay distinct for distinct worktree identities, sandbox names and
+destinations, even when their display or sanitized names match.
+
+#### Scenario: One sandbox cannot replace another's compiler wrapper
+
+- **WHEN** two sandboxes launch with compiler cache auto and one renames a file over its wrapper path
+- **THEN** the attempt fails on the read-only bind, and the other sandbox runs only the host-written wrapper from its own private directory
+
+#### Scenario: Unrestricted access cannot protect the wrapper source
+
+- **WHEN** compiler cache auto is requested with unrestricted file access or a writable mount covering the wrapper source
+- **THEN** the launch uses direct rustc without applying the compiler wrapper
 
 #### Scenario: The dev shell injects a disabled wrapper
 
@@ -2086,6 +2158,11 @@ Environment selection precedence SHALL be worktree > workspace > repo `.thegn.to
 
 - **WHEN** `thegn env set <remote> --workspace` has registered worktrees without their own env selection
 - **THEN** it prints how many existing worktrees will inherit the selection and asks for confirmation before saving it
+
+#### Scenario: Clearing a worktree selection that resolves to the same env is not a switch
+
+- **WHEN** a worktree and its workspace both select the same env and `thegn env clear` clears the worktree selection
+- **THEN** `env set` compares the env resolved before and after the write, finds it unchanged, and neither pulls the bound sandbox nor warns that the previous sandbox is still running
 
 ### Requirement: Host patterns have one grammar
 

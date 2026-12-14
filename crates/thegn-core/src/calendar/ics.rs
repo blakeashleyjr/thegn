@@ -1162,7 +1162,11 @@ struct Builder {
     end_reminders: Vec<u32>,
     organizer: String,
     categories: String,
-    last_modified: i64,
+    /// `LAST-MODIFIED`, the event's own modification time; preferred.
+    last_modified: Option<i64>,
+    /// `DTSTAMP`, the export time; only a fallback when `LAST-MODIFIED` is
+    /// absent, since feeds such as Google Calendar refresh it on every fetch.
+    dtstamp: Option<i64>,
     sequence: Option<u32>,
     extra: BTreeMap<String, String>,
     seen_singletons: BTreeSet<&'static str>,
@@ -1486,10 +1490,15 @@ impl Builder {
                 }
             }
             "LAST-MODIFIED" | "DTSTAMP" => {
-                if self.last_modified == 0
+                let slot = if line.name == "LAST-MODIFIED" {
+                    &mut self.last_modified
+                } else {
+                    &mut self.dtstamp
+                };
+                if slot.is_none()
                     && let Some(d) = parse_ics_datetime(&line.value)
                 {
-                    self.last_modified = d.and_utc().timestamp_millis();
+                    *slot = Some(d.and_utc().timestamp_millis());
                 }
             }
             // Anything else worth keeping for a round trip, but only the
@@ -1589,7 +1598,7 @@ impl Builder {
             }
         }
         e.reminders = self.reminders;
-        e.updated_at_ms = self.last_modified;
+        e.updated_at_ms = self.last_modified.or(self.dtstamp).unwrap_or(0);
         e.extra = self.extra;
         if !self.rrules.is_empty() || !self.rdates.is_empty() || !self.exdates.is_empty() {
             e.recurrence = Some(Recurrence {

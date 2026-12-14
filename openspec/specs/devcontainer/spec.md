@@ -139,7 +139,11 @@ thegn SHALL create separate canonical trust requests for `image`, `build`,
 `compose`, `mounts`, `ports`, `lifecycle`, and `features`. A category without a
 matching persisted approval MUST remain pending and MUST NOT apply, while
 other independently approved categories may apply and the worktree may open.
-Changing the canonical request SHALL require a new approval. Literal
+Changing the canonical request SHALL require a new approval. The `features`
+request SHALL include each feature's options and `overrideFeatureInstallOrder`,
+not only the feature ids. The `lifecycle` request SHALL keep each command's
+form, so an argv array and a shell string never share an approval, and its
+summary SHALL show argv elements shell-quoted. Literal
 `containerEnv` and `remoteEnv` entries SHALL apply without a category approval,
 but invalid environment-variable names MUST be dropped.
 
@@ -155,15 +159,34 @@ but invalid environment-variable names MUST be dropped.
 - **THEN** the new canonical `devcontainer.image` request is pending and the
   changed image is not used until approved
 
+#### Scenario: Changing feature options re-prompts
+
+- **WHEN** an approved feature's options or `overrideFeatureInstallOrder`
+  change
+- **THEN** `devcontainer.features` is pending and no feature install runs
+  until approved
+
+#### Scenario: Argv and shell lifecycle forms are distinct
+
+- **WHEN** a lifecycle command changes between `["sh","-c","a b"]`,
+  `["sh","-c","a","b"]` and the shell string `sh -c a b`
+- **THEN** each form is a distinct `devcontainer.lifecycle` request
+
 ### Requirement: Host environment substitution is allowlisted and non-secret
 
 thegn SHALL support workspace folder and basename substitutions,
 `${containerEnv:NAME}`, stable `${devcontainerId}`, and
-`${localEnv:NAME}`. Unknown substitution expressions SHALL remain verbatim.
-`${localEnv:NAME}` MUST read the host value only when `NAME` appears in the
-effective `sandbox.env_passthrough`; otherwise the result SHALL be empty and
-the variable name, but never its value, SHALL be reported. The native path
-SHALL use the path-preserving worktree mount for its workspace substitutions.
+`${localEnv:NAME}`, each with an optional `:default` suffix. The default is
+everything after the first colon following the variable name. Unknown
+substitution expressions SHALL remain verbatim. `${localEnv:NAME}` MUST read
+the host value only when `NAME` appears in the effective
+`sandbox.env_passthrough`; otherwise the result SHALL use the default (or empty
+when absent) and the bare variable name, but never its value, SHALL be
+reported as blocked. Unset container variables also use the default; a
+set-but-empty value remains empty. In the native path, explicitly declared
+`containerEnv` values are available to `${containerEnv:NAME}` lookups; image-
+provided container values are unavailable. The native path SHALL use the
+path-preserving worktree mount for its workspace substitutions.
 
 #### Scenario: A blocked local variable cannot cross into the container
 
@@ -228,7 +251,11 @@ map scalar feature options to the install environment, fetch in-container with
 deterministic fallback order. Fetched `installsAfter`/`dependsOn` metadata,
 dependency topological sorting, cycle handling, and generated-Dockerfile
 feature layering SHALL remain reserved and MUST NOT be represented as
-implemented behavior.
+implemented behavior. A scalar string feature value SHALL map to the feature's
+`version` option. Provision step IDs MUST be unique across the whole plan,
+including collisions between positional suffixes and another feature's short
+name; step labels SHALL retain the short name. A feature without a declared
+`version` option may ignore the runner's exported `VERSION` value.
 
 #### Scenario: Explicit feature override order takes priority
 
@@ -250,14 +277,19 @@ report recognized reserved repo fields, including `hostRequirements`, port
 attributes, `waitFor`, `userEnvProbe`, `shutdownAction`, remote-UID settings,
 `secrets`, `workspaceMount`, `overrideCommand`, compose override, and user
 settings beyond feature-user seeding. It SHALL ignore editor-only
-`customizations` without warning and SHALL report any other unknown top-level
+`customizations` and the descriptive metadata keys `name` and `$schema`
+without warning, and those keys MUST NOT by themselves make a config
+ineligible for the CLI provider. It SHALL report any other unknown top-level
 key as unknown and reserved. This inventory SHALL describe the fields known to
 this thegn version and MUST NOT promise automatic parity with the complete or
 future containers.dev reference.
 
 Image-label `devcontainer.metadata` inspection and merging SHALL remain
 reserved. Because selection and doctor do not inspect images, thegn MUST NOT
-claim to detect that label.
+claim to detect that label. The CLI provider MUST remain ineligible whenever
+image or feature metadata may affect its effective inputs and that merged
+configuration has not been checked. A refused native overlay request MUST
+also keep the raw config on the native path.
 
 #### Scenario: Privileged cannot be approved
 
@@ -276,16 +308,36 @@ claim to detect that label.
 - **WHEN** a selected file contains `customizations.vscode`
 - **THEN** it is ignored without a warning
 
+#### Scenario: Name and schema metadata stay silent
+
+- **WHEN** a selected file contains only `name`, `$schema`, and `image`
+- **THEN** no field is reported as unknown, reserved, or refused
+
+#### Scenario: A name does not hide unchecked image metadata
+
+- **WHEN** a named image config has no checked effective CLI configuration
+- **THEN** status does not report the CLI provider as ready and launch retains
+  the native OCI path
+
+#### Scenario: A refused mount stays on the native path
+
+- **WHEN** a named config requests a bind mount of a protected engine socket
+- **THEN** the native overlay reports the refusal and the raw config is not
+  passed to the CLI provider
+
 ### Requirement: Auto mode uses a safe CLI provider with native OCI fallback
 
 `[sandbox] devcontainer` SHALL accept `auto` and `off`, defaulting to `auto`.
 `off` MUST short-circuit before parsing or trust lookup. In `auto`, a local,
 unprojected config MAY be CLI-ready only when its container source and all
-requests are approved, it contains no refused/reserved/unknown field, and the
-bounded provider version probe succeeds. Raw repo JSON MUST NOT reach the CLI
-when those safety conditions fail. If the CLI is unavailable, degraded,
-ineligible, or fails to start, thegn SHALL retain the native OCI fallback for
-the supported approved subset.
+requests are approved, it contains no refused/reserved/unknown field, refused
+mount, or unchecked image/feature metadata, and the bounded provider version
+probe succeeds. Because the current status and startup paths do not inspect
+the CLI's merged configuration, configs with image or feature metadata remain
+on the native path. Raw repo JSON MUST NOT reach the CLI when these safety
+conditions fail. If the CLI is unavailable, degraded, ineligible, or fails to
+start, thegn SHALL retain the native OCI fallback for the supported approved
+subset.
 
 #### Scenario: Off bypasses the repo file
 

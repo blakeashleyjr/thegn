@@ -662,7 +662,10 @@ the agent step.
   project and provider on the first interactive launch: forward and remember,
   not now (this launch only), or never. The answer is stored per project, so
   later launches do not ask. A headless launch with no stored answer withholds
-  and prints the hint instead of blocking. `thegn doctor` and config validation
+  and prints the hint instead of blocking, except `thegn agent run` with a
+  Claude or Codex harness, which refuses instead of starting logged out. A
+  stored "forward" answer lifts that refusal, and a quota retry onto another
+  backend is checked again for its harness. `thegn doctor` and config validation
   report an unset Sprites value as waiting for that answer. Names you add to
   `env_passthrough` yourself are not affected. Not yet verified live.
 - **Sprites destroy needs proof.** After the provider accepts the DELETE,

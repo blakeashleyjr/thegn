@@ -165,3 +165,18 @@ fn held_stat_file_is_read_once_per_fill_without_reopening() {
     assert_eq!(reader.open_count, 1);
     assert!(reader.file.is_some());
 }
+
+#[test]
+fn missing_aggregate_line_clears_the_baseline_instead_of_averaging_across_it() {
+    let mut reader = BaseCpu::with_path("unused");
+    let mut primed = false;
+    assert_eq!(reader.fill_bytes(&mut primed, FIRST), (None, Vec::new()));
+    // A truncated or malformed read with no `cpu` line must not leave the old
+    // baseline in place for the next valid sample to diff against.
+    assert_eq!(
+        reader.fill_bytes(&mut primed, b"intr 1\n"),
+        (None, Vec::new())
+    );
+    assert_eq!(reader.fill_bytes(&mut primed, SECOND), (None, Vec::new()));
+    assert!(primed);
+}

@@ -275,6 +275,8 @@ Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
 to a 0600 file reference and rewrites only that account's token; an account
 defined in another config layer is skipped with a message to move it by hand.
+Issue-account tokens (`issues.issue_accounts[<name>].token`) follow the same
+rule.
 
 ### Tailing the event feed
 
@@ -368,7 +370,11 @@ on stderr. The combined flags retain the legacy hook-veto override and offline
 remote branch resolution. Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
-that name, and several matches are refused as ambiguous.
+that name, and several matches are refused as ambiguous. In ordinary mode, a local
+match, exact or short, is resolved without reading remote worktrees, so it wins over
+a remote worktree whose branch is literally that name; pass the remote worktree's
+path to remove it instead. With `--force` or `--yes --discard-sandbox`, an offline
+remote row recorded with the exact branch name keeps the legacy exact-match precedence.
 `thegn wt rm <target> --delete-branch` also force-deletes the worktree's branch
 with `git branch -D`, without checking whether it is merged. It refuses with
 the reason if that branch differs from the one recorded at creation, is the
@@ -652,7 +658,9 @@ the `host_discovery`/`tailnet` probe with the tailnet name and control URL
 redacted (`thegn doctor --full`, alias `--unredacted`, prints them). This is
 unrelated to `[sandbox.vpn]` (a sandbox's own egress tunnel). Promotion pins
 the reported node ID with the MagicDNS target and refuses to reuse that target
-if it is later reported with a different node ID.
+if it is later reported with a different node ID. If the target is already a
+host defined without a node ID, promotion refuses and names that alias; resolve
+the existing host definition before promoting the candidate.
 
 `thegn host add <target> --name <alias> --replace` takes over an alias with
 stale recorded state from a host no longer defined in configuration and clears
@@ -684,6 +692,11 @@ provider and saying the host keeps running and billing.
 Scale-down also keeps and warns by name about an engine
 host whose tenant count or last use cannot be read, or whose creation time and
 use are both unrecorded; it never treats that missing age as idle.
+If the scale-down tick cannot open its database or read host capacity, it
+warns with the error and says idle engine hosts remain running and billing;
+repeated warnings are quieted for 15 minutes. Queued worktrees receive a
+retry hint only after an observed capacity change, and a successful retry or
+worktree deletion removes them from the queue.
 
 `thegn fleet list [--env <name>] [--all] [--json]` lists every
 sandbox the configured `[env.<name>]` providers report (Sprites and Vercel
@@ -830,6 +843,10 @@ oversized worktree maps _partially_ and says so). The same map is a
 read-scope MCP tool (`semantic.map`) on `thegn mcp serve`.
 
 `thegn mcp install <name>` installs a declared `[mcp_servers.<name>]` source.
+The installed binary is assumed to be named `<name>`; when the package ships a
+differently named binary (for example `mcp-server-git` from
+`@modelcontextprotocol/server-git`), set `bin = "mcp-server-git"` in
+`[mcp_servers.<name>.source]`.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories
@@ -938,9 +955,11 @@ uses the `parked` token for those rows. Both are terse by default and take
 `--json`.
 
 `thegn agent backends [--agent <role>]` reports each configured backend's
-current usage headroom (`available`, `exhausted` or `unknown`) and the earliest
-reported reset time. `--json` emits a JSON array. Account paths are used for
-matching but are not included in the output. `thegn agent run --agent <role>`
+current usage headroom (`available`, `exhausted` or `unknown`) and its reset
+time. An active cooldown's reset takes priority; otherwise the time is the
+earliest future reset reported by a matching provider usage window. Expired
+usage resets are omitted. `--json` emits a JSON array. Account paths are used
+for matching but are not included in the output. `thegn agent run --agent <role>`
 prefers the first backend with known headroom, then uses the first eligible
 backend with unknown headroom when no known candidate remains. `--backend <name>`
 pins a backend for that run. With `--wait`, a recognized Claude, Codex or Pi

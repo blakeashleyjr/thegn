@@ -551,15 +551,24 @@ impl SubstCtx<'_> {
                 .map(str::to_string)
                 .unwrap_or_else(|| "${devcontainerId}".into()),
             _ => {
-                if let Some(var) = name.strip_prefix("localEnv:") {
-                    if local_env_allowed(var) {
-                        (self.local_env)(var).unwrap_or_default()
+                // `${localEnv:VAR:default}` / `${containerEnv:VAR:default}`:
+                // the default (everything after the first `:` following the
+                // name) replaces an unset or blocked variable.
+                let split = |rest: &'_ str| match rest.split_once(':') {
+                    Some((var, default)) => (var.to_string(), default.to_string()),
+                    None => (rest.to_string(), String::new()),
+                };
+                if let Some(rest) = name.strip_prefix("localEnv:") {
+                    let (var, default) = split(rest);
+                    if local_env_allowed(&var) {
+                        (self.local_env)(&var).unwrap_or(default)
                     } else {
-                        report.blocked_local_env.insert(var.to_string());
-                        String::new()
+                        report.blocked_local_env.insert(var);
+                        default
                     }
-                } else if let Some(var) = name.strip_prefix("containerEnv:") {
-                    (self.container_env)(var).unwrap_or_default()
+                } else if let Some(rest) = name.strip_prefix("containerEnv:") {
+                    let (var, default) = split(rest);
+                    (self.container_env)(&var).unwrap_or(default)
                 } else {
                     // Unknown variable: preserve it literally.
                     format!("${{{name}}}")
@@ -1104,6 +1113,36 @@ mod tests {
         assert_eq!(substitute("m=${localEnv:MISSING}", &ctx), "m=");
         // Unknown variables are preserved literally.
         assert_eq!(substitute("${weird}", &ctx), "${weird}");
+    }
+
+    #[test]
+    fn env_substitution_honors_default_after_variable_name() {
+        let ctx = SubstCtx {
+            local_workspace_folder: "/work/repo".into(),
+            container_workspace_folder: "/workspaces/repo".into(),
+            local_env: &|name| match name {
+                "SAFE" => Some("ok".into()),
+                "EMPTY" => Some(String::new()),
+                _ => None,
+            },
+            container_env: &|name| (name == "PATH").then(|| "/bin".into()),
+        };
+        let (value, report) = substitute_with_report(
+            "${localEnv:SAFE:d1}|${localEnv:UNSET:d2}|${localEnv:SECRET:d3}|\
+             ${localEnv:EMPTY:d4}|${localEnv:UNSET:http://x:1}|\
+             ${containerEnv:PATH:d5}|${containerEnv:NOPE:d6}",
+            &ctx,
+            &|name| name != "SECRET",
+        );
+        // Set wins; unset or blocked falls back to the default; a set-but-empty
+        // value stays empty (reference CLI semantics); the default keeps any
+        // further colons.
+        assert_eq!(value, "ok|d2|d3||http://x:1|/bin|d6");
+        // The allowlist and report see the bare name, not `NAME:default`.
+        assert_eq!(
+            report.blocked_local_env.iter().collect::<Vec<_>>(),
+            [&"SECRET".to_string()]
+        );
     }
 
     #[test]

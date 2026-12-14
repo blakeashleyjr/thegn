@@ -74,6 +74,14 @@ render a zero bar; an unavailable reading SHALL render as `—` (THE-3318).
 - **WHEN** a process is successfully sampled with no CPU delta
 - **THEN** its CPU cell renders zero and its bar has zero width
 
+#### Scenario: Unknown pane CPU uses the measured outside bucket
+
+- **WHEN** at least one sampled pane has unknown CPU and the attribution popup
+  has a sampler `other` CPU reading
+- **THEN** the popup SHALL report that `other` reading for `outside thegn`
+  instead of subtracting a partial pane sum from the system total
+- **AND** it SHALL keep the pane and attributed CPU readings unknown
+
 ### Requirement: Git spawn telemetry attributes source sites
 
 The live performance rollup SHALL attribute recorded Git spawns by source
@@ -211,6 +219,25 @@ the newly available metrics after the driver publishes them.
   discovery but before the retry cap
 - **THEN** a later slow sample reports the available temperature, power, and
   memory metrics
+
+### Requirement: AMD SMU sampling respects the runtime power gate
+
+The AMD SMU collector SHALL sample readable `gpu_metrics` data even when a
+card has no `power/runtime_status` gate. When the gate reports `suspended`,
+the collector MUST skip reading `gpu_metrics` so monitoring does not wake the
+card.
+
+#### Scenario: AMD card has no runtime status gate
+
+- **WHEN** an AMD card exposes readable `gpu_metrics` but has no
+  `power/runtime_status` file
+- **THEN** the collector samples and exposes its available SMU readings
+
+#### Scenario: AMD card is runtime-suspended
+
+- **WHEN** an AMD card's runtime status gate reports `suspended`
+- **THEN** the collector skips the `gpu_metrics` read and reports its readings
+  as unavailable
 
 ### Requirement: Doctor reports per-platform metric coverage
 

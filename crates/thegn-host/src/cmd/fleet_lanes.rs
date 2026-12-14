@@ -103,8 +103,24 @@ fn enqueue(
     brief_file: Option<&std::path::Path>,
     priority: i64,
 ) -> Result<(LaneRow, bool)> {
+    // One queue name per queue: surrounding whitespace must not split
+    // idempotency (`--queue "default "` is the `default` queue).
+    let queue = queue.trim();
+    anyhow::ensure!(!queue.is_empty(), "queue must not be empty");
     if let Some(row) = db.lane_for_issue(queue, spec.issue)? {
         return Ok((row, false));
+    }
+    // Rows written before queue normalization may retain padding. Treat those
+    // durable identities as the canonical queue too, so an upgrade does not
+    // create a duplicate attempt and queued event.
+    for existing in db
+        .lanes(None)?
+        .into_iter()
+        .filter(|row| row.queue.trim() == queue)
+    {
+        if let Some(row) = db.lane_for_issue(&existing.queue, spec.issue)? {
+            return Ok((row, false));
+        }
     }
     let brief_path = brief_file.map(resolve_brief_file).transpose()?;
     db.add_lane(NewLane {
@@ -186,7 +202,7 @@ mod tests {
     use super::{enqueue, resolve_brief_file};
     use super::{parse_spec, render_row_text};
     use clap::Parser;
-    use thegn_core::db::{Db, LaneRow};
+    use thegn_core::db::{Db, LaneRow, NewLane};
 
     #[test]
     fn parses_lane_issue_and_optional_model_reviewer_base() {
@@ -274,6 +290,45 @@ mod tests {
         let (again, inserted) = enqueue(&db, spec, "default", Some(&brief), 0).unwrap();
         assert!(!inserted);
         assert_eq!(again.id, first.id);
+    }
+
+    #[test]
+    fn queue_whitespace_does_not_split_idempotency() {
+        // Regression (THE-3296): the queue was stored untrimmed, so
+        // `--queue "default "` and `--queue default` queued one issue twice.
+        let db = Db::open_memory().unwrap();
+        let spec = parse_spec("THE-2963").unwrap();
+        let (first, inserted) = enqueue(&db, spec, "default ", None, 0).unwrap();
+        assert!(inserted);
+        assert_eq!(first.queue, "default");
+        let (again, inserted) = enqueue(&db, spec, " default", None, 0).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        assert!(enqueue(&db, spec, "   ", None, 0).is_err());
+    }
+
+    #[test]
+    fn enqueue_finds_pre_normalization_padded_queue_identity() {
+        let db = Db::open_memory().unwrap();
+        let (seeded, inserted) = db
+            .add_lane(NewLane {
+                queue: "default ",
+                issue: "THE-2963",
+                model: None,
+                reviewer: None,
+                base: None,
+                brief_path: None,
+                priority: 0,
+            })
+            .unwrap();
+        assert!(inserted);
+
+        let (again, inserted) =
+            enqueue(&db, parse_spec("THE-2963").unwrap(), "default", None, 0).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, seeded.id);
+        assert_eq!(again.queue, "default ");
+        assert_eq!(db.lanes(None).unwrap().len(), 1);
     }
 
     #[test]

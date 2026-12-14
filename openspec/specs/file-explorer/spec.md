@@ -143,6 +143,31 @@ providers without the corresponding caps.
 - **THEN** the private config is prepared, the accent theme regenerated, git
   status and control plugins active — identical to the pre-seam behavior
 
+### Requirement: Drawer control messages survive PTY read boundaries and exact paths
+
+The host SHALL decode the drawer control channel as a stream per visible drawer
+pane. Bytes from an unterminated `ESC ]` MUST be carried into the next PTY read
+up to 12,352 wire bytes, enough for a 4 KiB native path encoded at three bytes
+per byte plus the OSC framing. A fresh `ESC` interrupts an unterminated OSC and
+starts a new escape sequence. Each complete command in a read MUST be yielded
+once and in order. Carry MUST be cleared when the drawer is hidden or restored.
+The versioned `editor;v1;` payload SHALL be percent-encoded path bytes; the host
+MUST decode it byte-exact to a path and open that exact path. It MUST reject
+legacy unversioned editor frames, relative paths, malformed escapes, embedded
+NULs and raw control bytes instead of opening a guessed path.
+
+#### Scenario: A close message split across two reads
+
+- **WHEN** yazi's `ESC ] 5379;close BEL` arrives as `ESC ] 5379;cl` in one PTY
+  read and `ose BEL` in the next
+- **THEN** the drawer closes once
+
+#### Scenario: A filename with non-UTF-8 or terminator bytes
+
+- **WHEN** the hovered file's name holds a non-UTF-8 byte, a `BEL` or `ESC \`
+- **THEN** the plugin percent-encodes those bytes, the host decodes and opens
+  the exact path, and no truncated or substituted path is opened
+
 ### Requirement: The drawer file manager reports a probe
 
 The selected file-manager provider SHALL report a `ProbeReport` in

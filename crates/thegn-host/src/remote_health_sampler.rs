@@ -616,7 +616,7 @@ mod tests {
                 "sprite restarted: likely out of memory (3.8 GB of 4.0 GB used before the restart)"
             )
         );
-        let journal = db.remote_events("sx/s1", 10).unwrap();
+        let journal = db.remote_events("sx/s1", NOW + 600_000, 10).unwrap();
         assert_eq!(journal.len(), 1);
         assert_eq!(journal[0].kind, "restart");
         let unread = db.get_unread_notifications().unwrap();
@@ -630,7 +630,10 @@ mod tests {
         };
         assert!(again.is_empty());
         assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
-        assert_eq!(db.remote_events("sx/s1", 10).unwrap().len(), 1);
+        assert_eq!(
+            db.remote_events("sx/s1", NOW + 600_000, 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]

@@ -433,7 +433,7 @@ fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
             .contains(&std::fs::canonicalize(&fx.state).unwrap())
     );
     assert!(plan.isolate_net && plan.new_session && plan.die_with_parent);
-    let argv = wrap_argv(Path::new("/opt/bwrap"), &plan, &["true".to_string()]);
+    let argv = wrap_argv(Path::new("/opt/bwrap"), &plan, &["true".to_string()]).unwrap();
     assert_eq!(argv[0], "/opt/bwrap");
     assert!(!argv.iter().any(|a| a == "--share-net"));
     assert!(argv.iter().any(|a| a == "--new-session"));

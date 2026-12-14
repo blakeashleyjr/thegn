@@ -229,6 +229,11 @@ pub fn probe_net_path() -> crate::MediumSelection {
 impl StatsSampler {
     /// `disk_path` is any path on the filesystem whose free-space % feeds the
     /// `disk` masthead widget (the worktrees dir).
+    ///
+    /// On macOS, construct and sample this sampler on the same thread. Thermal
+    /// sensor discovery is cached in thread-local CoreFoundation references;
+    /// constructing here and sampling on another thread repeats discovery and
+    /// keeps the first thread's cache alive until that thread exits.
     pub fn new(disk_path: std::path::PathBuf) -> Self {
         // Only the subsystems we read; processes are deliberately excluded.
         let sys = System::new_with_specifics(refresh_kind_for_platform(cfg!(target_os = "linux")))
