@@ -189,7 +189,8 @@ impl Db {
              pending_content_revision=NULL, pending_prompt=NULL, \
              pending_expected_head_oid=NULL, pending_role=NULL, \
              pending_worktree_path=NULL \
-             WHERE id=?2 AND task_kind=?3 AND source_key=?4 AND status<>?1 \
+             WHERE id=?2 AND task_kind=?3 AND source_key=?4 \
+               AND (status<>?1 OR (?6 IS NOT NULL AND source_revision<>?6)) \
                AND source_revision=?5 \
                AND (status NOT IN ('spawning','running') OR (\
                     (pending_source_revision IS NULL \
@@ -235,6 +236,23 @@ impl Db {
             "UPDATE agent_dispatches SET status=?1 \
              WHERE id=?2 AND task_kind=?3 AND source_key IS NOT NULL",
             params![status.as_str(), id, REVIEW_TASK_KIND],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Change the lifecycle state only while the invocation still owns the
+    /// claimed revision. A refresh may have resolved or replaced the row.
+    pub fn update_review_task_status_if_running(
+        &self,
+        id: i64,
+        source_revision: &str,
+        status: AgentDispatchStatus,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches SET status=?1 \
+             WHERE id=?2 AND task_kind=?3 AND source_key IS NOT NULL \
+               AND status='running' AND source_revision=?4",
+            params![status.as_str(), id, REVIEW_TASK_KIND, source_revision],
         )?;
         Ok(changed > 0)
     }
@@ -297,6 +315,26 @@ impl Db {
                  next_forge_action_at_ms=?1, status=?2 \
              WHERE id=?3 AND task_kind=?4 AND source_key IS NOT NULL",
             params![next_action_at_ms, status.as_str(), id, REVIEW_TASK_KIND],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Persist provider backoff only while the handoff still owns its claimed
+    /// revision; in particular, never overwrite a concurrent Done transition.
+    pub fn record_review_forge_attempt_if_running(
+        &self,
+        id: i64,
+        source_revision: &str,
+        next_action_at_ms: Option<i64>,
+        status: AgentDispatchStatus,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches \
+             SET forge_action_attempts=forge_action_attempts+1, \
+                 next_forge_action_at_ms=?1, status=?2 \
+             WHERE id=?3 AND task_kind=?4 AND source_key IS NOT NULL \
+               AND status='running' AND source_revision=?5",
+            params![next_action_at_ms, status.as_str(), id, REVIEW_TASK_KIND, source_revision],
         )?;
         Ok(changed > 0)
     }
@@ -525,6 +563,45 @@ mod tests {
         assert_eq!(row.status, AgentDispatchStatus::Running);
         assert!(!db.promote_review_task_pending(id).unwrap());
         assert_eq!(db.get_review_task(id).unwrap().unwrap().prompt, "first");
+    }
+
+    #[test]
+    fn pending_clear_and_promotion_write_orders_are_conditional() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        db.claim_review_task(id, "r1").unwrap();
+        db.upsert_review_task(&task("r2", "stale")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        let clear = ReviewTaskPendingClear {
+            dispatch_id: id,
+            source_key: row.source_key.clone(),
+            source_revision: "r1".into(),
+            pending_source_revision: "r2".into(),
+        };
+
+        // Refresh clears first; the handoff's promotion then misses and must
+        // continue from the still-Running active row.
+        assert!(db.clear_review_task_pending(&clear).unwrap());
+        assert!(!db.promote_review_task_pending(id).unwrap());
+        let active = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(active.status, AgentDispatchStatus::Running);
+        assert!(active.pending_source_revision.is_none());
+
+        // A second pending revision demonstrates the reverse ordering: the
+        // handoff promotes first and refresh's stale conditional clear misses.
+        db.upsert_review_task(&task("r3", "stale again")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        let clear = ReviewTaskPendingClear {
+            dispatch_id: id,
+            source_key: row.source_key.clone(),
+            source_revision: row.source_revision.clone(),
+            pending_source_revision: row.pending_source_revision.clone().unwrap(),
+        };
+        assert!(db.promote_review_task_pending(id).unwrap());
+        assert!(!db.clear_review_task_pending(&clear).unwrap());
+        let queued = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(queued.status, AgentDispatchStatus::Queued);
+        assert_eq!(queued.source_revision, "r3");
     }
 
     #[test]

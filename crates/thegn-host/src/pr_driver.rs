@@ -1423,15 +1423,41 @@ fn refresh_review_tasks(
             )),
         }
     }
+    let mut missed_pending_clear = false;
     for clear in plan.pending_clears {
-        if let Err(error) = db.clear_review_task_pending(&clear) {
-            out.warnings.push(format!(
+        match db.clear_review_task_pending(&clear) {
+            Ok(true) => {}
+            Ok(false) => missed_pending_clear = true,
+            Err(error) => out.warnings.push(format!(
                 "PR #{} stale review revision could not be cleared: {error}",
                 item.number
-            ));
+            )),
         }
     }
-    for upsert in plan.upserts {
+    let mut upserts = plan.upserts;
+    if missed_pending_clear {
+        // The handoff may have promoted the stale pending snapshot just before
+        // our conditional clear. Reconcile once against the now-current roster
+        // so that revision is replaced by the snapshot in this refresh.
+        match db.list_review_tasks() {
+            Ok(rows) => {
+                let current: Vec<ExistingReviewTask> =
+                    rows.iter().map(ExistingReviewTask::from).collect();
+                match reconcile_review_tasks(&snapshot, context, &current) {
+                    Ok(retry) => upserts.extend(retry.upserts),
+                    Err(error) => out.warnings.push(format!(
+                        "PR #{} stale review revision could not be reconciled: {error}",
+                        item.number
+                    )),
+                }
+            }
+            Err(error) => out.warnings.push(format!(
+                "PR #{} stale review revision could not be rechecked: {error}",
+                item.number
+            )),
+        }
+    }
+    for upsert in upserts {
         let revised = upsert.existing_id.is_some();
         match db.upsert_review_task(&upsert) {
             Ok(_) => {
@@ -1454,7 +1480,7 @@ fn refresh_review_tasks(
         }
     }
 
-    let issue_id = format!("pr:{}:{}#{}", item.forge, repository, item.number);
+    let issue_id = thegn_core::pr_review_tasks::review_issue_id(&context, item.number);
     let has_task = db.list_review_tasks().is_ok_and(|rows| {
         rows.into_iter()
             .any(|row| row.issue_id == issue_id && row.status != AgentDispatchStatus::Done)

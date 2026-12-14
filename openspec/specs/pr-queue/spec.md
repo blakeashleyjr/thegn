@@ -42,21 +42,25 @@ rather than treating missing data as resolution.
 ### Requirement: Thread identity deduplicates and revisions update in place
 
 thegn SHALL create at most one active roster task for each canonical
-forge/repository/pull-request/provider-thread identity. It SHALL compute a
-bounded deterministic revision from that thread's current snapshot, SHALL make
+forge-host/repository/pull-request/provider-thread identity. Legacy rows whose
+host cannot be established SHALL not be resolved by another host's snapshot.
+It SHALL compute a bounded deterministic revision from that thread's current
+snapshot, SHALL make
 an unchanged revision a no-op, and SHALL revise the same durable row when its
 anchor or comments change. A new revision SHALL requeue terminal or
 human-parked work while retaining the admission state of a running task. A
 provider thread observed resolved SHALL transition its existing task to done
-and record the resolved thread's revision, so a later un-resolve with no new
-comment and the same head requeues the task. When a provider reports its
-thread list complete (no further page), a task of that pull request whose
-thread is absent SHALL transition to done; an incomplete or unknown list SHALL
-leave such tasks unchanged. When a running task's thread returns to the
+and record the resolved thread's revision and observation time, so an older
+unresolved snapshot cannot reopen the task and a later un-resolve with no new
+comment and the same head requeues it. A complete thread list SHALL require a
+present, valid node list and an explicit no-next-page result. When a provider
+reports that complete list, a task of that pull request whose thread is absent
+SHALL transition to done; an incomplete or unknown list SHALL leave such tasks
+unchanged. When a running task's thread returns to the
 revision the run is working on, a different pending revision SHALL be
 discarded rather than promoted when the run ends. A long thread's revision
-SHALL cover its newest comments, so an edit past the first window still
-revises the task.
+SHALL cover its newest comments and comment IDs, so an edit or delete-plus-add
+past the first window still revises the task.
 
 Each create/revision SHALL capture the current configured `[pr_queue] agent`
 role and resolved review prompt, using `TaskKind::PrReview` validation and

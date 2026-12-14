@@ -4523,12 +4523,13 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
         return;
     };
     for task in tasks {
-        let Some((forge, repository, pr_number)) = parse_review_issue_id(&task.issue_id) else {
+        let Some((forge, host, repository, pr_number)) = parse_review_issue_id(&task.issue_id) else {
             continue;
         };
         let Some(queue_row) = panel.pr_queue.iter().find(|row| {
             row.number == pr_number
                 && row.forge == forge
+                && host.is_none_or(|host| row.forge_host.as_deref() == Some(host))
                 && (task.worktree_path.is_empty()
                     || row.worktree.as_deref() == Some(task.worktree_path.as_str())
                     || row.repo_root == task.worktree_path)
@@ -4547,7 +4548,7 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
             let context = thegn_core::pr_review_tasks::PrReviewTaskContext {
                 forge,
                 repository,
-                pr_url: "",
+                pr_url: queue_row.pr_url.as_deref().unwrap_or_default(),
                 pr_title: "",
                 base: queue_row.base_branch.as_str(),
                 worktree_path: task.worktree_path.as_str(),
@@ -4603,11 +4604,23 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
     }
 }
 
-fn parse_review_issue_id(issue_id: &str) -> Option<(&str, &str, u64)> {
+fn parse_review_issue_id(issue_id: &str) -> Option<(&str, Option<&str>, &str, u64)> {
     let rest = issue_id.strip_prefix("pr:")?;
-    let (forge, repo_pr) = rest.split_once(':')?;
+    let (forge, host, repo_pr) = match rest.split_once('|') {
+        Some((forge_host, repo_pr)) => {
+            let (forge, host) = forge_host.split_once('@')?;
+            if forge.is_empty() || host.is_empty() {
+                return None;
+            }
+            (forge, Some(host), repo_pr)
+        }
+        None => {
+            let (forge, repo_pr) = rest.split_once(':')?;
+            (forge, None, repo_pr)
+        }
+    };
     let (repository, number) = repo_pr.rsplit_once('#')?;
-    Some((forge, repository, number.parse().ok()?))
+    Some((forge, host, repository, number.parse().ok()?))
 }
 
 fn parse_review_task_notification(

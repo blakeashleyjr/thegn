@@ -994,6 +994,40 @@ mod tests {
     }
 
     #[test]
+    fn doctor_reports_tracker_armed_for_repo_only_autopilot() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_at(&dir.path().join("doctor.db")).unwrap();
+        db.put_workspace(&root, "example", "repo").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.workspace.insert(
+            "example".into(),
+            thegn_core::config::WorkspaceConfig {
+                repo_path: Some(root),
+                autopilot: thegn_core::config::AutopilotOverlay {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(!cfg.autopilot.enabled);
+
+        let facts = producer_facts(&cfg, Some(&db));
+        let tracker = facts
+            .kinds
+            .iter()
+            .find(|(kind, _, _)| kind == "tracker")
+            .expect("tracker kind reported");
+        assert!(tracker.1, "doctor must include registered repo autopilot");
+    }
+
+    #[test]
     fn agent_ok_and_miss() {
         assert_eq!(lv(&check_agent("a", Some("claude"))), Level::Ok);
         assert_eq!(lv(&check_agent("a", Some("codex"))), Level::Fail);

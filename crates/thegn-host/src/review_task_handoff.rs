@@ -14,7 +14,7 @@ use thegn_core::config::{Config, PrQueueConfig};
 use thegn_core::db::Db;
 use thegn_core::forge::{Forge, ForgeError, PrRef, RepoRef};
 use thegn_core::issue::{AgentDispatchStatus, ReviewTaskRecord};
-use thegn_core::pr_review_tasks::ReviewTaskResolution;
+use thegn_core::pr_review_tasks::{ReviewTaskResolution, resolved_revision_marker};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 
@@ -206,9 +206,18 @@ fn handle_loaded(
         Ok(None) => return "review task disappeared while its agent was running".into(),
         Err(error) => return format!("review task could not be reloaded: {error}"),
     };
+    if current.status == AgentDispatchStatus::Done {
+        return "review task was resolved while its agent was running".into();
+    }
     if current.source_revision != task.source_revision {
-        if let Err(error) = db.update_review_task_status(task.id, AgentDispatchStatus::Queued) {
-            return format!("review task was revised but could not be requeued: {error}");
+        match db.update_review_task_status_if_running(
+            task.id,
+            &task.source_revision,
+            AgentDispatchStatus::Queued,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return describe_current_task(db, task.id, "review task changed while running"),
+            Err(error) => return format!("review task was revised but could not be requeued: {error}"),
         }
         return "review task changed while running; latest revision requeued".into();
     }
@@ -232,10 +241,30 @@ fn handle_loaded(
         HeadVerdict::Verified(head) => head,
         HeadVerdict::NoMovement => {
             if pending_feedback {
-                if let Err(error) = db.promote_review_task_pending(task.id) {
-                    return format!("review task was revised but could not be requeued: {error}");
+                match db.promote_review_task_pending(task.id) {
+                    Ok(true) => {
+                        return "review task changed while running; latest revision requeued".into();
+                    }
+                    Ok(false) => match db.get_review_task(task.id) {
+                        Ok(Some(latest))
+                            if latest.status == AgentDispatchStatus::Running
+                                && latest.source_revision == task.source_revision
+                                && latest.pending_source_revision.is_none() => {}
+                        Ok(_) => {
+                            return describe_current_task(
+                                db,
+                                task.id,
+                                "review task changed while running",
+                            );
+                        }
+                        Err(error) => {
+                            return format!("review task could not be reloaded: {error}");
+                        }
+                    },
+                    Err(error) => {
+                        return format!("review task was revised but could not be requeued: {error}");
+                    }
                 }
-                return "review task changed while running; latest revision requeued".into();
             }
             return park(db, &task, "agent exited without a verified PR head change");
         }
@@ -247,10 +276,24 @@ fn handle_loaded(
     // content revision is new feedback: promote it on the same unique row and
     // never resolve the old prompt/thread against it.
     if pending_feedback {
-        if let Err(error) = db.promote_review_task_pending(task.id) {
-            return format!("review task was revised but could not be requeued: {error}");
+        match db.promote_review_task_pending(task.id) {
+            Ok(true) => return "review task changed while running; latest revision requeued".into(),
+            Ok(false) => match db.get_review_task(task.id) {
+                Ok(Some(latest))
+                    if latest.status == AgentDispatchStatus::Running
+                        && latest.source_revision == task.source_revision
+                        && latest.pending_source_revision.is_none() => {}
+                Ok(_) => {
+                    return describe_current_task(
+                        db,
+                        task.id,
+                        "review task changed while running",
+                    );
+                }
+                Err(error) => return format!("review task could not be reloaded: {error}"),
+            },
+            Err(error) => return format!("review task was revised but could not be requeued: {error}"),
         }
-        return "review task changed while running; latest revision requeued".into();
     }
 
     let Some((owner, repo)) = context.repository.split_once('/') else {
@@ -387,21 +430,49 @@ fn park_after_forge_error(
         task.forge_action_attempts,
         thegn_core::util::now_ms(),
     );
-    if let Err(persist_error) =
-        db.record_review_forge_attempt(task.id, next, AgentDispatchStatus::WaitingHuman)
-    {
-        return format!("{reason}; durable backoff failed: {persist_error}");
+    match db.record_review_forge_attempt_if_running(
+        task.id,
+        &task.source_revision,
+        next,
+        AgentDispatchStatus::WaitingHuman,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return describe_current_task(db, task.id, &reason),
+        Err(persist_error) => return format!("{reason}; durable backoff failed: {persist_error}"),
     }
     notify_human(db, task, &reason);
     reason
 }
 
 fn park(db: &Db, task: &ReviewTaskRecord, reason: &str) -> String {
-    if let Err(error) = db.update_review_task_status(task.id, AgentDispatchStatus::WaitingHuman) {
-        return format!("{reason}; status persistence failed: {error}");
+    match db.update_review_task_status_if_running(
+        task.id,
+        &task.source_revision,
+        AgentDispatchStatus::WaitingHuman,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return describe_current_task(db, task.id, reason),
+        Err(error) => return format!("{reason}; status persistence failed: {error}"),
     }
     notify_human(db, task, reason);
     reason.to_string()
+}
+
+fn describe_current_task(db: &Db, id: i64, fallback: &str) -> String {
+    match db.get_review_task(id) {
+        Ok(Some(task)) if task.status == AgentDispatchStatus::Done => {
+            "review task was resolved while the agent was running".into()
+        }
+        Ok(Some(task)) if task.status == AgentDispatchStatus::Queued => {
+            "review task was refreshed and queued while the agent was running".into()
+        }
+        Ok(Some(task)) if task.pending_source_revision.is_some() => {
+            "review task has newer pending feedback; refresh or retry is required".into()
+        }
+        Ok(Some(_)) => fallback.to_string(),
+        Ok(None) => "review task disappeared while the agent was running".into(),
+        Err(error) => format!("{fallback}; current task state could not be checked: {error}"),
+    }
 }
 
 fn notify_human(db: &Db, task: &ReviewTaskRecord, reason: &str) {
@@ -425,14 +496,21 @@ fn finish_resolved(
         dispatch_id: task.id,
         source_key: task.source_key.clone(),
         source_revision: task.source_revision.clone(),
-        // Keep the active revision: a refresh fetched before this provider
-        // call still shows the thread unresolved and must not read as a reopen.
-        resolved_revision: None,
+        // Fence any refresh fetched before the provider mutation completed.
+        // A later unresolved observation is a real reopen, even with no new
+        // comment and the same PR head.
+        resolved_revision: Some(resolved_revision_marker(
+            &task.source_revision,
+            thegn_core::util::now(),
+        )),
         forge: task
             .issue_id
             .strip_prefix("pr:")
-            .and_then(|rest| rest.split_once(':'))
-            .map(|(forge, _)| forge)
+            .and_then(|rest| {
+                rest.split_once('@')
+                    .map(|(forge, _)| forge)
+                    .or_else(|| rest.split_once(':').map(|(forge, _)| forge))
+            })
             .unwrap_or_default()
             .to_string(),
         repository: context.repository.clone(),
@@ -684,6 +762,39 @@ mod tests {
     }
 
     #[test]
+    fn refresh_resolution_is_not_reopened_by_handoff_error_parking() {
+        let db = Db::open_memory().unwrap();
+        let queued = task(&db);
+        assert!(db.claim_review_task(queued.id, &queued.source_revision).unwrap());
+        let transition = ReviewTaskResolution {
+            dispatch_id: queued.id,
+            source_key: queued.source_key.clone(),
+            source_revision: queued.source_revision.clone(),
+            resolved_revision: Some("resolved-revision".into()),
+            forge: "fake".into(),
+            repository: "acme/widget".into(),
+            pr_number: 22,
+            thread_id: "thread-22".into(),
+            path: "src/lib.rs".into(),
+            line: Some(9),
+            head_oid: "new-head".into(),
+            worktree_path: queued.worktree_path.clone(),
+        };
+        assert!(db.resolve_review_task(&transition).unwrap());
+
+        let message = park_after_forge_error(
+            &db,
+            &queued,
+            "post-agent PR refresh",
+            &ForgeError::Offline,
+        );
+        assert!(message.contains("resolved"));
+        let current = db.get_review_task(queued.id).unwrap().unwrap();
+        assert_eq!(current.status, AgentDispatchStatus::Done);
+        assert_eq!(current.source_revision, "resolved-revision");
+    }
+
+    #[test]
     fn handle_without_configured_agent_leaves_unclaimed_revision_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("handle.db")).unwrap();
@@ -792,6 +903,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("resolve.db")).unwrap();
         let task = task(&db);
+        db.claim_review_task(task.id, &task.source_revision).unwrap();
         let unsupported = park_after_forge_error(
             &db,
             &task,
@@ -806,6 +918,8 @@ mod tests {
 
         db.update_review_task_status(task.id, AgentDispatchStatus::Queued)
             .unwrap();
+        let current = db.get_review_task(task.id).unwrap().unwrap();
+        db.claim_review_task(task.id, &current.source_revision).unwrap();
         let current = db.get_review_task(task.id).unwrap().unwrap();
         park_after_forge_error(
             &db,

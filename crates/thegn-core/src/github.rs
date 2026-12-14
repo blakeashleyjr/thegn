@@ -33,6 +33,77 @@ struct GhDeadlineRule {
     cap: usize,
 }
 
+#[cfg(test)]
+mod review_window_tests {
+    use super::{CONVERSATION_QUERY, parse_conversation};
+    use crate::agent_task::{TaskKind, default_prompt};
+    use crate::issue::AgentDispatchStatus;
+    use crate::pr_review_tasks::{
+        ExistingReviewTask, PrReviewTaskContext, reconcile_review_tasks,
+    };
+    use crate::review::PrReviewSnapshot;
+
+    #[test]
+    fn conversation_query_window_revises_task_prompt_for_the_newest_comment() {
+        assert!(CONVERSATION_QUERY.contains("comments(last:64)"));
+        assert!(CONVERSATION_QUERY.contains("nodes{id author{login} body createdAt diffHunk}"));
+
+        let make_response = |last_body: &str| {
+            let comments = (2..=65)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("COMMENT_{index}"),
+                        "author": {"login": "reviewer"},
+                        "body": if index == 65 { last_body } else { "older feedback" },
+                        "createdAt": "2026-12-13T12:00:00Z",
+                        "diffHunk": "@@ -1 +1 @@"
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
+                "id":"THREAD_1","isResolved":false,"path":"src/lib.rs","line":42,
+                "comments":{"nodes":comments}
+            }]}})
+        };
+        let make_snapshot = |body: &str| PrReviewSnapshot {
+            pr_number: 22,
+            head_oid: "HEAD_1".into(),
+            conversation: parse_conversation(&make_response(body)),
+            ..Default::default()
+        };
+        let context = PrReviewTaskContext {
+            forge: "github",
+            repository: "acme/widget",
+            pr_url: "https://github.com/acme/widget/pull/22",
+            pr_title: "Review feedback",
+            base: "main",
+            worktree_path: "/wt/feature",
+            role: "coder",
+            prompt_template: default_prompt(TaskKind::PrReview),
+        };
+        let before = reconcile_review_tasks(&make_snapshot("old tail"), context, &[]).unwrap();
+        let prior = ExistingReviewTask {
+            id: 7,
+            issue_id: before.upserts[0].issue_id.clone(),
+            source_key: before.upserts[0].source_key.clone(),
+            source_revision: before.upserts[0].source_revision.clone(),
+            content_revision: before.upserts[0].content_revision.clone(),
+            pending_source_revision: None,
+            pending_content_revision: None,
+            status: AgentDispatchStatus::Queued,
+        };
+        let after = reconcile_review_tasks(
+            &make_snapshot("edited comment 65"),
+            context,
+            &[prior],
+        )
+        .unwrap();
+        assert_eq!(after.upserts[0].existing_id, Some(7));
+        assert_ne!(before.upserts[0].source_revision, after.upserts[0].source_revision);
+        assert!(after.upserts[0].prompt.contains("edited comment 65"));
+    }
+}
+
 const GH_DEADLINE_TABLE: &[GhDeadlineRule] = &[
     GhDeadlineRule {
         command: &["pr", "diff"],
@@ -1279,7 +1350,7 @@ repository(owner:$owner,name:$name){pullRequest(number:$number){\
 comments(first:100){nodes{author{login} body createdAt}}\
 reviews(first:100){nodes{author{login} state body submittedAt}}\
 reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved path line \
-comments(first:50){nodes{author{login} body createdAt diffHunk}}}}}}}";
+comments(last:64){nodes{id author{login} body createdAt diffHunk}}}}}}}";
 
 /// Fetch the deep conversation feed (comments + reviews + review threads) in one
 /// `gh api graphql` round trip.
@@ -2270,7 +2341,7 @@ mod review_args_tests {
 mod current_pr_target_tests {
     use super::GhError;
     use crate::forge::model::{MergeMethod, ReviewState};
-    use crate::forge::{CreateIssueOpts, Forge, PrRef};
+    use crate::forge::{CreateIssueOpts, Forge, PrRef, RepoRef};
     use crate::github::GithubCli;
     use crate::remote::GitLoc;
     use std::path::{Path, PathBuf};
@@ -2282,6 +2353,7 @@ for arg in "$@"; do printf '%s|' "$arg" >> "$FAKE_GH_LOG"; done
 printf '\n' >> "$FAKE_GH_LOG"
 case "$1 $2" in
   "pr list") printf '%s\n' "$FAKE_GH_ROWS" ;;
+  "api graphql") cat "$FAKE_GH_CONVERSATION_FILE" ;;
   "pr view") state=$(cat "$FAKE_GH_STATE_FILE"); printf '%s\n' "{\"number\":42,\"title\":\"t\",\"state\":\"$state\",\"url\":\"https://github.com/org/base/pull/42\",\"headRefName\":\"feature\",\"headRefOid\":\"abc123\",\"baseRefName\":\"main\"}" ;;
   "run list") printf '%s\n' '[{"databaseId":7,"conclusion":"FAILURE","headSha":"abc123"}]' ;;
   "issue create") printf '%s\n' 'https://github.com/org/base/issues/9' ;;
@@ -2309,6 +2381,9 @@ esac
         }
         fn set_pr_state(&self, state: &str) {
             std::fs::write(self.bin.path().join("pr-state"), state).unwrap();
+        }
+        fn set_conversation(&self, json: &str) {
+            std::fs::write(self.bin.path().join("conversation.json"), json).unwrap();
         }
         fn calls(&self) -> Vec<String> {
             std::fs::read_to_string(self.log())
@@ -2355,11 +2430,15 @@ esac
         let state_file = bin.path().join("pr-state");
         std::fs::write(&state_file, "OPEN").unwrap();
         let state_file = state_file.to_string_lossy().into_owned();
+        let conversation_file = bin.path().join("conversation.json");
+        std::fs::write(&conversation_file, "{}").unwrap();
+        let conversation_file = conversation_file.to_string_lossy().into_owned();
         let env = crate::testenv::EnvGuard::set(&[
             ("PATH", &path),
             ("FAKE_GH_LOG", &log),
             ("FAKE_GH_ROWS", rows),
             ("FAKE_GH_STATE_FILE", &state_file),
+            ("FAKE_GH_CONVERSATION_FILE", &conversation_file),
             ("GH_HOST", "enterprise.example.invalid"),
         ]);
         let dir = repo.path();
@@ -2628,5 +2707,91 @@ esac
             )
             .unwrap();
         assert_eq!(fx.calls(), vec!["pr|review|7|--comment|--body|note|"]);
+    }
+
+    #[test]
+    fn github_conversation_provider_path_revises_prompt_for_comment_65() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let make_response = |last_body: &str| {
+            let comments = (2..=65)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("COMMENT_{index}"),
+                        "author": {"login": "reviewer"},
+                        "body": if index == 65 { last_body } else { "older feedback" },
+                        "createdAt": "2026-12-13T12:00:00Z",
+                        "diffHunk": "@@ -1 +1 @@"
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({"data":{"repository":{"pullRequest":{
+                "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
+                    "id":"THREAD_1","isResolved":false,"path":"src/lib.rs","line":42,
+                    "comments":{"nodes":comments}
+                }]}
+            }}}})
+        };
+        let forge = GithubCli::new();
+        fx.set_conversation(&make_response("old comment 65").to_string());
+        let before_conversation = forge.conversation(
+            &fx.loc,
+            &RepoRef {
+                owner: "org".into(),
+                repo: "base".into(),
+            },
+            42,
+        ).unwrap();
+        let mut before = crate::review::PrReviewSnapshot {
+            pr_number: 42,
+            head_oid: "HEAD_1".into(),
+            conversation: before_conversation,
+            ..Default::default()
+        };
+        before.fetched_at = 1;
+        let context = crate::pr_review_tasks::PrReviewTaskContext {
+            forge: "github",
+            repository: "org/base",
+            pr_url: "https://github.com/org/base/pull/42",
+            pr_title: "Review feedback",
+            base: "main",
+            worktree_path: "/wt/feature",
+            role: "coder",
+            prompt_template: crate::agent_task::default_prompt(
+                crate::agent_task::TaskKind::PrReview,
+            ),
+        };
+        let first = crate::pr_review_tasks::reconcile_review_tasks(&before, context, &[]).unwrap();
+        let prior = crate::pr_review_tasks::ExistingReviewTask {
+            id: 7,
+            issue_id: first.upserts[0].issue_id.clone(),
+            source_key: first.upserts[0].source_key.clone(),
+            source_revision: first.upserts[0].source_revision.clone(),
+            content_revision: first.upserts[0].content_revision.clone(),
+            pending_source_revision: None,
+            pending_content_revision: None,
+            status: crate::issue::AgentDispatchStatus::Queued,
+        };
+
+        fx.set_conversation(&make_response("edited comment 65").to_string());
+        let after_conversation = forge.conversation(
+            &fx.loc,
+            &RepoRef {
+                owner: "org".into(),
+                repo: "base".into(),
+            },
+            42,
+        ).unwrap();
+        let after = crate::review::PrReviewSnapshot {
+            conversation: after_conversation,
+            ..before
+        };
+        let revised =
+            crate::pr_review_tasks::reconcile_review_tasks(&after, context, &[prior]).unwrap();
+        assert_eq!(revised.upserts[0].existing_id, Some(7));
+        assert_ne!(revised.upserts[0].source_revision, first.upserts[0].source_revision);
+        assert!(revised.upserts[0].prompt.contains("edited comment 65"));
+        let calls = fx.calls();
+        assert_eq!(calls.iter().filter(|call| call.starts_with("api|graphql|")).count(), 2);
+        assert!(calls.iter().any(|call| call.contains("comments(last:64)")));
     }
 }

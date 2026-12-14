@@ -19,6 +19,7 @@ pub const MAX_REVIEW_EVENT_FIELD_CHARS: usize = 8 * 1024;
 const MAX_IDENTITY_FIELD_CHARS: usize = 2 * 1024;
 const MAX_REVISION_COMMENTS: usize = 64;
 const THREAD_SOURCE_KIND: &str = "review_thread";
+const RESOLVED_REVISION_PREFIX: &str = "resolved-at:";
 /// Every [`thread_source_key`] starts with this; the decision key does not.
 const THREAD_SOURCE_PREFIX: &str = "review_thread:";
 
@@ -186,7 +187,12 @@ pub fn reconcile_review_tasks(
         seen_thread_keys.push(source_key.clone());
         let prior = existing.iter().find(|task| task.source_key == source_key);
         if thread.resolved {
-            if let Some(task) = prior.filter(|task| task.status != AgentDispatchStatus::Done) {
+            let observed_revision = thread_revision(snapshot, thread);
+            if let Some(task) = prior.filter(|task| {
+                task.status != AgentDispatchStatus::Done
+                    || resolved_revision_payload(&task.source_revision)
+                        != Some(observed_revision.as_str())
+            }) {
                 let mut transition = resolution(
                     task,
                     snapshot,
@@ -197,7 +203,10 @@ pub fn reconcile_review_tasks(
                 );
                 // The resolved thread hashes differently from the unresolved
                 // one, so a later reopen is a new revision.
-                transition.resolved_revision = Some(thread_revision(snapshot, thread));
+                transition.resolved_revision = Some(resolved_revision_marker(
+                    &observed_revision,
+                    snapshot.fetched_at,
+                ));
                 plan.resolutions.push(transition);
             }
             continue;
@@ -205,6 +214,16 @@ pub fn reconcile_review_tasks(
         has_unresolved_thread = true;
         let source_revision = thread_revision(snapshot, thread);
         let content_revision = thread_content_revision(thread);
+        if prior.is_some_and(|task| {
+            task.status == AgentDispatchStatus::Done
+                && resolved_revision_time(&task.source_revision)
+                    .is_some_and(|resolved_at| snapshot.fetched_at <= resolved_at)
+        }) {
+            // A successful handoff can finish after a refresh fetched the
+            // still-unresolved provider state. Its older observation must not
+            // reopen the row that the handoff just resolved.
+            continue;
+        }
         if let Some(task) = prior
             .filter(|task| is_active_run(task.status) && task.source_revision == source_revision)
             && let Some(stale) = task
@@ -253,10 +272,11 @@ pub fn reconcile_review_tasks(
         // or legacy snapshot proves nothing, so its absences are ignored.
         let issue_id = review_issue_id(&context, snapshot.pr_number);
         for task in existing.iter().filter(|task| {
-            task.status != AgentDispatchStatus::Done
-                && task.issue_id == issue_id
+            task.issue_id == issue_id
                 && task.source_key.starts_with(THREAD_SOURCE_PREFIX)
                 && !seen_thread_keys.contains(&task.source_key)
+                && (task.status != AgentDispatchStatus::Done
+                    || !task.source_revision.starts_with("absent:"))
         }) {
             let mut transition = resolution(
                 task,
@@ -318,6 +338,24 @@ pub fn reconcile_review_tasks(
     Ok(plan)
 }
 
+/// Mark the point at which a thread was observed resolved. The timestamp
+/// fences snapshots fetched before the handoff's provider mutation completed.
+pub fn resolved_revision_marker(source_revision: &str, observed_at: i64) -> String {
+    format!("{RESOLVED_REVISION_PREFIX}{observed_at}:{source_revision}")
+}
+
+fn resolved_revision_payload(revision: &str) -> Option<&str> {
+    let (_, payload) = revision.strip_prefix(RESOLVED_REVISION_PREFIX)?.split_once(':')?;
+    Some(payload)
+}
+
+fn resolved_revision_time(revision: &str) -> Option<i64> {
+    let (timestamp, _) = revision
+        .strip_prefix(RESOLVED_REVISION_PREFIX)?
+        .split_once(':')?;
+    timestamp.parse().ok()
+}
+
 fn is_active_run(status: AgentDispatchStatus) -> bool {
     matches!(
         status,
@@ -326,13 +364,23 @@ fn is_active_run(status: AgentDispatchStatus) -> bool {
 }
 
 /// The durable owner id shared by every review task of one pull request.
-fn review_issue_id(context: &PrReviewTaskContext<'_>, pr_number: u64) -> String {
+pub fn review_issue_id(context: &PrReviewTaskContext<'_>, pr_number: u64) -> String {
     format!(
-        "pr:{}:{}#{}",
+        "pr:{}@{}|{}#{}",
         clean_bounded(context.forge, 128),
+        review_host(context.pr_url),
         clean_bounded(context.repository, 512),
         pr_number
     )
+}
+
+fn review_host(pr_url: &str) -> String {
+    pr_url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
+        .filter(|host| !host.is_empty() && !host.contains('@'))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| format!("unknown-host:{}", digest(pr_url)))
 }
 
 /// The revision stored when a thread disappears from a complete snapshot. It
@@ -341,7 +389,7 @@ fn absent_revision(active: &str) -> String {
     let mut canonical = String::new();
     push_canonical(&mut canonical, "kind", "review_thread_absent", 32);
     push_canonical(&mut canonical, "active", active, MAX_IDENTITY_FIELD_CHARS);
-    digest(&canonical)
+    format!("absent:{}", digest(&canonical))
 }
 
 fn build_upsert(
@@ -450,6 +498,7 @@ fn source_key(
     let mut hasher = Sha256::new();
     hash_field(&mut hasher, kind.as_bytes());
     hash_field(&mut hasher, context.forge.as_bytes());
+    hash_field(&mut hasher, review_host(context.pr_url).as_bytes());
     hash_field(&mut hasher, context.repository.as_bytes());
     hash_field(&mut hasher, pr_number.to_string().as_bytes());
     hash_field(&mut hasher, source_id.as_bytes());
@@ -807,8 +856,9 @@ mod tests {
         let open = snapshot(thread(false, "fix"));
         let first = reconcile_review_tasks(&open, context(), &[]).unwrap();
         let queued = existing(&first.upserts[0], AgentDispatchStatus::Queued);
-        let resolved =
-            reconcile_review_tasks(&snapshot(thread(true, "fix")), context(), &[queued]).unwrap();
+        let mut resolved_snapshot = snapshot(thread(true, "fix"));
+        resolved_snapshot.fetched_at = 2;
+        let resolved = reconcile_review_tasks(&resolved_snapshot, context(), &[queued]).unwrap();
         let transition = &resolved.resolutions[0];
         let stored = transition
             .resolved_revision
@@ -819,22 +869,65 @@ mod tests {
         // Un-resolved with no new comment and the same head.
         let mut done = existing(&first.upserts[0], AgentDispatchStatus::Done);
         done.source_revision = stored;
-        let reopened = reconcile_review_tasks(&open, context(), &[done]).unwrap();
+        let mut reopened_snapshot = open.clone();
+        reopened_snapshot.fetched_at = 3;
+        let reopened = reconcile_review_tasks(&reopened_snapshot, context(), &[done]).unwrap();
         assert_eq!(reopened.upserts.len(), 1);
         assert_eq!(reopened.upserts[0].existing_id, Some(7));
         assert_eq!(reopened.upserts[0].status, AgentDispatchStatus::Queued);
     }
 
     #[test]
-    fn stale_snapshot_after_the_handoffs_own_resolve_is_not_a_reopen() {
-        // The handoff resolves with `resolved_revision: None`, keeping the
-        // active revision; a refresh fetched before its provider call still
-        // shows the thread unresolved and must not requeue the Done task.
+    fn resolved_refresh_refreshes_a_legacy_done_row_revision() {
         let open = snapshot(thread(false, "fix"));
         let first = reconcile_review_tasks(&open, context(), &[]).unwrap();
-        let done = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        let mut legacy_done = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        let resolved = snapshot(thread(true, "fix"));
+        let plan = reconcile_review_tasks(&resolved, context(), &[legacy_done.clone()]).unwrap();
+        assert_eq!(plan.resolutions.len(), 1);
+        let resolution = &plan.resolutions[0];
+        legacy_done.source_revision = resolution.resolved_revision.clone().unwrap();
+        let unchanged = reconcile_review_tasks(&resolved, context(), &[legacy_done]).unwrap();
+        assert!(unchanged.resolutions.is_empty());
+        assert!(unchanged.upserts.is_empty());
+    }
+
+    #[test]
+    fn stale_snapshot_after_the_handoffs_own_resolve_is_not_a_reopen() {
+        // The handoff records its resolution time; an older refresh still
+        // showing the thread unresolved must not requeue the Done task.
+        let mut open = snapshot(thread(false, "fix"));
+        open.fetched_at = 1;
+        let first = reconcile_review_tasks(&open, context(), &[]).unwrap();
+        let done = ExistingReviewTask {
+            source_revision: resolved_revision_marker(&first.upserts[0].source_revision, 2),
+            ..existing(&first.upserts[0], AgentDispatchStatus::Done)
+        };
         let plan = reconcile_review_tasks(&open, context(), &[done]).unwrap();
         assert!(plan.upserts.is_empty());
+    }
+
+    #[test]
+    fn pre_resolution_head_refresh_is_fenced_but_later_unresolve_requeues() {
+        let mut initial = snapshot(thread(false, "fix"));
+        initial.fetched_at = 10;
+        let first = reconcile_review_tasks(&initial, context(), &[]).unwrap();
+        let mut stale = initial.clone();
+        stale.head_oid = "agent-pushed-head".into();
+        stale.fetched_at = 20;
+        let done = ExistingReviewTask {
+            source_revision: resolved_revision_marker(&first.upserts[0].source_revision, 30),
+            ..existing(&first.upserts[0], AgentDispatchStatus::Done)
+        };
+
+        let before_resolution = reconcile_review_tasks(&stale, context(), &[done.clone()]).unwrap();
+        assert!(before_resolution.upserts.is_empty());
+
+        let mut reopened = stale;
+        reopened.fetched_at = 31;
+        let after_resolution = reconcile_review_tasks(&reopened, context(), &[done]).unwrap();
+        assert_eq!(after_resolution.upserts.len(), 1);
+        assert_eq!(after_resolution.upserts[0].status, AgentDispatchStatus::Queued);
     }
 
     #[test]
@@ -859,6 +952,20 @@ mod tests {
                 pending_source_revision: pending.upserts[0].source_revision.clone(),
             }]
         );
+
+        // If promotion wins the DB race, the refresh's clear misses and a
+        // retry against the queued row must replace the now-stale revision.
+        let promoted = ExistingReviewTask {
+            source_revision: pending.upserts[0].source_revision.clone(),
+            content_revision: pending.upserts[0].content_revision.clone(),
+            pending_source_revision: None,
+            pending_content_revision: None,
+            status: AgentDispatchStatus::Queued,
+            ..running.clone()
+        };
+        let retry = reconcile_review_tasks(&at_r1, context(), &[promoted]).unwrap();
+        assert_eq!(retry.upserts.len(), 1);
+        assert_eq!(retry.upserts[0].status, AgentDispatchStatus::Queued);
 
         // The pending snapshot still current: nothing to clear or revise.
         let plan = reconcile_review_tasks(&moved, context(), &[running]).unwrap();
@@ -902,6 +1009,34 @@ mod tests {
         let queued = existing(&first.upserts[0], AgentDispatchStatus::Queued);
         let plan = reconcile_review_tasks(&present, context(), &[queued]).unwrap();
         assert!(plan.resolutions.is_empty());
+    }
+
+    #[test]
+    fn complete_snapshot_absence_is_scoped_to_the_forge_host() {
+        let open = snapshot(thread(false, "fix"));
+        let github = reconcile_review_tasks(&open, context(), &[]).unwrap();
+        let mut enterprise_context = context();
+        enterprise_context.pr_url = "https://example-host/acme/widget/pull/22";
+        let enterprise = reconcile_review_tasks(&open, enterprise_context, &[]).unwrap();
+        assert_ne!(github.upserts[0].source_key, enterprise.upserts[0].source_key);
+        assert_ne!(github.upserts[0].issue_id, enterprise.upserts[0].issue_id);
+
+        let mut complete_without_threads = open;
+        complete_without_threads.conversation.threads.clear();
+        complete_without_threads.conversation.threads_complete = true;
+        let only_enterprise = ExistingReviewTask {
+            id: 99,
+            issue_id: enterprise.upserts[0].issue_id.clone(),
+            source_key: enterprise.upserts[0].source_key.clone(),
+            source_revision: enterprise.upserts[0].source_revision.clone(),
+            content_revision: enterprise.upserts[0].content_revision.clone(),
+            pending_source_revision: None,
+            pending_content_revision: None,
+            status: AgentDispatchStatus::Queued,
+        };
+        let plan = reconcile_review_tasks(&complete_without_threads, context(), &[only_enterprise])
+            .unwrap();
+        assert!(plan.resolutions.is_empty(), "another host's roster is untouched");
     }
 
     #[test]
