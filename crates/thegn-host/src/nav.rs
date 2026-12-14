@@ -7,6 +7,14 @@
 
 use std::path::Path;
 
+/// Normalize registry paths to the same physical path representation returned
+/// by `repo::worktree_root_for_cwd`. Call from the connect-root worker.
+pub(crate) fn canonicalize_registered_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| path.to_string())
+}
+
 /// Resolve a worktree path against the session and hydrated sidebar registry.
 /// This is deliberately pure so panel dispatch never needs a DB read.
 pub(crate) fn worktree_row_target(
@@ -48,27 +56,34 @@ pub(crate) enum ConnectTarget {
 pub(crate) fn connect_target(
     root: Option<&Path>,
     cwd: Option<&Path>,
-    open_group_paths: &[String],
-    db_worktrees: &[(String, String, String)], // (path, repo_path, tab_name)
-    workspaces: &[String],
+    open_group_paths: &[(String, String)], // (canonical path, original registry key)
+    db_worktrees: &[(String, String, String, String)], // (canonical path, canonical repo, repo key, tab)
+    workspaces: &[(String, String)], // (canonical path, original workspace key)
 ) -> Option<ConnectTarget> {
     let cwd = cwd?;
     let Some(root) = root else {
         return Some(ConnectTarget::OfferAdd(cwd.display().to_string()));
     };
-    if let Some(i) = open_group_paths.iter().position(|p| Path::new(p) == root) {
+    let canonical_root = root.to_string_lossy();
+    if let Some(i) = open_group_paths
+        .iter()
+        .position(|(path, _)| path.as_str() == canonical_root.as_ref())
+    {
         return Some(ConnectTarget::CurrentTab(i));
     }
-    if let Some((_, repo_path, tab_name)) = db_worktrees
+    if let Some((_, _, repo_path, tab_name)) = db_worktrees
         .iter()
-        .find(|(path, _, _)| Path::new(path) == root)
+        .find(|(path, _, _, _)| path.as_str() == canonical_root.as_ref())
     {
         return Some(ConnectTarget::Workspace {
             repo_path: repo_path.clone(),
             tab: Some(tab_name.clone()),
         });
     }
-    if let Some(ws) = workspaces.iter().find(|w| Path::new(w) == root) {
+    if let Some((_, ws)) = workspaces
+        .iter()
+        .find(|(path, _)| path.as_str() == canonical_root.as_ref())
+    {
         return Some(ConnectTarget::Workspace {
             repo_path: ws.clone(),
             tab: None,
@@ -95,18 +110,29 @@ pub(crate) fn worktree_parts(model: &crate::chrome::FrameModel) -> Option<(Strin
 mod tests {
     use super::*;
 
-    /// (open group paths, db worktree (path, repo, tab) rows, workspace roots).
-    type Fixtures = (Vec<String>, Vec<(String, String, String)>, Vec<String>);
+    /// (open group canonical/key pairs, DB canonical/repo/key/tab rows, workspace canonical/key pairs).
+    type Fixtures = (
+        Vec<(String, String)>,
+        Vec<(String, String, String, String)>,
+        Vec<(String, String)>,
+    );
 
     fn fixtures() -> Fixtures {
         (
-            vec!["/ws/repo-a".into(), "/wt/repo-a/feat".into()],
+            vec![
+                ("/ws/repo-a".into(), "/ws/repo-a".into()),
+                ("/wt/repo-a/feat".into(), "/wt/repo-a/feat".into()),
+            ],
             vec![(
                 "/wt/repo-b/fix".into(),
                 "/ws/repo-b".into(),
+                "/ws/repo-b".into(),
                 "repo-b/fix".into(),
             )],
-            vec!["/ws/repo-a".into(), "/ws/repo-b".into()],
+            vec![
+                ("/ws/repo-a".into(), "/ws/repo-a".into()),
+                ("/ws/repo-b".into(), "/ws/repo-b".into()),
+            ],
         )
     }
 

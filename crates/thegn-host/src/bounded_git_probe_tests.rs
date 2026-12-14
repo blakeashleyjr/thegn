@@ -38,7 +38,7 @@ fn capability_fixed_policy_refuses_invalid_limits_before_spawn() {
         ),
         (
             std::time::Duration::from_secs(1),
-            16 * 1024 + 1,
+            1024 * 1024 + 1,
             "capability capture exceeds its fixed safety policy",
         ),
     ] {

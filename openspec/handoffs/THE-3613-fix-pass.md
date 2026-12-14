@@ -1,0 +1,11 @@
+# THE-3613 fix-pass handoff
+
+- Prior implementation commit: `061430374e` (`fix(nixcache): make host cache path lookups resilient`).
+- Fix-pass sources: `crates/thegn-host/src/nixcache.rs`, `crates/thegn-host/src/bounded_git_probe.rs`, `crates/thegn-host/src/bounded_git_probe_tests.rs`, `crates/thegn-host/src/nix_signing.rs`, `crates/thegn-host/src/nav.rs`, `crates/thegn-host/src/workspace_switch_prep.rs`, `crates/thegn-host/src/platform/bounded_capability_tests.rs`, `crates/thegn-host/src/platform/mod.rs`, and `crates/thegn-host/src/platform/nav_tests.rs`.
+- Static changes: connect-root compares canonical paths while carrying the original session and DB keys into tab revalidation and workspace activation; store candidate scanning uses `spawn_blocking`; failed and capacity-limited probes no longer become confirmed 404 misses; bounded metadata capture is raised to 1 MiB and capability capture capacity to eight; cache-key failure cooldown is shared by concurrent requests; key generation and public-key conversion share bounded production paths.
+- Added regressions for large signed reference records, prefix-sibling admission and `.lock` basenames, blocking-worker scan execution, concurrent key-load failure/cooldown/recovery, overlapping capability probes, bounded production key generation/conversion children, and canonical path matching with original-key activation.
+- Reviewer item 7 did not reproduce at current HEAD: the named `git_memo.rs` and `cpu_freq.rs` ignored-result matches are absent from source and from `test/ignored-result-ratchet.txt`. No out-of-scope core or metrics changes were made.
+- `git diff --check` passed. The required lint-ratchet command printed `ratchets-done` with no `ERROR` lines.
+- No Cargo, rustc, Nix, just, build, or test command ran, per lane constraints. Central compile and test verification is pending.
+- Per-worktree state handoff target from `python3 scripts/delivery_state.py context THE-3613` was `/home/blake/.local/state/thegn/worktrees/da4606dff15304cf47ae3818d2e220ed5bebdeb60ba8dffd5a18c771dc5b1610/pipeline/THE-3613/`. Creating it failed with `Read-only file system`; this checked-in handoff records the same details as fallback.
+- AgentMemory was not available in this session.

@@ -3,8 +3,8 @@
 use crate::session::{PreparedWorkspaceSwitch, Session};
 use thegn_core::store::WorkspaceStore;
 
-type WorktreeRegistryRow = (String, String, String);
-type ConnectRegistry = (Vec<WorktreeRegistryRow>, Vec<String>);
+type WorktreeRegistryRow = (String, String, String, String);
+type ConnectRegistry = (Vec<WorktreeRegistryRow>, Vec<(String, String)>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AfterSwitch {
@@ -481,11 +481,22 @@ pub(crate) fn request_connect_root(
     let wake = waker.clone();
     tokio::spawn(async move {
         let root_cwd = cwd.clone();
-        let root = match tokio::task::spawn_blocking(move || resolve_connect_root(root_cwd)).await {
-            Ok(root) => root,
+        let group_paths_for_worker = group_paths.clone();
+        let fallback_group_paths = group_paths.clone();
+        let (root, group_paths) = match tokio::task::spawn_blocking(move || {
+            let root = resolve_connect_root(root_cwd);
+            let group_paths = group_paths_for_worker
+                .iter()
+                .map(|path| (crate::nav::canonicalize_registered_path(path), path.clone()))
+                .collect();
+            (root, group_paths)
+        })
+        .await
+        {
+            Ok(result) => result,
             Err(error) => {
                 tracing::debug!(target: "thegn::workspace_switch", %error, "connect-root root lookup worker failed");
-                None
+                (None, fallback_group_paths.into_iter().map(|p| (p.clone(), p)).collect())
             }
         };
         crate::db_task::persist_critical(move |db| {
@@ -517,12 +528,19 @@ fn read_connect_registry(db: &thegn_core::db::Db) -> anyhow::Result<ConnectRegis
     let worktrees = db
         .worktrees()?
         .into_iter()
-        .map(|row| (row.worktree, row.repo_root, row.tab_name))
+        .map(|row| {
+            (
+                crate::nav::canonicalize_registered_path(&row.worktree),
+                crate::nav::canonicalize_registered_path(&row.repo_root),
+                row.repo_root,
+                row.tab_name,
+            )
+        })
         .collect();
     let workspaces = db
         .workspaces()?
         .into_iter()
-        .map(|row| row.repo_path)
+        .map(|row| (crate::nav::canonicalize_registered_path(&row.repo_path), row.repo_path))
         .collect();
     Ok((worktrees, workspaces))
 }
@@ -689,13 +707,13 @@ pub(crate) fn should_replace_jump_status(activation_pending: bool) -> bool {
 pub(crate) fn resolve_connect_tab_index(
     session_matches: bool,
     requested_index: usize,
-    requested_paths: &[String],
+    requested_paths: &[(String, String)],
     current_paths: &[String],
 ) -> Option<usize> {
     if !session_matches {
         return None;
     }
-    let target = requested_paths.get(requested_index)?;
+    let (_, target) = requested_paths.get(requested_index)?;
     current_paths
         .iter()
         .position(|path| path.as_str() == target.as_str())
@@ -1317,7 +1335,7 @@ mod tests {
 
     #[test]
     fn connect_root_tab_is_resolved_against_the_current_session_paths() {
-        let requested = vec!["/a".to_string(), "/b".to_string()];
+        let requested = vec![("/a".to_string(), "/a".to_string()), ("/b".to_string(), "/b".to_string())];
         let current = vec!["/b".to_string(), "/a".to_string()];
         assert_eq!(
             resolve_connect_tab_index(true, 1, &requested, &current),
