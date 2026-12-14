@@ -23,6 +23,48 @@ pub(crate) fn is_windows() -> bool {
     cfg!(windows)
 }
 
+/// A Linux-only resident descendant refresh timer. Other platforms leave the
+/// refresh branch pending because their process tracking follows platform
+/// policy.
+pub(crate) fn resident_refresh_timer() -> Option<tokio::time::Interval> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + ESCAPEE_REFRESH_INTERVAL,
+            ESCAPEE_REFRESH_INTERVAL,
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Some(timer)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Refresh Linux descendant identities when the resident timer fires.
+pub(crate) fn refresh_descendants(_leader: &mut Leader) {
+    #[cfg(target_os = "linux")]
+    _leader.refresh_descendants();
+}
+
+/// Clean up Linux-tracked descendants. Other platforms complete this step
+/// immediately and continue through their native process-group cleanup.
+pub(crate) async fn cleanup_descendants(
+    _leader: &mut Leader,
+    _deadline: tokio::time::Instant,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        _leader.kill_tracked_descendants();
+        _leader.wait_descendants_until(_deadline).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Whether metadata describes a file the current platform can execute.
 /// Unix checks execute mode bits; Windows applies its normal process lookup
 /// rules after regular-file validation.
