@@ -71,7 +71,9 @@ pub use calendar::{
     EmptySnapshot,
 };
 pub use compute::{ComputeBudgetRow, ComputeLedgerStore, ComputeMeterRow};
-pub use control::{ControlStore, DaemonRow, LeaseRow, PairingRow};
+pub use control::{
+    ControlStore, DaemonRow, LeaseRow, PairingRow, RouteCredentialRotation, RouteCredentialState,
+};
 pub use hibernate::{HibernationRow, HibernationStore};
 pub use host::HostStore;
 pub use intent::{IntentRow, IntentStore};

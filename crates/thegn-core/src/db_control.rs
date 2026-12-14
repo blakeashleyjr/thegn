@@ -11,7 +11,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::db::Db;
-use crate::store::{ControlStore, DaemonRow, LeaseRow, PairingRow};
+use crate::store::{
+    ControlStore, DaemonRow, LeaseRow, PairingRow, RouteCredentialRotation, RouteCredentialState,
+};
 
 /// Create the control-plane tables. Idempotent (`IF NOT EXISTS`), so re-running
 /// an already-migrated DB is a no-op.
@@ -78,6 +80,35 @@ pub(crate) fn verify_v68_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v132: persist secret-free route credential publication progress.
+pub(crate) fn migrate_v132(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS route_credential_rotations (
+            operation_id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            worktree TEXT NOT NULL,
+            generation TEXT NOT NULL,
+            predecessor_pairing_id TEXT,
+            successor_pairing_id TEXT,
+            state TEXT NOT NULL CHECK (state IN ('pending', 'verified', 'active', 'retiring')),
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_route_credential_rotation_scope
+            ON route_credential_rotations(owner, worktree, updated_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_route_credential_rotation_generation
+            ON route_credential_rotations(owner, worktree, generation);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT operation_id, owner, worktree, generation, predecessor_pairing_id, \
+         successor_pairing_id, state, updated_at FROM route_credential_rotations LIMIT 0",
+    )?;
+    Ok(())
+}
+
 fn daemon_row(r: &Row<'_>) -> rusqlite::Result<DaemonRow> {
     Ok(DaemonRow {
         daemon_id: r.get(0)?,
@@ -131,8 +162,24 @@ fn pairing_row(r: &Row<'_>) -> rusqlite::Result<PairingRow> {
     })
 }
 
+fn route_credential_rotation_row(r: &Row<'_>) -> rusqlite::Result<RouteCredentialRotation> {
+    let state: String = r.get(6)?;
+    Ok(RouteCredentialRotation {
+        operation_id: r.get(0)?,
+        owner: r.get(1)?,
+        worktree: r.get(2)?,
+        generation: r.get(3)?,
+        predecessor_pairing_id: r.get(4)?,
+        successor_pairing_id: r.get(5)?,
+        state: RouteCredentialState::parse(&state)?,
+        updated_at: r.get(7)?,
+    })
+}
+
 const PAIRING_COLS: &str = "pairing_id, kind, token_hash, scope, label, parent_id, \
                             created_at, expires_at, redeemed_at, approved_at, revoked_at";
+const ROUTE_CREDENTIAL_ROTATION_COLS: &str = "operation_id, owner, worktree, generation, \
+    predecessor_pairing_id, successor_pairing_id, state, updated_at";
 
 impl ControlStore for Db {
     fn put_daemon(&self, row: &DaemonRow) -> Result<()> {
@@ -423,6 +470,57 @@ impl ControlStore for Db {
         )?;
         Ok(changed > 0)
     }
+
+    fn put_route_credential_rotation(&self, row: &RouteCredentialRotation) -> Result<()> {
+        let changed = self.conn().execute(
+            "INSERT INTO route_credential_rotations \
+             (operation_id, owner, worktree, generation, predecessor_pairing_id, \
+              successor_pairing_id, state, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(operation_id) DO UPDATE SET \
+              predecessor_pairing_id = excluded.predecessor_pairing_id, \
+              successor_pairing_id = excluded.successor_pairing_id, \
+              state = excluded.state, updated_at = excluded.updated_at \
+             WHERE owner = excluded.owner AND worktree = excluded.worktree \
+               AND generation = excluded.generation \
+               AND (state = excluded.state \
+                 OR (state = 'pending' AND excluded.state = 'verified') \
+                 OR (state IN ('verified', 'active') AND excluded.state = 'retiring') \
+                 OR (state IN ('verified', 'retiring') AND excluded.state = 'active'))",
+            params![
+                row.operation_id,
+                row.owner,
+                row.worktree,
+                row.generation,
+                row.predecessor_pairing_id,
+                row.successor_pairing_id,
+                row.state.as_str(),
+                row.updated_at,
+            ],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "route credential rotation identity or phase changed before update"
+        );
+        Ok(())
+    }
+
+    fn route_credential_rotations(&self) -> Result<Vec<RouteCredentialRotation>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {ROUTE_CREDENTIAL_ROTATION_COLS} FROM route_credential_rotations \
+             ORDER BY updated_at, operation_id"
+        ))?;
+        let rows = stmt.query_map([], route_credential_rotation_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn delete_route_credential_rotation(&self, operation_id: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM route_credential_rotations WHERE operation_id = ?1",
+            params![operation_id],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +601,39 @@ mod tests {
             .find(|p| p.pairing_id == "gone")
             .unwrap();
         assert_eq!(gone.expires_at, Some(5_000));
+    }
+
+    #[test]
+    fn route_rotation_progress_round_trips_without_secret_fields() {
+        let db = Db::open_memory().unwrap();
+        migrate_v132(db.conn()).unwrap();
+        let pending = RouteCredentialRotation {
+            operation_id: "pairing-public-id".into(),
+            owner: "owner-label".into(),
+            worktree: "/worktree/a".into(),
+            generation: "generation-1".into(),
+            predecessor_pairing_id: Some("prior-public-id".into()),
+            successor_pairing_id: Some("pairing-public-id".into()),
+            state: RouteCredentialState::Pending,
+            updated_at: 10,
+        };
+        db.put_route_credential_rotation(&pending).unwrap();
+        let mut verified = pending.clone();
+        verified.state = RouteCredentialState::Verified;
+        verified.updated_at = 11;
+        db.put_route_credential_rotation(&verified).unwrap();
+        assert!(
+            db.put_route_credential_rotation(&pending).is_err(),
+            "a stale retry must not move a verified operation back to pending"
+        );
+
+        assert_eq!(db.route_credential_rotations().unwrap(), vec![verified]);
+        let stored = db.route_credential_rotations().unwrap();
+        let debug = format!("{stored:?}");
+        assert!(!debug.contains("token"));
+        db.delete_route_credential_rotation("pairing-public-id")
+            .unwrap();
+        assert!(db.route_credential_rotations().unwrap().is_empty());
     }
 
     #[test]

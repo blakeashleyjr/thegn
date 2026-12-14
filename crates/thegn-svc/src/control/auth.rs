@@ -178,20 +178,34 @@ pub fn mint(
 /// rejection identically (malformed, unknown id, revoked, expired, wrong kind,
 /// hash mismatch) so callers have one 401 path.
 pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<AuthCtx> {
-    let (kind, parts) = parse_token(token)?;
+    verify_checked(store, token, now_ms).ok().flatten()
+}
+
+/// Verify a control bearer while preserving storage failures for lifecycle
+/// decisions that must not treat an unavailable database as invalid auth.
+pub fn verify_checked(
+    store: &dyn ControlStore,
+    token: &str,
+    now_ms: i64,
+) -> anyhow::Result<Option<AuthCtx>> {
+    let Some((kind, parts)) = parse_token(token) else {
+        return Ok(None);
+    };
     if kind != TokenKind::Control {
-        return None; // a pairing code is not a bearer credential
+        return Ok(None); // a pairing code is not a bearer credential
     }
-    let row = store.pairing_for_auth(&parts.id, now_ms).ok()??;
+    let Some(row) = store.pairing_for_auth(&parts.id, now_ms)? else {
+        return Ok(None);
+    };
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
-        return None;
+        return Ok(None);
     }
-    Some(AuthCtx {
+    Ok(Some(AuthCtx {
         lead_confined: thegn_core::lead_confine::is_lead_label(&row.label),
         pairing_id: row.pairing_id,
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
-    })
+    }))
 }
 
 /// The Lead token's sliding refresh (b155): when a Lead-confined token is

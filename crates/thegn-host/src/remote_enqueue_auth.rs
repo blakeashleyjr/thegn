@@ -12,7 +12,7 @@ use thegn_core::config::{Config, EnvProviderConfig, MergeRemoteMode, ServeExposu
 use thegn_core::control::{RouteToHostTokenBinding, Scope, ScopeSet, TokenKind};
 use thegn_core::db::Db;
 use thegn_core::remote::SshTarget;
-use thegn_core::store::{ControlStore, DaemonRow};
+use thegn_core::store::{ControlStore, DaemonRow, RouteCredentialRotation, RouteCredentialState};
 use thegn_svc::provider::Provider;
 
 const LEGACY_CREDENTIAL_PATH: &str = ".config/thegn/route-to-host.env";
@@ -465,10 +465,36 @@ fn rotate_verified(
     read_back: impl FnOnce() -> Result<Option<(String, String)>>,
     retire_others: impl FnOnce(&str) -> Result<usize>,
 ) -> Result<()> {
-    // If installation partially or fully overwrites the remote file before
-    // failing, the old DB grants remain valid but the remote may hold the new
-    // revoked token or garbage. Enqueue can remain unavailable until the next
-    // successful reconcile; remote generations/CAS are outside this slice.
+    let pairing = store
+        .pairings()?
+        .into_iter()
+        .find(|row| row.pairing_id == credential.pairing_id)
+        .context("route-to-host rotation pairing disappeared before publication")?;
+    let binding = RouteToHostTokenBinding::parse_label(&pairing.label)
+        .and_then(Result::ok)
+        .context("route-to-host rotation pairing has no worktree binding")?;
+    let operation_owner = binding.owner.clone();
+    let operation_worktree = binding.worktree.clone();
+    let operation_id = credential.pairing_id.clone();
+    let mut operation = RouteCredentialRotation {
+        operation_id: operation_id.clone(),
+        owner: operation_owner.clone(),
+        worktree: operation_worktree.clone(),
+        generation: credential.pairing_id.clone(),
+        predecessor_pairing_id: store
+            .route_credential_rotations()?
+            .into_iter()
+            .find(|row| {
+                row.owner == operation_owner
+                    && row.worktree == operation_worktree
+                    && row.state == RouteCredentialState::Active
+            })
+            .map(|row| row.successor_pairing_id.unwrap_or(row.generation)),
+        successor_pairing_id: Some(credential.pairing_id.clone()),
+        state: RouteCredentialState::Pending,
+        updated_at: now_ms(),
+    };
+    store.put_route_credential_rotation(&operation)?;
     let verification = install(&credential)
         .context("install route-to-host credential")
         .and_then(|()| {
@@ -482,14 +508,109 @@ fn rotate_verified(
             Ok(())
         });
     if let Err(error) = verification {
-        if let Err(revoke_error) = store.revoke_pairing(&credential.pairing_id, now_ms()) {
-            return Err(anyhow::anyhow!(
-                "route-to-host credential installation or verification failed: {error:#}; revoking the new pairing also failed: {revoke_error:#}"
-            ));
-        }
+        // Publication may have taken effect even when the acknowledgement or
+        // read-back failed. Keep the successor live and its pending journal so
+        // restart reconciliation can authenticate the installed generation;
+        // revoking it here could strand a pane that read it after rename.
         return Err(error);
     }
+    operation.state = RouteCredentialState::Verified;
+    operation.updated_at = now_ms();
+    store.put_route_credential_rotation(&operation)?;
+    operation.state = RouteCredentialState::Retiring;
+    operation.updated_at = now_ms();
+    store.put_route_credential_rotation(&operation)?;
+    for mut prior in store.route_credential_rotations()? {
+        if prior.operation_id != operation.operation_id
+            && prior.owner == operation.owner
+            && prior.worktree == operation.worktree
+            && prior.state == RouteCredentialState::Active
+        {
+            prior.state = RouteCredentialState::Retiring;
+            prior.updated_at = operation.updated_at;
+            store.put_route_credential_rotation(&prior)?;
+        }
+    }
     retire_others(&credential.pairing_id).context("retire superseded route-to-host grants")?;
+    operation.state = RouteCredentialState::Active;
+    operation.updated_at = now_ms();
+    store.put_route_credential_rotation(&operation)?;
+    Ok(())
+}
+
+/// Reconcile a durable publication record after a process restart. The remote
+/// bearer is matched through its authenticated pairing id; no token value is
+/// written to the operation ledger.
+fn recover_rotation_state(
+    store: &dyn ControlStore,
+    owner: &str,
+    worktree: &str,
+    expected_origin: &str,
+    installed: Option<(String, String)>,
+    at_ms: i64,
+) -> Result<()> {
+    let installed_pairing = if let Some((origin, token)) = installed {
+        if origin == expected_origin {
+            thegn_svc::control::auth::verify_checked(store, &token, at_ms)?
+                .filter(|auth| {
+                    auth.scopes == ScopeSet::of(&[Scope::MergeAdd])
+                        && matches!(
+                            RouteToHostTokenBinding::parse_label(&auth.label),
+                            Some(Ok(binding)) if binding.owner == owner && binding.worktree == worktree
+                        )
+                })
+                .map(|auth| auth.pairing_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    for mut operation in store.route_credential_rotations()? {
+        if operation.owner != owner || operation.worktree != worktree {
+            continue;
+        }
+        if operation.state == RouteCredentialState::Active {
+            continue;
+        }
+        let successor = operation.successor_pairing_id.as_deref();
+        if successor.is_some() && successor == installed_pairing.as_deref() {
+            if operation.state == RouteCredentialState::Pending {
+                operation.state = RouteCredentialState::Verified;
+                operation.updated_at = at_ms;
+                store.put_route_credential_rotation(&operation)?;
+            }
+            if let Some(predecessor) = operation.predecessor_pairing_id.as_deref() {
+                operation.state = RouteCredentialState::Retiring;
+                operation.updated_at = at_ms;
+                store.put_route_credential_rotation(&operation)?;
+                store.revoke_pairing(predecessor, at_ms)?;
+            }
+            operation.state = RouteCredentialState::Active;
+            operation.updated_at = at_ms;
+            store.put_route_credential_rotation(&operation)?;
+        } else {
+            if let Some(successor) = successor {
+                store.revoke_pairing(successor, at_ms)?;
+            }
+            store.delete_route_credential_rotation(&operation.operation_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_rotation_records(
+    store: &dyn ControlStore,
+    owner: Option<&str>,
+    worktree: Option<&str>,
+) -> Result<()> {
+    for operation in store.route_credential_rotations()? {
+        if owner.is_none_or(|owner| owner == operation.owner)
+            && worktree.is_none_or(|worktree| worktree == operation.worktree)
+        {
+            store.delete_route_credential_rotation(&operation.operation_id)?;
+        }
+    }
     Ok(())
 }
 
@@ -647,6 +768,7 @@ pub(crate) fn reconcile_provider_credential(
         }
         revoke_owner(&db, provider_config, sandbox_id, now_ms())?;
         remove_credential_file(provider, sandbox_id, worktree)?;
+        clear_rotation_records(&db, Some(&owner), assigned_worktree.then_some(worktree))?;
         return Ok(());
     }
     let at_ms = now_ms();
@@ -667,7 +789,8 @@ pub(crate) fn reconcile_provider_credential(
         }
     };
     let installed = read_provider_credential(provider, sandbox_id, worktree)?;
-    if let Some(credential) = reusable_credential(&db, &owner, worktree, &origin, installed, at_ms)
+    recover_rotation_state(&db, &owner, worktree, &origin, installed.clone(), at_ms)?;
+    if let Some(credential) = reusable_credential(&db, &owner, worktree, &origin, installed, at_ms)?
     {
         let legacy = format!("route-to-host:{owner}");
         revoke_worktree_grants(&db, worktree, Some(&credential.pairing_id), at_ms)?;
@@ -721,6 +844,7 @@ pub(crate) fn revoke_for_sandbox(
         revoked += revoke_worktree_grants(&db, worktree, None, at_ms)?;
     }
     revoked += revoke_owner(&db, provider, sandbox_id, at_ms)?;
+    clear_rotation_records(&db, worktree.is_none().then_some(owner.as_str()), worktree)?;
     Ok(revoked)
 }
 
@@ -888,25 +1012,37 @@ fn reusable_credential(
     expected_origin: &str,
     installed: Option<(String, String)>,
     at_ms: i64,
-) -> Option<RouteCredential> {
-    let (origin, token) = installed?;
+) -> Result<Option<RouteCredential>> {
+    let Some((origin, token)) = installed else {
+        return Ok(None);
+    };
     if origin != expected_origin {
-        return None;
+        return Ok(None);
     }
-    let auth = thegn_svc::control::auth::verify(store, &token, at_ms)?;
-    thegn_svc::control::auth::verify(store, &token, at_ms.saturating_add(MIN_REMAINING_MS))?;
+    let Some(auth) = thegn_svc::control::auth::verify_checked(store, &token, at_ms)? else {
+        return Ok(None);
+    };
+    if thegn_svc::control::auth::verify_checked(
+        store,
+        &token,
+        at_ms.saturating_add(MIN_REMAINING_MS),
+    )?.is_none() {
+        return Ok(None);
+    }
     if auth.scopes != ScopeSet::of(&[Scope::MergeAdd]) {
-        return None;
+        return Ok(None);
     }
-    let binding = RouteToHostTokenBinding::parse_label(&auth.label)?.ok()?;
+    let Some(Ok(binding)) = RouteToHostTokenBinding::parse_label(&auth.label) else {
+        return Ok(None);
+    };
     if binding.owner != owner || binding.worktree != worktree {
-        return None;
+        return Ok(None);
     }
-    Some(RouteCredential {
+    Ok(Some(RouteCredential {
         origin,
         token,
         pairing_id: auth.pairing_id,
-    })
+    }))
 }
 
 /// Ensure a user-managed SSH worktree has one reusable, worktree-bound return
@@ -914,7 +1050,7 @@ fn reusable_credential(
 /// opening a second pane does not revoke the token already exported by the
 /// first. Any mismatch rotates fail-closed: the replacement is installed and
 /// read back before old owner grants are revoked; a failed install or read-back
-/// revokes only the new token.
+/// retains the pending successor for restart reconciliation.
 pub(crate) fn reconcile_ssh_credential(
     cfg: &Config,
     target: &SshTarget,
@@ -932,6 +1068,7 @@ pub(crate) fn reconcile_ssh_credential(
         // Retry file removal even when a prior attempt already committed the
         // revocation but lost its SSH connection before cleanup.
         remove_ssh_credential(target, worktree)?;
+        clear_rotation_records(&db, Some(&owner), Some(worktree))?;
         return Ok(());
     }
 
@@ -949,7 +1086,8 @@ pub(crate) fn reconcile_ssh_credential(
         }
     };
     let installed = read_ssh_credential(target, worktree)?;
-    if let Some(credential) = reusable_credential(&db, &owner, worktree, &origin, installed, at_ms)
+    recover_rotation_state(&db, &owner, worktree, &origin, installed.clone(), at_ms)?;
+    if let Some(credential) = reusable_credential(&db, &owner, worktree, &origin, installed, at_ms)?
     {
         // Clean up any orphan duplicate grants without invalidating the token
         // already held by live panes.
@@ -988,6 +1126,7 @@ pub(crate) fn revoke_for_ssh(target: &SshTarget, worktree: &str) -> Result<usize
             "could not remove the revoked SSH route credential from the remote host: {error:#}"
         ));
     }
+    clear_rotation_records(&db, Some(&owner), Some(worktree))?;
     Ok(revoked)
 }
 
@@ -1396,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn install_failure_keeps_the_old_grant_and_revokes_the_new() {
+    fn install_failure_keeps_both_grants_and_the_pending_operation_for_recovery() {
         let temp = tempfile::tempdir().unwrap();
         let at_ms = 10_000;
         let db = serving_db(&temp.path().join("db.sqlite"), at_ms);
@@ -1420,7 +1559,110 @@ mod tests {
 
         assert!(result.is_err());
         assert!(thegn_svc::control::auth::verify(&db, &old.token, at_ms + 2).is_some());
-        assert!(thegn_svc::control::auth::verify(&db, &new_token, at_ms + 2).is_none());
+        assert!(thegn_svc::control::auth::verify(&db, &new_token, at_ms + 2).is_some());
+        assert_eq!(
+            db.route_credential_rotations().unwrap()[0].state,
+            RouteCredentialState::Pending
+        );
+    }
+
+    #[test]
+    fn restart_promotes_a_read_back_successor_and_preserves_its_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let at_ms = 10_000;
+        let db = serving_db(&temp.path().join("db.sqlite"), at_ms);
+        let owner = "owner-a".to_string();
+        let minted = put_route_token(&db, owner.clone(), "/remote/a", at_ms);
+        db.put_route_credential_rotation(&RouteCredentialRotation {
+            operation_id: minted.row.pairing_id.clone(),
+            owner: owner.clone(),
+            worktree: "/remote/a".into(),
+            generation: minted.row.pairing_id.clone(),
+            predecessor_pairing_id: None,
+            successor_pairing_id: Some(minted.row.pairing_id.clone()),
+            state: RouteCredentialState::Pending,
+            updated_at: at_ms,
+        })
+        .unwrap();
+
+        recover_rotation_state(
+            &db,
+            &owner,
+            "/remote/a",
+            "https://host.example",
+            Some(("https://host.example".into(), minted.token.clone())),
+            at_ms + 1,
+        )
+        .unwrap();
+
+        let rows = db.route_credential_rotations().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, RouteCredentialState::Active);
+        assert!(thegn_svc::control::auth::verify(&db, &minted.token, at_ms + 1).is_some());
+    }
+
+    #[test]
+    fn restart_discards_unpublished_successor_and_keeps_prior_grant_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let at_ms = 10_000;
+        let db = serving_db(&temp.path().join("db.sqlite"), at_ms);
+        let owner = "owner-a".to_string();
+        let old = put_route_token(&db, owner.clone(), "/remote/a", at_ms);
+        let new = put_route_token(&db, owner.clone(), "/remote/a", at_ms + 1);
+        db.put_route_credential_rotation(&RouteCredentialRotation {
+            operation_id: new.row.pairing_id.clone(),
+            owner: owner.clone(),
+            worktree: "/remote/a".into(),
+            generation: new.row.pairing_id.clone(),
+            predecessor_pairing_id: Some(old.row.pairing_id.clone()),
+            successor_pairing_id: Some(new.row.pairing_id.clone()),
+            state: RouteCredentialState::Pending,
+            updated_at: at_ms + 1,
+        })
+        .unwrap();
+
+        recover_rotation_state(
+            &db,
+            &owner,
+            "/remote/a",
+            "https://host.example",
+            Some(("https://host.example".into(), old.token.clone())),
+            at_ms + 2,
+        )
+        .unwrap();
+
+        assert!(db.route_credential_rotations().unwrap().is_empty());
+        assert!(thegn_svc::control::auth::verify(&db, &old.token, at_ms + 2).is_some());
+        assert!(thegn_svc::control::auth::verify(&db, &new.token, at_ms + 2).is_none());
+    }
+
+    #[test]
+    fn cleanup_removes_only_rotation_records_for_the_selected_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&temp.path().join("db.sqlite")).unwrap();
+        for (operation_id, worktree) in [
+            ("generation-a", "/remote/a"),
+            ("generation-b", "/remote/a"),
+            ("generation-c", "/remote/c"),
+        ] {
+            db.put_route_credential_rotation(&RouteCredentialRotation {
+                operation_id: operation_id.into(),
+                owner: "owner-a".into(),
+                worktree: worktree.into(),
+                generation: operation_id.into(),
+                predecessor_pairing_id: None,
+                successor_pairing_id: Some(operation_id.into()),
+                state: RouteCredentialState::Active,
+                updated_at: 1,
+            })
+            .unwrap();
+        }
+
+        clear_rotation_records(&db, None, Some("/remote/a")).unwrap();
+
+        let remaining = db.route_credential_rotations().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].operation_id, "generation-c");
     }
 
     #[test]
@@ -1454,7 +1696,11 @@ mod tests {
             )
         ));
         assert!(thegn_svc::control::auth::verify(&db, &old.token, at_ms + 2).is_some());
-        assert!(thegn_svc::control::auth::verify(&db, &new_token, at_ms + 2).is_none());
+        assert!(thegn_svc::control::auth::verify(&db, &new_token, at_ms + 2).is_some());
+        assert_eq!(
+            db.route_credential_rotations().unwrap()[0].state,
+            RouteCredentialState::Pending
+        );
     }
 
     #[test]
@@ -1905,6 +2151,7 @@ mod tests {
                 installed(near.token),
                 at_ms,
             )
+            .unwrap()
             .is_none()
         );
         assert!(
@@ -1916,6 +2163,7 @@ mod tests {
                 installed(safe.token),
                 at_ms,
             )
+            .unwrap()
             .is_some()
         );
     }
@@ -1971,6 +2219,7 @@ mod tests {
             Some(("https://control.example".into(), minted.token.clone())),
             10_001,
         )
+        .unwrap()
         .expect("matching installed credential is reusable");
         assert_eq!(reused.pairing_id, minted.row.pairing_id);
         assert!(thegn_svc::control::auth::verify(&db, &minted.token, 10_002).is_some());
@@ -1983,6 +2232,7 @@ mod tests {
                 Some(("https://control.example".into(), minted.token)),
                 10_001,
             )
+            .unwrap()
             .is_none(),
             "a worktree-bound token is never reusable by its neighbor"
         );
@@ -2021,6 +2271,7 @@ mod tests {
             Some(("https://control.example".into(), installed.token.clone())),
             10_002,
         )
+        .unwrap()
         .expect("reattach reuses the credential already exported by live panes");
         assert_eq!(reused.pairing_id, installed.row.pairing_id);
         assert_eq!(
