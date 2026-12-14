@@ -583,7 +583,7 @@ mod tests {
             assert_eq!(instance, expected);
         }
         if let Some(values) = schema.get("enum").and_then(serde_json::Value::as_array) {
-            assert!(values.contains(instance), "{instance} is not in enum {values}");
+            assert!(values.contains(instance), "{instance} is not in enum {values:?}");
         }
         if let Some(one_of) = schema.get("oneOf").and_then(serde_json::Value::as_array) {
             let matches = one_of.iter().filter(|subschema| schema_matches(subschema, instance)).count();
@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn response_observation_rejects_secret_headers_and_unbounded_annotations() {
-        let mut request: ResponseObserveRequest = serde_json::from_str(
+        let request: ResponseObserveRequest = serde_json::from_str(
             fixture_lines(include_str!("../tests/fixtures/gateway-v1/response-observe.ndjson"))[0],
         )
         .unwrap();
