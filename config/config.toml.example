@@ -5577,17 +5577,3 @@ heartbeat_secs = 10
 # THEGN_UPDATE_CHECK overrides this setting when present.
 [update]
 # check = true
-
-# Resumable release train defaults. Publication is off unless enabled here or
-# requested on the command line. THEGN_RELEASE_PUBLISH overrides publish.
-# Empty repository paths use the current repo.
-[release]
-# repo = ""
-# workflow = "release.yml"
-# tap_repo = ""
-# gate = "mac"
-# gate_command = []
-# push_hooks_path = ""
-# tag_pattern = "^v\\d+\\.\\d+\\.\\d+-alpha\\.\\d+$"
-# admission_environment = "release-admission"
-# publish = false

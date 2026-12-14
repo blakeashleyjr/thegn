@@ -75,7 +75,6 @@ pub mod pr_queue;
 pub mod project;
 pub mod proxy;
 pub mod release;
-pub mod release_train;
 pub mod repo_forget;
 pub mod repos;
 pub mod sandbox;

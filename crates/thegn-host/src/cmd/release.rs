@@ -1,5 +1,4 @@
-//! `thegn release prepare` — the release bump as a verb (the train verbs
-//! live in `release_train`).
+//! `thegn release prepare` — the release bump as a verb.
 //!
 //! A thin shell over [`thegn_core::release_bump`]: it reads `Cargo.toml`,
 //! `Cargo.lock`, `README.md` and `CHANGELOG.md` in the current worktree, applies
@@ -66,19 +65,10 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Cut an integration branch, bump it and commit the release.
-    Cut(super::release_train::CutArgs),
-    /// Take a release from cut to landed, pushed and tagged as one resumable command.
-    Train(super::release_train::TrainArgs),
-    /// Show a recorded release train's stage and next action.
-    Status(super::release_train::StatusArgs),
 }
 
-pub fn run(cfg: &thegn_core::config::Config, action: Action) -> Result<()> {
+pub fn run(action: Action) -> Result<()> {
     match action {
-        Action::Cut(args) => super::release_train::cut(args),
-        Action::Train(args) => super::release_train::train(args, &cfg.release),
-        Action::Status(args) => super::release_train::status(args),
         Action::Prepare {
             bump,
             from,

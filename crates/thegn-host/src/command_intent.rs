@@ -66,12 +66,6 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             action: cmd::wt::Action::List(_),
         }
         | Command::List { .. } => StateReadOnly,
-        Command::Release {
-            action: cmd::release::Action::Status(_),
-        } => StateReadOnly,
-        Command::Release {
-            action: cmd::release::Action::Train(args),
-        } if args.dry_run => StateReadOnly,
         // MCP's effective scope depends on configuration ceilings as well as
         // the flag. Without config, stay conservative; `classify_with_config`
         // handles read-only serve after resolving the effective grant.

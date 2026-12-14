@@ -103,20 +103,12 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     );
     case!(Command::Mcp { .. }, ["mcp", "list"]);
     assert_eq!(
-        classify(
-            parse(&["mcp", "serve", "--scopes", "read"])
-                .command
-                .as_ref()
-        ),
+        classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
         CommandIntent::Configured,
         "without configuration, the flag alone cannot establish the effective ceiling"
     );
     assert_eq!(
-        classify(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref()
-        ),
+        classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
         CommandIntent::Configured
     );
     case!(Command::Agent { .. }, ["agent", "list"]);
@@ -494,32 +486,4 @@ fn diagnostic_and_recovery_verbs_are_recovery() {
             "{args:?}"
         );
     }
-}
-
-#[test]
-fn release_status_and_dry_run_use_read_only_startup() {
-    assert_eq!(
-        classify(
-            parse(&["release", "status", "v0.1.0-alpha.1"])
-                .command
-                .as_ref()
-        ),
-        CommandIntent::StateReadOnly
-    );
-    assert_eq!(
-        classify(
-            parse(&["release", "train", "--bump", "alpha", "--dry-run"])
-                .command
-                .as_ref()
-        ),
-        CommandIntent::StateReadOnly
-    );
-    assert_eq!(
-        classify(
-            parse(&["release", "train", "--resume", "--dry-run"])
-                .command
-                .as_ref()
-        ),
-        CommandIntent::StateReadOnly
-    );
 }
