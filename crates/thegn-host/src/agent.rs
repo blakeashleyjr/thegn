@@ -7015,7 +7015,7 @@ pub fn compose_spec(
             extras.widen_permissions,
         )
     {
-        env.extend(eff.expanded_env());
+        env.extend(expand_agent_provider_home_env(eff.expanded_env()));
     }
     let mut warnings = sb.warnings.clone();
     let mut degraded = sb.degraded_from_provider;
@@ -7873,23 +7873,34 @@ fn extend_reserving(
 /// `bundle::fold_cred_dir` — this replaces the carve the bundle would have made
 /// for the default home, which reserving the key suppresses.
 ///
-/// Values are taken post-expansion, so an `env:`/`file:` ref that did not
-/// resolve yields no mount (there is no path to carve).
+/// Values are taken after secret-ref and tilde expansion, so an unresolved
+/// `env:`/`file:` ref yields no mount (there is no path to carve).
 fn provider_home_mounts(
     eff: Option<&thegn_core::agent_task::EffectiveAgent>,
 ) -> Vec<(String, String)> {
     let Some(eff) = eff else { return vec![] };
+    expand_agent_provider_home_env(eff.expanded_env())
+        .into_iter()
+        .filter(|(_, v)| std::path::Path::new(v).is_absolute())
+        .map(|(_, v)| (v.clone(), v))
+        .collect()
+}
+
+/// Expand leading tildes in provider-home env values for both the exported
+/// agent environment and the matching path-preserving sandbox mounts.
+fn expand_agent_provider_home_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
     let homes: Vec<&str> = thegn_core::account::providers()
         .iter()
-        .map(|p| p.home_env)
-        .filter(|e| !e.is_empty())
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
         .collect();
-    eff.expanded_env()
-        .into_iter()
-        .filter(|(k, v)| homes.contains(&k.as_str()) && std::path::Path::new(v).is_absolute())
-        .map(|(_, v)| {
-            let p = thegn_core::util::expand_tilde(&v);
-            (p.clone(), p)
+    env.into_iter()
+        .map(|(key, value)| {
+            if homes.contains(&key.as_str()) {
+                (key, thegn_core::util::expand_tilde(&value))
+            } else {
+                (key, value)
+            }
         })
         .collect()
 }

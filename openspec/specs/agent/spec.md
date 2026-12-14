@@ -90,6 +90,13 @@ an `env` option may alter the executable or clear the injected credential home.
 - **THEN** no provider is inferred and account switching does not select a
   conflicting home
 
+#### Scenario: A relocated provider home expands before launch
+
+- **WHEN** an agent entry sets a provider home variable such as
+  `CODEX_HOME = "~/.codex-work"`
+- **THEN** the launch exports the absolute expanded path and mounts that same
+  path read-write when composing a local sandbox
+
 #### Scenario: An overlong account name gets a creatable home
 
 - **WHEN** an all-alphanumeric account name is longer than 255 bytes

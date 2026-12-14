@@ -175,6 +175,26 @@ pub fn rank_hosts<'a>(
     hosts.into_iter().map(|h| h.host.clone()).collect()
 }
 
+/// Rank empty dedicated hosts by readiness, then declared size ascending.
+/// Spec-less hosts follow known specs, and host ID is the deterministic tie-break.
+fn rank_dedicated_hosts<'a>(eligible: impl IntoIterator<Item = &'a HostSnapshot>) -> Vec<HostId> {
+    let mut hosts: Vec<&HostSnapshot> = eligible.into_iter().collect();
+    hosts.sort_by(|a, b| {
+        let ready = b.ready.cmp(&a.ready);
+        let size = match (a.capacity.spec, b.capacity.spec) {
+            (Some(a), Some(b)) => a
+                .cpu_milli
+                .cmp(&b.cpu_milli)
+                .then_with(|| a.mem_mb.cmp(&b.mem_mb)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        ready.then(size).then_with(|| a.host.cmp(&b.host))
+    });
+    hosts.into_iter().map(|h| h.host.clone()).collect()
+}
+
 /// The autoscale slice of the snapshot: how many engine-created hosts exist
 /// overall and per lane, and which lanes are cooling down.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -289,8 +309,8 @@ pub fn decide_placement(
             }
         }
         // An exclusive host is "packed onto" nobody: prefer Ready, then the
-        // SMALLEST adequate box (spread of a dedicated host is meaningless).
-        let mut ranked = rank_hosts(eligible.iter().copied(), PackStrategy::Spread);
+        // SMALLEST declared box (spread of a dedicated host is meaningless).
+        let mut ranked = rank_dedicated_hosts(eligible.iter().copied());
         if !ranked.is_empty() {
             let host = ranked.remove(0);
             return DecisionOutput {
@@ -335,7 +355,7 @@ pub fn decide_placement(
             .iter()
             .filter(|h| dedicated_eligible(h, r).is_ok())
             .collect();
-        let mut ranked = rank_hosts(empties, PackStrategy::Spread);
+        let mut ranked = rank_dedicated_hosts(empties);
         if !ranked.is_empty() {
             let host = ranked.remove(0);
             return DecisionOutput {
@@ -667,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_mode_takes_smallest_ready_empty_host() {
+    fn dedicated_mode_takes_smallest_ready_empty_host_by_declared_spec() {
         let big = {
             let mut h = snap("big");
             h.capacity.spec = Some(HostSpec {
@@ -684,13 +704,37 @@ mod tests {
         let PlacementDecision::Dedicated { host, alternates } = out.decision else {
             panic!("{:?}", out.decision);
         };
-        // Both empties are 0% utilized ⇒ id order tie-break.
-        assert_eq!(host, HostId::named("big"));
-        assert_eq!(alternates, vec![HostId::named("small")]);
+        assert_eq!(host, HostId::named("small"));
+        assert_eq!(alternates, vec![HostId::named("big")]);
         assert!(
             out.candidates
                 .iter()
                 .any(|(h, w)| *h == HostId::named("busy") && *w == Some(Ineligible::Occupied))
+        );
+    }
+
+    #[test]
+    fn dedicated_host_spec_ranking_uses_memory_then_places_unknown_last() {
+        let mut larger_memory = snap("memory-larger");
+        larger_memory.capacity.spec = Some(HostSpec {
+            cpu_milli: 4000,
+            mem_mb: 16384,
+        });
+        let mut smaller_memory = snap("memory-smaller");
+        smaller_memory.capacity.spec = Some(HostSpec {
+            cpu_milli: 4000,
+            mem_mb: 8192,
+        });
+        let mut unknown = snap("unknown");
+        unknown.capacity.spec = None;
+
+        assert_eq!(
+            rank_dedicated_hosts([&unknown, &larger_memory, &smaller_memory]),
+            vec![
+                HostId::named("memory-smaller"),
+                HostId::named("memory-larger"),
+                HostId::named("unknown"),
+            ]
         );
     }
 

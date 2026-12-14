@@ -3224,6 +3224,44 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
 }
 
 #[test]
+fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
+    let mut eff = thegn_core::agent_task::EffectiveAgent {
+        name: "x".into(),
+        command: "codex".into(),
+        harness: "codex".into(),
+        model: None,
+        env: Default::default(),
+        permissions: vec![],
+        route_via_proxy: false,
+    };
+    eff.env
+        .insert("CODEX_HOME".into(), "~/.codex-work".into());
+
+    let expanded = thegn_core::util::expand_tilde("~/.codex-work");
+    assert_eq!(
+        provider_home_mounts(Some(&eff)),
+        vec![(expanded.clone(), expanded)]
+    );
+}
+
+#[test]
+fn provider_home_environment_exports_the_expanded_path() {
+    assert_eq!(
+        expand_agent_provider_home_env(vec![
+            ("CODEX_HOME".into(), "~/.codex-work".into()),
+            ("RUST_LOG".into(), "debug".into()),
+        ]),
+        vec![
+            (
+                "CODEX_HOME".into(),
+                thegn_core::util::expand_tilde("~/.codex-work")
+            ),
+            ("RUST_LOG".into(), "debug".into()),
+        ]
+    );
+}
+
+#[test]
 fn credential_gate_refuses_agents_only_for_unbound_or_ambiguous_overlays() {
     use thegn_core::store::WorkspaceStore;
     let dir = tempfile::tempdir().unwrap();
