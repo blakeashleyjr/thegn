@@ -2076,6 +2076,13 @@
       "changes": [
         "add-session-input-idempotency"
       ]
+    },
+    {
+      "issue": "THE-3521",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "reconcile-reverse-tunnel-lifecycle"
+      ]
     }
   ]
 }
