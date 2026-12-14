@@ -51,7 +51,12 @@ trait ReapApi {
     /// Cost rows by name (best-effort; empty on failure).
     fn usage(&self) -> HashMap<String, UsageRow>;
     /// `delete_with_snapshots`: its own GET + tag proof, then delete.
-    fn delete(&self, name: &str) -> Result<()>;
+    fn delete(&self, name: &str) -> DeleteAttempt;
+}
+
+struct DeleteAttempt {
+    confirmed_absent: bool,
+    result: Result<()>,
 }
 
 struct LiveReap(thegn_svc::vercel::VercelProvider);
@@ -75,8 +80,19 @@ impl ReapApi for LiveReap {
             .unwrap_or_default()
     }
 
-    fn delete(&self, name: &str) -> Result<()> {
-        crate::agent::block_on_provider(|| async { self.0.delete_with_snapshots(name).await })
+    fn delete(&self, name: &str) -> DeleteAttempt {
+        match crate::agent::block_on_provider(|| async {
+            self.0.delete_with_snapshots_report(name).await
+        }) {
+            Ok(report) => DeleteAttempt {
+                confirmed_absent: report.confirmed_absent,
+                result: report.snapshot_cleanup,
+            },
+            Err(error) => DeleteAttempt {
+                confirmed_absent: false,
+                result: Err(error),
+            },
+        }
     }
 }
 
@@ -369,15 +385,27 @@ fn reap(
         }
     }
     for (index, name) in targets {
-        let result = match registry::read_checked(&name) {
+        let attempt = match registry::read_checked(&name) {
             Ok(None) => match apis[index] {
-                Some(api) => api.delete(&name).map_err(|e| format!("{e:#}")),
-                None => Err("provider unavailable".into()),
+                Some(api) => api.delete(&name),
+                None => DeleteAttempt {
+                    confirmed_absent: false,
+                    result: Err(anyhow::anyhow!("provider unavailable")),
+                },
             },
-            Ok(Some(_)) => Err("a ledger record appeared; left alone".into()),
-            Err(error) => Err(format!("ledger unreadable ({error:#}); left alone")),
+            Ok(Some(_)) => DeleteAttempt {
+                confirmed_absent: false,
+                result: Err(anyhow::anyhow!("a ledger record appeared; left alone")),
+            },
+            Err(error) => DeleteAttempt {
+                confirmed_absent: false,
+                result: Err(anyhow::anyhow!("ledger unreadable ({error:#}); left alone")),
+            },
         };
-        report.results.push(match result {
+        if attempt.confirmed_absent {
+            crate::vercel_pull_marker::clear(&name);
+        }
+        report.results.push(match attempt.result {
             Ok(()) => DeleteResult {
                 name,
                 deleted: true,
@@ -1936,6 +1964,7 @@ mod tests {
         account: String,
         listing: Mutex<Option<Listing>>,
         refuse: BTreeSet<String>,
+        snapshot_fail: BTreeSet<String>,
         deletes: Mutex<Vec<String>>,
     }
 
@@ -1945,6 +1974,7 @@ mod tests {
                 account: "acct".into(),
                 listing: Mutex::new(Some(listing)),
                 refuse: BTreeSet::new(),
+                snapshot_fail: BTreeSet::new(),
                 deletes: Mutex::new(Vec::new()),
             }
         }
@@ -1968,14 +1998,24 @@ mod tests {
         fn usage(&self) -> HashMap<String, UsageRow> {
             HashMap::new()
         }
-        fn delete(&self, name: &str) -> Result<()> {
+        fn delete(&self, name: &str) -> DeleteAttempt {
             self.deletes.lock().unwrap().push(name.to_string());
             if self.refuse.contains(name) {
-                bail!(
-                    "vercel: refusing to delete {name}: it does not carry this thegn controller's tag"
-                );
+                return DeleteAttempt {
+                    confirmed_absent: false,
+                    result: Err(anyhow::anyhow!(
+                        "vercel: refusing to delete {name}: it does not carry this thegn controller's tag"
+                    )),
+                };
             }
-            Ok(())
+            DeleteAttempt {
+                confirmed_absent: true,
+                result: if self.snapshot_fail.contains(name) {
+                    Err(anyhow::anyhow!("snapshot cleanup failed for {name}"))
+                } else {
+                    Ok(())
+                },
+            }
         }
     }
 
@@ -2095,6 +2135,49 @@ mod tests {
         let report = reap(&envs(&fake), opts, &mut answer_yes, 0).unwrap();
         assert_eq!(fake.deletes(), ["tg-orphan"]);
         assert_eq!(report.failed(), 0);
+    }
+
+    #[test]
+    fn successful_apply_clears_the_deleted_sandbox_pull_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
+        crate::vercel_pull_marker::mark("tg-orphan");
+
+        let report = reap(&envs(&fake), APPLY_YES, &mut no_tty, 0).unwrap();
+
+        assert_eq!(fake.deletes(), ["tg-orphan"]);
+        assert_eq!(report.failed(), 0);
+        assert!(!crate::vercel_pull_marker::is_marked("tg-orphan"));
+    }
+
+    #[test]
+    fn snapshot_failure_reports_error_but_clears_marker_after_absence_proof() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut fake = FakeReap::new(Listing::Complete(vec![row("tg-orphan")]));
+        fake.snapshot_fail.insert("tg-orphan".into());
+        let fake = std::sync::Arc::new(fake);
+        crate::vercel_pull_marker::mark("tg-orphan");
+
+        let report = reap(&envs(&fake), APPLY_YES, &mut no_tty, 0).unwrap();
+
+        assert_eq!(fake.deletes(), ["tg-orphan"]);
+        assert_eq!(report.failed(), 1);
+        assert!(report.results[0].error.as_deref().unwrap().contains("snapshot cleanup failed"));
+        assert!(!crate::vercel_pull_marker::is_marked("tg-orphan"));
+    }
+
+    #[test]
+    fn unconfirmed_delete_failure_preserves_pull_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut fake = FakeReap::new(Listing::Complete(vec![row("tg-orphan")]));
+        fake.refuse.insert("tg-orphan".into());
+        let fake = std::sync::Arc::new(fake);
+        crate::vercel_pull_marker::mark("tg-orphan");
+
+        let report = reap(&envs(&fake), APPLY_YES, &mut no_tty, 0).unwrap();
+
+        assert_eq!(report.failed(), 1);
+        assert!(crate::vercel_pull_marker::is_marked("tg-orphan"));
     }
 
     #[test]

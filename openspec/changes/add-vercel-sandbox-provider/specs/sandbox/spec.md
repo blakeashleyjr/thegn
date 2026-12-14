@@ -47,9 +47,21 @@ Capture-mode exec MUST NOT resume a stopped sandbox; it SHALL exit 75 with
 
 ### Requirement: Caps and lifetime stop-then-delete
 
-`max_instances` SHALL default to 2 and `max_lifetime_secs` to 24 hours. At the
-ceiling the reaper MUST stop the session and mark it expired, and SHALL delete
-the sandbox only after the 7 day grace period or when its worktree is gone.
+`max_instances` SHALL default to 2 and `max_lifetime_secs` to 24 hours. When
+configured Vercel environments have one unambiguous team/project scope, the
+reaper MUST stop the session at the lifetime ceiling and mark it expired, and
+SHALL delete the sandbox only after the 7 day grace period or when its worktree
+is gone. If environments sharing credentials and lifetime settings differ by
+team or project, the automatic reaper MUST refuse the pass before provider
+access or ledger changes; the lifetime ceiling is unenforced until the scope is
+unambiguous.
+
+#### Scenario: Lifetime reaper refuses mixed Vercel scopes
+
+- **WHEN** configured Vercel envs share credentials and lifetime settings but
+  differ by team or project
+- **THEN** the automatic reaper quarantines the provider kind before provider
+  access or ledger changes, and does not apply the lifetime ceiling
 
 #### Scenario: Expired sandbox keeps its work
 

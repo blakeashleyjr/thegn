@@ -1462,7 +1462,8 @@ fn down_provider(
     };
     let mut list = || crate::agent::block_on_provider(|| async { provider.inventory().await });
     let mut sleep = std::thread::sleep;
-    let mut forget = || forget_destroyed_sandbox(id, wt);
+    let is_vercel = provider_config.provider.trim() == "vercel";
+    let mut forget = || forget_destroyed_sandbox(id, wt, is_vercel);
     let result = destroy_provider_sandbox(
         env_name,
         id,
@@ -1475,6 +1476,7 @@ fn down_provider(
             destroy: &mut destroy,
             list: &mut list,
             sleep: &mut sleep,
+            deadline_after_destroy: &mut || Instant::now() + DOWN_VERIFY_TIMEOUT,
             forget: &mut forget,
         },
     );
@@ -1495,8 +1497,11 @@ fn reset_deferred_journal(id: &str, worktree: &str, env_name: &str) {
 
 /// Clear local state after a verified destroy. Failures warn: the sandbox is
 /// already gone.
-fn forget_destroyed_sandbox(id: &str, wt: &str) {
+fn forget_destroyed_sandbox(id: &str, wt: &str, is_vercel: bool) {
     crate::provider_workdir::clear_provisioned(id);
+    if is_vercel {
+        crate::vercel_pull_marker::clear(id);
+    }
     if let Err(error) = thegn_core::provision_journal::clear(id) {
         tracing::debug!(target: "thegn::provider", %id, %error, "could not clear deferred provision journal");
     }
@@ -1542,6 +1547,7 @@ struct DownSteps<'a> {
     destroy: DownStep<'a>,
     list: ListStep<'a>,
     sleep: &'a mut dyn FnMut(Duration),
+    deadline_after_destroy: &'a mut dyn FnMut() -> Instant,
     /// Clear the provisioned marker and provider location (after verify).
     forget: &'a mut dyn FnMut(),
 }
@@ -1656,7 +1662,7 @@ fn destroy_provider_sandbox(
     (steps.revoke)()?;
     (steps.destroy)()?;
     // A deadline of its own: never shared with any other wait.
-    let deadline = Instant::now() + DOWN_VERIFY_TIMEOUT;
+    let deadline = (steps.deadline_after_destroy)();
     wait_until_gone(steps.list, id, deadline, steps.sleep)?;
     (steps.forget)();
     outln!("env {env_name} is down (sandbox {id} destroyed and verified)");
@@ -2925,7 +2931,7 @@ fn repo_root_for_with_db(wt: &str, db: Option<&Db>) -> PathBuf {
 #[cfg(test)]
 mod egress_tests {
     use super::{EgressSteps, admit_egress};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use thegn_svc::provider::{PolicyRule, rules_from};
 
     struct ScriptedEgress {
@@ -3571,7 +3577,8 @@ mod up_tests {
 mod down_tests {
     use super::{
         DownInventoryDecision, DownMode, DownOpts, DownSteps, LocationAction,
-        destroy_provider_sandbox, down_inventory_decision, is_provider_location, kept_ref,
+        destroy_provider_sandbox, down_inventory_decision, forget_destroyed_sandbox,
+        is_provider_location, kept_ref,
         location_action, no_stop_message, provider_has_stop, pull_failed_refusal, resume_on_up,
         wait_until_gone,
     };
@@ -3664,6 +3671,7 @@ mod down_tests {
                 destroy: &mut destroy,
                 list: &mut list,
                 sleep: &mut sleep,
+                deadline_after_destroy: &mut || Instant::now(),
                 forget: &mut forget,
             },
         );
@@ -4041,6 +4049,79 @@ mod down_tests {
     }
 
     #[test]
+    fn down_decision_clears_marker_after_confirmed_destroy_and_keeps_it_on_failure() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::vercel_pull_marker::mark("tg-down");
+        assert!(crate::vercel_pull_marker::is_marked("tg-down"));
+        let (pull_report, dirty) = report(PullOutcome::UpToDate);
+        let mut pull = || Ok((pull_report.clone(), dirty));
+        let mut teardown = || Ok(());
+        let mut suspend = || Ok(());
+        let mut revoke = || Ok(());
+        let listed = RefCell::new(true);
+        let mut list = || {
+            if *listed.borrow() {
+                Ok(inventory(&["tg-down"]))
+            } else {
+                Ok(inventory(&[]))
+            }
+        };
+        let mut sleep = |_: Duration| {};
+        let mut forget = || forget_destroyed_sandbox("tg-down", "/wt/down", true);
+        let result = destroy_provider_sandbox(
+            "vx",
+            "tg-down",
+            DownOpts { mode: DownMode::Destroy },
+            DownSteps {
+                pull: &mut pull,
+                teardown: &mut teardown,
+                suspend: &mut suspend,
+                revoke: &mut revoke,
+                destroy: &mut || {
+                    *listed.borrow_mut() = false;
+                    Ok(())
+                },
+                list: &mut list,
+                sleep: &mut sleep,
+                deadline_after_destroy: &mut || Instant::now() + Duration::from_secs(1),
+                forget: &mut forget,
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!crate::vercel_pull_marker::is_marked("tg-down"));
+
+        crate::vercel_pull_marker::mark("tg-failed");
+        assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
+        let (pull_report, dirty) = report(PullOutcome::UpToDate);
+        let mut pull = || Ok((pull_report.clone(), dirty));
+        let mut teardown = || Ok(());
+        let mut suspend = || Ok(());
+        let mut revoke = || Ok(());
+        let mut destroy = || -> anyhow::Result<()> { Ok(()) };
+        let mut list = || Ok(inventory(&["tg-failed"]));
+        let mut sleep = |_: Duration| {};
+        let mut forget = || forget_destroyed_sandbox("tg-failed", "/wt/failed", true);
+        let result = destroy_provider_sandbox(
+            "vx",
+            "tg-failed",
+            DownOpts { mode: DownMode::Destroy },
+            DownSteps {
+                pull: &mut pull,
+                teardown: &mut teardown,
+                suspend: &mut suspend,
+                revoke: &mut revoke,
+                destroy: &mut destroy,
+                list: &mut list,
+                sleep: &mut sleep,
+                deadline_after_destroy: &mut Instant::now,
+                forget: &mut forget,
+            },
+        );
+        assert!(result.is_err());
+        assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
+    }
+
+    #[test]
     fn already_gone_skips_pull_and_revokes_then_forgets() {
         let calls = RefCell::new(Vec::new());
         let mut pull = || -> anyhow::Result<crate::provider_git::CountedPull> {
@@ -4081,6 +4162,7 @@ mod down_tests {
                 destroy: &mut destroy_call,
                 list: &mut list,
                 sleep: &mut sleep,
+                deadline_after_destroy: &mut || Instant::now(),
                 forget: &mut forget,
             },
         )
