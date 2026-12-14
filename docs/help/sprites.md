@@ -184,8 +184,10 @@ max_hourly = 5.0
 
 `warn_hourly` appears in fleet cost reporting and the masthead. `max_hourly`
 gates estimated fleet burn when provisioning a new worktree; reuse bypasses the
-gate, and an incomplete or failed inventory can refuse provisioning while the
-maximum is set. This estimate is separate from the account usage report.
-`thegn fleet cost` also reads Sprites usage; its per-sprite prices require a
-`sprites` entry in `[placement.price]`. See [[environments]] for the account
+gate, and an incomplete or failed inventory, or an unreadable account usage
+read, can refuse provisioning while the maximum is set. Without a `sprites`
+entry in `[placement.price]`, the burn both limits compare against is the
+account usage estimate (recent CPU and memory use at published rates); with
+one, it is that per-sprite rate instead. `thegn fleet cost` also reads Sprites
+usage; its per-sprite prices require a `sprites` entry in `[placement.price]`. See [[environments]] for the account
 usage report and cost details.

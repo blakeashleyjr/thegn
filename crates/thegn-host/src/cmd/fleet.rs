@@ -818,9 +818,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     // Budgets compare a provider's WHOLE burn: a one-env read cannot judge
     // them, so `--env` reports none rather than an undercount.
     let cost = if only_env.is_none() {
-        let mut cost = crate::fleet_read::priced(cfg, &view, now_ms);
-        crate::fleet_read::apply_sprites(cfg, &view, &mut cost, now_ms);
-        cost
+        crate::fleet_read::priced_with_sprites(cfg, &view, now_ms)
     } else {
         fleet_cost::fleet_cost(
             &view,

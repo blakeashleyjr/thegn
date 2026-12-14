@@ -45,8 +45,7 @@ pub(crate) struct FleetSnapshot {
 pub(crate) fn read(cfg: &Config) -> Result<FleetSnapshot> {
     let view = gather(cfg, None)?;
     let generated_ms = thegn_core::util::now_ms();
-    let mut cost = priced(cfg, &view, generated_ms);
-    apply_sprites(cfg, &view, &mut cost, generated_ms);
+    let cost = priced_with_sprites(cfg, &view, generated_ms);
     let ai = ai_spend_now(generated_ms);
     Ok(FleetSnapshot {
         generated_ms,
@@ -60,16 +59,23 @@ pub(crate) fn read(cfg: &Config) -> Result<FleetSnapshot> {
 /// hour two hours back (so 1 to 2 hours of buckets).
 const SPRITES_RECENT_BACK_SECS: i64 = 2 * 3600;
 
-/// Read each configured Sprites account's usage (today, month to date, and a
-/// recent window) and fold it into `cost`. Account-wide, so sprites another
-/// host created on the same account are billed here too. A read that fails
-/// leaves `cost` unchanged (logged at debug). Blocking; off-loop only.
-pub(crate) fn apply_sprites(cfg: &Config, view: &FleetView, cost: &mut FleetCost, now_ms: i64) {
-    let usage = sprites_account_usage(cfg, now_ms / 1000);
-    fleet_cost::apply_sprites_usage(cost, view, &usage);
+/// Price a view at `now_ms` with each configured Sprites account's usage
+/// (today, month to date, and a recent window) folded in, then record the
+/// `[placement.fleet_budget]` breaches, so a Sprites budget sees the usage
+/// burn. Account-wide, so sprites another host created on the same account
+/// are billed here too. An account whose read fails adds nothing (logged at
+/// debug). Blocking; off-loop only.
+pub(crate) fn priced_with_sprites(cfg: &Config, view: &FleetView, now_ms: i64) -> FleetCost {
+    let (usage, _failed) = sprites_account_usage(cfg, now_ms / 1000);
+    priced_with_usage(cfg, view, now_ms, &usage)
 }
 
-fn sprites_account_usage(cfg: &Config, now_secs: i64) -> Vec<fleet_cost::SpritesAccountUsage> {
+/// Read every configured Sprites account's usage. Returns the readings and
+/// how many accounts could not be read (each logged at debug).
+fn sprites_account_usage(
+    cfg: &Config,
+    now_secs: i64,
+) -> (Vec<fleet_cost::SpritesAccountUsage>, usize) {
     use thegn_svc::sprites::usage::{month_start_utc, usage_window_start};
     let channel = crate::channel_state::current();
     let rfc = |secs: i64| {
@@ -82,6 +88,7 @@ fn sprites_account_usage(cfg: &Config, now_secs: i64) -> Vec<fleet_cost::Sprites
     let window_hours = (now_secs - recent_start) as f64 / 3600.0;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let mut failed = 0;
     for (name, envc) in &cfg.env {
         if envc.provider.provider.trim() != "sprites"
             || !fleet_provider_allowed(channel, &envc.provider.provider)
@@ -121,6 +128,7 @@ fn sprites_account_usage(cfg: &Config, now_secs: i64) -> Vec<fleet_cost::Sprites
                 window_hours,
             )),
             (day, month, recent) => {
+                failed += 1;
                 let error = [day.err(), month.err(), recent.err()]
                     .into_iter()
                     .flatten()
@@ -129,7 +137,7 @@ fn sprites_account_usage(cfg: &Config, now_secs: i64) -> Vec<fleet_cost::Sprites
             }
         }
     }
-    out
+    (out, failed)
 }
 
 /// Shape three usage readings (today, month to date, recent window) into the
@@ -170,15 +178,28 @@ fn ai_spend_now(now_ms: i64) -> thegn_core::proxy::stats::AiSpend {
     thegn_core::proxy::stats::ai_spend(&rows, now_ms, fleet_cost::utc_day_start_ms(now_ms), month)
 }
 
-/// Price a view at `now_ms` and record its `[placement.fleet_budget]`
-/// breaches.
+/// Price a view at `now_ms` (no Sprites usage) and record its
+/// `[placement.fleet_budget]` breaches.
 pub(crate) fn priced(cfg: &Config, view: &FleetView, now_ms: i64) -> FleetCost {
+    priced_with_usage(cfg, view, now_ms, &[])
+}
+
+/// Price a view at `now_ms`, fold in Sprites account `usage`, and only then
+/// record the `[placement.fleet_budget]` breaches, so the Sprites usage burn
+/// counts toward `[placement.fleet_budget.sprites]`. Pure.
+fn priced_with_usage(
+    cfg: &Config,
+    view: &FleetView,
+    now_ms: i64,
+    usage: &[fleet_cost::SpritesAccountUsage],
+) -> FleetCost {
     let mut cost = fleet_cost::fleet_cost(
         view,
         fleet_cost::BUNDLED_PRICES,
         &cfg.placement.price,
         now_ms,
     );
+    fleet_cost::apply_sprites_usage(&mut cost, view, usage);
     fleet_cost::apply_budgets(&mut cost, &cfg.placement.fleet_budget);
     cost
 }
@@ -188,23 +209,34 @@ pub(crate) fn priced(cfg: &Config, view: &FleetView, now_ms: i64) -> FleetCost {
 /// `max_hourly`; `Ok` when the provider already lists `sandbox_id` (resume
 /// and reuse are never refused); otherwise the provider's burn across every
 /// env using it must be under the cap. An inventory that cannot be read, or
-/// is incomplete, refuses ("cannot verify fleet budget"). Blocking.
+/// is incomplete, refuses ("cannot verify fleet budget"). For `sprites` the
+/// burn includes the account usage estimate (Sprites rows carry no bundled
+/// rate), and an account whose usage cannot be read also refuses. Blocking.
 pub(crate) fn admit_new_sandbox(
     cfg: &Config,
     env_name: &str,
     sandbox_id: &str,
 ) -> std::result::Result<(), String> {
-    admit_with(cfg, env_name, sandbox_id, |provider| {
-        gather_where(cfg, |_, envc| envc.provider.provider == provider)
-    })
+    admit_with(
+        cfg,
+        env_name,
+        sandbox_id,
+        |provider| gather_where(cfg, |_, envc| envc.provider.provider == provider),
+        || match sprites_account_usage(cfg, thegn_core::util::now_ms() / 1000) {
+            (usage, 0) => Ok(usage),
+            (_, failed) => Err(anyhow::anyhow!("{failed} sprites account(s) unreadable")),
+        },
+    )
 }
 
-/// [`admit_new_sandbox`] over an injected inventory read (the test seam).
+/// [`admit_new_sandbox`] over an injected inventory read and Sprites usage
+/// read (the test seams; `sprites_usage` runs only for the `sprites` provider).
 fn admit_with(
     cfg: &Config,
     env_name: &str,
     sandbox_id: &str,
     inventory: impl FnOnce(&str) -> Result<FleetView>,
+    sprites_usage: impl FnOnce() -> Result<Vec<fleet_cost::SpritesAccountUsage>>,
 ) -> std::result::Result<(), String> {
     let Some(envc) = cfg.env.get(env_name) else {
         return Ok(());
@@ -242,7 +274,18 @@ fn admit_with(
             partial.env
         )));
     }
-    let cost = priced(cfg, &view, thegn_core::util::now_ms());
+    let usage = if provider == "sprites" {
+        match sprites_usage() {
+            Ok(usage) => usage,
+            Err(error) => {
+                tracing::debug!(target: "thegn::fleet", provider, error = %format!("{error:#}"), "budget sprites usage read failed");
+                return Err(refuse("the Sprites account usage read failed"));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let cost = priced_with_usage(cfg, &view, thegn_core::util::now_ms(), &usage);
     fleet_cost::admit_new(&cost, provider, budgets)
 }
 
@@ -597,22 +640,34 @@ mod tests {
         }
     }
 
+    /// `admit_with` for a non-Sprites provider: the usage seam must not run.
+    fn admit(
+        cfg: &Config,
+        env_name: &str,
+        sandbox_id: &str,
+        inventory: impl FnOnce(&str) -> Result<FleetView>,
+    ) -> std::result::Result<(), String> {
+        admit_with(cfg, env_name, sandbox_id, inventory, || {
+            panic!("sprites usage is read only for the sprites provider")
+        })
+    }
+
     #[test]
     fn admit_skips_the_read_without_a_cap() {
         let no_read = |_: &str| -> Result<FleetView> { panic!("no network without a cap") };
-        assert_eq!(admit_with(&budget_cfg(0.0), "e", "new", no_read), Ok(()));
+        assert_eq!(admit(&budget_cfg(0.0), "e", "new", no_read), Ok(()));
         assert_eq!(
-            admit_with(&budget_cfg(2.0), "other", "new", no_read),
+            admit(&budget_cfg(2.0), "other", "new", no_read),
             Ok(()),
             "a provider without a budget is never read"
         );
-        assert_eq!(admit_with(&budget_cfg(2.0), "nope", "new", no_read), Ok(()));
+        assert_eq!(admit(&budget_cfg(2.0), "nope", "new", no_read), Ok(()));
     }
 
     #[test]
     fn admit_reads_only_the_capped_provider() {
         let mut asked = None;
-        let got = admit_with(&budget_cfg(2.0), "e", "new", |provider| {
+        let got = admit(&budget_cfg(2.0), "e", "new", |provider| {
             asked = Some(provider.to_string());
             Ok(running(&["a"]))
         });
@@ -623,20 +678,20 @@ mod tests {
     #[test]
     fn admit_refuses_a_new_id_at_max_but_admits_an_existing_one() {
         let cfg = budget_cfg(2.0);
-        let err = admit_with(&cfg, "e", "new", |_| Ok(running(&["a", "b"]))).unwrap_err();
+        let err = admit(&cfg, "e", "new", |_| Ok(running(&["a", "b"]))).unwrap_err();
         assert!(err.contains("max_hourly $2.00/h"), "{err}");
         assert_eq!(
-            admit_with(&cfg, "e", "b", |_| Ok(running(&["a", "b"]))),
+            admit(&cfg, "e", "b", |_| Ok(running(&["a", "b"]))),
             Ok(()),
             "resume of a listed sandbox is never refused"
         );
         let mut by_name = running(&["a", "machine-id"]);
         by_name.rows[1].name = Some("named".into());
-        assert_eq!(admit_with(&cfg, "e", "named", |_| Ok(by_name)), Ok(()));
+        assert_eq!(admit(&cfg, "e", "named", |_| Ok(by_name)), Ok(()));
         let mut stopped = running(&["a", "b"]);
         stopped.rows[1].state = Some("stopped".into());
         assert_eq!(
-            admit_with(&cfg, "e", "new", |_| Ok(stopped)),
+            admit(&cfg, "e", "new", |_| Ok(stopped)),
             Ok(()),
             "a stopped sandbox does not burn"
         );
@@ -648,14 +703,14 @@ mod tests {
         let mut view = running(&["a", "unrecorded"]);
         view.rows[1].unrecorded = true;
         view.unrecorded = 1;
-        let error = admit_with(&cfg, "e", "new", |_| Ok(view)).unwrap_err();
+        let error = admit(&cfg, "e", "new", |_| Ok(view)).unwrap_err();
         assert!(error.contains("max_hourly $2.00/h"), "{error}");
     }
 
     #[test]
     fn admit_fails_closed_on_an_unreadable_fleet() {
         let cfg = budget_cfg(2.0);
-        let err = admit_with(&cfg, "e", "new", |_| {
+        let err = admit(&cfg, "e", "new", |_| {
             Err(anyhow::anyhow!("401 body: token=hunter2"))
         })
         .unwrap_err();
@@ -669,7 +724,7 @@ mod tests {
             env: "e".into(),
             reason: "unavailable: secret body".into(),
         });
-        let err = admit_with(&cfg, "e", "new", |_| Ok(partial)).unwrap_err();
+        let err = admit(&cfg, "e", "new", |_| Ok(partial)).unwrap_err();
         assert!(err.contains("cannot verify fleet budget"), "{err}");
         assert!(!err.contains("secret body"), "{err}");
     }
@@ -680,5 +735,97 @@ mod tests {
         assert_eq!(cost.budget.len(), 1);
         assert_eq!(cost.budget[0].level, fleet_cost::BudgetLevel::Warn);
         assert!((cost.budget[0].hourly - 2.0).abs() < 1e-9);
+    }
+
+    fn sprites_budget_cfg() -> Config {
+        toml::from_str(
+            r#"
+            [env.s]
+            placement = "provider"
+            [env.s.provider]
+            provider = "sprites"
+            [placement.fleet_budget.sprites]
+            warn_hourly = 0.5
+            max_hourly = 1.0
+            "#,
+        )
+        .expect("sprites budget config parses")
+    }
+
+    fn running_sprites(ids: &[&str]) -> FleetView {
+        let mut view = running(ids);
+        for row in &mut view.rows {
+            row.provider = "sprites".into();
+            row.env = "s".into();
+        }
+        view
+    }
+
+    /// Recent usage burning `cpu_per_hour` CPU-hours an hour (2 h window).
+    fn sprites_usage_burning(cpu_per_hour: f64) -> fleet_cost::SpritesAccountUsage {
+        fleet_cost::SpritesAccountUsage {
+            recent_cpu_hours: cpu_per_hour * 2.0,
+            recent_window_hours: 2.0,
+            ..fleet_cost::SpritesAccountUsage::default()
+        }
+    }
+
+    #[test]
+    fn sprites_usage_burn_counts_toward_the_sprites_budget() {
+        // 40 CPU-h/h at $0.0385 = $1.54/h, over the $1.00/h max.
+        let usage = [sprites_usage_burning(40.0)];
+        let cost = priced_with_usage(&sprites_budget_cfg(), &running_sprites(&["a"]), 0, &usage);
+        assert_eq!(cost.budget.len(), 1, "{:?}", cost.budget);
+        assert_eq!(cost.budget[0].level, fleet_cost::BudgetLevel::Max);
+        assert!((cost.budget[0].hourly - 40.0 * fleet_cost::SPRITES_CPU_USD_PER_HOUR).abs() < 1e-9);
+    }
+
+    #[test]
+    fn admit_refuses_a_new_sprite_when_usage_burn_is_at_max() {
+        let cfg = sprites_budget_cfg();
+        let err = admit_with(
+            &cfg,
+            "s",
+            "new",
+            |_| Ok(running_sprites(&["a"])),
+            || Ok(vec![sprites_usage_burning(40.0)]),
+        )
+        .unwrap_err();
+        assert!(err.contains("max_hourly $1.00/h"), "{err}");
+        assert_eq!(
+            admit_with(
+                &cfg,
+                "s",
+                "new",
+                |_| Ok(running_sprites(&["a"])),
+                || Ok(vec![sprites_usage_burning(1.0)]),
+            ),
+            Ok(()),
+            "$0.04/h is under the cap"
+        );
+        assert_eq!(
+            admit_with(
+                &cfg,
+                "s",
+                "a",
+                |_| Ok(running_sprites(&["a"])),
+                || panic!("a listed sprite is admitted without a usage read"),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn admit_fails_closed_on_unreadable_sprites_usage() {
+        let err = admit_with(
+            &sprites_budget_cfg(),
+            "s",
+            "new",
+            |_| Ok(running_sprites(&["a"])),
+            || Err(anyhow::anyhow!("401 body: token=hunter2")),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot verify fleet budget"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
     }
 }
