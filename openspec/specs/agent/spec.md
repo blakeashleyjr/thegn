@@ -88,6 +88,19 @@ executable bits MUST be preserved.
 - **THEN** the auth-critical allowlist has already been uploaded, so the agent
   is authenticated and usable; only non-critical extras may be missing
 
+### Requirement: Agent session attribution reads state without mutation
+
+The MCP `agent.sessions` capability SHALL read registered worktree paths from
+the current state database without creating, migrating, or changing the
+database. If no current database exists, discovery SHALL proceed with no known
+worktrees; database open and query errors SHALL be returned to the caller.
+
+#### Scenario: Read-scope session discovery uses a read-only state database
+
+- **WHEN** a read-scope MCP client calls `agent.sessions`
+- **THEN** the capability reads known worktrees without writing state, and
+  errors opening or querying existing state are surfaced
+
 ### Requirement: Agent output feeds the activity signal
 
 Unsolicited PTY output from panes of an agent-bearing worktree SHALL count as
