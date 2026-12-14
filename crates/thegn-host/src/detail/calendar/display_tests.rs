@@ -406,10 +406,9 @@ fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
         },
     ];
     let sections = render::sections_of(&st);
-    let Some(Section::Table(table)) = sections
-        .iter()
-        .find(|section| matches!(section, Section::Table(table) if table.rows.len() == 3))
-    else {
+    let Some(Section::Table(table)) = sections.iter().find(|section| {
+        matches!(section, Section::Table(table) if table.rows.len() == 3)
+    }) else {
         panic!("world-clock table missing")
     };
     let day_markers: Vec<&str> = table
@@ -427,10 +426,9 @@ fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
     st.clocks[0].zone = Tz::Pacific__Pago_Pago;
     st.clocks[2].zone = Tz::Pacific__Pago_Pago;
     let sections = render::sections_of(&st);
-    let Some(Section::Table(table)) = sections
-        .iter()
-        .find(|section| matches!(section, Section::Table(table) if table.rows.len() == 3))
-    else {
+    let Some(Section::Table(table)) = sections.iter().find(|section| {
+        matches!(section, Section::Table(table) if table.rows.len() == 3)
+    }) else {
         panic!("world-clock table missing")
     };
     assert!(matches!(&table.rows[0][5], Cell::Text(value, _) if value == "-2d"));

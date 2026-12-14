@@ -820,9 +820,7 @@ pub(crate) fn provider_sandbox_name_for_path(
     use thegn_core::store::PoolStore;
 
     let Some(envc) = cfg.env.get(env_name) else {
-        return Err(anyhow::anyhow!(
-            "provider env '{env_name}' has no provider config"
-        ));
+        return Err(anyhow::anyhow!("provider env '{env_name}' has no provider config"));
     };
     if let Some(worktree_key) = worktree.to_str() {
         let db = thegn_core::db::Db::open()
@@ -869,15 +867,24 @@ pub(crate) fn provider_sandbox_name_for_path(
         worktree_path: legacy_worktree_path,
         ..key.clone()
     };
-    let verify =
-        |candidate: &str| verify_generated_candidate(provider_kind, &account, candidate, worktree);
+    let verify = |candidate: &str| {
+        verify_generated_candidate(provider_kind, &account, candidate, worktree)
+    };
     if worktree.to_str().is_none() {
         crate::provider_identity_marker::resolve_or_reserve_native(
-            key, legacy_key, derived, &legacy_id, verify,
+            key,
+            legacy_key,
+            derived,
+            &legacy_id,
+            verify,
         )
     } else {
         crate::provider_identity_marker::resolve_or_reserve(
-            key, legacy_key, derived, &legacy_id, verify,
+            key,
+            legacy_key,
+            derived,
+            &legacy_id,
+            verify,
         )
     }
 }

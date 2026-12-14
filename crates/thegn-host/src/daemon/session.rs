@@ -985,9 +985,7 @@ impl SessionActor {
             return;
         }
         self.last_state = state;
-        if self.has_agent
-            && let Ok(mut live) = self.live.lock()
-        {
+        if self.has_agent && let Ok(mut live) = self.live.lock() {
             live.agent_state = Some(state);
         }
         self.last_published_error_active = self.error_state.error_active;
