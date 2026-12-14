@@ -70,6 +70,12 @@ pub struct PairingRow {
     /// `NULL` until an in-app / `thegn pair approve` decision.
     pub approved_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// Kind of device represented by a pairing code or token, when applicable.
+    pub device_kind: Option<String>,
+    /// Serialized per-device policy copied from a device pairing code.
+    pub device_policy: Option<String>,
+    /// Authenticated transport peer bound to a device token.
+    pub bound_peer: Option<String>,
 }
 
 /// Daemon registry + session leases + pairings — the control-plane store.

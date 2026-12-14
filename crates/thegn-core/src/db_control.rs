@@ -73,6 +73,33 @@ pub(crate) fn migrate_v68(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v131: store device-code policy and the authenticated peer on pairings.
+pub(crate) fn migrate_v131(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("device_kind", "TEXT"),
+        ("device_policy", "TEXT"),
+        ("bound_peer", "TEXT"),
+    ] {
+        let has_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairings') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !has_column {
+            conn.execute(
+                &format!("ALTER TABLE pairings ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v131_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT device_kind, device_policy, bound_peer FROM pairings LIMIT 0")?;
+    Ok(())
+}
+
 pub(crate) fn verify_v68_schema(conn: &Connection) -> Result<()> {
     conn.prepare("SELECT tcp_addr, control_origin FROM daemons LIMIT 0")?;
     Ok(())
@@ -128,11 +155,15 @@ fn pairing_row(r: &Row<'_>) -> rusqlite::Result<PairingRow> {
         redeemed_at: r.get(8)?,
         approved_at: r.get(9)?,
         revoked_at: r.get(10)?,
+        device_kind: r.get(11)?,
+        device_policy: r.get(12)?,
+        bound_peer: r.get(13)?,
     })
 }
 
 const PAIRING_COLS: &str = "pairing_id, kind, token_hash, scope, label, parent_id, \
-                            created_at, expires_at, redeemed_at, approved_at, revoked_at";
+                            created_at, expires_at, redeemed_at, approved_at, revoked_at, \
+                            device_kind, device_policy, bound_peer";
 
 impl ControlStore for Db {
     fn put_daemon(&self, row: &DaemonRow) -> Result<()> {
@@ -323,8 +354,9 @@ impl ControlStore for Db {
         self.conn().execute(
             "INSERT OR REPLACE INTO pairings \
              (pairing_id, kind, token_hash, scope, label, parent_id, \
-              created_at, expires_at, redeemed_at, approved_at, revoked_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              created_at, expires_at, redeemed_at, approved_at, revoked_at, \
+              device_kind, device_policy, bound_peer) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 row.pairing_id,
                 row.kind,
@@ -336,7 +368,10 @@ impl ControlStore for Db {
                 row.expires_at,
                 row.redeemed_at,
                 row.approved_at,
-                row.revoked_at
+                row.revoked_at,
+                row.device_kind,
+                row.device_policy,
+                row.bound_peer
             ],
         )?;
         Ok(())
@@ -457,6 +492,9 @@ mod tests {
             redeemed_at: None,
             approved_at: Some(1_000),
             revoked_at: None,
+            device_kind: None,
+            device_policy: None,
+            bound_peer: None,
         }
     }
 
@@ -846,7 +884,9 @@ mod tests {
         let db = Db::open_memory().unwrap();
         super::migrate_v40(db.conn()).expect("re-migrate");
         super::migrate_v68(db.conn()).expect("re-migrate v68");
+        super::migrate_v131(db.conn()).expect("re-migrate v131");
         super::verify_v68_schema(db.conn()).expect("verify v68");
+        super::verify_v131_schema(db.conn()).expect("verify v131");
         db.put_daemon(&daemon("d", "/s", 1)).unwrap();
         assert_eq!(db.daemons().unwrap().len(), 1);
     }
