@@ -765,7 +765,19 @@ impl UsageHome {
     /// is meaningful as "regclaude2" and useless as "claude", and every
     /// discovered home would otherwise carry the identical label.
     pub fn fallback_label(&self, generic_leaf: &str) -> String {
-        if let Some(l) = self.label.as_deref().filter(|l| !l.trim().is_empty()) {
+        // Labels come from config or directory names and reach the chrome as
+        // text, so they get the same control-char/length filter as provider
+        // strings. A label that filters to nothing falls back to the path.
+        let label = safe_text(&self.raw_fallback_label(generic_leaf));
+        if label.is_empty() {
+            safe_text(&self.dir.display().to_string())
+        } else {
+            label
+        }
+    }
+
+    fn raw_fallback_label(&self, generic_leaf: &str) -> String {
+        if let Some(l) = self.label.as_deref().filter(|l| !safe_text(l).is_empty()) {
             return l.to_string();
         }
         let leaf = self
@@ -1874,6 +1886,30 @@ mod tests {
             ..home
         };
         assert_eq!(adopted.fallback_label(".codex"), ".codex-work");
+    }
+
+    #[test]
+    fn fallback_label_strips_control_chars_and_bounds_length() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("/h/.claude-profiles/work\rZAP/.claude"),
+            origin: HomeOrigin::Discovered,
+            label: None,
+        };
+        assert_eq!(home.fallback_label(".claude"), "workZAP");
+        let long = UsageHome {
+            label: Some(format!("\u{1b}[2J{}", "x".repeat(MAX_TEXT_CHARS * 2))),
+            ..home.clone()
+        };
+        let l = long.fallback_label(".claude");
+        assert!(!l.chars().any(char::is_control));
+        assert!(l.chars().count() <= MAX_TEXT_CHARS);
+        // A label that is nothing but control characters is not a label.
+        let junk = UsageHome {
+            label: Some("\r\n\t".into()),
+            ..home
+        };
+        assert_eq!(junk.fallback_label(".claude"), "workZAP");
     }
 
     #[test]

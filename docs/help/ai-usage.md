@@ -186,7 +186,8 @@ knobs are the same ones `[stats.alerts]` uses and mean the same things:
 
 Leave `used` at zero and the alert lines inherit `warn_percent` / `crit_percent`,
 so the thresholds you are warned at and the colours you are looking at cannot
-drift apart.
+drift apart. A critical line set below the warn line is treated as the warn
+line, for the alerts exactly as for the gauges.
 
 ## Token counts are host-wide
 
