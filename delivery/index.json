@@ -2456,6 +2456,18 @@
       "summary": "Preserve history through undated Codex observations and align profile-root admission across gathered and cached Usage projections."
     },
     {
+      "change": "lane-feeder",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2964",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Add pure candidate selection and safe tracker body handling for feeding the durable lane queue."
+    },
+    {
       "change": "lead-in-app-setup",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

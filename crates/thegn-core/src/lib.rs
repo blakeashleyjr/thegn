@@ -312,6 +312,7 @@ pub mod push_approval;
 pub mod push_inbox;
 // `OSC 9` / `OSC 777` attention signalling: how a process says "I need you"
 // instead of thegn guessing from CPU and silence.
+pub mod lane_feeder;
 pub mod osc_attention;
 pub mod out;
 pub mod output_match;

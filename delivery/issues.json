@@ -2276,6 +2276,13 @@
       "changes": [
         "group-harness-worktrees"
       ]
+    },
+    {
+      "issue": "THE-2964",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "lane-feeder"
+      ]
     }
   ]
 }
