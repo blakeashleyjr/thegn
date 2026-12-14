@@ -782,6 +782,33 @@ pub(crate) fn drain_snapshots(
     coalesce_full: bool,
     last_full: &mut Option<std::time::Instant>,
 ) -> (bool, bool, bool) {
+    drain_snapshots_at(
+        rx,
+        perf,
+        enabled,
+        generation,
+        media,
+        caps,
+        health,
+        coalesce_full,
+        last_full,
+        std::time::Instant::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_snapshots_at(
+    rx: &mut SnapshotReceiver,
+    perf: &mut crate::perf::LoopPerf,
+    enabled: bool,
+    generation: u64,
+    media: &mut Option<MediaState>,
+    caps: &mut Option<thegn_core::media::MediaCaps>,
+    health: &mut MediaHealth,
+    coalesce_full: bool,
+    last_full: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (bool, bool, bool) {
     let Ok(true) = rx.has_changed() else {
         return (false, false, false);
     };
@@ -815,11 +842,11 @@ pub(crate) fn drain_snapshots(
         if badge_changed
             || health_changed
             || last_full
-                .map(|t| t.elapsed() >= std::time::Duration::from_millis(900))
+                .map(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(900))
                 .unwrap_or(true)
         {
             full = true;
-            *last_full = Some(std::time::Instant::now());
+            *last_full = Some(now);
         }
     } else if badge_changed || (health_changed && media.as_ref().and_then(|m| m.badge()).is_some())
     {
@@ -830,14 +857,27 @@ pub(crate) fn drain_snapshots(
 
 /// Consume a coalesced position update's trailing repaint when its deadline is due.
 pub(crate) fn trailing_full_due(
+    last_full: &mut Option<std::time::Instant>,
     deadline: &mut Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
     if deadline.is_some_and(|at| at <= now) {
         *deadline = None;
+        *last_full = Some(now);
         true
     } else {
         false
+    }
+}
+
+/// Arm the trailing repaint from the last full frame. Kept with deadline
+/// consumption so production scheduling can be exercised with an injected clock.
+pub(crate) fn schedule_trailing_full(
+    last_full: Option<std::time::Instant>,
+    deadline: &mut Option<std::time::Instant>,
+) {
+    if let Some(last_full) = last_full {
+        *deadline = Some(last_full + std::time::Duration::from_millis(900));
     }
 }
 
@@ -1320,11 +1360,11 @@ mod tests {
         )
         .unwrap();
         let mut perf = crate::perf::LoopPerf::new();
-        let mut media = Some(first.state);
+        let mut media = Some(first.state.clone());
         let mut caps = Some(first.caps);
         let mut health = MediaHealth::Fresh;
         let mut last_full = Some(now - std::time::Duration::from_millis(500));
-        let repaint = drain_snapshots(
+        let repaint = super::drain_snapshots_at(
             &mut rx,
             &mut perf,
             true,
@@ -1334,25 +1374,70 @@ mod tests {
             &mut health,
             true,
             &mut last_full,
+            now,
         );
 
         assert_eq!(repaint, (false, false, true));
         let mut deadline = Some(last_full.unwrap() + std::time::Duration::from_millis(900));
+        let mut last_full = last_full;
         assert!(!super::trailing_full_due(
+            &mut last_full,
             &mut deadline,
             now + std::time::Duration::from_millis(399)
         ));
         assert!(super::trailing_full_due(
+            &mut last_full,
             &mut deadline,
             now + std::time::Duration::from_millis(400)
         ));
         assert_eq!(deadline, None);
+        assert_eq!(last_full, Some(now + std::time::Duration::from_millis(400)));
+        super::schedule_trailing_full(last_full, &mut deadline);
+        assert_eq!(deadline, last_full.map(|at| at + std::time::Duration::from_millis(900)));
+
+        let second = MediaSnapshot {
+            state: MediaState {
+                position: Some(std::time::Duration::from_secs(3)),
+                ..first.state.clone()
+            },
+            caps: first.caps,
+        };
+        offer(
+            &tx,
+            MediaSnapshotDelivery {
+                generation: 1,
+                snapshot: Some(second),
+                health: Some(MediaHealth::Fresh),
+            },
+        )
+        .unwrap();
+        let after_trailing = now + std::time::Duration::from_millis(401);
+        let second_repaint = super::drain_snapshots_at(
+            &mut rx,
+            &mut perf,
+            true,
+            1,
+            &mut media,
+            &mut caps,
+            &mut health,
+            true,
+            &mut last_full,
+            after_trailing,
+        );
+        assert_eq!(second_repaint, (false, false, true));
+        super::schedule_trailing_full(last_full, &mut deadline);
+        assert_eq!(
+            deadline,
+            Some(after_trailing + std::time::Duration::from_millis(900))
+        );
     }
 
     #[test]
     fn no_due_trailing_repaint_without_a_coalesced_frame() {
         let mut deadline = None;
+        let mut last_full = None;
         assert!(!super::trailing_full_due(
+            &mut last_full,
             &mut deadline,
             std::time::Instant::now()
         ));

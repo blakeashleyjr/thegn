@@ -33,6 +33,14 @@ command exited cleanly, and MUST NOT type into a pane to deliver a warning.
 - **THEN** the pane is restarted in the same worktree and layout slot, and a
   recognised agent is relaunched with its continue command
 
+#### Scenario: The pane exits before the sampler publishes an OOM increment
+
+- **WHEN** `memory.events` has a new `oom_kill` count and the PTY exits
+  non-cleanly before the sampling round publishes its updated mark
+- **THEN** the sampler settles the exit from the pane's cached scope and prior
+  counter off the event loop, and a split pane keeps its leaf until that result
+  is applied
+
 #### Scenario: A second OOM exit within ten minutes
 
 - **WHEN** a restarted pane is lost to another OOM kill less than ten minutes

@@ -15204,11 +15204,13 @@ async fn event_loop<T: Terminal>(
         // ticks don't storm the chrome) is documented on `drain_snapshots`.
         let media_position_visible =
             chrome.panel.is_some() && panel_ui.open == crate::panel::Section::Media;
+        let media_now = std::time::Instant::now();
         if !media_position_visible {
             media_trailing_full = None;
         } else if crate::media_watch::trailing_full_due(
+            &mut last_media_full,
             &mut media_trailing_full,
-            std::time::Instant::now(),
+            media_now,
         ) {
             dirty = true;
         }
@@ -15217,7 +15219,7 @@ async fn event_loop<T: Terminal>(
             panel_ui.media.cancel_art_request();
         }
         media_art_was_visible = media_position_visible;
-        let (media_full, media_bars, media_deferred) = crate::media_watch::drain_snapshots(
+        let (media_full, media_bars, media_deferred) = crate::media_watch::drain_snapshots_at(
             &mut media_rx,
             &mut loop_perf,
             current_config.media.enabled,
@@ -15227,11 +15229,12 @@ async fn event_loop<T: Terminal>(
             &mut panel_ui.media.health,
             media_position_visible,
             &mut last_media_full,
+            media_now,
         );
         if media_full {
             media_trailing_full = None;
-        } else if media_deferred && let Some(last_full) = last_media_full {
-            media_trailing_full = Some(last_full + std::time::Duration::from_millis(900));
+        } else if media_deferred {
+            crate::media_watch::schedule_trailing_full(last_media_full, &mut media_trailing_full);
         }
         model.media_stale = model.panel.media.is_some()
             && panel_ui.media.health == crate::media_watch::MediaHealth::Degraded;

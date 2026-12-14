@@ -246,19 +246,34 @@ fn read_file(path: &Path) -> Option<String> {
 /// One reading of a scope directory; `None` when a required file is unreadable,
 /// malformed, or the scope ended.
 fn read_sample(dir: &Path) -> Option<pmw::MemSample> {
-    let current = pmw::parse_u64(&read_file(&dir.join("memory.current"))?)?;
-    let max_text = read_file(&dir.join("memory.max"))?;
+    read_sample_with(dir, read_file)
+}
+
+fn read_sample_with(
+    dir: &Path,
+    mut read: impl FnMut(&Path) -> Option<String>,
+) -> Option<pmw::MemSample> {
+    let current = pmw::parse_u64(&read(&dir.join("memory.current"))?)?;
+    let max_text = read(&dir.join("memory.max"))?;
     let max = parse_memory_max(&max_text).ok()?;
     Some(pmw::MemSample {
         current,
         max,
-        swap_current: read_file(&dir.join("memory.swap.current"))
+        swap_current: read(&dir.join("memory.swap.current"))
             .and_then(|text| pmw::parse_u64(&text))
             .unwrap_or(0),
-        events: read_file(&dir.join("memory.events"))
+        events: read(&dir.join("memory.events"))
             .map(|text| pmw::parse_events(&text))
             .unwrap_or_default(),
     })
+}
+
+fn timestamped_sample(
+    now: impl FnOnce() -> Instant,
+    read: impl FnOnce() -> Option<pmw::MemSample>,
+) -> Option<(pmw::MemSample, Instant)> {
+    let started_at = now();
+    read().map(|sample| (sample, started_at))
 }
 
 /// `Ok(None)` means the cgroup explicitly has no cap; `Err(())` means the
@@ -346,12 +361,16 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
                 agents.push((id, None));
             }
         }
-        let Some(sample) = read_sample(&dir) else {
+        // This is the earliest possible time an `oom_kill` increment could
+        // have happened since the previous successful counter read. Capture it
+        // before any filesystem read can deschedule the sampler.
+        let Some((sample, sampled_at)) =
+            timestamped_sample(Instant::now, || read_sample(&dir))
+        else {
             // The scope ended or moved: re-resolve on the next round.
             watch.dir = None;
             continue;
         };
-        let sampled_at = Instant::now();
         let who = who(worktree, agent_name.as_deref().unwrap_or(program));
         let mut warned = false;
         for signal in pmw::step(&mut watch.state, &sample) {
@@ -559,7 +578,7 @@ pub(crate) fn badge(id: u32) -> Option<u64> {
 /// The exit handler's question: should this exiting pane be restarted? Also
 /// returns the agent that was running in it (name only), for the status line.
 ///
-/// `last_input` is the pane's last user input ([`crate::pane::PtyPane::output_stamps`]).
+/// `last_input` is the pane's last user-originated input stamp.
 /// Input after the `oom_kill` means the user was driving the pane, so an exit
 /// is their own `exit`/Ctrl-D (whose status is the last command's, often 137),
 /// never an OOM loss.
@@ -674,7 +693,7 @@ pub(crate) fn deliver_relaunches(
         // The Enter-to-relaunch offer is superseded by the typed command.
         pane.set_pending_relaunch(None);
         if pane
-            .write_input(format!("{}\r", pending.line).as_bytes())
+            .write_host_input(format!("{}\r", pending.line).as_bytes())
             .is_err()
         {
             tracing::debug!(
@@ -694,6 +713,19 @@ mod tests {
         assert_eq!(parse_memory_max("max"), Ok(None));
         assert_eq!(parse_memory_max("1073741824\n"), Ok(Some(1_073_741_824)));
         assert_eq!(parse_memory_max("temporarily unreadable"), Err(()));
+    }
+
+    #[test]
+    fn failed_memory_max_read_skips_the_sample() {
+        let dir = Path::new("/test/cgroup");
+        let sample = read_sample_with(dir, |path| match path.file_name()?.to_str()? {
+            "memory.current" => Some("850".into()),
+            "memory.max" => None,
+            "memory.swap.current" => Some("0".into()),
+            "memory.events" => Some("high 0\noom 0\noom_kill 0\n".into()),
+            _ => None,
+        });
+        assert!(sample.is_none());
     }
 
     #[test]
@@ -721,17 +753,26 @@ mod tests {
     }
 
     #[test]
-    fn oom_input_guard_uses_the_start_of_the_observation_window() {
+    fn sampling_path_stamps_before_counter_read_and_user_input_suppresses_restart() {
         let previous_sample = Instant::now() - Duration::from_secs(4);
-        let observed = Instant::now();
+        let input_after_kill = previous_sample + Duration::from_secs(2);
+        let mut input_seen = None;
+        let (sample, sampled_at) = timestamped_sample(
+            || previous_sample,
+            || {
+                input_seen = Some(input_after_kill);
+                Some(pmw::MemSample::default())
+            },
+        )
+        .unwrap();
+        assert_eq!(sample, pmw::MemSample::default());
         let mark = OomMark {
             ms: now_ms(),
-            at: earliest_oom_at(Some(previous_sample), observed),
+            at: earliest_oom_at(Some(previous_sample), sampled_at),
         };
         lock().oom.insert(9_000_010, mark);
-        let typed_between_kill_and_observation = Some(previous_sample + Duration::from_secs(2));
         assert_eq!(
-            on_pane_exit(9_000_010, Some(137), typed_between_kill_and_observation).0,
+            on_pane_exit(9_000_010, Some(137), input_seen).0,
             pmw::RestartVerdict::NotOom
         );
         lock().oom.remove(&9_000_010);
