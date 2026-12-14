@@ -53,6 +53,9 @@ credentials.
   upgrades and HMR pass unmodified
 - **AND** the forward uses no agent forwarding or shared control master, binds
   loopback only, and never enables public sharing
+- **AND** the generated command line's loopback `-L` remains active under
+  OpenSSH option processing; SSH configuration files continue to apply,
+  including any forwards they define
 - **AND** a preview action is blocked while the selected worktree's placement
   is unresolved or does not match the selected preview
 

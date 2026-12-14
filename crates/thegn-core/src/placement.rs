@@ -436,8 +436,6 @@ impl SshPlacement {
             "-o".into(),
             "ExitOnForwardFailure=yes".into(),
             "-o".into(),
-            "ClearAllForwardings=yes".into(),
-            "-o".into(),
             "ForkAfterAuthentication=no".into(),
             "-o".into(),
             "ControlMaster=no".into(),
@@ -1837,7 +1835,7 @@ mod tests {
         );
         assert!(joined.contains("ExitOnForwardFailure=yes"));
         assert!(joined.contains("BatchMode=yes"));
-        assert!(joined.contains("ClearAllForwardings=yes"));
+        assert!(!joined.contains("ClearAllForwardings=yes"));
         assert!(joined.contains("ForkAfterAuthentication=no"));
         assert!(joined.contains("ControlPath=none"));
         assert!(joined.contains("ForwardAgent=no"));
@@ -1878,11 +1876,39 @@ mod tests {
         ];
         let argv = ssh.preview_forward_argv(5173, 5173);
         let joined = argv.join(" ");
-        assert!(joined.contains("ClearAllForwardings=yes"));
+        assert!(!joined.contains("ClearAllForwardings=yes"));
         assert!(joined.contains("ForkAfterAuthentication=no"));
         assert!(!joined.contains("0.0.0.0"));
         assert!(!argv.contains(&"-f".to_string()));
         assert!(!joined.contains("1080"));
+    }
+
+    #[test]
+    fn ssh_preview_forward_is_present_in_effective_openssh_config() {
+        let ssh = SshPlacement::plain("build-host-1".into(), 2222, false, TransportKind::Ssh);
+        let argv = ssh.preview_forward_argv(5173, 5174);
+        let host = argv.last().unwrap();
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..argv.len() - 1])
+            .args(["-G", "-F", "/dev/null"])
+            .arg(host)
+            .output()
+            .expect("OpenSSH must be available to inspect the preview forward configuration");
+
+        assert!(
+            output.status.success(),
+            "ssh -G failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effective_config = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            effective_config.lines().any(|line| {
+                line.starts_with("localforward ")
+                    && line.contains("[127.0.0.1]:5173")
+                    && line.contains("[127.0.0.1]:5174")
+            }),
+            "expected the point-to-point preview forward in effective SSH config:\n{effective_config}"
+        );
     }
 
     #[test]
