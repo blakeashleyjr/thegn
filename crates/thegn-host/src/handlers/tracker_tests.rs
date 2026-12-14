@@ -515,6 +515,297 @@ fn branch_root_refuses_non_issue_rows() {
     );
 }
 
+fn start_cfg(auto_create: bool, auto_agent: bool) -> thegn_core::config::IssueStartConfig {
+    thegn_core::config::IssueStartConfig {
+        auto_create_worktree: auto_create,
+        auto_launch_agent: auto_agent,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn start_defaults_are_ai_free() {
+    let start = thegn_core::config::IssueStartConfig::default();
+    assert!(start.auto_create_worktree);
+    assert!(!start.auto_launch_agent);
+    assert_eq!(start.session_name_template, "{identifier}-{slug}");
+    // The defaults survive a config file that omits the table.
+    let cfg: Config = toml::from_str("[issues]\nmove_on_merge = true\n").unwrap();
+    assert_eq!(cfg.issues.start, start);
+    let cfg: Config = toml::from_str(
+        "[issues.start]\nauto_launch_agent = true\nsession_name_template = \"{provider}-{identifier}\"\n",
+    )
+    .unwrap();
+    assert!(cfg.issues.start.auto_create_worktree);
+    assert!(cfg.issues.start.auto_launch_agent);
+    assert_eq!(
+        cfg.issues.start.session_name_template,
+        "{provider}-{identifier}"
+    );
+}
+
+#[test]
+fn start_creates_a_template_named_worktree_without_an_agent_by_default() {
+    assert_eq!(
+        plan_issue_start(
+            &start_cfg(true, false),
+            Some("claude"),
+            "linear",
+            "ENG-42",
+            "Fix: the login race!",
+            None,
+        ),
+        StartPlan::Create {
+            tail: "eng-42-fix-the-login-race".into(),
+            agent: None,
+            agent_missing: false,
+        }
+    );
+    let custom = thegn_core::config::IssueStartConfig {
+        session_name_template: "{provider}/{identifier}".into(),
+        ..start_cfg(true, false)
+    };
+    assert_eq!(
+        plan_issue_start(&custom, None, "github", "#7", "t", None),
+        StartPlan::Create {
+            tail: "github-7".into(),
+            agent: None,
+            agent_missing: false,
+        }
+    );
+}
+
+#[test]
+fn start_focuses_a_linked_worktree_instead_of_creating_one() {
+    for auto_create in [true, false] {
+        assert_eq!(
+            plan_issue_start(
+                &start_cfg(auto_create, true),
+                Some("claude"),
+                "linear",
+                "ENG-42",
+                "t",
+                Some("/repo/wt-eng-42"),
+            ),
+            StartPlan::Focus {
+                path: "/repo/wt-eng-42".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn start_refuses_to_create_when_auto_create_is_off() {
+    let plan = plan_issue_start(
+        &start_cfg(false, true),
+        Some("claude"),
+        "linear",
+        "ENG-42",
+        "t",
+        None,
+    );
+    let StartPlan::Refuse(message) = plan else {
+        panic!("expected a refusal, got {plan:?}");
+    };
+    assert!(message.contains("ENG-42"), "{message}");
+    assert!(message.contains("auto_create_worktree"), "{message}");
+}
+
+#[test]
+fn start_launches_the_configured_agent_only_when_enabled() {
+    assert_eq!(
+        plan_issue_start(
+            &start_cfg(true, true),
+            Some("codex"),
+            "linear",
+            "ENG-1",
+            "",
+            None
+        ),
+        StartPlan::Create {
+            tail: "eng-1".into(),
+            agent: Some("codex".into()),
+            agent_missing: false,
+        }
+    );
+    // Enabled but only the shell is configured: still creates, no agent.
+    assert_eq!(
+        plan_issue_start(&start_cfg(true, true), None, "linear", "ENG-1", "", None),
+        StartPlan::Create {
+            tail: "eng-1".into(),
+            agent: None,
+            agent_missing: true,
+        }
+    );
+    // The default config resolves to an agent only when one is configured.
+    assert_eq!(Config::default().default_agent_name().is_some(), {
+        Config::default()
+            .agents
+            .iter()
+            .any(|a| a.name != "shell" && a.command.trim() != "__shell__")
+    });
+}
+
+#[test]
+fn linked_worktree_paths_prefer_recent_links_for_the_same_account() {
+    let work = thegn_core::issue::IssueRef::new("linear", "work", "linear:ENG-1").unwrap();
+    let home = thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-1").unwrap();
+    let links: Vec<thegn_core::store::RepoIssueLink> = vec![
+        (
+            "/wt/old".into(),
+            "linear:ENG-1".into(),
+            Some(work.clone()),
+            10,
+        ),
+        (
+            "/wt/other-account".into(),
+            "linear:ENG-1".into(),
+            Some(home),
+            99,
+        ),
+        ("/wt/legacy".into(), "linear:ENG-1".into(), None, 20),
+        (
+            "/wt/new".into(),
+            "linear:ENG-1".into(),
+            Some(work.clone()),
+            30,
+        ),
+        ("/wt/unrelated".into(), "linear:ENG-2".into(), None, 50),
+    ];
+    assert_eq!(
+        linked_worktree_paths(&links, "linear:ENG-1", Some(&work)),
+        vec!["/wt/new", "/wt/old"]
+    );
+    // An unscoped issue matches every link for its id.
+    assert_eq!(linked_worktree_paths(&links, "linear:ENG-1", None).len(), 4);
+    assert!(linked_worktree_paths(&links, "linear:ENG-9", None).is_empty());
+}
+
+#[test]
+fn mine_global_worktree_path_is_ambiguous_when_accounts_share_an_issue_id() {
+    let work = thegn_core::work::WorkRow {
+        provider: "linear".into(),
+        issue_id: Some("linear:ENG-1".into()),
+        account: Some("work".into()),
+        worktree_path: Some("/wt/work".into()),
+        ..Default::default()
+    };
+    let home = thegn_core::work::WorkRow {
+        account: Some("home".into()),
+        ..work.clone()
+    };
+    assert!(mine_issue_id_has_multiple_accounts(&[work.clone(), home], "linear:ENG-1"));
+    assert!(!mine_issue_id_has_multiple_accounts(&[work], "linear:ENG-1"));
+}
+
+fn seed() -> IssueAgentContext {
+    IssueAgentContext {
+        number: "ENG-42".into(),
+        title: "Fix the login race".into(),
+        body: "Steps: log in twice".into(),
+        url: "https://linear.example/ENG-42".into(),
+    }
+}
+
+#[test]
+fn started_agent_is_seeded_with_bounded_issue_context() {
+    let mut env = vec![
+        ("THEGN_WORKTREE".to_string(), "/wt".to_string()),
+        ("THEGN_PROMPT".to_string(), "stale".to_string()),
+    ];
+    assert!(seed_issue_agent_env(
+        &mut env,
+        "claude",
+        "linear:ENG-42",
+        &seed(),
+        "tg/eng-42-fix",
+        "/wt",
+    ));
+    let get = |k: &str| {
+        env.iter()
+            .filter(|(key, _)| key == k)
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(get("THEGN_WORKTREE"), vec!["/wt"]);
+    assert_eq!(get("THEGN_ISSUE_ID"), vec!["linear:ENG-42"]);
+    assert_eq!(get("THEGN_ISSUE_TITLE"), vec!["Fix the login race"]);
+    assert_eq!(get("THEGN_ISSUE_BODY"), vec!["Steps: log in twice"]);
+    assert_eq!(
+        get("THEGN_ISSUE_URL"),
+        vec!["https://linear.example/ENG-42"]
+    );
+    let prompt = get("THEGN_PROMPT");
+    assert_eq!(
+        prompt.len(),
+        1,
+        "the stale prompt is replaced, not duplicated"
+    );
+    assert!(prompt[0].contains("ENG-42") && prompt[0].contains("Fix the login race"));
+
+    let mut huge = seed();
+    huge.body = "B".repeat(100_000);
+    let mut env = Vec::new();
+    seed_issue_agent_env(&mut env, "claude", "linear:ENG-42", &huge, "b", "/wt");
+    let body = &env.iter().find(|(k, _)| k == "THEGN_ISSUE_BODY").unwrap().1;
+    assert!(body.len() <= 32 * 1024);
+}
+
+#[test]
+fn a_started_shell_pane_gets_no_agent_context() {
+    let mut env = vec![("THEGN_WORKTREE".to_string(), "/wt".to_string())];
+    assert!(!seed_issue_agent_env(
+        &mut env,
+        "shell",
+        "linear:ENG-42",
+        &seed(),
+        "b",
+        "/wt"
+    ));
+    assert_eq!(env, vec![("THEGN_WORKTREE".to_string(), "/wt".to_string())]);
+}
+
+#[test]
+fn another_creations_done_leaves_the_pending_start_untouched() {
+    let pending = PendingIssueStart {
+        issue_id: "linear:ENG-42".into(),
+        issue_ref: None,
+        agent: Some(seed()),
+    };
+    let by_generation = std::collections::HashMap::from([(7, pending.clone())]);
+    assert!(pending_issue_start(&by_generation, 8).is_none());
+    assert_eq!(pending_issue_start(&by_generation, 7), Some(pending));
+}
+
+#[test]
+fn repeated_start_for_the_same_account_issue_is_rejected_while_pending() {
+    let issue_ref = thegn_core::issue::IssueRef::new("linear", "work", "linear:ENG-42").unwrap();
+    let pending = PendingIssueStart {
+        issue_id: issue_ref.id.clone(),
+        issue_ref: Some(issue_ref.clone()),
+        agent: Some(seed()),
+    };
+    let by_generation = std::collections::HashMap::from([(7, pending)]);
+    assert!(issue_start_is_pending(
+        &by_generation,
+        "linear:ENG-42",
+        Some(&issue_ref)
+    ));
+    let other_account = thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-42").unwrap();
+    assert!(!issue_start_is_pending(
+        &by_generation,
+        "linear:ENG-42",
+        Some(&other_account)
+    ));
+}
+
+#[test]
+fn branch_from_issue_pending_entry_stays_link_only() {
+    let pending = PendingIssueStart::link_only("linear:ENG-1".into());
+    assert_eq!(pending.issue_ref, None);
+    assert_eq!(pending.agent, None);
+}
+
 #[test]
 fn move_on_merge_routes_a_linked_issue_to_its_stored_account() {
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

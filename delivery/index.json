@@ -282,15 +282,15 @@
     },
     {
       "change": "add-issue-driven-worktrees",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-125",
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Tracker-driven worktree and optional agent launch remain unstarted."
+      "summary": "Tracker-driven worktree start and optional agent launch are implemented; end-to-end context and persistence verification remain open."
     },
     {
       "change": "add-job-contract-v0",

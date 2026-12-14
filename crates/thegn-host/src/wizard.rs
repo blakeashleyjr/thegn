@@ -1154,6 +1154,11 @@ pub enum CreateEvent {
         generation: u64,
         payload: Box<CreatedWorktree>,
     },
+    /// The issue-link write for a completed Start finished on the DB writer.
+    IssueLinkPersisted {
+        generation: u64,
+        error: Option<String>,
+    },
     /// Terminal failure: the worker cleaned up (best effort) and exited.
     Failed {
         generation: u64,
@@ -1641,9 +1646,9 @@ pub fn run_worker(
                 step(CreateStep::FinalizeName, StepState::Skipped, None);
             } else {
                 step(CreateStep::FinalizeName, StepState::Running, None);
-                match worktree::rename(root, &path, &branch, &want, cfg) {
-                    Ok(new_path) => {
-                        branch = want;
+                match rename_with_collision_retry(root, &path, &branch, &want, cfg) {
+                    Ok((new_path, final_branch)) => {
+                        branch = final_branch;
                         // Re-claim under the moved path so discovery stays off
                         // the checkout across the rename: the fresh claim is
                         // inserted before this assignment drops the old one,
@@ -1917,6 +1922,34 @@ pub fn run_worker(
     });
 }
 
+fn rename_with_collision_retry(
+    root: &Path,
+    path: &Path,
+    old_branch: &str,
+    requested_branch: &str,
+    cfg: &thegn_core::config::Config,
+) -> Result<(PathBuf, String), String> {
+    let mut candidate = requested_branch.to_owned();
+    for _ in 0..8 {
+        match worktree::rename(root, path, old_branch, &candidate, cfg) {
+            Ok(new_path) => return Ok((new_path, candidate)),
+            Err(error) => {
+                let Ok(taken) = worktree::BranchSet::load_checked(root) else {
+                    return Err(error);
+                };
+                let available = worktree::dedupe(requested_branch, &taken);
+                if available == candidate {
+                    return Err(error);
+                }
+                candidate = available;
+            }
+        }
+    }
+    Err(format!(
+        "could not reserve a collision-free branch name after retries for {requested_branch}"
+    ))
+}
+
 fn hook_workspace_slug(root: &Path, db_path: Option<&Path>) -> String {
     match db_path {
         Some(db_path) => repo::repo_slug_at(root, db_path),
@@ -2064,6 +2097,30 @@ mod tests {
             assert!(test_git_cmd(&dir).args(args).status().unwrap().success());
         }
         dir
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the worker rename collision fixture uses a temporary Git repository"
+    )]
+    fn rename_collision_retries_with_a_suffixed_branch_on_the_real_worktree() {
+        let repo = temp_repo("rename-collision");
+        let cfg = test_cfg();
+        let old_path = repo.join(".worktrees/old");
+        let occupied_path = repo.join(".worktrees/topic");
+        worktree::add_checked(&repo, "old", "main", &old_path, &cfg)
+            .expect("create the worktree to rename");
+        worktree::add_checked(&repo, "topic", "main", &occupied_path, &cfg)
+            .expect("occupy the requested branch name");
+
+        let (new_path, branch) =
+            rename_with_collision_retry(&repo, &old_path, "old", "topic", &cfg)
+                .expect("retry the collision with a suffix");
+
+        assert_eq!(branch, "topic-1");
+        assert!(new_path.is_dir());
+        assert_eq!(test_git_out(&new_path, &["branch", "--show-current"]), "topic-1");
     }
 
     fn test_git_cmd(dir: &Path) -> std::process::Command {
