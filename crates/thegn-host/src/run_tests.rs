@@ -2969,13 +2969,33 @@ fn prune_vanished_group_lands_on_home_and_returns_pane_ids() {
     // Point the doomed group's tab at a known pane id.
     session.worktrees[1].tabs[0].center = crate::center::CenterTree::Leaf(7);
 
-    let ids = prune_vanished_group(&mut session, 1);
+    let mut counts = std::collections::HashMap::new();
+    let mut fired = std::collections::HashSet::new();
+    let mut extended = std::collections::HashSet::new();
+    let ids = prune_vanished_group(
+        &mut session,
+        1,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        },
+    );
     assert_eq!(ids, vec![7]);
     assert_eq!(session.worktrees.len(), 1);
     assert_eq!(session.active_group().unwrap().name, "app/home");
 
     // Out of range is a no-op.
-    assert!(prune_vanished_group(&mut session, 9).is_empty());
+    assert!(prune_vanished_group(
+        &mut session,
+        9,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        },
+    )
+    .is_empty());
     assert_eq!(session.worktrees.len(), 1);
 }
 

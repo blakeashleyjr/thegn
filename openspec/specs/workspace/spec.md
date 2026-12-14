@@ -116,6 +116,24 @@ When repositories exist under the configured root directories, the native create
   cursor at the end
 - **AND** when both fields differ, the field being switched from takes priority
 
+### Requirement: Removing a live group or tab preserves neighboring runtime state
+
+When a live worktree group or tab is removed, the host SHALL discard runtime
+bookkeeping owned by the removed item and keep bookkeeping for surviving items
+attached to the same group and tab after their positions shift.
+
+#### Scenario: Close a tab with a neighbor to its right
+
+- **WHEN** a tab exits or is closed while another tab follows it in the group
+- **THEN** the surviving tab keeps its own materialization and startup-watchdog
+  state, and does not inherit the removed tab's marks
+
+#### Scenario: Remove a group before a surviving group
+
+- **WHEN** a live worktree or terminal group is removed from a session
+- **THEN** later groups retain their own respawn and startup-watchdog state at
+  their new positions
+
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
 Deleting a workspace SHALL require confirmation and MUST remove the database registration while leaving the workspace's worktree files on disk when the user chooses to keep them, reporting how many worktrees remain, and MUST switch to the next available workspace or fall back to an empty home when none remain; a destructive option that also deletes the branch worktree directories from disk MAY be offered as an explicit confirmed choice.

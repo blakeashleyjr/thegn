@@ -2646,7 +2646,11 @@ pub(crate) fn delete_groups_with_mode(
 /// externally); returns its pane ids for the caller to reap. Lands the user
 /// on the workspace's home group. Pure w.r.t. disk/DB so it's unit-testable;
 /// the caller handles the registry row + persist.
-pub(crate) fn prune_vanished_group(session: &mut crate::session::Session, gi: usize) -> Vec<u32> {
+pub(crate) fn prune_vanished_group(
+    session: &mut crate::session::Session,
+    gi: usize,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
+) -> Vec<u32> {
     if gi >= session.worktrees.len() {
         return Vec::new();
     }
@@ -2657,6 +2661,7 @@ pub(crate) fn prune_vanished_group(session: &mut crate::session::Session, gi: us
         .collect();
     session.switch_to(gi);
     session.close_active_group();
+    group_indexed_state.on_group_removed(gi);
     if let Some(hi) = session
         .worktrees
         .iter()
@@ -9264,6 +9269,11 @@ async fn event_loop<T: Terminal>(
                     &mut panes,
                     &pending_db_tx,
                     &waker,
+                    &mut crate::handlers::tab_keys::GroupIndexedState {
+                        respawn_crash_count: &mut respawn_crash_count,
+                        shell_watchdog_fired: &mut shell_watchdog_fired,
+                        shell_watchdog_extended: &mut shell_watchdog_extended,
+                    },
                 )
             } else {
                 crate::lead::group::jump(
@@ -9493,6 +9503,11 @@ async fn event_loop<T: Terminal>(
                             cfg: keymap.config(),
                             center: chrome.center,
                             confirm_delete: current_config.confirm_delete,
+                            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         },
                         targets,
                     );
@@ -9525,6 +9540,11 @@ async fn event_loop<T: Terminal>(
                             true,
                             &current_config,
                             Some(waker.clone()),
+                            &mut crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         );
                         let orphaned_sids =
                             workspace_pool.retain_groups_for_removed_workspace(&slug);
@@ -9585,6 +9605,11 @@ async fn event_loop<T: Terminal>(
                             cfg: keymap.config(),
                             center: chrome.center,
                             confirm_delete: current_config.confirm_delete,
+                            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         },
                         targets,
                     );
@@ -9606,6 +9631,11 @@ async fn event_loop<T: Terminal>(
                             cfg: keymap.config(),
                             center: chrome.center,
                             confirm_delete: current_config.confirm_delete,
+                            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         },
                         targets,
                     );
@@ -11270,7 +11300,15 @@ async fn event_loop<T: Terminal>(
                 loading_state: &mut loading_state,
                 loading_remote: &mut loading_remote,
                 loading_retired: &mut loading_retired,
+                materialize_inflight: &mut materialize_inflight,
+                materialize_failed: &mut materialize_failed,
+                prewarm_inflight: &mut prewarm_inflight,
+                prewarm_failed: &mut prewarm_failed,
+                halt_dismissed: &mut halt_dismissed,
+                creating_tabs: &mut creating_tabs,
                 respawn_crash_count: &mut respawn_crash_count,
+                shell_watchdog_fired: &mut shell_watchdog_fired,
+                shell_watchdog_extended: &mut shell_watchdog_extended,
                 pending_connect_failures: &mut pending_connect_failures,
                 degraded_at: &mut degraded_at,
                 center_dormant: &mut center_dormant,
@@ -14747,6 +14785,11 @@ async fn event_loop<T: Terminal>(
                         &mut wizard_cmd_tx,
                         generation,
                         &format!("{}: {error}", step.label()),
+                        Some(&mut crate::handlers::tab_keys::GroupIndexedState {
+                            respawn_crash_count: &mut respawn_crash_count,
+                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                        }),
                     ) {
                         model.status =
                             format!("worktree creation failed ({}): {error}", step.label());
@@ -15847,6 +15890,11 @@ async fn event_loop<T: Terminal>(
             &mut panes,
             &mut model,
             &mut sb,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut respawn_crash_count,
+                shell_watchdog_fired: &mut shell_watchdog_fired,
+                shell_watchdog_extended: &mut shell_watchdog_extended,
+            },
         );
         sb.stamp_deleted(hydration_gen);
         dirty |= applied.changed;
@@ -16067,6 +16115,11 @@ async fn event_loop<T: Terminal>(
                             &mut panes,
                             &groups,
                             &landing,
+                            &mut crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         ) {
                             model.status = format!(
                                 "Worktree dir gone: {} — removed from session",
@@ -23213,6 +23266,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     targets,
                                 );
@@ -23374,6 +23432,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     &name,
                                     &refresh_tx,
@@ -23408,6 +23471,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     targets,
                                     keep_files,
@@ -23483,6 +23551,11 @@ async fn event_loop<T: Terminal>(
                                     keep_files,
                                     &current_config,
                                     Some(waker.clone()),
+                                    &mut crate::handlers::tab_keys::GroupIndexedState {
+                                        respawn_crash_count: &mut respawn_crash_count,
+                                        shell_watchdog_fired: &mut shell_watchdog_fired,
+                                        shell_watchdog_extended: &mut shell_watchdog_extended,
+                                    },
                                 );
                                 if !model.status.contains("failed to start") {
                                     let orphaned_sids =
@@ -31180,6 +31253,11 @@ async fn event_loop<T: Terminal>(
                                             false,
                                             &current_config,
                                             Some(waker.clone()),
+                                            &mut crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                                            },
                                         );
                                     if !model.status.contains("failed to start") {
                                         let orphaned_sids = workspace_pool
@@ -31546,6 +31624,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     req,
                                 );

@@ -88,8 +88,9 @@ pub fn apply_completions(
     panes: &mut crate::panes::Panes,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> AppliedCompletions {
-    apply_completion_batch(take_completions(), session, panes, model, sb)
+    apply_completion_batch(take_completions(), session, panes, model, sb, Some(group_indexed_state))
 }
 
 /// Apply a supplied batch of worker outcomes on the compositor loop. Keeping
@@ -101,6 +102,7 @@ fn apply_completion_batch(
     panes: &mut crate::panes::Panes,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
+    mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> AppliedCompletions {
     let mut changed = false;
     let mut emptied_active: Option<String> = None;
@@ -162,7 +164,12 @@ fn apply_completion_batch(
                         let group_path = session.worktrees[gi].path.clone();
                         gone_path = Some(group_path.clone());
                         sb.deleting.remove(&group_path);
-                        if crate::handlers::worktree_delete::remove_group(session, panes, gi) {
+                        if crate::handlers::worktree_delete::remove_group(
+                            session,
+                            panes,
+                            gi,
+                            group_indexed_state.as_deref_mut(),
+                        ) {
                             landing.land(session);
                         }
                         if !group_path.is_empty() {
@@ -201,7 +208,12 @@ fn apply_completion_batch(
                         let gone = session.worktrees[gi].path.clone();
                         // Focus lands when the workspace finishes
                         // (`land_after_workspace_removed`), not per worktree.
-                        crate::handlers::worktree_delete::remove_group(session, panes, gi);
+                        crate::handlers::worktree_delete::remove_group(
+                            session,
+                            panes,
+                            gi,
+                            group_indexed_state.as_deref_mut(),
+                        );
                         if !gone.is_empty() {
                             crate::drawer_state::request_worktree_eviction(Path::new(&gone));
                         }
@@ -221,10 +233,16 @@ fn apply_completion_batch(
             } => {
                 if failed_paths.is_empty() {
                     crate::handlers::workspace_remove::remove_workspace_in_memory(
-                        session, panes, &slug,
+                        session,
+                        panes,
+                        &slug,
+                        group_indexed_state.as_deref_mut(),
                     );
                     if session.id == repo_path {
                         crate::handlers::workspace_remove::land_after_workspace_removed(session);
+                        if let Some(state) = group_indexed_state.as_deref_mut() {
+                            state.clear();
+                        }
                         emptied_active = Some(repo_path.clone());
                     }
                     crate::handlers::workspace_remove::forget_workspace_in_model(
@@ -271,7 +289,7 @@ fn apply_completions_from(
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
 ) -> bool {
-    apply_completion_batch(completions, session, panes, model, sb).changed
+    apply_completion_batch(completions, session, panes, model, sb, None).changed
 }
 
 fn complete(completion: LifecycleCompletion, waker: Option<termwiz::terminal::TerminalWaker>) {
@@ -3580,6 +3598,7 @@ mod tests {
                 &mut panes,
                 &mut model,
                 &mut sb,
+                None,
             )
             .changed
         );
@@ -3611,6 +3630,7 @@ mod tests {
             &mut panes,
             &mut model,
             &mut sb,
+            None,
         );
 
         assert!(applied.changed);
@@ -3642,6 +3662,7 @@ mod tests {
             &mut panes,
             &mut model,
             &mut sb,
+            None,
         );
 
         assert!(applied.changed);
@@ -3670,6 +3691,7 @@ mod tests {
             &mut panes,
             &mut model,
             &mut sb,
+            None,
         );
 
         assert!(applied.changed);
@@ -4246,6 +4268,7 @@ mod landing_tests {
             &mut session,
             &mut panes,
             gi,
+            None,
         ));
         assert!(apply_completions_from(
             vec![LifecycleCompletion::WorktreeDelete {

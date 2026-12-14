@@ -348,6 +348,7 @@ pub(crate) fn abort_gen(
     creating_tabs: &mut HashSet<Key>,
     gen_tab: &mut GenTab,
     generation: u64,
+    mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) {
     let Some((name, idx)) = gen_tab.remove(&generation) else {
         return;
@@ -366,6 +367,9 @@ pub(crate) fn abort_gen(
     }
     if let Some(i) = session.worktrees.iter().position(|g| g.name == name) {
         session.worktrees.remove(i);
+        if let Some(state) = group_indexed_state.as_deref_mut() {
+            state.on_group_removed(i);
+        }
         // Keep `active` pointing at the same group it did before the removal
         // shifted indices (land one earlier if it *was* the tab).
         if session.active > i || session.active >= session.worktrees.len() {
@@ -525,6 +529,7 @@ pub(crate) fn on_failed(
     wizard_cmd_tx: &mut Option<std::sync::mpsc::Sender<crate::wizard::WizardCmd>>,
     generation: u64,
     error: &str,
+    group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> bool {
     if inflight.progress.remove(&generation).is_none() {
         return false;
@@ -544,6 +549,7 @@ pub(crate) fn on_failed(
         creating_tabs,
         &mut inflight.gen_tab,
         generation,
+        group_indexed_state,
     );
     true
 }
@@ -628,7 +634,8 @@ mod tests {
             &mut wizard,
             &mut sender,
             1,
-            "old failure"
+            "old failure",
+            None,
         ));
         assert!(matches!(
             wizard
@@ -650,7 +657,8 @@ mod tests {
             &mut wizard,
             &mut sender,
             2,
-            "resolve base failed"
+            "resolve base failed",
+            None,
         ));
         assert!(wizard.is_some(), "the form must survive a failed preflight");
         assert!(sender.is_none());
@@ -673,7 +681,8 @@ mod tests {
             &mut wizard,
             &mut sender,
             2,
-            "stale failure"
+            "stale failure",
+            None,
         ));
         assert_eq!(
             wizard
@@ -981,6 +990,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             5,
+            None,
         );
 
         assert!(
@@ -1019,6 +1029,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             9,
+            None,
         );
 
         assert!(
@@ -1082,6 +1093,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             1,
+            None,
             "repo/a",
             "/wt/a",
         );
@@ -1104,6 +1116,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             1,
+            None,
         );
 
         assert!(!session.worktrees.iter().any(|g| g.name == "repo/a"));
@@ -1125,6 +1138,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             42,
+            None,
         );
         assert!(session.worktrees.iter().any(|g| g.name == "repo/b"));
     }

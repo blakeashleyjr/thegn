@@ -465,7 +465,15 @@ pub(crate) struct DrainCtx<'a> {
     pub loading_state: &'a mut crate::loading::track::LoadingTracker,
     pub loading_remote: &'a mut HashMap<(String, usize), bool>,
     pub loading_retired: &'a mut HashSet<(String, usize)>,
+    pub materialize_inflight: &'a mut HashSet<(String, usize)>,
+    pub materialize_failed: &'a mut HashSet<(String, usize)>,
+    pub prewarm_inflight: &'a mut HashSet<(String, usize)>,
+    pub prewarm_failed: &'a mut HashSet<(String, usize)>,
+    pub halt_dismissed: &'a mut HashSet<(String, usize)>,
+    pub creating_tabs: &'a mut HashSet<(String, usize)>,
     pub respawn_crash_count: &'a mut HashMap<(usize, usize), u32>,
+    pub shell_watchdog_fired: &'a mut HashSet<(usize, usize)>,
+    pub shell_watchdog_extended: &'a mut HashSet<(usize, usize)>,
     /// Fast provider failures waiting for the matching leaf's materialize
     /// worker. Keyed by stable pane id so a stale failure cannot mark a later
     /// tab or worktree unhealthy.
@@ -1352,11 +1360,21 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             );
         }
         if exit.group_closed {
-            ctx.loading_state
-                .remove(&(exit.name.clone(), exit.tab_index));
-            ctx.loading_remote
-                .retain(|(group, _), _| group != &exit.name);
-            ctx.loading_retired.retain(|(group, _)| group != &exit.name);
+            crate::handlers::tab_keys::TabScopedState {
+                loading_state: &mut *ctx.loading_state,
+                loading_remote: &mut *ctx.loading_remote,
+                loading_retired: &mut *ctx.loading_retired,
+                materialize_inflight: &mut *ctx.materialize_inflight,
+                materialize_failed: &mut *ctx.materialize_failed,
+                prewarm_inflight: &mut *ctx.prewarm_inflight,
+                prewarm_failed: &mut *ctx.prewarm_failed,
+                halt_dismissed: &mut *ctx.halt_dismissed,
+                creating_tabs: &mut *ctx.creating_tabs,
+                respawn_crash_count: &mut *ctx.respawn_crash_count,
+                shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+                shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+            }
+            .on_named_group_closed(&exit.name);
             if interactive_close
                 && let Some(pos) = ctx
                     .model
@@ -1378,17 +1396,21 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 format!("Terminal \"{}\" exited", exit.name)
             };
         } else if exit.tab_closed {
-            ctx.loading_state.on_tab_closed(&exit.name, exit.tab_index);
-            crate::handlers::tab_keys::shift_named_map(
-                ctx.loading_remote,
-                &exit.name,
-                exit.tab_index,
-            );
-            crate::handlers::tab_keys::shift_named_set(
-                ctx.loading_retired,
-                &exit.name,
-                exit.tab_index,
-            );
+            crate::handlers::tab_keys::TabScopedState {
+                loading_state: &mut *ctx.loading_state,
+                loading_remote: &mut *ctx.loading_remote,
+                loading_retired: &mut *ctx.loading_retired,
+                materialize_inflight: &mut *ctx.materialize_inflight,
+                materialize_failed: &mut *ctx.materialize_failed,
+                prewarm_inflight: &mut *ctx.prewarm_inflight,
+                prewarm_failed: &mut *ctx.prewarm_failed,
+                halt_dismissed: &mut *ctx.halt_dismissed,
+                creating_tabs: &mut *ctx.creating_tabs,
+                respawn_crash_count: &mut *ctx.respawn_crash_count,
+                shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+                shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+            }
+            .on_named_tab_closed(&exit.name, exit.tab_index);
         }
         crate::run::persist_session_layout_cached(&exit.snapshot);
         crate::run::refresh_tab_model(ctx.model, ctx.session, ctx.sb);
@@ -1920,8 +1942,7 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     // Bound before the detach: on the multi-tab path only tab `ti` is removed,
     // and the loop's `(group, tab index)` / `(group index, tab index)` keyed
     // state has to be re-keyed with it (see `handlers::tab_keys`). DrainCtx
-    // carries the splash/crash-count slice of that state; the rest is re-keyed
-    // by the interactive close path.
+    // carries all tab-scoped keys used by the exit and watchdog paths.
     let group_name = ctx.session.worktrees.get(gi).map(|g| g.name.clone());
     let closed_group = detach_exited_terminal(
         ctx.session,
@@ -1940,11 +1961,28 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     if closed_group.is_none()
         && let Some(group) = group_name
     {
-        // Only the dead TAB left the group: shift the tab-index-keyed state.
-        ctx.loading_state.on_tab_closed(&group, ti);
-        crate::handlers::tab_keys::shift_named_map(ctx.loading_remote, &group, ti);
-        crate::handlers::tab_keys::shift_named_set(ctx.loading_retired, &group, ti);
-        crate::handlers::tab_keys::shift_indexed_map(ctx.respawn_crash_count, gi, ti);
+        crate::handlers::tab_keys::TabScopedState {
+            loading_state: &mut *ctx.loading_state,
+            loading_remote: &mut *ctx.loading_remote,
+            loading_retired: &mut *ctx.loading_retired,
+            materialize_inflight: &mut *ctx.materialize_inflight,
+            materialize_failed: &mut *ctx.materialize_failed,
+            prewarm_inflight: &mut *ctx.prewarm_inflight,
+            prewarm_failed: &mut *ctx.prewarm_failed,
+            halt_dismissed: &mut *ctx.halt_dismissed,
+            creating_tabs: &mut *ctx.creating_tabs,
+            respawn_crash_count: &mut *ctx.respawn_crash_count,
+            shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+        }
+        .on_tab_closed(&group, gi, ti);
+    } else if closed_group.is_some() {
+        crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut *ctx.respawn_crash_count,
+            shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+        }
+        .on_group_removed(gi);
     }
     if let Some((name, db_id)) = closed_group {
         // Keep-case leaves the registry row in the snapshot (above), so the

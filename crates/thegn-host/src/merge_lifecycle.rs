@@ -1372,6 +1372,7 @@ pub(crate) fn apply_vanished_tabs(
     panes: &mut crate::panes::Panes,
     groups: &[VanishedGroup],
     landing: &crate::handlers::worktree_delete::Landing,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> bool {
     let gone = vanished_group_indices(session, groups);
     if gone.is_empty() {
@@ -1390,7 +1391,7 @@ pub(crate) fn apply_vanished_tabs(
             crate::panel_header_cache::remove_worktree(&group.path);
             crate::panel_git_cache::remove_worktree(std::path::Path::new(&group.path));
         }
-        for id in crate::run::prune_vanished_group(session, gi) {
+        for id in crate::run::prune_vanished_group(session, gi, group_indexed_state) {
             panes.table.remove(&id);
             panes.forget_pane_metadata(id);
         }
@@ -2574,11 +2575,19 @@ mod tests {
         session.worktrees.push(replacement);
 
         assert!(result.still_current(&session).is_empty());
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
         assert!(!apply_vanished_tabs(
             &mut session,
             &mut vanished_test_panes(),
             &result.groups,
             &crate::handlers::worktree_delete::Landing::default(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
         ));
         assert_eq!(session.worktrees.len(), 1);
         assert_eq!(session.worktrees[0].epoch, replacement_epoch);
@@ -2610,11 +2619,19 @@ mod tests {
             active: 0,
         };
 
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
         assert!(apply_vanished_tabs(
             &mut session,
             &mut vanished_test_panes(),
             &result.groups,
             &crate::handlers::worktree_delete::Landing::default(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
         ));
         assert_eq!(session.worktrees.len(), 1);
         assert_eq!(session.worktrees[0].epoch, replacement_epoch);
@@ -2640,11 +2657,19 @@ mod tests {
             active: 0,
         };
 
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
         assert!(apply_vanished_tabs(
             &mut session,
             &mut vanished_test_panes(),
             &result.groups,
             &crate::handlers::worktree_delete::Landing::default(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
         ));
         assert!(session.worktrees.is_empty());
     }
