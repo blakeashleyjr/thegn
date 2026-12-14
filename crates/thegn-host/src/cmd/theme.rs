@@ -110,11 +110,16 @@ fn rename(active: &str, old: &str, new: &str) -> Result<()> {
         "theme `{}` renamed to `{}`",
         outcome.old_name, outcome.new_name
     ));
-    if !outcome.old_removed {
-        msg::warn(&format!(
+    match outcome.old_removal {
+        crate::theme_rename::OldFileRemoval::Removed => {}
+        crate::theme_rename::OldFileRemoval::Changed => msg::warn(&format!(
             "the old theme file for `{}` changed while renaming and was left in place; remove it yourself if it is no longer needed",
             outcome.old_name
-        ));
+        )),
+        crate::theme_rename::OldFileRemoval::Failed(error) => msg::warn(&format!(
+            "could not remove the old theme file for `{}` after renaming: {error}; remove it yourself if it is no longer needed",
+            outcome.old_name
+        )),
     }
     Ok(())
 }

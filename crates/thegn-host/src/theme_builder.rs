@@ -194,8 +194,11 @@ impl ThemeBuilder {
             self.status = Some("Waiting for theme store…".into());
             return BuilderEvent::None;
         }
+        if self.input.is_some() {
+            return BuilderEvent::None;
+        }
         if !outer.contains(mx, my) {
-            if press && dismiss_outside && !self.is_dirty() && self.input.is_none() {
+            if press && dismiss_outside && !self.is_dirty() {
                 return BuilderEvent::Close;
             }
             return BuilderEvent::None;
@@ -2615,6 +2618,48 @@ mod tests {
             clean.handle_mouse(&press(ox, oy), ox, oy, screen, false, &mut left_down),
             BuilderEvent::None
         );
+    }
+
+    #[test]
+    fn mouse_clicks_are_ignored_while_save_or_import_input_is_open() {
+        let screen = Rect::full(106, 30);
+        let (_, layout) = layout_at(screen);
+        for mode in [InputMode::SaveName, InputMode::ImportPath] {
+            let mut b = builder();
+            b.input = Some((mode, "typed value".into()));
+            let selected = b.selected;
+            let mut left_down = false;
+
+            let (catalog_x, catalog_y) = (layout.catalog.x, layout.catalog.y + 1);
+            assert_eq!(
+                b.handle_mouse(
+                    &press(catalog_x, catalog_y),
+                    catalog_x,
+                    catalog_y,
+                    screen,
+                    true,
+                    &mut left_down
+                ),
+                BuilderEvent::None
+            );
+            assert_eq!(b.selected, selected);
+            assert_eq!(b.input_value_for_test(), Some("typed value"));
+
+            left_down = false;
+            let (apply_x, apply_y) = (layout.apply.x, layout.apply.y);
+            assert_eq!(
+                b.handle_mouse(
+                    &press(apply_x, apply_y),
+                    apply_x,
+                    apply_y,
+                    screen,
+                    true,
+                    &mut left_down
+                ),
+                BuilderEvent::None
+            );
+            assert_eq!(b.input_value_for_test(), Some("typed value"));
+        }
     }
 
     #[test]
