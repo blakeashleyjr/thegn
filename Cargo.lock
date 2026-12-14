@@ -3231,63 +3231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gtui-app"
-version = "0.1.0-alpha.164"
-dependencies = [
- "chrono",
- "gtui-core",
- "tokio",
-]
-
-[[package]]
-name = "gtui-core"
-version = "0.1.0-alpha.164"
-dependencies = [
- "chrono",
- "serde",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "gtui-embed"
-version = "0.1.0-alpha.164"
-dependencies = [
- "chrono",
- "gtui-app",
- "gtui-core",
- "gtui-query",
- "gtui-render",
- "tg-kit",
- "thegn-core",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "gtui-query"
-version = "0.1.0-alpha.164"
-dependencies = [
- "chrono",
- "gtui-core",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thegn-metrics",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "gtui-render"
-version = "0.1.0-alpha.164"
-dependencies = [
- "criterion",
- "gtui-core",
- "ratatui",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7724,7 +7667,6 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.4",
- "gtui-embed",
  "ignore",
  "image",
  "iroh",
