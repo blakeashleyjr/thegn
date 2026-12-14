@@ -155,7 +155,8 @@ with labelled window peaks alongside current rates; `memory.kernel` shows minor
 and major fault
 histories, page-in/out rates, THP and hugepage details, and dirty/writeback
 histories; and `memory.limit` shows the process cgroup
-limit and thegn.slice usage history. A missing limit is shown as
+limit and thegn.slice usage history. Pressure and slice-limit histories advance
+only when their collectors sample. A missing limit is shown as
 `—`; when every cgroup level is unlimited, the panel says `no limit`. Use
 `f`/`F` to focus or unfocus a panel,
 `z` to zoom it, and `Esc` to step back through focus and zoom. The memory and
@@ -187,7 +188,8 @@ tab.
 The Network board has panels for mirrored receive/transmit throughput,
 interfaces, error/drop health, and Wi-Fi. The throughput plot uses telemetry
 history; interface rates and Wi-Fi signal use sampled per-interface rings. The
-Wi-Fi panel shows the SSID, a masked BSSID, frequency and width, signal and
+interface spark peak follows live links. The Wi-Fi panel shows the SSID, a
+masked BSSID, frequency and width, signal and
 average signal, retry/failure counts, and connection time. Its sparkline uses a
 labelled −90 to −30 dBm scale. Totals count physical links only, so VPN traffic
 is not double-counted. Interface rows keep idle and down links visible, and

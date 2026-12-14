@@ -637,6 +637,19 @@ across restarts.
 - **THEN** the push allocates no memory
 - **AND** a process restart begins with no persisted monitor history
 
+#### Scenario: Collector histories advance at their sampling cadence
+
+- **WHEN** a published frame retains parts from collectors that were not sampled
+- **THEN** memory PSI and cgroup-slice histories advance only when their
+  respective collectors appear in the frame's sampled set
+- **AND** retained values do not create duplicate history samples
+
+#### Scenario: Interface spark scale excludes vanished links
+
+- **WHEN** the Interfaces panel scales its sparklines
+- **THEN** its peak uses only histories for live interface slots
+- **AND** retained samples from vanished interfaces do not reduce live sparkline height
+
 ### Requirement: A Spark plot covers the interval it is labelled with
 
 A `Spark` (single-row) monitor plot SHALL draw the whole selected interval at

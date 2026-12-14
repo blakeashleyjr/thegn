@@ -509,6 +509,28 @@ fn slice_limit_history_stays_bounded_after_warmup() {
 }
 
 #[test]
+fn psi_and_slice_histories_advance_only_when_their_collectors_are_sampled() {
+    let mut model = MemoryModel::default();
+    for tick in 0_u32..10 {
+        let mut frame = fixture(true);
+        frame.sampled = Default::default();
+        if tick % 2 == 0 {
+            frame.sampled.insert(CollectorId::Psi);
+        }
+        if tick % 5 == 0 {
+            frame.sampled.insert(CollectorId::CgroupSlice);
+        }
+        frame.parts.cgroup_slice.sample.mem_current = Some(4096);
+        frame.parts.cgroup_slice.sample.mem_max =
+            Some(thegn_metrics::collect::model::cgroup::Limit::Value(8192));
+        model.absorb_frame(&frame);
+    }
+
+    assert_eq!(model.psi_history.len, 5);
+    assert_eq!(model.limit_history.len, 2);
+}
+
+#[test]
 fn kernel_panel_shows_demand_and_right_aligned_histories() {
     let mut model = MemoryModel::default();
     let mut first = fixture(true);
