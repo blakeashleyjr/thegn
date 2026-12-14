@@ -473,11 +473,10 @@ fn group_confirmed_after_reap(_pid: libc::pid_t) -> bool {
 /// Return whether the process group has a live member using the cached `/proc`
 /// liveness scan used by the supervisor.
 ///
-/// This is the fallback for a group whose leader the caller cannot reap (it is
-/// not the caller's child, e.g. a detached survivor group): its leader may be a
-/// zombie that keeps `killpg(pgid, 0)` succeeding, so emptiness needs the
-/// global `/proc` walk. A run's own group uses the cheaper reap-then-probe in
-/// `own_group_live`.
+/// This handles groups whose leader the caller cannot reap (it is not the
+/// caller's child, e.g. a detached survivor group) and run-owned groups after
+/// their leader is reaped. A zombie can keep `killpg(pgid, 0)` succeeding, so
+/// emptiness needs the global `/proc` walk.
 pub fn group_has_live_members(pgid: u32) -> bool {
     let mut scan = LivenessScan::default();
     group_live_with_scan(Path::new("/proc"), pgid as libc::pid_t, &mut scan)
@@ -654,13 +653,19 @@ fn own_group_live(
                 }
             }
         }
-        if matches!(guard.reaped, Some(Leader::ReapFailed(_))) {
-            // The reap failed, so the leader may still be a pinned zombie: only
-            // the scan can tell.
-            return group_live_with_scan(Path::new("/proc"), guard.pid, liveness);
-        }
-        group_exists(guard.pid)
+        reaped_group_live(Path::new("/proc"), guard.pid, liveness)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn reaped_group_live(
+    proc_root: &Path,
+    pid: libc::pid_t,
+    liveness: &mut LivenessScan,
+) -> bool {
+    // A failed reap can leave the leader pinned as a zombie; the scan handles
+    // that case and ignores zombie-only group membership too.
+    group_live_with_scan(proc_root, pid, liveness)
 }
 
 fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<Option<bool>> {
@@ -1382,6 +1387,12 @@ mod tests {
         assert!(!group_has_live_members_in(root.path(), pid));
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
 
+        let mut scan = LivenessScan::default();
+        assert!(
+            !reaped_group_live(root.path(), pid, &mut scan),
+            "a zombie-only group is not a live survivor after the leader is reaped"
+        );
+
         PROC_READS.with(|reads| reads.set(0));
         assert!(!group_has_live_members_in(
             root.path(),
@@ -1402,6 +1413,7 @@ mod tests {
 
         assert!(group_live_with_scan(root.path(), pid, &mut scan));
         assert!(group_live_with_scan(root.path(), pid, &mut scan));
+        assert!(reaped_group_live(root.path(), pid, &mut scan));
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
     }
 
@@ -1541,7 +1553,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn reap_then_probe_tracks_a_lingering_member_and_keeps_the_exit_code() {
+    fn reap_then_live_scan_tracks_a_lingering_member_and_keeps_the_exit_code() {
         let dir = Scripts::new();
         let pid_file = dir.path().join("leader.pid");
         let release = dir.path().join("release");
@@ -1576,7 +1588,9 @@ mod tests {
             assert!(Instant::now() < deadline, "the group never drained");
             thread::sleep(Duration::from_millis(10));
         }
-        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 0, "reap-then-probe scanned /proc"));
+        GLOBAL_PROC_SCANS.with(|scans| {
+            assert!(scans.get() > 0, "live-member scan missed the group");
+        });
         match guard.reaped.take() {
             Some(Leader::Reaped(status)) => assert_eq!(status.code(), Some(7)),
             other => panic!("leader status lost: {other:?}"),
