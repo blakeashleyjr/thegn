@@ -6,15 +6,25 @@
 //! XML dependency — robust to the small, well-known shapes these tools produce.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::panel::{self, TestNode, TestNodeKind, TestState};
 
-/// Read every file matching `glob` under `worktree` and parse them into nodes.
-/// `glob` is a simple `dir/.../*.ext` (optionally with `**`); that's all the
-/// JVM/.NET tools need.
-pub fn parse_glob(worktree: &Path, glob: &str) -> Vec<TestNode> {
+/// Read reports matching `glob` that were modified at or after the run start.
+pub fn parse_glob_since(worktree: &Path, glob: &str, started_at: SystemTime) -> Vec<TestNode> {
+    // File mtimes come from a coarse kernel clock and can read slightly earlier
+    // than a fine-grained `now()` taken before the write; allow for that.
+    let since = started_at
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or(started_at);
     let mut nodes = Vec::new();
     for path in glob_files(worktree, glob) {
+        if !std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified >= since)
+        {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -289,7 +299,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(reports.join("ignore.txt"), "nope").unwrap();
-        let nodes = parse_glob(&dir, "target/surefire-reports/*.xml");
+        let nodes = parse_glob_since(&dir, "target/surefire-reports/*.xml", SystemTime::UNIX_EPOCH);
         assert!(nodes.iter().any(|n| n.id == "A::a"));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }

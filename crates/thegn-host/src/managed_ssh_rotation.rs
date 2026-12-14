@@ -947,7 +947,8 @@ fn recover_pending<R: RotationRemote>(
         );
     }
 
-    let canonical_public = std::fs::read_to_string(public_path(key_path)).with_context(|| {
+    let canonical_public_path = public_path(key_path);
+    let canonical_public = std::fs::read_to_string(&canonical_public_path).with_context(|| {
         format!(
             "read canonical public key for recovery {}",
             key_path.display()
@@ -955,6 +956,23 @@ fn recover_pending<R: RotationRemote>(
     })?;
     let canonical_fingerprint = thegn_core::managed_ssh::key_fingerprint(canonical_public.trim());
     let primary_fingerprint = &records[first_index].key_fingerprint;
+    // Promotion renames the private half before its public half. If the
+    // process exits in that gap, the canonical public key still identifies
+    // the primary while its private half is stranded at the backup path.
+    // Restore that private half before choosing the recovery direction.
+    if !key_path.exists()
+        && canonical_fingerprint == *primary_fingerprint
+        && let Some(backup) = recovery.backup_key_path.as_deref()
+        && backup.exists()
+    {
+        std::fs::rename(backup, key_path).with_context(|| {
+            format!(
+                "restore primary private key from interrupted promotion {} -> {}",
+                backup.display(),
+                key_path.display()
+            )
+        })?;
+    }
     if pending.iter().any(|&index| {
         records[index]
             .rotation_recovery
@@ -1062,13 +1080,16 @@ fn recover_pending<R: RotationRemote>(
                 &auxiliary_key_path,
                 &auxiliary_public,
                 "recovery provider",
-            )?;
-            let restored = remote.run(
-                &auxiliary,
-                record,
-                &authorize_script(&primary_public, &primary_key_id)?,
-                "restore primary key during rotation recovery",
             );
+            let restored = match auxiliary {
+                Ok(auxiliary) => remote.run(
+                    &auxiliary,
+                    record,
+                    &authorize_script(&primary_public, &primary_key_id)?,
+                    "restore primary key during rotation recovery",
+                ),
+                Err(error) => Err(error),
+            };
             if let Err(error) = restored {
                 // An interrupted earlier recovery may already have removed the
                 // auxiliary key here after restoring the primary, so the

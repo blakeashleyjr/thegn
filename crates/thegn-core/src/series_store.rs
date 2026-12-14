@@ -127,7 +127,7 @@ impl Series {
         if let Some(open) = self.open_second
             && second > open
         {
-            self.close_second(open, self.open_value);
+            self.close_second(open, self.open_value, Some(second));
             let fill_start = (open + 1).max(second.saturating_sub(self.t0.len() as u64));
             for skipped in fill_start..second {
                 let index = skipped as usize % self.t0.len();
@@ -141,26 +141,28 @@ impl Series {
         self.revision = self.revision.wrapping_add(1);
         true
     }
-    fn close_second(&mut self, second: u64, value: f32) {
+    fn close_second(&mut self, second: u64, value: f32, next_second: Option<u64>) {
         let Some(mean) = &mut self.t1_mean else {
             return;
         };
+        let next_t1_bucket = next_second.is_some_and(|next| next / 5 > second / 5);
         update_acc(
             &mut self.t1_acc,
             second / 5,
             value,
             mean,
             self.t1_max.as_mut().expect("paired T1 rings"),
-            second % 5 == 4,
+            second % 5 == 4 || next_t1_bucket,
         );
         if let Some(mean2) = &mut self.t2_mean {
+            let next_t2_bucket = next_second.is_some_and(|next| next / 60 > second / 60);
             update_acc(
                 &mut self.t2_acc,
                 second / 60,
                 value,
                 mean2,
                 self.t2_max.as_mut().expect("paired T2 rings"),
-                second % 60 == 59,
+                second % 60 == 59 || next_t2_bucket,
             );
         }
     }
@@ -393,7 +395,11 @@ impl SeriesStore {
                 Series::copy_recent_t0(&s.t0, C_LEN, &mut promoted.t0, end_second);
                 let start = end_second.saturating_sub((C_LEN - 1) as u64);
                 for second in start..end_second {
-                    promoted.close_second(second, promoted.t0[second as usize % T0_LEN]);
+                    promoted.close_second(
+                        second,
+                        promoted.t0[second as usize % T0_LEN],
+                        second.checked_add(1),
+                    );
                 }
             }
             self.slots[slot] = Some(promoted);
@@ -552,6 +558,30 @@ mod tests {
         let rev = store.revision(id).unwrap();
         assert!(!store.push(id, 16_000, 4.0));
         assert_eq!(store.revision(id), Some(rev));
+    }
+
+    #[test]
+    fn later_bucket_push_commits_partial_t1_and_t2_buckets() {
+        let mut store = SeriesStore::new();
+        let id = store.intern(key(10), Class::A).unwrap();
+        for (second, value) in [(5, 5.0), (6, 6.0), (10, 10.0)] {
+            assert!(store.push(id, second * 1_000, value));
+        }
+
+        let mut out = SeriesBuf::default();
+        assert!(store.read(id, Tier::T1, 0, 10_000, &mut out));
+        let t1 = out.rows.iter().find(|row| row.at_ms == 5_000).unwrap();
+        assert_eq!(t1.mean, 5.5);
+        assert_eq!(t1.max, 6.0);
+
+        let id = store.intern(key(11), Class::A).unwrap();
+        for (second, value) in [(60, 60.0), (61, 61.0), (120, 120.0)] {
+            assert!(store.push(id, second * 1_000, value));
+        }
+        assert!(store.read(id, Tier::T2, 0, 120_000, &mut out));
+        let t2 = out.rows.iter().find(|row| row.at_ms == 60_000).unwrap();
+        assert_eq!(t2.mean, 60.5);
+        assert_eq!(t2.max, 61.0);
     }
     #[test]
     fn caps_lru_and_stale_ids() {

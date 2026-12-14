@@ -105,7 +105,8 @@ channel and pulse the terminal waker. The deep monitor sampler MUST exist only
 while the monitor is open and MUST park without a timed wait while the monitor
 is paused or covered. An open monitor surface MUST NOT add a timer or wake
 source of its own, and no sampling work may run on the event loop or before
-the first frame.
+the first frame. The pause indicator SHALL show a static paused marker without an
+elapsed-time counter.
 
 #### Scenario: Idle stays idle with the monitor open
 
@@ -294,13 +295,31 @@ and offers a kill signal only as a distinct second confirmation, and surfaces
 signal failures (no such process, permission denied) rather than swallowing
 them. The signal action MUST be a TUI-only surface — it SHALL NOT be projected
 to the CLI, control API, MCP, or plugin surfaces, and therefore adds no
-capability-catalog row.
+capability-catalog row. Text fragments in process names, owner attribution,
+and worktree names SHALL be matched using Unicode simple case folding; exact
+owner and worktree-name matching SHALL use the same comparison.
 
 #### Scenario: Filtering the process list
 
 - **WHEN** the user presses `/` on the Processes tab and types a fragment
 - **THEN** only rows whose name, pid, or owner match remain, without a fresh
   enumeration pass
+
+#### Scenario: Unicode text filter matching
+
+- **WHEN** a process is named `Ärger` and the user filters for `ärger`
+- **THEN** the process remains in the filtered results
+
+#### Scenario: Greek sigma text filter matching
+
+- **WHEN** a process is named `ΟΣ` and the user filters for `Σ`
+- **THEN** the process remains in the filtered results because both forms of
+  sigma have the same Unicode simple case fold
+
+#### Scenario: State comparison operator diagnostic
+
+- **WHEN** the user enters `s>R` in the process filter
+- **THEN** the term is ignored and reported as `operator not supported for field`
 
 #### Scenario: Killing a runaway build
 
@@ -344,6 +363,19 @@ its configured hours.
 - **WHEN** the user invokes clean on a listed worktree
 - **THEN** the existing clean path runs off the event loop and the row updates
   after the next measurement
+
+### Requirement: Disk I/O labels and plots preserve device identity
+
+Aggregate disk I/O SHALL label reads with a down arrow and writes with an up
+arrow. Per-device history plots SHALL assign rows only to physical devices, in
+device order.
+
+#### Scenario: Disk I/O identity survives mixed devices
+
+- **WHEN** virtual devices appear before physical devices in the device list
+- **THEN** aggregate reads use a down arrow and writes use an up arrow
+- **AND** physical-device plots start at the first row and follow physical
+  device order without virtual-device gaps
 
 ### Requirement: Metrics targets accept command collectors
 
@@ -639,6 +671,20 @@ across restarts.
 - **THEN** the bucket is represented as NaN
 - **AND** rendering preserves the gap instead of drawing a zero
 
+#### Scenario: A closed partial bucket is readable after a skipped interval
+
+- **WHEN** samples in a T1 or T2 bucket are followed by a sample in a later
+  bucket before the first bucket's normal closing second arrives
+- **THEN** the earlier bucket is committed and appears in reads immediately
+
+#### Scenario: A GPU card is runtime-suspended
+
+- **WHEN** an engine row reports a tracked GPU card as runtime-suspended
+- **THEN** each history ring for that card that already contains samples
+  records a NaN gap
+- **AND** rings without samples remain empty
+- **AND** samples after resume are separated from samples before suspension
+
 #### Scenario: History is updated and restarted
 
 - **WHEN** a sample is pushed into a series
@@ -708,16 +754,25 @@ per warmed paint.
 ### Requirement: Monitor keys follow one scheme
 
 Monitor tabs SHALL use one shared key scheme: Enter opens detail or returns to
-the row's home tab; `f`/`F` focuses a panel; `z` zooms; `w` changes grouping;
-and Escape clears a filter or confirmation, then leaves detail, then zoom, then
-closes the monitor. Containers shell uses `e`, and Containers `t` and `r`
-require y/n confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
+the row's home tab; `f`/`F` focuses a panel while unzoomed and preserves the
+selected panel while zoomed; `z` zooms; `w` changes grouping; and Escape clears
+a filter or confirmation, then leaves detail, then zoom, then closes the
+monitor. Containers shell uses `e`, and Containers `t` and `r` require y/n
+confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
 
 #### Scenario: Shared detail and panel keys work across tabs
 
-- **WHEN** the user presses Enter, `f`/`F`, `z`, or `w` on a monitor tab
+- **WHEN** the user presses Enter, `z`, or `w` on a monitor tab, or presses
+  `f`/`F` while unzoomed
 - **THEN** the key performs the shared detail, focus, zoom, or grouping action
 - **AND** Enter from a detail row can return to that row's home tab
+
+#### Scenario: Focus keys preserve the selected panel while zoomed
+
+- **WHEN** the user focuses a panel, zooms it, presses `f` or `F` while zoomed,
+  and then unzooms
+- **THEN** the selected panel remains focused
+- **AND** zooming again selects that panel
 
 #### Scenario: Escape unwinds monitor state
 

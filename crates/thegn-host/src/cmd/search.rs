@@ -102,12 +102,13 @@ fn run_textual(
         case_sensitive: args.case,
         whole_word: args.word,
     };
-    let (matches, truncated) = crate::search_worker::search_collect(root, &spec, filter, max)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let (matches, truncated, skipped_errors) =
+        crate::search_worker::search_collect(root, &spec, filter, max)
+            .map_err(|e| anyhow::anyhow!(e))?;
 
     let Some(tpl) = &args.replace else {
         // Query mode.
-        print_query(&matches, truncated, args.json)?;
+        print_query(&matches, truncated, skipped_errors, args.json)?;
         return Ok(());
     };
 
@@ -127,6 +128,7 @@ fn run_textual(
         if truncated {
             outln!("{}", truncation_hint(max));
         }
+        print_skipped_errors(skipped_errors);
         return Ok(());
     }
     refuse_truncated_apply(truncated, max)?;
@@ -137,6 +139,7 @@ fn run_textual(
         .collect();
     let report = search_apply::apply(root, files);
     outln!("{}", report.summary_line());
+    print_skipped_errors(skipped_errors);
     for f in &report.files {
         if let Some(err) = &f.error {
             outln!("  ! {}: {err}", f.path);
@@ -339,6 +342,7 @@ fn refuse_truncated_apply(truncated: bool, max: usize) -> anyhow::Result<()> {
 fn print_query(
     matches: &[thegn_core::search_replace::Match],
     truncated: bool,
+    skipped_errors: usize,
     json: bool,
 ) -> anyhow::Result<()> {
     if json {
@@ -361,6 +365,7 @@ fn print_query(
         super::emit_json(&serde_json::json!({
             "matches": rows,
             "truncated": truncated,
+            "skipped_errors": skipped_errors,
         }))?;
         return Ok(());
     }
@@ -368,11 +373,28 @@ fn print_query(
         outln!("{}:{}: {}", m.path, m.line, m.line_text.trim_end());
     }
     outln!(
-        "{} match(es){}",
+        "{} match(es){}{}",
         matches.len(),
-        if truncated { " (truncated)" } else { "" }
+        if truncated { " (truncated)" } else { "" },
+        if skipped_errors > 0 {
+            format!(
+                " ({} unreadable/error entries skipped; results may be incomplete)",
+                skipped_errors
+            )
+        } else {
+            String::new()
+        }
     );
     Ok(())
+}
+
+fn print_skipped_errors(skipped_errors: usize) {
+    if skipped_errors > 0 {
+        outln!(
+            "warning: {} unreadable/error entries skipped; results may be incomplete",
+            skipped_errors
+        );
+    }
 }
 
 fn print_plan_textual(

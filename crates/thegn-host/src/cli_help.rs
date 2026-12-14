@@ -235,6 +235,8 @@ mod doc_drift {
     const CLI_DOC: &str = include_str!("../../../docs/cli.md");
     /// The in-app CLI help page is a second public command inventory.
     const HELP_DOC: &str = include_str!("../../../docs/help/cli.md");
+    /// Debugger setup has its own in-app help page.
+    const DEBUGGING_DOC: &str = include_str!("../../../docs/help/debugging.md");
 
     /// True when `doc` names `verb` as a command token: the verb is immediately
     /// preceded by a backtick or by `thegn ` and is not followed by an
@@ -280,6 +282,20 @@ mod doc_drift {
         assert!(!documented("`sandbox-argv`", "sandbox"));
         assert!(!documented("hosts", "host"));
         assert!(!documented("`dbx`", "db"));
+    }
+
+    #[test]
+    fn managed_installer_cache_limitations_are_documented() {
+        assert!(HELP_DOC.contains("fresh private home and empty npm/Cargo caches"));
+        assert!(HELP_DOC.contains(
+            "A registry-backed install\ntherefore fails in contained mode even when the package is cached on the host.\nFor `thegn mcp install`, use `--unsafe-host-install`"
+        ));
+        assert!(HELP_DOC.contains("thegn debug\nsetup` has no unsafe-install option"));
+        assert!(DEBUGGING_DOC.contains("no seeded registry cache"));
+        assert!(DEBUGGING_DOC.contains(
+            "so a fresh setup cannot fetch\nBugStalker from crates.io. Install `bs` separately and use `path`, `run`, or\n`attach` to resolve it from PATH instead."
+        ));
+        assert!(DEBUGGING_DOC.contains("debug setup` has no unsafe-host-install option"));
     }
 
     #[test]

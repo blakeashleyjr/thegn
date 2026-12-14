@@ -60,6 +60,9 @@ deadline so no launch or cleanup wedges; presence caching MUST never cache a
 secret value. A keyring call that started but exceeded its deadline MUST be
 reported as outcome-unknown rather than unavailable or missing. Presence checks
 MUST NOT cache an outcome-unknown result as a stable absent credential.
+Presence checks MUST release their cache mutex before resolving a backend
+reference. Store and forget mutations MUST invalidate the cache so a lookup
+started before a mutation cannot repopulate it with an older result.
 
 #### Scenario: One seam serves MCP and the rest of the shell
 
@@ -87,6 +90,19 @@ MUST NOT cache an outcome-unknown result as a stable absent credential.
 - **WHEN** a keyring read starts but does not return before its deadline
 - **THEN** the resolver and audit outcome report `outcome_unknown`, and a
   presence check does not cache that result as a stable absence
+
+#### Scenario: Presence resolution does not serialize cache readers
+
+- **WHEN** a presence check waits for a keyring or file backend
+- **THEN** other presence checks and secret mutations can acquire the cache
+  mutex, and a result begun before a store or forget mutation is not cached
+
+#### Scenario: Keyring success removes a stale file fallback
+
+- **WHEN** an account previously stored in the managed file fallback is stored
+  successfully in the keyring
+- **THEN** the managed file token and its account sidecar are removed while the
+  secrets lock is held, and a removal failure is reported
 
 ### Requirement: Secret values never persist in config, argv, logs, or the DB
 
@@ -189,6 +205,19 @@ evidence of a potentially live remote authorization.
   authorization is removed where possible, local custody still points at the
   old key, and any incomplete cleanup remains recorded with its value-free path
   and fingerprint for the next recovery attempt
+
+#### Scenario: Recovery restores a primary private key stranded during promotion
+
+- **WHEN** recovery finds the primary private key stranded at its recorded
+  backup path while the canonical public half still names the primary
+- **THEN** it restores the primary private key before choosing a recovery
+  direction
+
+#### Scenario: Recovery probes the primary when auxiliary connection fails
+
+- **WHEN** the auxiliary recovery transport cannot be constructed
+- **THEN** recovery proceeds if a primary-key authorization probe succeeds, and
+  retains the recovery state if the primary cannot be proven authorized
 
 #### Scenario: Per-account scoping bounds a compromise
 

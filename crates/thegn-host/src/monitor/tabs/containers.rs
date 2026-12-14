@@ -48,6 +48,7 @@ pub(in crate::monitor) fn containers(cx: &Ctx, sel: usize) -> TabBuild {
                 Health::Healthy => ("healthy", Tok::Hue(Hue::Green)),
                 Health::Unhealthy => ("unhealthy", Tok::Hue(Hue::Red)),
                 Health::Starting => ("starting", Tok::Hue(Hue::Amber)),
+                Health::Paused => ("paused", Tok::Hue(Hue::Amber)),
                 Health::None => ("up", Tok::Slot(S::Text)),
                 Health::Stopped => ("stopped", Tok::Slot(S::Dim)),
             };
@@ -139,7 +140,11 @@ pub(in crate::monitor) fn row_meta(model: &crate::chrome::FrameModel) -> Vec<Con
             name: c.name.clone(),
             backend: c.backend.clone(),
             ours: c.ours,
-            running: thegn_core::sandbox_manage::container_running(&c.status),
+            // Paused containers still use force-removal semantics. Keep them
+            // out of the running count, but retain the destructive-action warning.
+            running: thegn_core::sandbox_manage::container_running(&c.status)
+                || thegn_core::sandbox_manage::container_health(&c.status)
+                    == thegn_core::sandbox_manage::Health::Paused,
         })
         .collect()
 }
@@ -176,7 +181,7 @@ impl MonitorOverlay {
         {
             self.remove_armed = Some(row.name.clone());
             self.notice = Some(if row.running {
-                format!("remove RUNNING {}? press x again to force-remove", row.name)
+                format!("remove {}? press x again to force-remove", row.name)
             } else {
                 format!("remove {}? press x again to confirm", row.name)
             });

@@ -1452,15 +1452,16 @@ fn spawn_file_deadline<W>(
 {
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        if cancel
+        let _cancel_registration = if let Ok(registration) = cancel
             .on_cancel(move || {
                 // Best effort: the receiver may already have completed.
                 let _ = cancel_tx.send(());
             })
-            .is_err()
         {
+            registration
+        } else {
             return;
-        }
+        };
         tokio::select! {
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                 cancel.cancel();
@@ -1517,15 +1518,16 @@ where
     });
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        if cancel
+        let _cancel_registration = if let Ok(registration) = cancel
             .on_cancel(move || {
                 // Best effort: the receiver may already have completed.
                 let _ = cancel_tx.send(());
             })
-            .is_err()
         {
+            registration
+        } else {
             return;
-        }
+        };
         let completed = tokio::select! {
             result = tokio::time::timeout(
                 deadline.saturating_duration_since(std::time::Instant::now()),

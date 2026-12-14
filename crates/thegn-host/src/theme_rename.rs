@@ -6,7 +6,14 @@ use sha2::{Digest, Sha256};
 pub(crate) struct RenameOutcome {
     pub(crate) old_name: String,
     pub(crate) new_name: String,
-    pub(crate) old_removed: bool,
+    pub(crate) old_removal: OldFileRemoval,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OldFileRemoval {
+    Removed,
+    Changed,
+    Failed(String),
 }
 
 pub(crate) fn rename_theme(
@@ -15,6 +22,19 @@ pub(crate) fn rename_theme(
     new: &str,
     active: Option<&str>,
 ) -> Result<RenameOutcome, String> {
+    rename_theme_with_remover(dir, old, new, active, |path| std::fs::remove_file(path))
+}
+
+fn rename_theme_with_remover<F>(
+    dir: &Path,
+    old: &str,
+    new: &str,
+    active: Option<&str>,
+    remove_file: F,
+) -> Result<RenameOutcome, String>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
     let old_slug = crate::theme_store::identity_slug(old);
     let new_slug = crate::theme_store::identity_slug(new);
     if thegn_core::theme::PRESETS
@@ -53,19 +73,22 @@ pub(crate) fn rename_theme(
 
     let expected = hashes.get(&old_slug).copied();
     let old_path = dir.join(format!("{old_slug}.toml"));
-    let old_removed = expected.is_some_and(|hash| remove_if_unchanged(&old_path, hash));
-    if !old_removed {
+    let old_removal = expected.map_or(OldFileRemoval::Changed, |hash| {
+        remove_if_unchanged(&old_path, hash, remove_file)
+    });
+    if old_removal != OldFileRemoval::Removed {
         tracing::debug!(
             target: "thegn::theme",
             path = %old_path.display(),
-            "old theme file changed or could not be removed after rename"
+            ?old_removal,
+            "old theme file was not removed after rename"
         );
     }
 
     Ok(RenameOutcome {
         old_name: found.meta.name.clone(),
         new_name: renamed.meta.name,
-        old_removed,
+        old_removal,
     })
 }
 
@@ -77,15 +100,21 @@ fn with_nothing_written_note(error: String) -> String {
     }
 }
 
-fn remove_if_unchanged(path: &Path, expected: [u8; 32]) -> bool {
+fn remove_if_unchanged<F>(path: &Path, expected: [u8; 32], remove_file: F) -> OldFileRemoval
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
     let Ok(bytes) = crate::theme_store::read_bounded(path) else {
-        return false;
+        return OldFileRemoval::Changed;
     };
     let actual: [u8; 32] = Sha256::digest(&bytes).into();
     if actual != expected {
-        return false;
+        return OldFileRemoval::Changed;
     }
-    std::fs::remove_file(path).is_ok()
+    match remove_file(path) {
+        Ok(()) => OldFileRemoval::Removed,
+        Err(error) => OldFileRemoval::Failed(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -93,7 +122,10 @@ mod tests {
     use sha2::{Digest, Sha256};
     use thegn_core::theme_user::UserTheme;
 
-    use super::{remove_if_unchanged, rename_theme, with_nothing_written_note};
+    use super::{
+        OldFileRemoval, remove_if_unchanged, rename_theme, rename_theme_with_remover,
+        with_nothing_written_note,
+    };
 
     fn private_temp_dir() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
@@ -118,7 +150,7 @@ mod tests {
 
         let outcome = rename_theme(dir, "Old Name", "New Name", Some("prism")).unwrap();
 
-        assert!(outcome.old_removed);
+        assert_eq!(outcome.old_removal, OldFileRemoval::Removed);
         assert_eq!(outcome.old_name, "Old Name");
         assert_eq!(outcome.new_name, "New Name");
         assert!(!dir.join("old-name.toml").exists());
@@ -127,6 +159,33 @@ mod tests {
         assert_eq!(themes.len(), 1);
         assert_eq!(themes[0].meta.name, "New Name");
         assert_eq!(themes[0].palette().unwrap(), original.palette().unwrap());
+    }
+
+    #[test]
+    fn rename_preserves_the_old_file_and_reports_removal_errors() {
+        let temp = private_temp_dir();
+        save(temp.path(), "Old Name");
+
+        let outcome = rename_theme_with_remover(
+            temp.path(),
+            "Old Name",
+            "New Name",
+            None,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "read-only themes directory",
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome.old_removal,
+            OldFileRemoval::Failed("read-only themes directory".into())
+        );
+        assert!(temp.path().join("old-name.toml").exists());
+        assert!(temp.path().join("new-name.toml").exists());
     }
 
     #[test]
@@ -244,17 +303,27 @@ mod tests {
         let path = temp.path().join("old-name.toml");
         std::fs::write(&path, b"original").unwrap();
         let expected: [u8; 32] = Sha256::digest(b"original").into();
-        assert!(remove_if_unchanged(&path, expected));
+        assert_eq!(
+            remove_if_unchanged(&path, expected, |path| std::fs::remove_file(path)),
+            OldFileRemoval::Removed
+        );
         assert!(!path.exists());
 
         std::fs::write(&path, b"original").unwrap();
         let expected: [u8; 32] = Sha256::digest(b"original").into();
         std::fs::write(&path, b"changed").unwrap();
-        assert!(!remove_if_unchanged(&path, expected));
+        assert_eq!(
+            remove_if_unchanged(&path, expected, |_| Ok(())),
+            OldFileRemoval::Changed
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"changed");
-        assert!(!remove_if_unchanged(
-            &temp.path().join("missing.toml"),
-            expected
-        ));
+        assert_eq!(
+            remove_if_unchanged(
+                &temp.path().join("missing.toml"),
+                expected,
+                |_| Ok(()),
+            ),
+            OldFileRemoval::Changed
+        );
     }
 }

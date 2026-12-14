@@ -343,6 +343,9 @@ pub(crate) fn sandbox_halt_in(e: &anyhow::Error) -> Option<&crate::agent::Sandbo
         .find_map(|src| src.downcast_ref::<crate::agent::SandboxHalt>())
 }
 
+/// Starts a sandbox runtime from its argv; returns whether it launched.
+type RuntimeStarter = std::sync::Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
+
 /// The sandbox-halt/ask modal's `[r] retry` and `[h] run on host` choices:
 /// re-arm the active tab's lazy materialize (retry re-attempts the real env;
 /// run-on-host pins it to the host for the session). Returns `true` when it
@@ -359,6 +362,9 @@ pub(crate) fn handle_sandbox_retry_choice(
     halt_dismissed: &mut std::collections::HashSet<(String, usize)>,
     center_dormant: &mut bool,
     status: &mut String,
+    start_tx: &tokio::sync::mpsc::UnboundedSender<SandboxStartOutcome>,
+    wake_loop: std::sync::Arc<dyn Fn() + Send + Sync>,
+    start_runtime: RuntimeStarter,
 ) -> bool {
     let active_key = session
         .worktrees
@@ -387,32 +393,31 @@ pub(crate) fn handle_sandbox_retry_choice(
         // The start itself is slow (a VM boot), so it runs off the loop; the
         // probe cache is dropped first so the retry re-probes instead of
         // replaying the "absent" answer that got us here.
-        menu::MenuChoice::SandboxStartRuntime(name) => {
+        menu::MenuChoice::SandboxStartRuntime { name, start_argv } => {
             let name = name.clone();
+            let start_argv = start_argv.clone();
+            let Some(argv) = start_argv else {
+                *status = cannot_start_runtime_message(&name);
+                if let Some(key) = active_key {
+                    materialize_failed.remove(&key);
+                    prewarm_failed.remove(&key);
+                }
+                *center_dormant = false;
+                return true;
+            };
             if let Some(wt) = active_wt {
                 crate::sandbox_fallback_memo::clear_worktree(&wt.to_string_lossy());
             }
             *status = format!("Starting {name}…");
+            let start_tx = start_tx.clone();
             thegn_core::thread_name::spawn_named("thegn-sbx-start", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility); // Utility: user-requested runtime start.
-                let argv = thegn_core::sandbox_dormant::start_argv(
-                    thegn_core::sandbox::Backend::parse(&name)
-                        .unwrap_or(thegn_core::sandbox::Backend::None),
-                    thegn_core::sandbox_backend::host_os(),
-                    &|bin: &str| thegn_core::util::have(bin),
-                );
-                if let Some(argv) = argv {
-                    let ok = crate::sandbox_start::run(&argv);
-                    thegn_core::sandbox_backend::clear_probe_cache();
-                    if ok {
-                        thegn_core::msg::info(&format!(
-                            "{name} started — reopen the pane to use it"
-                        ));
-                    } else {
-                        thegn_core::msg::warn(&format!(
-                            "could not start {name}; start it yourself and retry"
-                        ));
-                    }
+                let started = start_runtime(&argv);
+                thegn_core::sandbox_backend::clear_probe_cache();
+                if let Err(error) = start_tx.send(SandboxStartOutcome { name, started }) {
+                    tracing::debug!(target: "thegn::sandbox", "runtime start outcome dropped: {error}");
+                } else {
+                    wake_loop();
                 }
             });
             if let Some(key) = active_key {
@@ -443,6 +448,31 @@ pub(crate) fn handle_sandbox_retry_choice(
         }
         _ => false,
     }
+}
+
+/// Result from the off-loop runtime start, applied to the visible status line.
+pub(crate) struct SandboxStartOutcome {
+    pub name: String,
+    pub started: bool,
+}
+
+pub(crate) fn drain_sandbox_start_outcomes(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<SandboxStartOutcome>,
+    status: &mut String,
+) -> bool {
+    let mut dirty = false;
+    while let Ok(outcome) = rx.try_recv() {
+        *status = if outcome.started {
+            format!("{} started — reopen the pane to use it", outcome.name)
+        } else {
+            format!(
+                "could not start {}; start it yourself and retry",
+                outcome.name
+            )
+        };
+        dirty = true;
+    }
+    dirty
 }
 
 /// Record a `provider_degraded` notification (unread badge + routed desktop
@@ -535,7 +565,7 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
             "{} — thegn will not silently run this pane on the host with no kernel              boundary. Start it, or choose [h] to run on the host anyway (the pane              will say so). Set `on_dormant = \"host\"` under [sandbox] to skip this              prompt, or `\"start\"` to start it automatically.",
             halt.reason
         );
-        return menu::sandbox_dormant_menu(title, body, &rt.name, rt.start_display().as_deref());
+        return menu::sandbox_dormant_menu(title, body, &rt.name, rt.start_argv.as_deref());
     }
     // THE-2644: no backend is ready on this host (a clean Mac). The reason
     // already names the backends and their install fix; offer the one-key host
@@ -578,6 +608,7 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
 /// locals, borrowed for the duration of one drain call.
 pub(crate) struct SpecDrainCtx<'a> {
     pub session: &'a mut crate::session::Session,
+    pub workspace_pool: &'a crate::workspace_pool::WorkspacePool,
     pub panes: &'a mut crate::panes::Panes,
     pub model: &'a mut crate::chrome::FrameModel,
     pub active_menu: &'a mut Option<MenuOverlay>,
@@ -825,6 +856,16 @@ fn attach_prewarm_sessions(
     }
 }
 
+fn show_spec_modal_if_unoccupied(active_menu: &mut Option<MenuOverlay>, overlay: MenuOverlay) {
+    if active_menu.is_none() {
+        *active_menu = Some(overlay);
+    }
+}
+
+fn cannot_start_runtime_message(name: &str) -> String {
+    format!("cannot start {name} automatically; start it yourself and retry")
+}
+
 /// Drain resolved launch specs: finish the deferred materialize (lazy focus
 /// path and pre-warm alike). Results for a group/tab that vanished mid-flight
 /// are dropped, and `materialize_with_specs` itself skips leaves that came
@@ -889,15 +930,31 @@ pub(crate) fn drain_specs(
         }
         let Some(gi) = ctx.session.worktrees.iter().position(|g| g.name == name) else {
             crate::perf_timing::pane_request_phase(request_id, "stale_completion", None);
-            // No group with this name exists, so this completed request cannot
-            // belong to a replacement tab. Release only its own origin's key.
-            // A recreated group takes the stable-leaf guard below instead.
+            // A workspace can be parked while a materialize/prewarm worker is
+            // still running. Its numeric index may have shifted on a parked
+            // PTY exit, so settle only the reservation belonging to the stable
+            // target leaves in the resident session.
+            let parked_tab = ctx
+                .workspace_pool
+                .resident_groups()
+                .filter(|group| group.name == name)
+                .find_map(|group| {
+                    group.tabs.iter().position(|tab| {
+                        let leaves = tab.center.pane_ids();
+                        target_leaves.iter().any(|id| leaves.contains(id))
+                    })
+                });
+            // The active session has no group with this name. A resident target
+            // uses its current index; otherwise release only the captured key.
+            let settle_key = parked_tab
+                .map(|current| (name.clone(), current))
+                .unwrap_or(tab_key);
             match origin {
                 SpecOrigin::Materialize => {
-                    ctx.materialize_inflight.remove(&tab_key);
+                    ctx.materialize_inflight.remove(&settle_key);
                 }
                 SpecOrigin::Prewarm => {
-                    ctx.prewarm_inflight.remove(&tab_key);
+                    ctx.prewarm_inflight.remove(&settle_key);
                 }
             }
             continue;
@@ -1059,7 +1116,10 @@ pub(crate) fn drain_specs(
                         // key; once dismissed the row's red error dot carries
                         // the state and re-visiting no longer re-blocks.
                         if is_active && !ctx.halt_dismissed.contains(&tab_key) {
-                            *ctx.active_menu = Some(sandbox_halt_overlay(&halt));
+                            show_spec_modal_if_unoccupied(
+                                ctx.active_menu,
+                                sandbox_halt_overlay(&halt),
+                            );
                         }
                         halt.reason.clone()
                     }
@@ -1067,11 +1127,14 @@ pub(crate) fn drain_specs(
                         ctx.model.status =
                             format!("{}: approve credential forwarding", prompt.env_name);
                         if is_active && origin != SpecOrigin::Prewarm {
-                            *ctx.active_menu = Some(crate::model_credential_prompt::menu_for(
-                                prompt.as_ref(),
-                                &name,
-                                ti,
-                            ));
+                            show_spec_modal_if_unoccupied(
+                                ctx.active_menu,
+                                crate::model_credential_prompt::menu_for(
+                                    prompt.as_ref(),
+                                    &name,
+                                    ti,
+                                ),
+                            );
                         }
                         format!("model credentials for {} need approval", prompt.sandbox)
                     }
@@ -1385,6 +1448,139 @@ mod tests {
     use crate::pane::PaneEvent;
     use crate::session::{GroupKind, ProviderSession, Session, WorktreeGroup};
     use tokio::sync::mpsc as tokio_mpsc;
+
+    fn drain_error_with_menu(
+        error: SpecError,
+        occupied: bool,
+    ) -> (String, Option<MenuOverlay>, bool) {
+        let mut session = Session {
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "")],
+            active: 0,
+            ..Session::default()
+        };
+        let leaf = 7u32;
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Leaf(leaf);
+        session.worktrees[0].tabs[0].focused_pane = leaf;
+        let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(8);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let cfg = thegn_core::config::Config::default();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut active_menu = occupied.then(|| {
+            crate::handlers::quit_confirm::menu(
+                crate::handlers::quit_confirm::QuitKind::Detach,
+                1,
+                0,
+            )
+        });
+        let mut loading_state = crate::loading::track::LoadingTracker::default();
+        let loading_retired = std::collections::HashSet::new();
+        let mut loading_remote = std::collections::HashMap::new();
+        let mut materialize_inflight = std::collections::HashSet::new();
+        let mut prewarm_inflight = std::collections::HashSet::new();
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut last_pool_reconcile = None;
+        let mut center_dormant = false;
+        let mut need_relayout = false;
+        let mut dirty = false;
+        let mut loop_perf = crate::perf::LoopPerf::new();
+        let (spec_tx, mut spec_rx) = tokio_mpsc::unbounded_channel();
+        spec_tx
+            .send(SpecBatch {
+                group: "app/home".into(),
+                worktree: String::new(),
+                tab: 0,
+                target_leaves: vec![leaf],
+                origin: SpecOrigin::Materialize,
+                specs: Err(error),
+                relaunch: RelaunchOutcome::NotAttempted,
+                attach: Vec::new(),
+                remote: false,
+                remembered_agent: None,
+                request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
+            })
+            .unwrap();
+        drain_specs(
+            &mut spec_rx,
+            &mut SpecDrainCtx {
+                session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
+                panes: &mut panes,
+                model: &mut model,
+                active_menu: &mut active_menu,
+                current_config: &cfg,
+                center: crate::layout::compute(160, 40, true, true).center,
+                loading_state: &mut loading_state,
+                loading_retired: &loading_retired,
+                loading_remote: &mut loading_remote,
+                materialize_inflight: &mut materialize_inflight,
+                prewarm_inflight: &mut prewarm_inflight,
+                materialize_failed: &mut materialize_failed,
+                prewarm_failed: &mut prewarm_failed,
+                halt_dismissed: &mut halt_dismissed,
+                last_pool_reconcile: &mut last_pool_reconcile,
+                center_dormant: &mut center_dormant,
+                need_relayout: &mut need_relayout,
+                dirty: &mut dirty,
+                loop_perf: &mut loop_perf,
+            },
+        );
+        assert!(materialize_failed.contains(&("app/home".into(), 0)));
+        (model.status, active_menu, dirty)
+    }
+
+    #[test]
+    fn drain_specs_preserves_open_menu_for_halt_and_consent_errors() {
+        let halt = || {
+            SpecError::Halt(Box::new(crate::agent::SandboxHalt {
+                env_name: "dev".into(),
+                placement: "provider:sprites".into(),
+                reason: "runtime unavailable".into(),
+                ask: true,
+                dormant: None,
+                sealed_home: false,
+            }))
+        };
+        let consent = || {
+            SpecError::Consent(Box::new(crate::agent::ModelCredentialConsentRequired {
+                env_name: "dev".into(),
+                project: "project".into(),
+                provider: "sprites".into(),
+                worktree: String::new(),
+                sandbox: "sandbox".into(),
+                agents: vec!["claude".into()],
+                keys: Vec::new(),
+            }))
+        };
+        for (make_error, status, expected_title) in [
+            (
+                halt as fn() -> SpecError,
+                "provider:sprites unavailable",
+                "⚠ provider:sprites unavailable",
+            ),
+            (
+                consent as fn() -> SpecError,
+                "dev: approve credential forwarding",
+                "forward model credentials?",
+            ),
+        ] {
+            let (visible_status, menu, _) = drain_error_with_menu(make_error(), true);
+            assert!(visible_status.contains(status), "{visible_status}");
+            assert_eq!(
+                menu.as_ref()
+                    .and_then(crate::handlers::quit_confirm::is_quit_prompt),
+                Some(crate::handlers::quit_confirm::QuitKind::Detach)
+            );
+            let (visible_status, menu, _) = drain_error_with_menu(make_error(), false);
+            assert!(visible_status.contains(status), "{visible_status}");
+            assert_eq!(
+                menu.as_ref().map(|overlay| overlay.title.as_str()),
+                Some(expected_title)
+            );
+        }
+    }
 
     #[test]
     fn eager_background_scope_never_creates_a_vercel_sandbox() {
@@ -1730,6 +1926,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -1835,6 +2032,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -1980,6 +2178,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2120,6 +2319,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2235,6 +2435,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2361,6 +2562,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2485,6 +2687,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2598,6 +2801,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2708,6 +2912,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2822,6 +3027,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2860,6 +3066,119 @@ mod tests {
     #[test]
     fn drain_specs_releases_materialize_reservation_when_group_disappears() {
         vanished_group_reservation(SpecOrigin::Materialize);
+    }
+
+    #[test]
+    fn drain_specs_settles_shifted_reservations_for_parked_targets() {
+        for origin in [SpecOrigin::Materialize, SpecOrigin::Prewarm] {
+            let mut session = Session {
+                id: "active".into(),
+                worktrees: Vec::new(),
+                active: 0,
+            };
+            let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
+            let mut panes = crate::panes::Panes::new(pane_tx);
+            let mut parked_group = WorktreeGroup::new("parked/home", GroupKind::Home, "");
+            parked_group.tabs[0].center = crate::center::CenterTree::Leaf(22);
+            parked_group.tabs[0].focused_pane = 22;
+            parked_group.add_tab();
+            parked_group.tabs[1].center = crate::center::CenterTree::Leaf(33);
+            parked_group.tabs[1].focused_pane = 33;
+            let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+            workspace_pool.stash(
+                "parked".into(),
+                crate::workspace_pool::ResidentWorkspace {
+                    worktrees: vec![parked_group],
+                    active: 0,
+                },
+                &mut panes,
+            );
+
+            let cfg = thegn_core::config::Config::default();
+            let mut model = crate::chrome::FrameModel::default();
+            let mut active_menu: Option<MenuOverlay> = None;
+            let mut loading_state = crate::loading::track::LoadingTracker::default();
+            let loading_retired = std::collections::HashSet::new();
+            let mut loading_remote = std::collections::HashMap::new();
+            let mut materialize_inflight = std::collections::HashSet::new();
+            let mut prewarm_inflight = std::collections::HashSet::new();
+            match origin {
+                SpecOrigin::Materialize => {
+                    materialize_inflight.insert(("parked/home".into(), 0));
+                    materialize_inflight.insert(("parked/home".into(), 1));
+                }
+                SpecOrigin::Prewarm => {
+                    prewarm_inflight.insert(("parked/home".into(), 0));
+                    prewarm_inflight.insert(("parked/home".into(), 1));
+                }
+            }
+            let mut materialize_failed = std::collections::HashSet::new();
+            let mut prewarm_failed = std::collections::HashSet::new();
+            let mut halt_dismissed = std::collections::HashSet::new();
+            let mut last_pool_reconcile = None;
+            let mut center_dormant = false;
+            let mut need_relayout = false;
+            let mut dirty = false;
+            let mut loop_perf = crate::perf::LoopPerf::new();
+            let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
+            spec_tx
+                .send(SpecBatch {
+                    group: "parked/home".into(),
+                    worktree: String::new(),
+                    tab: 1,
+                    target_leaves: vec![22],
+                    origin,
+                    specs: Err(SpecError::PrewarmSkipped),
+                    relaunch: RelaunchOutcome::NotAttempted,
+                    attach: Vec::new(),
+                    remote: false,
+                    remembered_agent: None,
+                    request_id: crate::perf_timing::PaneRequestId::next(),
+                    request_ids: Vec::new(),
+                })
+                .unwrap();
+
+            drain_specs(
+                &mut spec_rx,
+                &mut SpecDrainCtx {
+                    session: &mut session,
+                    workspace_pool: &workspace_pool,
+                    panes: &mut panes,
+                    model: &mut model,
+                    active_menu: &mut active_menu,
+                    current_config: &cfg,
+                    center: crate::layout::compute(160, 40, true, true).center,
+                    loading_state: &mut loading_state,
+                    loading_retired: &loading_retired,
+                    loading_remote: &mut loading_remote,
+                    materialize_inflight: &mut materialize_inflight,
+                    prewarm_inflight: &mut prewarm_inflight,
+                    materialize_failed: &mut materialize_failed,
+                    prewarm_failed: &mut prewarm_failed,
+                    halt_dismissed: &mut halt_dismissed,
+                    last_pool_reconcile: &mut last_pool_reconcile,
+                    center_dormant: &mut center_dormant,
+                    need_relayout: &mut need_relayout,
+                    dirty: &mut dirty,
+                    loop_perf: &mut loop_perf,
+                },
+            );
+
+            let reservations = match origin {
+                SpecOrigin::Materialize => &materialize_inflight,
+                SpecOrigin::Prewarm => &prewarm_inflight,
+            };
+            assert!(reservations.contains(&("parked/home".into(), 1)));
+            assert!(!reservations.contains(&("parked/home".into(), 0)));
+            let restored = workspace_pool.take("parked").expect("parked workspace");
+            session.worktrees = restored.worktrees;
+            assert_eq!(session.worktrees[0].tabs[0].center.pane_ids(), [22]);
+            assert!(reservations.contains(&("parked/home".into(), 1)));
+            assert!(
+                !reservations.contains(&("parked/home".into(), 0)),
+                "the restored target can materialize without a stale reservation"
+            );
+        }
     }
 
     fn vanished_group_reservation(origin: SpecOrigin) {
@@ -2910,6 +3229,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -3279,6 +3599,9 @@ mod tests {
         let mut halt_dismissed = std::collections::HashSet::new();
         let mut center_dormant = false;
         let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        let wake_loop = std::sync::Arc::new(|| {});
+        let runner = std::sync::Arc::new(crate::sandbox_start::run);
         assert!(handle_sandbox_retry_choice(
             &menu::MenuChoice::SandboxRunOnHost,
             &thegn_core::config::Config::default(),
@@ -3289,6 +3612,9 @@ mod tests {
             &mut halt_dismissed,
             &mut center_dormant,
             &mut status,
+            &start_tx,
+            wake_loop.clone(),
+            runner.clone(),
         ));
         assert!(crate::agent::force_host_requested(group_name));
         assert_eq!(
@@ -3305,9 +3631,99 @@ mod tests {
             &mut halt_dismissed,
             &mut center_dormant,
             &mut status,
+            &start_tx,
+            wake_loop,
+            runner,
         ));
         assert!(!crate::agent::force_host_requested(group_name));
         crate::agent::clear_force_host(group_name);
+    }
+
+    #[test]
+    fn dormant_start_runs_selected_argv_and_reports_visible_outcome() {
+        let session = Session {
+            worktrees: vec![WorktreeGroup::terminal("sandbox-start-regression")],
+            active: 0,
+            ..Session::default()
+        };
+        let argv = vec!["runtime-cli".into(), "machine".into(), "start".into()];
+        let (start_tx, mut start_rx) = tokio::sync::mpsc::unbounded_channel();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner_recorded = recorded.clone();
+        let runner = std::sync::Arc::new(move |command: &[String]| {
+            *runner_recorded.lock().unwrap() = command.to_vec();
+            false
+        });
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxStartRuntime {
+                name: "chosen runtime".into(),
+                start_argv: Some(argv.clone()),
+            },
+            &thegn_core::config::Config::default(),
+            &session,
+            None,
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            runner,
+        ));
+        assert_eq!(status, "Starting chosen runtime…");
+        let outcome = start_rx.blocking_recv().expect("worker result");
+        assert_eq!(*recorded.lock().unwrap(), argv);
+        assert!(!outcome.started);
+        // The worker result was taken above; hand it back to the loop drain.
+        start_tx.send(outcome).unwrap();
+        assert!(drain_sandbox_start_outcomes(&mut start_rx, &mut status));
+        assert_eq!(
+            status,
+            "could not start chosen runtime; start it yourself and retry"
+        );
+    }
+
+    #[test]
+    fn missing_dormant_start_argv_sets_handler_status() {
+        let session = Session {
+            worktrees: vec![WorktreeGroup::terminal("sandbox-missing-start")],
+            active: 0,
+            ..Session::default()
+        };
+        let (start_tx, mut start_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxStartRuntime {
+                name: "podman-rootful".into(),
+                start_argv: None,
+            },
+            &thegn_core::config::Config::default(),
+            &session,
+            None,
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert_eq!(
+            status,
+            "cannot start podman-rootful automatically; start it yourself and retry"
+        );
+        assert!(start_rx.try_recv().is_err());
     }
 
     #[test]

@@ -896,19 +896,54 @@ fn write_simple_key(
     };
     let current = String::from_utf8(observed.clone())
         .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    let lines: Vec<&str> = current.lines().collect();
+    let last_font_reset = (key == "font-family")
+        .then(|| {
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| {
+                    let trimmed = line.trim_start();
+                    let is_key = !trimmed.starts_with('#')
+                        && trimmed.starts_with(key)
+                        && trimmed[key.len()..]
+                            .starts_with(|c: char| c.is_whitespace() || c == '=');
+                    (is_key
+                        && trimmed
+                            .split_once('=')
+                            .is_some_and(|(_, value)| matches!(value.trim(), "" | "\"\"")))
+                    .then_some(index)
+                })
+                .next_back()
+        })
+        .flatten();
+    let effective_font_family = (key == "font-family")
+        .then(|| {
+            lines.iter().enumerate().find_map(|(index, line)| {
+                let trimmed = line.trim_start();
+                let is_key = !trimmed.starts_with('#')
+                    && trimmed.starts_with(key)
+                    && trimmed[key.len()..].starts_with(|c: char| c.is_whitespace() || c == '=');
+                (is_key && last_font_reset.is_none_or(|reset| index > reset)).then_some(index)
+            })
+        })
+        .flatten();
     let mut out: Vec<String> = Vec::new();
     let mut replaced = false;
-    for line in current.lines() {
+    for (index, line) in lines.into_iter().enumerate() {
         let t = line.trim_start();
         // Only an active (uncommented) assignment of this key is replaced, so a
         // commented example in the user's config stays as documentation.
         let is_key = !t.starts_with('#')
             && t.starts_with(key)
             && t[key.len()..].starts_with(|c: char| c.is_whitespace() || c == '=');
-        if is_key && !replaced {
+        if is_key
+            && ((key == "font-family" && Some(index) == effective_font_family)
+                || (key != "font-family" && !replaced))
+        {
             out.push(new_line.to_string());
             replaced = true;
-        } else if !is_key {
+        } else if !is_key || key == "font-family" {
             out.push(line.to_string());
         }
     }
@@ -1434,6 +1469,50 @@ mod tests {
         .unwrap();
         let out = std::fs::read_to_string(&k).unwrap();
         assert_eq!(out.trim(), "font_family Iosevka Nerd Font");
+    }
+
+    #[test]
+    fn ghostty_font_switch_preserves_fallback_families() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("ghostty/config");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "font-family = Old Primary\nfont-family = Existing Fallback\ntheme = dark\n",
+        )
+        .unwrap();
+
+        write_simple_key(
+            &config,
+            "font-family",
+            "font-family = New Primary",
+            "New Primary",
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "font-family = New Primary\nfont-family = Existing Fallback\ntheme = dark\n"
+        );
+    }
+
+    #[test]
+    fn ghostty_font_switch_replaces_first_family_after_last_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("ghostty/config");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "font-family = Old\nfont-family = \"\"\nfont-family = Current\n",
+        )
+        .unwrap();
+
+        write_simple_key(&config, "font-family", "font-family = Selected", "Selected").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "font-family = Old\nfont-family = \"\"\nfont-family = Selected\n"
+        );
     }
 
     #[test]

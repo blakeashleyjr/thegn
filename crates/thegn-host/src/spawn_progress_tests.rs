@@ -407,6 +407,35 @@ fn hub_set_targets_and_take_latest_round_trip() {
     hub.set_targets(&HashMap::from([(12, None)]));
 }
 
+#[test]
+fn sampler_does_not_publish_for_retired_or_replaced_targets() {
+    let mut targets = HashMap::from([(
+        11,
+        TargetSlot {
+            pid: Some(100),
+            latest: None,
+        },
+    )]);
+    let payload = Some(vec![sample(&["sleep", "1"], Instant::now())]);
+
+    // set_targets may remove a pane or replace its pid while procfs sampling
+    // runs outside the lock. A completed old sample must not recreate a slot
+    // or overwrite the new pid's payload.
+    targets.remove(&11);
+    publish_sampled(&mut targets, 11, 100, payload.clone());
+    assert!(!targets.contains_key(&11), "retired slots stay retired");
+
+    targets.insert(
+        11,
+        TargetSlot {
+            pid: Some(200),
+            latest: None,
+        },
+    );
+    publish_sampled(&mut targets, 11, 100, payload);
+    assert!(targets[&11].latest.is_none(), "old pid samples are discarded");
+}
+
 /// Poll until `cond` holds (fixed sleeps flake on loaded machines); panics
 /// with `what` after a generous deadline.
 fn wait_for(what: &str, cond: impl Fn() -> bool) {
@@ -481,4 +510,42 @@ fn ticker_never_spawns_when_invisible() {
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(count.load(Ordering::Relaxed), 0);
     assert!(!t.running.load(Ordering::Relaxed));
+}
+
+#[test]
+fn ticker_exit_reclaims_ownership_when_visibility_returns() {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    let exit_barrier = Arc::new(std::sync::Barrier::new(2));
+    let hook_barrier = exit_barrier.clone();
+    let hooked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_once = hooked.clone();
+    let t = SpawnTicker::with_period(
+        move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        },
+        Duration::from_millis(5),
+    )
+    .with_exit_hook(move || {
+        if !hook_once.swap(true, Ordering::SeqCst) {
+            hook_barrier.wait();
+            hook_barrier.wait();
+        }
+    });
+
+    t.set_visible(true);
+    wait_for("initial tick", || count.load(Ordering::Relaxed) > 0);
+    t.set_visible(false);
+    // The ticker has observed inactive but has not released running yet.
+    exit_barrier.wait();
+    t.set_visible(true);
+    let before_resume = count.load(Ordering::Relaxed);
+    exit_barrier.wait();
+
+    wait_for("tick after exit race", || {
+        count.load(Ordering::Relaxed) > before_resume
+    });
+    assert!(t.running.load(Ordering::SeqCst));
+    t.set_visible(false);
+    wait_for("thread exits", || !t.running.load(Ordering::SeqCst));
 }

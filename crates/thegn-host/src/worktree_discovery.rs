@@ -1,8 +1,9 @@
 //! Add-only discovery of Git worktrees for an already-registered project.
 //!
 //! Hydration fingerprints the shared Git `worktrees/` administrative
-//! directory with filesystem metadata before asking Git for its authoritative
-//! NUL-framed listing. The exclusion list is deliberately conservative:
+//! directory and checkout-side gitdir target state before asking Git for its
+//! authoritative NUL-framed listing. The exclusion list is deliberately
+//! conservative:
 //! bare, prunable, locked, detached-without-branch, and thegn's internal gate
 //! worktrees never become sidebar rows — and neither does a checkout claimed
 //! by a live creation worker: discovery adopts worktrees made outside thegn,
@@ -13,6 +14,7 @@
 //! hidden/closed state, and other cached metadata.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -24,6 +26,7 @@ use thegn_core::util::WorktreeEntry;
 
 const FINGERPRINT_ENTRY_CAP: usize = 4096;
 const DISCOVERY_RETRY_CAP: u8 = 3;
+const GITDIR_TARGET_MAX_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MetadataFingerprint {
@@ -36,6 +39,8 @@ struct EntryFingerprint {
     id: PathBuf,
     dir: Option<MetadataFingerprint>,
     gitdir: Option<MetadataFingerprint>,
+    gitdir_target: Option<PathBuf>,
+    gitdir_target_exists: Option<bool>,
     head: Option<MetadataFingerprint>,
     locked: Option<MetadataFingerprint>,
 }
@@ -82,7 +87,7 @@ pub(crate) struct CreationClaim {
     path: PathBuf,
 }
 
-/// Claim `path` for a live creation worker (see [`creation_claims`]).
+/// Claim `path` for a live creation worker (see `creation_claims`).
 pub(crate) fn claim_creation_path(path: &Path) -> CreationClaim {
     let mut claims = creation_claims()
         .lock()
@@ -118,7 +123,7 @@ fn claimed_creation_paths() -> HashSet<PathBuf> {
         .collect()
 }
 
-/// Test observability into [`creation_claims`] for worker-side tests.
+/// Test observability into `creation_claims` for worker-side tests.
 #[cfg(test)]
 pub(crate) fn claimed_creation_paths_snapshot() -> HashSet<PathBuf> {
     claimed_creation_paths()
@@ -135,6 +140,36 @@ fn metadata(path: &Path) -> Result<Option<MetadataFingerprint>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
     }
+}
+
+fn gitdir_target(id: &Path) -> Option<PathBuf> {
+    let path = id.join("gitdir");
+    if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut target = String::new();
+    let count = std::fs::File::open(path)
+        .ok()?
+        .take(GITDIR_TARGET_MAX_BYTES + 1)
+        .read_to_string(&mut target)
+        .ok()?;
+    if count as u64 > GITDIR_TARGET_MAX_BYTES {
+        return None;
+    }
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target = PathBuf::from(target);
+    Some(if target.is_absolute() {
+        target
+    } else {
+        id.join(target)
+    })
+}
+
+fn best_effort_metadata(path: &Path) -> Option<MetadataFingerprint> {
+    metadata(path).ok().flatten()
 }
 
 fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
@@ -164,15 +199,21 @@ fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
     let entries = ids
         .into_iter()
         .map(|id| {
-            Ok(EntryFingerprint {
-                dir: metadata(&id)?,
-                gitdir: metadata(&id.join("gitdir"))?,
-                head: metadata(&id.join("HEAD"))?,
-                locked: metadata(&id.join("locked"))?,
+            let checkout_gitdir = gitdir_target(&id);
+            let checkout_gitdir_exists = checkout_gitdir
+                .as_deref()
+                .map(|target| best_effort_metadata(target).is_some());
+            EntryFingerprint {
+                dir: best_effort_metadata(&id),
+                gitdir: best_effort_metadata(&id.join("gitdir")),
+                gitdir_target: checkout_gitdir,
+                gitdir_target_exists: checkout_gitdir_exists,
+                head: best_effort_metadata(&id.join("HEAD")),
+                locked: best_effort_metadata(&id.join("locked")),
                 id,
-            })
+            }
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     Ok(Fingerprint {
         worktrees_dir: directory,
         entries,
@@ -355,6 +396,10 @@ fn discover_root<F>(
             entry.id.file_name().is_some_and(|name| {
                 metadata(&worktrees_dir.join(name).join("locked")).ok()
                     == Some(entry.locked.clone())
+            }) && entry.gitdir_target.as_deref().is_none_or(|target| {
+                metadata(target).ok().is_some_and(|target_metadata| {
+                    Some(target_metadata.is_some()) == entry.gitdir_target_exists
+                })
             })
         })
     {
@@ -623,6 +668,28 @@ mod tests {
     }
 
     #[test]
+    fn unusable_admin_gitdir_metadata_still_lists_other_worktrees() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (_temp, root, worktree) = fixture();
+        let admin_gitdir = root.join(".git/worktrees/feature/gitdir");
+        std::fs::remove_file(&admin_gitdir).unwrap();
+        std::fs::create_dir(&admin_gitdir).unwrap();
+        let db = db_for(&_state, &root);
+        let mut cache = HashMap::new();
+        let mut failures = HashMap::new();
+        let calls = std::cell::Cell::new(0);
+
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            Some(vec![entry(&worktree, Some("feature"))])
+        })
+        .unwrap();
+
+        assert_eq!(calls.get(), 1);
+        assert_eq!(db.worktrees().unwrap().len(), 1);
+    }
+
+    #[test]
     fn excluded_listing_entries_are_not_added() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let (_temp, root, worktree) = fixture();
@@ -709,6 +776,73 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn restoring_a_prunable_checkout_changes_the_discovery_fingerprint() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (_temp, root, worktree) = fixture();
+        let db = db_for(&_state, &root);
+        let mut cache = HashMap::new();
+        let mut failures = HashMap::new();
+        let calls = std::cell::Cell::new(0);
+        std::fs::remove_dir(&worktree).unwrap();
+
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            let mut prunable = entry(&worktree, Some("feature"));
+            prunable.prunable = true;
+            Some(vec![prunable])
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(db.worktrees().unwrap().is_empty());
+
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "restored\n").unwrap();
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            Some(vec![entry(&worktree, Some("feature"))])
+        })
+        .unwrap();
+
+        assert_eq!(calls.get(), 2);
+        assert_eq!(db.worktrees().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restoring_a_checkout_with_relative_gitdir_target_changes_fingerprint() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (_temp, root, worktree) = fixture();
+        let admin_gitdir = root.join(".git/worktrees/feature/gitdir");
+        std::fs::write(&admin_gitdir, "../../../../feature/.git\n").unwrap();
+        std::fs::remove_dir(&worktree).unwrap();
+        let db = db_for(&_state, &root);
+        let mut cache = HashMap::new();
+        let mut failures = HashMap::new();
+        let calls = std::cell::Cell::new(0);
+
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            let mut prunable = entry(&worktree, Some("feature"));
+            prunable.prunable = true;
+            Some(vec![prunable])
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        let target = gitdir_target(&root.join(".git/worktrees/feature")).unwrap();
+        assert!(target.is_absolute());
+
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "restored\n").unwrap();
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            Some(vec![entry(&worktree, Some("feature"))])
+        })
+        .unwrap();
+
+        assert_eq!(calls.get(), 2);
+        assert_eq!(db.worktrees().unwrap().len(), 1);
     }
 
     #[test]

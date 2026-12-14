@@ -42,6 +42,48 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+#### Scenario: A terminal creation failure retires its worktree row after cleanup
+
+- **WHEN** registration or launch-spec composition fails after the checkout
+  was registered
+- **THEN** the wizard removes its registry row after successful checkout
+  rollback, preserves the row if rollback is refused before removal so the live
+  checkout retains its selected environment, backend, isolation profile, and
+  agent, and reports a registry cleanup failure if row deletion fails after
+  successful checkout rollback
+
+#### Scenario: A stale create preview does not remove its registered workspace
+
+- **WHEN** workspace creation is superseded after its preview row is shown and
+  hydration replaces that row with the registered workspace
+- **THEN** the stale create result leaves the registered workspace visible
+
+#### Scenario: A different cold switch removes an outstanding create preview
+
+- **WHEN** a cold workspace switch lands while a different create preview is
+  still pending
+- **THEN** the unrelated preview row is removed from the sidebar
+
+### Requirement: Bulk close/delete explains skipped marks by row kind
+
+Bulk close/delete SHALL report marked workspace rows separately from dormant
+worktree rows that cannot be acted on until their workspace is open. Live
+worktree marks SHALL continue into the close/delete confirmation.
+
+#### Scenario: A marked dormant worktree is skipped beside a live worktree
+
+- **WHEN** the user marks a dormant worktree and a live worktree, then invokes
+  close/delete
+- **THEN** the live worktree enters confirmation and the status identifies a
+  dormant worktree was skipped and says to open its project first
+
+#### Scenario: Marked workspace and dormant worktree rows are distinct beside an actionable worktree
+
+- **WHEN** the user marks a workspace row, a dormant worktree row, and a live
+  worktree, then invokes close/delete
+- **THEN** the live worktree enters confirmation, and the status reports the
+  project and dormant worktree separately
+
 ### Requirement: Missing local worktree folders remain recoverable
 
 Sidebar hydration SHALL retain a local worktree registry row when its checkout
@@ -63,6 +105,19 @@ local filesystem check.
 - **WHEN** a registered worktree has a remote location or an effective remote
   environment
 - **THEN** its missing local path does not mark it `folder_gone`
+
+### Requirement: Restored linked worktrees are discovered after hydration
+
+Add-only worktree discovery SHALL notice when a previously prunable linked
+worktree's checkout-side Git metadata is restored, even when the shared Git
+administrative directory did not change, and SHALL add the eligible worktree
+to its registered workspace.
+
+#### Scenario: A prunable worktree is restored
+
+- **WHEN** a linked worktree excluded as prunable becomes usable without any
+  change to the shared worktree administration directory
+- **THEN** a later hydration relists it and adds its row to the sidebar
 
 ### Requirement: Manual ordering independent of recency
 
@@ -523,6 +578,11 @@ remaining rows.
 The flat layout has no project rows to nest under and SHALL therefore emit no
 pipeline rows.
 
+Durable registered worktree paths that have no roster lane SHALL retain a
+path-keyed lane identity derived from the normalized path identity. That
+identity SHALL be independent of persisted-path input order and equivalent
+path spellings, and SHALL NOT collide with any roster lane key.
+
 The pipeline board SHALL remain reachable independently of any sidebar row, via
 `Action::OpenPipelineBoard`.
 
@@ -568,6 +628,13 @@ The pipeline board SHALL remain reachable independently of any sidebar row, via
 - **WHEN** the sidebar renders no pipeline rows at all
 - **THEN** `Action::OpenPipelineBoard` still opens the board
 
+#### Scenario: Durable path lane identity is normalized and distinct
+
+- **WHEN** durable registered paths include aliases of one path, or a roster
+  lane key matches a durable path lane identity
+- **THEN** the sidebar emits one lane per path identity with an order-stable
+  normalized key distinct from every roster lane key
+
 ### Requirement: The row-drag drop target covers the sidebar's rect
 
 Dragging a row to reorder it SHALL resolve the release against the full
@@ -605,6 +672,9 @@ workspace header unfiles at the end of the loose run.
 The `home` row SHALL remain anchored at the head of its workspace's loose run: it
 is never a drag source, and its slot is never a destination. A worktree drag
 SHALL NOT cross workspaces.
+
+The insertion rule SHALL stay within the row-content columns when the list
+overflows, leaving the scrollbar gutter visible throughout the drag.
 
 A drop SHALL name its destination by a stable row identity rather than a resolved
 index, and SHALL be abandoned when that row has vanished or moved to another run
@@ -728,7 +798,10 @@ MUST say that it skips the pull-back.
 Every sidebar action SHALL be reachable from the row context menu (`m` or
 right-click), grouped per row kind, with each entry showing the keyboard
 shortcut that fires it directly and destructive entries rendered as danger.
-The menu and the keyboard MUST dispatch through the same outcome path.
+The menu and the keyboard MUST dispatch through the same outcome path. If the
+entries exceed the sidebar height, keyboard and wheel navigation MUST keep the
+selected action visible, and clicking a menu row MUST run the action displayed
+on that row.
 
 #### Scenario: The menu teaches the keys
 
@@ -736,11 +809,24 @@ The menu and the keyboard MUST dispatch through the same outcome path.
 - **THEN** entries like "Rename…" and "Move to folder…" display their key
   chips (`r`, `f`) and "Delete worktree files… (branch kept)" renders as danger
 
+#### Scenario: Sidebar hint and menu columns use terminal display width
+
+- **WHEN** a navigation chord or menu shortcut contains a wide Unicode glyph
+- **THEN** the hint labels stay aligned and the menu shortcut remains
+  right-aligned by terminal display columns
+
 #### Scenario: Folder rows have folder actions
 
 - **WHEN** the user opens a folder row's menu
 - **THEN** rename, new-worktree-here and delete-folder (keeps worktrees) are
   offered
+
+#### Scenario: A short sidebar keeps the selected menu action visible
+
+- **WHEN** the menu has more entries than the sidebar has rows and the user
+  navigates with the keyboard or wheel
+- **THEN** the selected action stays visible, and clicking its row runs that
+  displayed action
 
 ### Requirement: Creation and organization are reachable from the sidebar
 
@@ -829,6 +915,13 @@ supports it, and every mouse gesture MUST have a keyboard equivalent.
 - **THEN** the worktree files into that folder immediately (optimistic),
   with the durable write deferred
 
+#### Scenario: Drag feedback rejects home's anchored slot
+
+- **WHEN** a worktree is dragged over the home row, even when another pinned
+  worktree appears earlier in the loose run
+- **THEN** the sidebar shows no insertion target and releasing there does not
+  move the dragged worktree
+
 #### Scenario: Dropping inside a folder files and positions in one move
 
 - **WHEN** the user releases a dragged worktree between two worktrees that
@@ -875,6 +968,13 @@ still render at the workspace root, never vanish from the tree.
 - **WHEN** the user deletes a folder that contains worktrees
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
+
+#### Scenario: A folder cannot be deleted while its creation is pending
+
+- **WHEN** the user attempts to delete a folder that still has an optimistic
+  negative id
+- **THEN** the folder remains visible until its persisted id is available and
+  the user can retry the deletion
 
 ### Requirement: Manual ordering is scoped to a sibling run
 
@@ -948,17 +1048,25 @@ applied atomically: it can never leave a partially-reordered state.
 ### Requirement: Persisted sidebar view state is tombstone-free and pruned
 
 The sidebar's persisted view state SHALL live in the single global `ui_state`
-scope `sidebar`, and boolean keys (`collapse:*`, `pin:*`) MUST be deleted —
-never tombstoned with a `"0"` value — when they return to their default
-state. Loading MUST sweep legacy tombstone rows and rewrite legacy sort-mode
-spellings (`activity`) to the canonical value. Removing a workspace,
-worktree, or folder MUST prune its `collapse:`/`pin:` keys by prefix so
-`ui_state` never accumulates orphans.
+scope `sidebar`. Collapse keys are boolean; pin keys store their ordinal in
+the pin order. Both MUST be deleted when they return to their default state,
+never tombstoned with a `"0"` value. Loading MUST sweep legacy tombstone rows,
+accept legacy `pin:* = "1"` values, and rewrite legacy sort-mode spellings
+(`activity`) to the canonical value. Removing a workspace, worktree, or folder
+MUST prune its `collapse:`/`pin:` keys by prefix so `ui_state` never
+accumulates orphans.
 
 #### Scenario: Unpinning deletes the key
 
 - **WHEN** the user unpins a row
 - **THEN** its `pin:` key is removed from `ui_state` rather than set to `"0"`
+
+#### Scenario: Pin order survives restart
+
+- **WHEN** the user pins rows in a chosen order and the sidebar state is loaded
+  after restart
+- **THEN** the pinned rows retain that order regardless of their key order in
+  `ui_state`
 
 #### Scenario: Removing a workspace prunes its view keys
 
@@ -986,6 +1094,26 @@ every surface that renders it.
 - **WHEN** a branch's merge-queue status renders in the sidebar detail chip
   and the panel's queue section
 - **THEN** both show the same glyph and hue for that status
+
+### Requirement: Detail branch fallback respects the configured list
+
+When the detail line is visible and the row title does not already show the
+branch, the sidebar SHALL show the branch as the default detail only when
+`sidebar_detail_fields` is empty. If the list names fields that are all
+disabled by their legacy gates, the sidebar SHALL render no detail line.
+
+#### Scenario: An empty detail list uses the branch fallback when visible
+
+- **WHEN** `sidebar_detail_fields = []`, detail visibility is enabled, and the
+  row title does not already show the branch
+- **THEN** a worktree shows its branch as the default detail line
+
+#### Scenario: Gated fields do not trigger the branch fallback
+
+- **WHEN** `sidebar_detail_fields` names only `branch_stat` or `pr` and its
+  corresponding `sidebar_detail_branch_stat` or `sidebar_detail_pr` gate is
+  disabled
+- **THEN** the worktree shows no detail line
 
 ### Requirement: The TERMINALS section visibility is configurable
 
@@ -1082,3 +1210,17 @@ in the slim rail, the header SHALL show no layout chip.
 
 - **WHEN** the sidebar is reduced to the slim rail
 - **THEN** the rail shows no layout chip and exposes no layout-chip hit target
+
+### Requirement: A terminal filter can reveal rows in collapsed host groups
+
+Terminal rows SHALL remain in the sidebar row model while their host group is
+collapsed, marked invisible until a filter matches them. A matching terminal
+filter SHALL reveal the terminal row together with its host group and the
+TERMINALS section.
+
+#### Scenario: Filter a terminal under a collapsed host
+
+- **WHEN** the user collapses a terminal host group and filters for one of its
+  terminals
+- **THEN** the matching terminal, its host group, and the TERMINALS section
+  become visible

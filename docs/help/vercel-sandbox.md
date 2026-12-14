@@ -93,8 +93,13 @@ stops a billing sandbox so compute drops to zero, then deletes the sandbox and
 its snapshots after a seven-day grace period. Cleanup happens on an eligible
 background pass while a thegn client is active; the reaper does not resume
 sandboxes. A recorded sandbox whose owner is proven gone can be deleted before
-the ceiling. Unknown provider age prevents deletion. Pull work back before
-deletion:
+the ceiling. Unknown provider age prevents deletion.
+
+If configured Vercel environments share credentials and lifetime settings but
+use different team or project scopes, the automatic reaper pauses and warns.
+The lifetime ceiling is unenforced until the scopes are made unambiguous.
+
+Pull work back before deletion:
 
 ```sh
 thegn env pull
@@ -318,6 +323,8 @@ work before `--apply`.
 When a terminal session ends, thegn writes a marker under
 `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`. The Environments panel row and `thegn doctor` (a count) show it. Press `p` on the row (or run
 `thegn env pull <worktree>`) to pull; a successful pull clears the marker.
+Confirmed sandbox deletion through `thegn env down`, `thegn wt rm`, or
+`thegn env reap --provider vercel --apply` also clears it.
 `p` is an explicit key, so it may resume the sandbox. There is no background
 resume and no timer.
 

@@ -37,6 +37,8 @@ pub struct SidebarDisplay {
     pub commit_badge: String,
     pub behind_badge: String,
     pub detail_fields: Vec<thegn_core::config::DetailEntry>,
+    /// Whether an empty resolved list should show the default branch detail.
+    pub detail_fields_branch_fallback: bool,
     pub detail_branch: bool,
     pub detail_branch_stat: bool,
     pub detail_pr: bool,
@@ -87,6 +89,7 @@ impl Default for SidebarDisplay {
                 .into_iter()
                 .map(thegn_core::config::DetailEntry::Builtin)
                 .collect(),
+            detail_fields_branch_fallback: false,
             detail_branch: true,
             detail_branch_stat: true,
             detail_pr: true,
@@ -128,6 +131,7 @@ impl SidebarDisplay {
             commit_badge: ui.sidebar_commit_badge.clone(),
             behind_badge: ui.sidebar_behind_badge.clone(),
             detail_fields: ui.detail_entries_resolved(),
+            detail_fields_branch_fallback: ui.detail_fields_use_branch_fallback(),
             detail_branch: ui.sidebar_detail_branch,
             detail_branch_stat: ui.sidebar_detail_branch_stat,
             detail_pr: ui.sidebar_detail_pr,
@@ -600,7 +604,9 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
             _ => None,
         };
         if let Some(y) = rule_y.filter(|y| *y < rect.y + rect.rows) {
-            let rule = crate::caps::active_glyphs().box_h.repeat(rect.cols);
+            let rule = crate::caps::active_glyphs()
+                .box_h
+                .repeat(frame.content_cols);
             draw_text(
                 surface,
                 rect.x,
@@ -608,7 +614,7 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
                 &rule,
                 col(S::Focus),
                 col(S::Panel),
-                rect.cols,
+                frame.content_cols,
             );
         }
     }
@@ -622,8 +628,8 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
 
 /// Where the row menu paints: anchored just under its target row's *rendered*
 /// placement (so scroll offset and two-line detail rows are respected), clamped
-/// so every entry fits inside the sidebar rect. Shared by paint and the mouse
-/// hit-test so clicks can never drift from pixels.
+/// so the visible menu rows fit inside the sidebar rect. Shared by paint and
+/// the mouse hit-test so clicks can never drift from pixels.
 pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rect {
     let below = frame
         .rows
@@ -632,7 +638,7 @@ pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rec
         .map(|p| p.y + p.height)
         // Anchor row scrolled off: fall back to the top of the list area.
         .unwrap_or(rect.y + 2);
-    let rows = menu.entries.len().min(rect.rows);
+    let (_, rows) = menu_window(menu.entries.len(), menu.cursor, rect.rows);
     let max_top = (rect.y + rect.rows).saturating_sub(rows).max(rect.y);
     Rect {
         x: rect.x,
@@ -640,6 +646,30 @@ pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rec
         cols: rect.cols,
         rows,
     }
+}
+
+/// The menu entries shown in a bounded viewport and the first entry's index.
+/// The selected entry stays in the viewport as the cursor moves past its end.
+pub(crate) fn menu_window(
+    entry_count: usize,
+    cursor: usize,
+    visible_rows: usize,
+) -> (usize, usize) {
+    let rows = entry_count.min(visible_rows);
+    if rows == 0 {
+        return (0, 0);
+    }
+    let cursor = cursor.min(entry_count - 1);
+    (cursor.saturating_add(1).saturating_sub(rows), rows)
+}
+
+/// Resolve a screen row in the menu viewport back to its full entry index.
+pub(crate) fn menu_entry_at(menu: &RowMenu, menu_rect: Rect, screen_y: usize) -> Option<usize> {
+    if screen_y < menu_rect.y || screen_y >= menu_rect.y + menu_rect.rows {
+        return None;
+    }
+    let (start, _) = menu_window(menu.entries.len(), menu.cursor, menu_rect.rows);
+    Some(start + screen_y - menu_rect.y)
 }
 
 /// The column (from the rail's left edge) of the rail-mode glyph on row 0:
@@ -1363,7 +1393,7 @@ fn draw_sidebar_hints(surface: &mut Surface, rect: Rect, tips: &[(String, String
     let tips = &tips[..tips.len().min(rect.rows.saturating_sub(1))];
     let chord_w = tips
         .iter()
-        .map(|(c, _)| c.chars().count())
+        .map(|(c, _)| unicode_width::UnicodeWidthStr::width(c.as_str()))
         .max()
         .unwrap_or(0);
     let max_y = rect.y + rect.rows;
@@ -2749,11 +2779,9 @@ fn draw_row_menu(
     // cover anyway so this isn't a hole waiting for a layout change.
     crate::caret::cover(mrect);
     let width = mrect.cols;
-    for (i, entry) in menu.entries.iter().enumerate() {
-        let y = mrect.y + i;
-        if y >= rect.y + rect.rows {
-            break;
-        }
+    let (start, rows) = menu_window(menu.entries.len(), menu.cursor, mrect.rows);
+    for (i, entry) in menu.entries.iter().enumerate().skip(start).take(rows) {
+        let y = mrect.y + i - start;
         let sel = i == menu.cursor;
         // Panel2/Raise so the menu reads as raised above the Panel-tinted zone.
         let bg = if sel { col(S::Raise) } else { col(S::Panel2) };
@@ -2790,7 +2818,7 @@ fn draw_row_menu(
         );
         // Right-aligned key chip: the menu doubles as key discovery.
         if let Some(key) = entry.key {
-            let kw = key.chars().count() + 1;
+            let kw = unicode_width::UnicodeWidthStr::width(key) + 1;
             if width > kw + 4 {
                 draw_text(surface, rect.x + width - kw, y, key, col(S::Faint), bg, kw);
             }
@@ -2915,6 +2943,113 @@ mod tests {
         // A trailing separator with nothing beyond it ⇒ stay put.
         let trailing = vec![entry("a"), RowMenuEntry::separator()];
         assert_eq!(menu_step(&trailing, 0, 1), 0);
+    }
+
+    #[test]
+    fn sidebar_drag_rule_preserves_the_scrollbar_gutter() {
+        use crate::sidebar::{RowKind, SidebarRow};
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 12,
+            rows: 6,
+        };
+        let model = FrameModel {
+            sidebar_rows: (0..8)
+                .map(|index| {
+                    SidebarRow::base(RowKind::Worktree, 0, format!("item-{index}"), "example")
+                })
+                .collect(),
+            sidebar_drag: Some(crate::sidebar_view::SidebarDragViz {
+                source: Some(1),
+                spot: DragSpotViz::InsertBefore(0),
+            }),
+            ..FrameModel::default()
+        };
+        let frame = build_sidebar(&model, rect, 0);
+        let scrollbar = frame.scrollbar.expect("overflow reserves a scrollbar");
+        assert_eq!(frame.content_cols, rect.cols - 1);
+        let rule_y = frame
+            .rows
+            .iter()
+            .find(|placement| placement.visible_index == 0)
+            .expect("first row is visible")
+            .y;
+        assert!(rule_y >= scrollbar.y && rule_y < scrollbar.y + scrollbar.rows);
+
+        let mut surface = Surface::new(rect.cols, rect.rows);
+        draw_sidebar(&mut surface, rect, &model);
+
+        assert_eq!(
+            surface.screen_cells()[rule_y][scrollbar.x].str(),
+            crate::caps::active_glyphs().half_block_r,
+            "the insertion rule must leave the scrollbar cell visible"
+        );
+    }
+
+    #[test]
+    fn sidebar_hint_labels_align_after_wide_chords() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 16,
+            rows: 3,
+        };
+        let tips = vec![
+            ("界".to_string(), "wide label".to_string()),
+            ("x".to_string(), "narrow label".to_string()),
+        ];
+        let mut surface = Surface::new(rect.cols, rect.rows);
+
+        draw_sidebar_hints(&mut surface, rect, &tips);
+
+        assert_eq!(surface.screen_cells()[1][4].str(), "w");
+        assert_eq!(surface.screen_cells()[2][4].str(), "n");
+    }
+
+    #[test]
+    fn row_menu_key_chip_right_aligns_by_display_width() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 10,
+            rows: 6,
+        };
+        let model = FrameModel::default();
+        let frame = build_sidebar(&model, rect, 0);
+        let menu = RowMenu {
+            entries: vec![RowMenuEntry::new("wide-key", "Wide key", Some("界"))],
+            ..RowMenu::default()
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+
+        draw_row_menu(&mut surface, rect, &frame, &menu, col(S::Text));
+
+        let menu_y = menu_rect(rect, &frame, &menu).y;
+        assert_eq!(surface.screen_cells()[menu_y][7].str(), "界");
+    }
+
+    #[test]
+    fn menu_window_keeps_the_cursor_visible_and_hit_tests_full_indices() {
+        let menu = RowMenu {
+            entries: (0..5).map(|index| entry(&index.to_string())).collect(),
+            cursor: 4,
+            ..RowMenu::default()
+        };
+        let (start, rows) = menu_window(menu.entries.len(), menu.cursor, 3);
+        assert_eq!((start, rows), (2, 3));
+        assert_eq!(start + rows - 1, menu.cursor);
+
+        let rect = Rect {
+            x: 0,
+            y: 7,
+            cols: 10,
+            rows,
+        };
+        assert_eq!(menu_entry_at(&menu, rect, 7), Some(2));
+        assert_eq!(menu_entry_at(&menu, rect, 9), Some(4));
+        assert_eq!(menu_entry_at(&menu, rect, 10), None);
     }
 
     #[test]

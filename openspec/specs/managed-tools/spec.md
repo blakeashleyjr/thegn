@@ -13,14 +13,25 @@ credential-minimal environment. The contained profile SHALL isolate its
 network namespace and SHALL NOT inherit proxy settings or user package-manager
 configuration. Until a registry broker can restrict authentication and
 destinations, contained installs may use only already-available local cache
-data. When containment is unavailable, installation SHALL fail before
-installer code runs unless the user explicitly selects the interactive unsafe
-host-install option.
+data. Today each install gets a fresh synthetic home with empty Cargo and npm
+caches, and thegn does not seed those caches from the host. Therefore a
+registry-backed contained install cannot fetch or reuse registry packages and
+fails until a broker or cache-seeding mechanism exists. When containment is
+unavailable, installation SHALL fail before installer code runs unless the
+user explicitly selects the interactive unsafe host-install option.
 
 #### Scenario: Contained installer has no ambient network
 
 - **WHEN** a managed npm or Cargo installer runs under bubblewrap
 - **THEN** it cannot use the host network or inherited proxy configuration
+
+#### Scenario: Fresh contained installer cache has no registry packages
+
+- **WHEN** a registry-backed npm or Cargo managed tool is installed in the
+  current implementation
+- **THEN** its fresh synthetic home has no seeded package cache, so the
+  contained offline install fails unless a future broker or cache-seeding
+  mechanism supplies the package
 
 #### Scenario: Containment failure prevents execution by default
 

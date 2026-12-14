@@ -43,3 +43,9 @@ set and re-run to attach.
 - **WHEN** `thegn wt new x --program shop --json` is run
 - **THEN** one JSON object reports each member repo's outcome, and the exit
   code is non-zero if any member failed
+
+#### Scenario: Unknown repository filters are reported once
+
+- **WHEN** `thegn wt new x --program shop --repos typo,api,typo --json` is run
+- **THEN** the `unknown_repos` array reports `typo` once in first-seen order, and
+  CLI warnings report each unknown repository name once in that same order

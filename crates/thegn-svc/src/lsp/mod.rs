@@ -418,15 +418,36 @@ impl std::error::Error for LspError {}
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
-    waiters: Vec<Box<dyn FnOnce() + Send>>,
+    next_waiter_id: u64,
+    waiters: HashMap<u64, Box<dyn FnOnce() + Send>>,
 }
 
 /// Cloneable caller-owned cancellation signal for one blocking LSP operation.
 ///
-/// A token is per operation, not long-lived: registered callbacks remain owned
-/// by the token until it is cancelled or dropped.
+/// Registered callbacks are owned by the token until cancellation or until
+/// their registration handle is dropped.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<Mutex<CancelState>>);
+
+/// A cancellation callback registration, removed from its token on drop.
+#[must_use = "dropping the registration unregisters its cancellation callback"]
+pub struct CancelRegistration {
+    state: Weak<Mutex<CancelState>>,
+    id: u64,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            let removed = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .waiters
+                .remove(&self.id);
+            drop(removed);
+        }
+    }
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -445,7 +466,7 @@ impl CancelToken {
             state.cancelled = true;
             std::mem::take(&mut state.waiters)
         };
-        for waiter in waiters {
+        for waiter in waiters.into_values() {
             waiter();
         }
     }
@@ -457,8 +478,21 @@ impl CancelToken {
             .cancelled
     }
 
-    /// Register an immediate callback; callbacks run exactly once on cancel.
-    pub fn on_cancel(&self, waiter: impl FnOnce() + Send + 'static) -> Result<(), LspError> {
+    /// Number of callbacks still registered on this token.
+    #[doc(hidden)]
+    pub fn registered_callback_count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiters
+            .len()
+    }
+
+    /// Register a callback that runs once on cancellation, unless its handle is dropped first.
+    pub fn on_cancel(
+        &self,
+        waiter: impl FnOnce() + Send + 'static,
+    ) -> Result<CancelRegistration, LspError> {
         let mut state = self
             .0
             .lock()
@@ -466,8 +500,13 @@ impl CancelToken {
         if state.cancelled {
             return Err(LspError::Cancelled);
         }
-        state.waiters.push(Box::new(waiter));
-        Ok(())
+        let id = state.next_waiter_id;
+        state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+        state.waiters.insert(id, Box::new(waiter));
+        Ok(CancelRegistration {
+            state: Arc::downgrade(&self.0),
+            id,
+        })
     }
 }
 
@@ -2741,7 +2780,7 @@ impl LspClient {
             pending.insert(id, tx);
         }
 
-        if let Some(cancel) = cancel {
+        let _cancel_registration = if let Some(cancel) = cancel {
             let cancel_tx = self
                 .pending
                 .lock()
@@ -2749,18 +2788,23 @@ impl LspClient {
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| LspError::Protocol("pending request disappeared".into()))?;
-            if let Err(error) = cancel.on_cancel(move || {
+            match cancel.on_cancel(move || {
                 if let Err(send_error) = cancel_tx.send(Err(LspError::Cancelled)) {
                     tracing::debug!(target: "thegn::lsp", %send_error, "cancelled LSP waiter was already gone");
                 }
             }) {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id);
-                return Err(error);
+                Ok(registration) => Some(registration),
+                Err(error) => {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id);
+                    return Err(error);
+                }
             }
-        }
+        } else {
+            None
+        };
 
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let body = match serialize_bounded(&body, limits::MAX_OUTBOUND_BODY_BYTES) {
@@ -3280,6 +3324,27 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_cancel_registration_removes_callback() {
+        let cancel = CancelToken::new();
+        let called = Arc::new(AtomicBool::new(false));
+        let callback_called = called.clone();
+        let registration = cancel
+            .on_cancel(move || callback_called.store(true, Ordering::SeqCst))
+            .unwrap();
+        drop(registration);
+        cancel.cancel();
+        assert!(!called.load(Ordering::SeqCst));
+
+        let active = CancelToken::new();
+        let callback_called = called.clone();
+        let _registration = active
+            .on_cancel(move || callback_called.store(true, Ordering::SeqCst))
+            .unwrap();
+        active.cancel();
+        assert!(called.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn resolves_bare_commands_only_from_absolute_path_entries() {

@@ -5,6 +5,23 @@ use crate::panel::hints::panel_help_pairs;
 use crate::sidebar_view::{build_sidebar, draw_sidebar, hit_rows, row_at, scroll_to_reveal};
 
 #[test]
+fn zone_catalog_keeps_the_picker_remainder_accurate_past_sixty_four_zones() {
+    use thegn_core::store::ZoneStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = thegn_core::db::Db::open_at_allowing_older_build(&temp.path().join("state.db"))
+        .unwrap();
+    for index in 0..100 {
+        db.create_zone(&format!("zone-{index:03}"), index).unwrap();
+    }
+
+    let catalog = ZoneCatalog::read(&db);
+    assert_eq!(catalog.names.len(), 100);
+    let menu = crate::zone_ui::pick_menu(&catalog, None);
+    assert_eq!(menu.items().last().unwrap().label, "+80 more: thegn zone assign");
+}
+
+#[test]
 fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     let content = crate::panel::PanelUi::default();
     assert!(!panel_reference_blocks_allowed(&content));

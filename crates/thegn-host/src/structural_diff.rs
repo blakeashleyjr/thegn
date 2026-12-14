@@ -28,24 +28,31 @@ const MAX_STRUCTURAL_STDERR_TAIL: usize = 16 * 1024;
 const READER_GRACE: Duration = Duration::from_millis(500);
 
 /// Resolve difft through an override → PATH → an already-installed managed
-/// copy, returning a *usable* binary path — `None` when nothing resolves (or
-/// the managed copy is not yet installed), so the caller degrades to the
-/// internal viewer. Managed downloads are disabled until reviewed SHA-256 pins
-/// ship.
+/// copy, returning a *usable* Git external-diff command — `None` when nothing
+/// resolves (or the managed copy is not yet installed), so the caller degrades
+/// to the internal viewer. Managed downloads are disabled until reviewed
+/// SHA-256 pins ship.
 pub fn resolve_difft(cfg: &Config) -> Option<String> {
     let tool = thegn_core::difft::difft_tool();
     let over = cfg.managed_tools.get(&tool.name);
     match tool.resolve(over, thegn_core::util::which_path) {
-        Resolution::Override { path, .. } | Resolution::OnPath { path } => Some(path),
+        Resolution::Override { path, args } => Some(std::iter::once(path)
+            .chain(args)
+            .map(|arg| thegn_core::util::sh_quote(&arg))
+            .collect::<Vec<_>>()
+            .join(" ")),
+        Resolution::OnPath { path } => Some(thegn_core::util::sh_quote(&path)),
         // Managed tier only counts when the pinned binary is actually present.
-        Resolution::Managed { path, current } => current.then_some(path),
+        Resolution::Managed { path, current } => {
+            current.then(|| thegn_core::util::sh_quote(&path))
+        }
     }
 }
 
-/// The difft path a read-only diff surface should use under `mode`, or `None` to
-/// render internally. `Off` never uses difft; `Auto`/`Difft` both require the
-/// tool to resolve (the difference — whether to show a "falling back" notice on
-/// a miss — is the caller's, keyed on the mode).
+/// The Git external-diff command a read-only diff surface should use under
+/// `mode`, or `None` to render internally. `Off` never uses difft; `Auto`/`Difft`
+/// both require the tool to resolve (the difference — whether to show a
+/// "falling back" notice on a miss — is the caller's, keyed on the mode).
 pub fn choose(cfg: &Config, mode: StructuralDiff) -> Option<String> {
     match mode {
         StructuralDiff::Off => None,
@@ -217,6 +224,23 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use thegn_proc::{Capture, Containment};
+
+    #[test]
+    fn difft_override_args_are_appended_and_shell_quoted() {
+        let mut cfg = Config::default();
+        cfg.managed_tools.insert(
+            "difft".into(),
+            thegn_core::managed_tool::ToolOverride {
+                path: "/opt/tools/difft binary".into(),
+                args: vec!["--ignore-comments".into(), "value with spaces".into()],
+            },
+        );
+
+        assert_eq!(
+            resolve_difft(&cfg).as_deref(),
+            Some("'/opt/tools/difft binary' --ignore-comments 'value with spaces'")
+        );
+    }
 
     fn shell_available() -> bool {
         crate::platform::gate_test_shell("true").is_some()

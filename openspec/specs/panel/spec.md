@@ -75,6 +75,29 @@ repositories.
 - **WHEN** a Git read fails for a cwd with Git metadata
 - **THEN** the affected panel data remains marked unavailable
 
+### Requirement: Worktree branch observations distinguish unborn HEADs
+
+Local Git-backed branch reads SHALL report no branch for an unborn HEAD, matching
+the CLI backend. Cheap hydration observations SHALL preserve that absence rather
+than presenting the symbolic unborn target as a checked-out branch. Branch-list
+cache writes SHALL be rejected when a ref invalidation occurred after the fetch
+began, and bounded HEAD-read caches SHALL retain live entries when they reach
+capacity. When a fixed-order scan exceeds cache capacity, new misses SHALL NOT
+evict live observations that the scan has not reached yet, so a repeated scan
+reuses entries within their TTL.
+
+#### Scenario: Hydrate a repository before its first commit
+
+- **WHEN** a registered worktree has an unborn HEAD
+- **THEN** its branch observation is unavailable or unborn, never the symbolic
+  target as a verified branch
+
+#### Scenario: A ref moves during a branch-list fetch
+
+- **WHEN** ref invalidation occurs after a branch-list fetch starts and before
+  it completes
+- **THEN** the stale fetch result does not repopulate the shared branch cache
+
 ### Requirement: Key references do not displace panel content
 
 The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel
@@ -349,3 +372,25 @@ width and persisting nothing; Esc never half-applies.
 - **WHEN** the user presses `Esc` after dragging the separator to a new width
 - **THEN** the panel returns to the width it had at the press and nothing is
   persisted
+
+### Requirement: Filtered Changes hits follow the emitting renderer
+
+With a live Files filter, the accordion SHALL emit source indices for file hits,
+and the Git frame SHALL emit filtered display indices. Click dispatch SHALL
+resolve the source row and display cursor from the active renderer before
+changing layout. The semantic footer SHALL use the total Changes row count as
+its hit index, and entity hits SHALL continue sequentially after the footer.
+Submodule checks and file actions SHALL use source identity; cursor tint and
+scrolling SHALL use display identity.
+
+#### Scenario: Click a filtered Git frame row after an earlier source row
+
+- **WHEN** the Git frame shows filtered source rows `[1, 2]` and the user clicks
+  display row `1`
+- **THEN** activation targets source row `2` and stores cursor display row `1`
+
+#### Scenario: Click the semantic footer in a filtered merge
+
+- **WHEN** a filtered Changes view includes local and incoming rows and the user
+  clicks the semantic footer
+- **THEN** the footer hit remains distinct from every file and entity hit

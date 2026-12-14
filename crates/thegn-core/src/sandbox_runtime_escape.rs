@@ -46,18 +46,6 @@ pub(crate) fn canonical_or_normalized(path: &Path) -> PathBuf {
 }
 
 fn canonical_or_normalized_inner(path: &Path, depth: usize) -> PathBuf {
-    if depth < 40
-        && let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-        && let Ok(target) = std::fs::read_link(path)
-    {
-        let target = if target.is_absolute() {
-            target
-        } else {
-            path.parent().unwrap_or_else(|| Path::new("/")).join(target)
-        };
-        return canonical_or_normalized_inner(&target, depth + 1);
-    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -65,6 +53,26 @@ fn canonical_or_normalized_inner(path: &Path, depth: usize) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
+    // Preserve the kernel's resolution order for paths that already exist:
+    // `link/..` means the parent of the symlink target, not the lexical parent.
+    if let Ok(path) = std::fs::canonicalize(&absolute) {
+        return path;
+    }
+    // Missing leaves need a lexical walk, but normalize only after giving the
+    // filesystem a chance to resolve symlinks in the original spelling.
+    let absolute = lexical_normalize(&absolute);
+    if depth < 40
+        && let Ok(metadata) = std::fs::symlink_metadata(&absolute)
+        && metadata.file_type().is_symlink()
+        && let Ok(target) = std::fs::read_link(&absolute)
+    {
+        let target = if target.is_absolute() {
+            target
+        } else {
+            absolute.parent().unwrap_or_else(|| Path::new("/")).join(target)
+        };
+        return canonical_or_normalized_inner(&target, depth + 1);
+    }
     if let Ok(path) = std::fs::canonicalize(&absolute) {
         return path;
     }
@@ -288,13 +296,28 @@ pub fn exposure_warnings(
     runtime_dir: Option<&Path>,
     home: &Path,
 ) -> Vec<String> {
+    let parsed: Vec<_> = mounts
+        .iter()
+        .filter_map(|(label, spec)| {
+            crate::sandbox_mounts::parse_mount_checked(spec)
+                .ok()
+                .map(|mount| {
+                    let host = PathBuf::from(&mount.host);
+                    (label.as_str(), spec.as_str(), mount, host)
+                })
+        })
+        .collect();
+    exposure_warnings_for_parsed(&parsed, runtime_dir, home)
+}
+
+pub(crate) fn exposure_warnings_for_parsed(
+    mounts: &[(&str, &str, crate::sandbox::Mount, PathBuf)],
+    runtime_dir: Option<&Path>,
+    home: &Path,
+) -> Vec<String> {
     let profiles = home.join(".claude-profiles");
     let mut warnings = Vec::new();
-    for (label, spec) in mounts {
-        let Ok(mount) = crate::sandbox_mounts::parse_mount_checked(spec) else {
-            continue;
-        };
-        let host = Path::new(&mount.host);
+    for (label, spec, mount, host) in mounts {
         let exposes_runtime = match runtime_dir {
             Some(runtime_dir) => runtime_dir.starts_with(host),
             None => covers_a_uid_runtime_dir(host),
@@ -332,7 +355,8 @@ fn covers_a_uid_runtime_dir(host: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ESCAPE_ENTRIES, EscapeKind, EscapeMask, exposure_warnings, host_escape_paths,
+        ESCAPE_ENTRIES, EscapeKind, EscapeMask, exposure_warnings,
+        host_escape_paths,
         host_runtime_escape_masks, kind_from_metadata, mounts_expose, oci_mask_args,
         plan_escape_masks, runtime_escape_masks,
     };
@@ -358,6 +382,28 @@ mod tests {
 
     fn rt() -> PathBuf {
         PathBuf::from("/run/user/1000")
+    }
+
+    #[test]
+    fn canonical_path_preserves_existing_symlink_parent_resolution() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let real = fixture.real_path().join("parent");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("thing"), "existing").unwrap();
+        std::fs::write(fixture.real_path().join("thing"), "missing-component").unwrap();
+        let link = fixture.real_path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real.join("sub"), &link).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(&link).unwrap();
+
+        let actual = super::canonical_or_normalized(&link.join("../thing"));
+        assert_eq!(actual, std::fs::canonicalize(real.join("thing")).unwrap());
+        let missing = super::canonical_or_normalized(&fixture.path().join("missing/../thing"));
+        assert_eq!(
+            missing,
+            std::fs::canonicalize(fixture.real_path().join("thing")).unwrap()
+        );
     }
 
     fn all_present(path: &Path) -> Option<EscapeKind> {

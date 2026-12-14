@@ -1092,7 +1092,7 @@ impl SidebarState {
 
     /// Marked rows resolved to worktree-group indices (close acts per group).
     /// Marks that aren't worktree rows (e.g. workspace headers) carry no group
-    /// target and are dropped here; [`Self::marked_nonworktree_count`] reports
+    /// target and are dropped here; `marked_skipped_counts` reports
     /// them so the caller can hint the user.
     ///
     /// Deliberately NOT filtered on `r.visible`: marks are identity-keyed and
@@ -1115,25 +1115,75 @@ impl SidebarState {
         targets
     }
 
-    /// How many marked rows are *not* worktree groups (workspace headers), which
-    /// bulk close/delete can't act on. Used to surface a "N workspaces skipped"
-    /// hint rather than silently ignoring them.
-    fn marked_nonworktree_count(&self, model: &FrameModel) -> usize {
-        model
+    /// Count marked workspace headers and dormant worktrees separately. Bulk
+    /// close/delete cannot act on either, but they need different guidance.
+    fn marked_skipped_counts(&self, model: &FrameModel) -> (usize, usize) {
+        let mut projects = 0;
+        let mut dormant_worktrees = 0;
+        for row in model
             .sidebar_rows
             .iter()
-            .filter(|r| self.marked.contains(&r.pin_key))
-            .filter(|r| !matches!(r.tab_target, Some(crate::sidebar::RowTarget::Tab(_, _))))
-            .count()
+            .filter(|row| self.marked.contains(&row.pin_key))
+        {
+            if row.kind == crate::sidebar::RowKind::Workspace {
+                projects += 1;
+            } else if row.kind.is_worktree()
+                && matches!(
+                    row.tab_target,
+                    Some(crate::sidebar::RowTarget::Workspace { .. })
+                )
+            {
+                dormant_worktrees += 1;
+            }
+        }
+        (projects, dormant_worktrees)
     }
 
-    /// Warn when a bulk close/delete silently skips marked workspace headers,
-    /// which those actions can't operate on (worktrees only).
+    /// Warn when a bulk close/delete silently skips marked workspace headers or
+    /// dormant worktrees, which those actions can't operate on (live worktrees only).
     fn hint_skipped_workspace_marks(&self, model: &mut FrameModel) {
-        let skipped = self.marked_nonworktree_count(model);
-        if skipped > 0 {
-            model.status =
-                format!("{skipped} project(s) skipped — select worktrees to close/delete");
+        let (projects, dormant_worktrees) = self.marked_skipped_counts(model);
+        match (projects, dormant_worktrees) {
+            (0, 0) => {}
+            (projects, 0) => {
+                let noun = if projects == 1 { "project" } else { "projects" };
+                model.status = format!(
+                    "{projects} {noun} skipped — select worktrees to close/delete"
+                );
+            }
+            (0, dormant_worktrees) => {
+                let noun = if dormant_worktrees == 1 {
+                    "dormant worktree"
+                } else {
+                    "dormant worktrees"
+                };
+                let open_hint = if dormant_worktrees == 1 {
+                    "open its project first"
+                } else {
+                    "open their projects first"
+                };
+                model.status = format!(
+                    "{dormant_worktrees} {noun} skipped — {open_hint}"
+                );
+            }
+            (projects, dormant_worktrees) => {
+                let project_noun = if projects == 1 { "project" } else { "projects" };
+                let worktree_noun = if dormant_worktrees == 1 {
+                    "dormant worktree"
+                } else {
+                    "dormant worktrees"
+                };
+                model.status = format!(
+                    concat!(
+                        "{projects} {project_noun} and {dormant_worktrees} {worktree_noun} ",
+                        "skipped — open projects first; select live worktrees to close/delete"
+                    ),
+                    projects = projects,
+                    project_noun = project_noun,
+                    dormant_worktrees = dormant_worktrees,
+                    worktree_noun = worktree_noun,
+                );
+            }
         }
     }
 
@@ -1333,6 +1383,7 @@ impl SidebarState {
         model: &mut FrameModel,
         session: &crate::session::Session,
     ) -> SidebarOutcome {
+        let mut newly_added = Vec::new();
         for key in keys {
             if key.is_empty() {
                 continue;
@@ -1342,10 +1393,13 @@ impl SidebarState {
                 // Unpinned is the default state: delete the key, don't tombstone.
                 self.unpersist(&format!("pin:{key}"));
             } else {
-                self.view.pins.push(key.clone());
-                self.persist(&format!("pin:{key}"), "1");
+                newly_added.push(key.clone());
+                self.view.pins.push(key);
             }
         }
+        // Reindex the surviving pins atomically, and never recreate pins that
+        // workspace removal already pruned from persistence.
+        self.persist_pin_order(&newly_added);
         self.rebuild(model, session);
         SidebarOutcome::Redraw
     }
@@ -1682,6 +1736,81 @@ pub(crate) fn resolve_repo_root(
 mod tests {
     use super::*;
     use thegn_core::attention::MqStatus;
+
+    fn worktree_row(
+        kind: crate::sidebar::RowKind,
+        pin_key: &str,
+        target: crate::sidebar::RowTarget,
+    ) -> crate::sidebar::SidebarRow {
+        let mut row = crate::sidebar::SidebarRow::base(kind, 1, pin_key, "app");
+        row.pin_key = pin_key.into();
+        row.tab_target = Some(target);
+        row
+    }
+
+    #[test]
+    fn marked_dormant_worktree_hint_names_worktree_and_open_project_action() {
+        let dormant = worktree_row(
+            crate::sidebar::RowKind::Worktree,
+            "app/dormant",
+            crate::sidebar::RowTarget::Workspace {
+                repo_path: "/repo/app".into(),
+                group: Some("app/dormant".into()),
+            },
+        );
+        let live = worktree_row(
+            crate::sidebar::RowKind::Worktree,
+            "app/live",
+            crate::sidebar::RowTarget::Tab(0, 0),
+        );
+        let mut model = FrameModel {
+            sidebar_rows: vec![dormant, live],
+            ..FrameModel::default()
+        };
+        let mut state = SidebarState::default();
+        state.marked.extend(["app/dormant".into(), "app/live".into()]);
+
+        assert_eq!(state.action_targets(&model), vec![0]);
+        state.hint_skipped_workspace_marks(&mut model);
+        assert_eq!(
+            model.status,
+            "1 dormant worktree skipped — open its project first"
+        );
+    }
+
+    #[test]
+    fn marked_workspace_and_dormant_worktree_are_counted_separately() {
+        let mut workspace = crate::sidebar::SidebarRow::base(
+            crate::sidebar::RowKind::Workspace,
+            0,
+            "app",
+            "app",
+        );
+        workspace.pin_key = "app".into();
+        let dormant = worktree_row(
+            crate::sidebar::RowKind::Worktree,
+            "app/dormant",
+            crate::sidebar::RowTarget::Workspace {
+                repo_path: "/repo/app".into(),
+                group: Some("app/dormant".into()),
+            },
+        );
+        let mut model = FrameModel {
+            sidebar_rows: vec![workspace, dormant],
+            ..FrameModel::default()
+        };
+        let mut state = SidebarState::default();
+        state.marked.extend(["app".into(), "app/dormant".into()]);
+
+        state.hint_skipped_workspace_marks(&mut model);
+        assert_eq!(
+            model.status,
+            concat!(
+                "1 project and 1 dormant worktree skipped — open projects first; ",
+                "select live worktrees to close/delete"
+            )
+        );
+    }
 
     #[test]
     fn model_repo_root_git_workspace() {

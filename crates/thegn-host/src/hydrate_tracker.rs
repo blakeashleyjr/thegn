@@ -957,7 +957,7 @@ pub(crate) fn send_tracker_toast(
     }
 }
 
-fn prepare_tracker_toast_message(message: &str) -> String {
+pub(crate) fn prepare_tracker_toast_message(message: &str) -> String {
     truncate_report_text(&sanitize_and_redact(message), MAX_REPORT_MESSAGE_CHARS)
 }
 

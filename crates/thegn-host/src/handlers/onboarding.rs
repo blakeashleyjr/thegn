@@ -1,10 +1,12 @@
 //! Onboarding-wizard glue extracted from `run.rs` (pinned by the file-size
 //! ratchet): startup arming (first-run detection + the legacy keymap picker),
 //! outcome application (config writes, probe spawns, login/agent panes), and
-//! probe delivery. The wizard state machine itself is [`crate::onboarding`]
-//! and stays pure; everything with I/O lives here. Probes run on
-//! `spawn_blocking` and come back on the refresh channel
-//! (`RefreshKind::Onboarding`) + a waker pulse — never on the loop.
+//! probe delivery. The wizard state machine itself is `crate::onboarding`
+//! and stays pure; everything with I/O lives here. Probes and config/keychain
+//! writes run on `spawn_blocking` and report through the refresh channel plus a
+//! waker pulse — never on the event loop.
+
+use std::sync::OnceLock;
 
 use termwiz::input::{KeyCode, Modifiers};
 use termwiz::terminal::TerminalWaker;
@@ -31,6 +33,65 @@ pub(crate) struct Applied {
     pub spawned: bool,
     /// The tour closed itself to hand off to the in-app Lead setup.
     pub open_lead_setup: bool,
+}
+
+type WriteJob = Box<dyn FnOnce() + Send + 'static>;
+static WIZARD_WRITE_QUEUE: OnceLock<UnboundedSender<WriteJob>> = OnceLock::new();
+
+fn enqueue_write_job(job: WriteJob) {
+    let tx = WIZARD_WRITE_QUEUE.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WriteJob>();
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                if let Err(error) = tokio::task::spawn_blocking(job).await {
+                    tracing::error!(
+                        target: "thegn::onboarding",
+                        %error,
+                        "wizard write batch panicked"
+                    );
+                }
+            }
+        });
+        tx
+    });
+    if tx.send(job).is_err() {
+        tracing::error!(target: "thegn::onboarding", "wizard write worker stopped");
+    }
+}
+
+fn wire_completion(kinds: &[String]) -> (String, thegn_core::notification::Priority) {
+    match crate::cmd::mcp_proxy_cmd::wire_kinds(kinds) {
+        Err(error) => (
+            format!("agent wiring failed: {error}"),
+            thegn_core::notification::Priority::Alert,
+        ),
+        Ok(lines) => wire_lines_completion(&lines),
+    }
+}
+
+fn wire_lines_completion(lines: &[String]) -> (String, thegn_core::notification::Priority) {
+    let failures: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains(": skipped —"))
+        .collect();
+    if failures.is_empty() {
+        (
+            format!("agents wired for thegn ({} writes)", lines.len()),
+            thegn_core::notification::Priority::Notice,
+        )
+    } else {
+        (
+            format!(
+                "agent wiring partial: {}",
+                failures
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            thegn_core::notification::Priority::Alert,
+        )
+    }
 }
 
 /// The loop's onboarding state, one local: the wizard slot, the pane it is
@@ -186,20 +247,34 @@ fn wire_offer_menu(kinds: &[String]) -> Option<crate::menu::MenuOverlay> {
     ))
 }
 
-/// Run a confirmed wiring offer; `None` when `tag` is not the offer's.
-pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<String> {
+/// Extract the kinds from a confirmed wiring offer; `None` for other tags.
+pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<Vec<String>> {
     if tag != WIRE_OFFER_TAG {
         return None;
     }
-    let kinds: Vec<String> = arg
-        .split(',')
-        .filter(|k| !k.is_empty())
-        .map(String::from)
-        .collect();
-    Some(match crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds) {
-        Ok(lines) => format!("agents wired for thegn ({} writes)", lines.len()),
-        Err(e) => format!("agent wiring failed: {e}"),
-    })
+    Some(
+        arg
+            .split(',')
+            .filter(|k| !k.is_empty())
+            .map(String::from)
+            .collect(),
+    )
+}
+
+pub(crate) fn spawn_wire_offer(
+    kinds: Vec<String>,
+    refresh_tx: UnboundedSender<RefreshKind>,
+    waker: TerminalWaker,
+) {
+    enqueue_write_job(Box::new(move || {
+        let (message, priority) = wire_completion(&kinds);
+        if refresh_tx
+            .send(RefreshKind::Toast { message, priority })
+            .is_ok()
+        {
+            let _ = waker.wake(); // best-effort: waker pulse: a closed loop is harmless
+        }
+    }));
 }
 
 /// Read startup markers from the already-open handle. A missing DB or a failed
@@ -216,10 +291,10 @@ fn startup_db_state(db: Option<&thegn_core::db::Db>) -> (bool, Option<String>) {
     (first_run, remembered_preset)
 }
 
-/// Feed one key to the wizard and apply its [`Outcome`] on the event loop:
+/// Feed one key to the wizard and apply its `Outcome` on the event loop:
 /// run the effects (config writes, probe spawn, login/agent pane), dismiss +
-/// persist the first-run marker on close. Config writes are the same small
-/// in-place `toml_edit` files the env wizard writes on the loop.
+/// persist the first-run marker on close. Config writes use the same small
+/// in-place `toml_edit` files as the env wizard, on a blocking worker.
 #[allow(clippy::too_many_arguments)] // one call site; a ctx struct would cost more run.rs lines
 pub(crate) fn handle_key_event(
     key: &KeyCode,
@@ -426,7 +501,7 @@ fn save_tour_writes(
     }
     let tx = refresh_tx.clone();
     let waker = waker.clone();
-    tokio::task::spawn_blocking(move || {
+    enqueue_write_job(Box::new(move || {
         // off-loop: each config_write call locks, reads and rewrites the file
         let path = Config::path();
         let n = file_ops.len();
@@ -442,7 +517,12 @@ fn save_tour_writes(
                     keep,
                 } => thegn_core::config_write::promote_agent(&path, &name, &command, &keep),
                 WriteOp::WireAgents { kinds } => {
-                    crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds).map(|_| ())
+                    let (message, priority) = wire_completion(&kinds);
+                    if priority == thegn_core::notification::Priority::Alert {
+                        Err(anyhow::anyhow!(message))
+                    } else {
+                        Ok(())
+                    }
                 }
                 other => Err(anyhow::anyhow!("the welcome tour cannot write {other:?}")),
             };
@@ -468,7 +548,7 @@ fn save_tour_writes(
         if tx.send(RefreshKind::Toast { message, priority }).is_ok() {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
-    });
+    }));
 }
 
 /// Resolve a token to the value written into config: an empty token stays
@@ -503,7 +583,7 @@ fn done_marker(completed: bool) -> &'static str {
 }
 
 /// Write that marker into an open handle: the exact shape the DB task closes
-/// over, so a test can round-trip it against [`startup_db_state`].
+/// over, so a test can round-trip it against `startup_db_state`.
 fn mark_done(db: &thegn_core::db::Db, completed: bool) -> anyhow::Result<()> {
     db.set_ui_state("", crate::onboarding::UI_STATE_KEY, done_marker(completed))?;
     // The tour and wizard own the keymap step but write a preset only when it
@@ -531,79 +611,12 @@ fn run_effects(
     waker: &TerminalWaker,
     applied: &mut Applied,
 ) {
-    let path = Config::path();
-    let mut wrote = 0usize;
-    let mut errs: Vec<String> = Vec::new();
-    for op in effects.writes {
-        let r = match op {
-            WriteOp::Set { key, value } => thegn_core::config_write::set_key(&path, &key, &value),
-            WriteOp::SetArray { key, items } => {
-                thegn_core::config_write::set_string_array(&path, &key, &items)
-            }
-            WriteOp::Host { name, ssh } => {
-                thegn_core::config_write::upsert_host(&path, &name, &ssh)
-            }
-            WriteOp::KeymapPreset(preset) => {
-                model.status = super::apply_keymap_preset(&preset, cfg);
-                applied.keymap_changed = true;
-                Ok(())
-            }
-            WriteOp::UpsertIssueAccount {
-                name,
-                provider,
-                token,
-                token_is_ref,
-                team_id,
-                workspace_slug,
-                base_url,
-                email,
-                project_key,
-            } => resolve_token(&format!("issues-{name}"), &token, token_is_ref).and_then(|tref| {
-                thegn_core::config_write::upsert_issue_account(
-                    &path,
-                    &name,
-                    &provider,
-                    &tref,
-                    &team_id,
-                    &workspace_slug,
-                    &base_url,
-                    &email,
-                    &project_key,
-                )
-            }),
-            WriteOp::UpsertForge {
-                name,
-                kind,
-                host,
-                token,
-                token_is_ref,
-            } => resolve_token(&format!("forge-{name}"), &token, token_is_ref).and_then(|tref| {
-                thegn_core::config_write::upsert_forge(&path, &name, &kind, &host, &tref)
-            }),
-            WriteOp::PromoteAgent {
-                name,
-                command,
-                keep,
-            } => thegn_core::config_write::promote_agent(&path, &name, &command, &keep),
-            WriteOp::WireAgents { kinds } => {
-                crate::cmd::mcp_proxy_cmd::wire_kinds(&kinds).map(|_| ())
-            }
-        };
-        match r {
-            Ok(()) => wrote += 1,
-            Err(e) => errs.push(e.to_string()),
-        }
+    let (presets, writes) = split_wizard_writes(effects.writes);
+    for preset in presets {
+        model.status = super::apply_keymap_preset(&preset, cfg);
+        applied.keymap_changed = true;
     }
-    // Never swallow a failed write — saving config IS the wizard's primary path.
-    if !errs.is_empty() {
-        model.status = format!("setup: save failed — {}", errs.join("; "));
-    } else if wrote > 0 && !applied.keymap_changed {
-        model.status = format!(
-            "setup: saved {wrote} setting{} to {}",
-            if wrote == 1 { "" } else { "s" },
-            path.display()
-        );
-    }
+    spawn_wizard_writes(writes, refresh_tx.clone(), waker.clone());
     // Live theme preview: apply the previewed preset to the runtime palette
     // (colors land on the next repaint; the caller sets `dirty`). Not persisted
     // — the actual `theme.preset` write rides `leave_writes` on step advance,
@@ -625,6 +638,117 @@ fn run_effects(
             center,
             applied,
         );
+    }
+}
+
+fn split_wizard_writes(writes: Vec<WriteOp>) -> (Vec<String>, Vec<WriteOp>) {
+    let mut presets = Vec::new();
+    let mut blocking = Vec::new();
+    for op in writes {
+        match op {
+            WriteOp::KeymapPreset(preset) => presets.push(preset),
+            other => blocking.push(other),
+        }
+    }
+    (presets, blocking)
+}
+
+fn spawn_wizard_writes(
+    writes: Vec<WriteOp>,
+    refresh_tx: UnboundedSender<RefreshKind>,
+    waker: TerminalWaker,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    enqueue_write_job(Box::new(move || {
+        let path = Config::path();
+        let n = writes.len();
+        let mut errs = Vec::new();
+        for op in writes {
+            if let Err(error) = apply_wizard_write(&path, op) {
+                errs.push(error.to_string());
+            }
+        }
+        let (message, priority) = if errs.is_empty() {
+            (
+                format!(
+                    "setup: saved {n} setting{} to {}",
+                    if n == 1 { "" } else { "s" },
+                    path.display()
+                ),
+                thegn_core::notification::Priority::Notice,
+            )
+        } else {
+            (
+                format!("setup: save failed — {}", errs.join("; ")),
+                thegn_core::notification::Priority::Alert,
+            )
+        };
+        if refresh_tx
+            .send(RefreshKind::Toast { message, priority })
+            .is_ok()
+        {
+            let _ = waker.wake(); // best-effort: waker pulse: a closed loop is harmless
+        }
+    }));
+}
+
+fn apply_wizard_write(path: &std::path::Path, op: WriteOp) -> anyhow::Result<()> {
+    match op {
+        WriteOp::Set { key, value } => thegn_core::config_write::set_key(path, &key, &value),
+        WriteOp::SetArray { key, items } => {
+            thegn_core::config_write::set_string_array(path, &key, &items)
+        }
+        WriteOp::Host { name, ssh } => thegn_core::config_write::upsert_host(path, &name, &ssh),
+        WriteOp::UpsertIssueAccount {
+            name,
+            provider,
+            token,
+            token_is_ref,
+            team_id,
+            workspace_slug,
+            base_url,
+            email,
+            project_key,
+        } => resolve_token(&format!("issues-{name}"), &token, token_is_ref).and_then(|tref| {
+            thegn_core::config_write::upsert_issue_account(
+                path,
+                &name,
+                &provider,
+                &tref,
+                &team_id,
+                &workspace_slug,
+                &base_url,
+                &email,
+                &project_key,
+            )
+        }),
+        WriteOp::UpsertForge {
+            name,
+            kind,
+            host,
+            token,
+            token_is_ref,
+        } => resolve_token(&format!("forge-{name}"), &token, token_is_ref).and_then(|tref| {
+            thegn_core::config_write::upsert_forge(path, &name, &kind, &host, &tref)
+        }),
+        WriteOp::PromoteAgent {
+            name,
+            command,
+            keep,
+        } => thegn_core::config_write::promote_agent(path, &name, &command, &keep),
+        WriteOp::WireAgents { kinds } => {
+            let (message, priority) = wire_completion(&kinds);
+            if priority == thegn_core::notification::Priority::Alert {
+                Err(anyhow::anyhow!(message))
+            } else {
+                Ok(())
+            }
+        }
+        WriteOp::KeymapPreset(_) => Err(anyhow::anyhow!(
+            "keymap presets are applied on the event loop"
+        )),
     }
 }
 
@@ -813,6 +937,83 @@ fn probe_host(name: String, ssh: &str) -> ProbeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc as std_mpsc;
+
+    // Multi-threaded: the test thread blocks on std channels while the
+    // queue worker task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skipped_agent_settings_write_is_an_alert_off_loop_completion() {
+        let (tx, rx) = std_mpsc::channel();
+        enqueue_write_job(Box::new(move || {
+            let result = wire_lines_completion(&[
+                "codex thegn: added (/settings/config.toml)".into(),
+                "codex hooks: skipped — permission denied (/settings/config.toml)".into(),
+            ]);
+            tx.send(result).unwrap();
+        }));
+        let (message, priority) = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(priority, thegn_core::notification::Priority::Alert);
+        assert!(message.contains("permission denied"));
+    }
+
+    #[test]
+    fn wizard_keymap_is_loop_local_and_io_writes_are_deferred_as_a_batch() {
+        let (presets, writes) = split_wizard_writes(vec![
+            WriteOp::KeymapPreset("vim".into()),
+            WriteOp::UpsertForge {
+                name: "github".into(),
+                kind: "github".into(),
+                host: "github.com".into(),
+                token: "ref:forge-token".into(),
+                token_is_ref: true,
+            },
+            WriteOp::WireAgents {
+                kinds: vec!["codex".into()],
+            },
+        ]);
+
+        assert_eq!(presets, vec!["vim"]);
+        assert!(matches!(
+            writes.as_slice(),
+            [WriteOp::UpsertForge { .. }, WriteOp::WireAgents { .. }]
+        ));
+    }
+
+    // Multi-threaded: the test thread blocks on std channels while the
+    // queue worker task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_wizard_batches_return_promptly_and_finish_in_submission_order() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+
+        let first_applied = Arc::clone(&applied);
+        let first_done = done_tx.clone();
+        enqueue_write_job(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            first_applied.lock().unwrap().push("first");
+            first_done.send("first").unwrap();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let second_applied = Arc::clone(&applied);
+        enqueue_write_job(Box::new(move || {
+            second_applied.lock().unwrap().push("second");
+            done_tx.send("second").unwrap();
+        }));
+        // Submission returns while the injected first write remains blocked.
+        assert!(done_rx.try_recv().is_err());
+
+        release_tx.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
+        assert_eq!(*applied.lock().unwrap(), vec!["first", "second"]);
+    }
 
     #[test]
     fn dismissed_onboarding_restores_a_loaded_user_theme() {
@@ -851,6 +1052,10 @@ mod tests {
                 if arg == "claude,codex"
         ));
         assert_eq!(apply_wire_offer("other", "claude"), None);
+        assert_eq!(
+            apply_wire_offer(WIRE_OFFER_TAG, "claude,codex"),
+            Some(vec!["claude".to_string(), "codex".to_string()])
+        );
         // Already offered, or no DB: never offered again.
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.set_ui_state("", WIRE_OFFER_KEY, "1").unwrap();

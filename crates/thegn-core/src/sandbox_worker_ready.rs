@@ -129,8 +129,12 @@ pub fn relocated_provider_homes(
 ) -> Vec<std::path::PathBuf> {
     let mut homes = Vec::new();
     for (key, value) in expanded_env {
-        if home_vars.contains(&key.as_str()) && Path::new(value).is_absolute() {
-            let home = std::path::PathBuf::from(crate::util::expand_tilde(value));
+        if home_vars.contains(&key.as_str()) {
+            let expanded = crate::util::expand_tilde(value);
+            if !Path::new(&expanded).is_absolute() {
+                continue;
+            }
+            let home = std::path::PathBuf::from(expanded);
             if !homes.contains(&home) {
                 homes.push(home);
             }
@@ -466,6 +470,18 @@ mod tests {
 
         assert!(relocated_provider_homes(&env, &["CODEX_HOME"]).is_empty());
         assert!(relocated_provider_homes(&[], &["CODEX_HOME"]).is_empty());
+    }
+
+    #[test]
+    fn relocated_provider_homes_expands_tilde_before_checking_absolute_path() {
+        let env = vec![("CODEX_HOME".to_owned(), "~/.codex-work".to_owned())];
+
+        assert_eq!(
+            relocated_provider_homes(&env, &["CODEX_HOME"]),
+            vec![std::path::PathBuf::from(crate::util::expand_tilde(
+                "~/.codex-work"
+            ))]
+        );
     }
 
     #[test]

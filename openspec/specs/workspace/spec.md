@@ -59,6 +59,12 @@ malformed supplied values.
 
 The native host SHALL let the user create a workspace by entering a local path or a git URL, cloning a URL into the workspaces directory and validating a path as an existing git repository before registering the workspace and switching to it, and MUST reject invalid input (empty, non-existent path, or failed clone) with a clear error rather than registering a broken workspace.
 
+Manual path and URL classification SHALL run off the host event loop because
+it probes the filesystem. A relative or empty configured projects directory
+for URL clones SHALL resolve under the user's home directory.
+After a URL clone succeeds, submodule initialization failure SHALL remain
+non-fatal and SHALL be surfaced after the workspace creation request is queued.
+
 #### Scenario: Create from an existing repo path
 
 - **WHEN** the user enters a path to an existing git repository
@@ -68,6 +74,21 @@ The native host SHALL let the user create a workspace by entering a local path o
 
 - **WHEN** the user enters a git URL
 - **THEN** the repository is cloned into the workspaces directory, registered, and switched to
+
+#### Scenario: Manual input probes do not block the event loop
+
+- **WHEN** the user submits a manual path or URL while its filesystem is slow
+- **THEN** the host remains responsive while classifying it on a blocking worker
+
+#### Scenario: Relative projects directory uses the home directory
+
+- **WHEN** the configured projects directory is relative or empty
+- **THEN** a URL clone destination is resolved under the user's home directory
+
+#### Scenario: Submodule initialization failure remains visible
+
+- **WHEN** a URL clone succeeds but submodule initialization fails
+- **THEN** workspace creation continues and the failure is shown in status
 
 #### Scenario: Reuse a URL destination only when it is a verified matching workspace
 
@@ -100,6 +121,11 @@ When repositories exist under the configured root directories, the native create
 - **THEN** the fuzzy picker opens with an empty seed and Tab opens the path-or-URL
   entry prompt
 
+#### Scenario: Registered-workspace lookup fails
+
+- **WHEN** the picker cannot load registered workspaces from the database
+- **THEN** it logs a warning and continues without registered-workspace exclusions
+
 #### Scenario: Create offer appears for an unmatched picker query
 
 - **WHEN** the user types a non-empty query with no exact repo match in the
@@ -116,6 +142,34 @@ When repositories exist under the configured root directories, the native create
   cursor at the end
 - **AND** when both fields differ, the field being switched from takes priority
 
+#### Scenario: Pasted control characters are stripped from picker fields
+
+- **WHEN** the user pastes text containing tabs, escape characters, or other
+  control characters into either picker field
+- **THEN** the picker strips control characters and inserts the rest as one line
+
+### Requirement: Removing a live tab or group preserves positional runtime state
+
+When a live tab is removed, the host SHALL discard its tab-scoped runtime
+bookkeeping and keep each surviving tab's bookkeeping attached after tab
+indices shift. When a whole group is removed, the host SHALL discard its marks
+from `respawn_crash_count`, `shell_watchdog_fired`, and
+`shell_watchdog_extended`, and shift later groups' marks to their new indices.
+The whole-group guarantee in THE-3604 applies to those three positional
+collections.
+
+#### Scenario: Close a tab with a neighbor to its right
+
+- **WHEN** a tab exits or is closed while another tab follows it in the group
+- **THEN** the surviving tab keeps its own materialization and startup-watchdog
+  state, and does not inherit the removed tab's marks
+
+#### Scenario: Remove a group before a surviving group
+
+- **WHEN** a live worktree or terminal group is removed from a session
+- **THEN** later groups retain their own respawn and startup-watchdog state at
+  their new positions
+
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
 Deleting a workspace SHALL require confirmation and MUST remove the database registration while leaving the workspace's worktree files on disk when the user chooses to keep them, reporting how many worktrees remain, and MUST switch to the next available workspace or fall back to an empty home when none remain; a destructive option that also deletes the branch worktree directories from disk MAY be offered as an explicit confirmed choice.
@@ -129,6 +183,15 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
 
 - **WHEN** the user deletes the only remaining workspace
 - **THEN** the session falls back to an empty home rather than leaving no context
+
+#### Scenario: Delete a workspace with an already-missing local worktree
+
+- **WHEN** the user deletes a workspace whose registered worktree directory
+  has already been removed outside thegn
+- **THEN** the missing local directory is skipped, its Git and SQLite
+  registrations are forgotten, and stale layout snapshots cannot restore it
+- **AND** a provider or unrecognised location is refused instead of being
+  treated as a missing local checkout
 
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
@@ -323,6 +386,11 @@ thegn SHALL run `session_start` when a worktree's first pane of a UI session
 spawns and `session_end` when its last pane exits or the tab closes. Both are
 warn-only and MUST never delay or block pane spawn or close; per-pane setup
 remains `init_script`'s job.
+
+If scheduling `session_end` fails because its worker cannot be created, the
+end event SHALL remain pending for the next explicit worktree destruction.
+This pending event MUST NOT prevent a later `session_start` from being
+scheduled.
 
 #### Scenario: One session_start per session, not per pane
 

@@ -141,6 +141,13 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** `thegn doctor` lists each such ssh env with bounded probes for
   reachability, `mosh-server`, `dtach` and a container runtime
 
+#### Scenario: Explicit unreachable backend is reported as host unreachable
+
+- **WHEN** a remote placement's explicit backend probe is unreachable and the
+  configured backend chain contains no suitable backend
+- **THEN** the sandbox halt reports the remote host as unreachable rather than
+  claiming that no runtime is installed
+
 #### Scenario: SSH env without a usable persistence transport warns before refusing a pane
 
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
@@ -179,6 +186,41 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `unbound_error: "could not read worktrees"`
 - **AND** the text report classifies unbound sandboxes as unknown with the
   reason `could not read worktrees`
+
+### Requirement: Sandbox truth recognizes wrapped runtimes
+
+Containment observation SHALL follow pass-through command wrappers and skip
+values consumed by their options, including `sudo -u/-g/-C`, `nice -n`, and
+`env -u/-C`, so a wrapped runtime is reported as the runtime actually invoked.
+
+#### Scenario: Wrapper option value precedes the runtime
+
+- **WHEN** a launch argv contains `sudo -u root podman`, `nice -n 5 bwrap`, or
+  `env -u HOME docker`
+- **THEN** containment observation reports podman, bwrap, or docker
+
+### Requirement: Runtime exposure warnings resolve host paths
+
+`config validate` SHALL resolve mount host paths and `$XDG_RUNTIME_DIR` through
+symlinks, with lexical normalization when paths cannot be fully resolved,
+before checking whether a mount exposes the runtime directory.
+
+#### Scenario: A mount reaches the runtime directory through a symlink
+
+- **WHEN** a configured mount source is a symlink to an ancestor of
+  `$XDG_RUNTIME_DIR`
+- **THEN** `config validate` warns that the mount exposes the runtime directory
+
+### Requirement: User namespace status does not report cache contention
+
+Concurrent bwrap user namespace status requests SHALL wait for the memo lock or
+share a single probe, rather than return a transient `Unknown` status because
+another request holds the cache.
+
+#### Scenario: A status request arrives during a cache update
+
+- **WHEN** another thread holds the user namespace status cache lock
+- **THEN** the request waits and returns the cached or newly probed status
 
 ### Requirement: TUI parity probe reports skipped runs consistently
 
@@ -475,8 +517,11 @@ The deny list SHALL be enforced at the single launch chokepoint
 mount whose host path or destination lies inside the deny list SHALL be dropped
 regardless of who added it (`[sandbox] mounts` including the defaults, bound
 identities, profile credential mounts, agent provider homes, cache injectors),
-and a mount whose host path is or contains a protected path SHALL refuse the
-launch. A sealed compose-backed spec SHALL be refused (compose volumes cannot be
+and path checks SHALL normalize `.` and `..` components even in missing path
+tails. The deny list includes `~/.gitconfig` and `~/.config/git/config`, because
+Git configuration can load credential helpers or other host configuration. A
+mount whose host path is or contains a protected path SHALL refuse the launch.
+A sealed compose-backed spec SHALL be refused (compose volumes cannot be
 verified). A non-sealed local compose spec SHALL be refused before `up` when its
 effective config binds a protected host path. An uninspectable config SHALL
 refuse hardened or sealed launch; open launch SHALL report lower trust.
@@ -551,6 +596,13 @@ attach SHALL be refused before provider sync or remote worktree transfer.
   configuration remains hidden, and the worktree is usable with repo-local Git
   configuration
 
+#### Scenario: Host Git configuration mounts are dropped in sealed profiles
+
+- **WHEN** a sealed pane resolves the default `~/.gitconfig:ro` mount or a
+  configured `~/.config/git/config` mount
+- **THEN** neither host Git configuration file is mounted, including when its
+  destination contains a missing path followed by `..` and a protected path
+
 #### Scenario: Standard panes hide credentials and sibling repositories
 
 - **WHEN** a standard pane runs with canary files under `~/.ssh`, `~/.aws`,
@@ -596,6 +648,7 @@ path-only sandbox cleanup.
 - **WHEN** a background close cannot read the worktree's environment selection
 - **THEN** the warning is delivered through the shared close warning path
 - **AND** cleanup proceeds by worktree path only
+- **AND** local Compose projects started under named profiles are torn down by their recorded project names
 
 ### Requirement: SealedTunnel profile has no direct host egress
 
@@ -1372,7 +1425,9 @@ trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
 and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
 absolute trusted ceiling and is denied with a reason saying so. For
 `memory_high`, `%` is relative to the pane's `memory` limit, but repo clamp
-comparison still requires an absolute size.
+comparison still requires an absolute size. Trusted `memory_total` accepts a
+systemd byte size, a bare byte count, or a percentage from greater than `0%`
+through `100%` of installed memory; `0%` disables the aggregate cap.
 Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
@@ -1471,6 +1526,19 @@ Every runtime `Backend` SHALL have a `BackendProfile` (label, binary, family, ro
 - **WHEN** `Backend::parse("wsl")` is called
 - **THEN** it returns `None`
 
+### Requirement: OCI pull deadlines stop the runtime process tree
+
+When an OCI image prefetch exceeds its deadline, thegn SHALL signal the pull's
+process group and wait for the direct child to exit before returning failure.
+For rootful Podman invoked through sudo, thegn SHALL signal the sudo front end
+and wait for it to exit so sudo's monitor can clean up the privileged command.
+
+#### Scenario: A rootful pull exceeds its deadline
+
+- **WHEN** `sudo -n podman pull` exceeds the prefetch deadline
+- **THEN** the sudo front end exits after its monitor cleans up the privileged
+  pull, before the prefetch returns
+
 ### Requirement: Containment is derived from the executed argv
 
 The containment backend reported for a pane SHALL be derived from the argv that pane executes, not
@@ -1559,6 +1627,24 @@ be configurable for users who want one answer every time.
 - **WHEN** the user chooses to start the dormant runtime
 - **THEN** the start command runs off the event loop with progress shown
 - **AND** the backend is re-probed rather than answered from the cached "absent" result
+- **AND** the command shown in the prompt is the command that runs
+- **AND** if no automatic start command is available, the user is told to start it themselves
+  and retry
+
+#### Scenario: A spec batch fails while another menu is open
+
+- **WHEN** a materialize spec batch for the active tab returns a sandbox halt or credential-consent
+  error while another menu is open
+- **THEN** the open menu remains in place, the status line explains the error, and the tab's
+  materialize row is marked failed
+- **AND** if no menu is open, the corresponding sandbox-halt or credential-consent overlay opens
+
+#### Scenario: A dormant runtime has no start command
+
+- **WHEN** the dormant-runtime prompt has no available automatic start action, or a defensive
+  start choice arrives without argv
+- **THEN** no start command runs and the status tells the user to start the runtime themselves and
+  retry
 
 #### Scenario: Continuing on the host
 
@@ -1821,6 +1907,20 @@ The control plane MUST remain ssh (mosh cannot pipe non-interactive commands).
 - **WHEN** a machine0 pane opens with the default `transport = "mosh"`
 - **THEN** it attaches over mosh if the VM has `mosh-server` (and the host has
   `mosh`), otherwise it transparently falls back to ssh — never failing the pane
+
+#### Scenario: A non-zero mosh session exit does not replay its command
+
+- **WHEN** the mosh client starts and later exits non-zero, including after a
+  startup or UDP diagnostic
+- **THEN** the bridge preserves mosh's failure without running the command again
+  over ssh or marking mosh unavailable for the VM, because client output cannot
+  prove that the remote command never started
+
+#### Scenario: The mosh client cannot be spawned
+
+- **WHEN** the local system cannot spawn the mosh client process
+- **THEN** the bridge may mark mosh unavailable for the VM and retry the command
+  over ssh because no mosh client could have sent it
 
 ### Requirement: SSH-placement mosh panes fall back to ssh when mosh cannot start
 

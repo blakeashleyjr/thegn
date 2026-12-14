@@ -137,7 +137,7 @@ pub fn standard_hidden_paths(
     git_common: Option<&Path>,
     active_profile: Option<&str>,
     claude_config_dir: Option<&Path>,
-) -> Vec<String> {
+) -> Vec<PathBuf> {
     if !home.is_absolute() {
         return Vec::new();
     }
@@ -270,9 +270,6 @@ pub fn standard_hidden_paths(
     }
 
     hidden
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
 }
 
 fn hide_profile_siblings(
@@ -309,7 +306,7 @@ fn hide_profile_siblings(
 /// mount destination is not masked (see the module docs). Shared by the bwrap
 /// argv and the local OCI argv.
 pub(crate) fn host_hidden_masks(
-    hidden: &[String],
+    hidden: &[PathBuf],
     mounts: &[(&Path, &Path)],
     explicit_dests: &[&Path],
 ) -> Vec<EscapeMask> {
@@ -319,11 +316,10 @@ pub(crate) fn host_hidden_masks(
     let paths: Vec<(PathBuf, EscapeKind)> = hidden
         .iter()
         .filter_map(|path| {
-            let path = PathBuf::from(path);
             let kind = crate::sandbox_runtime_escape::kind_from_metadata(
-                std::fs::symlink_metadata(&path).ok().as_ref(),
+                std::fs::symlink_metadata(path).ok().as_ref(),
             )?;
-            Some((path, kind))
+            Some((path.clone(), kind))
         })
         .collect();
     let canonical_hosts: Vec<PathBuf> = mounts
@@ -342,18 +338,24 @@ pub(crate) fn host_hidden_masks(
 /// path, skipping a path that contains the worktree or a mount destination
 /// (making it inaccessible would hide them) or that systemd cannot parse.
 pub(crate) fn systemd_hidden_props(
-    hidden: &[String],
+    hidden: &[PathBuf],
     worktree: &Path,
     mount_dests: &[&Path],
 ) -> Vec<String> {
     hidden
         .iter()
-        .filter(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_none())
         .filter(|path| {
-            let path = Path::new(path.as_str());
-            !worktree.starts_with(path) && !mount_dests.iter().any(|dest| dest.starts_with(path))
+            path.to_str()
+                .is_some_and(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_none())
         })
-        .map(|path| format!("InaccessiblePaths=-{path}"))
+        .filter(|path| {
+            !worktree.starts_with(path.as_path())
+                && !mount_dests.iter().any(|dest| dest.starts_with(path.as_path()))
+        })
+        .filter_map(|path| {
+            path.to_str()
+                .map(|path| format!("InaccessiblePaths=-{path}"))
+        })
         .collect()
 }
 
@@ -424,7 +426,7 @@ mod tests {
         }
     }
 
-    fn hidden(f: &Fixture) -> Vec<String> {
+    fn hidden(f: &Fixture) -> Vec<PathBuf> {
         standard_hidden_paths(
             &f.home,
             HostOs::Linux,
@@ -433,10 +435,6 @@ mod tests {
             None,
             None,
         )
-    }
-
-    fn s(path: PathBuf) -> String {
-        path.to_string_lossy().into_owned()
     }
 
     #[test]
@@ -452,13 +450,13 @@ mod tests {
             ".keychain",
             ".gnupg",
         ] {
-            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+            assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }
         // Absent entries add nothing; the agent's own login stays readable.
-        assert!(!h.contains(&s(f.home.join(".kube"))));
+        assert!(!h.contains(&f.home.join(".kube")));
         assert!(
             !h.iter()
-                .any(|p| p.contains("/.claude/") || p.ends_with("/.claude")),
+                .any(|p| p.starts_with(f.home.join(".claude"))),
             "{h:?}"
         );
         assert!(!STANDARD_CREDENTIAL_PATHS.contains(&".claude"));
@@ -467,7 +465,7 @@ mod tests {
             ".thegn/profiles/other",
             ".claude-profiles/other",
         ] {
-            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+            assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }
     }
 
@@ -496,7 +494,7 @@ mod tests {
             ".claude-profiles/work",
         ] {
             assert!(
-                !h.contains(&s(f.home.join(rel))),
+                !h.contains(&f.home.join(rel)),
                 "active {rel} hidden: {h:?}"
             );
         }
@@ -506,7 +504,7 @@ mod tests {
             ".claude-profiles/other",
         ] {
             assert!(
-                h.contains(&s(f.home.join(rel))),
+                h.contains(&f.home.join(rel)),
                 "sibling {rel} not hidden: {h:?}"
             );
         }
@@ -564,7 +562,7 @@ mod tests {
             None,
         );
         for rel in expected {
-            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+            assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }
         let home = f.home.as_path();
         let masks = host_hidden_masks(&h, &[(home, home)], &[]);
@@ -600,11 +598,11 @@ mod tests {
         );
         let group_paths = h
             .iter()
-            .filter(|path| path.contains("/Library/Group Containers/"))
+            .filter(|path| path.to_string_lossy().contains("/Library/Group Containers/"))
             .count();
         assert!(group_paths <= MAX_SCAN, "scanned {group_paths} groups");
         #[cfg(unix)]
-        assert!(!h.contains(&s(f.home.join("outside.com.1password"))));
+        assert!(!h.contains(&f.home.join("outside.com.1password")));
     }
 
     #[test]
@@ -624,24 +622,24 @@ mod tests {
             None,
         );
         for rel in MACOS_CREDENTIAL_PATHS {
-            assert!(!h.contains(&s(f.home.join(rel))), "{rel} hidden on Linux");
+            assert!(!h.contains(&f.home.join(rel)), "{rel} hidden on Linux");
         }
-        assert!(!h.contains(&s(group)));
-        assert!(h.contains(&s(f.home.join(".aws"))));
+        assert!(!h.contains(&group));
+        assert!(h.contains(&f.home.join(".aws")));
     }
 
     #[test]
     fn ssh_private_entries_are_hidden_and_public_ones_stay() {
         let f = fixture();
         let h = hidden(&f);
-        assert!(h.contains(&s(f.home.join(".ssh/id_ed25519"))), "{h:?}");
+        assert!(h.contains(&f.home.join(".ssh/id_ed25519")), "{h:?}");
         for public in ["id_ed25519.pub", "known_hosts", "config"] {
             assert!(
-                !h.contains(&s(f.home.join(".ssh").join(public))),
+                !h.contains(&f.home.join(".ssh").join(public)),
                 "{public}"
             );
         }
-        assert!(!h.contains(&s(f.home.join(".ssh"))));
+        assert!(!h.contains(&f.home.join(".ssh")));
         assert!(ssh_entry_is_public("known_hosts.old"));
         assert!(ssh_entry_is_public("work.pub"));
         assert!(!ssh_entry_is_public("id_rsa"));
@@ -652,12 +650,50 @@ mod tests {
     fn sibling_repositories_are_hidden_but_the_worktree_and_checkout_stay() {
         let f = fixture();
         let h = hidden(&f);
-        assert!(h.contains(&s(f.home.join("code/other"))), "{h:?}");
-        assert!(h.contains(&s(f.home.join("code/bare.git"))), "{h:?}");
-        assert!(h.contains(&s(f.home.join("wt/app/other-lane"))), "{h:?}");
+        assert!(h.contains(&f.home.join("code/other")), "{h:?}");
+        assert!(h.contains(&f.home.join("code/bare.git")), "{h:?}");
+        assert!(h.contains(&f.home.join("wt/app/other-lane")), "{h:?}");
         for kept in ["code/app", "wt/app/lane", "code/notes", ".config/nvim"] {
-            assert!(!h.contains(&s(f.home.join(kept))), "{kept} hidden: {h:?}");
+            assert!(!h.contains(&f.home.join(kept)), "{kept} hidden: {h:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sibling_repository_with_non_utf8_name_stays_lossless_through_mask_planning() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = fixture();
+        let sibling = f.home.join("code").join(std::ffi::OsStr::from_bytes(b"caf\xff"));
+        std::fs::create_dir_all(sibling.join(".git")).unwrap();
+        let h = hidden(&f);
+        assert!(h.contains(&sibling), "non-UTF-8 path was lost: {h:?}");
+
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&h, &[(home, home)], &[]);
+        assert!(
+            masks.contains(&EscapeMask::Tmpfs(sibling)),
+            "non-UTF-8 path was not masked: {masks:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidden_credentials_under_non_utf8_home_keep_their_native_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = fixture();
+        let home = f
+            .home
+            .parent()
+            .unwrap()
+            .join(std::ffi::OsStr::from_bytes(b"home-\xff"));
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        let worktree = home.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let hidden = standard_hidden_paths(&home, HostOs::Linux, &worktree, None, None, None);
+        assert!(hidden.contains(&home.join(".aws")), "path was lost: {hidden:?}");
     }
 
     #[test]
@@ -675,10 +711,10 @@ mod tests {
             None,
             None,
         );
-        assert!(h.contains(&s(f.home.join("neighbour"))), "{h:?}");
-        assert!(!h.contains(&s(f.home.join("proj"))));
-        assert!(!h.contains(&s(f.home.join(".config/nvim"))));
-        assert!(!h.contains(&s(f.home.clone())));
+        assert!(h.contains(&f.home.join("neighbour")), "{h:?}");
+        assert!(!h.contains(&f.home.join("proj")));
+        assert!(!h.contains(&f.home.join(".config/nvim")));
+        assert!(!h.contains(&f.home));
     }
 
     #[cfg(unix)]
@@ -692,8 +728,8 @@ mod tests {
         // A credential link to home itself must not hide home.
         std::os::unix::fs::symlink(&f.home, f.home.join(".azure")).unwrap();
         let h = hidden(&f);
-        assert!(h.contains(&s(elsewhere)), "{h:?}");
-        assert!(!h.contains(&s(f.home.clone())), "{h:?}");
+        assert!(h.contains(&elsewhere), "{h:?}");
+        assert!(!h.contains(&f.home), "{h:?}");
     }
 
     #[test]
@@ -739,10 +775,10 @@ mod tests {
     #[test]
     fn systemd_props_skip_paths_holding_the_worktree_or_a_mount() {
         let hidden = vec![
-            "/home/u/.aws".to_string(),
-            "/home/u/code/other".to_string(),
-            "/home/u/code".to_string(),
-            "/home/u/bad path".to_string(),
+            PathBuf::from("/home/u/.aws"),
+            PathBuf::from("/home/u/code/other"),
+            PathBuf::from("/home/u/code"),
+            PathBuf::from("/home/u/bad path"),
         ];
         let props = systemd_hidden_props(
             &hidden,

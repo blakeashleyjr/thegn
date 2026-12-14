@@ -186,7 +186,7 @@ impl Tab {
     /// back to a single pane rather than failing the whole resurrect; malformed
     /// or absent `pane_cwds` simply yields no cwd hints.
     pub fn from_row(row: &GroupTabRow) -> Tab {
-        let center = serde_json::from_str::<CenterTree>(&row.pane_tree)
+        let mut center = serde_json::from_str::<CenterTree>(&row.pane_tree)
             .inspect_err(|e| tracing::warn!("malformed pane_tree in tab '{}': {e}", row.group_name))
             .unwrap_or(CenterTree::Leaf(0));
         let pane_cwds = if row.pane_cwds.is_empty() {
@@ -209,6 +209,17 @@ impl Tab {
         } else {
             serde_json::from_str(&row.scrollback_snapshot).unwrap_or_default()
         };
+        let mut pane_ids = center.pane_ids();
+        if pane_ids.is_empty() {
+            center = CenterTree::Leaf(0);
+            pane_ids = vec![0];
+        }
+        let focused_pane = u32::try_from(row.focused_pane)
+            .ok()
+            .filter(|focused| pane_ids.contains(focused))
+            .or_else(|| pane_ids.first().copied())
+            .unwrap_or(0);
+        center.activate_stack_member(focused_pane);
         Tab {
             title: if row.title.is_empty() {
                 (row.ordinal + 1).to_string()
@@ -216,7 +227,7 @@ impl Tab {
                 row.title.clone()
             },
             center,
-            focused_pane: row.focused_pane.max(0) as u32,
+            focused_pane,
             focus_history: Vec::new(),
             pane_cwds,
             pane_cmds,
@@ -866,25 +877,42 @@ impl Session {
     }
 
     /// Write a captured layout snapshot: clear-then-insert in one transaction
-    /// (same shape `persist` always had). Runs on whatever thread owns `db` —
-    /// the loop for the synchronous callers, the `db_task` writer for the
-    /// deferred ones.
+    /// (same shape `persist` always had). Runs on whatever thread owns `db`;
+    /// interactive callers enqueue captured snapshots on the `db_task` writer.
     pub fn write_layout(db: &Db, snap: &LayoutSnapshot) -> Result<()> {
+        Self::write_layout_with_probe(db, snap, |path| {
+            std::path::Path::new(path).try_exists().unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn write_layout_with_probe(
+        db: &Db,
+        snap: &LayoutSnapshot,
+        probe: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        // Probe before taking SQLite's write lock. Interactive snapshots are
+        // queued to db_task, so a slow filesystem cannot stall the loop.
+        let filter = crate::worktree_lifecycle::RemovedWorktreeFilter::prepare(&snap.groups, probe);
         db.transaction(|db| {
             db.clear_session_layout(&snap.session)?;
-            // Evaluated after the clear has taken the write lock: a cleanup
-            // that removed a worktree has already published its tombstone, so
-            // a stale snapshot cannot re-create the deleted rows (THE-689).
-            let (groups, tabs) =
-                crate::worktree_lifecycle::drop_removed_worktrees(&snap.groups, &snap.tabs);
+            // Recheck tombstone identity after the write lock is acquired. A
+            // removal published after the filesystem probe still wins.
+            let (groups, tabs) = filter.apply(&snap.groups, &snap.tabs);
             for row in &groups {
                 db.put_tab_group(&snap.session, row)?;
             }
             for row in &tabs {
                 db.put_group_tab(&snap.session, row)?;
             }
-            if let Some(active) = &snap.active {
+            let active = snap
+                .active
+                .as_deref()
+                .filter(|active| groups.iter().any(|group| group.name.as_str() == *active))
+                .or_else(|| groups.first().map(|group| group.name.as_str()));
+            if let Some(active) = active {
                 db.set_active_tab(&snap.session, active, snap.now)?;
+            } else {
+                db.clear_active_tab(&snap.session)?;
             }
             Ok(())
         })
@@ -1870,12 +1898,12 @@ mod tests {
 
     #[test]
     fn malformed_pane_tree_degrades_to_single_pane() {
-        let row = GroupTabRow {
+        let mut row = GroupTabRow {
             group_name: "x/home".into(),
             ordinal: 0,
             title: String::new(),
             pane_tree: "this is not json".into(),
-            focused_pane: 0,
+            focused_pane: 7,
             pane_cwds: String::new(),
             pane_cmds: String::new(),
             pane_sessions: String::new(),
@@ -1883,7 +1911,110 @@ mod tests {
         };
         let tab = Tab::from_row(&row);
         assert_eq!(tab.center, CenterTree::Leaf(0));
+        assert_eq!(tab.focused_pane, 0, "focus must name a pane in the fallback tree");
         assert_eq!(tab.title, "1", "empty title falls back to ordinal+1");
+
+        row.pane_tree = r#"{"Leaf":5}"#.into();
+        row.focused_pane = 7;
+        let tab = Tab::from_row(&row);
+        assert_eq!(tab.center.pane_ids(), vec![5]);
+        assert_eq!(tab.focused_pane, 5, "stale focus falls back to the first live pane");
+    }
+
+    #[test]
+    fn tab_row_focus_above_u32_max_falls_back_to_first_pane() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{
+                "Split": {
+                    "dir": "Row",
+                    "children": [
+                        {"weight": 1.0, "child": {"Leaf": 5}},
+                        {"weight": 1.0, "child": {"Leaf": 0}}
+                    ]
+                }
+            }"#
+            .into(),
+            focused_pane: i64::from(u32::MAX) + 1,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.focused_pane, 5);
+    }
+
+    #[test]
+    fn tab_row_negative_focus_falls_back_to_first_pane() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{
+                "Split": {
+                    "dir": "Row",
+                    "children": [
+                        {"weight": 1.0, "child": {"Leaf": 5}},
+                        {"weight": 1.0, "child": {"Leaf": 0}}
+                    ]
+                }
+            }"#
+            .into(),
+            focused_pane: -1,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.focused_pane, 5);
+    }
+
+    #[test]
+    fn tab_row_empty_tree_degrades_to_single_pane() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{"Split":{"dir":"Row","children":[]}}"#.into(),
+            focused_pane: 7,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.center, CenterTree::Leaf(0));
+        assert_eq!(tab.focused_pane, 0);
+    }
+
+    #[test]
+    fn tab_row_fallback_focus_expands_stack_member() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{"Stack":{"panes":[5,9],"active":1}}"#.into(),
+            focused_pane: 7,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.focused_pane, 5);
+        assert!(matches!(tab.center, CenterTree::Stack { active: 0, .. }));
     }
 
     fn group(name: &str) -> WorktreeGroup {

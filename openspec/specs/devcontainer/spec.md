@@ -210,7 +210,10 @@ ports, environment, lifecycle, and features onto the existing sandbox and host
 provisioning seams. Trusted user configuration MUST retain precedence for
 image, backend, profile, and network; mounts, ports, and environment are
 additive. A non-OCI backend MUST NOT claim to honor an image/build/compose
-source, and its backend honorability MUST be visible.
+source, and its backend honorability MUST be visible. Docker build-argument keys
+that are empty or contain `=` MUST be skipped with a warning. The image-build
+progress phase MUST close with a failure event when the runtime command cannot
+spawn or exits unsuccessfully.
 
 #### Scenario: A trusted user image wins
 
@@ -224,6 +227,18 @@ source, and its backend honorability MUST be visible.
   backend
 - **THEN** doctor reports degraded backend honorability rather than reporting
   the container source as honored
+
+#### Scenario: Invalid build-argument keys are warned and skipped
+
+- **WHEN** an approved build declares an empty argument key or one containing
+  `=`
+- **THEN** the invalid arguments are omitted from `--build-arg` and each key is
+  reported in a devcontainer warning
+
+#### Scenario: Build spawn failure closes progress
+
+- **WHEN** the image build phase opens but the runtime command cannot spawn
+- **THEN** the progress stream emits a failure event before returning the error
 
 ### Requirement: Lifecycle frequency uses existing one-time and per-pane hooks
 

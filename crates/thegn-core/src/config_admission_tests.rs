@@ -86,6 +86,26 @@ fn trusted_deny_ref_admits_wildcard_after_terminal_dot_component() {
     );
 }
 
+#[test]
+fn trusted_deny_ref_rejects_invalid_glob() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let result = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[sandbox.git]\ndeny_refs = [\"heads/main\"]\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    });
+    assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
 }
@@ -573,6 +593,28 @@ fn blank_default_folder_override_is_semantically_invalid() {
             "override {value}: {result:?}"
         );
     }
+}
+
+#[test]
+fn reserved_custom_command_hotkey_does_not_refuse_runtime_config() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[git_commands]]\nkey = 'j'\ncommand = 'echo safe'\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("a reserved menu hotkey is advisory and must not refuse admission");
+    assert_eq!(admitted.config().git_commands.len(), 1);
+    assert_eq!(admitted.config().git_commands[0].command, "echo safe");
 }
 
 #[test]

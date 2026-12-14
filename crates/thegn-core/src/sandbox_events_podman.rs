@@ -47,7 +47,7 @@ fn events_argv(kind: EventKind) -> &'static [&'static str] {
             "--filter",
             "event=exec",
             "--filter",
-            "event=die",
+            "event=exec_died",
         ],
         EventKind::Network => &[
             "events",
@@ -131,11 +131,22 @@ impl ContainerEvents for PodmanEvents {
 fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let container = v["Name"].as_str()?.to_string();
-    let ts = v["Time"].as_i64().unwrap_or(0);
+    let ts = v["TimeNano"]
+        .as_i64()
+        .map(|nanos| nanos / 1_000_000_000)
+        .or_else(|| v["Time"].as_i64())
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(v["Time"].as_str()?)
+                .ok()
+                .map(|time| time.timestamp())
+        })
+        .unwrap_or(0);
     let (kind, detail) = match kind {
         EventKind::Exec => (
-            // The exec stream carries both verbs; an unparsed status keeps the
-            // old `"exec"` default.
+            // The exec-start producer supplies labels alone. The exec-exit
+            // producer first embeds execID in Details, then replaces Details
+            // with container labels. Both therefore omit the ID from JSON.
+            // Preserve None rather than inventing a session identifier.
             v["Status"].as_str().unwrap_or("exec").to_string(),
             v["Attributes"]["execID"].as_str().map(|s| s.to_string()),
         ),
@@ -329,21 +340,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_exec_event_with_exec_id() {
-        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","Attributes":{"execID":"abc123"},"Time":1700000000}"#;
+    fn parse_exec_event_from_podman_json_has_no_exec_id() {
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","Attributes":{"thegn.managed":"true"},"Time":1700000000,"TimeNano":1700000000000000000,"Type":"container"}"#;
         let ev = parse_podman_event(line, EventKind::Exec).unwrap();
         assert_eq!(ev.container, "thegn-wt-feat");
         assert_eq!(ev.kind, "exec");
-        assert_eq!(ev.detail.as_deref(), Some("abc123"));
+        assert_eq!(ev.detail, None);
         assert_eq!(ev.ts, 1700000000);
     }
 
     #[test]
-    fn parse_die_event_keeps_the_verbatim_status() {
-        let line = r#"{"Name":"thegn-wt-feat","Status":"die","Attributes":{},"Time":1700000001}"#;
+    fn parse_exec_died_event_keeps_status_without_exec_id() {
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec_died","Attributes":{"thegn.managed":"true"},"Time":1700000001,"Type":"container"}"#;
         let ev = parse_podman_event(line, EventKind::Exec).unwrap();
-        assert_eq!(ev.kind, "die");
+        assert_eq!(ev.kind, "exec_died");
         assert_eq!(ev.detail, None);
+        assert_eq!(ev.ts, 1700000001);
+    }
+
+    #[test]
+    fn exec_subscription_filters_exec_and_exec_died() {
+        let args = events_argv(EventKind::Exec);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--filter" && pair[1] == "event=exec"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--filter" && pair[1] == "event=exec_died"));
+        assert!(!args
+            .windows(2)
+            .any(|pair| pair[0] == "--filter" && pair[1] == "event=die"));
     }
 
     #[test]
@@ -377,7 +403,7 @@ mod tests {
                 "--filter",
                 "event=exec",
                 "--filter",
-                "event=die",
+                "event=exec_died",
             ]
         );
         assert_eq!(

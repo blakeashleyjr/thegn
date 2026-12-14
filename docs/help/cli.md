@@ -864,6 +864,15 @@ installer access to the host environment and files. Without that option,
 installation is refused if bubblewrap with user namespaces is unusable or the
 platform does not support containment.
 
+Today every attempt creates a fresh private home and empty npm/Cargo caches;
+thegn does not seed them from your host caches. A registry-backed install
+therefore fails in contained mode even when the package is cached on the host.
+For `thegn mcp install`, use `--unsafe-host-install` only when you trust the
+package and accept that its installer can access host files. `thegn debug
+setup` has no unsafe-install option, so it cannot provision BugStalker from
+crates.io in this release; install `bs` separately and use `debug run` or
+`debug path` to resolve it from PATH.
+
 Before replacing an install, the staged binary must resolve to a regular file
 inside staging or installation is refused and the previous install is kept. An
 owner-only `.thegn-provenance.json`, installed beside the tool, records the

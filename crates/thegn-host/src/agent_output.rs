@@ -136,7 +136,7 @@ fn is_known_agent_program(
 
 /// The age of the pane's last *unsolicited* output, or `None` when there is no
 /// output, the output is echo (input within the configured gap before it), or
-/// the pane is still inside the spawn grace.
+/// the output stamp falls inside the spawn grace.
 ///
 /// A `Duration`-shaped adapter over [`thegn_core::session_activity::unsolicited_age`],
 /// which is where the rule itself lives — the pane daemon's per-session observer
@@ -384,6 +384,15 @@ mod tests {
         assert_eq!(unsolicited_age(Some(S(0.1)), None, None, &acfg()), None);
         // No output at all → nothing.
         assert_eq!(unsolicited_age(None, None, Some(S(60.0)), &acfg()), None);
+    }
+
+    #[test]
+    fn delayed_pane_observation_uses_output_time_for_spawn_grace() {
+        // The pane is 5.1s old, but its output stamp was only 4.9s after spawn.
+        assert_eq!(
+            unsolicited_age(Some(S(0.2)), None, Some(S(5.1)), &acfg()),
+            None
+        );
     }
 
     /// The positive test that makes a hand-started agent count. `bound` is the

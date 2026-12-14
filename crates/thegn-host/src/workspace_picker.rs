@@ -175,12 +175,15 @@ impl PickerExclusions {
 /// results are filtered the same way. Plain "recent" repos that were merely
 /// opened but never registered are kept.
 pub(crate) fn picker_seed(db: &thegn_core::db::Db) -> (Vec<String>, PickerExclusions) {
-    let paths: HashSet<String> = db
-        .workspaces()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| w.repo_path)
-        .collect();
+    let workspaces = db.workspaces().unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "thegn::workspace_picker",
+            %error,
+            "could not load registered workspaces for picker seed"
+        );
+        Vec::new()
+    });
+    let paths: HashSet<String> = workspaces.into_iter().map(|w| w.repo_path).collect();
     let mut exclusions = PickerExclusions {
         ids: paths
             .iter()
@@ -259,10 +262,10 @@ impl TextField {
         self.cursor += c.len_utf8();
     }
 
-    /// Insert pasted text at the cursor. Newlines are stripped — a pasted URL
-    /// must not submit or split the single line.
+    /// Insert pasted text at the cursor. Control characters are stripped — a
+    /// pasted URL must not submit or split the single line.
     fn insert_str(&mut self, s: &str) {
-        for c in s.chars().filter(|c| !matches!(c, '\n' | '\r')) {
+        for c in s.chars().filter(|c| !c.is_control()) {
             self.insert_char(c);
         }
     }
@@ -321,6 +324,8 @@ impl TextField {
 pub(crate) enum Phase {
     /// Browsing the fuzzy list or typing in the manual field.
     Browse,
+    /// A manual input is being classified on a blocking worker.
+    Checking { input: String },
     /// A URL clone is running off-loop; `line` is the latest git progress line.
     Cloning { url: String, line: Option<String> },
     /// A validation or clone error — shown inline, input stays editable.
@@ -597,6 +602,23 @@ impl WorkspacePicker {
             url: url.into(),
             line: None,
         };
+    }
+
+    /// Keep the picker open while a typed path is classified off-loop.
+    pub(crate) fn begin_check(&mut self, input: impl Into<String>) {
+        let input = input.into();
+        self.mode = PickerMode::Manual;
+        self.manual = TextField::new(input.clone());
+        self.phase = Phase::Checking {
+            input,
+        };
+    }
+
+    pub(crate) fn checking_input(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Checking { input } => Some(input),
+            _ => None,
+        }
     }
 
     /// Feed the latest `git clone --progress` line into the cloning panel.
@@ -1024,7 +1046,7 @@ impl WorkspacePicker {
     /// Insert bracketed-paste text into the active field. Cloning ignores
     /// paste; any other phase clears a stale error and edits.
     pub(crate) fn handle_paste(&mut self, text: &str) {
-        if matches!(self.phase, Phase::Cloning { .. }) {
+        if matches!(self.phase, Phase::Cloning { .. } | Phase::Checking { .. }) {
             return;
         }
         self.phase = Phase::Browse;
@@ -1039,7 +1061,7 @@ impl WorkspacePicker {
 
     pub(crate) fn handle_key(&mut self, key: &KeyCode, mods: Modifiers) -> PickerOutcome {
         // While a clone is in flight the only meaningful key is cancel.
-        if matches!(self.phase, Phase::Cloning { .. }) {
+        if matches!(self.phase, Phase::Cloning { .. } | Phase::Checking { .. }) {
             let cancel = crate::input::is_escape_key(key)
                 || (mods.contains(Modifiers::CTRL)
                     && matches!(key, KeyCode::Char('c' | 'C' | 'g' | 'G')));
@@ -1213,6 +1235,10 @@ impl WorkspacePicker {
     pub(crate) fn render(&self, surface: &mut Surface, screen: Rect) {
         if let Phase::Cloning { url, line } = &self.phase {
             self.render_cloning(surface, screen, url, line.as_deref());
+            return;
+        }
+        if matches!(self.phase, Phase::Checking { .. }) {
+            self.render_manual(surface, screen, None);
             return;
         }
         let err = match &self.phase {
@@ -1564,6 +1590,61 @@ fn bar_segs(pct: Option<u8>) -> Vec<Seg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_seed_warns_when_registered_workspaces_cannot_be_loaded() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.conn_for_test()
+            .execute_batch("DROP TABLE workspaces")
+            .unwrap();
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = picker_seed(&db);
+        });
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("could not load registered workspaces for picker seed"));
+        assert!(log.contains(" WARN thegn::workspace_picker:"), "log: {log}");
+    }
+
+    #[test]
+    fn pasted_control_characters_are_removed_from_picker_fields() {
+        let mut field = TextField::default();
+        field.insert_str("repo\t\u{1b}[31m\nname\u{200d}");
+        assert_eq!(field.as_str(), "repo[31mname\u{200d}");
+    }
 
     fn picker(paths: &[&str]) -> WorkspacePicker {
         WorkspacePicker::new(
@@ -2596,6 +2677,18 @@ mod tests {
         p.set_clone_progress("Receiving objects:  42%");
         // Typing during a clone is inert (only esc cancels).
         assert_eq!(key(&mut p, KeyCode::Char('z')), PickerOutcome::Pending);
+        assert_eq!(key(&mut p, KeyCode::Escape), PickerOutcome::Cancel);
+    }
+
+    #[test]
+    fn checking_phase_keeps_input_stable_until_plan_returns() {
+        let mut p = picker(&[]);
+        key(&mut p, KeyCode::Tab);
+        type_str(&mut p, "code/project");
+        p.begin_check("code/project");
+        assert_eq!(p.checking_input(), Some("code/project"));
+        assert_eq!(key(&mut p, KeyCode::Char('x')), PickerOutcome::Pending);
+        assert_eq!(p.manual.as_str(), "code/project");
         assert_eq!(key(&mut p, KeyCode::Escape), PickerOutcome::Cancel);
     }
 

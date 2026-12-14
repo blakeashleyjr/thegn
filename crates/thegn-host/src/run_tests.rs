@@ -1950,6 +1950,62 @@ fn sidebar_multiselect_marks_and_bulk_delete_targets_marked() {
 }
 
 #[test]
+fn sidebar_delete_reports_skips_and_confirms_live_marked_worktree() {
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    let session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("lib/live", GroupKind::Branch, "/tmp/lib-live"),
+        ],
+        active: 0,
+    };
+    let mut model = build_initial_model(&session, None);
+    model.sidebar_workspaces = vec![
+        ("app".into(), "app".into(), "repo-app".into(), String::new()),
+        ("lib".into(), "lib".into(), "repo-lib".into(), String::new()),
+    ];
+    let mut sb = focused_state(&mut model, &session);
+    let mut dormant = crate::sidebar::SidebarRow::base(
+        crate::sidebar::RowKind::Worktree,
+        1,
+        "dormant",
+        "app",
+    );
+    dormant.pin_key = "app/dormant".into();
+    dormant.tab_target = Some(crate::sidebar::RowTarget::Workspace {
+        repo_path: "/tmp/app".into(),
+        group: Some("app/dormant".into()),
+    });
+    model.sidebar_rows.push(dormant);
+
+    let live_idx = model
+        .sidebar_rows
+        .iter()
+        .position(|row| row.pin_key == "lib/live")
+        .expect("the live worktree row is present");
+    sb.cursor = live_idx;
+    sb.marked
+        .extend(["app".into(), "app/dormant".into(), "lib/live".into()]);
+
+    let outcome = sb.handle_key(
+        &KeyCode::Char('d'),
+        Modifiers::NONE,
+        &mut model,
+        &session,
+    );
+    assert!(
+        matches!(outcome, SidebarOutcome::ConfirmCloseOrDelete(groups) if groups == vec![1]),
+        "expected confirmation for only the marked live group"
+    );
+    assert_eq!(
+        model.status,
+        "1 project and 1 dormant worktree skipped — open projects first; select live worktrees to close/delete"
+    );
+}
+
+#[test]
 fn sidebar_destructive_actions_reanchor_cursor_to_active_row() {
     let mut session = two_worktree_session();
     let mut model = build_initial_model(&session, None);
@@ -1976,6 +2032,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     let state_home = std::env::temp_dir().join(format!("tg-host-width-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -1995,6 +2052,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
         model.status
     );
 
+    writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2007,6 +2065,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     let state_home = std::env::temp_dir().join(format!("tg-host-wmax-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2028,6 +2087,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     assert_eq!(sb.width, Some(50));
 
     crate::layout::set_window_cols(0);
+    writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2097,6 +2157,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2133,6 +2194,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     assert!(!sb.expanded);
 
     // SAFETY: test is single-threaded.
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2146,6 +2208,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2178,6 +2241,7 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     reloaded.load(&db, SIDEBAR_SCOPE);
     assert_eq!(reloaded.focus_detail_override, Some(FocusDetail::Cursor));
 
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2201,65 +2265,109 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     let state_home = std::env::temp_dir().join(format!("tg-host-wspin-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     // Two DB-backed workspaces; the active one is "/tmp/app" (session.id).
     let session = Session {
         id: "/tmp/app".into(),
         worktrees: vec![
             WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
-            WorktreeGroup::new("lib/home", GroupKind::Home, "/tmp/lib"),
+            WorktreeGroup::new("zeta/home", GroupKind::Home, "/tmp/zeta"),
+            WorktreeGroup::new("alpha/home", GroupKind::Home, "/tmp/alpha"),
+            WorktreeGroup::new("beta/home", GroupKind::Home, "/tmp/beta"),
         ],
         active: 0,
     };
     let mut model = build_initial_model(&session, None);
     model.sidebar_workspaces = vec![
         ("app".into(), "app".into(), "repo".into(), "/tmp/app".into()),
-        ("lib".into(), "lib".into(), "repo".into(), "/tmp/lib".into()),
+        (
+            "zeta".into(),
+            "zeta".into(),
+            "repo".into(),
+            "/tmp/zeta".into(),
+        ),
+        (
+            "alpha".into(),
+            "alpha".into(),
+            "repo".into(),
+            "/tmp/alpha".into(),
+        ),
+        (
+            "beta".into(),
+            "beta".into(),
+            "repo".into(),
+            "/tmp/beta".into(),
+        ),
     ];
     let mut sb = focused_state(&mut model, &session);
 
-    // Put the cursor on the "lib" workspace row and pin it (`p`).
-    sb.cursor = model
-        .sidebar_rows
-        .iter()
-        .filter(|r| r.visible)
-        .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "lib")
-        .expect("lib workspace row is visible");
-    press(&mut sb, 'p', &mut model, &session);
+    // Pin zeta, then alpha through the normal key action; the display order
+    // must survive the database's key-sorted readback.
+    for slug in ["zeta", "alpha"] {
+        sb.cursor = model
+            .sidebar_rows
+            .iter()
+            .filter(|r| r.visible)
+            .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == slug)
+            .expect("workspace row is visible");
+        press(&mut sb, 'p', &mut model, &session);
+    }
 
-    // Immediate: "lib" floats above the active "app".
-    assert!(sb.view.pins.contains(&"lib".to_string()));
+    assert_eq!(sb.view.pins, vec!["zeta", "alpha"]);
     assert_eq!(
         sidebar_workspace_order(&model.sidebar_rows),
-        vec!["/tmp/lib".to_string(), "/tmp/app".to_string()],
+        vec![
+            "/tmp/zeta".to_string(),
+            "/tmp/alpha".to_string(),
+            "/tmp/app".to_string(),
+            "/tmp/beta".to_string(),
+        ],
     );
 
     // The pin is written to the GLOBAL scope, NOT the active workspace's
     // (`/tmp/app`) scope — the heart of the fix.
     let global = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
     assert!(
-        global.iter().any(|(k, v)| k == "pin:lib" && v == "1"),
+        global
+            .iter()
+            .any(|(k, v)| k == "pin:zeta" && v == "order:0"),
         "pin saved in the global sidebar scope",
     );
     let ws_scoped =
         crate::handlers::sidebar_persist::read_ui_state_from_writer(session.id.clone()).unwrap();
     assert!(
-        !ws_scoped.iter().any(|(k, _)| k == "pin:lib"),
+        !ws_scoped.iter().any(|(k, _)| k == "pin:zeta"),
         "pin must NOT be saved under the active workspace's scope",
     );
 
-    // It reloads from the global scope — independent of which workspace is
-    // active at startup (the cross-workspace failure mode).
+    // It reloads the actual writer state in pin order.
     let mut reloaded = SidebarState::default();
     let db = thegn_core::db::Db::open_memory().unwrap();
     for (key, value) in global {
         db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
     }
     reloaded.load(&db, SIDEBAR_SCOPE);
-    assert!(
-        reloaded.view.pins.contains(&"lib".to_string()),
-        "pin restored from the global scope on reload",
-    );
+    assert_eq!(reloaded.view.pins, vec!["zeta", "alpha"]);
+
+    // Workspace removal queues this deletion while the current in-memory
+    // vector may still contain zeta. A subsequent pin must not recreate it.
+    sb.unpersist("pin:zeta");
+    sb.cursor = model
+        .sidebar_rows
+        .iter()
+        .filter(|r| r.visible)
+        .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "beta")
+        .expect("beta workspace row is visible");
+    press(&mut sb, 'p', &mut model, &session);
+    let saved = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    for (key, value) in saved {
+        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
+    }
+    let mut reloaded = SidebarState::default();
+    reloaded.load(&db, SIDEBAR_SCOPE);
+    assert_eq!(reloaded.view.pins, vec!["alpha", "beta"]);
 
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
@@ -3003,13 +3111,33 @@ fn prune_vanished_group_lands_on_home_and_returns_pane_ids() {
     // Point the doomed group's tab at a known pane id.
     session.worktrees[1].tabs[0].center = crate::center::CenterTree::Leaf(7);
 
-    let ids = prune_vanished_group(&mut session, 1);
+    let mut counts = std::collections::HashMap::new();
+    let mut fired = std::collections::HashSet::new();
+    let mut extended = std::collections::HashSet::new();
+    let ids = prune_vanished_group(
+        &mut session,
+        1,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        },
+    );
     assert_eq!(ids, vec![7]);
     assert_eq!(session.worktrees.len(), 1);
     assert_eq!(session.active_group().unwrap().name, "app/home");
 
     // Out of range is a no-op.
-    assert!(prune_vanished_group(&mut session, 9).is_empty());
+    assert!(prune_vanished_group(
+        &mut session,
+        9,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        },
+    )
+    .is_empty());
     assert_eq!(session.worktrees.len(), 1);
 }
 

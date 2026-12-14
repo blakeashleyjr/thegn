@@ -763,6 +763,9 @@ pub fn sparkline_width(vals: &[f32], w: usize, table: &RasterTable, buf: &mut Ce
     let off = sample_offset(vals.len(), w);
     let start = vals.len().saturating_sub(w);
     for (index, &v) in vals[start..].iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
         let c = off + index;
         let value = clamp01(v);
         let idx = (value * (table.spark.len() - 1) as f32).round() as usize;

@@ -91,6 +91,24 @@ impl EnvGuard {
         Self::mutate(vars.iter().map(|(k, v)| ((*k).to_string(), Some(*v))))
     }
 
+    /// Set environment values that may contain non-UTF-8 bytes, snapshotting
+    /// prior values for restore on drop. Use for path-resolution regressions.
+    pub fn set_os(vars: &[(&str, &std::ffi::OsStr)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ambient_roots = ambient_state_roots();
+        let mut restore = Vec::new();
+        for (key, value) in vars {
+            restore.push(((*key).to_string(), std::env::var_os(key)));
+            // SAFETY: this guard holds ENV_LOCK for its whole lifetime, so no
+            // other ENV_LOCK-respecting test reads/writes the environment concurrently.
+            unsafe { std::env::set_var(*key, *value) };
+        }
+        Self {
+            _lock: lock,
+            restore,
+        }
+    }
+
     /// Remove each `key` from the environment, snapshotting prior values for
     /// restore on drop.
     pub fn unset(keys: &[&str]) -> Self {
@@ -267,6 +285,24 @@ pub fn symlink_file_target_bytes(target: &[u8], link: &Path) -> std::io::Result<
     #[cfg(not(unix))]
     {
         std::mem::drop((target, link));
+        Ok(false)
+    }
+}
+
+/// Create a UTF-8-visible symlink whose target directory has a non-UTF-8 name.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_non_utf8_dir(parent: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let target = parent.join(std::ffi::OsString::from_vec(b"nonutf8-\xff".to_vec()));
+        std::fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((parent, link));
         Ok(false)
     }
 }

@@ -1338,10 +1338,132 @@ impl GroupHandle {
     /// Whether the owned process group has no live members. This is an
     /// observation only; the handle never signals by a potentially reused ID.
     pub fn is_empty(&self) -> bool {
-        matches!(
-            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
+        let probe = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None);
+        matches!(probe, Err(nix::errno::Errno::ESRCH))
+    }
+
+    /// Gate cleanup may treat a conclusively observed zombie-only Linux group
+    /// as drained because those members can no longer use the workspace.
+    pub(crate) fn gate_group_is_drained(&self) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(has_live_members) = linux_group_has_live_members(self.pgid) {
+            return !has_live_members;
+        }
+        false
+    }
+}
+
+/// `killpg(..., 0)` includes zombies, which may remain after their parent was
+/// reaped when PID 1 does not promptly reap orphans. Linux procfs lets us
+/// distinguish those dead members from processes that can still use the group.
+#[cfg(target_os = "linux")]
+fn linux_group_has_live_members(pgid: i32) -> Option<bool> {
+    // `/proc` must report process groups in the same PID namespace as killpg.
+    let self_stat = std::fs::read("/proc/self/stat").ok()?;
+    let (self_group, _) = linux_process_group_state(&self_stat)?;
+    // SAFETY: getpgrp has no preconditions and does not access memory.
+    if self_group != unsafe { libc::getpgrp() } {
+        return None;
+    }
+    if linux_proc_mount_hides_processes()? {
+        return None;
+    }
+    let processes = std::fs::read_dir("/proc").ok()?;
+    for process in processes {
+        let process = process.ok()?;
+        if process.file_name().to_str()?.parse::<u32>().is_err() {
+            continue;
+        }
+        let tasks = match std::fs::read_dir(process.path().join("task")) {
+            Ok(tasks) => tasks,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for task in tasks {
+            let task = task.ok()?;
+            if task.file_name().to_str()?.parse::<u32>().is_err() {
+                continue;
+            }
+            let stat = match std::fs::read(task.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let (process_group, state) = linux_process_group_state(&stat)?;
+            if linux_state_is_live_member(pgid, process_group, state) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_mount_hides_processes() -> Option<bool> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace();
+        let _mount_id = fields.next()?;
+        let _parent_id = fields.next()?;
+        let _device = fields.next()?;
+        let _root = fields.next()?;
+        let mountpoint = fields.next()?;
+        let _mount_options = fields.next()?;
+        fields.find(|field| *field == "-")?;
+        let filesystem = fields.next()?;
+        let _source = fields.next()?;
+        let super_options = fields.next()?;
+        if mountpoint == "/proc" && filesystem == "proc" {
+            return Some(super_options.split(',').any(|option| {
+                option == "hidepid=1" || option == "hidepid=2" || option == "hidepid=4"
+            }));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_group_state(stat: &[u8]) -> Option<(i32, char)> {
+    let rest = &stat[stat.iter().rposition(|byte| *byte == b')')? + 1..];
+    let mut fields = rest
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()? as char;
+    fields.next()?;
+    let process_group = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    Some((process_group, state))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_state_is_live_member(pgid: i32, process_group: i32, state: char) -> bool {
+    process_group == pgid && state != 'Z' && state != 'X'
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_group_state_tests {
+    #[test]
+    fn process_group_state_parses_after_the_last_comm_parenthesis() {
+        assert_eq!(
+            super::linux_process_group_state(b"42 (worker ) name) Z 1 42 42 0"),
+            Some((42, 'Z'))
+        );
+        assert_eq!(
+            super::linux_process_group_state(b"43 (worker) S 1 42 42 0"),
+            Some((42, 'S'))
+        );
+        assert_eq!(
+            super::linux_process_group_state(b"44 (worker\xff) Z 1 42 42 0"),
+            Some((42, 'Z'))
+        );
+        let leader = super::linux_process_group_state(b"42 (worker) Z 1 42 42 0");
+        let worker = super::linux_process_group_state(b"45 (worker) S 1 42 42 0");
+        assert_eq!(leader, Some((42, 'Z')));
+        assert_eq!(worker, Some((42, 'S')));
+        assert!(!super::linux_state_is_live_member(42, 42, leader.unwrap().1));
+        assert!(super::linux_state_is_live_member(42, 42, worker.unwrap().1));
     }
 }
 

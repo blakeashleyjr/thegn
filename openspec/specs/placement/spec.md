@@ -119,6 +119,19 @@ overcommit ceiling computed from an unknown base is meaningless.
 - **THEN** packing skips it with reason `UnknownSpec` while a dedicated
   request may still choose it
 
+### Requirement: Dedicated placements prefer the smallest ready empty host
+
+When several empty hosts are eligible for a dedicated placement, thegn SHALL
+prefer Ready hosts, then the smallest declared spec by CPU and memory ascending.
+Hosts with unknown specs SHALL follow known specs, and host ID SHALL break
+remaining ties. The auto-mode empty-host fallback SHALL use the same order.
+
+#### Scenario: A dedicated placement chooses the smallest declared host
+
+- **WHEN** ready empty hosts with 4-core and 16-core specs are eligible
+- **THEN** the 4-core host is selected and the 16-core host is the first
+  alternate
+
 ### Requirement: Autoscale creates Managed hosts through ordered template lanes with fail-back
 
 thegn SHALL, when no eligible host exists and autoscale is enabled and

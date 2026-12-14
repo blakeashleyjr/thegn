@@ -282,6 +282,10 @@ BugStalker sessions are supported only on Linux x86-64. `setup`, `run`, and
 `attach` refuse on other hosts. `path` still reports the resolved path and tier,
 adds a platform note, and succeeds there. `setup` takes no config and installs
 or verifies the managed copy regardless of an override or `bs` on `PATH`.
+The contained Cargo install currently has no seeded registry cache, and
+`debug setup` has no unsafe-host-install option, so a fresh setup cannot fetch
+BugStalker from crates.io. Install `bs` separately and use `path`, `run`, or
+`attach` to resolve it from PATH instead.
 `path`, `run`, and `attach` use this executable order: the existing
 `[managed_tools.bugstalker].path` override, `PATH`, then the managed BugStalker
 `0.4.6` pin. When the override wins, its `args` are passed to `bs` before the

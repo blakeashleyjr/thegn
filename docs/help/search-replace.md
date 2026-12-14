@@ -38,6 +38,11 @@ Toggle with `Alt` chords while the surface is open:
 | `Alt-h` | include **hidden** files                                                     |
 | `Alt-i` | ignore `.gitignore` (**no-ignore**)                                          |
 
+Literal mode folds ASCII letters only when case-sensitive matching is off.
+Literal whole-word boundaries always use ASCII `\w` characters, regardless of
+the case option. Regex mode uses the regex engine's Unicode case folding and
+word boundaries.
+
 `.git/` is always excluded, symlinks out of the worktree are never followed, and
 results are bounded by `[search] max_results` (a `truncated` marker shows when
 the cap is exceeded). Structural search also has a 5,000 match provider bound;
@@ -49,7 +54,8 @@ Each match snapshots the line it sat on. When you apply, every file is re-read
 and any match whose line **changed since the scan** is skipped and reported
 (never clobbered) — so a concurrent agent edit can't be lost. Writes are
 atomic (temp-then-rename, permissions preserved); a read-only file is reported
-per-file and the rest of the batch still applies. Deselected matches are left
+per-file and the rest of the batch still applies. Invalid or overlapping edit
+spans are reported separately from drift. Deselected matches are left
 byte-identical.
 
 ## Structural rewrites
@@ -76,6 +82,8 @@ When more matches exist than `--max` (default `[search] max_results`) allows,
 the output is marked `(truncated)` and `--apply` is refused rather than
 replacing only the first matches — re-run with `--max 0` (no cap) or a larger
 `--max` to replace every match.
+Filesystem walk and read errors are counted in the CLI output, and the results
+are marked as potentially incomplete.
 Structural results have a separate 5,000 match provider bound that `--max 0`
 cannot raise; narrow the structural query when that limit is reported. For
 structural JSON queries, the array stays on stdout and a truncation notice goes

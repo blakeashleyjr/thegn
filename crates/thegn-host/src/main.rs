@@ -1188,6 +1188,12 @@ fn user_error_message(error: &anyhow::Error) -> String {
     if crate::cmd::session::is_public_request_error(error) {
         return error.to_string();
     }
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::merge_ops::InvalidTargetLocation>())
+    {
+        return "The target repository has an invalid location descriptor; repair its registered location and retry.".to_string();
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
         .iter()
@@ -1232,6 +1238,30 @@ fn user_error_message(error: &anyhow::Error) -> String {
         .is_some()
     {
         return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
+    }
+    if let Some(partial) = error.downcast_ref::<crate::merge_ops::ClearPartialFailure>() {
+        let kept = partial
+            .kept
+            .iter()
+            .take(3)
+            .map(|worktree| crate::merge_sweep::safe_display(worktree))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut message = format!(
+            "Queue clear removed {} row(s) before a later queue operation failed",
+            partial.removed
+        );
+        if !partial.kept.is_empty() {
+            message.push_str(&format!(
+                "; kept {} claimed row(s): {kept}",
+                partial.kept.len()
+            ));
+            if partial.kept.len() > 3 {
+                message.push_str(&format!(" (+{} more)", partial.kept.len() - 3));
+            }
+        }
+        message.push_str(". Retry after checking the merge queue database.");
+        return message;
     }
     "The command could not complete. Check the command options and current daemon state, then retry."
         .to_string()
@@ -1332,6 +1362,30 @@ mod user_error_tests {
         let error = super::public_refusal("the refusal names a validated row 42");
         let message = user_error_message(&error);
         assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn partial_clear_progress_is_shown_with_a_safe_cause_summary() {
+        let error = anyhow::Error::new(crate::merge_ops::ClearPartialFailure {
+            removed: 2,
+            kept: vec!["/repo/claimed".to_string()],
+            cause: anyhow::anyhow!("SQL detail /private/state.db"),
+        });
+        let message = user_error_message(&error);
+        assert!(message.contains("removed 2 row(s)"));
+        assert!(message.contains("kept 1 claimed row(s)"));
+        assert!(message.contains("later queue operation failed"));
+        assert!(!message.contains("SQL detail"));
+        assert!(!message.contains("/private"));
+    }
+
+    #[test]
+    fn malformed_target_location_has_a_safe_cli_diagnostic() {
+        let error = anyhow::Error::new(crate::merge_ops::InvalidTargetLocation);
+        let message = user_error_message(&error);
+        assert!(message.contains("invalid location descriptor"));
+        assert!(message.contains("repair its registered location"));
+        assert!(!message.contains("/repo"));
     }
 
     #[test]

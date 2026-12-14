@@ -15,6 +15,10 @@ explicit mount.
   (`sandbox_hidden::standard_hidden_paths`) on the spec. The argv builders
   reuse the escape planner and mask encoders, so bwrap and OCI share one
   translation and one honour-explicit-mounts rule.
+- **Preserve host path bytes.** Hidden paths remain `PathBuf` values through
+  resolution and mask planning. If a path is not valid UTF-8 and the backend
+  argument format cannot express it losslessly, launch is refused rather than
+  emitting a different path.
 - **Mask, not omit.** `$HOME` stays one read-only bind; each hidden path gets
   an empty tmpfs (directory) or a read-only `/dev/null` bind (file). Rebuilding
   home from an allowlist is the `sealed` design and would break the shell.

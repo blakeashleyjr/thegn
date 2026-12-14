@@ -686,7 +686,13 @@ mod tests {
             Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => {
                 crate::seg::seg_width(l) + crate::seg::seg_width(r)
             }
-            Line::Fill { ch, .. } => UnicodeWidthStr::width(ch.to_string().as_str()) * width,
+            Line::Fill { ch, .. } => {
+                let fill_width = crate::seg::fill_char_width(*ch);
+                match width.checked_div(fill_width) {
+                    None => width,
+                    Some(count) => count * fill_width + width % fill_width,
+                }
+            }
         }
     }
 
@@ -764,7 +770,7 @@ mod tests {
             ch: '界',
             fg: Tok::Slot(S::Text),
         };
-        assert_eq!(line_width(&fill, 3), 6, "three repeated wide glyphs");
+        assert_eq!(line_width(&fill, 3), 3, "one wide glyph and one pad cell");
     }
 
     #[test]

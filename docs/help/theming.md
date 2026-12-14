@@ -101,9 +101,11 @@ performs no network access.
 `theme rename OLD NEW` moves a local theme to a new name: the theme's file is
 renamed with it, because the file name is the theme's identity. The new file is
 written first and the old one removed afterwards, so an interruption never
-loses a theme. It refuses to rename a built-in, the theme you currently have
-selected (select another with `theme set` first), a name another theme already
-uses, or a name that maps to the same file as the old one.
+loses a theme. If removal fails, the warning includes the filesystem error;
+if the old file changed during the rename, the warning says so. It refuses to
+rename a built-in, the theme you currently have selected (select another with
+`theme set` first), a name another theme already uses, or a name that maps to
+the same file as the old one.
 
 User themes live under `$XDG_CONFIG_HOME/thegn/themes` (normally
 `~/.config/thegn/themes`). Files with invalid content are ignored by the

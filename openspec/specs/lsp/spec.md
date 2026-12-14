@@ -6,6 +6,19 @@ TBD - created by archiving change add-generic-lsp-registry. Update Purpose after
 
 ## Requirements
 
+### Requirement: Cancellation callbacks are scoped to their waiter
+
+`CancelToken::on_cancel` SHALL return a registration handle that unregisters its
+callback when dropped. Waiters SHALL retain that handle only while they are
+waiting, so completed, timed-out, or admitted work does not accumulate callbacks
+on a reused token.
+
+#### Scenario: A completed admission releases its cancellation callback
+
+- **WHEN** a queued admission returns after cancellation or timeout
+- **THEN** its cancellation callback is removed from the token while callbacks
+  for active waiters remain available for cancellation
+
 ### Requirement: Arbitrary language servers are declared in one registry
 
 thegn SHALL treat `[[lsp.servers]]` as a full server registry, not an
@@ -93,8 +106,9 @@ admitted FIFO per worktree root,
 with at most four in flight and sixteen queued. A request beyond those limits
 SHALL fail with `Overloaded`. The supervisor SHALL cap live and starting
 server processes at 64 host-wide, 32 per worktree root, and 16 per registry
-key across roots. A start refused by any instance cap SHALL fail promptly
-with a bounded error and SHALL NOT invoke the process starter. Closing or
+key across roots. Unavailable and failed negative-cache slots SHALL NOT
+consume these process caps. A start refused by any instance cap SHALL fail
+promptly with a bounded error and SHALL NOT invoke the process starter. Closing or
 evicting a slot SHALL release its instance capacity.
 Callers coalesced behind a start SHALL be released with not-available when
 that slot is closed, its root is retired, or its registry entry is reconfigured,
@@ -213,14 +227,18 @@ MUST NOT spawn a server.
 - **THEN** the LSP section shows all three with their keys, extensions, and
   resolved-or-missing state, and no server process is started
 
-### Requirement: Local servers join the shared resource ceilings
+### Requirement: Local servers use the shared resource ceilings when available
 
 thegn SHALL wrap locally spawned language-server argv with the shared
-background resource wrap so servers run inside `thegn.slice` under
-`[sandbox.limits]`. The wrap MUST be fail-safe: an unpublished slice
-policy or unusable `systemd-run` runs the server exactly as before.
-Bridged (`from_io`) servers are bounded by their sandbox and MUST NOT be
-wrapped by the host.
+background resource wrapper so servers join `thegn.slice` under
+`[sandbox.limits]` when the wrapper can target that slice. In best-effort mode,
+the server SHALL still start when the local scope cannot join the shared slice;
+thegn SHALL log that aggregate containment was not applied. With
+`[lsp].require_containment = true`, thegn SHALL refuse to start a local server
+that cannot join the slice. An unpublished slice policy permits the normal
+launch in best-effort mode because no aggregate policy is active. Bridged
+(`from_io`) servers are bounded by their sandbox and MUST NOT be wrapped by the
+host.
 
 #### Scenario: A hungry server is bounded by the slice
 
@@ -228,10 +246,18 @@ wrapped by the host.
 - **THEN** its process runs inside `thegn.slice` and counts against
   `cpu_total`/`memory_total` alongside panes and background jobs
 
-#### Scenario: The wrap never breaks the server
+#### Scenario: Best-effort launch continues without containment
 
-- **WHEN** the slice policy is unpublished or `systemd-run` is unusable
-- **THEN** the server is spawned unwrapped, exactly as today
+- **WHEN** the slice policy is unpublished, or is active but the local scope is
+  unusable or cannot be placed in `thegn.slice`, and containment is best-effort
+- **THEN** the server starts normally; if an active policy could not be applied,
+  thegn logs a warning
+
+#### Scenario: Required containment refuses an outside-slice launch
+
+- **WHEN** a local server cannot join `thegn.slice` and
+  `[lsp].require_containment = true`
+- **THEN** the server is not started and the request reports why
 
 ### Requirement: Local server launches isolate credentials and attest executables
 
@@ -349,3 +375,18 @@ text SHALL occur only when projecting into string-based UI models.
 - **WHEN** a server returns a URI with an unsupported scheme, ambiguous
   authority, query, fragment, invalid escape, or encoded path separator
 - **THEN** the location is rejected instead of being treated as a path
+
+### Requirement: Lost diagnostics remain visibly incomplete until resynchronized
+
+When a diagnostic loss cannot be marked per document because the mark budget
+is exhausted, the host SHALL mark the stream wide and retain that loss until
+every stored document covered at escalation has received a complete
+publication, or the stream is retired. Complete publications for unrelated
+documents SHALL NOT clear the escalated loss.
+
+#### Scenario: An unrelated document completes after loss escalation
+
+- **WHEN** document-mark capacity is exhausted and another document in the
+  same stream receives a complete publication
+- **THEN** the escalated stream loss remains visible until all stored documents
+  covered by the escalation have completed publication

@@ -21,8 +21,10 @@ use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
 use thegn_core::semantic::{self, Entity, EntitySummary, Lang};
 use thegn_core::semantic_graph::{
-    BlastRadius, CallerRef, ChangedEntity, compute_blast_radius, entity_id, is_test_entity,
+    BlastRadius, CallerRef, ChangedEntity, compute_blast_radius, entity_id_at, is_test_entity,
 };
+#[cfg(test)]
+use thegn_core::semantic_graph::entity_id;
 use thegn_core::store::{SemEdgeRow, SemEntityRow, SemanticStore};
 use thegn_svc::lsp::{CancelToken, LspError, Position, path_to_uri_os};
 
@@ -234,7 +236,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         let hash = source_hash(&src);
         // The prefix invalidates hashes written before outgoing edges were
         // reconciled. Those entries must pass through reconciliation once.
-        let completed_hash = format!("semantic-graph-v2:{hash}");
+        let completed_hash = format!("semantic-graph-v4:{hash}");
         if db.file_source_hash(&abs_s).ok().flatten().as_deref()
             == Some(completed_hash.as_str())
         {
@@ -335,7 +337,7 @@ fn build_graph_with_loc_and_file_persist_hook(
             else {
                 continue;
             };
-            let callee_id = entity_id(&root_s, &abs_s, &ent.name, ent.kind);
+            let callee_id = entity_id_at(&root_s, &abs_s, &ent.name, ent.kind, ent.start_line);
             callee_ids.push(callee_id.clone());
             // Query position = the symbol's name; fall back is to skip (a
             // keyword-position query yields no references for most servers).
@@ -377,7 +379,13 @@ fn build_graph_with_loc_and_file_persist_hook(
                 let Some(caller) = parse.entities.iter().rev().find(|e| e.contains(cline)) else {
                     continue;
                 };
-                let caller_id = entity_id(&root_s, &cfile, &caller.name, caller.kind);
+                let caller_id = entity_id_at(
+                    &root_s,
+                    &cfile,
+                    &caller.name,
+                    caller.kind,
+                    caller.start_line,
+                );
                 let is_test = is_test_entity(&cfile, &caller.name);
                 caller_upserts.push(SemEntityRow {
                     id: caller_id.clone(),
@@ -454,7 +462,7 @@ fn prune_edge_rows(
     let lines: Vec<&str> = src.lines().collect();
     let by_id: HashMap<String, &Entity> = entities
         .iter()
-        .map(|e| (entity_id(root, abs_file, &e.name, e.kind), e))
+        .map(|e| (entity_id_at(root, abs_file, &e.name, e.kind, e.start_line), e))
         .collect();
     let stale: Vec<(String, String)> = edges
         .into_iter()
@@ -594,7 +602,7 @@ fn collect_changed_and_callers(
     for (file, changes) in &summary.per_file {
         let abs = root.join(file).to_string_lossy().into_owned();
         for ch in changes {
-            let id = entity_id(&root_s, &abs, &ch.name, ch.kind);
+            let id = entity_id_at(&root_s, &abs, &ch.name, ch.kind, ch.start_line);
             let callers: Vec<CallerRef> = caller_lookup(&id)
                 .map_err(|error| anyhow::anyhow!("semantic caller lookup failed: {error}"))?
                 .into_iter()
@@ -655,7 +663,7 @@ fn entity_rows(repo: &str, abs_file: &str, entities: &[Entity], hash: &str) -> V
     entities
         .iter()
         .map(|e| SemEntityRow {
-            id: entity_id(repo, abs_file, &e.name, e.kind),
+            id: entity_id_at(repo, abs_file, &e.name, e.kind, e.start_line),
             file: abs_file.to_string(),
             name: e.name.clone(),
             kind: e.kind,
@@ -824,7 +832,7 @@ mod tests {
 
         // Seed a caller edge for the changed entity, then it enriches.
         let abs = root.join("src/lib.rs").to_string_lossy().into_owned();
-        let callee = entity_id("/wt", &abs, "target", EntityKind::Function);
+        let callee = entity_id_at("/wt", &abs, "target", EntityKind::Function, 10);
         let caller = entity_id("/wt", "/wt/src/use.rs", "user", EntityKind::Function);
         db.upsert_entity(&SemEntityRow {
             id: caller.clone(),
@@ -975,7 +983,7 @@ mod tests {
         let repo = committed_repo(&[("src/a.rs", a_old), ("src/b.rs", b_src)]);
         std::fs::write(
             repo.path().join("src/a.rs"),
-            "pub fn keeps() { g(); }\npub fn drops() { gg(); }\n",
+            "\npub fn keeps() { g(); }\npub fn drops() { gg(); }\n",
         )
         .unwrap();
 
@@ -992,19 +1000,23 @@ mod tests {
             &entity_rows(&root_s, &b, &b_entities, &source_hash(b_src)),
         )
         .unwrap();
-        let g = entity_id(&root_s, &b, "g", thegn_core::semantic::EntityKind::Function);
-        let keeps = entity_id(
+        let g = entity_id_at(&root_s, &b, "g", thegn_core::semantic::EntityKind::Function, 1);
+        let keeps = entity_id_at(
             &root_s,
             &a,
             "keeps",
             thegn_core::semantic::EntityKind::Function,
+            1,
         );
-        let drops = entity_id(
+        let drops = entity_id_at(
             &root_s,
             &a,
             "drops",
             thegn_core::semantic::EntityKind::Function,
+            2,
         );
+        // Edges were recorded against the indexed (old) entity ids; the edited
+        // file moves both functions down a line.
         let edge = |src: &str| SemEdgeRow {
             src_id: src.to_string(),
             dst_id: g.clone(),
@@ -1061,11 +1073,12 @@ mod tests {
     fn failed_outgoing_edge_deletion_stays_retryable() {
         let root = "/wt";
         let file = "/wt/src/a.rs";
-        let src_id = entity_id(
+        let src_id = entity_id_at(
             root,
             file,
             "caller",
             thegn_core::semantic::EntityKind::Function,
+            1,
         );
         let edge = SemEdgeRow {
             src_id: src_id.clone(),

@@ -21,6 +21,11 @@ thegn SHALL manage terminal environments (local, ssh, mosh, container) persisted
 - **WHEN** a git-dependent query runs against a terminal group
 - **THEN** it returns empty/None without raising an error
 
+#### Scenario: SSH option arguments do not split a host group
+
+- **WHEN** terminals connect to the same host with different SSH options
+- **THEN** their sidebar rows share one host group based on the SSH target
+
 ### Requirement: A terminal is one shell, reachable from any workspace
 
 A terminal SHALL have at most one live session at a time regardless of which
@@ -52,6 +57,28 @@ terminal with no live and no persisted session spawns a new one.
 - **THEN** the surviving active tab remains selected and ordinal tab titles are
   renumbered to match the remaining tabs
 
+### Requirement: Restored history does not hide a hung fallback shell
+
+When a daemon session falls back to a fresh shell, the startup watchdog SHALL
+measure output produced since that fallback moment. Repainted persisted
+scrollback is historical context and MUST NOT count as output from the fresh
+shell or prevent the watchdog from swapping a shell that stays silent past its
+deadline.
+
+#### Scenario: A fallback shell stays silent after scrollback is restored
+
+- **WHEN** a daemon session falls back, persisted scrollback is repainted, and
+  the fresh shell produces no output before its watchdog deadline
+- **THEN** the pane remains eligible for the watchdog swap despite the visible
+  restored history
+
+#### Scenario: Degraded panes in one remote tab share the extended window
+
+- **WHEN** two degraded panes in one remote tab reach the base watchdog
+  deadline during the same event-loop tick
+- **THEN** both entries remain armed while the tab's one-time extension starts,
+  and both remain guarded through the shared doubled window
+
 ### Requirement: Connection kind drives the spawned process
 
 A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HOME`, while `ssh`/`mosh` exec the connection binary instead of `$SHELL`, degrading gracefully when the binary is unavailable.
@@ -60,6 +87,35 @@ A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HO
 
 - **WHEN** an `ssh` terminal is opened
 - **THEN** the pane execs `ssh <connection>` rather than a local shell
+
+#### Scenario: Registered SSH host keeps its connection settings
+
+- **WHEN** the user creates a terminal from a registered SSH host
+- **THEN** its SSH command carries the configured port, jump host, identity,
+  ssh config, agent forwarding and extra arguments through to the pane
+
+#### Scenario: Registered SSH arguments retain their boundaries
+
+- **WHEN** a registered SSH host has an identity path, SSH config path or extra
+  argument containing whitespace
+- **THEN** the pane receives each configured value as one SSH argument
+
+#### Scenario: Manual SSH name uses the connection target
+
+- **WHEN** a manual SSH connection includes options or a remote command
+- **THEN** the generated terminal name uses the first target after its options,
+  not a later remote-command argument
+
+#### Scenario: SSH option values do not become the terminal host
+
+- **WHEN** a manual SSH or Mosh connection uses options with values, including
+  grouped OpenSSH short options
+- **THEN** the generated terminal name uses the destination host
+
+#### Scenario: SSH jump host does not change terminal grouping
+
+- **WHEN** terminals connect to the same host with and without SSH options
+- **THEN** they share one sidebar host group whose label is the destination
 
 #### Scenario: Missing connection binary
 

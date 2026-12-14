@@ -1131,10 +1131,11 @@ impl Workspace {
                 command,
             );
         }
-        let direct = thegn_core::shellinv::direct_argv(command);
+        let shell = thegn_core::util::shell();
+        let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command));
+            .unwrap_or_else(|| gate_shell_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1142,8 +1143,12 @@ impl Workspace {
                 worktree: self.repo.root.path().to_string_lossy().into_owned(),
             },
         );
-        let exec_confirmed =
-            direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let exec_confirmed = direct.is_some()
+            && !matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            );
         let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
@@ -1312,10 +1317,11 @@ impl NativeWorkspace {
                 command,
             );
         }
-        let direct = thegn_core::shellinv::direct_argv(command);
+        let shell = thegn_core::util::shell();
+        let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command));
+            .unwrap_or_else(|| gate_shell_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1323,8 +1329,12 @@ impl NativeWorkspace {
                 worktree: self.repo.to_string_lossy().into_owned(),
             },
         );
-        let exec_confirmed =
-            direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let exec_confirmed = direct.is_some()
+            && !matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            );
         let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
@@ -1628,6 +1638,18 @@ fn sealed_command(
     crate::gate_sandbox::scrub_sealed_env(&mut command, &spec.env);
     let scope_wrapped = systemd_scope_argv(&argv);
     Ok((command, false, env_file, scope_wrapped))
+}
+
+fn gate_shell_argv(shell: &str, command: &str) -> Vec<String> {
+    if thegn_core::shellinv::flavor_of(shell) == thegn_core::shellinv::ShellFlavor::Pwsh {
+        let command = format!(
+            "try {{ {command} }} catch \
+             [System.Management.Automation.CommandNotFoundException] {{ exit 127 }}"
+        );
+        thegn_core::shellinv::run_argv(shell, &command)
+    } else {
+        thegn_core::shellinv::run_argv(shell, command)
+    }
 }
 
 /// Run a prepared gate command under the shared capture (timeout and reap).

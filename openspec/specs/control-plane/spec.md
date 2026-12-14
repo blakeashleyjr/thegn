@@ -12,6 +12,32 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Voice worker startup failures reach the parent as failures
+
+The native voice worker SHALL emit a bounded `Failed` protocol event when its
+startup request is missing, malformed, or disables voice. Startup diagnostics
+SHALL NOT include request values, which may contain credentials. The parent
+SHALL surface the failure reason through its existing voice session failure
+path rather than reporting that the worker exited without a final transcript.
+
+#### Scenario: The voice worker receives an invalid startup request
+
+- **WHEN** the worker cannot decode its request or the request disables voice
+- **THEN** it emits a credential-free `Failed` event and the parent reports the
+  failure through the voice session status
+
+### Requirement: Zone assignment picker reports every omitted zone
+
+The zone assignment picker SHALL show the true number of zones omitted by its
+visible row cap, including zones beyond any hydration display limit. The count
+SHALL include only eligible zones after excluding the reserved `-` name used
+to unassign a workspace.
+
+#### Scenario: The zone catalog contains more than sixty-four zones
+
+- **WHEN** the picker displays its capped zone list
+- **THEN** the `+N more` row counts every zone that is not displayed
+
 ### Requirement: HTTP session IDs stay within one URL path segment
 
 The typed HTTP control client SHALL percent-encode a session ID as one path
@@ -696,6 +722,12 @@ The compositor SHALL surface the persistent lifecycle: a statusbar chip MUST ind
 - **WHEN** the user invokes "Quit and kill sessions"
 - **THEN** all daemon-backed sessions belonging to the UI session are killed best-effort and the compositor exits
 
+#### Scenario: A different quit kind gets its own confirmation
+
+- **WHEN** quit confirmation is enabled, a detach confirmation is open, and the confirmation
+  handler receives a quit-and-kill request
+- **THEN** the kill confirmation is shown before any sessions are killed
+
 #### Scenario: Exit reports kept sessions
 
 - **WHEN** the compositor exits leaving N > 0 detached daemon sessions
@@ -1101,6 +1133,11 @@ dropping one.
   a running compositor
 - **THEN** the forked session is grafted as a sibling split beside the source
   pane
+
+#### Scenario: A failed UI fork is reported
+
+- **WHEN** a UI fork request cannot reach the daemon or the daemon refuses it
+- **THEN** the compositor shows an alert toast with the failure reason
 
 #### Scenario: Fork into a fresh worktree
 
@@ -1509,13 +1546,23 @@ respect backpressure, and stop when the pane is closed or detached.
 ### Requirement: Shared layouts bind to live authenticated sessions
 
 The daemon SHALL resolve a shared layout against a live registered workspace,
-the live pane roster, and the authenticated pairing that admitted the client
-before serving a layout read or write. Seed paths SHALL equal the registered
-workspace path and every seed pane SHALL identify a live pane in that workspace;
-client-supplied ids or paths SHALL not create authority. Layout snapshots and
-updates SHALL carry the session identity, a daemon epoch, and a monotonic
-sequence. A changed registration, missing owner admission, unknown pane, or
-stale epoch/sequence SHALL be rejected without changing the layout.
+the authenticated pairing that admitted the client, and the binding owner
+before serving a layout read or write. Reads SHALL validate the existing
+snapshot's binding and pane-id shape without requiring every stored pane to
+remain in the live pane roster. Seed paths SHALL equal the registered workspace
+path and every seed pane SHALL identify a live pane in that workspace. Submitted
+update panes SHALL also identify live panes in that workspace; client-supplied
+ids or paths SHALL not create authority. Layout snapshots and updates SHALL
+carry the session identity, a daemon epoch, and a monotonic sequence. A changed
+registration, missing owner admission, unknown pane in a seed or submitted
+update, or stale epoch/sequence SHALL be rejected without changing the layout.
+
+#### Scenario: A stored layout remains editable after one pane exits
+
+- **WHEN** a pane listed in a live session's stored layout exits
+- **THEN** the layout remains readable while its binding is live, and the owner
+  can submit an update that removes the exited pane; newly submitted pane ids
+  MUST still belong to the bound workspace's live roster
 
 #### Scenario: stale peer update
 

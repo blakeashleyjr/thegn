@@ -334,6 +334,16 @@ pub trait WorktreeAuxStore {
         state: &str,
     ) -> Result<()>;
 
+    /// Mark this share generation as stopping without replacing a row owned by another
+    /// generation. Preserve an existing endpoint; create a row only when no row exists.
+    fn mark_share_stopping_if_owned(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+    ) -> Result<bool>;
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>>;
 
@@ -538,6 +548,12 @@ pub trait WorktreeAuxStore {
 
     /// The whole queue, oldest-queued first (the fold order + UI feed).
     fn list_merge_queue(&self) -> Result<Vec<MergeQueueRow>>;
+
+    /// Queue rows and their enqueue repository identities from one database
+    /// snapshot. A same-path re-enqueue must not pair an old row with new identity.
+    fn list_merge_queue_with_enqueue_identity(
+        &self,
+    ) -> Result<Vec<(MergeQueueRow, Option<MergeEnqueueIdentity>)>>;
 
     /// Atomically acquire one eligible queue row and its fencing generation.
     fn admit_merge_claim(&self, request: &MergeClaimRequest) -> Result<Option<MergeClaim>>;

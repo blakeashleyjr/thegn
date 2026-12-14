@@ -85,6 +85,11 @@ failures rather than swallowing them.
 - **WHEN** no container engine is detected on the machine
 - **THEN** the Containers tab does not appear
 
+#### Scenario: A paused container is shown as paused
+
+- **WHEN** a container runtime reports an `Up` status containing `(Paused)`
+- **THEN** the Containers tab labels it `paused` and does not report it as running
+
 ### Requirement: Expensive container sampling is gated on visibility
 
 The ambient refresh SHALL keep only the cheap container listing (names,
@@ -120,6 +125,11 @@ executing (`--yes` for non-interactive use); volumes whose role labels mark
 persistent user state SHALL be skipped and named in the listing. With
 `--host <name>`, the same ownership-filtered prune SHALL execute on the
 provisioned host over its existing control channel with bounded timeouts.
+A paused container SHALL be shown as paused and excluded from prune plans;
+Docker image tags SHALL be pruned by managed reference so every owned tag can
+be removed without targeting foreign tags that share an image ID. A Docker
+image reported under multiple owned tags SHALL count once toward image count
+and reclaimable size.
 A prune MUST report a resource as removed only when its removal command
 exited zero; resources the runtime refused SHALL be named and the command
 SHALL exit non-zero. For `--host <name>`, a listing that fails (transport
@@ -158,6 +168,18 @@ sweep) — never on a background schedule.
 - **WHEN** `docker` resolves to the podman-docker shim and podman and docker
   list the same running container
 - **THEN** the ambient container listing shows that container once
+
+#### Scenario: Prune skips paused containers
+
+- **WHEN** an owned container is paused and another owned container is stopped
+- **THEN** prune leaves the paused container in place and removes the stopped
+  container
+
+#### Scenario: Docker prune removes each owned tag once per image size
+
+- **WHEN** Docker reports one image under two managed tags and a foreign tag
+- **THEN** prune targets both managed references, preserves the foreign
+  reference, and counts the image size once
 
 #### Scenario: Host prune stays inside the label
 

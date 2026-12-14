@@ -16,6 +16,16 @@ A profile SHALL run as its own OS process rooted at a profile scope resolved fro
 - **THEN** its DB, logs, activity, and sockets resolve under `profiles/work/`
   while worktrees stay at their existing absolute paths
 
+#### Scenario: Selecting the default profile from a named profile's pane
+
+- **WHEN** a process inherits a named profile's rerooted environment (its
+  `THEGN_PROFILE` marker and `THEGN_DIR` at that profile's root) and is started
+  with `--profile default`
+- **THEN** `THEGN_DIR` and `XDG_STATE_HOME` are restored to the shared base and
+  the pre-profile state home, the profile marker is removed, and credential
+  variables still pinned to the named profile's root are unset, so the DB, logs
+  and credentials resolve to the default profile
+
 #### Scenario: Singleton per profile
 
 - **WHEN** a second process starts for an already-running profile
@@ -127,11 +137,13 @@ identities, tokens, accounts, pairings, secrets, layouts, global caches, queue
 state, or other profile-global data.
 
 The transferable set SHALL additionally include the source worktree
-registration when present, selected sidebar ui_state rows under the exact
-collapse:<group>, pin:<group>, and pin_ordinal:<group> segments, every
+registration when present, selected sidebar ui_state rows whose key values
+exactly match collapse:<group>, pin:<group>, or pin_ordinal:<group>, every
 agent_dispatches row for the path, its agent_dispatch_notes, and only the
-active session's session_state.pin_state. It MUST preserve cwd data without
-printing its contents. By default, it MUST drop pane commands, scrollback,
+active session's session_state.pin_state. It MUST preserve cwd data whose
+absolute paths are inside the moved worktree, without printing its contents.
+Cwd hints outside the moved worktree, relative paths, and malformed cwd data
+MUST be omitted from the imported state. By default, it MUST drop pane commands, scrollback,
 dispatch reports, free-form dispatch notes, and dispatch note rows. With
 `--include-history`, it MUST preserve those content-history fields without
 printing their contents. Artifact and chunk paths are dropped. It MUST exclude
@@ -263,3 +275,9 @@ appended in a stable, deterministic order rather than reordering the known ones.
 - **WHEN** the order is read or written
 - **THEN** it resolves under the real `XDG_CONFIG_HOME` (never a rerooted
   per-profile state root), so every profile's process observes one shared order
+
+#### Scenario: Order writes are atomic
+
+- **WHEN** the order is saved while another process reads or saves it
+- **THEN** the file is replaced by a same-directory rename, so readers observe
+  either the previous or the new complete order, never a truncated file

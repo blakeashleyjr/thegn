@@ -657,7 +657,7 @@ pub struct SandboxSpec {
     /// sibling git repositories (`crate::sandbox_hidden::standard_hidden_paths`).
     /// bwrap and local podman/docker mask each one exposed by a bind; systemd
     /// makes it inaccessible. Empty for every other profile and placement.
-    pub hidden_paths: Vec<String>,
+    pub hidden_paths: Vec<PathBuf>,
     /// Named volumes bound to a devcontainer owner id; empty for every non-devcontainer launch.
     pub volume_owners: Vec<(String, String)>,
     /// The launch's resolved egress plan. Added by WS00-P1-03 and always `None`
@@ -799,6 +799,8 @@ pub enum RefusalClass {
     NetworkUnexpressible,
     /// An environment override or blocked environment name cannot be rendered safely.
     InvalidEnvironment,
+    /// A hidden host path contains bytes the backend argv can only represent lossily.
+    HiddenPathUnrepresentable,
 }
 
 impl RefusalClass {
@@ -822,6 +824,7 @@ impl RefusalClass {
             Self::ContainerOwner => "container-owner",
             Self::NetworkUnexpressible => "network-unexpressible",
             Self::InvalidEnvironment => "invalid-environment",
+            Self::HiddenPathUnrepresentable => "hidden-path-unrepresentable",
         }
     }
 
@@ -880,6 +883,9 @@ impl RefusalClass {
             Self::InvalidEnvironment => {
                 "use environment variable names matching [A-Za-z_][A-Za-z0-9_]* and values without NUL bytes"
             }
+            Self::HiddenPathUnrepresentable => {
+                "rename the hidden path so its name is valid UTF-8, then relaunch"
+            }
         }
     }
 }
@@ -925,7 +931,11 @@ impl EnterError {
                 "sandbox entry refused [{}]{}: {}",
                 refusal.class.label(),
                 match refusal.path.as_deref() {
-                    Some(path) => format!(" at `{}`", path.escape_debug()),
+                    // escape_debug keeps U+FFFD; spell it out so a lossy path is visible.
+                    Some(path) => format!(
+                        " at `{}`",
+                        path.escape_debug().to_string().replace('\u{fffd}', "\\u{fffd}")
+                    ),
                     None => String::new(),
                 },
                 refusal.class.remediation()
@@ -1192,6 +1202,7 @@ fn launchable_guarded<'a>(
     control_dirs: &[std::path::PathBuf],
     protected_dirs: &[std::path::PathBuf],
 ) -> Result<std::borrow::Cow<'a, SandboxSpec>, EnterError> {
+    validate_hidden_paths(spec)?;
     admit_volumes(spec)?;
     if let Some(message) = compose_policy_refusal(spec) {
         return Err(refusal(spec, RefusalClass::ComposePolicy, None, message));
@@ -1339,6 +1350,23 @@ fn launchable_guarded<'a>(
         })?;
     }
     Ok(view)
+}
+
+/// Refuse a sandbox whose hidden host paths cannot be represented losslessly
+/// in backend arguments. Host preparation calls this before reusing a cached
+/// runtime failure, because this is a policy decision rather than a probe miss.
+pub fn validate_hidden_paths(spec: &SandboxSpec) -> Result<(), EnterError> {
+    if let Some(path) = spec.hidden_paths.iter().find(|path| path.to_str().is_none()) {
+        let display = path.to_string_lossy().into_owned();
+        return Err(refusal(
+            spec,
+            RefusalClass::HiddenPathUnrepresentable,
+            Some(display),
+            "a hidden host path cannot be expressed losslessly by sandbox backend arguments"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3070,7 +3098,7 @@ fn resolve_placed_with(
             cfg.file_access,
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
         ) {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = std::env::var_os("HOME").unwrap_or_default();
         crate::sandbox_hidden::standard_hidden_paths(
             std::path::Path::new(&home),
             crate::sandbox_backend::host_os(),
@@ -3587,7 +3615,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         if let Some(argv) = m::mgmt_image_list_argv(backend)
             && let Some(out) = run(&prefix, &argv)
         {
-            fp.images += m::parse_owned_images(&out).len() as u64;
+            fp.images += m::owned_image_count(&m::parse_owned_images(&out));
         }
         if let Some(argv) = m::mgmt_volume_list_argv(backend)
             && let Some(out) = run(&prefix, &argv)
@@ -3597,12 +3625,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         match m::mgmt_df_argv(backend).and_then(|argv| run(&prefix, &argv)) {
             Some(out) => {
                 let du = m::parse_system_df(&out);
-                fp.disk.images.0 += du.images.0;
-                fp.disk.images.1 += du.images.1;
-                fp.disk.containers.0 += du.containers.0;
-                fp.disk.containers.1 += du.containers.1;
-                fp.disk.volumes.0 += du.volumes.0;
-                fp.disk.volumes.1 += du.volumes.1;
+                fp.add_disk_usage(du);
             }
             None => fp.partial = true,
         }
@@ -4421,24 +4444,82 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
 /// Tries all OCI backends; logs best-effort failures at debug level. Intended for background
 /// cleanup when a worktree is closed and only its path is known (no cfg/loc).
 pub fn teardown_by_path(worktree: &str) {
-    let name = container_name(worktree);
     let state_home = util::xdg_state_home();
-    let projects =
-        crate::sandbox_compose::teardown_projects_in(&state_home, std::path::Path::new(worktree));
     let placement = Placement::Local;
-    for b in Backend::oci_runtimes() {
-        if available(&placement, b) == RuntimeProbe::Present {
-            run_teardown_argvs(&placement, b, teardown_argvs(b, None, &name, &projects));
-        }
-    }
+    teardown_by_path_with(
+        &state_home,
+        std::path::Path::new(worktree),
+        &placement,
+        |backend| available(&placement, backend),
+        run_control_t_owned,
+    );
     let record = state_home.join("thegn/compose-projects").join(format!(
         "{}.adopted",
-        crate::sandbox_compose::hashed_project_name(&name, std::path::Path::new(worktree))
+        crate::sandbox_compose::hashed_project_name(
+            &container_name(worktree),
+            std::path::Path::new(worktree)
+        )
     ));
     if let Err(error) = std::fs::remove_file(record)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::debug!(target: "thegn::sandbox", %error, "unable to remove Compose adoption record");
+    }
+}
+
+fn teardown_by_path_with(
+    state_home: &std::path::Path,
+    worktree: &std::path::Path,
+    placement: &Placement,
+    mut probe: impl FnMut(Backend) -> RuntimeProbe,
+    mut run: impl FnMut(&Placement, &[String], Duration) -> Option<bool>,
+) {
+    let name = container_name(&worktree.to_string_lossy());
+    let registered = crate::sandbox_compose::registered_project_records(state_home, worktree);
+    let mut projects =
+        crate::sandbox_compose::teardown_projects_for(state_home, &name, &[worktree]);
+    projects.retain(|project| {
+        !registered
+            .iter()
+            .any(|record| record.project.as_str() == project.as_str())
+    });
+    for backend in Backend::oci_runtimes() {
+        if probe(backend) == RuntimeProbe::Present {
+            run_teardown_argvs(
+                placement,
+                backend,
+                teardown_argvs(backend, None, &name, &projects),
+                &mut run,
+            );
+        }
+    }
+
+    for record in registered {
+        let Some(argv) = crate::sandbox_compose::down_argv_for(
+            record.backend,
+            record.oci_host.as_deref(),
+            &record.project,
+        ) else {
+            continue;
+        };
+        match run(
+            placement,
+            &placement.control_argv(&argv),
+            crate::sandbox_compose::COMPOSE_DOWN_TIMEOUT,
+        ) {
+            Some(true) => crate::sandbox_compose::forget_registered_project_in(state_home, &record),
+            Some(false) => tracing::debug!(
+                backend = record.backend.label(),
+                project = %record.project,
+                "sandbox Compose project teardown failed; retaining its registration"
+            ),
+            None => tracing::debug!(
+                backend = record.backend.label(),
+                project = %record.project,
+                "sandbox Compose project teardown unavailable or timed out; retaining its \
+                 registration"
+            ),
+        }
     }
 }
 
@@ -4570,14 +4651,19 @@ pub(crate) fn teardown_projects_for_loc(
     crate::sandbox_compose::teardown_projects_for(state_home, name, &worktrees)
 }
 
-fn run_teardown_argvs(placement: &Placement, backend: Backend, argvs: Vec<Vec<String>>) {
+fn run_teardown_argvs(
+    placement: &Placement,
+    backend: Backend,
+    argvs: Vec<Vec<String>>,
+    run: &mut impl FnMut(&Placement, &[String], Duration) -> Option<bool>,
+) {
     for argv in argvs {
         let timeout = if argv.iter().any(|arg| arg == "down") {
             crate::sandbox_compose::COMPOSE_DOWN_TIMEOUT
         } else {
             PROBE_TIMEOUT
         };
-        match run_control_t_owned(placement, &argv, timeout) {
+        match run(placement, &placement.control_argv(&argv), timeout) {
             Some(true) => {}
             Some(false) => {
                 tracing::debug!(backend = backend.label(), "sandbox teardown command failed")
@@ -7583,7 +7669,11 @@ fn prune_with(
             };
             for c in rows
                 .iter()
-                .filter(|c| c.ours && !m::container_running(&c.status))
+                .filter(|c| {
+                    c.ours
+                        && !m::container_running(&c.status)
+                        && m::container_health(&c.status) != m::Health::Paused
+                })
             {
                 if let Some(owned) = m::OwnedContainer::claim(&c.name) {
                     let sub = m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned);

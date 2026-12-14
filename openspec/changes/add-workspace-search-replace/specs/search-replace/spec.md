@@ -11,7 +11,10 @@ edit MUST supersede the previous search via a generation token, stale batches
 MUST be discarded at the drain, and the worker MUST observe cancellation
 between batches so an abandoned search stops consuming CPU. The result set
 MUST be bounded by `[search] max_results` with an explicit truncation
-indicator, and an idle open surface MUST cost nothing (no polling, no ticks).
+indicator. Filesystem walk and read errors MUST be counted and surfaced in the
+CLI footer or overlay status so a partial result set is not presented as
+complete. Individual read failures MUST NOT fail the whole search. An idle
+open surface MUST cost nothing (no polling, no ticks).
 
 #### Scenario: Results stream while the user types
 
@@ -26,6 +29,12 @@ indicator, and an idle open surface MUST cost nothing (no polling, no ticks).
 - **THEN** the loop keeps compositing frames, results arrive via channel
   drains on waker pulses, and an idle wake still yields a `Skip` render plan
 
+#### Scenario: Filesystem errors identify incomplete results
+
+- **WHEN** a workspace search encounters an unreadable file or a walk error
+- **THEN** the search continues and reports how many filesystem entries were
+  skipped because of errors
+
 ### Requirement: A dedicated surface previews and selectively applies replacements
 
 thegn SHALL provide a focusable Search & Replace surface with query and
@@ -37,6 +46,13 @@ show a before/after preview rendered without touching the filesystem, an
 invalid regex MUST surface as an inline error without starting a search, and
 a match row MUST offer an editor-seam handoff opening the file at that line.
 Surface state persists for the session only — no database write.
+
+Literal mode SHALL use ASCII `\w` characters for whole-word boundaries
+regardless of the case-sensitivity option. With case-sensitive matching
+disabled, literal mode SHALL fold ASCII letters only; regex mode SHALL use the
+regex engine's Unicode case folding and word boundaries. Glob matching SHALL
+memoize repeated suffix states so user-supplied `**` patterns do not cause
+exponential backtracking.
 
 #### Scenario: A toggled-off match is not applied
 
@@ -50,6 +66,18 @@ Surface state persists for the session only — no database write.
 - **THEN** each match's preview shows the captured name substituted before
   any apply happens
 
+#### Scenario: Literal and regex modes have explicit case semantics
+
+- **WHEN** the user searches for `é` with case sensitivity disabled
+- **THEN** literal mode does not match `É`, while regex mode may match it under
+  Unicode case folding
+
+#### Scenario: Repeated double-star globs stay bounded
+
+- **WHEN** a long path is checked against a glob with several `**` groups and
+  repeated literal suffixes
+- **THEN** the matcher evaluates each pattern and path offset state at most once
+
 ### Requirement: Replacements apply through one guarded write path
 
 All replacement writes — from the surface, the CLI, and the structural tier —
@@ -59,15 +87,23 @@ snapshot still holds (a drifted match MUST be skipped and reported, never
 applied against changed content), applies edits bottom-up, and writes
 atomically (temp-then-rename in place, permissions preserved). The path MUST
 confine writes to the worktree root (no symlink escape) and MUST always
-exclude `.git/`. One file's failure (read-only, permission denied) MUST be
-reported per-file without aborting the batch, and the apply summary MUST be
-surfaced — never silently swallowed.
+exclude `.git/`. Invalid or overlapping spans MUST be counted separately from
+matches skipped because the source changed. One file's failure (read-only,
+permission denied) MUST be reported per-file without aborting the batch, and
+the apply summary MUST be surfaced — never silently swallowed.
 
 #### Scenario: A file changed since the scan is skipped
 
 - **WHEN** a matched line was modified between search and apply
 - **THEN** that match is skipped, the report names the file as drifted, and
   the other files' replacements still apply
+
+#### Scenario: An invalid edit span is not reported as drift
+
+- **WHEN** an edit span is out of range or overlaps another accepted span on an
+  unchanged line
+- **THEN** the apply summary counts it as invalid and leaves the drift count at
+  zero
 
 #### Scenario: A read-only worktree reports instead of aborting
 
@@ -101,9 +137,11 @@ support, a `SeamError`-classified error type, and a cheap offline `Probe` in
 `thegn doctor`. The ast-grep implementation MUST invoke the vendor CLI
 argv-only from its implementation file, fold JSON results into the same match
 model, and MUST NOT let the vendor tool write files — structural rewrites
-apply only through the guarded write path. An absent binary MUST degrade as
-`NotInstalled`: the structural mode explains what is missing while the
-textual tiers keep working.
+apply only through the guarded write path. Each invocation MUST have a wall
+clock timeout, a failing stdout byte cap, and a bounded stderr tail; timeout,
+output-limit, and process-supervision failures MUST surface as structural
+provider errors. An absent binary MUST degrade as `NotInstalled`: the
+structural mode explains what is missing while the textual tiers keep working.
 
 #### Scenario: Structural rewrite goes through the guarded path
 
@@ -116,6 +154,12 @@ textual tiers keep working.
 - **WHEN** `[search] structural = "ast-grep"` but the binary is not on PATH
 - **THEN** structural mode reports the missing binary, literal/regex search
   is unaffected, and `thegn doctor` shows the probe as unavailable
+
+#### Scenario: Structural vendor output is bounded
+
+- **WHEN** ast-grep hangs or emits more JSON than the configured process cap
+- **THEN** the invocation is terminated and structural search returns an
+  explanatory provider error without retaining unbounded output
 
 ### Requirement: Search and replace project the capability catalog
 

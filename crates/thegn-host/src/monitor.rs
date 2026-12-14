@@ -392,8 +392,8 @@ pub struct ContainerRequest {
     /// The `ContainerInfo.backend` label (`"docker"`, `"podman"`,
     /// `"podman-rootful"`).
     pub backend: String,
-    /// Whether the container was running when the action was raised (drives the
-    /// double-confirm on remove).
+    /// Whether the container was running or paused when the action was raised
+    /// (drives the force-removal warning on the double-confirm).
     pub running: bool,
 }
 
@@ -486,13 +486,10 @@ pub struct MonitorOverlay {
     notice: Option<String>,
     /// Frozen view. The recorder keeps running underneath.
     paused: bool,
-    /// Wall-clock ms the freeze began, for the footer's "paused 12s".
-    paused_at: Option<i64>,
     /// Frozen "now", so a paused plot doesn't drift rightwards each frame.
     frozen_now_ms: Option<u64>,
     /// The most recent wall clock the body was built against. Pausing pins
-    /// `frozen_now_ms` to this, and the footer measures the freeze from it, so
-    /// neither has to read the clock from a `&mut self` key handler.
+    /// `frozen_now_ms` to this, so the key handler needs no clock read.
     last_now_ms: u64,
     /// Wall-clock seconds the active tab's plots actually cover, when that is
     /// less than the requested window. Drives the footer's honest
@@ -595,7 +592,6 @@ impl MonitorOverlay {
             remove_armed: None,
             notice: None,
             paused: false,
-            paused_at: None,
             frozen_now_ms: None,
             last_now_ms: ctx.now_ms.max(0) as u64,
             covered_secs: None,
@@ -1309,13 +1305,9 @@ impl MonitorOverlay {
             KeyCode::Char(' ') => {
                 self.paused = !self.paused;
                 if self.paused {
-                    self.paused_at = Some(thegn_core::time_policy::saturating_i64(u128::from(
-                        self.last_now_ms,
-                    )));
                     // Pin "now" so the frozen plot doesn't creep rightwards.
                     self.frozen_now_ms = Some(self.last_now_ms);
                 } else {
-                    self.paused_at = None;
                     self.frozen_now_ms = None;
                 }
                 MonitorOutcome::PrefsChanged
@@ -1788,10 +1780,7 @@ impl MonitorOverlay {
     /// used to land on the last two tabs — including the one the user was on.
     fn tab_bar(&self) -> Line {
         let mut right = if self.paused {
-            vec![seg(
-                Tok::Slot(S::Accent),
-                format!("⏸ paused {}", self.paused_for()),
-            )]
+            vec![seg(Tok::Slot(S::Accent), "⏸ paused")]
         } else {
             vec![seg(Tok::Slot(S::Ghost), self.coverage_note())]
         };
@@ -1854,24 +1843,6 @@ impl MonitorOverlay {
             left.push(seg(Tok::Slot(S::Ghost), close));
         }
         Line::split(left, right)
-    }
-
-    /// How long the freeze has lasted, e.g. `12s` / `2m`.
-    fn paused_for(&self) -> String {
-        let secs = self
-            .paused_at
-            .map(|at| {
-                thegn_core::time_policy::saturating_i64(u128::from(self.last_now_ms))
-                    .saturating_sub(at)
-                    .max(0)
-                    / 1000
-            })
-            .unwrap_or(0);
-        if secs < 60 {
-            format!("{secs}s")
-        } else {
-            format!("{}m", secs / 60)
-        }
     }
 
     /// `2m` — or `1h · 4m of history` when the ring holds less than the window

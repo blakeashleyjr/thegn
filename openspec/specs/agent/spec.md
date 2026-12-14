@@ -135,6 +135,13 @@ an `env` option may alter the executable or clear the injected credential home.
 - **THEN** no provider is inferred and account switching does not select a
   conflicting home
 
+#### Scenario: A relocated provider home expands before launch
+
+- **WHEN** an agent entry sets a provider home variable such as
+  `CODEX_HOME = "~/.codex-work"`
+- **THEN** the launch exports the absolute expanded path and mounts that same
+  path read-write when composing a local sandbox
+
 #### Scenario: An overlong account name gets a creatable home
 
 - **WHEN** an all-alphanumeric account name is longer than 255 bytes
@@ -160,6 +167,17 @@ compose its sandbox-wrapped argv + env and spawn it as the pane's own process.
 - **WHEN** a user picks the `shell` entry (or an agent whose command is
   `__shell__`)
 - **THEN** the pane runs a plain login shell rather than an agent
+
+### Requirement: Do not respawn a shell after a selected login shell exits
+
+The interactive pane snippet SHALL fall through to another toolchain only when
+the toolchain failed before executing the selected login shell. Any selected
+login shell exit, including a nonzero exit, SHALL close the pane.
+
+#### Scenario: Login shell exits nonzero inside a toolchain
+
+- **WHEN** the selected login shell exits nonzero under direnv, devenv or nix
+- **THEN** the pane does not try another toolchain or start a bare shell
 
 ### Requirement: The worktree remembers its agent
 
@@ -218,6 +236,12 @@ is a shell or a configured tool MUST NOT count.
 - **WHEN** an agent-bearing worktree's pane keeps emitting unsolicited output
   with no user keystrokes
 - **THEN** the worktree's activity stays busy rather than flipping to waiting
+
+#### Scenario: Delayed observation preserves the spawn grace
+
+- **WHEN** unsolicited output is stamped inside a pane's spawn grace but first
+  observed after the grace expires
+- **THEN** that output does not count as a busy signal
 
 #### Scenario: A quiet agent flips to waiting
 
@@ -482,6 +506,13 @@ dispatch in the roster and linking the issue to the worktree.
 - **WHEN** an issue body contains shell metacharacters or quotes
 - **THEN** the rendered command carries them as data, with no free-standing
   command fragments
+
+#### Scenario: An issue dispatch failure is visible in the TUI
+
+- **WHEN** issue dispatch cannot resolve or create its worktree, prepare its
+  launch, register it, or finish its post-create hook
+- **THEN** the TUI receives an alert notification containing the failure
+  detail
 
 ### Requirement: The pipeline is conducted by an agent, never by thegn
 

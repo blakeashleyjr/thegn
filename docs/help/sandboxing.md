@@ -181,8 +181,8 @@ agent's own login. `open` leaves `$HOME` readable and writable.
 `sealed` / `sealed-tunnel` add _confidentiality_: the host `$HOME` is
 **hidden**. The pane sees a private, empty `$HOME` (tmpfs; systemd uses
 `ProtectHome=tmpfs`, containers never mount it) with only a reviewed
-read-only allowlist of **single files** bound in — `~/.gitconfig`,
-`~/.config/git/{config,ignore,attributes,allowed_signers}`, the zsh and
+read-only allowlist of **single files** bound in —
+`~/.config/git/{ignore,attributes,allowed_signers}`, the zsh and
 bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 `~/.inputrc`, `~/.config/starship.toml` — plus the worktree and build
 caches. No directory is bound from the allowlist (`~/.config/git` and
@@ -190,10 +190,16 @@ caches. No directory is bound from the allowlist (`~/.config/git` and
 resolved through symlinks and bound from its real target, which must be a
 regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`.
 
-The deny list (matched against resolved paths, for `$HOME` and the passwd
-home of `$USER` — read from `/etc/passwd` only, so NSS/LDAP users get just
-the `$HOME` spelling) covers `~/.ssh`, `~/.aws`, `~/.azure`, `~/.gnupg`,
-`~/.secrets`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`,
+The default `~/.gitconfig:ro` mount (and `~/.config/git/config`) is dropped
+under sealed profiles because Git configuration can enable credential helpers
+or include other host configuration. Git uses the repository's own config
+inside the pane.
+
+The deny list (matched against resolved and lexically normalized paths, for
+`$HOME` and the passwd home of `$USER` — read from `/etc/passwd` only, so
+NSS/LDAP users get just the `$HOME` spelling) covers `~/.ssh`, `~/.aws`,
+`~/.azure`, `~/.gnupg`, `~/.secrets`, `~/.netrc`, `~/.gitconfig`,
+`~/.git-credentials`, `~/.config/git/config`, `~/.npmrc`, `~/.pypirc`,
 `~/.cargo/credentials*`, `~/.vault-token`, `~/.docker`, `~/.kube`,
 `~/.config/{gh,gcloud,rclone,git/credentials,…}`, `~/.terraform.d`,
 keyrings, browser profiles, `~/.claude*`, `~/.codex`, thegn's state dir,
@@ -210,8 +216,11 @@ profile and do not inherit credential locators or runtime sockets. There is no d
 grant; add `"~/.gnupg:rw"` to `[sandbox] mounts` yourself if a pane must sign.
 Mount entries accept `path`, `path:rw`, `host:dest`, or `host:dest:rw`;
 malformed entries are ignored with a warning and listed by
-`thegn config validate`. A mount whose host path is, or contains, a protected
-path (the worktree being `$HOME` itself, a `~` mount) refuses the launch.
+`thegn config validate`. Its runtime-directory exposure warning resolves
+symlinked mount sources and the runtime path, so aliases such as `/var/run`
+still warn when they reach `$XDG_RUNTIME_DIR`. A mount whose host path is, or
+contains, a protected path (the worktree being `$HOME` itself, a `~` mount)
+refuses the launch.
 Compose on OCI backends is refused whenever the resolved spec requests
 `read_only_root`, `no_new_privileges`, a PID limit, dropped capabilities,
 sealed home, host or disabled networking, network filters, egress policy, an
@@ -655,7 +664,9 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   When the startup sweep removes containers, the status
   line reports `sandbox: removed <n> orphan container(s): <names>`.
 - `thegn sandbox prune` reclaims **thegn-owned (`thegn-` name family) stopped
-  containers**, and `thegn.managed` images and volumes. On a terminal it
+  containers** (paused containers are left alone), and `thegn.managed` images
+  and volumes. Docker images with multiple managed tags have each managed tag
+  removed while their image count and size are counted once. On a terminal it
   lists what it would remove and asks to confirm; `--yes` skips the prompt for
   scripts and `--dry-run` never removes anything. Narrow it with `--containers`,
   `--images` or `--volumes`. Volumes that carry a **persistent role** (the

@@ -84,9 +84,8 @@ pub fn read(
     admin: bool,
     live: bool,
     registered: Option<&str>,
-    roster: &BTreeMap<String, String>,
 ) -> Result<LayoutSnapshot, LayoutError> {
-    check(snapshot, owner, admin, live, registered, roster)?;
+    check(snapshot, owner, admin, live, registered)?;
     Ok(snapshot.clone())
 }
 
@@ -99,7 +98,7 @@ pub fn apply(
     registered: Option<&str>,
     roster: &BTreeMap<String, String>,
 ) -> Result<LayoutSnapshot, LayoutError> {
-    check(&snapshot, owner, admin, live, registered, roster)?;
+    check(&snapshot, owner, admin, live, registered)?;
     if update.session_id != snapshot.binding.session_id
         || update.expected_epoch != snapshot.binding.epoch
         || update.expected_sequence != snapshot.sequence
@@ -132,7 +131,6 @@ fn check(
     admin: bool,
     live: bool,
     registered: Option<&str>,
-    roster: &BTreeMap<String, String>,
 ) -> Result<(), LayoutError> {
     if !live || registered != Some(snapshot.binding.workspace.as_str()) {
         return Err(LayoutError::Expired);
@@ -140,7 +138,7 @@ fn check(
     if !admin && owner != snapshot.binding.owner {
         return Err(LayoutError::NotOwner);
     }
-    panes_ok(&snapshot.panes, &snapshot.binding.workspace, roster)
+    pane_ids_ok(&snapshot.panes)
 }
 
 fn validate(
@@ -178,6 +176,18 @@ fn panes_ok(
     workspace: &str,
     roster: &BTreeMap<String, String>,
 ) -> Result<(), LayoutError> {
+    pane_ids_ok(panes)?;
+    for pane in panes {
+        if roster.get(pane).is_none_or(|path| path != workspace) {
+            return Err(LayoutError::Invalid(format!(
+                "pane {pane} is not in the bound workspace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn pane_ids_ok(panes: &[String]) -> Result<(), LayoutError> {
     if panes.is_empty() || panes.len() > 256 {
         return Err(LayoutError::Invalid(
             "pane roster size is out of bounds".into(),
@@ -189,11 +199,6 @@ fn panes_ok(
             return Err(LayoutError::Invalid(
                 "pane identity is empty, duplicate, or too long".into(),
             ));
-        }
-        if roster.get(pane).is_none_or(|path| path != workspace) {
-            return Err(LayoutError::Invalid(format!(
-                "pane {pane} is not in the bound workspace"
-            )));
         }
     }
     Ok(())
@@ -231,14 +236,7 @@ mod tests {
         let workspace = seed.workspace.clone();
         let a = resolve(seed, "owner-a", "epoch-a", workspace.as_str(), &roster).unwrap();
         assert_eq!(
-            read(
-                &a,
-                "owner-b",
-                false,
-                true,
-                Some(workspace.as_str()),
-                &roster
-            ),
+            read(&a, "owner-b", false, true, Some(workspace.as_str())),
             Err(LayoutError::NotOwner)
         );
     }
@@ -248,7 +246,7 @@ mod tests {
         let workspace = seed.workspace.clone();
         let a = resolve(seed, "owner", "epoch", workspace.as_str(), &roster).unwrap();
         assert_eq!(
-            read(&a, "owner", false, false, Some(workspace.as_str()), &roster),
+            read(&a, "owner", false, false, Some(workspace.as_str())),
             Err(LayoutError::Expired)
         );
     }
@@ -276,10 +274,64 @@ mod tests {
             Err(LayoutError::Stale)
         );
         assert_eq!(
-            read(&a, "owner", false, true, Some(workspace.as_str()), &roster)
+            read(&a, "owner", false, true, Some(workspace.as_str()))
                 .unwrap()
                 .sequence,
             0
         );
+    }
+
+    #[test]
+    fn stored_layout_survives_pane_exit_and_update_can_remove_the_dead_pane() {
+        let (seed, mut roster) = fixture();
+        let workspace = seed.workspace.clone();
+        let snapshot = resolve(seed, "owner", "epoch", workspace.as_str(), &roster).unwrap();
+        roster.remove("peer");
+
+        let read_snapshot = read(
+            &snapshot,
+            "owner",
+            false,
+            true,
+            Some(workspace.as_str()),
+        )
+        .unwrap();
+        assert_eq!(
+            read_snapshot.panes,
+            vec!["root".to_string(), "peer".to_string()]
+        );
+        assert!(matches!(
+            apply(
+                snapshot.clone(),
+                LayoutUpdate {
+                    session_id: "root".into(),
+                    expected_epoch: "epoch".into(),
+                    expected_sequence: 0,
+                    panes: vec!["root".into(), "peer".into()],
+                },
+                "owner",
+                false,
+                true,
+                Some(workspace.as_str()),
+                &roster,
+            ),
+            Err(LayoutError::Invalid(_))
+        ));
+        let updated = apply(
+            snapshot,
+            LayoutUpdate {
+                session_id: "root".into(),
+                expected_epoch: "epoch".into(),
+                expected_sequence: 0,
+                panes: vec!["root".into()],
+            },
+            "owner",
+            false,
+            true,
+            Some(workspace.as_str()),
+            &roster,
+        )
+        .unwrap();
+        assert_eq!(updated.panes, vec!["root".to_string()]);
     }
 }

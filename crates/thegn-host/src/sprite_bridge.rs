@@ -49,6 +49,23 @@ pub(crate) const WAKE_NOTICE_AFTER: Duration = Duration::from_secs(3);
 
 const STDERR_TAIL_CAP: u64 = 8 * 1024;
 
+/// Keep remote exit codes representable by the local process status. Unix
+/// exposes only the low eight bits, so an out-of-range code could otherwise
+/// turn into success (for example, 256 becomes 0).
+fn process_exit_code(code: i32) -> i32 {
+    if (0..=255).contains(&code) {
+        code
+    } else {
+        1
+    }
+}
+
+/// Pass the normalized status to the process exit function. Keeping the exit
+/// boundary injectable lets tests exercise the same path without exiting.
+fn exit_with_status<T>(code: i32, exit: impl FnOnce(i32) -> T) -> T {
+    exit(process_exit_code(code))
+}
+
 fn tty_mode(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
 }
@@ -143,13 +160,13 @@ pub fn run(cfg: &Config, id: &str, cmd: &[String], hold: Option<Duration>) -> Re
         std::io::stdout().is_terminal(),
     ) {
         let code = run_tty(&provider, &env_name, id, argv)?;
-        std::process::exit(code);
+        exit_with_status(code, std::process::exit);
     }
     // Current-thread: one network call does not need a worker per core.
     // See `agent::provider_runtime`.
     let rt = crate::agent::provider_runtime()?;
     let code = rt.block_on(run_streaming(&provider, &env_name, id, argv))?;
-    std::process::exit(code);
+    exit_with_status(code, std::process::exit);
 }
 
 /// The sprites provider that owns sprite `id`, with its env name.
@@ -257,12 +274,14 @@ pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
         )
         .await
     })?;
-    std::process::exit(code);
+    std::process::exit(process_exit_code(code));
 }
 
 /// `thegn sprite-exec <id> --status <session>`: print whether a detached
 /// session is still running. Exits 0 while running or finished with 0, the
-/// session's own code when finished with one, and 75 when it is gone.
+/// session's own code when finished with one (local status 1 if that code is
+/// outside 0..=255; the printed status line retains the remote code), and 75
+/// when it is gone.
 pub fn run_status(cfg: &Config, id: &str, session: &str) -> Result<()> {
     let (provider, _env) = select_provider(cfg, id)?;
     let rt = crate::agent::provider_runtime()?;
@@ -271,7 +290,7 @@ pub fn run_status(cfg: &Config, id: &str, session: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("sprite-exec --status: only Sprites sessions have a status"))?;
     let (line, code) = status_line(session, state);
     write_stdout_line(&line);
-    std::process::exit(code);
+    exit_with_status(code, std::process::exit);
 }
 
 /// The one status line and the exit code for a session state.
@@ -1280,6 +1299,48 @@ mod tests {
         let (line, code) = super::status_line("7", S::Absent);
         assert!(line.contains("not found"), "{line}");
         assert_eq!(code, EXIT_REMOTE_LOST);
+    }
+
+    #[test]
+    fn process_exit_code_preserves_only_representable_statuses() {
+        assert_eq!(super::process_exit_code(0), 0);
+        assert_eq!(super::process_exit_code(255), 255);
+        assert_eq!(super::process_exit_code(256), 1);
+        assert_eq!(super::process_exit_code(-1), 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_bridge_exits_nonzero_for_remote_code_256() {
+        let (tx, mut frames) = tokio::sync::mpsc::channel(1);
+        tx.send(ExecFrame::Exit(256)).await.unwrap();
+        let (control, _control_rx) = tokio::sync::mpsc::channel(1);
+        let mut stdin = None;
+        let mut pending = None;
+        let mut delivered = 0;
+        let mut output = Vec::new();
+        let remote_code = {
+            let mut io = StreamIo {
+                control: Some(control),
+                stdin: &mut stdin,
+                pending: &mut pending,
+                delivered: &mut delivered,
+            };
+            stream_session(&mut frames, &mut io, &mut output).await.unwrap()
+        };
+
+        let local_status = super::exit_with_status(remote_code, |status| status);
+        assert_eq!(local_status, 1);
+    }
+
+    #[test]
+    fn finished_status_bridge_exits_nonzero_for_remote_code_256() {
+        use thegn_svc::provider::ExecSessionState as S;
+
+        let (line, remote_code) = super::status_line("7", S::Finished { exit_code: Some(256) });
+        assert_eq!(line, "session 7 finished exit 256");
+        let local_status = super::exit_with_status(remote_code, |status| status);
+
+        assert_eq!(local_status, 1);
     }
 
     #[test]

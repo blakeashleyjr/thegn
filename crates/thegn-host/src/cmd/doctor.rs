@@ -3939,10 +3939,10 @@ fn model_proxy_report(cfg: &Config) {
             "  WARNING: non-loopback exposes metered spend"
         }
     );
-    outln!(
-        "  reachable     {}",
-        yn(crate::model_proxy_daemon::probe_up(mp))
-    );
+    match crate::model_proxy_daemon::probe_up(mp) {
+        Ok(reachable) => outln!("  reachable     {}", yn(reachable)),
+        Err(error) => outln!("  reachability error: {error:#}"),
+    }
     outln!("  routing       {}", mp.routing.as_str());
     outln!("  usage_aware   {}", yn(mp.usage_aware));
     outln!("  providers     {}", mp.providers.len());
@@ -4033,13 +4033,15 @@ fn model_proxy_json(cfg: &Config) -> serde_json::Value {
             "tgproxy_skipped": tgproxy_skipped,
         });
     }
+    let probe = crate::model_proxy_daemon::probe_up(mp);
     serde_json::json!({
         "enabled": true,
         "tgproxy": tgproxy,
         "tgproxy_skipped": tgproxy_skipped,
         "listen": mp.listen,
         "loopback": mp.listen_is_loopback(),
-        "reachable": crate::model_proxy_daemon::probe_up(mp),
+        "reachable": probe.as_ref().ok().copied(),
+        "reachability_error": probe.err().map(|error| format!("{error:#}")),
         "routing": mp.routing.as_str(),
         "usage_aware": mp.usage_aware,
         "providers": mp.providers.iter().map(|p| serde_json::json!({
@@ -9094,6 +9096,24 @@ mod tests {
             .get("tgproxy_skipped")
             .expect("tgproxy_skipped key is present");
         assert!(skipped.is_null() || skipped.is_string(), "{skipped}");
+    }
+
+    #[test]
+    fn model_proxy_json_reports_an_invalid_listen_address() {
+        let cfg = Config {
+            model_proxy: thegn_core::config_model_proxy::ModelProxyConfig {
+                enabled: true,
+                listen: "localhost:8383".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let value = model_proxy_json(&cfg);
+        assert!(value["reachable"].is_null());
+        assert!(value["reachability_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("invalid [model_proxy] listen address")));
     }
 
     #[test]

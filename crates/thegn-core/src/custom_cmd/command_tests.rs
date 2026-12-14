@@ -55,6 +55,37 @@ fn terminal_mode_ignores_timeout_range() {
     }
 }
 
+#[test]
+fn reserved_menu_keys_still_compile_for_enter_selection() {
+    for key in ["j", "J", "k", "K", "q", "Q"] {
+        let mut cmd = config("echo safe");
+        cmd.key = key.into();
+        assert!(
+            validate_commands(std::slice::from_ref(&cmd)).is_empty(),
+            "key {key}"
+        );
+        assert!(compile(&cmd, &TemplateCtx::default()).is_ok(), "key {key}");
+    }
+}
+
+#[test]
+fn config_validation_warns_about_reserved_custom_command_keys() {
+    for key in ["j", "K", "q"] {
+        let body = format!(
+            "[[git_commands]]\nkey = '{key}'\ncommand = 'echo safe'\ntemplate_policy = 'safe'\n"
+        );
+        let diagnostics = crate::config_validate::validate_diagnostics(&body);
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == crate::config_validate::ValidationSeverity::Warning
+                    && diagnostic.message.contains("git_commands[0].key")
+                    && diagnostic.message.contains("reserved menu key")
+            }),
+            "key {key}: {diagnostics:?}"
+        );
+    }
+}
+
 fn context(value: &str) -> TemplateCtx {
     TemplateCtx {
         selected_commit: Some(CommitVars {

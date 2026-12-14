@@ -30,11 +30,19 @@ optional `source.bin` SHALL select the installed executable; when omitted or
 blank, it defaults to the `[mcp_servers.<name>]` key. The effective value MUST
 be one filename, and installed-binary currentness checks MUST use that value.
 
-#### Scenario: Granted acquisition proceeds
+#### Scenario: Grant approval permits acquisition but does not bypass containment
 
 - **WHEN** `thegn mcp install <name>` runs for a server whose grants cover its
-  source acquisition
-- **THEN** the binary is acquired via the resolver and pinned
+  source acquisition and a verified managed copy already exists
+- **THEN** the existing binary is reused via the resolver and remains pinned
+
+#### Scenario: Fresh registry install requires the interactive unsafe option
+
+- **WHEN** a fresh npm or Cargo registry-backed acquisition runs in contained
+  mode, even when its source grant is present
+- **THEN** its offline installer fails because the private npm/Cargo cache is
+  unseeded; an interactive `thegn mcp install <name> --unsafe-host-install`
+  is required to run that registry install without containment
 
 #### Scenario: Source selects a differently named executable
 

@@ -3046,8 +3046,11 @@ mod tests {
             "a session that has produced no output has never been busy"
         );
 
-        // Produce output; the session becomes busy and stays flagged.
-        let h2 = spawn_actor_as("echo working; sleep 30", None, "claude");
+        // Produce output; the session becomes busy and stays flagged. THE-3555:
+        // output inside the spawn grace is startup noise, so disable the grace.
+        let mut cfg = Config::default();
+        cfg.activity.spawn_grace_secs = 0.0;
+        let h2 = spawn_actor_cfg("echo working; sleep 30", None, "claude", cfg);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut ever = false;
         while std::time::Instant::now() < deadline && !ever {

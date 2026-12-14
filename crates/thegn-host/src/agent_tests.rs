@@ -657,6 +657,65 @@ fn prepare_sandbox_env_reuses_failed_podman_probe_and_keeps_warnings() {
     crate::sandbox_fallback_memo::clear_all();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_sandbox_env_refuses_unrepresentable_hidden_paths_before_host_fallback() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let _memo_guard = crate::sandbox_fallback_memo::TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::sandbox_fallback_memo::reset_for_test();
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch
+        .path()
+        .join(std::ffi::OsString::from_vec(b"home-\xff".to_vec()));
+    std::fs::create_dir_all(home.join(".aws")).unwrap();
+    let bin = scratch.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let podman = bin.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let _env = thegn_core::testenv::EnvGuard::set_os(&[
+        ("HOME", home.as_os_str()),
+        ("PATH", path.as_os_str()),
+    ]);
+    thegn_core::sandbox_backend::clear_probe_cache();
+
+    let mut cfg = Config::default();
+    cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+    cfg.sandbox.backend_chain = vec!["podman-rootless".into(), "host".into()];
+    cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+    let worktree = "/wt/non-utf8-home";
+    let key = crate::sandbox_fallback_memo::Key::new("dev", "local", worktree);
+    let generation = crate::config_startup::display()
+        .map_or(0, |admitted| admitted.revision().generation);
+    crate::sandbox_fallback_memo::remember_failure(
+        generation,
+        key,
+        "podman-rootless",
+        "earlier runtime failure",
+    );
+    let loc = GitLoc::from_db(worktree, None);
+    let error = prepare_sandbox_env(&cfg, Path::new("/repo"), worktree, &loc, None, false, None)
+        .expect_err("unrepresentable hidden paths must refuse before host fallback");
+    let halt = error
+        .downcast_ref::<crate::agent::SandboxHalt>()
+        .expect("hidden-path policy must surface as a pane halt");
+    assert!(
+        halt.reason.contains("hidden-path-unrepresentable"),
+        "{}",
+        halt.reason
+    );
+    assert!(halt.reason.contains("\\u{fffd}"), "{}", halt.reason);
+    thegn_core::sandbox_backend::clear_probe_cache();
+    crate::sandbox_fallback_memo::clear_all();
+}
+
 #[test]
 fn vpn_attach_failure_is_classified_by_its_typed_error() {
     let error = anyhow::Error::new(super::VpnAttachFailed("fixture failure".into()));
@@ -1143,6 +1202,7 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
             &mut spec_rx,
             &mut crate::handlers::provision::SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -1594,10 +1654,7 @@ fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
     // tolerant loads retain the fail-closed fallback. A resolved provider with
     // a recent connect failure must halt through the shell launch path under auto.
     {
-        let _state = crate::testenv::IsolatedState::with_env_unset(
-            &[],
-            &["TG_TEST_M0A_TOKEN"],
-        );
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["TG_TEST_M0A_TOKEN"]);
         let cfg: Config = toml::from_str(
             "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
         )
@@ -2566,13 +2623,13 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
         "should probe for shell availability"
     );
     // The `$sel` selector execs the probed shell (/bin/sh when nothing matched),
-    // and the snippet ends by running that selector in the base env.
+    // and the snippet returns the selected shell's status after the base fallback.
     assert!(
         oci.contains("exec \"$tgsh\" -l'") && oci.contains("${tgsh:=/bin/sh}"),
         "the $sel selector must exec the probed shell (with a /bin/sh last resort)"
     );
     assert!(
-        oci.ends_with("exec sh -lc \"$sel\""),
+        oci.ends_with("exit \"$status\""),
         "must end by running the selector in the base env"
     );
     // bash must always appear in the chain (present in every Debian image).
@@ -2588,7 +2645,9 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
         "OCI shell must enter the devShell env when an .envrc is present: {oci}"
     );
     let devshell_at = oci.find("direnv exec").unwrap();
-    let shell_at = oci.find("exec sh -lc \"$sel\"").unwrap();
+    let shell_at = oci
+        .find("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?")
+        .unwrap();
     assert!(
         devshell_at < shell_at,
         "devShell entry must come BEFORE the base-env selector"
@@ -2599,7 +2658,7 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     assert!(
         oci.contains("[ -e devenv.nix ] && command -v devenv")
             && oci.contains("devenv shell -- sh -lc \"$sel\"")
-            && oci.contains("&& exit"),
+            && oci.contains("thegn-shell \"$tg_marker\""),
         "OCI shell must fall back to `devenv shell` for a pure-devenv repo: {oci}"
     );
     // Non-OCI: a simple "<shell> -l", not a chain.
@@ -2725,6 +2784,7 @@ fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() 
         &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
         thegn_core::sandbox_backend::HostOs::MacOs,
+        &[],
     )
     .unwrap();
     assert!(out.spec.is_none());
@@ -2754,6 +2814,7 @@ fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() 
         &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
         thegn_core::sandbox_backend::HostOs::MacOs,
+        &[],
     )
     .unwrap();
     assert!(out.spec.is_none());
@@ -3254,8 +3315,10 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
     };
     eff.env
         .insert("CODEX_HOME".into(), "/home/u/.thegn/codex-pipeline".into());
-    // A non-home var must not produce a mount.
+    // An absolute non-provider path must not become a credential-home mount.
     eff.env.insert("RUST_LOG".into(), "debug".into());
+    eff.env
+        .insert("XDG_CACHE_HOME".into(), "/tmp/agent-cache".into());
 
     let mounts = provider_home_mounts(Some(&eff));
     assert_eq!(
@@ -3284,6 +3347,73 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
     // A relative value is not a carvable path.
     eff.env.insert("CODEX_HOME".into(), ".codex".into());
     assert!(provider_home_mounts(Some(&eff)).is_empty());
+}
+
+#[test]
+fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
+    let mut eff = thegn_core::agent_task::EffectiveAgent {
+        name: "x".into(),
+        command: "codex".into(),
+        harness: "codex".into(),
+        model: None,
+        env: Default::default(),
+        permissions: vec![],
+        route_via_proxy: false,
+    };
+    eff.env
+        .insert("CODEX_HOME".into(), "~/.codex-work".into());
+
+    let expanded = thegn_core::util::expand_tilde("~/.codex-work");
+    assert_eq!(
+        provider_home_mounts(Some(&eff)),
+        vec![(expanded.clone(), expanded)]
+    );
+}
+
+#[test]
+fn provider_home_creation_plan_and_agent_export_share_the_expanded_path() {
+    let value = thegn_core::util::expand_tilde("~/.codex-work");
+    let env = vec![
+        ("CODEX_HOME".into(), value.clone()),
+        ("XDG_CACHE_HOME".into(), "/tmp/agent-cache".into()),
+    ];
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Podman,
+        name: "thegn-test".into(),
+        worktree: PathBuf::from("/worktree"),
+        ..Default::default()
+    };
+
+    apply_agent_provider_home_env(&mut spec, &env);
+
+    assert_eq!(
+        spec.mounts,
+        vec![thegn_core::sandbox::Mount {
+            host: value.clone(),
+            dest: value.clone(),
+            ro: false,
+            cache: false,
+        }],
+        "the provider home is in the OCI creation mount plan"
+    );
+    assert_eq!(
+        spec.env_overrides.get("CODEX_HOME").map(String::as_str),
+        Some(value.as_str()),
+        "the executed agent receives the same expanded provider home"
+    );
+    assert!(
+        !spec.env_overrides.contains_key("XDG_CACHE_HOME"),
+        "unrelated agent env is not exported as a provider-home override"
+    );
+    let argv = thegn_core::sandbox::enter_argv(&spec, "codex").unwrap();
+    let command = argv.join(" ");
+    let export = format!("export CODEX_HOME='{value}'");
+    let export_at = command.find(&export).expect("provider home export in OCI command");
+    let agent_at = command.find("exec codex").expect("agent exec in OCI command");
+    assert!(
+        export_at < agent_at,
+        "the container shell exports the provider home before executing the agent"
+    );
 }
 
 #[test]

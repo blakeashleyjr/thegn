@@ -534,6 +534,15 @@ pub struct VercelProvider {
     fake: Option<std::sync::Arc<dyn Api>>,
 }
 
+/// Sandbox absence can be confirmed even when later snapshot cleanup fails.
+pub struct DeleteWithSnapshotsReport {
+    /// Whether the sandbox was confirmed absent before snapshot cleanup.
+    pub confirmed_absent: bool,
+    /// Snapshot cleanup status, kept separate so callers can retire local
+    /// sandbox state while still reporting cleanup failures.
+    pub snapshot_cleanup: Result<()>,
+}
+
 impl VercelProvider {
     pub fn new(mut spec: VercelSpec) -> Result<Self> {
         admit_spec(&spec)?;
@@ -997,6 +1006,16 @@ impl VercelProvider {
     /// Delete the sandbox, then every snapshot of it (404-tolerant). Never
     /// checkpoints first.
     pub async fn delete_with_snapshots(&self, name: &str) -> Result<()> {
+        let report = self.delete_with_snapshots_report(name).await?;
+        report.snapshot_cleanup
+    }
+
+    /// Delete a sandbox and report its confirmed absence separately from
+    /// snapshot cleanup, which may fail after the sandbox is already gone.
+    pub async fn delete_with_snapshots_report(
+        &self,
+        name: &str,
+    ) -> Result<DeleteWithSnapshotsReport> {
         checked_name(name)?;
         match self.api().get(name, false).await? {
             Some(view) => {
@@ -1019,42 +1038,52 @@ impl VercelProvider {
                     .is_some_and(|r| r.provider == LEDGER_PROVIDER);
                 if !recorded {
                     self.forget_session(name);
-                    return Ok(());
+                    return Ok(DeleteWithSnapshotsReport {
+                        confirmed_absent: true,
+                        snapshot_cleanup: Ok(()),
+                    });
                 }
             }
         }
         self.forget_session(name);
         self.policies.lock().unwrap().remove(name);
-        let (snapshots, complete) = self.api().snapshots_for(name).await?;
-        let mut failed = 0usize;
-        let mut auth_error = None;
-        for id in &snapshots {
-            if let Err(error) = self.api().delete_snapshot(id).await {
-                tracing::warn!(sandbox = %name, "vercel: snapshot delete failed: {error:#}");
-                if crate::provider::is_provider_auth_expired(&error) && auth_error.is_none() {
-                    auth_error = Some(error);
+        let snapshot_cleanup = async {
+            let (snapshots, complete) = self.api().snapshots_for(name).await?;
+            let mut failed = 0usize;
+            let mut auth_error = None;
+            for id in &snapshots {
+                if let Err(error) = self.api().delete_snapshot(id).await {
+                    tracing::warn!(sandbox = %name, "vercel: snapshot delete failed: {error:#}");
+                    if crate::provider::is_provider_auth_expired(&error) && auth_error.is_none() {
+                        auth_error = Some(error);
+                    }
+                    failed = failed.saturating_add(1);
                 }
-                failed = failed.saturating_add(1);
             }
+            if let Some(error) = auth_error {
+                return Err(error.context(format!(
+                    "vercel: snapshot cleanup for {name} was refused; keeping its ledger record"
+                )));
+            }
+            if failed > 0 {
+                bail!(
+                    "vercel: {failed} of {} snapshots of {name} could not be deleted",
+                    snapshots.len()
+                );
+            }
+            if !complete {
+                bail!(
+                    "vercel: the snapshot listing of {name} did not finish (page cap or repeated cursor); {} listed snapshots were deleted; run thegn env down again to continue",
+                    snapshots.len()
+                );
+            }
+            Ok(())
         }
-        if let Some(error) = auth_error {
-            return Err(error.context(format!(
-                "vercel: snapshot cleanup for {name} was refused; keeping its ledger record"
-            )));
-        }
-        if failed > 0 {
-            bail!(
-                "vercel: {failed} of {} snapshots of {name} could not be deleted",
-                snapshots.len()
-            );
-        }
-        if !complete {
-            bail!(
-                "vercel: the snapshot listing of {name} did not finish (page cap or repeated cursor); {} listed snapshots were deleted; run thegn env down again to continue",
-                snapshots.len()
-            );
-        }
-        Ok(())
+        .await;
+        Ok(DeleteWithSnapshotsReport {
+            confirmed_absent: true,
+            snapshot_cleanup,
+        })
     }
 
     async fn confirm_gone(&self, name: &str) -> Result<()> {

@@ -153,7 +153,9 @@ verifies the new commits. Otherwise they refuse with the reason; use
 - When a drain holds a row, `thegn merge add` (re-enqueue) and `thegn merge rm`
   refuse and name the drain; `thegn merge retry` and `thegn merge land` refuse;
   `thegn merge clear` removes unclaimed rows, names kept claimed rows, and exits
-  non-zero. The control API answers
+  non-zero. If a later dequeue fails after earlier rows were removed, the error
+  reports the removed count, any claimed rows kept, and the failure cause. The
+  control API answers
   `conflict` for a local row's claimed-row refusal on add and clear. A claim
   that expired on a row already marked landed (for example, if a drain stopped
   after recording the land) is released by `thegn merge rm`, re-enqueueing
@@ -648,6 +650,7 @@ notices, while bookkeeping or persistence failures create inbox-only
 desktop notifications, toasts, sound, and push. The CLI `thegn merge drain`
 records the same inbox notices. An unread notice for the same row and state
 suppresses a repeat, including after a restart.
+Persistence notices can be recorded again after the earlier notice is read.
 
 A stored queue status thegn does not recognise appears as a red hold naming the
 raw status and counts as needing human attention; status writers refuse unknown

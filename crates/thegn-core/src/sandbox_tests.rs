@@ -1020,6 +1020,7 @@ fn refusal_constructor_preserves_each_class_and_field() {
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
         RefusalClass::InvalidEnvironment,
+        RefusalClass::HiddenPathUnrepresentable,
     ] {
         let error = refusal(
             &spec,
@@ -1061,6 +1062,7 @@ fn refusal_remediation_every_class_has_label_and_text() {
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
         RefusalClass::InvalidEnvironment,
+        RefusalClass::HiddenPathUnrepresentable,
     ] {
         let label = class.label();
         assert!(!label.is_empty());
@@ -4038,6 +4040,86 @@ fn teardown_argvs_include_compose_project_down() {
             .filter(|argv| argv.contains(&"down".into()))
             .count(),
         2
+    );
+}
+
+#[test]
+fn path_teardown_retains_registered_project_until_owning_daemon_succeeds() {
+    let state_home = tempfile::tempdir().unwrap();
+    let worktree = std::path::Path::new("/w/my.repo ");
+    let project = crate::sandbox_compose::hashed_project_name("thegn-work", worktree);
+    let oci_host = "tcp://example-host:2376";
+    crate::sandbox_compose::register_project(
+        state_home.path(),
+        &project,
+        worktree,
+        Backend::Docker,
+        Some(oci_host),
+    )
+    .unwrap();
+
+    let mut configured_down_calls = 0;
+    teardown_by_path_with(
+        state_home.path(),
+        worktree,
+        &Placement::Local,
+        |backend| {
+            if backend == Backend::Docker {
+                RuntimeProbe::Present
+            } else {
+                RuntimeProbe::Absent
+            }
+        },
+        |_, argv, _| {
+            if argv.iter().any(|arg| arg == "down")
+                && argv.iter().any(|arg| arg == oci_host)
+                && argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == project.as_str())
+            {
+                configured_down_calls += 1;
+                Some(false)
+            } else {
+                Some(true)
+            }
+        },
+    );
+    assert_eq!(configured_down_calls, 1);
+    assert_eq!(
+        crate::sandbox_compose::registered_project_records(state_home.path(), worktree).len(),
+        1,
+        "a failed down must retain the record for retry"
+    );
+
+    let mut retry_configured_down_calls = 0;
+    teardown_by_path_with(
+        state_home.path(),
+        worktree,
+        &Placement::Local,
+        |backend| {
+            if backend == Backend::Docker {
+                RuntimeProbe::Present
+            } else {
+                RuntimeProbe::Absent
+            }
+        },
+        |_, argv, _| {
+            if argv.iter().any(|arg| arg == "down")
+                && argv.iter().any(|arg| arg == oci_host)
+                && argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == project.as_str())
+            {
+                retry_configured_down_calls += 1;
+                Some(true)
+            } else {
+                Some(true)
+            }
+        },
+    );
+    assert_eq!(retry_configured_down_calls, 1);
+    assert!(
+        crate::sandbox_compose::registered_project_records(state_home.path(), worktree).is_empty()
     );
 }
 
@@ -8620,9 +8702,71 @@ fn hidden_paths_fixture(backend: Backend) -> (tempfile::TempDir, PathBuf, Sandbo
     );
     sandbox.hidden_paths = [".aws", ".netrc", "code/other"]
         .iter()
-        .map(|rel| home.join(rel).display().to_string())
+        .map(|rel| home.join(rel))
         .collect();
     (temp, home, sandbox)
+}
+
+#[cfg(unix)]
+#[test]
+fn hidden_path_with_non_utf8_name_refuses_lossy_backend_arguments() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut sandbox = spec(Backend::Bwrap);
+    sandbox
+        .hidden_paths
+        .push(PathBuf::from(std::ffi::OsString::from_vec(b"/home/user/caf\xff".to_vec())));
+
+    let error = enter_argv(&sandbox, "true").expect_err("a lossy hidden path must refuse");
+    let EnterError::Refused(refusal) = error else {
+        panic!("expected a typed refusal, got {error:?}");
+    };
+    assert_eq!(refusal.class, RefusalClass::HiddenPathUnrepresentable);
+    assert_eq!(refusal.path.as_deref(), Some("/home/user/caf\u{fffd}"));
+    let rendered = refusal_context(&anyhow::Error::new(EnterError::Refused(refusal)));
+    assert!(rendered.contains("/home/user/caf\\u{fffd}"), "{rendered}");
+    assert!(!rendered.contains('\n'), "{rendered}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resolver_reads_non_utf8_home_from_os_environment() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp
+        .path()
+        .join(std::ffi::OsString::from_vec(b"home-\xff".to_vec()));
+    std::fs::create_dir_all(home.join(".aws")).unwrap();
+    std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+    let podman = temp.path().join("bin/podman");
+    std::fs::write(&podman, "#!/bin/sh\nexit 0\n").unwrap();
+    crate::fsperm::make_executable_for_test(&podman).unwrap();
+    let path = std::ffi::OsString::from(format!(
+        "{}:/usr/bin:/bin",
+        temp.path().join("bin").display()
+    ));
+    let _env = crate::testenv::EnvGuard::set_os(&[
+        ("HOME", home.as_os_str()),
+        ("PATH", path.as_os_str()),
+    ]);
+    crate::sandbox_backend::clear_probe_cache();
+
+    let cfg = crate::config::SandboxConfig {
+        backend: crate::config::SandboxBackend::Podman,
+        backend_chain: vec!["podman".into()],
+        file_access: crate::config::FileAccess::Worktree,
+        on_missing: crate::config::OnMissing::Warn,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/non-utf8-home", None);
+    let spec = resolve(&cfg, &loc, "non-utf8-home").expect("fake Podman resolves");
+    assert!(
+        spec.hidden_paths.contains(&home.join(".aws")),
+        "resolver lost HOME's native bytes: {:?}",
+        spec.hidden_paths
+    );
+    crate::sandbox_backend::clear_probe_cache();
 }
 
 #[test]
@@ -9422,14 +9566,18 @@ fn prune_fixture_list(_b: Backend, argv: &[String]) -> Option<String> {
 
 #[test]
 fn prune_execute_reports_only_resources_whose_rm_succeeded() {
-    // The runtime refuses to remove image `aaa` and the volume; everything else
-    // succeeds. Before the fix every listed resource was reported removed.
+    // The runtime refuses to remove image `aaa` (by its managed tag) and the
+    // volume; everything else succeeds. Before the fix every listed resource
+    // was reported removed.
     let rep = prune_with(
         PruneKinds::all(),
         true,
         &[Backend::Podman],
         prune_fixture_list,
-        |_b, sub| !sub.iter().any(|a| a == "aaa" || a == "thegn-scratch"),
+        |_b, sub| {
+            !sub.iter()
+                .any(|a| a == "localhost/thegn/base:one" || a == "thegn-scratch")
+        },
     );
     assert_eq!(rep.containers, vec!["thegn-wt-gone"]);
     assert_eq!(rep.images, vec!["localhost/thegn/base:two"]);
@@ -9458,4 +9606,71 @@ fn prune_plan_lists_everything_without_running_rm() {
     assert_eq!(rep.volumes, vec!["thegn-scratch"]);
     assert_eq!(rep.bytes, 350);
     assert!(rep.failed.is_empty());
+}
+
+#[test]
+fn local_prune_skips_paused_and_removes_stopped_container_and_each_owned_tag() {
+    use std::cell::RefCell;
+
+    let list = |_backend: Backend, argv: &[String]| -> Option<String> {
+        match argv.first().map(String::as_str) {
+            Some("ps") => Some(
+                concat!(
+                    "{\"Names\":\"thegn-stopped\",\"Status\":\"Exited (0)\"}\n",
+                    "{\"Names\":\"thegn-paused\",\"Status\":\"Up 2 hours (Paused)\"}"
+                )
+                .into(),
+            ),
+            Some("images") => Some(
+                concat!(
+                    "{\"ID\":\"shared\",\"Repository\":\"localhost/thegn/base\",\"Tag\":\"a\",\"Size\":\"120MB\"}\n",
+                    "{\"ID\":\"shared\",\"Repository\":\"localhost/thegn/base\",\"Tag\":\"b\",\"Size\":\"120MB\"}\n",
+                    "{\"ID\":\"shared\",\"Repository\":\"foreign/base\",\"Tag\":\"stable\",\"Size\":\"120MB\"}"
+                )
+                .into(),
+            ),
+            _ => None,
+        }
+    };
+    let removals = RefCell::new(Vec::<Vec<String>>::new());
+    let report = prune_with(
+        PruneKinds {
+            containers: true,
+            images: true,
+            volumes: false,
+        },
+        true,
+        &[Backend::Docker],
+        list,
+        |_backend, argv| {
+            removals.borrow_mut().push(argv);
+            true
+        },
+    );
+    assert_eq!(report.containers, vec!["thegn-stopped"]);
+    assert_eq!(
+        report.images,
+        vec!["localhost/thegn/base:a", "localhost/thegn/base:b"]
+    );
+    assert_eq!(report.bytes, 120_000_000);
+    assert_eq!(
+        removals.into_inner(),
+        vec![
+            vec![
+                String::from("rm"),
+                String::from("-f"),
+                String::from("thegn-stopped"),
+            ],
+            vec![
+                String::from("image"),
+                String::from("rm"),
+                String::from("localhost/thegn/base:a"),
+            ],
+            vec![
+                String::from("image"),
+                String::from("rm"),
+                String::from("localhost/thegn/base:b"),
+            ],
+        ]
+    );
 }

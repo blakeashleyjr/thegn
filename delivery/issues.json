@@ -2232,17 +2232,24 @@
       ]
     },
     {
-      "issue": "THE-3652",
-      "project": "Runtime Security & Host Architecture",
-      "changes": [
-        "add-crash-reporting-and-traceability"
-      ]
-    },
-    {
       "issue": "THE-3529",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
         "undo-checkout-and-rebase-steps"
+      ]
+    },
+    {
+      "issue": "THE-3576",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "fix-media-host-hunt-followups"
+      ]
+    },
+    {
+      "issue": "THE-3652",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-crash-reporting-and-traceability"
       ]
     }
   ]
