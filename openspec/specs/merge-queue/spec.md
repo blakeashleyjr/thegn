@@ -232,11 +232,17 @@ termination and direct-child reap, and retain the workspace lease until output
 readers settle. If a descendant keeps a pipe open past a configured deadline,
 the readers SHALL be stopped and joined, the reused workspace SHALL be marked
 quarantined, and future gates SHALL allocate a fresh workspace; `thegn doctor`
-SHALL report quarantined workspaces. The gate runner SHALL NOT signal a reaped
-or reused process identity. Filesystem calls that the OS cannot interrupt and
-processes stuck in uninterruptible I/O can delay completion past the command
-deadline; their workspace lease remains quarantined while ownership is
-unresolved.
+SHALL report quarantined workspaces. A process group containing only exited
+zombie members SHALL count as drained for workspace-lease purposes when the
+host can establish that condition conclusively. On Linux, this requires a
+trustworthy procfs view in the caller's PID namespace and inspection of every
+visible thread; an inaccessible, incomplete, or ambiguous procfs observation
+SHALL remain inconclusive and the workspace lease SHALL stay quarantined.
+Other platforms retain their kernel process-group presence result. The gate
+runner SHALL NOT signal a reaped or reused process identity. Filesystem calls
+that the OS cannot interrupt and processes stuck in uninterruptible I/O can
+delay completion past the command deadline; their workspace lease remains
+quarantined while ownership is unresolved.
 
 #### Scenario: Zero explicitly disables the command deadlines
 
