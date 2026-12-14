@@ -23,7 +23,7 @@ use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
 use thegn_core::repo_map::{MapEntity, RepoMap};
 use thegn_core::semantic::{self, Lang};
-use thegn_core::semantic_graph::entity_id;
+use thegn_core::semantic_graph::entity_id_at;
 use thegn_core::store::{SemEntityRow, SemanticStore};
 
 use termwiz::terminal::TerminalWaker;
@@ -123,7 +123,9 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
             continue;
         };
         outcome.indexed += 1;
-        let hash = source_hash(&src);
+        // The version prefix invalidates rows written with the previous entity
+        // ID algorithm, even when their source text has not changed.
+        let hash = format!("semantic-graph-v3:{}", source_hash(&src));
         // Incremental skip: unchanged source ⇒ its rows are already current
         // (whether written here or by the blast-radius builder — same hash).
         if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(hash.as_str()) {
@@ -133,7 +135,7 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         let rows: Vec<SemEntityRow> = entities
             .iter()
             .map(|e| SemEntityRow {
-                id: entity_id(&root_s, &abs_s, &e.name, e.kind),
+                id: entity_id_at(&root_s, &abs_s, &e.name, e.kind, e.start_line),
                 file: abs_s.clone(),
                 name: e.name.clone(),
                 kind: e.kind,

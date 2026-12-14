@@ -22,6 +22,44 @@ threads); the loop MUST NOT block on graph work.
   location back to the entity that encloses it, and records a
   `caller → callee` edge in the graph
 
+### Requirement: Entity IDs are unique within a file and stable across toolchains
+
+The semantic graph SHALL identify an entity by repository, file, name, kind,
+and its 1-based start line so same-named declarations in one file remain
+distinct. The ID hash algorithm MUST be fixed by the implementation rather than
+delegated to Rust's unspecified default hasher. When the ID format changes, the
+stored derived index MUST be invalidated so unchanged source files are rebuilt.
+
+#### Scenario: Same-named methods remain separate entities
+
+- **WHEN** a source file contains two methods with the same name in distinct
+  enclosing types
+- **THEN** each method is stored under a different entity ID with its own span
+  and edges
+
+#### Scenario: An ID format change rebuilds cached rows
+
+- **WHEN** stored rows use an earlier entity ID algorithm and the source is
+  unchanged
+- **THEN** the index refreshes those rows and does not keep old and new IDs
+  mixed in the derived graph
+
+### Requirement: Go test names follow the testing package's suffix rule
+
+The coverage heuristic SHALL recognize `Test`, `Benchmark`, and `Example`
+entities when the first suffix rune is not lowercase, while a bare prefix alone
+does not qualify as a test entity.
+
+#### Scenario: Go test names with underscore suffixes mark coverage
+
+- **WHEN** a caller is named `Test_login`
+- **THEN** its callee is classified as covered
+
+#### Scenario: Bare Go test prefixes do not mark coverage
+
+- **WHEN** a caller is named exactly `Test`, `Benchmark`, or `Example`
+- **THEN** it is not classified as a Go test entity
+
 #### Scenario: Graph work never runs on the loop
 
 - **WHEN** the graph is built or updated
