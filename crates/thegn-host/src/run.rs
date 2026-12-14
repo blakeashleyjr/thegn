@@ -6513,32 +6513,24 @@ enum TestNarrow {
 }
 
 /// An exact-match `go test -run` pattern for test ids (`TestFoo`, or a
-/// subtest `TestFoo/case`). `-run` is an unanchored regex split on `/` into
-/// one pattern per subtest level, so each name is regex-escaped and anchored
-/// per level: `TestFoo` must not also run `TestFooBar`. A single id keeps its
-/// full subtest path; several ids alternate their top-level names (a level-wise
-/// cross product of subtest names would run unrelated subtests).
+/// subtest `TestFoo/case`). Go splits slash-separated patterns into subtest
+/// levels, while parenthesized alternatives preserve each failed full path.
 fn go_test_run_pattern(ids: &[String]) -> String {
-    if let [id] = ids {
-        return id
-            .split('/')
-            .map(|level| format!("^{}$", regex::escape(level)))
-            .collect::<Vec<_>>()
-            .join("/");
-    }
-    let mut tops: Vec<&str> = Vec::new();
-    for id in ids {
-        let top = id.split('/').next().unwrap_or(id);
-        if !tops.contains(&top) {
-            tops.push(top);
-        }
-    }
-    let alts = tops
+    let paths = ids
         .iter()
-        .map(|t| regex::escape(t))
+        .map(|id| {
+            id.split('/')
+                .map(|level| format!("^{}$", regex::escape(level)))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
         .collect::<Vec<_>>()
         .join("|");
-    format!("^(?:{alts})$")
+    if ids.len() == 1 {
+        paths
+    } else {
+        format!("(?:{paths})")
+    }
 }
 
 /// Narrow the base task command to the slice `kind` selects, where the runner
@@ -28517,35 +28509,28 @@ async fn event_loop<T: Terminal>(
                                         close_on_exit,
                                     }) => {
                                         let cwd = active_cwd(&session);
-                                        match crate::actions::shell_action_launch(
+                                        let launch = crate::actions::shell_action_launch(
                                             &thegn_core::util::shell(),
                                             &run,
                                             floating,
                                             close_on_exit,
+                                        );
+                                        match crate::actions::dispatch_shell_action(
+                                            launch,
+                                            &mut session,
+                                            &mut panes,
+                                            cwd.as_deref(),
+                                            chrome.center,
                                         ) {
-                                            crate::actions::ShellActionLaunch::Pane(argv) => {
-                                                if crate::actions::open_argv_split(
-                                                    &mut session,
-                                                    &mut panes,
-                                                    &argv,
-                                                    cwd.as_deref(),
-                                                    chrome.center,
-                                                ) {
-                                                    focus.zone = crate::focus::Zone::Center;
-                                                    refresh_tab_model(&mut model, &session, &mut sb);
-                                                    need_relayout = true;
-                                                } else {
-                                                    model.status =
-                                                        format!("{name}: could not open a pane");
-                                                }
+                                            crate::actions::ShellActionDispatch::Pane(_) => {
+                                                focus.zone = crate::focus::Zone::Center;
+                                                refresh_tab_model(&mut model, &session, &mut sb);
+                                                need_relayout = true;
                                             }
-                                            crate::actions::ShellActionLaunch::Background(argv) => {
-                                                crate::actions::spawn_detached_reaped(
-                                                    crate::actions::detached_argv_command(
-                                                        &argv,
-                                                        cwd.as_deref(),
-                                                    ),
-                                                );
+                                            crate::actions::ShellActionDispatch::Background => {}
+                                            crate::actions::ShellActionDispatch::Failed => {
+                                                model.status =
+                                                    format!("{name}: could not open a pane");
                                             }
                                         }
                                     }

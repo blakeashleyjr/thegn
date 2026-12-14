@@ -890,9 +890,9 @@ fn test_run_go_uses_run_flag() {
 }
 
 /// THE-3522: go `-run` is an unanchored regex, so a bare test name also ran
-/// every test it prefixes (`TestFoo` → `TestFooBar`), several failures
-/// joined with `|` ran `TestAB` too, and an unescaped `(`/`[` in a subtest
-/// name broke the pattern. Test nodes are now escaped and anchored per level;
+/// every test it prefixes (`TestFoo` → `TestFooBar`), and unescaped
+/// `(`/`[` in a subtest name broke the pattern. Full failing paths are now
+/// escaped, anchored per level, and alternated without dropping their tails;
 /// package/group narrowing is unchanged.
 #[test]
 fn test_run_go_anchors_and_escapes_test_ids() {
@@ -948,7 +948,7 @@ fn test_run_go_anchors_and_escapes_test_ids() {
         task.command
     );
 
-    // Several failures: one anchored alternation, so `TestAB` is excluded.
+    // Several top-level failures stay exact, so `TestAB` is excluded.
     st.nodes = vec![
         t_node(
             "TestA",
@@ -971,18 +971,79 @@ fn test_run_go_anchors_and_escapes_test_ids() {
             "sub",
             1,
             TestNodeKind::Test,
-            TestState::Fail,
+            TestState::Pass,
             None,
         ),
     ];
     let task = test_task_for_run(&st, TestRun::Failed, go());
     assert!(
-        task.command.ends_with("-run '^(?:TestA|TestB)$'"),
+        task.command.ends_with("-run '(?:^TestA$|^TestB$)'"),
         "{}",
         task.command
     );
-    let re = regex::Regex::new("^(?:TestA|TestB)$").unwrap();
+    let re = regex::Regex::new("(?:^TestA$|^TestB$)").unwrap();
     assert!(re.is_match("TestA") && re.is_match("TestB") && !re.is_match("TestAB"));
+
+    // Different failing subtest branches retain their full paths. Passing
+    // siblings under either failed parent must not become selected by chance.
+    st.nodes = vec![
+        t_node(
+            "TestA",
+            "TestA",
+            0,
+            TestNodeKind::Test,
+            TestState::Unknown,
+            None,
+        ),
+        t_node(
+            "TestA/case(1)[x]",
+            "case(1)[x]",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestA/sibling",
+            "sibling",
+            1,
+            TestNodeKind::Test,
+            TestState::Pass,
+            None,
+        ),
+        t_node(
+            "TestB",
+            "TestB",
+            0,
+            TestNodeKind::Test,
+            TestState::Unknown,
+            None,
+        ),
+        t_node(
+            "TestB/target",
+            "target",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestB/sibling",
+            "sibling",
+            1,
+            TestNodeKind::Test,
+            TestState::Pass,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(&st, TestRun::Failed, go());
+    assert!(
+        task.command.ends_with(
+            r"-run '(?:^TestA$/^case\(1\)\[x\]$|^TestB$/^target$)'"
+        ),
+        "{}",
+        task.command
+    );
 }
 
 #[test]

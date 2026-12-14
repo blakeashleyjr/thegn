@@ -214,6 +214,43 @@ mod tests {
     }
 
     #[test]
+    fn external_editor_launch_nulls_stdio() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("fds");
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.editor.open_in = thegn_core::config::EditorOpenIn::External;
+        cfg.editor.command =
+            "/bin/sh -c 'for fd in 0 1 2; do readlink /proc/$$/fd/$fd; done > {path}'".into();
+        // The test executable is fixed; the outer shell only passes a simple
+        // quoted command and does not supply any shell-specific syntax.
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut session = crate::session::Session::default();
+        assert!(!open_editor(
+            &mut session,
+            &mut panes,
+            &cfg,
+            "fds",
+            None,
+            Some(dir.path()),
+            crate::compositor::Rect::default(),
+            None,
+        ));
+
+        for _ in 0..100 {
+            if report.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fds = std::fs::read_to_string(&report).expect("editor fd report");
+        assert_eq!(fds.lines().collect::<Vec<_>>(), ["/dev/null", "/dev/null", "/dev/null"]);
+    }
+
+    #[test]
     fn help_persist_is_due_only_for_a_changed_open_help_view() {
         assert!(!help_persist_due(
             crate::panel::Section::Help,

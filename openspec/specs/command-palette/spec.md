@@ -210,9 +210,11 @@ navigate to the existing in-process views and MUST NOT execute the CLI.
 A user `[[actions]]` entry with `run` SHALL open its command in a visible pane
 split beside the focused center pane when `floating` is true (the default), and
 SHALL run it as a detached background process with null stdio when `floating`
-is false. With `close_on_exit = false` on a POSIX shell, the pane MUST stay open
-after the command exits, show the exit status, and close on Enter; with
-`close_on_exit = true` (the default) the pane closes when the command exits.
+is false. With `close_on_exit = false`, the pane MUST stay open after the
+command exits, show the exit status, and close on Enter for POSIX shells,
+PowerShell, and cmd; with `close_on_exit = true` (the default) the pane closes
+when the command exits. The complete `run` shell line MUST be passed intact so
+compound commands and shell syntax run as written.
 
 #### Scenario: An interactive tool gets a terminal
 
