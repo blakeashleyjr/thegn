@@ -403,6 +403,15 @@ count is nonzero. `--yes` confirms for non-interactive use. If
 main checkout already has an explicit worktree env selection. Selection
 precedence is worktree > workspace > repo `.thegn.toml` > configured default.
 
+`thegn env create <name> --provider ssh --ssh-host user@host[:port]
+[--port PORT] [--jump-host user@bastion] [--transport ssh|mosh]` writes the
+SSH connection into `[env.<name>.ssh]`. `--port` overrides a port in
+`--ssh-host`; the default pane transport is `mosh`.
+
+`thegn host add user@host[:port] [--port PORT] [--jump-host user@bastion]
+[--transport ssh|mosh]` saves a selectable host in the state database.
+`--port` overrides a port embedded in the target.
+
 ## Vercel orphan reap (`env reap`)
 
 `thegn env reap --provider vercel [--apply] [--yes] [--json]` finds Vercel

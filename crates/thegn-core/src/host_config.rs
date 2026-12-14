@@ -457,10 +457,20 @@ pub fn parse_host_target(
         let name = format!("iroh-{}", &host_authority_digest(&hc)[..32]);
         return Ok((name, hc));
     }
-    // user@host[:port]
+    // A final numeric component is a port for DNS/IPv4 hosts. Unbracketed
+    // IPv6 is a valid literal too, so only split it when the prefix parses as
+    // an IPv6 address (the ambiguous user@2001:db8::1 stays intact).
+    let authority = t.rsplit_once('@').map_or(t, |(_, host)| host);
     let (rest, port) = match t.rsplit_once(':') {
-        Some((r, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (r, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
+        Some((r, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            let before_port = r.rsplit_once('@').map_or(r, |(_, host)| host);
+            let is_ipv6_port = before_port.starts_with('[')
+                || before_port.parse::<std::net::Ipv6Addr>().is_ok();
+            if authority.contains(':') && !is_ipv6_port {
+                (t, 22)
+            } else {
+                (r, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
+            }
         }
         _ => (t, 22),
     };
@@ -482,6 +492,19 @@ pub fn parse_host_target(
         ..HostConfig::default()
     };
     Ok((name, hc))
+}
+
+/// Whether an SSH target explicitly supplied a final port component.
+pub fn ssh_target_has_explicit_port(target: &str) -> bool {
+    let t = target.trim();
+    let Some((prefix, port)) = t.rsplit_once(':') else {
+        return false;
+    };
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let host = prefix.rsplit_once('@').map_or(prefix, |(_, host)| host);
+    !host.contains(':') || host.starts_with('[') || host.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 impl Config {
@@ -1104,6 +1127,13 @@ mod tests {
 
         let (_, hc) = parse_host_target("blake@box:2222", None).unwrap();
         assert_eq!(hc.ssh.port, 2222);
+
+        let (_, ipv6) = parse_host_target("user@2001:db8::1", None).unwrap();
+        assert_eq!(ipv6.ssh.host, "user@2001:db8::1");
+        assert_eq!(ipv6.ssh.port, 22);
+        let (_, ipv6_port) = parse_host_target("user@2001:db8::1:60022", None).unwrap();
+        assert_eq!(ipv6_port.ssh.host, "user@2001:db8::1");
+        assert_eq!(ipv6_port.ssh.port, 60022);
 
         let (name, hc) = parse_host_target("box.example.com", None).unwrap();
         assert_eq!(

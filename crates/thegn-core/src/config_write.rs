@@ -70,6 +70,9 @@ pub struct EnvSpec {
     pub egress: Option<String>,
     // ssh placement
     pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub ssh_jump_host: Option<String>,
+    pub ssh_transport: Option<String>,
     // local placement
     pub sandbox_backend: Option<String>,
 }
@@ -392,6 +395,11 @@ pub fn upsert_env(config_path: &Path, spec: &EnvSpec) -> Result<()> {
         "ssh" => {
             let s = subtable(et, "ssh");
             put_str(s, "host", spec.ssh_host.as_ref());
+            if let Some(port) = spec.ssh_port {
+                s.insert("port", value(i64::from(port)));
+            }
+            put_str(s, "jump_host", spec.ssh_jump_host.as_ref());
+            put_str(s, "transport", spec.ssh_transport.as_ref());
         }
         "local" => {
             if spec.sandbox_backend.is_some() {

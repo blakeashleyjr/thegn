@@ -285,7 +285,11 @@ impl SshPlacement {
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
     /// Extra knobs are appended only when set, so a plain target is unchanged.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux(&self.host, self.port);
+        let mux = if self.jump_host.is_some() {
+            crate::remote::ControlMux::Off(crate::remote::MuxOffReason::JumpHost)
+        } else {
+            control_mux(&self.host, self.port)
+        };
         self.ssh_base_mux(batch, self.forward_agent, &mux)
     }
 
@@ -1795,6 +1799,7 @@ mod tests {
         s.identity = Some("/id".into());
         s.extra_args = vec!["-o".into(), "StrictHostKeyChecking=no".into()];
         let base = s.ssh_base(true);
+        assert!(base.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
         assert!(base.windows(2).any(|w| w == ["-F", "/cfg"]));
         assert!(base.windows(2).any(|w| w == ["-J", "bastion"]));
         assert!(base.windows(2).any(|w| w == ["-i", "/id"]));

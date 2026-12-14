@@ -1648,6 +1648,13 @@
       ]
     },
     {
+      "issue": "THE-3039",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "configure-ssh-build-hosts"
+      ]
+    },
+    {
       "issue": "THE-3045",
       "project": "Workspace Product & Observability",
       "changes": [

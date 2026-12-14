@@ -1596,6 +1596,18 @@
       "summary": "Implementation is accepted but its remaining scoped host verification must be reconciled before archive."
     },
     {
+      "change": "configure-ssh-build-hosts",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3039",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Configure SSH build hosts with CLI port, jump routing, and transport options; preserve actionable seed diagnostics and isolate jump-route control sockets."
+    },
+    {
       "change": "confirm-fold-before-land",
       "archive_path": "openspec/changes/archive/2026-10-21-confirm-fold-before-land/",
       "lifecycle": "archived",

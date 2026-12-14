@@ -88,7 +88,11 @@ impl SshTarget {
     /// [`crate::placement::SshPlacement::ssh_base`], so a placement and a target
     /// built from the same host produce the same command.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux(&self.host, self.port);
+        let mux = if self.jump_host.is_some() {
+            ControlMux::Off(MuxOffReason::JumpHost)
+        } else {
+            control_mux(&self.host, self.port)
+        };
         let mut v = ssh_base_with(self.port, self.forward_agent, batch, &mux);
         if let Some(cfg) = &self.ssh_config {
             v.extend(["-F".to_string(), cfg.clone()]);
@@ -128,6 +132,8 @@ pub enum MuxOffReason {
     PathTooLong,
     /// The caller knows no host (the bare [`ssh_base`] wrapper).
     NoHost,
+    /// A jump route is not part of the destination-keyed ControlPath.
+    JumpHost,
 }
 
 impl MuxOffReason {
@@ -137,6 +143,7 @@ impl MuxOffReason {
             MuxOffReason::WindowsOpenSsh => "Win32-OpenSSH has no ControlMaster",
             MuxOffReason::PathTooLong => "control socket path too long",
             MuxOffReason::NoHost => "no host",
+            MuxOffReason::JumpHost => "explicit jump host",
         }
     }
 }
@@ -300,15 +307,49 @@ pub fn control_path(host: &str, port: u16) -> Option<PathBuf> {
 /// Resolve the remote `$HOME` over ssh, so we can store absolute remote paths
 /// (a `~` would not survive the shell-quoting in the git shim).
 pub fn remote_home(ssh: &SshTarget) -> Option<String> {
+    remote_home_diagnostic(ssh).ok()
+}
+
+/// Resolve the remote `$HOME` over ssh, preserving command diagnostics on failure.
+pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
     argv.push(ssh.host.clone());
     argv.push("printf %s \"$HOME\"".into());
-    let out = Command::new(&argv[0]).args(&argv[1..]).output().ok()?;
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|error| format!("could not start ssh: {error}"))?;
     if !out.status.success() {
-        return None;
+        return Err(remote_home_failure(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stderr),
+        ));
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    if s.is_empty() {
+        Err("ssh returned an empty $HOME".to_string())
+    } else {
+        Ok(s)
+    }
+}
+
+fn remote_home_failure(status: Option<i32>, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let tail = if stderr.len() > 4096 {
+        let mut start = stderr.len() - 4096;
+        while !stderr.is_char_boundary(start) {
+            start += 1;
+        }
+        &stderr[start..]
+    } else {
+        stderr
+    };
+    match (status, tail.is_empty()) {
+        (Some(code), false) => format!("ssh exited with status {code}: {tail}"),
+        (Some(code), true) => format!("ssh exited with status {code} without stderr"),
+        (None, false) => format!("ssh was terminated: {tail}"),
+        (None, true) => "ssh was terminated without stderr".to_string(),
+    }
 }
 
 /// Serialized form stored in `worktrees.location` for an ssh remote.
@@ -1647,6 +1688,25 @@ mod tests {
 
     fn short_run() -> PathBuf {
         PathBuf::from("/r")
+    }
+
+    #[test]
+    fn remote_home_failure_includes_ssh_stderr_tail() {
+        let error = remote_home_failure(Some(255), "proxyjump failed: connection refused");
+        assert!(error.contains("status 255"), "{error}");
+        assert!(
+            error.contains("proxyjump failed: connection refused"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn jump_host_disables_destination_only_control_socket() {
+        let mut target = SshTarget::plain("user@127.0.0.1".into(), 60022, false);
+        target.jump_host = Some("user@mac".into());
+        let args = target.ssh_base(true).join(" ");
+        assert!(args.contains("ControlPath=none"), "{args}");
+        assert!(args.contains("-J user@mac"), "{args}");
     }
 
     #[test]

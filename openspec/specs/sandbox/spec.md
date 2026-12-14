@@ -1066,6 +1066,19 @@ headlessly.
   existing or concurrently committed credentials remain intact, and an
   unreadable or invalid config fails before any token is stored
 
+#### Scenario: SSH env creation stores a parsed target and connection options
+
+- **WHEN** `thegn env create builder --provider ssh --ssh-host user@builder:60022
+  --jump-host user@mac --transport ssh` runs
+- **THEN** `[env.builder.ssh]` stores `host = "user@builder"`, `port = 60022`,
+  `jump_host = "user@mac"`, and `transport = "ssh"`
+- **AND** `--port` overrides a port embedded in `--ssh-host`
+
+#### Scenario: SSH seeding surfaces a bounded remote-home diagnostic
+
+- **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
+- **THEN** the CLI error includes the bounded, sanitized SSH stderr tail
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -1303,6 +1316,14 @@ of the same name.
 - **WHEN** the user picks "+ add host…" in the wizard and submits `user@box`
 - **THEN** the host is persisted, the wizard re-opens with the new host
   selectable, and provisioning (with the consent flow) starts on selection
+
+#### Scenario: Host add stores SSH routing options
+
+- **WHEN** `thegn host add user@127.0.0.1 --port 60022 --jump-host user@mac
+  --transport ssh` runs
+- **THEN** the saved host stores the separate port, jump host, and SSH pane
+  transport
+- **AND** its SSH command includes `-J user@mac`
 
 #### Scenario: Config shadows a DB-added host
 
