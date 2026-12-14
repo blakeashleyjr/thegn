@@ -135,6 +135,19 @@ sweep) — never on a background schedule.
 - **THEN** the would-be removals are listed with kinds and sizes where known
   and nothing is removed
 
+#### Scenario: Executed prune reports only confirmed removals
+
+- **WHEN** an executed `thegn sandbox prune` cannot remove an owned resource
+  (for example `image rm` fails because a container still uses the image)
+- **THEN** that resource is absent from the removed report and its size is
+  not counted as reclaimed
+
+#### Scenario: Both engines' containers are listed
+
+- **WHEN** a host runs podman and docker and each has a running container
+- **THEN** the ambient container listing shows both; a docker row whose name
+  podman already listed (the podman-docker shim) is shown once
+
 #### Scenario: Host prune stays inside the label
 
 - **WHEN** the user runs `thegn sandbox prune --host build1 --yes`

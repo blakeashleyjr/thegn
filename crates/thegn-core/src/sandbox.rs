@@ -1303,6 +1303,25 @@ fn launchable_guarded<'a>(
             ),
         ));
     }
+    // `[sandbox] volumes` are emitted as `-v <name>:<dest>` too; a destination
+    // like `/data:ro,exec` would smuggle extra `-v` options past the gate above.
+    // The name is admitted by `admit_volumes`; the destination is checked here.
+    if view.backend.profile().family == BackendFamily::Oci
+        && let Some((_, dest)) = view
+            .volumes
+            .iter()
+            .find(|(_, dest)| crate::sandbox_mounts::mount_path_unsafe(dest))
+    {
+        return Err(refusal(
+            spec,
+            RefusalClass::UnsafeMountPath,
+            Some(dest.clone()),
+            format!(
+                "OCI volume destination `{dest}` contains whitespace, a quote, a backslash or ':' \
+                 which a `-v` spec cannot express safely"
+            ),
+        ));
+    }
     if view.backend.profile().family == BackendFamily::Systemd {
         systemd_mount_props(&view).map_err(|message| {
             refusal(
@@ -3277,11 +3296,18 @@ fn running_containers_with(
         }
         out.extend(rows);
     }
-    if out.is_empty()
-        && available(Backend::Docker) == RuntimeProbe::Present
+    // Docker is listed even when podman returned rows: a host can run both
+    // engines. When `docker` is the podman-docker shim it re-lists podman's
+    // containers, so a docker row whose name podman already listed is dropped
+    // rather than shown twice. (Names are unique per engine; the same name on
+    // two real engines is shown once, as podman's.)
+    if available(Backend::Docker) == RuntimeProbe::Present
         && let Some(stdout) = run(Backend::Docker, &["ps", "--format", "{{json .}}"])
     {
+        let seen: std::collections::HashSet<String> =
+            out.iter().map(|c: &ContainerInfo| c.name.clone()).collect();
         let mut rows = parse_docker_ps(&stdout);
+        rows.retain(|c| !seen.contains(&c.name));
         if with_stats {
             apply_stats(&mut rows, &stats(Backend::Docker));
         }
@@ -5461,13 +5487,21 @@ fn backend_enter_argv_guarded_with_env(
             // inlined into the remote command string.
             let (inline_env, secret_env) = partition_secret_env(spec);
             if spec.placement.is_local() {
+                let (secret_env, unsafe_keys) =
+                    split_env_file_unsafe_secrets(&spec.name, secret_env);
+                if !unsafe_keys.is_empty() {
+                    omitted_secrets.extend(unsafe_keys);
+                    omitted_secrets.sort();
+                    omitted_secrets.dedup();
+                }
                 let state_home = util::xdg_state_home();
-                if let Some(envfile) = write_secret_env_file_in(
+                if let Some(envfile) = write_secret_env_file_as(
                     &state_home,
                     std::path::Path::new("thegn/sandbox-env"),
                     &spec.name,
                     &secret_env,
                     true,
+                    EnvFileSyntax::Systemd,
                 ) {
                     let dir = state_home.join("thegn/sandbox-env");
                     let guard = SecretEnvFile::adopt(dir, envfile);
@@ -5685,6 +5719,72 @@ fn write_secret_env_file_in(
     secret: &[(&String, &String)],
     generation: bool,
 ) -> Option<PathBuf> {
+    write_secret_env_file_as(anchor, rel, name, secret, generation, EnvFileSyntax::Oci)
+}
+
+/// The record syntax of a secret env-file, which differs per consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvFileSyntax {
+    /// `docker`/`podman --env-file`: `K=V` with the value taken verbatim.
+    Oci,
+    /// systemd `EnvironmentFile=`: an unquoted value is whitespace-trimmed, has
+    /// its surrounding quotes stripped and its backslash escapes processed, so
+    /// the value is written double-quoted with `\`, `"`, `$` and backtick
+    /// escaped (the set systemd's double-quote state unescapes).
+    Systemd,
+}
+
+/// One env-file record, or `None` when the value cannot be carried: neither
+/// syntax can express a `\n` or `\r` (the remainder would become a new record).
+fn env_file_record(syntax: EnvFileSyntax, key: &str, value: &str) -> Option<String> {
+    if value.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(match syntax {
+        EnvFileSyntax::Oci => format!("{key}={value}\n"),
+        EnvFileSyntax::Systemd => {
+            let mut quoted = String::with_capacity(value.len() + 2);
+            for ch in value.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            format!("{key}=\"{quoted}\"\n")
+        }
+    })
+}
+
+/// Split off host-sourced secrets whose values no env-file can carry (a `\n`
+/// or `\r` would split into a second record), warning with keys only. The
+/// returned keys are omitted from the pane rather than delivered mangled.
+fn split_env_file_unsafe_secrets<'a>(
+    name: &str,
+    secret: EnvPairs<'a>,
+) -> (EnvPairs<'a>, Vec<String>) {
+    let (unsafe_pairs, safe): (EnvPairs<'a>, EnvPairs<'a>) = secret
+        .into_iter()
+        .partition(|(_, value)| value.contains(['\n', '\r']));
+    let keys: Vec<String> = unsafe_pairs.iter().map(|(k, _)| k.to_string()).collect();
+    if !keys.is_empty() {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            name = %name,
+            keys = %secret_keys(&unsafe_pairs),
+            "host-sourced secret values containing a line break cannot be carried in an env-file; omitting them"
+        );
+    }
+    (safe, keys)
+}
+
+fn write_secret_env_file_as(
+    anchor: &std::path::Path,
+    rel: &std::path::Path,
+    name: &str,
+    secret: &[(&String, &String)],
+    generation: bool,
+    syntax: EnvFileSyntax,
+) -> Option<PathBuf> {
     if secret.is_empty() {
         return None;
     }
@@ -5698,7 +5798,12 @@ fn write_secret_env_file_in(
     } else {
         format!("{name}.env")
     };
-    let body: String = secret.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    // Callers drop line-broken values first (with a keys-only warning); skipping
+    // them here too keeps one from ever splitting into a forged extra record.
+    let body: String = secret
+        .iter()
+        .filter_map(|(k, v)| env_file_record(syntax, k, v))
+        .collect();
     match dir.write_owner_only_atomic(&file_name, body.as_bytes()) {
         Ok(path) => Some(path),
         Err(error) => {
@@ -6246,6 +6351,7 @@ fn oci_create_opts_in(
     if oci_create_uses_stdin(spec) && !stdin_secret_env.is_empty() {
         v.extend(["--env-file".into(), "/dev/stdin".into()]);
     } else if spec.placement.is_local() {
+        let (secret_env, _omitted) = split_env_file_unsafe_secrets(&spec.name, secret_env);
         if let Some(envfile) = write_secret_env_file(&spec.name, &secret_env, true) {
             v.extend(["--env-file".into(), envfile.to_string_lossy().into_owned()]);
         } else if !secret_env.is_empty() {
@@ -7136,23 +7242,50 @@ impl PruneReport {
 /// foreign resource is never targeted; persistent-role volumes are skipped and
 /// named. When `execute` is false this only lists candidates (the dry-run /
 /// pre-confirm plan); when true it removes each and returns what it removed.
+///
+/// A resource whose removal fails (an image still used by a container, a volume
+/// still mounted, a timed-out engine) is left out of the executed report and
+/// its bytes are not counted as reclaimed.
 pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
+    prune_local_with(
+        kinds,
+        execute,
+        |backend| available(&Placement::Local, backend),
+        |prefix, argv| {
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_local_output(prefix, &a)
+        },
+        |argv| status_with_timeout(argv, PROBE_TIMEOUT) == Some(true),
+    )
+}
+
+/// [`prune_local`] over injected probe/list/remove seams. `rm` receives the full
+/// removal argv (backend prefix included) and reports whether it succeeded.
+fn prune_local_with(
+    kinds: PruneKinds,
+    execute: bool,
+    mut available: impl FnMut(Backend) -> RuntimeProbe,
+    mut run: impl FnMut(&[String], &[String]) -> Option<String>,
+    mut rm_argv: impl FnMut(&[String]) -> bool,
+) -> PruneReport {
     use crate::sandbox_manage as m;
     let mut rep = PruneReport::default();
-    let run = |prefix: &[String], argv: &[String]| -> Option<String> {
-        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-        run_local_output(prefix, &a)
-    };
-    let rm = |prefix: &[String], sub: Vec<String>| {
-        let mut a = prefix.to_vec();
-        a.extend(sub);
-        let _ = status_with_timeout(&a, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-    };
     for backend in [Backend::Podman, Backend::PodmanRootful, Backend::Docker] {
-        if available(&Placement::Local, backend) != RuntimeProbe::Present {
+        if available(backend) != RuntimeProbe::Present {
             continue;
         }
         let prefix = backend_prefix(backend);
+        // Dry-run lists every candidate; an executed prune reports only what the
+        // engine confirmed removed. No removal argv means nothing was removed.
+        let mut removed = |sub: Option<Vec<String>>| -> bool {
+            if !execute {
+                return true;
+            }
+            let Some(sub) = sub else { return false };
+            let mut a = prefix.clone();
+            a.extend(sub);
+            rm_argv(&a)
+        };
         // Containers first, so their images/volumes are free to remove next.
         if kinds.containers
             && let Some(argv) = m::mgmt_list_argv(backend)
@@ -7167,13 +7300,9 @@ pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
                 .iter()
                 .filter(|c| c.ours && !m::container_running(&c.status))
             {
-                if let Some(owned) = m::OwnedContainer::claim(&c.name) {
-                    if execute
-                        && let Some(sub) =
-                            m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned)
-                    {
-                        rm(&prefix, sub);
-                    }
+                if let Some(owned) = m::OwnedContainer::claim(&c.name)
+                    && removed(m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned))
+                {
                     rep.containers.push(c.name.clone());
                 }
             }
@@ -7183,8 +7312,8 @@ pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
             && let Some(out) = run(&prefix, &argv)
         {
             for img in m::parse_owned_images(&out) {
-                if execute && let Some(sub) = m::mgmt_image_rm_argv(backend, &img) {
-                    rm(&prefix, sub);
+                if !removed(m::mgmt_image_rm_argv(backend, &img)) {
+                    continue;
                 }
                 rep.bytes += img.size_bytes.unwrap_or(0);
                 rep.images.push(img.reference);
@@ -7199,8 +7328,8 @@ pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
                     rep.kept_volumes.push(vol.name().to_string());
                     continue;
                 }
-                if execute && let Some(sub) = m::mgmt_volume_rm_argv(backend, &vol) {
-                    rm(&prefix, sub);
+                if !removed(m::mgmt_volume_rm_argv(backend, &vol)) {
+                    continue;
                 }
                 rep.bytes += vol.size_bytes.unwrap_or(0);
                 rep.volumes.push(vol.name().to_string());

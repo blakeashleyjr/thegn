@@ -55,6 +55,127 @@ fn ambient_container_listing_runs_ps_only_for_present_backends() {
 }
 
 #[test]
+fn ambient_container_listing_keeps_docker_rows_beside_podman_rows() {
+    // Both engines running: the docker containers must not vanish once podman
+    // lists one. A docker row podman already listed (the podman-docker shim
+    // re-listing podman's containers) is shown once, as podman's.
+    let mut calls = Vec::new();
+    let containers = running_containers_with(
+        false,
+        |backend| match backend {
+            Backend::Podman | Backend::Docker => RuntimeProbe::Present,
+            Backend::PodmanRootful => RuntimeProbe::Absent,
+            _ => unreachable!(),
+        },
+        |backend, _| {
+            calls.push(backend);
+            Some(match backend {
+                Backend::Podman => {
+                    r#"[{"Names":["thegn-pod"],"Image":"img","Status":"Up"}]"#.into()
+                }
+                Backend::Docker => concat!(
+                    r#"{"Names":"web","Image":"nginx","Status":"Up 2 seconds"}"#,
+                    "\n",
+                    r#"{"Names":"thegn-pod","Image":"img","Status":"Up"}"#,
+                )
+                .into(),
+                _ => unreachable!(),
+            })
+        },
+        |_| std::collections::HashMap::new(),
+    );
+    assert_eq!(calls, vec![Backend::Podman, Backend::Docker]);
+    let rows: Vec<(&str, &str)> = containers
+        .iter()
+        .map(|c| (c.name.as_str(), c.backend.as_str()))
+        .collect();
+    assert_eq!(rows, vec![("thegn-pod", "podman"), ("web", "docker")]);
+}
+
+fn prune_fixture_run(_prefix: &[String], argv: &[String]) -> Option<String> {
+    Some(
+        match argv[0].as_str() {
+            "ps" => concat!(
+                r#"{"Names":"thegn-gone","Image":"img","Status":"Exited (0) 1 hour ago"}"#,
+                "\n",
+                r#"{"Names":"thegn-stuck","Image":"img","Status":"Exited (0) 1 hour ago"}"#,
+            ),
+            "images" => concat!(
+                r#"{"ID":"aaa","Repository":"localhost/thegn/base","Tag":"one","Size":"120MB"}"#,
+                "\n",
+                r#"{"ID":"bbb","Repository":"localhost/thegn/base","Tag":"two","Size":"50MB"}"#,
+            ),
+            "volume" => concat!(
+                r#"{"Name":"thegn-tmp-a","Labels":"thegn.managed=true","Size":"1MB"}"#,
+                "\n",
+                r#"{"Name":"thegn-tmp-b","Labels":"thegn.managed=true","Size":"2MB"}"#,
+            ),
+            other => panic!("unexpected listing {other}"),
+        }
+        .into(),
+    )
+}
+
+fn prune_fixture_available(backend: Backend) -> RuntimeProbe {
+    if backend == Backend::Docker {
+        RuntimeProbe::Present
+    } else {
+        RuntimeProbe::Absent
+    }
+}
+
+#[test]
+fn executed_prune_reports_only_resources_whose_removal_succeeded() {
+    // `rmi` of an image still used by a container fails, as does removing a
+    // busy container or volume: those must not be reported as removed, nor
+    // their bytes counted as reclaimed.
+    let mut attempted = Vec::new();
+    let rep = prune_local_with(
+        PruneKinds::all(),
+        true,
+        prune_fixture_available,
+        prune_fixture_run,
+        |argv| {
+            assert_eq!(argv[0], "docker");
+            let target = argv.last().unwrap().clone();
+            let ok = !matches!(target.as_str(), "thegn-stuck" | "bbb" | "thegn-tmp-b");
+            attempted.push(target);
+            ok
+        },
+    );
+    assert_eq!(
+        attempted,
+        vec![
+            "thegn-gone",
+            "thegn-stuck",
+            "aaa",
+            "bbb",
+            "thegn-tmp-a",
+            "thegn-tmp-b"
+        ]
+    );
+    assert_eq!(rep.containers, vec!["thegn-gone"]);
+    assert_eq!(rep.images, vec!["localhost/thegn/base:one"]);
+    assert_eq!(rep.volumes, vec!["thegn-tmp-a"]);
+    assert_eq!(rep.bytes, 120_000_000 + 1_000_000);
+}
+
+#[test]
+fn dry_run_prune_lists_every_candidate_without_removing() {
+    let rep = prune_local_with(
+        PruneKinds::all(),
+        false,
+        prune_fixture_available,
+        prune_fixture_run,
+        |argv| panic!("dry run must not remove: {argv:?}"),
+    );
+    assert_eq!(rep.containers, vec!["thegn-gone", "thegn-stuck"]);
+    assert_eq!(rep.images.len(), 2);
+    assert_eq!(rep.volumes, vec!["thegn-tmp-a", "thegn-tmp-b"]);
+    assert_eq!(rep.bytes, 120_000_000 + 50_000_000 + 1_000_000 + 2_000_000);
+}
+
+#[test]
 fn ambient_container_listing_with_no_present_backend_is_empty_without_ps() {
     let mut calls = Vec::new();
     let containers = running_containers_with(
@@ -1293,6 +1414,26 @@ fn apple_sealed_profile_is_refused() {
         }
         other => panic!("expected network-unexpressible refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn oci_volume_destination_with_dash_v_metacharacters_is_refused() {
+    // `-v <name>:<dest>`: a destination carrying `:` would smuggle extra `-v`
+    // options (`:z` relabel, `:ro,exec`) past the mount gate.
+    for dest in ["/data:z", "/data:ro,exec", "/da ta"] {
+        let mut s = spec(Backend::Docker);
+        s.volumes = vec![("thegn-cache".into(), dest.into())];
+        match launchable_with(&s, &[]) {
+            Err(EnterError::Refused(refusal)) => {
+                assert_eq!(refusal.class, RefusalClass::UnsafeMountPath);
+                assert_eq!(refusal.path.as_deref(), Some(dest));
+            }
+            other => panic!("expected unsafe-mount refusal for {dest}, got {other:?}"),
+        }
+    }
+    let mut s = spec(Backend::Docker);
+    s.volumes = vec![("thegn-cache".into(), "/data".into())];
+    assert!(launchable_with(&s, &[]).is_ok());
 }
 
 #[test]
@@ -4089,7 +4230,7 @@ fn systemd_local_secrets_go_to_environment_file_not_argv() {
         pair[0] == "-p" && pair[1].starts_with("ExecStopPost=") && pair[1] != cleanup
     }));
     let body = std::fs::read_to_string(&path).unwrap();
-    assert!(body.contains("API_KEY=sk_secret"));
+    assert!(body.contains("API_KEY=\"sk_secret\"\n"), "{body}");
     // Synthetic pair stays on --setenv.
     assert!(
         j.contains("--setenv THEGN_SANDBOX=1"),
@@ -5012,6 +5153,73 @@ fn secret_env_file_replaces_a_planted_symlink_without_touching_its_target() {
             & 0o777,
         0o600
     );
+}
+
+#[test]
+fn systemd_secret_env_file_quotes_values_for_environment_file_parsing() {
+    // systemd's EnvironmentFile= parser strips surrounding quotes, processes
+    // backslash escapes and trims whitespace in an unquoted value. The written
+    // form is double-quoted with `\`, `"`, `$` and backtick escaped; verified
+    // against systemd 255's own `load_env_file` to read back each value as-is.
+    let temp = tempfile::tempdir().unwrap();
+    let pairs: Vec<(String, String)> = [
+        ("QUOTED", r"'ab\cd'"),
+        ("SPACED", "  x y  "),
+        ("META", r#"q"\$`x%h end "#),
+        ("PLAIN", "canary"),
+        ("EMPTY", ""),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let refs: Vec<(&String, &String)> = pairs.iter().map(|(k, v)| (k, v)).collect();
+    let path = write_secret_env_file_as(
+        temp.path(),
+        std::path::Path::new("sandbox-env"),
+        "launch",
+        &refs,
+        false,
+        EnvFileSyntax::Systemd,
+    )
+    .expect("systemd env-file");
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        concat!(
+            "QUOTED=\"'ab\\\\cd'\"\n",
+            "SPACED=\"  x y  \"\n",
+            "META=\"q\\\"\\\\\\$\\`x%h end \"\n",
+            "PLAIN=\"canary\"\n",
+            "EMPTY=\"\"\n",
+        )
+    );
+}
+
+#[test]
+fn secret_env_file_never_splits_a_line_broken_value_into_extra_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let pem = String::from("-----BEGIN KEY-----\nINJECTED=1\r\n-----END KEY-----");
+    let pem_key = String::from("PEM");
+    let key = String::from("GH_TOKEN");
+    let value = String::from("canary");
+    for (syntax, expected) in [
+        (EnvFileSyntax::Oci, "GH_TOKEN=canary\n"),
+        (EnvFileSyntax::Systemd, "GH_TOKEN=\"canary\"\n"),
+    ] {
+        let path = write_secret_env_file_as(
+            temp.path(),
+            std::path::Path::new("sandbox-env"),
+            "launch",
+            &[(&pem_key, &pem), (&key, &value)],
+            true,
+            syntax,
+        )
+        .expect("env-file");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+    let (safe, omitted) =
+        split_env_file_unsafe_secrets("launch", vec![(&pem_key, &pem), (&key, &value)]);
+    assert_eq!(safe, vec![(&key, &value)]);
+    assert_eq!(omitted, vec!["PEM".to_string()]);
 }
 
 #[test]
