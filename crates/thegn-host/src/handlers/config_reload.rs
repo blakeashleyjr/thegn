@@ -140,12 +140,9 @@ pub(crate) fn notifications_runs(plan: &ReloadPlan) -> bool {
         || changed_keys(plan).any(|key| key == "profile" || key.starts_with("profiles."))
 }
 
-/// App tabs follow `[apps]`, the plugin specs (plugin tabs) and `[observe]`
-/// (`AppHost::reconcile` rebuilds the observe slot when it moved).
+/// App tabs follow `[apps]` and the plugin specs (plugin tabs).
 pub(crate) fn app_host_runs(plan: &ReloadPlan) -> bool {
-    plan.runs(ReloadHook::AppHost)
-        || plan.runs(ReloadHook::Plugins)
-        || changed_keys(plan).any(|key| key == "observe" || key.starts_with("observe."))
+    plan.runs(ReloadHook::AppHost) || plan.runs(ReloadHook::Plugins)
 }
 
 /// The plugin host restarts when the plugin list changed. The plugin
@@ -705,10 +702,9 @@ mod tests {
         ])));
         assert!(notifications_runs(&keys(&["notifications.active_mode"])));
         assert!(!notifications_runs(&keys(&["theme.accent"])));
-        // App tabs follow apps, plugins and observe.
+        // App tabs follow apps and plugins.
         assert!(app_host_runs(&keys(&["apps.default_tab"])));
         assert!(app_host_runs(&keys(&["plugins"])));
-        assert!(app_host_runs(&keys(&["observe.enabled"])));
         assert!(!app_host_runs(&keys(&["theme.accent"])));
         // The plugin host restarts for plugin specs and NextUse edits (its
         // dispatcher holds the config), never for a Live-only edit.

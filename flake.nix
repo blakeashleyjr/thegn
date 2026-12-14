@@ -200,8 +200,7 @@
 
       # The dev release channel (`nix build .#dev`): same source, built with the
       # host `dev` Cargo feature so experimental subsystems (remotes, AI/proxy,
-      # observe, placement, non-GitHub trackers) are enabled instead of clamped
-      # off. Installs as `thegn-dev`/`tg-dev`, so it coexists with a stable
+      # placement, non-GitHub trackers) are enabled instead of clamped off. Installs as `thegn-dev`/`tg-dev`, so it coexists with a stable
       # install. `THEGN_CHANNEL=stable` still forces either binary to stable.
       # On x86_64-linux the wrapper points THEGN_BRIDGE_BINARY at the musl
       # bridge (`thegnMusl`), the provider bridge this channel enables;

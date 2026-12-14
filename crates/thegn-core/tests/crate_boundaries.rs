@@ -28,22 +28,11 @@ use std::path::Path;
 const OWNERS: &[(&str, &[&str])] = &[
     (
         "tokio",
-        &[
-            "thegn-host",
-            "thegn-svc",
-            "thegn-proxy",
-            "thegn-media",
-            "gtui-app",
-            "gtui-embed",
-            "gtui-query",
-        ],
+        &["thegn-host", "thegn-svc", "thegn-proxy", "thegn-media"],
     ),
     ("termwiz", &["thegn-host"]),
     ("portable-pty", &["thegn-host"]),
-    (
-        "reqwest",
-        &["thegn-host", "thegn-svc", "thegn-proxy", "gtui-query"],
-    ),
+    ("reqwest", &["thegn-host", "thegn-svc", "thegn-proxy"]),
     ("axum", &["thegn-host", "thegn-svc", "thegn-proxy"]),
     ("alacritty_terminal", &["thegn-host"]),
     ("gix", &["thegn-svc"]),

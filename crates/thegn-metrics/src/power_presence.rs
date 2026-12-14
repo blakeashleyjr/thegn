@@ -2,7 +2,7 @@
 //!
 //! `probe` runs from `StatsSampler::new`, called by
 //! `hydrate_refresh_ticker::prime_stats` on the Background-QoS ticker thread,
-//! as well as from `gtui-query` and `thegn doctor`. Keep this probe off the UI
+//! as well as from `thegn doctor`. Keep this probe off the UI
 //! loop; the result is copied into each `StatsSnapshot`.
 
 use std::path::Path;

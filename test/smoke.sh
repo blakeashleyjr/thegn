@@ -2640,11 +2640,13 @@ check "doctor reports a Providers section" \
 check "plugin list is empty-clean and check passes with no plugins" \
   "'$SZ' plugin list | grep -q 'no plugins configured' && '$SZ' plugin check | grep -q 'plugins: ok'"
 CHCFG="$TMP/channel.toml"
-printf '[observe]\nenabled = true\n' >"$CHCFG"
-check "stable clamps observe toggles" \
-  "env THEGN_CHANNEL=stable '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = false'"
-check "dev honours the same toggles" \
-  "env THEGN_CHANNEL=dev '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = true'"
+printf '[lead]\n\n[observe]\nenabled = false\n' >"$CHCFG"
+check "stable clamps the dev-only lead" \
+  "! env THEGN_CHANNEL=stable '$SZ' --config '$CHCFG' config show | grep -q '^\[lead\]'"
+check "dev honours the same config" \
+  "env THEGN_CHANNEL=dev '$SZ' --config '$CHCFG' config show | grep -q '^\[lead\]'"
+check "a retired [observe] section still loads and is dropped" \
+  "'$SZ' --config '$CHCFG' config show >/dev/null && ! '$SZ' --config '$CHCFG' config show | grep -q '^\[observe\]'"
 
 # Closed-pipe regressions: a reader that hangs up mid-drain/land must not
 # strand a claimed row or skip the roster/DB bookkeeping after the ref moved.

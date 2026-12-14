@@ -57,8 +57,6 @@
 # taking its `Drop`-time best-effort cleanup with it. merge_remote.rs left the
 # list in the same change that platform/bundle_custody.rs joined it.
 
-crates/gtui-app/src/app.rs
-crates/gtui-app/src/engine.rs
 crates/thegn-core/src/account.rs
 crates/thegn-core/src/activity.rs
 crates/thegn-core/src/ansi_cells.rs

@@ -1751,7 +1751,7 @@ fn channel_json() -> serde_json::Value {
 }
 
 /// Report the resolved release channel and which gated features it allows —
-/// the authoritative answer to "why is remote/AI/observe disabled?".
+/// the authoritative answer to "why is remote/AI/lead disabled?".
 /// The mcp-proxy hub section: the keyring credential backend, plus a live probe
 /// of each exposed upstream (spawn/handshake, exposed/hidden tool counts,
 /// scope). Skipped entirely when no `[mcp_servers.<name>.proxy]` opts in — the
@@ -10948,7 +10948,7 @@ args = ["--verbose"]
             assert_eq!(feature_state_line(f, Channel::Stable), "enabled", "{f}");
         }
         assert_eq!(
-            feature_state_line(Feature::Observe, Channel::Stable),
+            feature_state_line(Feature::Lead, Channel::Stable),
             "disabled (dev-only)"
         );
         assert_eq!(

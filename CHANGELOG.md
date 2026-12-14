@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- The Observe tab is removed.
+
 ## [0.1.0-alpha.164] — 2026-12-14
 
 A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core

@@ -1,19 +1,13 @@
-//! App tabs — a generic framework for hosting full sibling TUIs as top-level
-//! tabs alongside the `work` IDE. Apps register in [`registry::APP_BUILDERS`];
-//! one is registered today: **`observe`**, the gtui dashboards tile
-//! ([`start_slot_tile`] → [`build_observe_tile`] →
-//! `gtui_embed::embed::ObserveTile`), which [`AppHost::from_config`] gives a
-//! slot when `[observe]` is enabled. It is live code, not scaffolding — the
-//! run loop drives it (input routing, frame takeover, the app-event channel).
-//! What *is* speculative is the plural: the slot vector, chip strip, and
-//! multi-tab switching are built for more apps than the one that exists.
+//! App tabs — hosts full sibling TUIs as top-level tabs alongside the `work`
+//! IDE. Every tab besides `work` is a resident plugin app tab
+//! ([`plugin::PluginTile`]), installed by [`AppHost::sync_plugins`] once plugin
+//! discovery reports it.
 //!
 //! Each app implements [`tg_kit::AppTile`] and is driven by the host loop the
 //! same way standalone runs drive it: [`pump`] folds async results delivered
-//! via a [`ChangeHook`] (wired to the host's `TerminalWaker`), [`render`]
-//! paints a ratatui buffer, and [`bridge::blit`] copies that buffer into the
-//! termwiz surface. Apps lazy-start on first focus; only the focused tile
-//! renders and pumps.
+//! from the plugin channel, [`render`] paints a ratatui buffer, and
+//! [`bridge::blit`] copies that buffer into the termwiz surface. Only the
+//! focused tile renders and pumps.
 //!
 //! This module is the host-side machinery (the bridge, the input translator,
 //! the slot bookkeeping, and the live-`Palette` → [`tg_kit::Theme`] converter).
@@ -22,79 +16,14 @@
 //!
 //! [`pump`]: tg_kit::AppTile::pump
 //! [`render`]: tg_kit::AppTile::render
-//! [`ChangeHook`]: tg_kit::ChangeHook
 
 pub mod bridge;
 pub mod input;
 pub(crate) mod plugin;
-pub mod registry;
 
 use tg_kit::ratatui::buffer::Buffer;
 use tg_kit::{AppTile, Theme};
 use thegn_core::theme::Palette;
-
-static OBSERVE_HOST_FEED: std::sync::OnceLock<gtui_embed::embed::HostFeed> =
-    std::sync::OnceLock::new();
-static OBSERVE_FEED_ARMED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// The process-wide Observe host feed: filled by the stats ticker from startup
-/// while `[observe]` is enabled, read by every Observe tile built since.
-pub(crate) fn observe_host_feed() -> &'static gtui_embed::embed::HostFeed {
-    OBSERVE_HOST_FEED.get_or_init(gtui_embed::embed::HostFeed::new)
-}
-
-/// Push one masthead sample (called by the stats ticker for every sample).
-pub(crate) fn feed_observe_sample(
-    at_ms: u64,
-    snap: &thegn_metrics::StatsSnapshot,
-    cadence_secs: f64,
-) {
-    feed_if_armed(
-        &OBSERVE_FEED_ARMED,
-        observe_host_feed(),
-        at_ms,
-        snap,
-        cadence_secs,
-    );
-}
-
-fn set_observe_feed_visible(enabled: bool, visible: bool) {
-    set_feed_visibility(&OBSERVE_FEED_ARMED, enabled, visible);
-}
-
-fn set_feed_visibility(armed: &std::sync::atomic::AtomicBool, enabled: bool, visible: bool) {
-    armed.store(enabled && visible, std::sync::atomic::Ordering::Release);
-}
-
-fn feed_if_armed(
-    armed: &std::sync::atomic::AtomicBool,
-    feed: &gtui_embed::embed::HostFeed,
-    at_ms: u64,
-    snap: &thegn_metrics::StatsSnapshot,
-    cadence_secs: f64,
-) {
-    if !armed.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    if crate::e2e_freeze::active() {
-        let frozen = crate::e2e_freeze::stats();
-        feed.push(at_ms as f64 / 1000.0, &frozen, cadence_secs);
-    } else {
-        feed.push(at_ms as f64 / 1000.0, snap, cadence_secs);
-    }
-}
-
-fn arm_feed(
-    armed: &std::sync::atomic::AtomicBool,
-    feed: &gtui_embed::embed::HostFeed,
-    enabled: bool,
-) {
-    let was = armed.swap(enabled, std::sync::atomic::Ordering::AcqRel);
-    if was && !enabled {
-        feed.clear();
-    }
-}
 
 /// Which top-level tab is active. `Work` is the existing worktree IDE chrome;
 /// `Tile(i)` is the app in slot `i`.
@@ -112,22 +41,12 @@ pub enum PasteRoute {
     Consumed,
 }
 
-/// The lifecycle of an app slot. Apps cost nothing until first focused.
+/// The lifecycle of an app slot.
 pub enum SlotState {
-    /// Not yet constructed.
+    /// No tile installed yet.
     Unloaded,
-    /// Construction kicked off (e.g. a daemon connect on a blocking task);
-    /// the chip shows a spinner until the tile arrives.
-    // `observe` builds synchronously in `start_slot_tile`, so nothing takes the
-    // async-start path yet; kept for the first tile that connects off-thread.
-    #[allow(dead_code)]
-    Starting,
     /// Live and drivable.
     Running(Box<dyn AppTile>),
-    /// Construction or the connection failed; carries a user-facing reason.
-    /// The cause is logged at build time and shown on a masthead chip click
-    /// (`AppHost::tab_failure_status`).
-    Failed(String),
 }
 
 impl SlotState {
@@ -150,9 +69,6 @@ pub struct AppSlot {
     /// The last visibility told to the tile (`None` until first told), so
     /// [`AppHost::sync_visibility`] only calls `on_visible` on a change.
     visible_told: Option<bool>,
-    /// Shared with the tile's async change hook so hidden results cannot wake
-    /// the host loop.
-    change_wake_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The last focus state told to the tile. The initial hidden state is
     /// recorded without sending a focus-loss callback.
     focus_told: Option<bool>,
@@ -178,7 +94,6 @@ impl AppSlot {
             label: label.into(),
             state: SlotState::Unloaded,
             visible_told: None,
-            change_wake_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             focus_told: None,
             last_size: None,
             plugin_binding: None,
@@ -192,19 +107,13 @@ impl AppSlot {
     pub fn chip_label(&self) -> String {
         match &self.state {
             SlotState::Running(t) => t.title(),
-            SlotState::Starting => format!("{}…", self.label),
-            // The cause is logged when the build fails; a tab chip has no
-            // room for it.
-            SlotState::Failed(_) => format!("{} (failed)", self.label),
-            _ => self.label.clone(),
+            SlotState::Unloaded => self.label.clone(),
         }
     }
 }
 
 impl Drop for AppSlot {
     fn drop(&mut self) {
-        self.change_wake_enabled
-            .store(false, std::sync::atomic::Ordering::Release);
         if let SlotState::Running(tile) = &mut self.state
             && let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tile.shutdown();
@@ -226,8 +135,6 @@ pub struct AppHost {
     tab_order: Vec<ActiveApp>,
     default_tab: String,
     plugin_default_pending: bool,
-    observe_config_snapshot: thegn_core::config_observe::ObserveConfig,
-    observe_enabled: bool,
 }
 
 impl AppHost {
@@ -244,8 +151,6 @@ impl AppHost {
             tab_order,
             default_tab: "work".into(),
             plugin_default_pending: false,
-            observe_config_snapshot: thegn_core::config_observe::ObserveConfig::default(),
-            observe_enabled: false,
         }
     }
 
@@ -255,58 +160,36 @@ impl AppHost {
         host
     }
 
-    /// Reconcile config against stable app ids. Existing enabled slots (and
-    /// their live tiles) survive reorder; removed slots are dropped, and new
-    /// slots remain lazy. An unchanged default preserves the user's selection.
-    /// When the configured default changes, it takes effect immediately. If
-    /// the active tile is removed or disabled, the configured default wins.
+    /// Reconcile `[apps]` against stable tab ids. Existing plugin slots (and
+    /// their live tiles) survive reorder. An unchanged default preserves the
+    /// user's selection. When the configured default changes, it takes effect
+    /// immediately. If the active tile is gone, the configured default wins.
     pub fn reconcile(&mut self, cfg: &thegn_core::config::Config) {
-        self.observe_enabled = cfg.observe.enabled;
-        arm_feed(
-            &OBSERVE_FEED_ARMED,
-            observe_host_feed(),
-            cfg.observe.enabled && self.active_id() == Some("observe"),
-        );
-        if self.observe_config_snapshot != cfg.observe {
-            if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == "observe") {
-                *slot = AppSlot::new(slot.id.clone(), slot.label.clone());
-            }
-            self.observe_config_snapshot = cfg.observe.clone();
-        }
         let active_id = self.active_id().map(str::to_owned);
         let previous_default = self.default_tab.clone();
-        if thegn_core::config::AppsConfig::is_plugin_tab_id(&cfg.apps.default_tab)
-            && cfg.apps.default_tab != self.default_tab
-        {
-            self.plugin_default_pending = true;
-        }
-        let default_id = if thegn_core::config::AppsConfig::is_plugin_tab_id(&cfg.apps.default_tab)
-        {
-            cfg.apps.default_tab.clone()
+        let configured_default = cfg.apps.default_tab.trim();
+        let default_id = if thegn_core::config::AppsConfig::is_plugin_tab_id(configured_default) {
+            if configured_default != self.default_tab {
+                self.plugin_default_pending = true;
+            }
+            configured_default.to_owned()
         } else {
-            cfg.apps.normalized_default_tab(cfg.observe.enabled)
+            "work".to_owned()
         };
-        let enabled_ids: std::collections::HashSet<&str> =
-            registry::enabled(cfg).map(|builder| builder.id).collect();
-        let plugin_ids: Vec<String> = self
-            .slots
-            .iter()
-            .filter(|slot| slot.id.starts_with("plugin:"))
-            .map(|slot| slot.id.clone())
-            .collect();
-        let mut tab_ids = Vec::new();
+        let plugin_ids: Vec<String> = self.slots.iter().map(|slot| slot.id.clone()).collect();
+        let mut tab_ids: Vec<String> = Vec::new();
         for id in cfg
             .apps
             .tab_order
             .iter()
-            .cloned()
-            .chain(cfg.apps.effective_tab_order(cfg.observe.enabled))
-            .chain(plugin_ids.iter().cloned())
+            .map(|id| id.trim())
+            .chain(std::iter::once("work"))
+            .chain(plugin_ids.iter().map(String::as_str))
         {
-            if (id == "work" || enabled_ids.contains(id.as_str()) || plugin_ids.contains(&id))
-                && !tab_ids.contains(&id)
+            if (id == "work" || plugin_ids.iter().any(|plugin| plugin == id))
+                && !tab_ids.iter().any(|existing| existing == id)
             {
-                tab_ids.push(id);
+                tab_ids.push(id.to_owned());
             }
         }
         let wanted_slots: Vec<&str> = tab_ids
@@ -335,27 +218,10 @@ impl AppHost {
             .drain(..)
             .map(|slot| (slot.id.clone(), slot))
             .collect();
-        let mut slots = Vec::new();
-        for id in &tab_ids {
-            if id.starts_with("plugin:") {
-                if let Some(slot) = old_slots.remove(id) {
-                    slots.push(slot);
-                }
-                continue;
-            }
-            if !enabled_ids.contains(id.as_str()) {
-                continue;
-            }
-            let Some(builder) = registry::builder(id) else {
-                continue;
-            };
-            slots.push(
-                old_slots
-                    .remove(builder.id)
-                    .unwrap_or_else(|| AppSlot::new(builder.id, builder.label)),
-            );
-        }
-        self.slots = slots;
+        self.slots = wanted_slots
+            .iter()
+            .filter_map(|id| old_slots.remove(*id))
+            .collect();
         self.tab_order = tab_ids
             .iter()
             .filter_map(|id| {
@@ -369,9 +235,6 @@ impl AppHost {
                 }
             })
             .collect();
-        if self.tab_order.is_empty() {
-            self.tab_order.push(ActiveApp::Work);
-        }
         let target_for = |id: &str, slots: &[AppSlot]| {
             if id == "work" {
                 Some(ActiveApp::Work)
@@ -393,8 +256,6 @@ impl AppHost {
             .or_else(|| target_for(&default_id, &self.slots))
             .unwrap_or(ActiveApp::Work);
         self.default_tab = default_id;
-        self.sync_change_wake_gate();
-        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
     }
 
     pub(crate) fn sync_plugins(
@@ -524,9 +385,6 @@ impl AppHost {
             focus_applied = true;
         }
         changed |= self.active != previous_active || before_ids != after_ids || focus_applied;
-        if self.active != previous_active || before_ids != after_ids {
-            self.sync_change_wake_gate();
-        }
         changed
     }
 
@@ -562,21 +420,7 @@ impl AppHost {
         self.tab_order.get(index).copied()
     }
 
-    /// The status line for a tab whose tile failed to build, or `None` when the
-    /// target is `work` or a tile that is not in the failed state. The chip only
-    /// has room for "(failed)"; a click on it surfaces the reason here.
-    pub(crate) fn tab_failure_status(&self, target: ActiveApp) -> Option<String> {
-        let ActiveApp::Tile(i) = target else {
-            return None;
-        };
-        let slot = self.slots.get(i)?;
-        match &slot.state {
-            SlotState::Failed(reason) => Some(format!("{} failed to load: {reason}", slot.label)),
-            _ => None,
-        }
-    }
-
-    /// How many app tabs exist (Work + enabled tiles). With just one, the
+    /// How many app tabs exist (Work + plugin tiles). With just one, the
     /// Alt+digit switch chords are pointless and the loop lets them fall
     /// through to the worktree-slot jumps.
     pub fn tab_count(&self) -> usize {
@@ -644,17 +488,6 @@ impl AppHost {
     /// synchronized by `sync_visibility` on the next loop turn.
     pub fn set_active(&mut self, target: ActiveApp) {
         self.active = target;
-        self.sync_change_wake_gate();
-        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
-    }
-
-    fn sync_change_wake_gate(&self) {
-        for (index, slot) in self.slots.iter().enumerate() {
-            slot.change_wake_enabled.store(
-                self.active == ActiveApp::Tile(index),
-                std::sync::atomic::Ordering::Release,
-            );
-        }
     }
 
     /// Deliver a key event to the active tile. Returns whether a tile owned it.
@@ -673,8 +506,6 @@ impl AppHost {
             tg_kit::InputResult::Consumed => slot.last_buf = None,
             tg_kit::InputResult::Exit => {
                 slot.last_buf = None;
-                slot.change_wake_enabled
-                    .store(false, std::sync::atomic::Ordering::Release);
                 self.active = ActiveApp::Work;
             }
         }
@@ -738,8 +569,6 @@ impl AppHost {
             if tile.handle_input(tg_kit::InputEvent::Paste(text.to_owned()))
                 == tg_kit::InputResult::Exit
             {
-                slot.change_wake_enabled
-                    .store(false, std::sync::atomic::Ordering::Release);
                 self.active = ActiveApp::Work;
             }
         }
@@ -751,9 +580,8 @@ impl AppHost {
     /// Hidden tiles must stop periodic work (see `AppTile::on_visible`). Cheap
     /// (a flag compare per slot), so the loop calls it every iteration rather
     /// than hooking each place `active` is assigned.
-    pub fn sync_visibility(&mut self) -> bool {
+    pub fn sync_visibility(&mut self) {
         let active = self.active;
-        let mut observe_shown = false;
         let generation = crate::chrome::palette_generation();
         let mut theme = None;
         let mut theme_thunk = || {
@@ -772,14 +600,11 @@ impl AppHost {
                 continue;
             };
             let visible = active == ActiveApp::Tile(i);
-            slot.change_wake_enabled
-                .store(visible, std::sync::atomic::Ordering::Release);
             if visible {
                 if slot.visible_told != Some(true) {
                     slot.visible_told = Some(true);
                     slot.last_buf = None;
                     tile.on_visible(true);
-                    observe_shown |= slot.id == "observe";
                 }
                 if slot.focus_told != Some(true) {
                     slot.focus_told = Some(true);
@@ -798,11 +623,9 @@ impl AppHost {
                 }
             }
         }
-        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
-        observe_shown
     }
 
-    /// Pump only plugin slots; Observe keeps its existing app-channel path.
+    /// Pump the visible plugin tile; hidden tiles are never pumped.
     pub(crate) fn pump_plugins(&mut self) -> bool {
         let ActiveApp::Tile(index) = self.active else {
             return false;
@@ -810,31 +633,6 @@ impl AppHost {
         let Some(slot) = self.slots.get_mut(index) else {
             return false;
         };
-        if !slot.id.starts_with("plugin:") {
-            return false;
-        }
-        if let SlotState::Running(tile) = &mut slot.state {
-            let changed = tile.pump();
-            if changed {
-                slot.last_buf = None;
-            }
-            changed
-        } else {
-            false
-        }
-    }
-
-    /// Pump the built-in Observe tile from its existing app-change channel.
-    pub(crate) fn pump_observe(&mut self) -> bool {
-        let ActiveApp::Tile(index) = self.active else {
-            return false;
-        };
-        let Some(slot) = self.slots.get_mut(index) else {
-            return false;
-        };
-        if slot.id != "observe" {
-            return false;
-        }
         if let SlotState::Running(tile) = &mut slot.state {
             let changed = tile.pump();
             if changed {
@@ -870,64 +668,6 @@ impl AppHost {
     }
 }
 
-/// Construct an unloaded slot's tile by id (`observe`), storing it as
-/// `Running`. Returns whether a tile was built. All the per-app wiring lives here
-/// so the run-loop call site (`ensure_app_loaded`) stays a thin dispatch — both
-/// `run.rs` and this dispatch are on a tokio runtime thread, so
-/// `Handle::current()` is valid. Unknown ids no-op (unreachable: `from_config`
-/// only creates slots the registry can build).
-pub fn start_slot_tile(
-    slot: &mut AppSlot,
-    idx: usize,
-    app_tx: &tokio::sync::mpsc::UnboundedSender<usize>,
-    waker: &termwiz::terminal::TerminalWaker,
-    cfg: &thegn_core::config::Config,
-    visible: bool,
-) -> bool {
-    // Plugin ids have no registry builder; sync_plugins installs them as Running.
-    if slot.id.starts_with("plugin:") {
-        return false;
-    }
-    match registry::builder(&slot.id) {
-        Some(b) => {
-            slot.change_wake_enabled
-                .store(visible, std::sync::atomic::Ordering::Release);
-            let generation = crate::chrome::palette_generation();
-            let hook = app_change_hook(app_tx, idx, waker, slot.change_wake_enabled.clone());
-            record_build_result_at_generation(
-                slot,
-                (b.build)(hook, cfg, tokio::runtime::Handle::current()),
-                generation,
-            )
-        }
-        None => false,
-    }
-}
-
-#[cfg(test)]
-fn record_build_result(slot: &mut AppSlot, result: Result<Box<dyn AppTile>, String>) -> bool {
-    record_build_result_at_generation(slot, result, crate::chrome::palette_generation())
-}
-
-fn record_build_result_at_generation(
-    slot: &mut AppSlot,
-    result: Result<Box<dyn AppTile>, String>,
-    generation: u64,
-) -> bool {
-    match result {
-        Ok(tile) => {
-            slot.state = SlotState::Running(tile);
-            slot.theme_told = Some(generation);
-        }
-        Err(error) => {
-            tracing::warn!(target: "thegn::apps", app = %slot.id, %error, "app construction failed");
-            slot.state = SlotState::Failed(error);
-            slot.theme_told = None;
-        }
-    }
-    true
-}
-
 fn notify_slot_theme(slot: &mut AppSlot, generation: u64, theme: &mut impl FnMut() -> Theme) {
     if slot.theme_told != Some(generation)
         && let SlotState::Running(tile) = &mut slot.state
@@ -937,56 +677,6 @@ fn notify_slot_theme(slot: &mut AppSlot, generation: u64, theme: &mut impl FnMut
         slot.theme_told = Some(generation);
         slot.last_buf = None;
     }
-}
-
-/// A tile's [`ChangeHook`](tg_kit::ChangeHook): fired off-thread when the tile
-/// has new data, it posts the slot index on the app channel and pulses the
-/// terminal waker so the loop drains `app_rx` → `pump_observe()` → repaint. The
-/// receiver treats the index only as a wake signal; it never looks up the old
-/// slot index after reconciliation.
-fn app_change_hook(
-    app_tx: &tokio::sync::mpsc::UnboundedSender<usize>,
-    idx: usize,
-    waker: &termwiz::terminal::TerminalWaker,
-    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> tg_kit::ChangeHook {
-    let tx = app_tx.clone();
-    let wk = waker.clone();
-    let hook: tg_kit::ChangeHook = std::sync::Arc::new(move || {
-        let _ = tx.send(idx); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-        let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-    });
-    visibility_gated_change_hook(enabled, hook)
-}
-
-fn visibility_gated_change_hook(
-    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    hook: tg_kit::ChangeHook,
-) -> tg_kit::ChangeHook {
-    std::sync::Arc::new(move || {
-        if enabled.load(std::sync::atomic::Ordering::Acquire) {
-            hook();
-        }
-    })
-}
-
-/// Construct the "Observe" (gtui) app tile from resolved config.
-pub fn build_observe_tile(
-    hook: tg_kit::ChangeHook,
-    cfg: &thegn_core::config_observe::ObserveConfig,
-    rt: tokio::runtime::Handle,
-    theme: Theme,
-    host_feed: gtui_embed::embed::HostFeed,
-) -> Result<Box<dyn AppTile>, String> {
-    let tile = gtui_embed::embed::ObserveTile::new(
-        hook,
-        cfg,
-        rt,
-        theme,
-        gtui_embed::embed::HostSourceInit::Fed(host_feed),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Box::new(tile))
 }
 
 /// Parse a `Palette` `"R;G;B"` fragment to an sRGB triple (missing channels → 0).
@@ -1174,17 +864,11 @@ pub(crate) fn dispatch_app_tab_input(
     }
 }
 
-/// Commit a claimed app-tab target after any lazy app loading has succeeded.
-pub(crate) fn apply_app_tab_dispatch(
-    host: &mut AppHost,
-    dispatch: AppTabDispatch,
-    loaded: bool,
-) -> bool {
+/// Commit a claimed app-tab target. Returns whether the active tab was set.
+pub(crate) fn apply_app_tab_dispatch(host: &mut AppHost, dispatch: AppTabDispatch) -> bool {
     if let AppTabDispatch::Target(target) = dispatch {
-        if loaded {
-            host.set_active(target);
-        }
-        loaded
+        host.set_active(target);
+        true
     } else {
         false
     }
@@ -1210,6 +894,8 @@ fn app_tab_target_for_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DEMO: &str = "plugin:demo:app";
 
     #[test]
     fn app_tab_dispatch_ignores_drag_residue_but_keeps_deliberate_switches() {
@@ -1252,7 +938,7 @@ mod tests {
                 immediate,
             );
             assert_eq!(dispatch, AppTabDispatch::DiscardResidue);
-            assert!(!apply_app_tab_dispatch(&mut host, dispatch, true));
+            assert!(!apply_app_tab_dispatch(&mut host, dispatch));
             assert_eq!(host.active_id(), Some("work"));
 
             let deliberate = mouse_at + std::time::Duration::from_millis(201);
@@ -1266,7 +952,7 @@ mod tests {
                 deliberate,
             );
             assert_eq!(dispatch, AppTabDispatch::Target(ActiveApp::Tile(0)));
-            assert!(apply_app_tab_dispatch(&mut host, dispatch, true));
+            assert!(apply_app_tab_dispatch(&mut host, dispatch));
             assert_eq!(host.active_id(), Some("first"));
             host.set_active(ActiveApp::Work);
         }
@@ -1281,7 +967,7 @@ mod tests {
             immediate,
         );
         assert_eq!(dispatch, AppTabDispatch::Target(ActiveApp::Tile(1)));
-        assert!(apply_app_tab_dispatch(&mut host, dispatch, true));
+        assert!(apply_app_tab_dispatch(&mut host, dispatch));
         assert_eq!(host.active_id(), Some("second"));
 
         let unclaimed = dispatch_app_tab_input(
@@ -1294,7 +980,7 @@ mod tests {
             immediate,
         );
         assert_eq!(unclaimed, AppTabDispatch::ForwardKey);
-        assert!(!apply_app_tab_dispatch(&mut host, unclaimed, true));
+        assert!(!apply_app_tab_dispatch(&mut host, unclaimed));
         assert_eq!(host.active_id(), Some("second"));
     }
     use termwiz::input::{KeyCode, Modifiers};
@@ -1374,46 +1060,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn observe_feed_fills_only_while_armed() {
-        let armed = std::sync::atomic::AtomicBool::new(false);
-        let feed = gtui_embed::embed::HostFeed::new();
-        let snap = thegn_metrics::StatsSnapshot::default();
-
-        feed_if_armed(&armed, &feed, 1_000, &snap, 2.0);
-        assert!(feed.is_empty());
-
-        arm_feed(&armed, &feed, true);
-        feed_if_armed(&armed, &feed, 1_000, &snap, 2.0);
-        assert_eq!(feed.len(), 1);
-
-        arm_feed(&armed, &feed, false);
-        assert!(feed.is_empty());
-    }
-
-    #[test]
-    fn observe_host_feed_pauses_on_hide_and_resumes_on_show() {
-        let armed = std::sync::atomic::AtomicBool::new(false);
-        let feed = gtui_embed::embed::HostFeed::new();
-        let snap = thegn_metrics::StatsSnapshot::default();
-        set_feed_visibility(&armed, true, true);
-        feed_if_armed(&armed, &feed, 1_000, &snap, 2.0);
-        assert_eq!(feed.len(), 1);
-
-        set_feed_visibility(&armed, true, false);
-        feed_if_armed(&armed, &feed, 2_000, &snap, 2.0);
-        assert_eq!(
-            feed.len(),
-            1,
-            "hidden Observe does not admit ticker samples"
-        );
-
-        set_feed_visibility(&armed, true, true);
-        feed_if_armed(&armed, &feed, 3_000, &snap, 2.0);
-        assert_eq!(feed.len(), 2, "showing Observe resumes feed admission");
-    }
-
-    /// The intercept claims plain `Alt+<digit>` and shifted brace cycle keys.
     #[test]
     fn tab_chord_claims_only_exact_alt_with_more_than_one_tab() {
         // Claimed: exact Alt, >1 tab.
@@ -1496,8 +1142,6 @@ mod tests {
             tab_order: vec![ActiveApp::Work, ActiveApp::Tile(0), ActiveApp::Tile(1)],
             default_tab: "work".into(),
             plugin_default_pending: false,
-            observe_config_snapshot: thegn_core::config_observe::ObserveConfig::default(),
-            observe_enabled: false,
         };
         let delta = |k: char| match tab_chord(Modifiers::ALT, &KeyCode::Char(k), host.tab_count()) {
             Some(TabChord::Cycle(d)) => d,
@@ -1578,12 +1222,12 @@ mod tests {
     }
 
     #[test]
-    fn app_host_with_no_registered_tabs_is_work_only() {
-        // No embedded app builders are registered, so unknown ids are dropped
-        // and `work` is the only tab regardless of what the config requests.
+    fn app_host_without_plugin_tabs_is_work_only() {
+        // Before plugin discovery there are no tiles, so unknown and retired
+        // ids are dropped and `work` is the only tab.
         let mut cfg = thegn_core::config::Config::default();
-        cfg.apps.tab_order = vec!["work".into()];
-        cfg.apps.default_tab = "work".into();
+        cfg.apps.tab_order = vec!["observe".into(), "work".into(), "plugin:a:b".into()];
+        cfg.apps.default_tab = "observe".into();
 
         let host = AppHost::from_config(&cfg);
 
@@ -1596,30 +1240,14 @@ mod tests {
         assert_eq!(host.cycle(ActiveApp::Work, 1), ActiveApp::Work);
     }
 
-    #[test]
-    fn observe_tab_registered_only_when_enabled() {
-        let mut cfg = thegn_core::config::Config::default();
-        // Default: observe disabled ⇒ work-only.
-        assert!(AppHost::from_config(&cfg).slots.is_empty());
-
-        cfg.observe.enabled = true;
-        let host = AppHost::from_config(&cfg);
-        assert_eq!(host.slots.len(), 1);
-        assert_eq!(host.slots[0].id, "observe");
-        assert_eq!(host.tab_labels(), vec!["work", "Observe"]);
-        // The observe tile is reachable as the second tab.
-        assert_eq!(host.tab_target(1), Some(ActiveApp::Tile(0)));
-        assert_eq!(host.cycle(ActiveApp::Work, 1), ActiveApp::Tile(0));
-    }
-
     struct VisTile(std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
 
     impl AppTile for VisTile {
         fn id(&self) -> &str {
-            "observe"
+            DEMO
         }
         fn title(&self) -> String {
-            "Observe".into()
+            "Demo".into()
         }
         fn pump(&mut self) -> bool {
             false
@@ -1643,10 +1271,10 @@ mod tests {
 
     impl AppTile for LifecycleTile {
         fn id(&self) -> &str {
-            "observe"
+            DEMO
         }
         fn title(&self) -> String {
-            "Observe".into()
+            "Demo".into()
         }
         fn pump(&mut self) -> bool {
             false
@@ -1677,7 +1305,7 @@ mod tests {
         events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         panic_on_shutdown: bool,
     ) -> AppSlot {
-        let mut slot = AppSlot::new("observe", "Observe");
+        let mut slot = AppSlot::new(DEMO, "Demo");
         slot.state = SlotState::Running(Box::new(LifecycleTile {
             events,
             panic_on_shutdown,
@@ -1710,28 +1338,6 @@ mod tests {
                 "visible:false",
             ]
         );
-    }
-
-    #[test]
-    fn hidden_change_hook_does_not_queue_a_host_wake() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        let enabled = std::sync::Arc::new(AtomicBool::new(false));
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let hook: tg_kit::ChangeHook = std::sync::Arc::new(move || {
-            observed.fetch_add(1, Ordering::SeqCst);
-        });
-        let hook = visibility_gated_change_hook(enabled.clone(), hook);
-
-        hook();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        enabled.store(true, Ordering::Release);
-        hook();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        enabled.store(false, Ordering::Release);
-        hook();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     struct PumpCountTile(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -1771,20 +1377,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_observe_tile_is_not_pumped() {
-        let pumps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut slot = AppSlot::new("observe", "Observe");
-        slot.state = SlotState::Running(Box::new(PumpCountTile(pumps.clone())));
-        let mut host = AppHost::new(vec![slot]);
-
-        assert!(!host.pump_observe());
-        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 0);
-        host.set_active(ActiveApp::Tile(0));
-        assert!(host.pump_observe());
-        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[test]
     fn dropping_host_shuts_down_running_tile_once() {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         drop(AppHost::new(vec![lifecycle_slot(events.clone(), false)]));
@@ -1792,61 +1384,24 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_shuts_down_removed_tile_but_retains_reordered_tile() {
+    fn reconcile_retains_reordered_tile_without_shutdown() {
         let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
-        cfg.apps.tab_order = vec!["observe".into(), "work".into()];
+        cfg.apps.tab_order = vec![DEMO.into(), "work".into()];
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut host = AppHost::from_config(&cfg);
-        host.slots[0] = lifecycle_slot(events.clone(), false);
+        let mut host = AppHost::new(vec![lifecycle_slot(events.clone(), false)]);
+        host.reconcile(&cfg);
+        assert_eq!(host.tab_labels(), vec!["Demo", "work"]);
 
-        cfg.apps.tab_order = vec!["work".into(), "observe".into()];
+        cfg.apps.tab_order = vec!["work".into(), DEMO.into()];
         host.reconcile(&cfg);
         assert!(events.lock().unwrap().is_empty());
-        assert_eq!(host.slots[0].id, "observe");
+        assert_eq!(host.tab_labels(), vec!["work", "Demo"]);
         assert!(matches!(host.slots[0].state, SlotState::Running(_)));
-
-        cfg.observe.enabled = false;
-        host.reconcile(&cfg);
-        assert!(host.slots.is_empty());
-        assert_eq!(*events.lock().unwrap(), vec!["shutdown"]);
     }
 
     #[test]
-    fn reconcile_reloads_running_observe_when_config_changes() {
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
-        let mut host = AppHost::from_config(&cfg);
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        host.slots[0] = lifecycle_slot(events.clone(), false);
-
-        cfg.observe.dashboard_path = "dashboards/new.toml".into();
-        host.reconcile(&cfg);
-
-        assert_eq!(*events.lock().unwrap(), vec!["shutdown"]);
-        assert!(matches!(host.slots[0].state, SlotState::Unloaded));
-    }
-
-    #[test]
-    fn reconcile_retries_failed_observe_when_config_changes() {
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
-        let mut host = AppHost::from_config(&cfg);
-        host.slots[0].state = SlotState::Failed("dashboard could not be loaded".into());
-
-        cfg.observe.dashboard_path = "dashboards/fixed.toml".into();
-        host.reconcile(&cfg);
-
-        assert!(matches!(host.slots[0].state, SlotState::Unloaded));
-    }
-
-    #[test]
-    fn failed_slot_does_not_shutdown_and_shutdown_panic_is_contained() {
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let mut failed = AppSlot::new("observe", "Observe");
-        failed.state = SlotState::Failed("injected construction failure".into());
-        drop(failed);
-        assert!(events.lock().unwrap().is_empty());
+    fn unloaded_slot_drops_quietly_and_shutdown_panic_is_contained() {
+        drop(AppSlot::new(DEMO, "Demo"));
 
         let panic_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1862,7 +1417,7 @@ mod tests {
     #[test]
     fn sync_visibility_tells_a_tile_only_on_change() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut slot = AppSlot::new("observe", "Observe");
+        let mut slot = AppSlot::new(DEMO, "Demo");
         slot.state = SlotState::Running(Box::new(VisTile(log.clone())));
         let mut host = AppHost::new(vec![slot]);
 
@@ -1877,19 +1432,6 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec![false, true, false]);
     }
 
-    #[test]
-    fn app_construction_error_is_retained_as_a_visible_failed_slot() {
-        let mut slot = AppSlot::new("observe", "Observe");
-        assert!(record_build_result(
-            &mut slot,
-            Err("injected spawn failure".into())
-        ));
-        assert!(
-            matches!(slot.state, SlotState::Failed(ref error) if error == "injected spawn failure")
-        );
-        assert_eq!(slot.chip_label(), "Observe (failed)");
-    }
-
     struct ThemeTile {
         themes: std::sync::Arc<std::sync::Mutex<Vec<Theme>>>,
         renders: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1897,10 +1439,10 @@ mod tests {
 
     impl AppTile for ThemeTile {
         fn id(&self) -> &str {
-            "observe"
+            DEMO
         }
         fn title(&self) -> String {
-            "Observe".into()
+            "Demo".into()
         }
         fn pump(&mut self) -> bool {
             false
@@ -1927,7 +1469,7 @@ mod tests {
     ) {
         let themes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let renders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut slot = AppSlot::new("observe", "Observe");
+        let mut slot = AppSlot::new(DEMO, "Demo");
         slot.state = SlotState::Running(Box::new(ThemeTile {
             themes: themes.clone(),
             renders: renders.clone(),
@@ -1981,58 +1523,34 @@ mod tests {
     }
 
     #[test]
-    fn configured_observe_order_and_default_are_honored() {
+    fn configured_plugin_order_and_default_are_honored() {
         let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
-        cfg.apps.default_tab = "observe".into();
-        // Membership comes from `observe.enabled`; `[apps]` only orders the
-        // enabled tab set, so an omitted app still follows `work` here.
-        cfg.apps.tab_order = vec!["work".into()];
-        let host = AppHost::from_config(&cfg);
+        cfg.apps.default_tab = DEMO.into();
+        // `[apps]` only orders tabs that exist; `work` is always present.
+        cfg.apps.tab_order = vec![DEMO.into()];
+        let mut host = AppHost::new(vec![AppSlot::new(DEMO, "Demo")]);
+        host.reconcile(&cfg);
 
-        assert_eq!(host.tab_labels(), vec!["work", "Observe"]);
-        assert_eq!(host.active_id(), Some("observe"));
-        assert_eq!(host.active_tab_index(), 1);
-    }
-
-    #[test]
-    fn tab_failure_status_names_the_failed_tile_reason_only() {
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
-        cfg.apps.tab_order = vec!["work".into(), "observe".into()];
-        let mut host = AppHost::from_config(&cfg);
-        let observe = host.tab_target(1).expect("observe tab");
-        assert_eq!(host.tab_failure_status(ActiveApp::Work), None);
-        assert_eq!(
-            host.tab_failure_status(observe),
-            None,
-            "unloaded is not failed"
-        );
-        host.slots[0].state = SlotState::Failed("daemon unreachable".into());
-        assert_eq!(
-            host.tab_failure_status(observe).as_deref(),
-            Some("Observe failed to load: daemon unreachable")
-        );
-        assert_eq!(host.tab_failure_status(ActiveApp::Tile(99)), None);
+        assert_eq!(host.tab_labels(), vec!["Demo", "work"]);
+        assert_eq!(host.active_id(), Some(DEMO));
+        assert_eq!(host.active_tab_index(), 0);
     }
 
     #[test]
     fn reload_reconciles_by_id_and_preserves_selection_until_default_changes() {
         let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
-        cfg.apps.default_tab = "observe".into();
-        cfg.apps.tab_order = vec!["observe".into(), "work".into()];
-        let mut host = AppHost::from_config(&cfg);
-        host.slots[0].state = SlotState::Failed("retained".into());
+        cfg.apps.default_tab = DEMO.into();
+        cfg.apps.tab_order = vec![DEMO.into(), "work".into()];
+        let mut host = AppHost::new(vec![AppSlot::new(DEMO, "Demo")]);
+        host.reconcile(&cfg);
+        assert_eq!(host.active_id(), Some(DEMO));
 
         // Same default with a changed order retains both selection and slot
-        // lifecycle state by id, instead of interpreting the old vector index.
-        cfg.apps.tab_order = vec!["work".into(), "observe".into()];
+        // by id, instead of interpreting the old vector index.
+        cfg.apps.tab_order = vec!["work".into(), DEMO.into()];
         host.reconcile(&cfg);
-        assert_eq!(host.active_id(), Some("observe"));
-        // The retained Failed slot keeps its visible failure chip.
-        assert_eq!(host.tab_labels(), vec!["work", "Observe (failed)"]);
-        assert!(matches!(host.slots[0].state, SlotState::Failed(_)));
+        assert_eq!(host.active_id(), Some(DEMO));
+        assert_eq!(host.tab_labels(), vec!["work", "Demo"]);
         let slot_address = &host.slots[0] as *const AppSlot;
         host.reconcile(&cfg);
         assert_eq!(
@@ -2040,31 +1558,26 @@ mod tests {
             "unchanged config should not rebuild the slot collection"
         );
 
-        // A changed default is applied immediately; if the active app is later
-        // disabled, the configured default remains the deterministic fallback.
+        // A changed default is applied immediately.
         cfg.apps.default_tab = "work".into();
         host.reconcile(&cfg);
         assert_eq!(host.active_id(), Some("work"));
-        host.active = ActiveApp::Tile(0);
-        cfg.observe.enabled = false;
-        host.reconcile(&cfg);
-        assert_eq!(host.active_id(), Some("work"));
-        assert!(host.slots.is_empty());
     }
 
     #[test]
     fn reconcile_that_changes_active_is_followed_by_a_visibility_sync() {
         let mut cfg = thegn_core::config::Config::default();
-        cfg.observe.enabled = true;
         cfg.apps.default_tab = "work".into();
-        let mut host = AppHost::from_config(&cfg);
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        host.slots[0].state = SlotState::Running(Box::new(VisTile(log.clone())));
+        let mut slot = AppSlot::new(DEMO, "Demo");
+        slot.state = SlotState::Running(Box::new(VisTile(log.clone())));
+        let mut host = AppHost::new(vec![slot]);
+        host.reconcile(&cfg);
         host.sync_visibility();
         assert_eq!(*log.lock().unwrap(), vec![false]);
 
         // A config reload moves the default to the (already running) tile.
-        cfg.apps.default_tab = "observe".into();
+        cfg.apps.default_tab = DEMO.into();
         host.reconcile(&cfg);
         assert_eq!(host.active, ActiveApp::Tile(0));
         host.sync_visibility();
@@ -2077,24 +1590,6 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec![false, true, false]);
     }
 
-    #[test]
-    fn reload_can_enable_a_lazy_app_and_select_it_as_the_new_default() {
-        let mut cfg = thegn_core::config::Config::default();
-        let mut host = AppHost::from_config(&cfg);
-        assert!(host.slots.is_empty());
-
-        cfg.observe.enabled = true;
-        host.reconcile(&cfg);
-        assert_eq!(host.tab_labels(), vec!["work", "Observe"]);
-        assert_eq!(host.active_id(), Some("work"));
-        assert!(matches!(host.slots[0].state, SlotState::Unloaded));
-
-        cfg.apps.default_tab = "observe".into();
-        host.reconcile(&cfg);
-        assert_eq!(host.active_id(), Some("observe"));
-        assert_eq!(host.active_tab_index(), 1);
-    }
-
     struct PasteTile {
         events: std::sync::Arc<std::sync::Mutex<Vec<tg_kit::InputEvent>>>,
         result: tg_kit::InputResult,
@@ -2102,10 +1597,10 @@ mod tests {
 
     impl AppTile for PasteTile {
         fn id(&self) -> &str {
-            "observe"
+            DEMO
         }
         fn title(&self) -> String {
-            "Observe".into()
+            "Demo".into()
         }
         fn pump(&mut self) -> bool {
             false
@@ -2127,7 +1622,7 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<tg_kit::InputEvent>>>,
     ) {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut slot = AppSlot::new("observe", "Observe");
+        let mut slot = AppSlot::new(DEMO, "Demo");
         slot.state = SlotState::Running(Box::new(PasteTile {
             events: events.clone(),
             result,
@@ -2151,7 +1646,7 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 1);
 
         host.active = ActiveApp::Tile(0);
-        host.slots[0].state = SlotState::Failed("unavailable".into());
+        host.slots[0].state = SlotState::Unloaded;
         assert_eq!(host.route_paste("still secret"), PasteRoute::Consumed);
         assert_eq!(events.lock().unwrap().len(), 1);
     }
@@ -2173,10 +1668,10 @@ mod tests {
 
     impl AppTile for CacheTile {
         fn id(&self) -> &str {
-            "observe"
+            DEMO
         }
         fn title(&self) -> String {
-            "Observe".into()
+            "Demo".into()
         }
         fn pump(&mut self) -> bool {
             self.pump_change
@@ -2221,7 +1716,7 @@ mod tests {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let redraw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pump_change = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut slot = AppSlot::new("observe", "Observe");
+        let mut slot = AppSlot::new(DEMO, "Demo");
         slot.state = SlotState::Running(Box::new(CacheTile {
             events: events.clone(),
             redraw: redraw.clone(),
@@ -2296,7 +1791,7 @@ mod tests {
     }
 
     #[test]
-    fn active_exit_returns_to_work_and_failed_slot_clears_cache() {
+    fn active_exit_returns_to_work_and_unloaded_slot_clears_cache() {
         let (mut host, _, _, _) = cache_host(tg_kit::InputResult::Exit);
         let area = tg_kit::ratatui::layout::Rect::new(0, 0, 4, 2);
         assert!(host.render_active(area).is_some());
@@ -2306,7 +1801,7 @@ mod tests {
 
         host.set_active(ActiveApp::Tile(0));
         assert!(host.render_active(area).is_some());
-        host.slots[0].state = SlotState::Failed("injected failure".into());
+        host.slots[0].state = SlotState::Unloaded;
         assert!(host.render_active(area).is_none());
         assert!(host.slots[0].last_buf.is_none());
         assert_eq!(host.slots[0].last_size, None);
@@ -2481,9 +1976,9 @@ mod tests {
     #[test]
     fn command_active_reaches_only_the_active_tile() {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut first = AppSlot::new("observe", "Observe");
+        let mut first = AppSlot::new(DEMO, "Demo");
         first.state = SlotState::Running(Box::new(CommandTile {
-            id: "observe",
+            id: DEMO,
             calls: calls.clone(),
         }));
         let mut second = AppSlot::new("plugin:demo:surface", "Demo");

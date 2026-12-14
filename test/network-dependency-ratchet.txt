@@ -290,11 +290,6 @@ gloo-timers
 granit-parser
 grep-matcher
 grep-searcher
-gtui-app
-gtui-core
-gtui-embed
-gtui-query
-gtui-render
 h2
 half
 hash32

@@ -7283,24 +7283,6 @@ fn attach_agent_pane(
     }
 }
 
-async fn ensure_app_loaded(
-    app_host: &mut crate::apps::AppHost,
-    target: crate::apps::ActiveApp,
-    app_tx: &tokio_mpsc::UnboundedSender<usize>,
-    waker: &TerminalWaker,
-    current_config: &thegn_core::config::Config,
-) -> bool {
-    let crate::apps::ActiveApp::Tile(i) = target else {
-        return true;
-    };
-    if !matches!(app_host.slots[i].state, crate::apps::SlotState::Unloaded) {
-        return true;
-    }
-    let visible = app_host.active == target;
-    let slot = &mut app_host.slots[i];
-    crate::apps::start_slot_tile(slot, i, app_tx, waker, current_config, visible)
-}
-
 // === media control (optional [media] feature) ==============================
 // The transport-op enum, picker result, and off-thread spawners live in the
 // `media_ctl` sibling module (run.rs is line-ratcheted); import them by name so
@@ -7829,11 +7811,7 @@ async fn event_loop<T: Terminal>(
         crate::handlers::tracker::PendingIssueStart,
     > = std::collections::HashMap::new();
     let mut create_gen: u64 = 0;
-    // Top-level app tabs (chat/agent) hosted as tiles above the worktree
-    // IDE. A tile's ChangeHook posts its slot index here and pulses the waker,
-    // so async results fold in and re-render on the existing 0%-idle path.
-    // Tiles lazy-load on first focus.
-    let (app_tx, mut app_rx) = tokio_mpsc::unbounded_channel::<usize>();
+    // Top-level app tabs (plugin app tiles) hosted above the worktree IDE.
     let mut app_host = crate::apps::AppHost::from_config(keymap.config());
     // Named task (Tasks section) run outcomes — separate from the test runner.
     let (named_task_run_tx, mut named_task_run_rx) =
@@ -8835,12 +8813,6 @@ async fn event_loop<T: Terminal>(
         keymap = rebuild_keymap(&current_config, &session);
     }
 
-    let initial_app = app_host.active;
-    let app_init_t0 = std::time::Instant::now();
-    if ensure_app_loaded(&mut app_host, initial_app, &app_tx, &waker, &current_config).await {
-        dirty = true;
-    }
-    crate::perf_timing::startup_phase("initial_app_tile", app_init_t0);
     // The workspace the keymap was last built for; when the focused workspace
     // changes we rebuild so per-workspace/repo-root keybind layers follow it.
     let mut keymap_workspace = session.id.clone();
@@ -14733,15 +14705,6 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
 
-        // App-tab change-hooks fired (async results landed in a tile). Drain the
-        // signals and fold messages from the active Observe tile. A show also
-        // forces this drain because its result may have arrived before activation.
-        let mut app_signalled = false;
-        while app_rx.try_recv().is_ok() {
-            loop_perf.tick(crate::perf::WakeSource::App);
-            app_signalled = true;
-        }
-
         // Fresh metrics readings from the scrape supervisor (sidebar section).
         while let Some((_, state)) = metrics_inbox.take() {
             loop_perf.tick(crate::perf::WakeSource::Metrics);
@@ -15624,19 +15587,10 @@ async fn event_loop<T: Terminal>(
                     // Reconcile app tabs by stable id. This is chrome state:
                     // the successful reload below forces a full relayout, and
                     // unchanged defaults preserve the user's current tab.
-                    // AppHost hook: `[apps]`, plugin specs (plugin tabs) and
-                    // `[observe]` (see `reload_hooks::app_host_runs`).
+                    // AppHost hook: `[apps]` and plugin specs (plugin tabs);
+                    // see `reload_hooks::app_host_runs`.
                     if reload_hooks::app_host_runs(&plan) {
                         app_host.reconcile(&new_cfg);
-                        let selected_app = app_host.active;
-                        let _ = ensure_app_loaded(
-                            &mut app_host,
-                            selected_app,
-                            &app_tx,
-                            &waker,
-                            &new_cfg,
-                        )
-                        .await;
                     }
                     // Unconditional: the keymap carries the whole config
                     // (`keymap.config()`), so it must follow every reload.
@@ -17242,8 +17196,7 @@ async fn event_loop<T: Terminal>(
         let base_stats_needed = metric_widget_visible
             || telemetry_now
             || (!obscured && monitor.is_some())
-            || alerts_armed
-            || current_config.observe.enabled;
+            || alerts_armed;
         base_stats_demand.store(base_stats_needed, std::sync::atomic::Ordering::Relaxed);
         let stats_needed = base_stats_needed || process_demand;
         stats_demand.store(stats_needed, std::sync::atomic::Ordering::Relaxed);
@@ -18007,10 +17960,7 @@ async fn event_loop<T: Terminal>(
             // Tab switches (any path that assigns `active`, config reload
             // included) park/resume hidden tiles. Here, after every drain, so
             // the tile being rendered has been told it is visible.
-            let observe_shown = app_host.sync_visibility();
-            if app_host.active_id() == Some("observe") && (app_signalled || observe_shown) {
-                dirty |= app_host.pump_observe() || observe_shown;
-            }
+            app_host.sync_visibility();
             let app_top = chrome.divider.y + chrome.divider.rows;
             app_host.prepare_active_size(
                 cols as u16,
@@ -20326,23 +20276,8 @@ async fn event_loop<T: Terminal>(
                         .and_then(|i| app_host.tab_target(i))
                     {
                         // THE-2022: an app-tab chip switches through the same
-                        // AppHost path as the Alt+N chords. A failed tile says
-                        // why instead of switching to an empty tab.
-                        if let Some(reason) = app_host.tab_failure_status(target) {
-                            model.status = reason;
-                        } else if ensure_app_loaded(
-                            &mut app_host,
-                            target,
-                            &app_tx,
-                            &waker,
-                            &current_config,
-                        )
-                        .await
-                        {
-                            app_host.set_active(target);
-                        } else if let Some(reason) = app_host.tab_failure_status(target) {
-                            model.status = reason;
-                        }
+                        // AppHost path as the Alt+N chords.
+                        app_host.set_active(target);
                     } else if chrome.masthead_stats_row().contains(mx, my) {
                         // Click a masthead stat item to focus it + open its
                         // detail view (CPU graph, etc.).
@@ -22259,20 +22194,8 @@ async fn event_loop<T: Terminal>(
                 // With tiles enabled, Alt+1..N still shadows `summon-worktree-N`
                 // for the first N tabs by design; the sidebar hints agree.
                 {
-                    if let crate::apps::AppTabDispatch::Target(target) = app_tab_dispatch {
-                        let loaded = ensure_app_loaded(
-                            &mut app_host,
-                            target,
-                            &app_tx,
-                            &waker,
-                            &current_config,
-                        )
-                        .await;
-                        if crate::apps::apply_app_tab_dispatch(
-                            &mut app_host,
-                            app_tab_dispatch,
-                            loaded,
-                        ) {
+                    if let crate::apps::AppTabDispatch::Target(_) = app_tab_dispatch {
+                        if crate::apps::apply_app_tab_dispatch(&mut app_host, app_tab_dispatch) {
                             dirty = true;
                         }
                         continue;

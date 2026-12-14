@@ -524,8 +524,7 @@ quarantine prompt that the support cost exceeds the certificate's.
 `crates/thegn-host` is `publish = false` and the workspace uses path
 dependencies, so the crates cannot be published to crates.io as-is. Enabling
 `cargo install thegn` / `cargo binstall thegn` is a post-alpha task: it requires
-publishing the workspace's library crates (thegn-core, thegn-svc, the gtui-\*
-family, tg-kit) with real version requirements, then flipping thegn-host to
+publishing the workspace's library crates (thegn-core, thegn-svc, tg-kit) with real version requirements, then flipping thegn-host to
 `publish = true`. The `[package.metadata.binstall]` block in
 `crates/thegn-host/Cargo.toml` is already staged to point at the release assets
 for when that happens.

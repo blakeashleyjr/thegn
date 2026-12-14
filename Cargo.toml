@@ -16,11 +16,6 @@ members = [
   "crates/thegn-host",
   "crates/thegn-proxy",
   "crates/tg-kit",
-  "crates/gtui-core",
-  "crates/gtui-query",
-  "crates/gtui-render",
-  "crates/gtui-app",
-  "crates/gtui-embed",
   "crates/thegn-plugin-ui",
   "crates/thegn-plugin-sdk",
 ]

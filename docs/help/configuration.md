@@ -19,7 +19,7 @@ and JSON; if multiple readable candidates exist, thegn warns which path won
 and which paths were ignored.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
-Observe, plugin app tabs, issue trackers, and opt-in voice. Admission preserves
+plugin app tabs, issue trackers, and opt-in voice. Admission preserves
 Kubernetes and provider environments plus the configured host pool. When Iroh
 is compiled in, direct-Iroh commands share the stable `Remote` channel gate.
 Individual surfaces may still restrict access; for example, `thegn fleet`
@@ -758,7 +758,7 @@ silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[jobs]`, `[lead]`, `[lifecycle]`, `[limits]`, `[lsp]`, `[managed_tools.*]`,
 `[media]`, `[merge]`, `[merge_queue]`, `[metrics]`, `[mcp]`, `[mcp_proxy]`,
 `[mcp_servers.*]`, `[model_proxy]`, `[network]`, `[notifications]`,
-`[observe]`, `[pins]`, `[pipeline]`, `[placement]`, `[plugins]`, `[pr]`,
+`[pins]`, `[pipeline]`, `[placement]`, `[plugins]`, `[pr]`,
 `[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
 `[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
 `[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,

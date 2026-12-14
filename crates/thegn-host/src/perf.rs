@@ -494,7 +494,6 @@ pub enum WakeSource {
     Stats,
     Container,
     Metrics,
-    App,
     Docs,
     Lsp,
     GitOp,
@@ -517,7 +516,7 @@ pub enum WakeSource {
 }
 
 impl WakeSource {
-    pub const ALL: [WakeSource; 27] = [
+    pub const ALL: [WakeSource; 26] = [
         WakeSource::Pty,
         WakeSource::Model,
         WakeSource::Pr,
@@ -525,7 +524,6 @@ impl WakeSource {
         WakeSource::Stats,
         WakeSource::Container,
         WakeSource::Metrics,
-        WakeSource::App,
         WakeSource::Docs,
         WakeSource::Lsp,
         WakeSource::GitOp,
@@ -557,7 +555,6 @@ impl WakeSource {
             WakeSource::Stats => "Stats",
             WakeSource::Container => "Container",
             WakeSource::Metrics => "Metrics",
-            WakeSource::App => "App",
             WakeSource::Docs => "Docs",
             WakeSource::Lsp => "Lsp",
             WakeSource::GitOp => "GitOp",

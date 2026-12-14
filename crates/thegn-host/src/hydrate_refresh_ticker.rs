@@ -889,11 +889,6 @@ impl TickerIo for LiveIo {
             sampler.sample()
         };
         let tick = StatsTick::now(snap);
-        crate::apps::feed_observe_sample(
-            tick.at_ms,
-            &tick.snap,
-            if live { 0.5 } else { interval.as_secs_f64() },
-        );
         self.stats_tx.send(tick).map_err(|_| ())?;
         Ok(true)
     }
