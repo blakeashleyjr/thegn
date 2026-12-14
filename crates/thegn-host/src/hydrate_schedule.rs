@@ -151,7 +151,11 @@ fn fleet_every_slots(cfg: &Config) -> Option<u64> {
             EnvProviderKind::Custom
         )
     });
-    ((provider_env || cfg.model_proxy.enabled) && bars_place(&cfg.bars, "fleet"))
+    let worker_env = cfg.env.values().any(|envc| {
+        envc.placement == thegn_core::config::PlacementMode::AgentOnly
+            && thegn_svc::worker::provider_for(envc.provider.provider.trim(), true).is_some()
+    });
+    (worker_env || ((provider_env || cfg.model_proxy.enabled) && bars_place(&cfg.bars, "fleet")))
         .then(|| thegn_core::time_policy::cadence_slots(FLEET_POLL_SECS, 60, 500).get())
 }
 
@@ -634,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn fleet_slot_is_armed_only_with_the_widget_and_a_provider_env() {
+    fn fleet_slot_is_armed_for_widget_reads_or_worker_alert_production() {
         // The shipped bars place `fleet`; no env means nothing to read.
         let none = Config::default();
         assert!(bars_place(&none.bars, "fleet"));
@@ -646,6 +650,21 @@ mod tests {
             .env
             .insert("local".into(), thegn_core::config::EnvConfig::default());
         assert_eq!(ScheduleConfig::from_config(&custom).fleet_every_slots, None);
+
+        let mut worker_only = Config::default();
+        worker_only.bars.top_right.retain(|id| id != "fleet");
+        worker_only.env.insert(
+            "worker".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "fake-worker".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(ScheduleConfig::from_config(&worker_only).fleet_every_slots.is_some());
 
         // A fly env arms the five-minute slot.
         let mut fly = Config::default();

@@ -28,10 +28,12 @@ pub const RESUME_MESSAGE: &str = "Budget raised; continue.";
 
 impl WorkerRuntime {
     /// Enforce the timeout and the thegn-side spend cap after a poll.
-    /// Returns true when the worker is now terminal.
+    /// Returns true when an already terminal worker needs no further limit action.
     pub async fn enforce_limits(&self, id: &str) -> Result<bool, WorkerOpError> {
-        let Some(row) = self.ledger.get(id).await? else {
-            return Ok(true);
+        let (row, _) = match self.recorded(id).await {
+            Ok(row) => row,
+            Err(WorkerOpError::Unrecorded(_)) => return Ok(true),
+            Err(error) => return Err(error),
         };
         if row.state.is_terminal() {
             return Ok(true);
@@ -42,7 +44,7 @@ impl WorkerRuntime {
             && now.saturating_sub(row.created_ms) >= limit
         {
             self.cancel_with_note(id, NOTE_TIMEOUT).await?;
-            return Ok(true);
+            return Ok(false);
         }
         if row.state != WorkerState::Running
             || caps.contains(WorkerCaps::HARD_BUDGET)
@@ -54,7 +56,13 @@ impl WorkerRuntime {
             return Ok(false);
         };
         if caps.contains(WorkerCaps::INTERRUPT) {
-            match self.provider.interrupt(&reference).await {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.provider.interrupt(&reference),
+            )
+            .await
+            .map_err(|_| ProviderError::Transient("interrupt timed out".into()))?
+            {
                 Ok(()) => {}
                 Err(ProviderError::NotFound) => return Ok(false),
                 Err(error) => return Err(error.into()),
@@ -72,7 +80,7 @@ impl WorkerRuntime {
             return Ok(false);
         }
         self.cancel_with_note(id, NOTE_BUDGET_CANCELLED).await?;
-        Ok(true)
+        Ok(false)
     }
 
     async fn cancel_with_note(&self, id: &str, note: &str) -> Result<(), WorkerOpError> {
@@ -94,8 +102,9 @@ impl WorkerRuntime {
         origin: RaiseOrigin,
     ) -> Result<f64, WorkerOpError> {
         check_raise(origin, by_usd, &self.limits).map_err(WorkerOpError::Budget)?;
+        let _change = self.budget_changes.lock().await;
         let (row, reference) = self.recorded(id).await?;
-        if row.state.is_terminal() {
+        if row.state.is_terminal() || row.cancel_pending || reference.is_none() {
             return Err(WorkerOpError::WrongState {
                 id: id.to_string(),
                 state: row.state,
@@ -104,27 +113,48 @@ impl WorkerRuntime {
         }
         let caps = self.provider.caps();
         let new_budget = row.budget_usd.unwrap_or(0.0) + by_usd;
-        // Provider first: a failed provider call leaves the ledger unchanged,
-        // so a retry does not raise twice.
+        if !new_budget.is_finite() {
+            return Err(WorkerOpError::Budget(
+                thegn_core::worker_budget::BudgetRefusal::InvalidAmount,
+            ));
+        }
+        // Complete provider-side work before committing the additive ledger
+        // update. A failed resume can then be retried without raising twice.
         if caps.contains(WorkerCaps::HARD_BUDGET)
             && let Some(reference) = reference.as_ref()
         {
-            self.provider.set_budget(reference, new_budget).await?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.provider.set_budget(reference, new_budget),
+            )
+            .await
+            .map_err(|_| ProviderError::Transient("set budget timed out".into()))??;
         }
-        let new_budget = self.ledger.raise_budget(id, by_usd).await?;
         if row.state == WorkerState::PausedBudget && !budget_reached(row.cost_usd, Some(new_budget))
         {
-            if !caps.contains(WorkerCaps::HARD_BUDGET)
-                && caps.contains(WorkerCaps::SEND_MESSAGE)
-                && let Some(reference) = reference.as_ref()
-            {
-                self.provider.send(reference, RESUME_MESSAGE).await?;
+            if !caps.contains(WorkerCaps::HARD_BUDGET) {
+                if !caps.contains(WorkerCaps::SEND_MESSAGE) {
+                    return Err(WorkerOpError::Unsupported(verb::SEND));
+                }
+                if let Some(reference) = reference.as_ref() {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        self.provider.send(reference, RESUME_MESSAGE),
+                    )
+                    .await
+                    .map_err(|_| ProviderError::Transient("resume timed out".into()))??;
+                }
             }
+        }
+        let committed = self.ledger.raise_budget(id, by_usd).await?;
+        if row.state == WorkerState::PausedBudget
+            && !budget_reached(row.cost_usd, Some(committed))
+        {
             self.ledger
                 .apply_state(id, WorkerState::Running, false, None, None)
                 .await?;
         }
-        Ok(new_budget)
+        Ok(committed)
     }
 }
 

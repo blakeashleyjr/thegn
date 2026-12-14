@@ -6679,6 +6679,11 @@ fn fleet_widget_shows_worker_spend_today_and_marks_stale_reports() {
         fleet_widget(&snap, false).map(|(t, _)| t),
         Some("$0.00/h wk ≥ $1.50".to_string())
     );
+    snap.workers.today_usd = 0.0;
+    assert_eq!(
+        fleet_widget(&snap, false).map(|(t, _)| t),
+        Some("$0.00/h wk ≥ $0.00".to_string())
+    );
 }
 
 #[test]

@@ -87,7 +87,15 @@ slot leases against the env's `max_active` and the global `[workers]
 max_active`, taken in the intent's transaction, released on a terminal state
 and reclaimed by the reaper. A metered spawn SHALL be refused once today's
 (UTC) metered spend reaches `metered_daily_usd`. Worker cost reports SHALL feed
-the top bar's cloud spend and budget alerts.
+the top bar's cloud spend and budget alerts. Configured `default_budget_usd`
+SHALL fill an omitted budget before admission. Cost observations SHALL be
+finite, monotone cumulative values; event deltas SHALL be assigned to their
+event UTC day. A stale status snapshot SHALL NOT undo a pause recorded by a
+newer event. Provider reads SHALL be bounded, and timeouts SHALL be enforced
+even when provider reads fail. A terminal row with unresolved cancellation
+SHALL retain its slot until cancellation acknowledgement or inventory
+reconciliation. Adapters SHALL enforce a supplied `max_turns` or refuse
+preflight.
 
 #### Scenario: Every slot is held
 
@@ -113,3 +121,21 @@ the top bar's cloud spend and budget alerts.
 - **WHEN** two metered workers' reported spend together reaches
   `metered_daily_usd`
 - **THEN** the next metered spawn is refused with `budget_exceeded`
+
+#### Scenario: A stale status arrives with a newer budget pause event
+
+- **WHEN** status reports `running` and the event stream reports
+  `budget_reached` in the same poll
+- **THEN** the persisted worker remains `paused_budget`
+
+#### Scenario: A cumulative report is replayed or arrives out of order
+
+- **WHEN** an older or duplicate cost report follows a newer cumulative report
+- **THEN** the enforcement baseline and total spend do not decrease or double
+  count, and event deltas remain assigned to their event UTC day
+
+#### Scenario: A read fails after the worker timeout
+
+- **WHEN** status or events repeatedly fail after the configured deadline
+- **THEN** the driver still cancels the worker and continues polling to collect
+  final events and cost

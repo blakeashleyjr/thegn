@@ -122,7 +122,16 @@ pub(crate) fn notify_worker_budgets_in(
     workers: &thegn_core::config_workers::WorkersConfig,
     now_ms: i64,
 ) {
-    let read = db.cloud_workers_paused_budget().and_then(|paused| {
+    let read = db.cloud_workers(None).map(|rows| {
+        rows.into_iter()
+            .filter(|row| {
+                row.state == thegn_core::worker::WorkerState::PausedBudget
+                    || row.note.as_deref().is_some_and(|note| {
+                        note.starts_with("budget reached; provider cannot pause")
+                    })
+            })
+            .collect::<Vec<_>>()
+    }).and_then(|paused| {
         db.cloud_worker_spend_today(now_ms)
             .map(|spend| (paused, spend))
     });

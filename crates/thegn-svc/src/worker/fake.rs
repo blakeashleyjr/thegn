@@ -58,6 +58,8 @@ struct Inner {
     inventory_complete: bool,
     replay_all: bool,
     spawn_calls: u32,
+    preflight_calls: u32,
+    stale_status_once: Option<WorkerState>,
 }
 
 #[derive(Clone)]
@@ -87,6 +89,8 @@ impl FakeWorkerProvider {
                 inventory_complete: true,
                 replay_all: false,
                 spawn_calls: 0,
+                preflight_calls: 0,
+                stale_status_once: None,
             })),
         }
     }
@@ -136,6 +140,14 @@ impl FakeWorkerProvider {
         self.lock().spawn_calls
     }
 
+    pub fn preflight_calls(&self) -> u32 {
+        self.lock().preflight_calls
+    }
+
+    pub fn report_stale_status_once(&self, state: WorkerState) {
+        self.lock().stale_status_once = Some(state);
+    }
+
     pub fn state_of(&self, worker: &str) -> Option<WorkerState> {
         self.lock().workers.get(worker).map(|w| w.state)
     }
@@ -158,9 +170,12 @@ impl FakeWorkerProvider {
     }
 
     fn push_event(inner: &mut Inner, worker: &str, kind: EventKind) {
+        Self::push_event_at(inner, worker, kind, thegn_core::util::now_ms());
+    }
+
+    fn push_event_at(inner: &mut Inner, worker: &str, kind: EventKind, at_ms: i64) {
         let id = format!("ev-{:06}", inner.next_event);
         inner.next_event += 1;
-        let at_ms = thegn_core::util::now_ms();
         if let Some(w) = inner.workers.get_mut(worker) {
             w.log.push(ProviderEvent { id, at_ms, kind });
         }
@@ -181,9 +196,13 @@ impl FakeWorkerProvider {
 
     /// Append an event to a remote worker's log without a driver tick.
     pub fn emit(&self, worker: &str, kind: EventKind) {
+        self.emit_at(worker, kind, thegn_core::util::now_ms());
+    }
+
+    pub fn emit_at(&self, worker: &str, kind: EventKind, at_ms: i64) {
         let mut inner = self.lock();
         Self::apply_kind(&mut inner, worker, &kind);
-        Self::push_event(&mut inner, worker, kind);
+        Self::push_event_at(&mut inner, worker, kind, at_ms);
     }
 
     pub fn interrupt_calls(&self, worker: &str) -> u32 {
@@ -246,6 +265,7 @@ impl WorkerProvider for FakeWorkerProvider {
 
     fn preflight<'a>(&'a self, spec: &'a WorkerSpec) -> PFuture<'a, ()> {
         let mut inner = self.lock();
+        inner.preflight_calls += 1;
         if let Some(error) = Self::take_failure(&mut inner, "preflight") {
             return ready(Err(error));
         }
@@ -294,9 +314,10 @@ impl WorkerProvider for FakeWorkerProvider {
             Self::apply_kind(&mut inner, &worker.0, &kind);
             Self::push_event(&mut inner, &worker.0, kind);
         }
+        let observed_state = inner.stale_status_once.take();
         let w = &inner.workers[&worker.0];
         ready(Ok(WorkerStatus {
-            state: w.state,
+            state: observed_state.unwrap_or(w.state),
             cost_usd: Some(w.cost),
             message: None,
         }))

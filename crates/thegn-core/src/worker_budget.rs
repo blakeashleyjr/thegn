@@ -40,6 +40,8 @@ pub struct WorkerLimits {
     pub allow_metered: bool,
     /// `[workers] metered_daily_usd`; zero disables metered spend.
     pub metered_daily_usd: f64,
+    /// `[workers] default_budget_usd`; `None` when no positive default is set.
+    pub default_budget_usd: Option<f64>,
     /// `[workers] agents_may_raise_budget`: lets the MCP surface raise a
     /// worker budget. CLI and HTTP (write scope) always may.
     pub agents_may_raise_budget: bool,
@@ -54,6 +56,7 @@ impl WorkerLimits {
             env_max_active: None,
             allow_metered: true,
             metered_daily_usd: f64::INFINITY,
+            default_budget_usd: None,
             agents_may_raise_budget: false,
         }
     }
@@ -66,6 +69,8 @@ impl WorkerLimits {
             env_max_active: (env_max_active > 0).then_some(env_max_active as usize),
             allow_metered: workers.allow_metered,
             metered_daily_usd: workers.metered_daily_usd,
+            default_budget_usd: (workers.default_budget_usd > 0.0)
+                .then_some(workers.default_budget_usd),
             agents_may_raise_budget: workers.agents_may_raise_budget,
         }
     }
@@ -281,6 +286,7 @@ mod tests {
             env_max_active: Some(1),
             allow_metered: true,
             metered_daily_usd: 10.0,
+            default_budget_usd: None,
             agents_may_raise_budget: false,
         }
     }

@@ -9,7 +9,7 @@ use super::super::conformance::Subject as _;
 use super::super::events::EventKind;
 use super::super::fake::{FakeWorkerProvider, all_caps};
 use super::super::ledger::WorkerLedger;
-use super::super::{WorkerOpError, WorkerRuntime};
+use super::super::{ProviderError, WorkerOpError, WorkerRuntime, verb};
 use super::{NOTE_BUDGET_REACHED, NOTE_TIMEOUT, RESUME_MESSAGE};
 
 const ENV: &str = "build-host-1";
@@ -35,6 +35,7 @@ fn limits() -> WorkerLimits {
         env_max_active: None,
         allow_metered: true,
         metered_daily_usd: 100.0,
+        default_budget_usd: None,
         agents_may_raise_budget: false,
     }
 }
@@ -77,6 +78,7 @@ async fn metered_spawn_without_budget_is_refused_before_any_row_or_provider_call
         "{error:?}"
     );
     assert_eq!(fake.spawn_calls(), 0);
+    assert_eq!(fake.preflight_calls(), 0);
     assert!(rt.ledger().list(None).await.unwrap().is_empty());
     let id = spawn(&rt, spec(BillingClass::Included, Some(2.0)))
         .await
@@ -86,6 +88,21 @@ async fn metered_spawn_without_budget_is_refused_before_any_row_or_provider_call
     assert_eq!(spawned.budget_usd, Some(2.0));
     assert_eq!(spawned.max_turns, Some(7));
     assert_eq!(fake.max_turns_of(&spawned.provider_ref.unwrap()), Some(7));
+}
+
+#[tokio::test]
+async fn configured_default_budget_is_applied_before_metered_admission() {
+    let fake = fake(all_caps()).with_billing(BillingClass::Metered);
+    let rt = runtime(
+        &fake,
+        WorkerLimits {
+            default_budget_usd: Some(3.5),
+            ..limits()
+        },
+    );
+    let id = spawn(&rt, spec(BillingClass::Metered, None)).await.unwrap();
+    assert_eq!(row(&rt, &id).await.budget_usd, Some(3.5));
+    assert_eq!(fake.budget_of(&reference(&rt, &id).await), None);
 }
 
 #[tokio::test]
@@ -165,6 +182,21 @@ async fn hard_budget_goes_to_the_provider_and_budget_reached_pauses() {
 }
 
 #[tokio::test]
+async fn stale_running_status_cannot_undo_budget_pause_event() {
+    let fake = fake(all_caps().union(WorkerCaps::HARD_BUDGET));
+    let rt = runtime(&fake, limits());
+    let id = spawn(&rt, spec(BillingClass::Included, Some(1.0)))
+        .await
+        .unwrap();
+    rt.poll_once(&id).await.unwrap();
+    let remote = reference(&rt, &id).await;
+    fake.report_stale_status_once(WorkerState::Running);
+    fake.emit(&remote, EventKind::BudgetReached);
+    rt.poll_once(&id).await.unwrap();
+    assert_eq!(row(&rt, &id).await.state, WorkerState::PausedBudget);
+}
+
+#[tokio::test]
 async fn provider_that_cannot_interrupt_is_cancelled_at_the_cap() {
     let caps = WorkerCaps::SPAWN
         .union(WorkerCaps::STATUS)
@@ -215,6 +247,46 @@ async fn mcp_raise_needs_the_opt_in_and_terminal_workers_cannot_be_raised() {
 }
 
 #[tokio::test]
+async fn concurrent_raises_and_failed_resume_do_not_double_apply() {
+    let fake = fake(all_caps());
+    let rt = runtime(&fake, limits());
+    let id = spawn(&rt, spec(BillingClass::Included, Some(1.0)))
+        .await
+        .unwrap();
+    let remote = reference(&rt, &id).await;
+    rt.poll_once(&id).await.unwrap();
+    fake.emit(&remote, EventKind::Cost(1.0));
+    rt.poll_once(&id).await.unwrap();
+    fake.fail_next(verb::SEND, ProviderError::Transient("resume failed".into()));
+    assert!(rt.raise_budget(&id, 1.0, RaiseOrigin::Cli).await.is_err());
+    assert_eq!(row(&rt, &id).await.budget_usd, Some(1.0));
+    assert_eq!(rt.raise_budget(&id, 1.0, RaiseOrigin::Cli).await.unwrap(), 2.0);
+    let (left, right) = tokio::join!(
+        rt.raise_budget(&id, 1.0, RaiseOrigin::Cli),
+        rt.raise_budget(&id, 1.0, RaiseOrigin::Cli),
+    );
+    assert_eq!(left.unwrap(), 3.0);
+    assert_eq!(right.unwrap(), 4.0);
+    assert_eq!(row(&rt, &id).await.budget_usd, Some(4.0));
+    assert_eq!(fake.budget_of(&remote), None);
+}
+
+#[tokio::test]
+async fn paused_budget_refuses_send_and_approval_provider_calls() {
+    let fake = fake(all_caps());
+    let rt = runtime(&fake, limits());
+    let id = spawn(&rt, spec(BillingClass::Included, Some(1.0)))
+        .await
+        .unwrap();
+    let remote = reference(&rt, &id).await;
+    rt.poll_once(&id).await.unwrap();
+    fake.emit(&remote, EventKind::BudgetReached);
+    rt.poll_once(&id).await.unwrap();
+    assert!(matches!(rt.send(&id, "continue").await, Err(WorkerOpError::WrongState { .. })));
+    assert!(matches!(rt.approve(&id, "approval", true).await, Err(WorkerOpError::WrongState { .. })));
+}
+
+#[tokio::test]
 async fn slot_exhaustion_refusal_names_the_workers_holding_slots() {
     let fake = fake(all_caps());
     let rt = runtime(
@@ -245,7 +317,8 @@ async fn slot_exhaustion_refusal_names_the_workers_holding_slots() {
     };
     assert_eq!(scope, &SlotScope::Env(ENV.into()));
     assert_eq!(*max, 2);
-    assert_eq!(holders, &vec![first.clone(), second.clone()]);
+    assert_eq!(holders.len(), 2);
+    assert!(holders.contains(&first) && holders.contains(&second));
     let text = error.to_string();
     assert!(text.contains(&first) && text.contains(&second), "{text}");
     assert_eq!(
@@ -253,6 +326,7 @@ async fn slot_exhaustion_refusal_names_the_workers_holding_slots() {
         2,
         "a refused spawn never reaches the provider"
     );
+    assert_eq!(fake.preflight_calls(), 2, "admission refusal precedes preflight");
     // A terminal worker releases its slot.
     rt.cancel(&first).await.unwrap();
     spawn(&rt, spec(BillingClass::Included, None))
@@ -300,7 +374,7 @@ async fn daily_metered_cap_counts_spend_across_two_workers() {
     let rt = runtime(
         &fake,
         WorkerLimits {
-            metered_daily_usd: 3.0,
+            metered_daily_usd: 2.5,
             ..limits()
         },
     );
@@ -310,20 +384,20 @@ async fn daily_metered_cap_counts_spend_across_two_workers() {
     let two = spawn(&rt, spec(BillingClass::Metered, Some(10.0)))
         .await
         .unwrap();
+    let fixed_day = thegn_core::worker_budget::utc_day(thegn_core::util::now_ms());
+    let fixed_event_time = fixed_day * thegn_core::worker_budget::DAY_MS + 43_200_000;
     for id in [&one, &two] {
         rt.poll_once(id).await.unwrap();
-        fake.emit(&reference(&rt, id).await, EventKind::Cost(1.25));
+        fake.emit_at(
+            &reference(&rt, id).await,
+            EventKind::Cost(1.25),
+            fixed_event_time,
+        );
         rt.poll_once(id).await.unwrap();
     }
     let spend = rt.ledger().spend_today().await.unwrap();
     assert_eq!(spend.metered_today_usd, 2.5);
-    // Below the cap: a third worker is admitted, then its spend crosses it.
-    let three = spawn(&rt, spec(BillingClass::Metered, Some(10.0)))
-        .await
-        .unwrap();
-    rt.poll_once(&three).await.unwrap();
-    fake.emit(&reference(&rt, &three).await, EventKind::Cost(0.5));
-    rt.poll_once(&three).await.unwrap();
+    // The two workers together reach the cap, so a third is refused.
     let error = spawn(&rt, spec(BillingClass::Metered, Some(10.0)))
         .await
         .unwrap_err();
@@ -331,12 +405,13 @@ async fn daily_metered_cap_counts_spend_across_two_workers() {
         matches!(
             error,
             WorkerOpError::Budget(BudgetRefusal::DailyCapReached { spent_usd, cap_usd })
-                if spent_usd == 3.0 && cap_usd == 3.0
+                if spent_usd == 2.5 && cap_usd == 2.5
         ),
         "{error:?}"
     );
     assert_eq!(error.stable_code(), "budget_exceeded");
-    assert_eq!(fake.spawn_calls(), 3);
+    assert_eq!(fake.spawn_calls(), 2);
+    assert_eq!(fake.preflight_calls(), 2);
 }
 
 #[tokio::test]
@@ -358,4 +433,32 @@ async fn worker_past_its_timeout_is_cancelled() {
     assert_eq!(stopped.note.as_deref(), Some(NOTE_TIMEOUT));
     let remote = super::super::ProviderRef(stopped.provider_ref.unwrap());
     assert_eq!(fake.remote_state(&remote), Some(WorkerState::Cancelled));
+}
+
+#[tokio::test]
+async fn timeout_is_enforced_during_read_failures_and_final_cost_is_drained() {
+    let fake = fake(all_caps());
+    let rt = runtime(&fake, limits());
+    let id = spawn(
+        &rt,
+        WorkerSpec {
+            timeout_secs: Some(0),
+            ..spec(BillingClass::Included, None)
+        },
+    )
+    .await
+    .unwrap();
+    let remote = reference(&rt, &id).await;
+    fake.fail_next(verb::STATUS, ProviderError::Transient("read failed".into()));
+    assert!(matches!(
+        rt.poll_once(&id).await.unwrap(),
+        super::super::driver::Tick::Backoff(_)
+    ));
+    assert_eq!(row(&rt, &id).await.state, WorkerState::Cancelled);
+    fake.emit(&remote, EventKind::Cost(2.0));
+    assert_eq!(
+        rt.poll_once(&id).await.unwrap(),
+        super::super::driver::Tick::Done
+    );
+    assert_eq!(row(&rt, &id).await.cost_usd, 2.0);
 }

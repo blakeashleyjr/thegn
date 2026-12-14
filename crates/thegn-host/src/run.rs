@@ -16286,6 +16286,7 @@ async fn event_loop<T: Terminal>(
                         old.view != snap.view
                             || old.cost.total_hourly.to_bits() != snap.cost.total_hourly.to_bits()
                             || old.cost.unpriced != snap.cost.unpriced
+                            || old.workers != snap.workers
                     });
                     model.fleet = Some(std::sync::Arc::new(*snap));
                     if changed {
