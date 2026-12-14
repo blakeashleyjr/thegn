@@ -657,7 +657,7 @@ pub struct SandboxSpec {
     /// sibling git repositories (`crate::sandbox_hidden::standard_hidden_paths`).
     /// bwrap and local podman/docker mask each one exposed by a bind; systemd
     /// makes it inaccessible. Empty for every other profile and placement.
-    pub hidden_paths: Vec<String>,
+    pub hidden_paths: Vec<PathBuf>,
     /// Named volumes bound to a devcontainer owner id; empty for every non-devcontainer launch.
     pub volume_owners: Vec<(String, String)>,
     /// The launch's resolved egress plan. Added by WS00-P1-03 and always `None`
@@ -797,6 +797,8 @@ pub enum RefusalClass {
     /// The backend has no verified way to express the requested network mode
     /// (Apple `container`, which has no `host` or `none` network keyword).
     NetworkUnexpressible,
+    /// A hidden host path contains bytes the backend argv can only represent lossily.
+    HiddenPathUnrepresentable,
 }
 
 impl RefusalClass {
@@ -819,6 +821,7 @@ impl RefusalClass {
             Self::StrictUnsupported => "strict-unsupported",
             Self::ContainerOwner => "container-owner",
             Self::NetworkUnexpressible => "network-unexpressible",
+            Self::HiddenPathUnrepresentable => "hidden-path-unrepresentable",
         }
     }
 
@@ -873,6 +876,9 @@ impl RefusalClass {
             }
             Self::NetworkUnexpressible => {
                 "apple `container` has no host network and cannot honour `network = \"none\"` (its internal network still reaches Mac services): use podman or docker for offline or sealed worktrees, or set `network = \"nat\"`"
+            }
+            Self::HiddenPathUnrepresentable => {
+                "rename the hidden path so its name is valid UTF-8, then relaunch"
             }
         }
     }
@@ -1186,6 +1192,17 @@ fn launchable_guarded<'a>(
     control_dirs: &[std::path::PathBuf],
     protected_dirs: &[std::path::PathBuf],
 ) -> Result<std::borrow::Cow<'a, SandboxSpec>, EnterError> {
+    if let Some(path) = spec.hidden_paths.iter().find(|path| path.to_str().is_none()) {
+        return Err(refusal(
+            spec,
+            RefusalClass::HiddenPathUnrepresentable,
+            None,
+            format!(
+                "hidden host path `{}` cannot be expressed losslessly by sandbox backend arguments",
+                path.display()
+            ),
+        ));
+    }
     admit_volumes(spec)?;
     if let Some(message) = compose_policy_refusal(spec) {
         return Err(refusal(spec, RefusalClass::ComposePolicy, None, message));
@@ -2900,7 +2917,7 @@ fn resolve_placed_with(
             cfg.file_access,
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
         ) {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = std::env::var_os("HOME").unwrap_or_default();
         crate::sandbox_hidden::standard_hidden_paths(
             std::path::Path::new(&home),
             crate::sandbox_backend::host_os(),

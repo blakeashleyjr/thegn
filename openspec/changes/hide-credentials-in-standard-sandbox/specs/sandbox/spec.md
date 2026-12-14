@@ -25,6 +25,11 @@ support paths. It SHALL hide existing 1Password group containers whose names
 end in `.com.1password`, scanning at most 4096 directory entries and skipping
 symlinks. These additional paths SHALL NOT be hidden on Linux.
 
+The resolver SHALL preserve hidden host paths as native paths without lossy
+text conversion. If a hidden path cannot be represented losslessly in backend
+arguments, the sandbox launch SHALL be refused rather than leave that path
+visible.
+
 #### Scenario: macOS Library credentials are hidden
 
 - **WHEN** a macOS standard pane has Library credential paths and a matching
@@ -50,6 +55,13 @@ symlinks. These additional paths SHALL NOT be hidden on Linux.
   beside other repositories
 - **THEN** those repositories and the other worktrees beside this one appear
   empty, while this worktree and the main checkout's git dir stay usable
+
+#### Scenario: Non-UTF-8 sibling repositories are not exposed
+
+- **WHEN** a sibling repository or a hidden path under a non-UTF-8 home has a
+  name that is not valid UTF-8
+- **THEN** the resolver preserves its native path and masks it, or refuses the
+  launch if the backend cannot express that path losslessly
 
 #### Scenario: An explicit mount wins
 

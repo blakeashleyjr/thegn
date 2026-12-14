@@ -137,7 +137,7 @@ pub fn standard_hidden_paths(
     git_common: Option<&Path>,
     active_profile: Option<&str>,
     claude_config_dir: Option<&Path>,
-) -> Vec<String> {
+) -> Vec<PathBuf> {
     if !home.is_absolute() {
         return Vec::new();
     }
@@ -270,9 +270,6 @@ pub fn standard_hidden_paths(
     }
 
     hidden
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
 }
 
 fn hide_profile_siblings(
@@ -309,7 +306,7 @@ fn hide_profile_siblings(
 /// mount destination is not masked (see the module docs). Shared by the bwrap
 /// argv and the local OCI argv.
 pub(crate) fn host_hidden_masks(
-    hidden: &[String],
+    hidden: &[PathBuf],
     mounts: &[(&Path, &Path)],
     explicit_dests: &[&Path],
 ) -> Vec<EscapeMask> {
@@ -319,11 +316,10 @@ pub(crate) fn host_hidden_masks(
     let paths: Vec<(PathBuf, EscapeKind)> = hidden
         .iter()
         .filter_map(|path| {
-            let path = PathBuf::from(path);
             let kind = crate::sandbox_runtime_escape::kind_from_metadata(
                 std::fs::symlink_metadata(&path).ok().as_ref(),
             )?;
-            Some((path, kind))
+            Some((path.clone(), kind))
         })
         .collect();
     let canonical_hosts: Vec<PathBuf> = mounts
@@ -342,18 +338,24 @@ pub(crate) fn host_hidden_masks(
 /// path, skipping a path that contains the worktree or a mount destination
 /// (making it inaccessible would hide them) or that systemd cannot parse.
 pub(crate) fn systemd_hidden_props(
-    hidden: &[String],
+    hidden: &[PathBuf],
     worktree: &Path,
     mount_dests: &[&Path],
 ) -> Vec<String> {
     hidden
         .iter()
-        .filter(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_none())
         .filter(|path| {
-            let path = Path::new(path.as_str());
-            !worktree.starts_with(path) && !mount_dests.iter().any(|dest| dest.starts_with(path))
+            path.to_str()
+                .is_some_and(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_none())
         })
-        .map(|path| format!("InaccessiblePaths=-{path}"))
+        .filter(|path| {
+            !worktree.starts_with(path.as_path())
+                && !mount_dests.iter().any(|dest| dest.starts_with(path.as_path()))
+        })
+        .filter_map(|path| {
+            path.to_str()
+                .map(|path| format!("InaccessiblePaths=-{path}"))
+        })
         .collect()
 }
 
@@ -424,7 +426,7 @@ mod tests {
         }
     }
 
-    fn hidden(f: &Fixture) -> Vec<String> {
+    fn hidden(f: &Fixture) -> Vec<PathBuf> {
         standard_hidden_paths(
             &f.home,
             HostOs::Linux,
@@ -435,8 +437,8 @@ mod tests {
         )
     }
 
-    fn s(path: PathBuf) -> String {
-        path.to_string_lossy().into_owned()
+    fn s(path: PathBuf) -> PathBuf {
+        path
     }
 
     #[test]
@@ -600,7 +602,7 @@ mod tests {
         );
         let group_paths = h
             .iter()
-            .filter(|path| path.contains("/Library/Group Containers/"))
+            .filter(|path| path.to_string_lossy().contains("/Library/Group Containers/"))
             .count();
         assert!(group_paths <= MAX_SCAN, "scanned {group_paths} groups");
         #[cfg(unix)]
@@ -658,6 +660,44 @@ mod tests {
         for kept in ["code/app", "wt/app/lane", "code/notes", ".config/nvim"] {
             assert!(!h.contains(&s(f.home.join(kept))), "{kept} hidden: {h:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_repository_with_non_utf8_name_stays_lossless_through_mask_planning() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = fixture();
+        let sibling = f.home.join("code").join(std::ffi::OsStr::from_bytes(b"caf\xff"));
+        std::fs::create_dir_all(sibling.join(".git")).unwrap();
+        let h = hidden(&f);
+        assert!(h.contains(&sibling), "non-UTF-8 path was lost: {h:?}");
+
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&h, &[(home, home)], &[]);
+        assert!(
+            masks.contains(&EscapeMask::Tmpfs(sibling)),
+            "non-UTF-8 path was not masked: {masks:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_credentials_under_non_utf8_home_keep_their_native_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = fixture();
+        let home = f
+            .home
+            .parent()
+            .unwrap()
+            .join(std::ffi::OsStr::from_bytes(b"home-\xff"));
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        let worktree = home.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let hidden = standard_hidden_paths(&home, HostOs::Linux, &worktree, None, None, None);
+        assert!(hidden.contains(&home.join(".aws")), "path was lost: {hidden:?}");
     }
 
     #[test]
@@ -739,10 +779,10 @@ mod tests {
     #[test]
     fn systemd_props_skip_paths_holding_the_worktree_or_a_mount() {
         let hidden = vec![
-            "/home/u/.aws".to_string(),
-            "/home/u/code/other".to_string(),
-            "/home/u/code".to_string(),
-            "/home/u/bad path".to_string(),
+            PathBuf::from("/home/u/.aws"),
+            PathBuf::from("/home/u/code/other"),
+            PathBuf::from("/home/u/code"),
+            PathBuf::from("/home/u/bad path"),
         ];
         let props = systemd_hidden_props(
             &hidden,

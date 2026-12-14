@@ -869,6 +869,7 @@ fn refusal_constructor_preserves_each_class_and_field() {
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
+        RefusalClass::HiddenPathUnrepresentable,
     ] {
         let error = refusal(
             &spec,
@@ -909,6 +910,7 @@ fn refusal_remediation_every_class_has_label_and_text() {
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
+        RefusalClass::HiddenPathUnrepresentable,
     ] {
         let label = class.label();
         assert!(!label.is_empty());
@@ -8286,9 +8288,26 @@ fn hidden_paths_fixture(backend: Backend) -> (tempfile::TempDir, PathBuf, Sandbo
     );
     sandbox.hidden_paths = [".aws", ".netrc", "code/other"]
         .iter()
-        .map(|rel| home.join(rel).display().to_string())
+        .map(|rel| home.join(rel))
         .collect();
     (temp, home, sandbox)
+}
+
+#[cfg(unix)]
+#[test]
+fn hidden_path_with_non_utf8_name_refuses_lossy_backend_arguments() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut sandbox = spec(Backend::Bwrap);
+    sandbox
+        .hidden_paths
+        .push(PathBuf::from(std::ffi::OsString::from_vec(b"/home/user/caf\xff".to_vec())));
+
+    let error = enter_argv(&sandbox, "true").expect_err("a lossy hidden path must refuse");
+    let EnterError::Refused(refusal) = error else {
+        panic!("expected a typed refusal, got {error:?}");
+    };
+    assert_eq!(refusal.class, RefusalClass::HiddenPathUnrepresentable);
 }
 
 #[test]
