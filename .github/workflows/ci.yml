@@ -474,6 +474,13 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --locked
+      # Native long-lived Job Object ownership fixtures: setup failures,
+      # leader-exits-first pipe lifetime, bounded cleanup and unverifiable
+      # accounting all exercise Windows-only process code.
+      - run: "cargo test -p thegn-proc --lib --locked fallback::tests::tree_spawn_"
+      - run: "cargo test -p thegn-proc --lib --locked fallback::tests::tree_stop_keeps_job_after_leader_exit_and_closes_held_pipe_boundedly"
+      - run: "cargo test -p thegn-proc --lib --locked fallback::tests::tree_stop_reports_unverified_when_job_accounting_fails"
+      - run: "cargo test -p thegn-proc --lib --locked fallback::tests::setup_failure_payload_creates_its_relative_marker_when_uninjected"
       # Named-pipe IPC round-trip + bind-lock semantics (cfg(windows) tests) —
       # the real-pipe truth gate for the daemon IPC seam. Scoped to the ipc
       # module until the full suite is validated on Windows.
