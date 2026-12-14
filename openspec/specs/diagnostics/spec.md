@@ -40,6 +40,9 @@ Doctor SHALL NOT label stable Sprites or Vercel environments experimental. When
 Vercel results remain unpulled, its report SHALL name a command that pulls or
 preserves those results: `thegn env pull --worktree <path>` or
 `thegn env down --worktree <path>`.
+When a Vercel OIDC token is still valid but expires in less than one minute,
+Doctor SHALL describe it as expiring in under one minute rather than as
+expiring in zero minutes.
 
 #### Scenario: Vercel has unpulled results
 
@@ -50,6 +53,11 @@ preserves those results: `thegn env pull --worktree <path>` or
 
 - **WHEN** Doctor reports Vercel lifecycle verification status
 - **THEN** it SHALL state the verification limitation without calling Vercel experimental
+
+#### Scenario: A valid Vercel OIDC token has less than one minute remaining
+
+- **WHEN** Doctor reports a token with 1 through 59 seconds until expiry
+- **THEN** its status SHALL say "OIDC, expires in under 1m"
 
 ### Requirement: Doctor flags path settings with control characters
 

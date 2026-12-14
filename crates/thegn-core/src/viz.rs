@@ -366,7 +366,9 @@ impl UnitFmt {
             Unit::Ratio if v.abs() < 100_000.0 => format!("{v:.0}"),
             Unit::Ratio => si(v, 1000.0, &["", "k", "M", "G"]),
             Unit::Megahertz => self.fmt_freq(v),
-            Unit::Watts if v.abs() < 1000.0 => format!("{v:.0}W"),
+            Unit::Watts if v.abs() < if v < 0.0 { 999.5 } else { 1000.0 } => {
+                format!("{v:.0}W")
+            }
             Unit::Watts => si(v, 1000.0, &["W", "kW", "MW"]),
         }
     }
@@ -439,7 +441,7 @@ impl UnitFmt {
             // Past 9999 MHz the plain form is 6 cells; fall back rather than
             // overflow the gutter.
             // A negative reading spends one digit on its sign.
-            FreqMode::Mhz if mhz.abs() < if mhz < 0.0 { 999.5 } else { 10_000.0 } => {
+            FreqMode::Mhz if mhz.abs() < if mhz < 0.0 { 999.5 } else { 9_999.5 } => {
                 format!("{mhz:.0}M")
             }
             FreqMode::Mhz => si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"]),
@@ -500,11 +502,10 @@ fn si(v: f32, step: f32, suffixes: &[&str]) -> String {
     let cap = |c: i32| 10f32.powi(c) - 0.5;
     let mut m = v.abs();
     let mut i = 0;
-    // Every threshold here is the ROUNDED boundary, not the arithmetic one:
-    // `{:.0}` turns 999.6 into "1000" and `{:.1}` turns 9.999 into "10.0", each
-    // one cell wider than a naive `>= 1000` / `< 10` test assumes. That is how
-    // `Watts.fmt(9999.0)` used to render "10.0kW" — six cells, one past the
-    // gutter budget the doc comment promises.
+    // The cutoff is the rounded boundary for the mantissa width left by the
+    // sign and suffix. `{:.0}` turns 99.5 into "100" and `{:.1}` turns 9.95
+    // into "10.0", each one cell wider than its available space. A naive
+    // `>= 1000` check also lets `Watts.fmt(9999.0)` render "10.0kW" — six cells.
     while m >= cap(cells(i)) && i + 1 < suffixes.len() {
         m /= step;
         i += 1;
@@ -929,6 +930,7 @@ mod tests {
         assert_eq!(mk(FreqMode::Ghz).fmt(Unit::Megahertz, 800.0), "0.8G");
         // Past the cell budget, `mhz` falls back rather than overflowing.
         assert_eq!(mk(FreqMode::Mhz).fmt(Unit::Megahertz, 12_000.0), "12G");
+        assert_eq!(mk(FreqMode::Mhz).fmt(Unit::Megahertz, 9_999.5), "10.0G");
         assert_eq!(mk(FreqMode::Ghz).note(Unit::Megahertz), "GHz");
         assert_eq!(mk(FreqMode::Mhz).note(Unit::Megahertz), "MHz");
     }
@@ -941,6 +943,7 @@ mod tests {
         assert_eq!(Unit::Watts.fmt(-15_000.0), "-15kW");
         assert_eq!(Unit::Watts.fmt(-100_000.0), "-.1MW");
         assert_eq!(Unit::Watts.fmt(-999.0), "-999W");
+        assert_eq!(Unit::Watts.fmt(-999.5), "-1kW");
         // A one-cell suffix leaves room for the tenths digit after the sign.
         assert_eq!(Unit::Bytes.fmt(-1.5 * 1024.0 * 1024.0), "-1.5M");
         assert_eq!(Unit::Bytes.fmt(-512.0), "-512B");
@@ -972,6 +975,7 @@ mod tests {
                 for v in [
                     -1.0_f32,
                     -999.0,
+                    -999.5,
                     -1000.0,
                     -9999.0,
                     -1e5,
