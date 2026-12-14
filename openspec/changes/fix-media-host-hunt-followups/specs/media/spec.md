@@ -1,4 +1,4 @@
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: Automatic media selection survives an unavailable MPD credential
 
@@ -6,7 +6,9 @@ On Linux, automatic media selection SHALL skip the MPD source when its
 configured credential is missing or credential resolution fails. Other
 automatic sources MUST remain available. Explicit MPD selection SHALL continue
 to fail closed when its configured credential cannot be resolved. Host
-credential resolution MUST run on Tokio's blocking pool.
+credential resolution MUST run on Tokio's blocking pool and MUST be resolved
+and audited once per media credential configuration, then reused by its callers
+until that configuration changes.
 
 #### Scenario: Automatic media selection skips MPD after a credential refusal
 
