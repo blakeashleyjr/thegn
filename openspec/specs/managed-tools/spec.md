@@ -182,9 +182,12 @@ The host SHALL describe the native `agent-browser` CLI as a GitHub-release
 managed tool pinned to `v0.45.0`, with a reviewed SHA-256 digest for each
 supported platform asset. Resolving or installing this CLI SHALL NOT run its
 `install` command or download Chrome for Testing; browser acquisition remains a
-separate explicit action performed by the user. The pinned CLI's domain policy
-MUST be treated as browser-level filtering rather than the sandbox's network
-boundary, including when it attaches to an existing CDP browser.
+separate explicit action performed by the user. The host SHALL expose an
+explicit setup action that installs the pinned CLI through the shared
+managed-tool installer. The pinned CLI's domain policy MUST be treated as
+browser-level filtering rather than the sandbox's network boundary. Its source
+refuses `--allowed-domains` with `--cdp` before navigation because WebRTC
+containment cannot be installed before existing page scripts run.
 
 #### Scenario: Native tool assets resolve only for pinned platforms
 
@@ -198,9 +201,10 @@ boundary, including when it attaches to an existing CDP browser.
 - **THEN** it downloads only the selected agent-browser release asset and does
   not invoke Chrome for Testing acquisition
 
-#### Scenario: CDP domain policy is not the sandbox boundary
+#### Scenario: CDP attachment refuses the domain allowlist
 
-- **WHEN** agent-browser attaches to an existing CDP browser with a domain
-  allowlist
-- **THEN** its own request and page API filters are applied to attached page
-  sessions, while the sandbox network policy remains the egress boundary
+- **WHEN** agent-browser attaches to an existing CDP browser with
+  `--allowed-domains`
+- **THEN** it refuses the launch before navigation with the unsupported
+  combination diagnostic, and sandbox network policy remains the egress
+  boundary

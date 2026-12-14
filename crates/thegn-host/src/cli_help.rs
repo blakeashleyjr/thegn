@@ -52,6 +52,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "job",
             "sandbox",
             "debug",
+            "browser",
             "mcp",
             "plugin",
         ],

@@ -1250,8 +1250,8 @@ where
     Ok(())
 }
 
-/// The managed tools thegn knows about, for `doctor` reporting and (later)
-/// pre-provisioning.
+/// The managed tools thegn knows about, for Doctor reporting and explicit
+/// setup actions.
 pub fn known() -> Vec<ManagedTool> {
     vec![
         thegn_core::debug::bs_tool(),
@@ -1263,11 +1263,24 @@ pub fn known() -> Vec<ManagedTool> {
 /// The pinned native agent-browser CLI. This declares a downloadable binary;
 /// calling this function or listing it in `known` never downloads Chrome.
 fn agent_browser_tool() -> ManagedTool {
-    ManagedTool::github(
-        "agent-browser",
-        "vercel-labs/agent-browser",
-        AGENT_BROWSER_VERSION,
-        vec![
+    agent_browser_tool_for(cfg!(target_env = "musl"))
+}
+
+fn agent_browser_tool_for(linux_musl: bool) -> ManagedTool {
+    let mut assets = vec![
+        thegn_core::managed_tool::AssetRule {
+            os: Os::Macos,
+            arch: Arch::X64,
+            asset: "agent-browser-darwin-x64".to_string(),
+        },
+        thegn_core::managed_tool::AssetRule {
+            os: Os::Macos,
+            arch: Arch::Arm64,
+            asset: "agent-browser-darwin-arm64".to_string(),
+        },
+    ];
+    if !linux_musl {
+        assets.extend([
             thegn_core::managed_tool::AssetRule {
                 os: Os::Linux,
                 arch: Arch::X64,
@@ -1278,17 +1291,13 @@ fn agent_browser_tool() -> ManagedTool {
                 arch: Arch::Arm64,
                 asset: "agent-browser-linux-arm64".to_string(),
             },
-            thegn_core::managed_tool::AssetRule {
-                os: Os::Macos,
-                arch: Arch::X64,
-                asset: "agent-browser-darwin-x64".to_string(),
-            },
-            thegn_core::managed_tool::AssetRule {
-                os: Os::Macos,
-                arch: Arch::Arm64,
-                asset: "agent-browser-darwin-arm64".to_string(),
-            },
-        ],
+        ]);
+    }
+    ManagedTool::github(
+        "agent-browser",
+        "vercel-labs/agent-browser",
+        AGENT_BROWSER_VERSION,
+        assets,
     )
     .with_path_fallbacks(&["agent-browser"])
 }
@@ -1463,15 +1472,24 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
 }
 
 fn acquire_github_release(tool: &ManagedTool, asset: &str, url: &str) -> Result<()> {
-    let bin = tool.bin_path();
-    let parent = bin.parent().context("managed binary path has no parent")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let expected_digest = trusted_digest(&tool.name, &tool.version, asset).with_context(|| {
         format!(
             "no trusted SHA-256 pin for {} {} asset {asset}; refusing download",
             tool.name, tool.version
         )
     })?;
+    acquire_github_release_with_digest(tool, asset, url, expected_digest)
+}
+
+fn acquire_github_release_with_digest(
+    tool: &ManagedTool,
+    asset: &str,
+    url: &str,
+    expected_digest: &str,
+) -> Result<()> {
+    let bin = tool.bin_path();
+    let parent = bin.parent().context("managed binary path has no parent")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let download = download_to(url, parent, expected_digest)?;
     if is_archive(asset) {
         let extracted = extract_binary(download.path(), asset, &tool.name, parent)?;
@@ -2000,12 +2018,12 @@ mod tests {
         assert_eq!(tool.version, "v0.45.0");
         assert_eq!(tool.repo(), Some("vercel-labs/agent-browser"));
         assert_eq!(
-            tool.asset_for(Os::Linux, Arch::X64),
-            Some("agent-browser-linux-x64")
+            tool.asset_for(Os::Linux, Arch::X64).is_some(),
+            !cfg!(target_env = "musl")
         );
         assert_eq!(
-            tool.asset_for(Os::Linux, Arch::Arm64),
-            Some("agent-browser-linux-arm64")
+            tool.asset_for(Os::Linux, Arch::Arm64).is_some(),
+            !cfg!(target_env = "musl")
         );
         assert_eq!(
             tool.asset_for(Os::Macos, Arch::X64),
@@ -2026,8 +2044,24 @@ mod tests {
     }
 
     #[test]
+    fn agent_browser_asset_selection_refuses_musl_linux() {
+        let musl = agent_browser_tool_for(true);
+        assert_eq!(musl.asset_for(Os::Linux, Arch::X64), None);
+        assert_eq!(musl.asset_for(Os::Linux, Arch::Arm64), None);
+        let gnu = agent_browser_tool_for(false);
+        assert_eq!(
+            gnu.asset_for(Os::Linux, Arch::X64),
+            Some("agent-browser-linux-x64")
+        );
+        assert_eq!(
+            gnu.asset_for(Os::Linux, Arch::Arm64),
+            Some("agent-browser-linux-arm64")
+        );
+    }
+
+    #[test]
     fn agent_browser_does_not_implicitly_download_a_browser() {
-        let tool = agent_browser_tool();
+        let tool = agent_browser_tool_for(false);
 
         assert_eq!(tool.path_fallbacks, vec!["agent-browser".to_string()]);
         assert!(matches!(&tool.source, Source::GithubRelease { .. }));
@@ -2039,10 +2073,76 @@ mod tests {
 
     #[test]
     fn agent_browser_does_not_claim_unsupported_windows_platforms() {
-        let tool = agent_browser_tool();
+        let tool = agent_browser_tool_for(false);
 
         assert_eq!(tool.asset_for(Os::Windows, Arch::X64), None);
         assert_eq!(tool.asset_for(Os::Windows, Arch::Arm64), None);
+    }
+
+    #[test]
+    fn agent_browser_release_acquisition_installs_only_the_native_binary() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tool = agent_browser_tool_for(false);
+        let asset = tool.asset_for(Os::Linux, Arch::X64).unwrap();
+        let payload = b"agent-browser native fixture";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write_http_body(&mut stream, payload);
+        });
+        let digest = thegn_core::util::hex_lower(Sha256::digest(payload));
+        acquire_github_release_with_digest(
+            &tool,
+            asset,
+            &format!("http://{address}/agent-browser"),
+            &digest,
+        )
+        .unwrap();
+        mark_installed(&tool);
+        server.join().unwrap();
+        assert_eq!(std::fs::read(tool.bin_path()).unwrap(), payload);
+        assert_eq!(
+            std::fs::read_to_string(tool.version_marker()).unwrap(),
+            tool.version
+        );
+    }
+
+    #[test]
+    fn agent_browser_pin_rejects_wrong_bytes_without_installing_or_marking() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tool = agent_browser_tool_for(false);
+        let asset = tool.asset_for(Os::Linux, Arch::X64).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write_http_body(&mut stream, b"wrong agent-browser bytes");
+        });
+        let error = acquire_github_release(
+            &tool,
+            asset,
+            &format!("http://{address}/agent-browser"),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert!(!tool.bin_path().exists());
+        assert!(!tool.version_marker().exists());
+    }
+
+    fn write_http_body(stream: &mut std::net::TcpStream, body: &[u8]) {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
     }
 
     #[test]
