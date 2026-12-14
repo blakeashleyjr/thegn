@@ -1828,6 +1828,17 @@ fn share_state_dir_at(
     port: u16,
     generation: u64,
 ) -> Result<std::path::PathBuf> {
+    share_state_dir_at_with_staged_hook(base, worktree, provider, port, generation, || {})
+}
+
+fn share_state_dir_at_with_staged_hook(
+    base: &std::path::Path,
+    worktree: &std::path::Path,
+    provider: &str,
+    port: u16,
+    generation: u64,
+    staged_hook: impl FnOnce(),
+) -> Result<std::path::PathBuf> {
     let canonical = canonical_worktree_identity(worktree)?;
     let path_bytes = canonical.as_os_str().as_encoded_bytes();
     let repo_bytes = repository_identity(&canonical);
@@ -1890,6 +1901,7 @@ fn share_state_dir_at(
             file.write_all(identity.as_bytes())
                 .context("share: write owner manifest")?;
             file.sync_all().context("share: sync owner manifest")?;
+            staged_hook();
             match std::fs::symlink_metadata(&dir) {
                 Ok(_) => {
                     verify_existing_share_state(&dir, &identity)?;

@@ -6,6 +6,63 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Preserve host-supervised lifecycle writes
+
+The host SHALL enqueue share lifecycle state transitions and generation
+rebinding as critical database work so queue limits do not discard them. A
+failed lifecycle write SHALL emit a warning naming the failed operation. If
+startup cannot read persisted shares, it SHALL report that restore was skipped
+instead of silently treating the database as empty.
+
+#### Scenario: Lifecycle writes encounter a full queue
+
+- **WHEN** a host-supervised share changes state while the ordinary database
+  write queue is full
+- **THEN** its lifecycle write remains queued as critical work
+
+#### Scenario: Startup cannot read lifecycle state
+
+- **WHEN** startup opens the database but cannot read the saved share rows
+- **THEN** share restore is skipped and a warning explains why
+
+### Requirement: Fence share generations and report committed lifecycle state
+
+The share store SHALL claim `(worktree, local_port)` atomically before a
+provider is launched. A claim or transition SHALL only insert an empty key or
+update the same generation; a stale generation SHALL not replace or delete a
+newer row. The CLI SHALL print a successful sidecar URL only after its `up`
+transition commits. Failed teardown verification SHALL retain a retryable
+record, and startup SHALL report when the lifecycle database could not be
+opened.
+
+Share transitions use the shared state database's SQLite WAL with
+`synchronous=NORMAL`. A successful transaction commit is acknowledged by the
+running process, but the last acknowledged commits may be lost if the operating
+system crashes before a checkpoint. Share lifecycle state therefore does not
+claim power-loss durability.
+
+#### Scenario: Two generations race for one canonical share key
+
+- **WHEN** two starts reserve the same worktree and local port concurrently
+- **THEN** only one generation inserts the pending row and can proceed
+- **AND** the losing generation receives a failed reservation before provider
+  launch
+
+#### Scenario: Stale lifecycle work arrives after a newer generation
+
+- **WHEN** a delayed transition or delete targets an older generation
+- **THEN** the store leaves the newer generation's row unchanged
+
+#### Scenario: Sidecar exposure succeeds but its state commit fails
+
+- **WHEN** tailscale serve is active but the generation's `up` transaction
+  fails
+- **THEN** the CLI requests teardown against that sidecar before returning an
+  error
+- **AND** it retains the pending record when exact target verification or
+  teardown is uncertain
+- **AND** it prints no successful URL message
+
 ### Requirement: Isolate per-share state by canonical ownership identity
 
 The share service SHALL derive each per-share state directory from a

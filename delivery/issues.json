@@ -377,6 +377,12 @@
       ]
     },
     {
+      "issue": "THE-341",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [],
+      "no_spec_rationale": "This issue refines the existing public-share lifecycle contract; the behavior is recorded in openspec/specs/public-share/spec.md and has no dedicated active change directory."
+    },
+    {
       "issue": "THE-375",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [

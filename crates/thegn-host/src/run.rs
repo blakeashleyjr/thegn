@@ -8077,12 +8077,30 @@ async fn event_loop<T: Terminal>(
     // the loop drains it, persists the row, and re-syncs `model.shares`.
     let mut share_supervisor = crate::share::ShareSupervisor::new();
     let (share_tx, mut share_rx) = tokio_mpsc::unbounded_channel::<crate::share::ShareEvent>();
-    // Resurrect shares that were live last session (best-effort; a disabled
-    // config or a missing `bore` just leaves the row to be cleaned on next event).
+    // Restore shares that were live last session; lifecycle writes use the
+    // critical queue, which retains jobs while a database open is unavailable.
+    // A statement or commit failure after opening is reported, but is not retried.
+    if keymap.config().share.is_enabled() && startup_db.is_none() {
+        tracing::warn!(
+            target: "thegn::share",
+            "share restore skipped: could not open the lifecycle state database"
+        );
+    }
     if keymap.config().share.is_enabled()
         && let Some(db) = startup_db.as_ref()
     {
-        for row in db.list_shares().unwrap_or_default() {
+        let saved_shares = match db.list_shares() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::share",
+                    %error,
+                    "share restore skipped: could not read persisted lifecycle state"
+                );
+                Vec::new()
+            }
+        };
+        for row in saved_shares {
             match crate::share::restore_plan(
                 &row,
                 std::process::id(),
@@ -8092,7 +8110,7 @@ async fn event_loop<T: Terminal>(
                     tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore skipped: a live share start process owns it");
                 }
                 crate::share::RestorePlan::Start => match share_supervisor.start(
-                    // best-effort: restore: a failed share restart is re-attempted on the next launch
+                    // A failed restart is re-attempted on the next launch.
                     &keymap.config().share,
                     &row.worktree,
                     row.local_port,
@@ -8107,7 +8125,7 @@ async fn event_loop<T: Terminal>(
                             let worktree = row.worktree.clone();
                             let port = row.local_port;
                             let previous_generation = row.generation;
-                            crate::db_task::persist(move |db| {
+                            crate::db_task::persist_critical(move |db| {
                                 match db.rebind_share_generation(
                                     &worktree,
                                     port,
@@ -8116,10 +8134,10 @@ async fn event_loop<T: Terminal>(
                                 ) {
                                     Ok(true) => {}
                                     Ok(false) => {
-                                        tracing::debug!(target: "thegn::db", %worktree, port, previous_generation, generation, "share resurrection generation rebind lost its compare-and-swap")
+                                        tracing::warn!(target: "thegn::db", %worktree, port, previous_generation, generation, "share resurrection generation rebind lost its compare-and-swap")
                                     }
                                     Err(error) => {
-                                        tracing::debug!(target: "thegn::db", %error, "share resurrection generation rebind failed")
+                                        tracing::warn!(target: "thegn::db", %error, "share resurrection generation rebind failed")
                                     }
                                 }
                             });
@@ -8127,32 +8145,32 @@ async fn event_loop<T: Terminal>(
                     }
                     Err(error) => {
                         tracing::debug!(target: "thegn::share", %error, worktree = %row.worktree, port = row.local_port, "share resurrection start failed");
-                        // best-effort: restore bookkeeping; git/provider is the truth
+                        // Keep the uncertain row visible for a later reconciliation.
                         let failed_row = row.clone();
-                        crate::db_task::persist(move |db| {
+                        crate::db_task::persist_critical(move |db| {
                             if let Err(error) = crate::share::mark_restored_row(
                                 db,
                                 &failed_row,
                                 thegn_core::share::ShareState::Unknown,
                             ) {
-                                tracing::debug!(target: "thegn::share", %error, "share restore could not record the unknown state")
+                                tracing::warn!(target: "thegn::share", %error, "share restore could not record the unknown state")
                             }
                         });
                     }
                 },
                 crate::share::RestorePlan::MarkFailed => {
-                    // best-effort: restore bookkeeping; git/provider is the truth
+                    // Keep the failed row visible for a later reconciliation.
                     let failed_row = row.clone();
-                    crate::db_task::persist(move |db| {
+                    crate::db_task::persist_critical(move |db| {
                         if let Err(error) = crate::share::mark_restored_row(
                             db,
                             &failed_row,
                             thegn_core::share::ShareState::Failed,
                         ) {
-                            tracing::debug!(target: "thegn::share", %error, "share restore could not record the failed state")
+                                tracing::warn!(target: "thegn::share", %error, "share restore could not record the failed state")
                         }
                     });
-                    tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore: the owner of a starting share exited; recorded as failed");
+                    tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore: the owner of a starting share exited; marking it failed");
                 }
                 crate::share::RestorePlan::Leave => {}
             }
@@ -17547,7 +17565,9 @@ async fn event_loop<T: Terminal>(
                     crate::share::ShareEvent::Up { .. } => false,
                 };
                 if let Some(op) = crate::share::accepted_share_persist(&ev, other_generation_live) {
-                    crate::db_task::persist(move |db| crate::share::apply_share_persist(db, op));
+                    crate::db_task::persist_critical(move |db| {
+                        crate::share::apply_share_persist(db, op)
+                    });
                 }
                 model.shares = current_share_views(&share_supervisor, &session);
                 dirty = true;
