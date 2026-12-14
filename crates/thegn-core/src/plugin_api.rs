@@ -1351,15 +1351,36 @@ impl PluginRuntime {
 
     /// The capability a statusbar-style `update` / `invalidate` is audited
     /// against. App and row-field surfaces have their own authorization paths
-    /// ([`Self::authorize_app_update`], [`Self::authorize_row_field_update`])
-    /// and never render from the View cache, so they map to the ungranted
-    /// `surface:unknown` and the operation is audited as denied.
+    /// and never render from the View cache, so they are rejected before
+    /// checking grants for the fallback `surface:unknown` capability.
     fn view_surface_capability(&self, surface: &SurfaceId) -> Capability {
         self.surface_caps
             .get(surface)
             .filter(|c| !matches!(c.as_str(), "surface:app" | "surface:rowfield"))
             .cloned()
             .unwrap_or_else(|| Capability::new("surface", "unknown"))
+    }
+
+    fn deny_view_operation(&mut self, plugin: PluginId, operation: &str) -> PluginApiError {
+        let capability = Capability::new("surface", "unknown");
+        self.push_audit(
+            plugin,
+            capability.clone(),
+            operation,
+            AuditDecision::Denied,
+            None,
+        );
+        PluginApiError::CapabilityDenied {
+            capability,
+            operation: operation.to_string(),
+        }
+    }
+
+    fn is_app_or_row_field_surface(&self, surface: &SurfaceId) -> bool {
+        matches!(
+            self.surface_caps.get(surface).map(Capability::as_str),
+            Some("surface:app" | "surface:rowfield")
+        )
     }
 
     pub fn update(
@@ -1375,6 +1396,9 @@ impl PluginRuntime {
                 surface_bytes,
                 MAX_PLUGIN_IDENTIFIER_BYTES,
             ));
+        }
+        if self.is_app_or_row_field_surface(&surface) {
+            return Err(self.deny_view_operation(plugin, "update"));
         }
         let cap = self.view_surface_capability(&surface);
         self.audit(plugin, cap, "update")?;
@@ -1429,6 +1453,9 @@ impl PluginRuntime {
         plugin: PluginId,
         surface: SurfaceId,
     ) -> Result<(), PluginApiError> {
+        if self.is_app_or_row_field_surface(&surface) {
+            return Err(self.deny_view_operation(plugin, "invalidate"));
+        }
         let cap = self.view_surface_capability(&surface);
         self.audit(plugin, cap, "invalidate")?;
         self.views.invalidate(&surface);
@@ -2741,12 +2768,15 @@ impl Frame {
     ///
     /// A response must carry exactly one of `result` / `error` (a present
     /// `"result": null` counts as a result; `"error": null` is rejected).
-    /// Unknown members are ignored, as everywhere else on the wire.
+    /// Unknown members are ignored by this helper; the host's wire decoder is
+    /// stricter. Duplicate known members are rejected by Serde.
     pub fn parse_line(line: &str) -> Result<Frame, serde_json::Error> {
         use serde::de::Error as _;
+        let mut deserializer = serde_json::Deserializer::from_str(line);
+        let frame = Frame::deserialize(&mut deserializer)?;
+        deserializer.end()?;
         let value: serde_json::Value = serde_json::from_str(line)?;
-        let frame = Frame::deserialize(&value)?;
-        if let Frame::Response(response) = &frame {
+        if let Frame::Response(mut response) = frame {
             let has_result = value.get("result").is_some();
             let has_error = value.get("error").is_some();
             if has_result == has_error {
@@ -2754,11 +2784,15 @@ impl Frame {
                     "response must carry exactly one of `result` or `error`",
                 ));
             }
+            if has_result && response.result.is_none() {
+                response.result = Some(serde_json::Value::Null);
+            }
             if has_error && response.error.is_none() {
                 return Err(serde_json::Error::custom(
                     "response `error` must not be null",
                 ));
             }
+            return Ok(Frame::Response(response));
         }
         Ok(frame)
     }
@@ -3008,11 +3042,17 @@ mod wire_tests {
             r#"{"id":1,"result":1,"error":{"code":"unsupported","message":"x"}}"#,
             r#"{"id":1,"result":null,"error":{"code":"unsupported","message":"x"}}"#,
             r#"{"id":1,"error":null}"#,
+            r#"{"id":1,"id":2,"result":true}"#,
+            r#"{"id":2,"result":1,"result":true}"#,
         ] {
             assert!(Frame::parse_line(line).is_err(), "{line} must be rejected");
         }
         let null_result = Frame::parse_line(r#"{"id":2,"result":null}"#).unwrap();
-        assert!(matches!(null_result, Frame::Response(ref r) if r.id == 2 && r.error.is_none()));
+        assert!(matches!(
+            null_result,
+            Frame::Response(ref r)
+                if r.id == 2 && r.result == Some(serde_json::Value::Null) && r.error.is_none()
+        ));
     }
 
     #[test]
@@ -3047,6 +3087,10 @@ mod wire_tests {
         );
         let back = Frame::parse_line(&j).unwrap();
         assert_eq!(back, Frame::Response(err));
+        let null_ok = RpcResponse::ok(2, serde_json::Value::Null);
+        let j = serde_json::to_string(&null_ok).unwrap();
+        assert_eq!(j, r#"{"id":2,"result":null}"#);
+        assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Response(null_ok));
         let msg = RpcMessage::request(3, HostVerb::HostCall, serde_json::json!({"cap": "me"}));
         let j = serde_json::to_string(&msg).unwrap();
         assert!(j.contains(r#""method":"host.call""#));
@@ -4506,13 +4550,22 @@ timeout_secs = 5
             let is_row_field = point == ExtensionPoint::WorktreeField;
             let mut spec = support_spec(
                 point,
-                vec![Capability::new("surface", kind)],
+                vec![
+                    Capability::new("surface", kind),
+                    Capability::new("surface", "unknown"),
+                ],
                 PluginMode::Resident,
             );
             if is_row_field {
                 spec.manifest.contributions[0].caps = serde_json::json!({"field": "ci"});
             }
-            let negotiated = current_host_contract().negotiate_spec(&spec).unwrap();
+            let negotiated = current_host_contract()
+                .with_grants([Capability::new("surface", "unknown")])
+                .negotiate_spec(&spec)
+                .unwrap();
+            assert!(negotiated
+                .granted
+                .contains(&Capability::new("surface", "unknown")));
             let surface = spec.manifest.contributions[0].surface.clone().unwrap();
             let mut runtime = PluginRuntime::new(negotiated);
 
@@ -4527,6 +4580,7 @@ timeout_secs = 5
             let audit = runtime.audit_log().last().unwrap();
             assert_eq!(audit.operation, "update");
             assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(audit.capability, Capability::new("surface", "unknown"));
             assert!(runtime.view(&surface).is_none());
             assert_eq!(runtime.view_bytes, 0);
 
@@ -4537,6 +4591,9 @@ timeout_secs = 5
             let audit = runtime.audit_log().last().unwrap();
             assert_eq!(audit.operation, "invalidate");
             assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(audit.capability, Capability::new("surface", "unknown"));
+            assert!(runtime.view(&surface).is_none());
+            assert_eq!(runtime.view_bytes, 0);
         }
     }
 
