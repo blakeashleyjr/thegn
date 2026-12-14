@@ -703,7 +703,15 @@ fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscov
     let dot_git = dir.join(".git");
     let dot_git_meta = match std::fs::metadata(&dot_git) {
         Ok(metadata) => Some(metadata),
-        Err(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::debug!(
+                path = %dot_git.display(),
+                error = %error,
+                "could not inspect git metadata"
+            );
+            None
+        }
     };
     let dot_git_content = dot_git_meta
         .as_ref()

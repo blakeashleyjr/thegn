@@ -261,11 +261,7 @@ pub fn pick_lead_session(sessions: &[SessionRow], notes_dir: &std::path::Path) -
     if notes_dir.as_os_str().is_empty() {
         return None;
     }
-    // Session cwd is transmitted as a string by the daemon. Its path encoding
-    // is lossy on Unix, so use the same display form for the canonical notes
-    // path while retaining path-based comparison semantics.
-    let want = notes_dir.to_string_lossy();
-    let want = std::path::Path::new(want.as_ref());
+    let want = notes_dir;
     sessions
         .iter()
         .filter(|(_, cwd, worktree, live, _)| {
@@ -438,7 +434,7 @@ mod tests {
 
     #[test]
     fn pick_lead_session_takes_the_newest_live_notes_session() {
-        let notes = std::path::Path::new("/home/u/.local/state/thegn/lead");
+        let notes = "/home/u/.local/state/thegn/lead";
         let rows = vec![
             row("old", Some(notes), None, true, 10),
             row(
@@ -454,10 +450,13 @@ mod tests {
             row("other", Some("/home/u/code"), None, true, 50),
             row("nocwd", None, None, true, 60),
         ];
-        assert_eq!(pick_lead_session(&rows, notes).as_deref(), Some("tabwt"));
+        assert_eq!(
+            pick_lead_session(&rows, std::path::Path::new(notes)).as_deref(),
+            Some("tabwt")
+        );
         assert_eq!(pick_lead_session(&rows, std::path::Path::new("/nowhere")), None);
         assert_eq!(pick_lead_session(&rows, std::path::Path::new("")), None);
-        assert_eq!(pick_lead_session(&[], notes), None);
+        assert_eq!(pick_lead_session(&[], std::path::Path::new(notes)), None);
         let prefix = vec![row(
             "p",
             Some("/home/u/.local/state/thegn/lead-x"),
@@ -465,19 +464,6 @@ mod tests {
             true,
             1,
         )];
-        assert_eq!(pick_lead_session(&prefix, notes), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pick_lead_session_matches_a_non_utf8_notes_path() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let notes = std::path::PathBuf::from(std::ffi::OsString::from_vec(
-            b"/home/u/.local/state/thegn/lead-\xff".to_vec(),
-        ));
-        let cwd = notes.to_string_lossy().into_owned();
-        let rows = vec![row("tab", Some(&cwd), None, true, 1)];
-        assert_eq!(pick_lead_session(&rows, &notes).as_deref(), Some("tab"));
+        assert_eq!(pick_lead_session(&prefix, std::path::Path::new(notes)), None);
     }
 }

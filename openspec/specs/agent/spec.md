@@ -130,15 +130,9 @@ float.
 ### Requirement: Lead wakes select matching tabs without creating control state
 
 A Lead wake SHALL paste into the newest live tab whose cwd and optional
-worktree match the canonical notes path, including paths that are not UTF-8.
+worktree match the canonical notes path.
 Checking for a tab SHALL derive the process marker from the state-home path
 without creating the Lead control directory.
-
-#### Scenario: A non-UTF-8 notes path matches its open Lead tab
-
-- **WHEN** an open Lead tab reports the canonical notes path through the
-  daemon's path string representation
-- **THEN** the wake selects that tab instead of starting a headless turn
 
 #### Scenario: A wake checks for tabs before control state exists
 

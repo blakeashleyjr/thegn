@@ -151,13 +151,10 @@ async fn deliver(
     // build the process marker off the async executor; the marker needs no
     // control directory to exist.
     let (notes, marker) = tokio::task::spawn_blocking(move || {
-        (
-            std::fs::canonicalize(notes).ok(),
-            marker_prefix(&thegn_core::util::xdg_state_home()),
-        )
+        tab_lookup_paths(notes, thegn_core::util::xdg_state_home())
     })
-        .await
-        .context("resolving the Lead wake paths")?;
+    .await
+    .context("resolving the Lead wake paths")?;
 
     let client = crate::automation_executor::client().await?;
     if let Some(notes) = notes.as_deref() {
@@ -233,6 +230,13 @@ fn marker_prefix(state_home: &std::path::Path) -> String {
         .into_owned()
 }
 
+fn tab_lookup_paths(
+    notes: std::path::PathBuf,
+    state_home: std::path::PathBuf,
+) -> (Option<std::path::PathBuf>, String) {
+    (std::fs::canonicalize(notes).ok(), marker_prefix(&state_home))
+}
+
 /// The Lead's notes dir and the wake envelope, or the fail-closed refusal
 /// (no `[lead]`, no prompt). The prompt was already rendered by evaluate
 /// against `LEAD_WAKE_TEMPLATE_VARS`.
@@ -300,11 +304,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marker_prefix_does_not_create_the_control_directory() {
+    fn tab_lookup_paths_with_missing_state_home_do_not_create_state() {
         let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
         let state_home = temp.path().join("missing-state-home");
-        let prefix = marker_prefix(&state_home);
-        assert!(prefix.ends_with("thegn/lead-control/mcp-lead_"));
+        let (canonical_notes, marker) = tab_lookup_paths(notes.clone(), state_home.clone());
+        let expected_notes = notes.canonicalize().unwrap();
+        assert_eq!(canonical_notes.as_deref(), Some(expected_notes.as_path()));
+        assert_eq!(
+            marker,
+            state_home
+                .join(crate::lead::mcp::CONTROL_DIR_REL)
+                .join("mcp-lead_")
+                .to_string_lossy()
+                .into_owned()
+        );
         assert!(!state_home.exists());
     }
 

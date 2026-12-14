@@ -734,6 +734,18 @@ fn agent_options(cfg: &thegn_core::config::Config) -> Vec<AgentOption> {
     out
 }
 
+fn write_setup_config(path: &std::path::Path, plan: &Plan, f: &Facts) -> anyhow::Result<()> {
+    use thegn_core::config_write::{set_key, set_key_string};
+
+    set_key_string(path, "lead.agent", &plan.agent)?;
+    // The marker the stable-channel clamp honours (preview).
+    set_key(path, "lead.preview", "true")?;
+    if f.file_host_network {
+        set_key(path, "lead.network", "isolated")?;
+    }
+    set_key(path, "daemon.enabled", "true")
+}
+
 impl Host for RealHost<'_> {
     fn facts(&self) -> Facts {
         let text = std::fs::read_to_string(thegn_core::config::Config::path()).unwrap_or_default();
@@ -777,18 +789,8 @@ impl Host for RealHost<'_> {
     }
 
     fn write_config(&mut self, plan: &Plan, f: &Facts) -> Result<(), String> {
-        use thegn_core::config_write::{set_key, set_key_string};
         let path = thegn_core::config::Config::path();
-        let run = || -> anyhow::Result<()> {
-            set_key_string(&path, "lead.agent", &plan.agent)?;
-            // The marker the stable-channel clamp honours (preview).
-            set_key(&path, "lead.preview", "true")?;
-            if f.file_host_network {
-                set_key(&path, "lead.network", "isolated")?;
-            }
-            set_key(&path, "daemon.enabled", "true")
-        };
-        run().map_err(|e| format!("{e:#}"))
+        write_setup_config(&path, plan, f).map_err(|e| format!("{e:#}"))
     }
 
     fn reset_config(&mut self) -> Result<(), String> {
@@ -902,6 +904,22 @@ mod tests {
         };
         assert_eq!(Plan::decode(&p.encode()), Some(p));
         assert_eq!(Plan::decode("nopipes"), None);
+    }
+
+    #[test]
+    fn setup_writer_round_trips_boolean_integer_and_float_agent_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        for name in ["true", "2", "1.5"] {
+            let plan = Plan {
+                agent: name.into(),
+                restarted: false,
+            };
+            write_setup_config(&path, &plan, &Facts::default()).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let parsed: thegn_core::config::Config = toml::from_str(&text).unwrap();
+            assert_eq!(parsed.lead.as_ref().and_then(|lead| lead.agent.as_deref()), Some(name));
+        }
     }
 
     #[test]

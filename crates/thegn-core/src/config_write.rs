@@ -480,23 +480,7 @@ pub fn set_key(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
 /// Set one dotted key to a string, even when its contents look like a TOML
 /// boolean, integer, or float.
 pub fn set_key_string(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
-    let dotted = crate::config_compat::canonical_key(dotted);
-    let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
-    anyhow::ensure!(!parts.is_empty(), "empty key");
-    if dotted == "worktrees_dir" {
-        crate::config_validate::validate_path_setting(&dotted, val).map_err(anyhow::Error::msg)?;
-    }
-    if parts.len() == 4 && parts[0] == "host" && parts[2..] == ["ssh", "host"] {
-        let key = format!("host.{}.ssh.host", parts[1]);
-        crate::config_validate::validate_ssh_host_setting(&key, val).map_err(anyhow::Error::msg)?;
-    }
-    let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
-    for seg in &parts[..parts.len() - 1] {
-        tbl = subtable(tbl, seg);
-    }
-    tbl.insert(parts[parts.len() - 1], value(val));
-    write_document_fenced_checked(config_path, &doc, expected.as_deref(), |_, _| Ok(()))
+    set_key_item_checked(config_path, dotted, val, value(val), |_, _| Ok(()))
 }
 
 /// Remove one dotted key or whole table (`lead`, `daemon.enabled`). Ok and
@@ -553,10 +537,19 @@ pub fn set_key_checked(
     val: &str,
     check: impl FnOnce(&str, &str) -> Result<()>,
 ) -> Result<()> {
+    set_key_item_checked(config_path, dotted, val, typed_value(val), check)
+}
+
+fn set_key_item_checked(
+    config_path: &Path,
+    dotted: &str,
+    val: &str,
+    new_value: Item,
+    check: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<()> {
     let dotted = crate::config_compat::canonical_key(dotted);
     let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty key");
-    let new_value = typed_value(val);
     if dotted == "worktrees_dir" {
         crate::config_validate::validate_path_setting(&dotted, val).map_err(anyhow::Error::msg)?;
     }
