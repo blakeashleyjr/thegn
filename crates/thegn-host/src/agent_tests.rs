@@ -1734,6 +1734,7 @@ fn compose_spec_propagates_volume_refusal_without_host_fallback() {
         is_remote: false,
         cwd_override: None,
         location: None,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
@@ -2274,6 +2275,7 @@ fn compose_spec_host_fallback_is_login_shell() {
         is_remote: false,
         cwd_override: None,
         location: None,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
@@ -2356,6 +2358,7 @@ fn invalidated_devcontainer_exec_refuses_before_invoking_a_host_shell() {
             is_remote: false,
             cwd_override: None,
             location: None,
+            provider_workdir: String::new(),
             degraded_from_provider: false,
             route_ssh_target: None,
             admission: crate::sandbox_admission::Admission::for_test(
@@ -2528,6 +2531,7 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
         is_remote: false,
         cwd_override: None,
         location: None,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
@@ -4420,6 +4424,7 @@ fn outcome_for(
         is_remote,
         cwd_override: None,
         location,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
