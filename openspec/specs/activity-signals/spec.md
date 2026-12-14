@@ -6,6 +6,23 @@ The sidebar's per-worktree activity dots and the signal model behind them: what 
 
 ## Requirements
 
+### Requirement: Pane program detection recognizes shell invocation forms
+
+Pane program detection SHALL recognize login shells whose argv[0] begins with
+`-` as interactive shells. When a shell is invoked with a short option cluster
+containing `c`, the detected pane program SHALL come from the first word of
+the shell command argument, as it does for `-c`.
+
+#### Scenario: Login shell is treated as a shell prompt
+
+- **WHEN** a pane's foreground process has argv[0] `-bash` or `-zsh`
+- **THEN** foreground detection treats it as an interactive shell
+
+#### Scenario: Combined shell flags expose the command program
+
+- **WHEN** a pane starts `sh -ec "exec yazi"` or `bash -xc "exec yazi"`
+- **THEN** its detected program is `yazi`
+
 ### Requirement: A needs-attention dot requires a real agent
 
 A worktree's activity state SHALL only reach a needs-attention state
