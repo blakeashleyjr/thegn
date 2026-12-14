@@ -644,6 +644,8 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   The sweep keeps a labelled container for a known worktree, removes one only
   when its worktree is gone, and keeps one whose labels it cannot interpret.
   Containers without those labels are judged as before.
+  Path-only worktree close also tears down local Compose projects started under
+  named sandbox profiles by using the project names recorded at launch.
   At startup, the sweep runs only when the effective configuration can produce
   a sandbox container (enabled globally or by the active profile, an env
   overlay, or a repo overlay for a known worktree); `thegn sandbox gc` runs it

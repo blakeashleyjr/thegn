@@ -4201,6 +4201,10 @@ pub fn teardown_by_path(worktree: &str) {
             run_teardown_argvs(&placement, b, teardown_argvs(b, None, &name, &projects));
         }
     }
+    crate::sandbox_compose::forget_registered_projects_in(
+        &state_home,
+        std::path::Path::new(worktree),
+    );
     let record = state_home.join("thegn/compose-projects").join(format!(
         "{}.adopted",
         crate::sandbox_compose::hashed_project_name(&name, std::path::Path::new(worktree))

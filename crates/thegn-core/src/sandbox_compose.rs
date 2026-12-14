@@ -202,7 +202,80 @@ fn probe_project(state_home: &Path, spec: &SandboxSpec, target: &ComposeTarget) 
 
 pub(crate) fn teardown_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
     let name = crate::sandbox::container_name(&worktree.to_string_lossy());
-    teardown_projects_for(state_home, &name, &[worktree])
+    let mut projects = teardown_projects_for(state_home, &name, &[worktree]);
+    for project in registered_projects_in(state_home, worktree) {
+        if !projects.contains(&project) {
+            projects.push(project);
+        }
+    }
+    projects
+}
+
+fn project_record_prefix(worktree: &Path) -> String {
+    format!(
+        "profile-projects-{}-",
+        crate::util::short_hash(&worktree.to_string_lossy(), 16)
+    )
+}
+
+fn register_project(state_home: &Path, project: &str, worktree: &Path) -> anyhow::Result<()> {
+    let directory = crate::fsperm::ensure_private_dir_beneath(
+        state_home,
+        Path::new("thegn/compose-projects"),
+    )?;
+    directory.write_owner_only_atomic(
+        &format!("{}{project}.record", project_record_prefix(worktree)),
+        worktree.to_string_lossy().as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn registered_project_records(state_home: &Path, worktree: &Path) -> Vec<(String, PathBuf)> {
+    let directory = state_home.join("thegn/compose-projects");
+    let prefix = project_record_prefix(worktree);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            if !metadata.file_type().is_file() {
+                return None;
+            }
+            let file_name = entry.file_name();
+            let file_name = file_name.to_str()?;
+            let project = file_name.strip_prefix(&prefix)?.strip_suffix(".record")?;
+            if !project.starts_with(crate::sandbox::CONTAINER_PREFIX)
+                || !project
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                || std::fs::read_to_string(&path).ok()?.trim()
+                    != worktree.to_string_lossy().as_ref()
+            {
+                return None;
+            }
+            Some((project.to_owned(), path))
+        })
+        .collect()
+}
+
+fn registered_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
+    registered_project_records(state_home, worktree)
+        .into_iter()
+        .map(|(project, _)| project)
+        .collect()
+}
+
+pub(crate) fn forget_registered_projects_in(state_home: &Path, worktree: &Path) {
+    for (_, path) in registered_project_records(state_home, worktree) {
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(target: "thegn::sandbox", %error, "unable to remove Compose project record");
+        }
+    }
 }
 
 /// Return hashed projects for each worktree, plus an adopted legacy project once.
@@ -1572,7 +1645,10 @@ fn up_attested(
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
         ProcOutcome::Timeout | ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => None,
     };
-    if !blocked_env.is_empty() && !matches!(status, Some((true, _))) {
+    let blocked_env_needs_attestation = blocked_env
+        .iter()
+        .any(|key| !crate::util::GIT_ENV_VARS.contains(&key.as_str()));
+    if blocked_env_needs_attestation && !matches!(status, Some((true, _))) {
         return Err(anyhow::anyhow!(
             "Compose environment policy could not be verified; refusing to launch while blocked environment keys are configured"
         ));
@@ -1651,6 +1727,9 @@ pub(crate) fn up_and_verify(
     let target = ComposeTarget::for_spec(spec)?;
     let state_home = crate::util::xdg_state_home();
     let project = probe_project(&state_home, spec, &target);
+    if matches!(&spec.placement, Placement::Local) {
+        register_project(&state_home, &project, &spec.worktree)?;
+    }
     let labelled = if matches!(&spec.placement, Placement::Local) {
         let policy = crate::sandbox::expected_policy(spec);
         let existing_path = state_home
@@ -2851,12 +2930,15 @@ mod tests {
             !marker.exists(),
             "up must not run after environment refusal"
         );
-        let uninspectable = up_attested(
+        let uninspectable_default = up_attested(
             &shell("exit 1"),
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
-            &["GIT_DIR".into()],
+            &crate::util::GIT_ENV_VARS
+                .iter()
+                .map(|key| key.to_string())
+                .collect::<Vec<_>>(),
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2864,11 +2946,29 @@ mod tests {
             ),
             |_| Err(anyhow::anyhow!("pin must not run after inspection failure")),
         )
-        .expect_err("blocked env policy must refuse if effective config is unavailable");
-        assert!(uninspectable.to_string().contains("could not be verified"));
+        .expect("default GIT env blocking must permit warned launch on inspection failure");
+        assert!(uninspectable_default.compose_unverified.is_some());
+        assert!(marker.exists(), "launch continues for default GIT env blocking");
+        std::fs::remove_file(&marker).unwrap();
+
+        let uninspectable_explicit = up_attested(
+            &shell("exit 1"),
+            &shell(&up_script),
+            &shell("printf 'container-id\\n'"),
+            &guard,
+            &["GIT_DIR".into(), "EXPLICIT_SECRET".into()],
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ),
+            |_| Err(anyhow::anyhow!("pin must not run after inspection failure")),
+        )
+        .expect_err("explicitly blocked env policy must refuse if config is unavailable");
+        assert!(uninspectable_explicit.to_string().contains("could not be verified"));
         assert!(
             !marker.exists(),
-            "up must not run without environment attestation"
+            "up must not run without explicit environment attestation"
         );
     }
 
@@ -3338,5 +3438,35 @@ mod tests {
             teardown_projects_for(state_home.path(), name, &[first, second]),
             vec![first_hashed, second_hashed, name.to_string()]
         );
+    }
+
+    #[test]
+    fn teardown_projects_in_includes_registered_named_profile_projects() {
+        let state_home = tempfile::tempdir().unwrap();
+        let worktree = Path::new("/w/my.repo");
+        let default_name = crate::sandbox::container_name(&worktree.to_string_lossy());
+        let profile_name = crate::sandbox::container_name_with_profile(
+            &worktree.to_string_lossy(),
+            Some("work"),
+        );
+        let project = hashed_project_name(&profile_name, worktree);
+        let directory = crate::fsperm::ensure_private_dir_beneath(
+            state_home.path(),
+            Path::new("thegn/compose-projects"),
+        )
+        .unwrap();
+        directory
+            .write_owner_only_atomic(
+                &format!(
+                    "profile-projects-{}-{project}.record",
+                    crate::util::short_hash(&worktree.to_string_lossy(), 16)
+                ),
+                worktree.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+
+        let projects = teardown_projects_in(state_home.path(), worktree);
+        assert!(projects.contains(&project));
+        assert!(projects.contains(&hashed_project_name(&default_name, worktree)));
     }
 }

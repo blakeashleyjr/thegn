@@ -542,6 +542,7 @@ path-only sandbox cleanup.
 - **WHEN** a background close cannot read the worktree's environment selection
 - **THEN** the warning is delivered through the shared close warning path
 - **AND** cleanup proceeds by worktree path only
+- **AND** local Compose projects started under named profiles are torn down by their recorded project names
 
 ### Requirement: SealedTunnel profile has no direct host egress
 
