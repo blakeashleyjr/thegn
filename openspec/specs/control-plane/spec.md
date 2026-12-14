@@ -1435,11 +1435,23 @@ binary wire protocol. An attach stream SHALL send a successfully encoded and
 sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
 daemon SHALL close the stream and release its attachment and layout admission.
 
+When a subscriber's bounded frame queue fills and later drains below the
+recovery threshold, the daemon SHALL send it a fresh screen snapshot without
+waiting for another output chunk.
+
 #### Scenario: Session reattach
 
 - **WHEN** a client attaches to a live daemon-owned session
 - **THEN** it receives the current emulator snapshot and then pane deltas on the
   attach path, independent of generic observer filters
+
+#### Scenario: A lagged subscriber recovers after output stops
+
+- **WHEN** a subscriber's bounded frame queue fills and it later drains below
+  the recovery threshold
+- **AND** the session produces no further output
+- **THEN** the daemon sends that subscriber a fresh screen snapshot without
+  waiting for another output chunk
 
 #### Scenario: Sustained sequence gaps end the pane
 
