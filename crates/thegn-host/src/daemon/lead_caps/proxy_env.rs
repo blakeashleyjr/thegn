@@ -178,6 +178,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_code_derived_lead_token_cannot_read_lead_profile_env() {
+        let db = Db::open_memory().unwrap();
+        let code = thegn_svc::control::auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&code.row).unwrap();
+
+        // Model a pre-upgrade approved token row: the label was not rewritten,
+        // but its parent records that it came from pairing-code redemption.
+        let legacy = thegn_svc::control::auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "lead",
+            Some(&code.row.pairing_id),
+            None,
+            2_000,
+        );
+        db.put_pairing(&legacy.row).unwrap();
+
+        assert!(thegn_svc::control::auth::verify(&db, &legacy.token, 3_000).is_none());
+        assert!(refused(authorize(
+            &cfg_with_lead(),
+            &caller(None, false),
+            "lead"
+        )));
+
+        // Host-minted Lead credentials have no parent and remain authorized.
+        let direct = thegn_svc::control::auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "lead",
+            None,
+            None,
+            2_000,
+        );
+        db.put_pairing(&direct.row).unwrap();
+        let ctx = thegn_svc::control::auth::verify(&db, &direct.token, 3_000)
+            .expect("directly minted Lead token verifies");
+        assert!(ctx.lead_confined);
+        let direct_caller = caller(Some(&ctx.label), false);
+        assert_eq!(
+            authorize(&cfg_with_lead(), &direct_caller, "lead").unwrap(),
+            "lead"
+        );
+    }
+
+    #[test]
     fn profile_env_rejects_invalid_profile_names() {
         assert!(validate_profile_name("lead").is_ok());
         for bad in ["", "lead\nforged line", &"x".repeat(129)] {

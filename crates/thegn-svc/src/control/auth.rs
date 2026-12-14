@@ -167,12 +167,23 @@ pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<Auth
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
         return None;
     }
+    // Tokens redeemed from pairing codes carry their code row in `parent_id`.
+    // Older rows may still have a reserved label from before redemption
+    // sanitized caller-provided labels, so reject them at the bearer boundary.
+    if row.parent_id.is_some() && is_reserved_identity_label(&row.label) {
+        return None;
+    }
     Some(AuthCtx {
         lead_confined: thegn_core::lead_confine::is_lead_label(&row.label),
         pairing_id: row.pairing_id,
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
     })
+}
+
+fn is_reserved_identity_label(label: &str) -> bool {
+    thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
 }
 
 /// The Lead token's sliding refresh (b155): when a Lead-confined token is
@@ -270,9 +281,7 @@ pub fn redeem(
     };
     // These labels carry host-minted identities elsewhere. A pairing-code
     // holder may choose a display label, but must not mint either identity.
-    let label = if thegn_core::lead_confine::is_lead_label(label)
-        || label.starts_with(ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
-    {
+    let label = if is_reserved_identity_label(label) {
         "paired device"
     } else {
         label
