@@ -49,9 +49,13 @@ pub struct CrawlOutcome {
     pub indexed: usize,
     /// The listing exceeded the cap: the index is honestly partial.
     pub partial: bool,
-    /// `git ls-files` ran (even if it listed nothing): the pass is complete, as
-    /// opposed to a git that could not be run, which must be retried.
+    /// `git ls-files` ran (even if it exited nonzero).
     pub listed: bool,
+    /// `git ls-files` exited zero, so the listing (possibly empty) is the
+    /// worktree's real file set. Only such a pass is a completed crawl; a git
+    /// that failed (dubious ownership, corrupt index) indexed nothing and must
+    /// be retried.
+    pub succeeded: bool,
 }
 
 /// The git-listed, tree-sitter-served files under `root`, as paths relative to
@@ -77,14 +81,29 @@ fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
         });
     }
     Some(GitTsFiles {
-        files: String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .filter(|rel| Lang::from_path(rel).is_some())
-            .map(PathBuf::from)
+        files: out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|raw| !raw.is_empty())
+            .map(path_from_git_bytes)
+            .filter(|rel| Lang::from_path(&rel.to_string_lossy()).is_some())
             .collect(),
         succeeded: true,
     })
+}
+
+/// A path from `git ls-files -z` output. On Unix the raw bytes are the real
+/// file name, so a non-UTF-8 tracked path still opens; it is made lossy only
+/// for display and DB keys.
+#[cfg(unix)]
+fn path_from_git_bytes(raw: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+}
+
+#[cfg(not(unix))]
+fn path_from_git_bytes(raw: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(raw).into_owned())
 }
 
 /// Crawl `root`'s git-listed tree-sitter files into the entity index, capped at
@@ -111,6 +130,7 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         indexed: 0,
         partial,
         listed,
+        succeeded,
     };
 
     for rel in files.into_iter().take(cap) {
@@ -312,6 +332,57 @@ thread_local! {
 /// live watcher the 20 s debounce is the only gate, as before.
 static CRAWLED: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 
+/// Whether a pass may be recorded as the root's completed crawl: only one whose
+/// git listing succeeded (an empty listing included).
+fn completed_crawl(outcome: &CrawlOutcome) -> bool {
+    outcome.succeeded
+}
+
+/// Roots with a crawl task running. Inserted on the loop, cleared by the
+/// blocking task, so it is shared rather than thread-local.
+static IN_FLIGHT: std::sync::Mutex<Option<HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+
+fn crawl_in_flight(root: &Path) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|set| set.contains(root))
+}
+
+/// Holds `root` in [`IN_FLIGHT`] for the life of one crawl task; dropping it
+/// (task end or panic) releases the root.
+struct InFlightCrawl {
+    root: PathBuf,
+}
+
+impl InFlightCrawl {
+    /// `None` when a crawl of `root` is already in flight.
+    fn begin(root: &Path) -> Option<Self> {
+        let mut guard = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get_or_insert_with(HashSet::new)
+            .insert(root.to_path_buf())
+            .then(|| Self {
+                root: root.to_path_buf(),
+            })
+    }
+}
+
+impl Drop for InFlightCrawl {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            set.remove(&self.root);
+        }
+    }
+}
+
 /// Whether the active root is due for a crawl: never crawled this session, or
 /// its debounce elapsed (and, under a live watcher, something changed since the
 /// last completed crawl). Records the decision (marks it crawled now) so the same
@@ -366,19 +437,30 @@ pub(crate) fn maybe_spawn_crawl(
     let Some(cwd) = cwd else {
         return;
     };
+    // A crawl of this root is still running (a huge worktree can outlast the
+    // debounce): starting another would write and prune the same rows twice.
+    if crawl_in_flight(&cwd) {
+        return;
+    }
     let Some(print) = due(&cwd) else {
+        return;
+    };
+    let Some(in_flight) = InFlightCrawl::begin(&cwd) else {
         return;
     };
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
+        // Cleared when the task ends, however it ends.
+        let _in_flight = in_flight;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         let Ok(db) = Db::open() else {
             return;
         };
         let outcome = crawl_worktree(&cwd, cap, &db);
-        // A listing that could not be read yields an empty pass, which is not a
-        // completed crawl: leave it unrecorded so the next due tick retries.
-        if outcome.listed {
+        // A listing that could not be read, or a git that exited nonzero,
+        // yields an empty pass, which is not a completed crawl: leave it
+        // unrecorded so the next due tick (the debounce throttles it) retries.
+        if completed_crawl(&outcome) {
             CRAWLED.mark(&cwd, print);
         }
         if outcome.changed {
@@ -452,6 +534,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let first = crawl_worktree(&root, 100, &db);
         assert!(first.listed);
+        assert!(completed_crawl(&first));
         assert_eq!(first.indexed, 2);
         let initial = db.entities_under(&root.to_string_lossy()).unwrap();
         assert!(initial.iter().any(|entity| entity.file.ends_with("/a.rs")));
@@ -559,6 +642,71 @@ mod tests {
             !second.changed,
             "an unchanged zero-entity file must not wake the UI on every crawl"
         );
+    }
+
+    /// THE-3520: a git that runs but exits nonzero (here: not a repository)
+    /// must not count as a completed crawl, or a live watcher would skip the
+    /// root as unchanged though nothing was indexed.
+    #[test]
+    fn failed_listing_is_not_a_completed_crawl() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("lib.rs"), "pub fn orphan() {}\n").unwrap();
+
+        let db = Db::open_memory().unwrap();
+        let outcome = crawl_worktree(&root, 100, &db);
+        assert!(outcome.listed, "git itself ran");
+        assert!(
+            !completed_crawl(&outcome),
+            "a nonzero ls-files is not a completed crawl"
+        );
+        assert_eq!(outcome.indexed, 0);
+    }
+
+    /// THE-3520: a tracked non-UTF-8 path is read through its raw bytes rather
+    /// than a lossy U+FFFD name that does not exist on disk.
+    #[cfg(unix)]
+    #[test]
+    fn crawl_indexes_non_utf8_tracked_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"\xff.rs");
+        fs::write(root.join(name), "pub fn latin1_named() {}\n").unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let added = thegn_core::util::git_cmd(&root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("add")
+            .arg(name)
+            .status()
+            .unwrap();
+        assert!(added.success());
+
+        let db = Db::open_memory().unwrap();
+        let outcome = crawl_worktree(&root, 100, &db);
+        assert!(outcome.succeeded);
+        assert_eq!(outcome.ts_files, 1);
+        assert_eq!(outcome.indexed, 1, "the non-UTF-8 file was read");
+        let rows = db.entities_under(&root.to_string_lossy()).unwrap();
+        assert!(rows.iter().any(|row| row.name == "latin1_named"));
+    }
+
+    /// THE-3520: a crawl longer than the debounce must not let a second crawl
+    /// of the same root start until the first one's task ends.
+    #[test]
+    fn in_flight_crawl_blocks_a_second_crawl_of_the_same_root() {
+        let root = PathBuf::from("/build-host-1/in-flight-root");
+        let other = PathBuf::from("/build-host-1/other-root");
+        let first = InFlightCrawl::begin(&root).expect("first crawl starts");
+        assert!(crawl_in_flight(&root));
+        assert!(InFlightCrawl::begin(&root).is_none());
+        let unrelated = InFlightCrawl::begin(&other).expect("other roots are independent");
+        drop(first);
+        assert!(!crawl_in_flight(&root));
+        assert!(InFlightCrawl::begin(&root).is_some());
+        drop(unrelated);
     }
 
     #[test]

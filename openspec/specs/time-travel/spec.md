@@ -79,6 +79,28 @@ The replay overlay SHALL paint from a scratch emulator (never the live pane), an
 - **WHEN** replay is paused or closed
 - **THEN** the playback clock is parked and the loop receives no replay wakeups
 
+### Requirement: Backward seeks rebuild off the event loop
+
+Once replay is open, a backward seek or reverse-playback tick that crosses a
+recorded event SHALL rebuild the scratch emulator on an overlay-owned worker,
+never on the event loop. The overlay MUST keep at most one rebuild in flight,
+keep painting the previous frame until it lands, and reconcile the result
+with the latest cursor. A seek that crosses no recorded event MUST NOT
+re-feed any bytes.
+
+#### Scenario: Reverse playback over a full ring keeps the loop responsive
+
+- **WHEN** the user plays a full recording ring in reverse
+- **THEN** each re-feed runs on the replay worker, ticks that arrive during a
+  rebuild only move the cursor, and the shown frame converges on the cursor
+  when the rebuilds catch up
+
+#### Scenario: A seek inside the shown frame feeds nothing
+
+- **WHEN** a backward seek lands on a time with the same applied events as
+  the shown frame
+- **THEN** the cursor moves and no rebuild starts
+
 ### Requirement: Search across time finds any on-screen string
 
 Time-search SHALL reconstruct frames over the recording and test grid text read cell-by-cell (styling-agnostic, not `row_text`, which returns nothing for a styled row) so it can find strings that only ever appeared inside full-screen apps. It is bounded by the recording budget and triggered by an explicit user action (the `/` prompt).

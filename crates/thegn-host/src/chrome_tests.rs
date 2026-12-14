@@ -7015,10 +7015,8 @@ fn forge_repo_from_url_preserves_repository_segments_before_pr_suffix() {
         Some("owner/repo")
     );
     assert_eq!(
-        forge_repo_from_url(
-            "https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7"
-        )
-        .as_deref(),
+        forge_repo_from_url("https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7")
+            .as_deref(),
         Some("group/sub/pull/42/repo")
     );
     assert_eq!(

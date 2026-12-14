@@ -235,9 +235,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         // The prefix invalidates hashes written before outgoing edges were
         // reconciled. Those entries must pass through reconciliation once.
         let completed_hash = format!("semantic-graph-v2:{hash}");
-        if db.file_source_hash(&abs_s).ok().flatten().as_deref()
-            == Some(completed_hash.as_str())
-        {
+        if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(completed_hash.as_str()) {
             continue;
         }
 

@@ -25,7 +25,7 @@ use thegn_core::config::ReplayConfig;
 use crate::chrome::S;
 use crate::compositor::{Rect, compose_pane};
 use crate::emulator::AlacrittyEmulator;
-use crate::replay::{Recording, SearchResult, SearchSnapshot, parse_duration};
+use crate::replay::{RebuildSnapshot, Recording, SearchResult, SearchSnapshot, parse_duration};
 use crate::seg::{self, Line, Tok, seg};
 
 /// Seek granularity for the `←`/`→` keys.
@@ -97,6 +97,14 @@ pub struct ReplayOverlay {
     search_generation: u64,
     search_recording_version: Option<(u64, u64)>,
     search_config_version: Option<ReplayConfigVersion>,
+    /// Off-loop rebuilder for backward seeks (a full re-feed of the retained
+    /// ring). `None` until the overlay enters the loop; seeks then rebuild
+    /// inline, which only tests and a failed thread spawn do.
+    rebuild_worker: Option<RebuildWorker>,
+    /// A rebuild job is running. At most one is in flight: later backward
+    /// seeks only move `cursor_ms`, and the landed result is reconciled against
+    /// the cursor then, so reverse playback never queues a rebuild per tick.
+    rebuild_in_flight: bool,
 }
 
 impl ReplayOverlay {
@@ -124,6 +132,8 @@ impl ReplayOverlay {
             search_generation: 0,
             search_recording_version: None,
             search_config_version: None,
+            rebuild_worker: None,
+            rebuild_in_flight: false,
         }
     }
 
@@ -133,11 +143,15 @@ impl ReplayOverlay {
         overlay
     }
 
-    /// Install the loop waker once the overlay enters the event loop. The worker
-    /// is lazy with respect to searches, but its thread is owned by this overlay.
+    /// Install the loop waker once the overlay enters the event loop. This
+    /// spawns the overlay-owned search and backward-seek rebuild workers; both
+    /// park until they have work and pulse the waker when a result is ready.
     pub fn set_search_waker(&mut self, waker: TerminalWaker) {
         if self.search_worker.is_none() {
-            self.search_worker = SearchWorker::spawn(waker);
+            self.search_worker = SearchWorker::spawn(waker.clone());
+        }
+        if self.rebuild_worker.is_none() {
+            self.rebuild_worker = RebuildWorker::spawn(waker);
         }
     }
 
@@ -167,20 +181,68 @@ impl ReplayOverlay {
         let mut to_ms = to_ms.clamp(rec.start_ms(), rec.end_ms());
         if self.retained_floor_seq != rec.first_sequence() {
             // Retention overtook the incremental cursor. Rebase to the retained
-            // front so no evicted state is assumed to still be available.
+            // front so no evicted state is assumed to still be available. That
+            // re-feeds only the front millisecond, so it stays inline.
             to_ms = rec.start_ms();
             (self.scratch, self.fed_seq) = rec.reconstruct_with_cursor(to_ms);
             self.retained_floor_seq = rec.first_sequence();
-        } else if to_ms >= self.cursor_ms {
-            // Forward: consume only unseen sequence positions, including any
-            // newly appended events in the current millisecond.
+        } else if rec.sequence_through(to_ms) >= self.fed_seq {
+            // Forward, or backward within the frame already shown: consume only
+            // unseen sequence positions, including any newly appended events in
+            // the current millisecond. An unchanged sequence feeds nothing.
             self.fed_seq = rec.feed_from_sequence(&mut self.scratch, self.fed_seq, to_ms);
-        } else {
-            // Backward: a clean rebuild from the retained front.
+        } else if !self.request_rebuild(rec, to_ms) {
+            // Backward across an event with no worker: a clean inline rebuild
+            // from the retained front.
             (self.scratch, self.fed_seq) = rec.reconstruct_with_cursor(to_ms);
-            self.retained_floor_seq = rec.first_sequence();
         }
         self.cursor_ms = to_ms;
+    }
+
+    /// Hand a backward rebuild to the worker. Returns `false` when there is no
+    /// worker, so the caller rebuilds inline. While a rebuild is already in
+    /// flight nothing is queued: its result is reconciled with the cursor.
+    fn request_rebuild(&mut self, rec: &Recording, to_ms: u64) -> bool {
+        let Some(worker) = self.rebuild_worker.as_ref() else {
+            return false;
+        };
+        if !self.rebuild_in_flight {
+            worker.submit(RebuildJob {
+                identity: rec.version().0,
+                snapshot: rec.rebuild_snapshot(to_ms),
+            });
+            self.rebuild_in_flight = true;
+        }
+        true
+    }
+
+    /// Install a finished off-loop rebuild, then reconcile it with the current
+    /// cursor: feed forward if it landed behind, or request the next rebuild if
+    /// the cursor has since moved further back (reverse playback). Results
+    /// arrive only after the worker pulses the waker, so this adds no polling.
+    pub fn drain_rebuild_result(&mut self, rec: &Recording) -> bool {
+        let Some(worker) = self.rebuild_worker.as_ref() else {
+            return false;
+        };
+        let Ok(done) = worker.try_result() else {
+            return false;
+        };
+        self.rebuild_in_flight = false;
+        let usable = done.identity == rec.version().0
+            && done.floor_seq == rec.first_sequence()
+            && done.floor_seq == self.retained_floor_seq;
+        // Install only when the shown frame is ahead of the cursor and the result
+        // is closer to it; a frame still ahead of the cursor is the best
+        // available while reverse playback outruns the rebuilds.
+        if usable
+            && rec.sequence_through(self.cursor_ms) < self.fed_seq
+            && done.fed_seq < self.fed_seq
+        {
+            self.scratch = done.scratch;
+            self.fed_seq = done.fed_seq;
+        }
+        self.seek(rec, self.cursor_ms);
+        true
     }
 
     fn toggle_play(&mut self) {
@@ -708,6 +770,106 @@ impl Drop for SearchWorker {
     }
 }
 
+struct RebuildJob {
+    identity: u64,
+    snapshot: RebuildSnapshot,
+}
+
+struct RebuildDone {
+    identity: u64,
+    floor_seq: u64,
+    scratch: AlacrittyEmulator,
+    fed_seq: u64,
+}
+
+#[derive(Default)]
+struct RebuildWorkerState {
+    pending: Option<RebuildJob>,
+    stopped: bool,
+}
+
+/// One parked, overlay-owned thread that re-feeds the retained ring into a
+/// fresh emulator for backward seeks and reverse playback, so the event loop
+/// never does. The overlay keeps at most one job in flight, so the result
+/// channel never holds more than one emulator.
+struct RebuildWorker {
+    state: Arc<(Mutex<RebuildWorkerState>, Condvar)>,
+    results: Receiver<RebuildDone>,
+}
+
+impl RebuildWorker {
+    fn spawn(waker: TerminalWaker) -> Option<Self> {
+        let state = Arc::new((Mutex::new(RebuildWorkerState::default()), Condvar::new()));
+        let thread_state = state.clone();
+        let (result_tx, results) = mpsc::sync_channel(1);
+        match thegn_core::thread_name::try_spawn_named("thegn-replay-rb", move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            loop {
+                let job = {
+                    let (lock, cv) = &*thread_state;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while guard.pending.is_none() && !guard.stopped {
+                        guard = cv
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if guard.stopped {
+                        return;
+                    }
+                    guard.pending.take().expect("pending job checked")
+                };
+                let (scratch, fed_seq) = job.snapshot.rebuild();
+                let done = RebuildDone {
+                    identity: job.identity,
+                    floor_seq: job.snapshot.floor_seq(),
+                    scratch,
+                    fed_seq,
+                };
+                if result_tx.send(done).is_err() {
+                    return;
+                }
+                if let Err(error) = waker.wake() {
+                    tracing::debug!(%error, "could not wake loop for replay rebuild result");
+                }
+            }
+        }) {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(%error, "could not spawn replay rebuild worker");
+                return None;
+            }
+        }
+        Some(Self { state, results })
+    }
+
+    fn submit(&self, job: RebuildJob) {
+        let (lock, cv) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending = Some(job);
+        cv.notify_one();
+    }
+
+    fn try_result(&self) -> Result<RebuildDone, TryRecvError> {
+        self.results.try_recv()
+    }
+}
+
+impl Drop for RebuildWorker {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pending = None;
+        guard.stopped = true;
+        drop(guard);
+        cv.notify_one();
+    }
+}
+
 pub(crate) enum DispatchResult {
     NotReplayAction,
     Opened,
@@ -972,6 +1134,81 @@ mod tests {
         assert_eq!(ov.cursor_ms, rec.start_ms());
         assert!(grid_text(&ov.scratch).contains("new"));
         assert!(!grid_text(&ov.scratch).contains("old"));
+    }
+
+    /// Drain rebuild results until none is in flight (or a deadline passes).
+    fn settle_rebuild(ov: &mut ReplayOverlay, rec: &Recording) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ov.rebuild_in_flight && Instant::now() < deadline {
+            ov.drain_rebuild_result(rec);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!ov.rebuild_in_flight, "rebuild did not finish");
+    }
+
+    /// THE-3520: a backward seek re-feeds the retained ring on the worker, not
+    /// on the loop thread that called it; the shown frame updates on drain.
+    #[test]
+    fn backward_seek_rebuilds_off_the_calling_thread() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let rec = recording_with(&[(b"alpha\r\n", 10), (b"beta\r\n", 20), (b"gamma\r\n", 30)]);
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        ov.set_search_waker(waker);
+
+        ov.handle_key(&KeyCode::Char('g'), Modifiers::NONE, &rec);
+        assert_eq!(ov.cursor_ms, rec.start_ms(), "the cursor moves at once");
+        assert!(ov.rebuild_in_flight, "the rebuild was handed off");
+        assert!(
+            grid_text(&ov.scratch).contains("gamma"),
+            "the loop thread did not re-feed the ring"
+        );
+
+        settle_rebuild(&mut ov, &rec);
+        let shown = grid_text(&ov.scratch);
+        assert!(shown.contains("alpha"));
+        assert!(!shown.contains("beta"));
+        assert!(!shown.contains("gamma"));
+    }
+
+    /// THE-3520: reverse playback keeps one rebuild in flight however many
+    /// ticks land meanwhile, skips ticks that stay inside the shown frame, and
+    /// converges on the latest cursor.
+    #[test]
+    fn reverse_seeks_coalesce_and_converge_on_the_latest_cursor() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let rec = recording_with(&[
+            (b"one\r\n", 10),
+            (b"two\r\n", 20),
+            (b"three\r\n", 30),
+            (b"four\r\n", 40),
+        ]);
+        let start = rec.start_ms();
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        ov.set_search_waker(waker);
+
+        // Backward inside the shown frame (no event crossed) feeds nothing.
+        ov.seek(&rec, rec.end_ms() + 5);
+        ov.seek(&rec, rec.end_ms());
+        assert!(!ov.rebuild_in_flight);
+
+        for back in [5, 15, 25] {
+            ov.seek(&rec, rec.end_ms() - back);
+            assert!(ov.rebuild_in_flight);
+        }
+        // Lands on "one" + "two" only (start + 10ms covers the second event).
+        ov.seek(&rec, start + 10);
+        settle_rebuild(&mut ov, &rec);
+        let shown = grid_text(&ov.scratch);
+        assert_eq!(shown, grid_text(&rec.reconstruct(start + 10)));
+        assert!(shown.contains("two"));
+        assert!(!shown.contains("three"));
+        assert_eq!(ov.fed_seq, rec.sequence_through(start + 10));
     }
 
     #[test]

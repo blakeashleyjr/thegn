@@ -1462,9 +1462,11 @@ mod tests {
             pane_id: 73,
         });
 
-        assert!(runtime
-            .decode_control(73, &cfg, b"\x1b]5379;clo")
-            .is_empty());
+        assert!(
+            runtime
+                .decode_control(73, &cfg, b"\x1b]5379;clo")
+                .is_empty()
+        );
         runtime.stash_visible(&cfg, &mut panes);
         runtime.show_target(
             &cfg,
@@ -1473,7 +1475,10 @@ mod tests {
             FILES_OCCUPANT_ID.to_string(),
             dir,
         );
-        assert_eq!(runtime.visible.as_ref().map(|visible| visible.pane_id), Some(73));
+        assert_eq!(
+            runtime.visible.as_ref().map(|visible| visible.pane_id),
+            Some(73)
+        );
         assert!(runtime.decode_control(73, &cfg, b"se\x07").is_empty());
     }
 

@@ -2966,7 +2966,9 @@ mod tests {
         ])
         .unwrap();
 
-        let stored = db.usage_history("claude-fixture", "5h", now - 24 * 3600).unwrap();
+        let stored = db
+            .usage_history("claude-fixture", "5h", now - 24 * 3600)
+            .unwrap();
         let points: Vec<(i64, f32)> = stored
             .iter()
             .map(|sample| (sample.sampled_at, sample.used_percent))
