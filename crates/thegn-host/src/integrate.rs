@@ -1497,14 +1497,30 @@ fn append_bounded_diagnostic(
     if diagnostics.ends_with(truncated) {
         return;
     }
-    let available = max_bytes
-        .saturating_sub(diagnostics.len())
-        .saturating_sub(truncated.len());
+    let marker_len = truncated.len().min(max_bytes);
+    let marker_boundary = (0..=marker_len)
+        .rev()
+        .find(|boundary| truncated.is_char_boundary(*boundary))
+        .unwrap_or(0);
+    let marker = &truncated[..marker_boundary];
+    let content_limit = max_bytes.saturating_sub(marker.len());
+    let recovered_marker_space = diagnostics.len() > content_limit;
+    if recovered_marker_space {
+        let mut boundary = content_limit;
+        while !diagnostics.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        diagnostics.truncate(boundary);
+    }
+    let available = content_limit.saturating_sub(diagnostics.len());
     if line.len() <= available {
         diagnostics.push_str(line);
+        if recovered_marker_space {
+            diagnostics.push_str(marker);
+        }
         return;
     }
-    let suffix = if available >= line_truncated.len() {
+    let suffix = if available > line_truncated.len() {
         line_truncated
     } else {
         ""
@@ -1516,7 +1532,7 @@ fn append_bounded_diagnostic(
     }
     diagnostics.push_str(&line[..boundary]);
     diagnostics.push_str(suffix);
-    diagnostics.push_str(truncated);
+    diagnostics.push_str(marker);
 }
 
 /// Render raw conflict paths while replacing typed gitlink paths with their
@@ -1644,9 +1660,7 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
         let db = Db::open().context("merge queue preparation hold: database could not be opened")?;
-        let enqueued = enqueued_worktrees(&db, &target)
-            .context("merge queue preparation hold: queue entries could not be read")?;
-        hold_unenqueued(&mut cands, &enqueued);
+        apply_enqueue_guard(&mut cands, enqueued_worktrees(&db, &target))?;
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
 }
@@ -1673,6 +1687,17 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
         queued
     });
     held
+}
+
+/// Apply queue membership only after the read succeeds, so an unreadable queue
+/// leaves every candidate available for a later retry and holds the fold.
+pub(crate) fn apply_enqueue_guard(
+    cands: &mut Candidates,
+    enqueued: anyhow::Result<HashSet<String>>,
+) -> anyhow::Result<Vec<String>> {
+    let enqueued = enqueued
+        .context("merge queue preparation hold: queue entries could not be read")?;
+    Ok(hold_unenqueued(cands, &enqueued))
 }
 
 /// The worktree paths currently sitting in this repo's queue awaiting a fold.
@@ -6200,20 +6225,60 @@ mod tests {
     fn union_provenance_keeps_a_shortened_line_near_the_diagnostic_cap() {
         let mut diagnostics = "x".repeat(30 * 1024);
         let mut plan = empty_plan("tip");
-        plan.landed.push(fold::Landed {
-            branch: Branch {
-                name: "source".into(),
-                tip: "abc123".repeat(1000),
-            },
-            commit: "commit".into(),
-        });
+        for index in 0..36 {
+            plan.landed.push(fold::Landed {
+                branch: Branch {
+                    name: format!("source-branch-{index:02}"),
+                    tip: format!("{index:040x}"),
+                },
+                commit: "commit".into(),
+            });
+        }
 
         record_gate_sources(&mut diagnostics, "base", &plan);
 
         assert!(diagnostics.len() <= 32 * 1024);
         assert!(diagnostics.contains("[union provenance] target base base; sources"));
+        assert!(diagnostics.contains("source-branch-00="));
         assert!(diagnostics.contains("[source list truncated]"));
         assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn bounded_diagnostic_recovers_space_for_the_omission_marker() {
+        let marker = "\n[additional gate diagnostics omitted]\n";
+        let content_limit = 32 * 1024 - marker.len();
+        let mut diagnostics = format!("{}é", "x".repeat(content_limit - 1));
+        append_bounded_diagnostic(
+            &mut diagnostics,
+            "provenance text that does not fit\n",
+            " [source list truncated]\n",
+            marker,
+            32 * 1024,
+        );
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.ends_with(marker));
+        assert_eq!(diagnostics.len() - marker.len(), content_limit);
+    }
+
+    #[test]
+    fn bounded_diagnostic_prioritizes_content_over_the_line_suffix() {
+        let marker = "\n[additional gate diagnostics omitted]\n";
+        let suffix = " [source list truncated]\n";
+        let mut diagnostics = "x".repeat(32 * 1024 - marker.len() - suffix.len());
+        append_bounded_diagnostic(
+            &mut diagnostics,
+            "provenance text that does not fit\n",
+            suffix,
+            marker,
+            32 * 1024,
+        );
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.ends_with(marker));
+        assert!(diagnostics.contains("provenance text"));
+        assert!(!diagnostics.contains("[source list truncated]"));
     }
 
     #[test]
@@ -6231,13 +6296,19 @@ mod tests {
 
     #[test]
     fn enqueue_database_read_errors_are_not_converted_to_an_empty_queue() {
-        let error = enqueued_worktrees_from_rows(
+        let mut candidates = cands(&[("feat/a", "/wt/a"), ("feat/b", "/wt/b")]);
+        let error = apply_enqueue_guard(
+            &mut candidates,
             Err(anyhow::anyhow!("merge queue read failed")),
-            "main",
         )
-        .expect_err("queue read errors must be reported");
+        .expect_err("queue read errors must be reported as preparation holds");
 
         assert!(format!("{error:#}").contains("merge queue read failed"));
+        assert!(error.to_string().contains("preparation hold"));
+        assert_eq!(
+            candidates.branches.iter().map(|branch| branch.name.as_str()).collect::<Vec<_>>(),
+            ["feat/a", "feat/b"]
+        );
     }
 
     #[test]
@@ -6320,6 +6391,36 @@ mod tests {
     }
 
     #[test]
+    fn enqueue_read_failure_holds_before_target_or_candidates_change() {
+        let repo = Repo::new("enqueue-read-failure");
+        repo.feature("b1", "candidate.txt", "candidate\n");
+        let original_target = repo.out(&["rev-parse", "main"]);
+        let worktree = repo.dir.to_string_lossy().into_owned();
+        let mut candidates = Candidates {
+            branches: vec![Branch {
+                name: "b1".into(),
+                tip: repo.out(&["rev-parse", "refs/heads/b1"]),
+            }],
+            skipped_dirty: Vec::new(),
+            worktrees: HashMap::from([("b1".into(), worktree)]),
+            identities: HashMap::new(),
+            pending_snapshots: HashSet::new(),
+        };
+
+        let error = apply_enqueue_guard(
+            &mut candidates,
+            Err(anyhow::anyhow!("injected queue database read failure")),
+        )
+        .expect_err("an unreadable queue must hold the fold");
+
+        assert!(error.to_string().contains("preparation hold"));
+        assert_eq!(candidates.branches.len(), 1);
+        assert_eq!(candidates.branches[0].name, "b1");
+        assert_eq!(repo.out(&["rev-parse", "main"]), original_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn regeneration_checks_out_magic_pathspec_paths_literally() {
         let repo = Repo::new("regen-literal-path");
         let path = ":(glob)Cargo.lock";
@@ -6347,7 +6448,7 @@ mod tests {
             "true",
             DRIVER_SUBPROCESS_TIMEOUT,
             &[],
-            Default::default(),
+            thegn_core::config::GateSandbox::Off,
         )
         .expect("literal path conflict should regenerate");
 

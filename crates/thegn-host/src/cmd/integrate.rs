@@ -40,6 +40,10 @@ fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
+fn queue_preparation_hold(error: anyhow::Error, message: &'static str) -> anyhow::Error {
+    error.context(crate::public_refusal(message))
+}
+
 /// Classify the `rev-parse --verify --quiet refs/heads/<name>` read for a
 /// branch `--from` drops: `Some(tip)` when it exists, `None` when it is gone
 /// (empty output, or exit 1, which is how `--verify --quiet` reports a missing
@@ -131,7 +135,17 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // object store, so a remote target must be folded on its own host.
     let push_mode = resolved.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     if !push_mode {
-        let db = Db::open().context("remote-target guard database unavailable")?;
+        let enqueue_guard_required = resolved.require_enqueue && !args.all && args.order.is_none();
+        let db = Db::open().map_err(|error| {
+            if enqueue_guard_required {
+                queue_preparation_hold(
+                    error,
+                    "Merge queue preparation hold: database could not be opened.",
+                )
+            } else {
+                error.context("remote-target guard database unavailable")
+            }
+        })?;
         if let Some(msg) = crate::merge_ops::remote_target_guard(&db, &repo_root)? {
             outln!("{msg}");
             return Ok(());
@@ -230,10 +244,19 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // branch, the pre-`require_enqueue` behavior, without editing config.
     let require_enqueue = mq.require_enqueue && !args.all;
     if require_enqueue && args.order.is_none() {
-        let db = Db::open().context("merge queue preparation hold: database could not be opened")?;
-        let enqueued = integrate::enqueued_worktrees(&db, &target)
-            .context("merge queue preparation hold: queue entries could not be read")?;
-        let held = integrate::hold_unenqueued(&mut cands, &enqueued);
+        let db = Db::open().map_err(|error| {
+            queue_preparation_hold(
+                error,
+                "Merge queue preparation hold: database could not be opened.",
+            )
+        })?;
+        let enqueued = integrate::enqueued_worktrees(&db, &target);
+        let held = integrate::apply_enqueue_guard(&mut cands, enqueued).map_err(|error| {
+            queue_preparation_hold(
+                error,
+                "Merge queue preparation hold: queue entries could not be read.",
+            )
+        })?;
         if !held.is_empty() {
             outln!(
                 "  • not queued, left alone: {} ({} branch(es))",
@@ -481,6 +504,15 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
 #[cfg(test)]
 mod truth_surface_tests {
     use super::*;
+
+    #[test]
+    fn queue_preparation_errors_use_the_public_hold_message() {
+        let message = "Merge queue preparation hold: queue entries could not be read.";
+        let error = queue_preparation_hold(anyhow::anyhow!("sqlite read detail"), message);
+
+        assert_eq!(crate::user_error_message(&error), message);
+        assert!(format!("{error:#}").contains("sqlite read detail"));
+    }
 
     fn names(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).into()).collect()
