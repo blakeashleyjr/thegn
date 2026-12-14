@@ -11528,14 +11528,11 @@ async fn event_loop<T: Terminal>(
                                 }
                             };
                             pending_switch.clear_spinner_if_matches(seq, &mut model.status);
-                            if let Some((_, root)) = sb
-                                .create_preview
-                                .take_if(|(preview_seq, _)| *preview_seq == seq)
-                            {
-                                crate::workspace_switch_prep::remove_preview_entry(
-                                    &mut model.sidebar_workspaces,
-                                    &root,
-                                );
+                            if crate::workspace_switch_prep::clear_stale_create_preview(
+                                &mut model.sidebar_workspaces,
+                                &mut sb.create_preview,
+                                seq,
+                            ) {
                                 refresh_tab_model(&mut model, &session, &mut sb);
                             }
                             match route {
@@ -11573,15 +11570,14 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 crate::workspace_switch_prep::SwitchResult::CreatePreview { seq, entry } => {
-                    if pending_switch.current(seq) {
-                        let root = entry.3.clone();
-                        if crate::workspace_switch_prep::preview_sidebar_entry(
+                    if pending_switch.current(seq)
+                        && crate::workspace_switch_prep::preview_sidebar_entry(
                             &mut model.sidebar_workspaces,
-                            entry,
-                        ) {
-                            sb.create_preview = Some((seq, root));
-                            refresh_tab_model(&mut model, &session, &mut sb);
-                        }
+                            entry.clone(),
+                        )
+                    {
+                        sb.create_preview = Some((seq, entry));
+                        refresh_tab_model(&mut model, &session, &mut sb);
                     }
                     dirty = true;
                     continue;
@@ -11609,7 +11605,13 @@ async fn event_loop<T: Terminal>(
                     }
                     continue;
                 }
-                sb.create_preview = None;
+                if crate::workspace_switch_prep::clear_preview_for_cold_switch(
+                    &mut model.sidebar_workspaces,
+                    &mut sb.create_preview,
+                    request.seq,
+                ) {
+                    refresh_tab_model(&mut model, &session, &mut sb);
+                }
                 match result {
                     Err(_) => {
                         model.status = format!(
@@ -13844,6 +13846,13 @@ async fn event_loop<T: Terminal>(
             // hydration must not replace it with its empty default.
             let notification_delivery = model.notification_delivery.clone();
             let notification_delivery_configured = model.notification_delivery_configured;
+            let preview_matches_hydration =
+                sb.create_preview.as_ref().is_some_and(|(_, entry)| {
+                    next_model
+                        .sidebar_workspaces
+                        .iter()
+                        .any(|workspace| workspace == entry)
+                });
             next_model.carry_monitor_state_from(&mut model);
             model = next_model;
             model.ctrl_digits_reportable = ctrl_digits_reportable;
@@ -13954,6 +13963,13 @@ async fn event_loop<T: Terminal>(
                 model.sidebar_db_folders = folders;
                 model.sidebar_db_terminals = terms;
                 model.sidebar_workspaces = workspaces;
+            }
+            if crate::workspace_switch_prep::clear_hydrated_preview(
+                &mut sb.create_preview,
+                preview_matches_hydration,
+                &model.sidebar_workspaces,
+            ) {
+                refresh_tab_model(&mut model, &session, &mut sb);
             }
             model.containers = containers;
             crate::handlers::sandbox_panel::stamp_ownership(

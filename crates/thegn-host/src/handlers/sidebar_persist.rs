@@ -133,8 +133,8 @@ pub(crate) struct SidebarState {
     /// THE-2470: worktree paths whose delete completed, with the hydration
     /// generation current when the completion was applied (`None` until stamped).
     pub(crate) recently_deleted: std::collections::HashMap<String, Option<u64>>,
-    /// THE-2463 Q1: the preview project row a pending create added: (seq, repo path).
-    pub(crate) create_preview: Option<(u64, String)>,
+    /// THE-2463 Q1: the preview project row a pending create added: (seq, entry).
+    pub(crate) create_preview: crate::workspace_switch_prep::CreatePreview,
     /// THE-2737: the focused tab the user just marked unread. The loop's
     /// focus-ack skips it so the filled dot is not re-read on the very next
     /// frame; cleared once focus leaves the tab or its dot leaves `Waiting`,
