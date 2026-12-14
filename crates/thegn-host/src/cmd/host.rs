@@ -198,6 +198,13 @@ fn add(
     let name = resolve_add_name(name, &derived, &hc, replace, &db_defs, &|candidate| {
         cfg.host.contains_key(candidate) && !db_defs.iter().any(|(stored, _)| stored == candidate)
     })?;
+    if let (Some(configured), Some((_, saved))) = (
+        cfg.host.get(&name),
+        db_defs.iter().find(|(stored, _)| stored == &name),
+    ) && !thegn_core::host_config::same_host_authority(configured, saved)
+    {
+        anyhow::bail!("[host.{name}] and the saved host alias refer to different authorities");
+    }
     if cfg.host.contains_key(&name) && !db_defs.iter().any(|(stored, _)| stored == &name) {
         anyhow::bail!(
             "[host.{name}] is defined in config.toml — edit it there (config shadows DB hosts)"
@@ -727,6 +734,13 @@ fn promote_candidate(
                 && !db_defs.iter().any(|(stored, _)| stored == candidate)
         },
     )?;
+    if let (Some(configured), Some((_, saved))) = (
+        cfg.host.get(&name),
+        db_defs.iter().find(|(stored, _)| stored == &name),
+    ) && !thegn_core::host_config::same_host_authority(configured, saved)
+    {
+        anyhow::bail!("[host.{name}] and the saved host alias refer to different authorities");
+    }
     if cfg.host.contains_key(&name) && !db_defs.iter().any(|(stored, _)| stored == &name) {
         anyhow::bail!(
             "[host.{name}] is defined in config.toml — edit it there (config shadows DB hosts)"
@@ -789,10 +803,8 @@ fn check_tailnet_node_identity(
 }
 
 fn normalize_tailnet_fqdn(host: &str) -> String {
-    host.rsplit_once('@')
-        .map_or(host, |(_, hostname)| hostname)
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    let host = host.rsplit_once('@').map_or(host, |(_, hostname)| hostname);
+    thegn_core::host_config::canonical_host_name(host)
 }
 
 /// Parse-only smoke used by unit tests (the interactive paths need a live DB).
