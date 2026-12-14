@@ -987,6 +987,24 @@ every surface that renders it.
   and the panel's queue section
 - **THEN** both show the same glyph and hue for that status
 
+### Requirement: Detail branch fallback respects the configured list
+
+The sidebar SHALL show the branch as the default detail only when
+`sidebar_detail_fields` is empty. If the list names fields that are all
+disabled by their legacy gates, the sidebar SHALL render no detail line.
+
+#### Scenario: An empty detail list uses the branch fallback
+
+- **WHEN** `sidebar_detail_fields = []`
+- **THEN** a worktree shows its branch as the default detail line
+
+#### Scenario: Gated fields do not trigger the branch fallback
+
+- **WHEN** `sidebar_detail_fields` names only `branch_stat` or `pr` and its
+  corresponding `sidebar_detail_branch_stat` or `sidebar_detail_pr` gate is
+  disabled
+- **THEN** the worktree shows no detail line
+
 ### Requirement: The TERMINALS section visibility is configurable
 
 The sidebar SHALL show the TERMINALS section banner by default even when no

@@ -37,6 +37,8 @@ pub struct SidebarDisplay {
     pub commit_badge: String,
     pub behind_badge: String,
     pub detail_fields: Vec<thegn_core::config::DetailEntry>,
+    /// Whether an empty resolved list should show the default branch detail.
+    pub detail_fields_branch_fallback: bool,
     pub detail_branch: bool,
     pub detail_branch_stat: bool,
     pub detail_pr: bool,
@@ -87,6 +89,7 @@ impl Default for SidebarDisplay {
                 .into_iter()
                 .map(thegn_core::config::DetailEntry::Builtin)
                 .collect(),
+            detail_fields_branch_fallback: false,
             detail_branch: true,
             detail_branch_stat: true,
             detail_pr: true,
@@ -128,6 +131,7 @@ impl SidebarDisplay {
             commit_badge: ui.sidebar_commit_badge.clone(),
             behind_badge: ui.sidebar_behind_badge.clone(),
             detail_fields: ui.detail_entries_resolved(),
+            detail_fields_branch_fallback: ui.detail_fields_use_branch_fallback(),
             detail_branch: ui.sidebar_detail_branch,
             detail_branch_stat: ui.sidebar_detail_branch_stat,
             detail_pr: ui.sidebar_detail_pr,
