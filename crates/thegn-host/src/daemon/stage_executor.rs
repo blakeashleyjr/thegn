@@ -709,11 +709,14 @@ fn sandboxed_end(
         // The note goes LAST: a timed-out run classifies as an environment
         // error, whose digest is the output's tail, so the reason it stopped
         // must be in that tail rather than buried above the partial output.
+        // Redact the captured prefix before appending structured text: an
+        // interrupted PEM block would otherwise consume the timeout reason.
         ValidationEnd::TimedOut => SandboxedRun::Done {
             exit_code: Some(124),
             timed_out: true,
             text: format!(
-                "{text}\nvalidation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped"
+                "{}\nvalidation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped",
+                thegn_core::ci_log::redact(&text)
             ),
         },
         ValidationEnd::Cancelled => SandboxedRun::Cancelled,
@@ -791,7 +794,10 @@ async fn validate(
                     }
                 };
                 match run {
-                    SandboxedRun::Refused(why) => (ValidationClass::EnvironmentError, None, why),
+                    SandboxedRun::Refused(why) => {
+                        let digest = validation_evidence(&why, Some(&matcher));
+                        (ValidationClass::EnvironmentError, None, digest)
+                    }
                     SandboxedRun::Cancelled => {
                         // Cancelled (pause/halt): the run established nothing.
                         log_action(issue, row, "validate", "cancelled");
@@ -861,6 +867,13 @@ async fn validate(
         }
     }
     Step::Changed
+}
+
+/// Store refusal evidence through the same redacted, bounded digest path as a
+/// completed validation run. Scope setup diagnostics can include tool output
+/// and credentials, so they must never be persisted verbatim.
+fn validation_evidence(reason: &str, matcher: Option<&str>) -> String {
+    thegn_core::pipeline_validate::digest(reason, ValidationClass::EnvironmentError, matcher)
 }
 
 // --- advance ----------------------------------------------------------------
@@ -1389,6 +1402,64 @@ mod tests {
                 "Failed to connect to bus: No medium found",
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn refusal_evidence_is_redacted_and_obeys_digest_limits() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let refusal = format!(
+            "systemd scope could not start validation: Failed to start scope: {token}\n{}",
+            "diagnostic detail ".repeat(100)
+        );
+        let stored = validation_evidence(&refusal, Some("nextest"));
+        assert!(
+            !stored.contains(token),
+            "credential stored in refusal: {stored}"
+        );
+        assert!(
+            stored.lines().count() <= thegn_core::pipeline_validate::DIGEST_MAX_LINES,
+            "refusal evidence has too many lines"
+        );
+        assert!(
+            stored
+                .lines()
+                .all(|line| line.chars().count()
+                    <= thegn_core::pipeline_validate::DIGEST_MAX_LINE_CHARS),
+            "refusal evidence has an overlong line"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_pem_does_not_redact_the_structured_timeout_reason() {
+        use crate::platform::bounded_validation::ValidationEnd;
+        let run = sandboxed_end(
+            ValidationEnd::TimedOut,
+            60,
+            "-----BEGIN PRIVATE KEY-----\nsecret prefix".into(),
+        );
+        let SandboxedRun::Done { text, .. } = run else {
+            panic!("timeout must preserve a validation result")
+        };
+        let digest = thegn_core::pipeline_validate::digest(
+            &text,
+            ValidationClass::EnvironmentError,
+            Some("nextest"),
+        );
+        assert!(
+            digest.contains("exceeded 60s"),
+            "timeout reason lost: {digest}"
+        );
+        assert!(
+            digest.lines().count() <= thegn_core::pipeline_validate::DIGEST_MAX_LINES,
+            "timeout digest has too many lines"
+        );
+        assert!(
+            digest
+                .lines()
+                .all(|line| line.chars().count()
+                    <= thegn_core::pipeline_validate::DIGEST_MAX_LINE_CHARS),
+            "timeout digest has an overlong line"
         );
     }
 

@@ -188,10 +188,9 @@ fn test_failure_markers(matcher: Option<&str>) -> &'static [&'static str] {
         "pytest" => &["FAILED ", "=== FAILURES ===", " failed,", " failed in "],
         "jest" | "vitest" | "javascript" => &["✕ ", "●  ", " failed,"],
         // `Failures:\n` / `\nFailures:` straddle a line boundary, which the
-        // per-line [`digest`] can never select; `rspec ./` (the "Failed
-        // examples" list rspec prints only on a failure) is newline-free, so a
-        // rspec digest keeps the failing examples instead of the tail.
-        "rspec" | "ruby" => &["Failures:\n", "\nFailures:", "rspec ./"],
+        // per-line [`digest`] can never select. `rspec ./` is only a digest
+        // selector: recipes may echo the command before a later step fails.
+        "rspec" | "ruby" => &["Failures:\n", "\nFailures:"],
         "junit" | "gradle" | "maven" => &[
             "FAILURES!",
             "There were failing tests",
@@ -224,6 +223,8 @@ const GENERIC_TEST_MARKERS: &[&str] = &[
     "test failed",
     "panicked at",
 ];
+
+const RSPEC_DIGEST_MARKERS: &[&str] = &["Failures:\n", "\nFailures:", "rspec ./"];
 
 /// Lines that mean "a linter objected". Checked only after compile and test
 /// markers, so a build warning printed alongside a genuine error never
@@ -401,6 +402,12 @@ pub fn digest(output: &str, class: ValidationClass, matcher: Option<&str>) -> St
         ValidationClass::Inconclusive | ValidationClass::EnvironmentError => &[],
         ValidationClass::Green => unreachable!("handled above"),
     };
+    let markers =
+        if class == ValidationClass::TestFailure && matches!(matcher, Some("rspec" | "ruby")) {
+            RSPEC_DIGEST_MARKERS
+        } else {
+            markers
+        };
 
     let mut picked: Vec<&str> = Vec::new();
     if markers.is_empty() {
@@ -962,6 +969,15 @@ error[E0308]: mismatched types";
         assert!(
             !d.contains("trailer chatter"),
             "fell back to the tail instead of the marker lines: {d}"
+        );
+    }
+
+    #[test]
+    fn an_rspec_command_echo_does_not_classify_a_later_step_failure_as_a_test_failure() {
+        let out = "bundle exec rspec ./spec\n2 examples, 0 failures\nrecipe step failed";
+        assert_eq!(
+            classify_run(Some(1), false, false, Some("rspec"), out),
+            ValidationClass::Inconclusive
         );
     }
 

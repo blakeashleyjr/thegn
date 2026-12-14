@@ -45,6 +45,22 @@ pub(crate) struct LaunchApply {
     pub specs: Vec<LaunchSpec>,
     /// Fallback/degradation warnings surfaced during resolution.
     pub warnings: Vec<String>,
+    /// A pane to add to an existing tab after asynchronous shell resolution.
+    pub split_target: Option<SplitTarget>,
+    /// Native provider shell resolved alongside a split target, when available.
+    pub split_native_shell: Option<crate::agent::NativeShell>,
+}
+
+/// Stable target captured when a split shell launch is requested. The pane id
+/// guards against applying a delayed result to a tab that has since changed.
+#[derive(Clone)]
+pub(crate) struct SplitTarget {
+    pub group: String,
+    pub tab: usize,
+    pub focused_pane: u32,
+    pub dir: crate::center::Dir,
+    pub cwd: Option<std::path::PathBuf>,
+    pub worktree: Option<std::path::PathBuf>,
 }
 
 pub(crate) type LaunchTx = tokio::sync::mpsc::UnboundedSender<LaunchApply>;
@@ -57,6 +73,8 @@ pub(crate) enum LaunchRequest {
     /// A named preset → its `mode` decides split vs one-tab-per-command. Never
     /// records a remembered agent.
     Preset(Preset),
+    /// Resolve a non-recording shell pane for a split in an existing tab.
+    SplitShell(SplitTarget),
 }
 
 /// Whether a preset's `mode` opens an even split (one tab) rather than one tab
@@ -78,12 +96,23 @@ pub(crate) fn spawn_resolve(
     worktree: String,
     req: LaunchRequest,
 ) {
-    tokio::task::spawn_blocking(move || {
-        let apply = resolve(&cfg, group, &worktree, req);
-        // best-effort: the loop may be gone (shutdown); either send failing is
-        // fine, but if the send lands we must wake so the drain runs.
-        if tx.send(apply).is_ok() {
+    resolve_off_loop(
+        tx,
+        move || resolve(&cfg, group, &worktree, req),
+        move || {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        },
+    );
+}
+
+fn resolve_off_loop(
+    tx: LaunchTx,
+    resolve: impl FnOnce() -> LaunchApply + Send + 'static,
+    wake: impl FnOnce() + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        if tx.send(resolve()).is_ok() {
+            wake();
         }
     });
 }
@@ -108,6 +137,8 @@ fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> L
                 split: false,
                 specs,
                 warnings,
+                split_target: None,
+                split_native_shell: None,
             }
         }
         LaunchRequest::Preset(preset) => {
@@ -131,6 +162,62 @@ fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> L
                 split,
                 specs,
                 warnings,
+                split_target: None,
+                split_native_shell: None,
+            }
+        }
+        LaunchRequest::SplitShell(target) => {
+            let mut warnings = Vec::new();
+            let mut specs = Vec::new();
+            let native_shell = crate::agent::native_shell_exec(cfg, worktree);
+            if native_shell.is_none() {
+                if let Some((key, user, provider_workdir)) =
+                    crate::agent::sprite_ssh_connect(cfg, worktree)
+                {
+                    let exe = thegn_core::util::self_exe_str();
+                    specs.push(LaunchSpec {
+                        argv: crate::agent::sprite_ssh_argv(
+                            &exe,
+                            worktree,
+                            &key,
+                            &user,
+                            &provider_workdir,
+                        ),
+                        cwd: Some(std::path::PathBuf::from(worktree)),
+                        env: Vec::new(),
+                        backend: "host".into(),
+                        warnings: Vec::new(),
+                        degraded: false,
+                        remote: false,
+                    });
+                } else {
+                    match crate::agent::launch_spec_center_with(
+                        cfg,
+                        worktree,
+                        None,
+                        "shell",
+                        LaunchExtras {
+                            suppress_agent_record: true,
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(spec) => {
+                            warnings.extend(spec.warnings.iter().cloned());
+                            specs.push(spec);
+                        }
+                        Err(error) => warnings.push(format!("shell: {error}")),
+                    }
+                }
+            }
+            LaunchApply {
+                group,
+                worktree: worktree.to_string(),
+                label: "shell split".to_string(),
+                split: false,
+                specs,
+                warnings,
+                split_target: Some(target),
+                split_native_shell: native_shell,
             }
         }
     }
@@ -226,6 +313,45 @@ pub(crate) fn apply_launch(
     panes: &mut Panes,
     center: Rect,
 ) -> Option<u32> {
+    if let Some(target) = apply.split_target.clone() {
+        surface_warnings(&apply.worktree, &apply.warnings, crate::launch_notice::post);
+        let gi = session
+            .worktrees
+            .iter()
+            .position(|g| g.name == target.group)?;
+        let tab = session.worktrees[gi].tabs.get(target.tab)?;
+        if tab.focused_pane != target.focused_pane {
+            return None;
+        }
+        if tab.center.pane_ids().len()
+            >= crate::handlers::worktree_attach::MAX_PANES_PER_TAB
+        {
+            crate::launch_notice::post(&apply.worktree, "Pane limit reached");
+            return None;
+        }
+        let launched = if let Some(native) = apply.split_native_shell {
+            panes.spawn_native_shell(native, None, "sh".into(), center)
+        } else {
+            let spec = apply.specs.into_iter().next()?;
+            panes.spawn_argv_env_in(
+                &spec.argv,
+                spec.cwd.as_deref().or(target.cwd.as_deref()),
+                target.worktree.as_deref(),
+                &spec.env,
+                center,
+            )
+        };
+        let id = launched
+            .map_err(|error| {
+                crate::launch_notice::post(&apply.worktree, &format!("pane launch failed: {error}"))
+            })
+            .ok()?;
+        if session.worktrees[gi].tabs[target.tab].split_focused(target.dir, id) {
+            return Some(id);
+        }
+        panes.table.remove(&id);
+        return None;
+    }
     let (focus, replaced) = apply_launch_with(
         apply,
         session,
@@ -485,7 +611,33 @@ mod tests {
             split,
             specs: commands.iter().map(|command| spec(command)).collect(),
             warnings: Vec::new(),
+            split_target: None,
+            split_native_shell: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_launch_resolution_leaves_the_async_loop_responsive() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker_release = std::sync::Arc::clone(&release);
+        resolve_off_loop(
+            tx,
+            move || {
+                worker_release.wait();
+                launch_apply(false, &["shell"])
+            },
+            || {},
+        );
+
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err(), "blocked resolution completed early");
+        release.wait();
+        let apply = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("worker result should arrive")
+            .expect("worker channel should stay open");
+        assert_eq!(apply.specs.len(), 1);
     }
 
     fn session() -> Session {
