@@ -139,10 +139,13 @@ generation, operation, or path ownership is no longer current.
 
 ### Requirement: Rollback confirms current change state
 
-The rollback window SHALL mark files without a `HEAD` version as deletions,
-including index-added files with subsequent worktree edits. When an accepted
-panel hydration changes a listed file's stage or deletion behavior, the
-rollback window SHALL remove that stale row and its selection before confirm.
+The rollback window SHALL mark untracked files and index-added files with
+subsequent worktree edits as deletions. When an accepted panel hydration changes
+a listed file's stage or deletion behavior, the rollback window SHALL remove
+that stale row and its selection before confirm. A selection with no surviving
+rows SHALL produce no confirmation payload. The window SHALL remain bound to
+the worktree where it opened and SHALL not confirm after the active worktree
+changes. Refresh reconciliation SHALL preserve row identity by path and stage.
 
 #### Scenario: Added then modified file is marked for deletion
 

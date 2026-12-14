@@ -961,6 +961,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Staged,
+            added_in_index: false,
             dir,
             name,
             path: path.into(),
@@ -1486,6 +1487,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
+            added_in_index: false,
             dir: path[..path.len() - name.len()].into(),
             name,
             path: path.into(),

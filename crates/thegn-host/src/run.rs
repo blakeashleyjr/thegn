@@ -13541,7 +13541,11 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
                 continue;
             }
-            if let Some(modal) = rollback.as_mut() {
+            if rollback.as_ref().is_some_and(|modal| {
+                !modal.belongs_to_worktree(&active_tab_path(&session))
+            }) {
+                rollback = None;
+            } else if let Some(modal) = rollback.as_mut() {
                 modal.refresh_changes(&next_model.panel.changes);
             }
             // THE-2003: tell row-field plugins which worktrees' glyphs changed.
@@ -22697,11 +22701,13 @@ async fn event_loop<T: Terminal>(
                             model.status = "rollback cancelled".into();
                         }
                         crate::panel::rollback::RollbackOutcome::Confirm => {
-                            let paths = m.marked_paths();
+                            let paths = m.paths_for_worktree(&active_tab_path(&session));
                             rollback = None;
-                            if paths.is_empty() {
+                            if paths.is_none() {
+                                model.status = "rollback cancelled: active worktree changed".into();
+                            } else if paths.as_ref().is_some_and(Vec::is_empty) {
                                 model.status = "rollback: nothing selected".into();
-                            } else {
+                            } else if let Some(paths) = paths {
                                 enqueue_git_op(
                                     GitOp::DiscardFiles { paths },
                                     &mut panel_ui.git,
@@ -31811,6 +31817,7 @@ async fn event_loop<T: Terminal>(
                                 // are excluded by the modal builder.
                                 let modal = crate::panel::rollback::RollbackModal::from_changes(
                                     &model.panel.changes,
+                                    active_tab_path(&session),
                                 );
                                 if modal.is_empty() {
                                     model.status = "rollback: no changes to discard".into();
