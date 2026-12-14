@@ -970,6 +970,12 @@ addressable so per-row actions target the selected entry.
   `merge land` and the row records the outcome; on any other status the key
   explains itself instead of acting
 
+#### Scenario: Clear confirmation accounts for repo-specific sweep policy
+
+- **WHEN** the user starts clearing landed rows in the panel
+- **THEN** the prompt states that repo policy controls worktree sweeping,
+  regardless of whether the global or repo-specific policy enables expiry
+
 ### Requirement: An in-app drain streams live status transitions
 
 thegn SHALL run the full agent-driven queue drain (the same driver as
@@ -995,6 +1001,13 @@ second dispatch while one is running MUST be refused with an explanation.
   running
 - **THEN** the dispatch is refused with an "already integrating" notice and no
   second driver starts
+
+#### Scenario: Worker panic releases the in-app drain lock
+
+- **WHEN** an in-app land or drain worker ends unexpectedly before reporting
+  its result
+- **THEN** it reports a worker failure so a later land, drain, or batch fold
+  can run
 
 ### Requirement: Queue state is visible outside the section
 
