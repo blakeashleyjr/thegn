@@ -8319,12 +8319,10 @@ mod tests {
         );
         let gh = bin_dir.join("gh");
         std::fs::write(&gh, script).unwrap();
-        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
-            return false;
-        }
-        true
+        thegn_core::fsperm::make_executable_for_test(&gh).is_ok()
     }
 
+    #[expect(clippy::disallowed_methods, reason = "test runs an isolated child test process")]
     fn run_fake_gh_test_in_subprocess(test_filter: &str) {
         let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .arg(test_filter)

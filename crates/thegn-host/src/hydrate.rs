@@ -2958,6 +2958,7 @@ mod canonical_pr_hydration_tests {
     use thegn_core::remote::GitLoc;
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
     fn matching_pr_published_for_canonical_branch_passes_hydration_checks() {
         let root = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {

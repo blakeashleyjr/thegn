@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 /// boundary the tab chips stop at.
 fn chip_cols(chip: &str) -> usize {
     Graphemes::new(crate::chrome_text::chrome_safe_text(chip).as_ref())
-        .map(|grapheme| UnicodeWidthStr::width(grapheme))
+        .map(UnicodeWidthStr::width)
         .sum()
 }
 

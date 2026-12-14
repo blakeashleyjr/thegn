@@ -98,6 +98,7 @@ pub(crate) fn cheatsheet_groups_with_layers(
 /// statusbar renders as key chips + dim labels: what works right now, given
 /// the focused zone (and the panel's view when it owns the keyboard).
 /// (Extracted from `run.rs`, kept flat.)
+#[cfg(test)]
 pub(crate) fn context_hints(
     focus: &crate::focus::FocusState,
     panel_ui: &crate::panel::PanelUi,

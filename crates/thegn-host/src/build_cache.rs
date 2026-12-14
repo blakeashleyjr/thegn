@@ -236,7 +236,7 @@ fn write_fail_soft_wrapper_in(
     let script = format!(
         "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\ntmp={}.$$\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" > \"$tmp\" 2>/dev/null && mv -f -- \"$tmp\" {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
         thegn_core::util::sh_quote(sccache),
-        thegn_core::util::sh_quote(&timeout),
+        thegn_core::util::sh_quote(timeout),
         thegn_core::util::sh_quote(sccache),
         thegn_core::util::sh_quote(&log.to_string_lossy()),
         thegn_core::util::sh_quote(&log.to_string_lossy()),
@@ -527,6 +527,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_sandbox_compiler_cache_with_tools<F, W>(
     spec: &mut SandboxSpec,
     cfg: &Config,

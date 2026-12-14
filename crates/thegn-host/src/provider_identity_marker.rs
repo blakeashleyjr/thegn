@@ -97,6 +97,7 @@ fn resolve_or_reserve_with_legacy_marker_check(
     )
 }
 
+#[cfg(test)]
 fn resolve_or_reserve_at(
     directory: &thegn_core::fsperm::PrivateDir,
     key: IdentityKey,

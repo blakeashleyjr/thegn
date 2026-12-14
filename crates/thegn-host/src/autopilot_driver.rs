@@ -1452,11 +1452,11 @@ fn close_merged_run_with(
         return;
     }
     let policy = cfg.repo_autopilot(repo_root);
-    if policy.done_on_merge {
-        if let Err(error) = sync_tracker(&run) {
-            mark_needs_human(db, run.id, run.state, run.dispatch_id, &error);
-            return;
-        }
+    if policy.done_on_merge
+        && let Err(error) = sync_tracker(&run)
+    {
+        mark_needs_human(db, run.id, run.state, run.dispatch_id, &error);
+        return;
     }
     let next = match run.state {
         AutopilotState::PrOpened | AutopilotState::Shepherding => AutopilotState::Done,

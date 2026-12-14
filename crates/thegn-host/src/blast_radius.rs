@@ -911,6 +911,7 @@ mod tests {
         assert_eq!(head_diff_text(&loc), None);
     }
 
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
     fn fixture_git(root: &Path, args: &[&str]) {
         let mut cmd = thegn_core::util::git_cmd(root);
         cmd.args(args)

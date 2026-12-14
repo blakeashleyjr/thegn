@@ -435,6 +435,7 @@ pub fn hints(tier: HintTier) -> Vec<(String, String)> {
 /// such as `thegn keys hints`) keeps every row. Without this the footer went on
 /// printing `Ctrl-1-9  jump workspace` three lines under the digits the same
 /// sidebar had just stopped painting. See THE-70.
+#[cfg(test)]
 pub fn footer_hints(
     cfg: &thegn_core::config::Config,
     ctrl_digits_reportable: Option<bool>,

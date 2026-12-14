@@ -46,10 +46,6 @@ pub enum Action {
     },
 }
 
-pub fn run(cfg: &Config, action: &Action) -> Result<()> {
-    run_with_context(cfg, action, None, None)
-}
-
 pub fn run_with_context(
     cfg: &Config,
     action: &Action,
@@ -77,6 +73,7 @@ struct Row {
 /// Every binding, from the shared fold in [`crate::keymap_merge`] — the same
 /// set the generated Keybindings help page renders, so the CLI and the in-app
 /// page can never disagree.
+#[cfg(test)]
 fn collect(cfg: &Config) -> Vec<Row> {
     let layers = cfg.effective_keybinds(None, None);
     collect_with_layers(cfg, &layers)
