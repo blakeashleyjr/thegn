@@ -3886,6 +3886,18 @@
       "delivered_at": "2026-12-14"
     },
     {
+      "change": "the-3530-remote-control-plane-hardening",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3530",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Preserve SSH row classification on refusal, isolate ControlMaster sockets by resolved SSH identity, and bound remote gitdir I/O publication."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

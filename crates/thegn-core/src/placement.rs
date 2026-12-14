@@ -15,7 +15,7 @@
 //! byte-identical to the pre-refactor `Transport` path, so the existing remote
 //! argv tests hold unchanged.
 
-use crate::remote::{control_mux, ssh_base_with};
+use crate::remote::{control_mux_for_ssh, ssh_base_with};
 use crate::util;
 use sha2::{Digest, Sha256};
 
@@ -285,8 +285,28 @@ impl SshPlacement {
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
     /// Extra knobs are appended only when set, so a plain target is unchanged.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux(&self.host, self.port);
+        let mux = control_mux_for_ssh(
+            &self.host,
+            self.port,
+            self.ssh_config.as_deref(),
+            self.jump_host.as_deref(),
+            self.identity.as_deref(),
+            &self.extra_args,
+        );
         self.ssh_base_mux(batch, self.forward_agent, &mux)
+    }
+
+    /// SSH argv for a local ControlMaster operation such as `check` or `exit`.
+    /// It uses the same resolved socket and ssh config as normal connections.
+    pub fn control_operation_argv(&self, operation: &str) -> Vec<String> {
+        let mut argv = self.ssh_base(true);
+        argv.extend([
+            "-O".into(),
+            operation.into(),
+            "--".into(),
+            self.host.clone(),
+        ]);
+        argv
     }
 
     fn ssh_base_mux(
@@ -354,8 +374,8 @@ impl SshPlacement {
     fn ssh_tty_argv(&self, remote_cmd: &str) -> Vec<String> {
         let mut v = self.ssh_base(false);
         v.push("-t".into());
-        v.push(self.host.clone());
         v.push("--".into());
+        v.push(self.host.clone());
         // ssh appends the remaining argv space-joined and hands the RESULT to
         // the remote login shell — it does NOT re-quote. So a multi-word
         // `if…then…fi` script must be ONE pre-quoted arg, else the remote shell
@@ -373,8 +393,8 @@ impl SshPlacement {
     /// Wrap an argv for a non-interactive control-plane call (always ssh batch).
     fn control_wrap(&self, argv: &[String]) -> Vec<String> {
         let mut v = self.ssh_base(true);
-        v.push(self.host.clone());
         v.push("--".into());
+        v.push(self.host.clone());
         v.push(util::sh_join(argv));
         v
     }
@@ -1195,6 +1215,30 @@ mod tests {
         // `kubectl wait --timeout=120s` must report its own readiness error
         // before the outer deadline fires.
         assert!(LIFECYCLE_TIMEOUT > std::time::Duration::from_secs(120));
+    }
+
+    #[test]
+    fn control_operation_uses_the_resolved_socket_and_ssh_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("ssh.conf");
+        std::fs::write(&config, "Host box\n  HostName 192.0.2.44\n  User build\n").unwrap();
+        let mut placement = SshPlacement::plain("box".into(), 22, false, TransportKind::Ssh);
+        placement.ssh_config = Some(config.to_string_lossy().into_owned());
+        let argv = placement.control_operation_argv("check");
+        let path = argv
+            .iter()
+            .find_map(|arg| arg.strip_prefix("ControlPath="))
+            .expect("ssh base includes ControlPath");
+        assert!(path.contains("ssh-build@192.0.2.44:22"), "{argv:?}");
+        assert!(argv.windows(2).any(|pair| {
+            pair[0] == "-F" && pair[1] == placement.ssh_config.as_deref().unwrap()
+        }));
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "-O" && pair[1] == "check")
+        );
+        assert_eq!(argv.last().map(String::as_str), Some("box"));
+        assert_eq!(argv.get(argv.len() - 2).map(String::as_str), Some("--"));
     }
 
     /// Regression pin (THE-2044): EVERY provider kind, with default config

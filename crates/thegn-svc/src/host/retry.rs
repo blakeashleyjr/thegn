@@ -10,7 +10,7 @@
 use std::process::{Command, Stdio};
 
 use thegn_core::placement::Placement;
-use thegn_core::remote::control_path;
+use thegn_core::remote::control_path_for_ssh;
 
 /// Best-effort master health check + stale-socket cleanup for an ssh
 /// placement. No-op for every other placement. Never fails — worst case the
@@ -20,16 +20,22 @@ pub(crate) fn master_hygiene(placement: &Placement) {
         return;
     };
     // Connection sharing off for this host (Windows, long path): no master.
-    let Some(sock) = control_path(&p.host, p.port) else {
+    let Some(sock) = control_path_for_ssh(
+        &p.host,
+        p.port,
+        p.ssh_config.as_deref(),
+        p.jump_host.as_deref(),
+        p.identity.as_deref(),
+        &p.extra_args,
+    ) else {
         return;
     };
     if !sock.exists() {
         return; // nothing to check; ssh will build a fresh master
     }
-    let check = Command::new("ssh")
-        .arg("-o")
-        .arg(format!("ControlPath={}", sock.display()))
-        .args(["-O", "check", &p.host])
+    let check_argv = p.control_operation_argv("check");
+    let check = Command::new(&check_argv[0])
+        .args(&check_argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -40,10 +46,9 @@ pub(crate) fn master_hygiene(placement: &Placement) {
     // Dead or wedged: ask it to exit (unblocks a half-dead master process),
     // then unlink the socket so ControlMaster=auto starts clean.
     // best-effort: a failure here just means the next exec reports the error.
-    let _ = Command::new("ssh") // best-effort: ask the master to exit; failure is fine (see above)
-        .arg("-o")
-        .arg(format!("ControlPath={}", sock.display()))
-        .args(["-O", "exit", &p.host])
+    let exit_argv = p.control_operation_argv("exit");
+    let _ = Command::new(&exit_argv[0]) // best-effort: ask the master to exit; failure is fine (see above)
+        .args(&exit_argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

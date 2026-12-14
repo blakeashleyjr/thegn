@@ -5214,19 +5214,23 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
     let thegn_core::placement::Placement::Ssh(p) = placement else {
         return String::new();
     };
-    let sock = match thegn_core::remote::control_mux(&p.host, p.port) {
-        thegn_core::remote::ControlMux::Auto { concrete, .. } => concrete,
-        thegn_core::remote::ControlMux::Off(reason) => {
-            return format!("  (multiplexing off: {})", reason.as_str());
-        }
+    let sock = match thegn_core::remote::control_path_for_ssh(
+        &p.host,
+        p.port,
+        p.ssh_config.as_deref(),
+        p.jump_host.as_deref(),
+        p.identity.as_deref(),
+        &p.extra_args,
+    ) {
+        Some(path) => path,
+        None => return "  (multiplexing off: no resolvable SSH socket)".into(),
     };
     if !sock.exists() {
         return "  (no ControlMaster socket)".into();
     }
-    let alive = std::process::Command::new("ssh")
-        .arg("-o")
-        .arg(format!("ControlPath={}", sock.display()))
-        .args(["-O", "check", &p.host])
+    let check_argv = p.control_operation_argv("check");
+    let alive = std::process::Command::new(&check_argv[0])
+        .args(&check_argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
