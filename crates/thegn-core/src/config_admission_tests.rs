@@ -1304,13 +1304,14 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
 fn rejection_detail_checks_semantics_after_all_cli_overrides() {
     let env = TestEnv::default();
     let overrides = [
-        "apps.default_tab=work".to_string(),
+        "client.scope.media=both".to_string(),
+        "client.scope.media=server".to_string(),
         "picker=sideways".to_string(),
     ];
     let paths = path_context();
     let inputs = || LayerInputs {
         defaults: Config::default(),
-        base: SourceInput::bytes("base", false, b"[apps]\ndefault_tab = \"bogus\"\n"),
+        base: SourceInput::bytes("base", false, b""),
         profile: None,
         env: &env,
         overrides: &overrides,
@@ -1323,7 +1324,7 @@ fn rejection_detail_checks_semantics_after_all_cli_overrides() {
     ));
     let detail = rejection_detail(&inputs()).expect("invalid picker override detail");
     assert!(detail.contains("picker"), "{detail}");
-    assert!(!detail.contains("bogus"), "{detail}");
+    assert!(!detail.contains("client.scope.media"), "{detail}");
 }
 
 /// THE-3340: a `--set` into a map entry declared by config.toml (or the
