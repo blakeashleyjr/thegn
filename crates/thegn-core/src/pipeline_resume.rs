@@ -293,9 +293,28 @@ fn sanitize(s: &str) -> String {
                     chars.next();
                     consume_string_control(&mut chars);
                 }
-                _ => {
+                Some(&n) if ('\u{20}'..='\u{2f}').contains(&n) => {
+                    // nF escape (e.g. `ESC ( B`): intermediates 0x20–0x2F, then
+                    // one final byte 0x30–0x7E (ECMA-48 §5.3). A non-final
+                    // follower is left in place, not swallowed.
+                    while let Some(&n) = chars.peek() {
+                        if ('\u{20}'..='\u{2f}').contains(&n) {
+                            chars.next();
+                        } else {
+                            if ('\u{30}'..='\u{7e}').contains(&n) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(&n) if ('\u{30}'..='\u{7e}').contains(&n) => {
                     // Two-byte escape (e.g. `ESC c`): drop the follower.
                     chars.next();
+                }
+                _ => {
+                    // A lone ESC before a newline, control or non-ASCII
+                    // character drops only the ESC: the follower is content.
                 }
             }
             continue;
@@ -841,6 +860,17 @@ citing the successful validation command. Do not change this row's status; the s
         assert_eq!(sanitize("before\0after"), "beforeafter");
         assert_eq!(sanitize("before\x1b[31"), "before");
         assert_eq!(sanitize("before\x1b]unterminated"), "before");
+    }
+
+    #[test]
+    fn lone_escape_keeps_its_follower_and_nf_escapes_consume_their_final_byte() {
+        // A lone ESC never swallows a line break or a non-ASCII letter...
+        assert_eq!(sanitize("a\x1b\nb"), "a\nb");
+        assert_eq!(sanitize("a\x1béb"), "aéb");
+        // ...and an nF escape consumes its intermediates and final byte.
+        assert_eq!(sanitize("a\x1b(Bb"), "ab");
+        assert_eq!(sanitize("a\x1b# 8b"), "ab");
+        assert_eq!(sanitize("a\x1b(\nb"), "a\nb");
     }
 
     #[test]

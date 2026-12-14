@@ -386,7 +386,11 @@ impl fmt::Display for Verdict {
 ///
 /// Workers are told to lead with the verdict and overwhelmingly do, but the
 /// shapes vary in practice — `PASS`, `PASS (ready for the merge queue)`,
-/// `verdict: done`, `done; commits: …`, `REVISE; …`. Only the FIRST line is
+/// `verdict: done`, `done; commits: …`, `REVISE; …`, `PASSED`, `**PASS**`,
+/// `Verdict - PASS`. Leading markdown emphasis (`*`, `_`, `` ` ``) and a
+/// `verdict` lead-in separated by `:`, a dash or whitespace are ignored; the
+/// accepted tokens are `pass`, `passed`, `approved`, `done`, `complete`,
+/// `revise`, `fail`, `failed` and `blocked`. Only the FIRST line is
 /// considered, and only its leading token: a report body that merely discusses
 /// a failure ("no remaining blocking defect was found") must never read as one.
 pub fn verdict_of(report: Option<&str>) -> Verdict {
@@ -397,21 +401,29 @@ pub fn verdict_of(report: Option<&str>) -> Verdict {
     else {
         return Verdict::None;
     };
-    // Strip a `verdict:` lead-in, then take the first word, unpunctuated.
-    let line = line.trim();
-    let rest = line
-        .strip_prefix("verdict:")
-        .or_else(|| line.strip_prefix("Verdict:"))
-        .or_else(|| line.strip_prefix("VERDICT:"))
-        .unwrap_or(line)
-        .trim_start();
+    // Strip markdown emphasis and a `verdict` lead-in (`verdict:`,
+    // `Verdict - `, `**Verdict:**`), then take the first word, unpunctuated.
+    const EMPHASIS: &[char] = &['*', '_', '`'];
+    let line = line.trim().trim_start_matches(EMPHASIS);
+    let rest = match line.get(..7) {
+        Some(head) if head.eq_ignore_ascii_case("verdict") => {
+            let after = &line[7..];
+            let body = after.trim_start_matches(|c: char| {
+                EMPHASIS.contains(&c) || c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—')
+            });
+            // `verdicts`/`verdicted` is not a lead-in: require a separator.
+            if body.len() < after.len() { body } else { line }
+        }
+        _ => line,
+    };
+    let rest = rest.trim_start_matches(EMPHASIS);
     let token: String = rest
         .chars()
         .take_while(|c| c.is_alphabetic())
         .collect::<String>()
         .to_ascii_lowercase();
     match token.as_str() {
-        "pass" | "approved" | "done" | "complete" => Verdict::Pass,
+        "pass" | "passed" | "approved" | "done" | "complete" => Verdict::Pass,
         "revise" => Verdict::Revise,
         "fail" | "failed" => Verdict::Fail,
         "blocked" => Verdict::Blocked,
@@ -1012,6 +1024,27 @@ mod tests {
         ] {
             assert_eq!(verdict_of(Some(report)), want, "report: {report:?}");
         }
+    }
+
+    #[test]
+    fn verdict_accepts_passed_emphasis_and_dashed_lead_ins() {
+        for (report, want) in [
+            ("PASSED", Verdict::Pass),
+            ("**PASS**", Verdict::Pass),
+            ("**PASS** — gate green", Verdict::Pass),
+            ("Verdict - PASS", Verdict::Pass),
+            ("**Verdict:** PASS", Verdict::Pass),
+            ("verdict: **FAIL**", Verdict::Fail),
+            ("_BLOCKED_ on credentials", Verdict::Blocked),
+            // A word that merely starts with `verdict` is not a lead-in.
+            ("verdicts pending", Verdict::None),
+        ] {
+            assert_eq!(verdict_of(Some(report)), want, "report: {report:?}");
+        }
+        // The point of reading these: an emphasised PASS without a gate line
+        // is flagged instead of silently skipped.
+        assert!(pass_without_gate_evidence("**PASS**\nlooks good"));
+        assert!(pass_without_gate_evidence("PASSED"));
     }
 
     #[test]
