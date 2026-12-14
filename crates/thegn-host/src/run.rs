@@ -15809,31 +15809,31 @@ async fn event_loop<T: Terminal>(
         }
         let plugin_backlog = !plugin_rx.is_empty();
         crate::handlers::plugins::flush_alerts(&mut plugins_state);
-        let modals = crate::handlers::plugin_apps::HostModals::from_flags([
-            active_menu.is_some(),
-            palette.is_some(),
-            host_input.is_some(),
-            git_input.is_some(),
-            rollback.is_some(),
-            wizard_ui.is_some(),
-            env_wizard_ui.is_some(),
-            terminal_wizard_ui.is_some(),
-            workspace_picker.is_some(),
-            help_overlay.is_some(),
-            theme_builder.is_some(),
-            monitor.is_some(),
-            diff_view.is_some(),
-            board.is_some(),
-            pr_view.is_some(),
-            bar_detail.is_some(),
-            replay.is_some(),
-            search.is_some(),
-            search_replace.is_some(),
-            onboarding.active(),
-            !which_key.is_empty(),
-            which_key_filter.is_some(),
-            hover_popup.is_some(),
-        ]);
+        let modals = crate::handlers::plugin_apps::HostModals {
+            active_menu: active_menu.is_some(),
+            palette: palette.is_some(),
+            host_input: host_input.is_some(),
+            git_input: git_input.is_some(),
+            rollback: rollback.is_some(),
+            wizard_ui: wizard_ui.is_some(),
+            env_wizard_ui: env_wizard_ui.is_some(),
+            terminal_wizard_ui: terminal_wizard_ui.is_some(),
+            workspace_picker: workspace_picker.is_some(),
+            help_overlay: help_overlay.is_some(),
+            theme_builder: theme_builder.is_some(),
+            monitor: monitor.is_some(),
+            diff_view: diff_view.is_some(),
+            board: board.is_some(),
+            pr_view: pr_view.is_some(),
+            bar_detail: bar_detail.is_some(),
+            replay: replay.is_some(),
+            search: search.is_some(),
+            search_replace: search_replace.is_some(),
+            onboarding: onboarding.active(),
+            which_key: !which_key.is_empty(),
+            which_key_filter: which_key_filter.is_some(),
+            hover_popup: hover_popup.is_some(),
+        };
         dirty |= crate::handlers::plugin_apps::sync(
             &mut app_host,
             &mut plugins_state,
@@ -23742,7 +23742,10 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // The git filter line eats printable keys while editing.
-                if focus.panel() && panel_ui.git.filter.as_ref().is_some_and(|f| f.editing) {
+                if forced_palette_action.is_none()
+                    && focus.panel()
+                    && panel_ui.git.filter.as_ref().is_some_and(|f| f.editing)
+                {
                     let mut consumed = true;
                     match k.key {
                         KeyCode::Enter => {
@@ -23788,7 +23791,8 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Notifications filter editing.
-                if focus.panel()
+                if forced_palette_action.is_none()
+                    && focus.panel()
                     && panel_ui.open == crate::panel::Section::Notifications
                     && panel_ui.notifications_filter_editing
                 {
@@ -23820,7 +23824,8 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Logs filter editing: intercept printable keys and routing.
-                if focus.panel()
+                if forced_palette_action.is_none()
+                    && focus.panel()
                     && panel_ui.open == crate::panel::Section::Logs
                     && panel_ui.logs_filter_editing
                 {
@@ -23855,7 +23860,8 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Keys filter editing mirrors Logs, including Esc-clears.
-                if focus.panel()
+                if forced_palette_action.is_none()
+                    && focus.panel()
                     && panel_ui.open == crate::panel::Section::Keys
                     && panel_ui.keys_filter_editing
                 {
@@ -23888,7 +23894,8 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Files filter editing: intercept printable keys and routing.
-                if focus.panel()
+                if forced_palette_action.is_none()
+                    && focus.panel()
                     && panel_ui.open == crate::panel::Section::Files
                     && panel_ui.files_filter_editing
                 {
@@ -23921,7 +23928,8 @@ async fn event_loop<T: Terminal>(
                 }
                 // Tests filter editing lives in TestPanelState so it survives
                 // the panel's normal UI refreshes.
-                if focus.panel()
+                if forced_palette_action.is_none()
+                    && focus.panel()
                     && panel_ui.open == crate::panel::Section::Tests
                     && panel_ui.tests.filter_editing
                 {
@@ -25011,7 +25019,8 @@ async fn event_loop<T: Terminal>(
                 // so the alert badges past LOC are reachable, Enter opens the
                 // focused item's detail view, Esc returns to the center;
                 // everything else is swallowed (bars never forward to a pane).
-                if focus.bar()
+                if forced_palette_action.is_none()
+                    && focus.bar()
                     && !k.modifiers.contains(Modifiers::CTRL)
                     && !k.modifiers.contains(Modifiers::ALT)
                 {
@@ -32903,6 +32912,72 @@ mod branch_shortcut_status_tests {
                 "missing no-selection status: {arm}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_action_preemption_tests {
+    #[test]
+    fn bar_and_panel_filters_leave_plugin_actions_for_dispatch() {
+        let source = include_str!("run.rs");
+        assert!(source.contains(
+            "if forced_palette_action.is_none()\n                    && focus.bar()"
+        ));
+
+        let filters = source
+            .split_once("// The git filter line eats printable keys while editing.")
+            .and_then(|(_, rest)| rest.split_once("// Modal: when the replay overlay is open"))
+            .map(|(filters, _)| filters)
+            .expect("panel filter handlers");
+        assert_eq!(
+            filters.matches("if forced_palette_action.is_none()").count(),
+            6,
+            "every panel filter handler must leave forced plugin actions for dispatch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod plugin_host_modal_snapshot_tests {
+    #[test]
+    fn host_modal_snapshot_names_every_overlay_field() {
+        let source = include_str!("run.rs");
+        let modals = source
+            .split_once("let modals = crate::handlers::plugin_apps::HostModals {")
+            .and_then(|(_, rest)| rest.split_once("\n        };").map(|(literal, _)| literal))
+            .expect("host modal snapshot literal");
+
+        for field in [
+            "active_menu",
+            "palette",
+            "host_input",
+            "git_input",
+            "rollback",
+            "wizard_ui",
+            "env_wizard_ui",
+            "terminal_wizard_ui",
+            "workspace_picker",
+            "help_overlay",
+            "theme_builder",
+            "monitor",
+            "diff_view",
+            "board",
+            "pr_view",
+            "bar_detail",
+            "replay",
+            "search",
+            "search_replace",
+            "onboarding",
+            "which_key",
+            "which_key_filter",
+            "hover_popup",
+        ] {
+            assert!(
+                modals.contains(&format!("            {field}:")),
+                "host modal snapshot omits {field}"
+            );
+        }
+        assert!(!modals.contains("from_flags"));
     }
 }
 
