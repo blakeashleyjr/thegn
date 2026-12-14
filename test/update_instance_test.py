@@ -276,6 +276,38 @@ class DevTests(Base):
         self.assertTrue(argv[2].endswith("scripts/dev_live.py"))
         self.assertEqual(argv[-2:], ["--level", "debug"])
 
+    def test_dev_update_entrypoint_refuses_stable_record_destination(self):
+        layout = self.root / "instance-layout.txt"
+        layout.write_text(
+            "stable_binary=.dev/bin/thegn.build.json\n"
+            "dev_binary=.dev/bin/thegn\n"
+            "dev_root=.dev\n"
+            "dev_state=.dev/state\n"
+            "dev_home=.dev/home\n"
+            "dev_config=.config/thegn-dev\n"
+        )
+        stable = self.home / ".dev/bin/thegn.build.json"
+        stable.parent.mkdir(parents=True)
+        stable.write_bytes(b"stable binary")
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=release)
+
+        def install_from_update(argv, **_kwargs):
+            ctx.calls.append(("inherit", list(argv)))
+            return upd.dev_live.main(argv[3:], home=self.home)
+
+        ctx.run_inherit = install_from_update
+        with patch.object(upd, "INSTANCE_LAYOUT_FILE", layout), \
+                patch.object(upd.dev_live, "INSTANCE_LAYOUT_FILE", layout), \
+                patch.object(upd.dev_live, "real_home", return_value=self.home), \
+                patch.object(upd.dev_live, "validate_config"), \
+                patch.object(upd.dev_live, "dev_daemons", return_value=[]):
+            with self.assertRaisesRegex(upd.dev_live.Refusal, "record path matches the stable binary path"):
+                upd.cmd_dev(ctx, ["release", "--yes", "--no-launch"])
+
+        self.assertEqual(stable.read_bytes(), b"stable binary")
+        self.assertFalse((self.home / ".dev/bin/thegn").exists())
+
     def test_latest_release_refuses_to_downgrade_dev(self):
         script_binary(self.home / ".thegn-devel/bin/thegn", "0.1.0-alpha.139")
         release = make_release(self.root, "v0.1.0-alpha.138", "0.1.0-alpha.138")
