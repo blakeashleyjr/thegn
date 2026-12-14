@@ -590,6 +590,19 @@ impl WorkspaceStore for Db {
             .map_err(Into::into)
     }
 
+    /// Whether another registered worktree records the same remote location.
+    /// Shared legacy SSH paths must not be removed when one row is brought
+    /// back locally.
+    pub fn worktree_location_used_by_other(&self, wt: &str, location: &str) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree != ?1 AND location = ?2)",
+                params![wt, location],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     /// The (local) repo root recorded for a worktree — needed for the per-repo
     /// `.thegn` overlay when the worktree itself lives remote.
     fn repo_root_for(&self, wt: &str) -> Result<Option<String>> {

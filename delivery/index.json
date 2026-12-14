@@ -950,18 +950,6 @@
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
     },
     {
-      "change": "add-session-list-live-state",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3144",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
-    },
-    {
       "change": "add-session-input-idempotency",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -972,6 +960,18 @@
         }
       ],
       "summary": "Add bounded in-memory Idempotency-Key replay protection to HTTP sessions.input."
+    },
+    {
+      "change": "add-session-list-live-state",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3144",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Expose live agent state and agent identity in session-list rows; centralized gate verification remains open."
     },
     {
       "change": "add-skills-registry",
@@ -3627,6 +3627,19 @@
         }
       ],
       "summary": "Make crowded tab strips fully reachable through aligned overflow controls, wheel navigation and full-title hover; centralized compile and test evidence remain."
+    },
+    {
+      "change": "the-3477-ssh-seed-path-safety",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3477",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Keep SSH seeded worktrees distinct and contain teardown, preserve shared legacy checkouts, and enable bwrap SSH config only when its generated path is visible.",
+      "delivered_at": "2026-12-14"
     },
     {
       "change": "the-536d-macos-sandbox-exec",
