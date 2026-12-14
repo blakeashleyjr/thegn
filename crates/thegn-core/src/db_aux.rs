@@ -2130,6 +2130,45 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn update_pr_status_if_unsettled(
+        &self,
+        key: &str,
+        status: &str,
+        blocker: Option<&str>,
+        detail: Option<&str>,
+        last_head_oid: Option<&str>,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE pr_queue SET
+               status=?2,
+               blocker=COALESCE(?3, blocker),
+               detail=COALESCE(?4, detail),
+               ci_rerun_head=CASE WHEN ?5 IS NOT NULL AND last_head_oid IS NOT ?5
+                                  THEN NULL ELSE ci_rerun_head END,
+               admission_refusal=CASE
+                   WHEN ?5 IS NOT NULL AND admission_refusal_head IS NOT ?5
+                   THEN NULL ELSE admission_refusal END,
+               admission_refusal_head=CASE
+                   WHEN ?5 IS NOT NULL AND admission_refusal_head IS NOT ?5
+                   THEN NULL ELSE admission_refusal_head END,
+               last_head_oid=COALESCE(?5, last_head_oid),
+               updated_at=?6
+             WHERE key=?1 AND status NOT IN ('merged', 'closed', 'needs_human')
+               AND (agent_claim_owner IS NULL OR agent_claim_lease_until_ms IS NULL
+                    OR agent_claim_lease_until_ms < ?7)",
+            params![
+                key,
+                status,
+                blocker,
+                detail,
+                last_head_oid,
+                util::now(),
+                util::now_ms()
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn record_pr_agent_refusal(
         &self,
         key: &str,
@@ -2459,6 +2498,7 @@ impl WorktreeAuxStore for Db {
                         ELSE admission_refusal_head END,
                     updated_at=?4
              WHERE key=?1 AND last_head_oid IS ?2
+               AND status NOT IN ('merged', 'closed', 'needs_human')
                AND (ci_rerun_head IS NULL OR ci_rerun_head <> ?3)",
             params![key, expected_head, head, util::now()],
         )?;

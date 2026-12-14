@@ -51,10 +51,7 @@ pub fn classify_merge(
         return if status.state.eq_ignore_ascii_case("CLOSED") {
             MergeOutcome::Closed
         } else {
-            MergeOutcome::Unknown(format!(
-                "forge reports unexpected PR state {}",
-                status.state
-            ))
+            MergeOutcome::Unknown("forge reports an unexpected PR state".into())
         };
     }
 
@@ -134,7 +131,7 @@ mod tests {
                     Some(&status("LOCKED", "reviewed")),
                     Some("reviewed")
                 ),
-                MergeOutcome::Unknown("forge reports unexpected PR state LOCKED".into())
+                MergeOutcome::Unknown("forge reports an unexpected PR state".into())
             );
         }
         // A forge that reports no state keeps the old open-PR classification.

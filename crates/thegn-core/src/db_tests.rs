@@ -1357,6 +1357,21 @@ fn pr_ci_rerun_reservation_is_atomic_and_head_changes_rearm_it() {
         db.reserve_pr_ci_rerun("/repo#7", Some("head-b"), "head-b")
             .unwrap()
     );
+    db.update_pr_status("/repo#7", "needs_human", None, Some("manual hold"), None)
+        .unwrap();
+    assert!(
+        !db.update_pr_status_if_unsettled("/repo#7", "merging", None, None, Some("head-b"))
+            .unwrap(),
+        "a settled hold must refuse the merge admission write"
+    );
+    assert!(
+        !db.reserve_pr_ci_rerun("/repo#7", Some("head-b"), "head-c")
+            .unwrap(),
+        "a settled hold must refuse a rerun reservation"
+    );
+    let row = db.list_pr_queue().unwrap().remove(0);
+    assert_eq!(row.status, "needs_human");
+    assert_eq!(row.detail.as_deref(), Some("manual hold"));
 }
 
 #[test]

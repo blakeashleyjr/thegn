@@ -340,6 +340,12 @@ notifications or status text.
 - **THEN** the pre-effect re-attestation refuses the effect, the row stays
   `needs_human`, and the other dispatcher's reason stays in its detail
 
+#### Scenario: Settled rows require explicit re-watch before effects
+
+- **WHEN** a queue pass receives a row already in a settled status
+- **THEN** merge, CI rerun, and agent dispatch are refused until a user
+  explicitly re-watches the row
+
 #### Scenario: An ambiguous merge result stays unknown
 
 - **WHEN** a merge request may have reached the forge but no matching outcome

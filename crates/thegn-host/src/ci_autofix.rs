@@ -676,17 +676,26 @@ fn consider_candidate_with_forge(
         return;
     }
     if let Err(reason) = crate::pr_driver::reattest(db, provider, &loc, &item, &fetched) {
-        let detail = reason.replace("before effect", "before agent dispatch");
-        let moved = detail.contains("head moved before agent dispatch");
-        let status = if moved {
-            PrqStatus::Watching
-        } else {
-            PrqStatus::NeedsHuman
-        };
-        if let Err(error) =
-            db.update_pr_status(&item.key, status.as_str(), None, Some(&detail), None)
-        {
-            tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist pre-dispatch attestation hold");
+        let held = matches!(&reason, crate::pr_driver::ReattestRefusal::Held { .. });
+        let moved = matches!(&reason, crate::pr_driver::ReattestRefusal::HeadMoved);
+        let detail = reason
+            .message()
+            .replace("before effect", "before agent dispatch");
+        if !held {
+            let status = if moved {
+                PrqStatus::Watching
+            } else {
+                PrqStatus::NeedsHuman
+            };
+            if let Err(error) = db.update_pr_status_if_unsettled(
+                &item.key,
+                status.as_str(),
+                None,
+                Some(&detail),
+                None,
+            ) {
+                tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist pre-dispatch attestation hold");
+            }
         }
         notify(format!("CI autofix for PR #{} held: {detail}", item.number));
         return;

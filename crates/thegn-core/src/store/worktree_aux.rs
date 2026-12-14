@@ -639,6 +639,18 @@ pub trait WorktreeAuxStore {
         last_head_oid: Option<&str>,
     ) -> Result<()>;
 
+    /// Update a queued PR status only while its current status remains
+    /// actionable. Settled rows are never reopened implicitly by a queue pass.
+    /// Returns false when the row is missing, settled, or held by a live agent.
+    fn update_pr_status_if_unsettled(
+        &self,
+        key: &str,
+        status: &str,
+        blocker: Option<&str>,
+        detail: Option<&str>,
+        last_head_oid: Option<&str>,
+    ) -> Result<bool>;
+
     /// Record a refresh note on a queued PR without touching its status, blocker
     /// or head. A failed forge fetch is a fact about the network, never a verdict
     /// about the PR, so it must not rewrite a hold another writer set. Fenced by a
