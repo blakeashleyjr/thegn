@@ -28,3 +28,33 @@ CI workflow-dispatch gate builds this output and `.#default`.
 - **WHEN** a maintainer verifies release readiness before creating a tag
 - **THEN** the x86_64-linux-capable builder builds `packages.x86_64-linux.thegn-musl`
   and fails if the Nix bridge derivation does not link
+
+### Requirement: Tarball install instructions verify before installation
+
+Documented tarball install commands SHALL download into a private staging
+directory, require a sidecar entry naming the expected archive, and verify that
+archive's digest before extraction or replacement of an installed binary.
+Downloads SHALL fail on HTTP errors. Optional provenance verification SHALL be
+available before extraction and installation, and SHALL stop installation when
+requested verification fails.
+
+#### Scenario: checksum rejects a corrupt archive
+
+- **WHEN** a user follows the documented tarball install commands with an
+  archive whose checksum does not match
+- **THEN** the commands stop before extraction and leave the existing install
+  untouched
+
+#### Scenario: sidecar names a different archive
+
+- **WHEN** a user follows the documented tarball install commands with a
+  sidecar that verifies another filename
+- **THEN** the commands stop before extraction and leave the existing install
+  untouched
+
+#### Scenario: requested provenance verification fails
+
+- **WHEN** a user enables provenance verification and GitHub attestation
+  verification fails
+- **THEN** the commands stop before extraction and leave the existing install
+  untouched
