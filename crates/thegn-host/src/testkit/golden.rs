@@ -172,6 +172,8 @@ fn synthetic(matcher: &str, fixture: &str) -> Vec<panel::TestNode> {
         started_at: std::time::SystemTime::UNIX_EPOCH,
         truncated: false,
         stdout_stderr: fixture.to_string(),
+        stdout: fixture.to_string(),
+        report_nodes: None,
         end: task::RunEnd::Exited,
     };
     task::parse_task_outcome(&outcome)

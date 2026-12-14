@@ -109,6 +109,7 @@ struct CapRun {
 #[derive(Default)]
 struct ReaderState {
     capture: Vec<u8>,
+    stdout_capture: Vec<u8>,
     produced: usize,
     live_tail: Vec<u8>,
 }
@@ -133,6 +134,12 @@ impl ReaderState {
                 self.live_tail.drain(..start);
             }
         }
+    }
+
+    fn push_stdout(&mut self, bytes: &[u8]) {
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(self.stdout_capture.len());
+        self.stdout_capture
+            .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
     }
 
     fn tail(&self) -> String {
@@ -352,6 +359,7 @@ struct CapOutput {
     /// True iff this exact slot generation was cancelled by the user.
     stopped: bool,
     text: String,
+    stdout: String,
 }
 
 /// Private `CARGO_TARGET_DIR` for thegn-spawned cargo, so discovery/tests
@@ -558,6 +566,7 @@ fn run_capped_argv(
             timed_out: false,
             stopped: true,
             text: "superseded by a newer run".into(),
+            stdout: String::new(),
         };
     }
 
@@ -609,9 +618,12 @@ fn run_capped_argv(
         &mut cmd,
         &proc_limits,
         &cancel,
-        &mut |_which: thegn_proc::Which, bytes: &[u8]| {
+        &mut |which: thegn_proc::Which, bytes: &[u8]| {
             if let Ok(mut state) = state.lock() {
                 state.push(bytes, with_tail);
+                if which == thegn_proc::Which::Stdout {
+                    state.push_stdout(bytes);
+                }
             }
             if live {
                 match signal_tx.try_send(()) {
@@ -644,23 +656,25 @@ fn run_capped_argv(
             timed_out: false,
             stopped,
             text,
+            stdout: String::new(),
         };
     }
 
-    let (mut buf, truncated) = match state.lock() {
+    let (mut buf, truncated, stdout) = match state.lock() {
         Ok(state) => {
             let capture = state.capture.clone();
             let truncated = state.produced > capture.len();
+            let stdout = String::from_utf8_lossy(&state.stdout_capture).into_owned();
             let text = if keep_end && truncated {
                 head_and_end(capture, &state.live_tail, state.produced)
             } else {
                 capture
             };
-            (text, truncated)
+            (text, truncated, stdout)
         }
         Err(error) => {
             tracing::debug!(target: "thegn::tasks", %error, "job output state lock poisoned");
-            (Vec::new(), false)
+            (Vec::new(), false, String::new())
         }
     };
     if let Some(note) = &outcome.note {
@@ -673,6 +687,7 @@ fn run_capped_argv(
         timed_out: outcome.timed_out,
         stopped,
         text: String::from_utf8_lossy(&buf).into_owned(),
+        stdout,
     }
 }
 
@@ -682,6 +697,13 @@ fn register_slot(slot: &str, generation: u64, cancel: Arc<AtomicBool>) -> bool {
         cancel.store(true, Ordering::Release);
         return false;
     };
+    let mut latest = latest_generations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if latest.get(slot).is_some_and(|current| *current > generation) {
+        cancel.store(true, Ordering::Release);
+        return false;
+    }
     if let Some((current, _)) = map.get(slot)
         && *current > generation
     {
@@ -691,8 +713,14 @@ fn register_slot(slot: &str, generation: u64, cancel: Arc<AtomicBool>) -> bool {
     if let Some((_, previous)) = map.remove(slot) {
         previous.store(true, Ordering::Release);
     }
+    latest.insert(slot.to_string(), generation);
     map.insert(slot.to_string(), (generation, cancel));
     true
+}
+
+fn latest_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Consume this run's stop mark while holding the registry lock used to decide
@@ -745,6 +773,8 @@ pub struct TaskOutcome {
     pub started_at: SystemTime,
     pub truncated: bool,
     pub stdout_stderr: String,
+    pub stdout: String,
+    pub report_nodes: Option<Vec<TestNode>>,
     pub end: RunEnd,
 }
 
@@ -763,6 +793,8 @@ pub fn failed_test_run_outcome(
         started_at: SystemTime::now(),
         truncated: false,
         stdout_stderr: format!("test run did not complete: {error}"),
+        stdout: String::new(),
+        report_nodes: None,
         end: RunEnd::Exited,
     }
 }
@@ -1112,11 +1144,18 @@ fn has_just_test(worktree: &Path) -> bool {
                 if line.chars().next().is_some_and(|ch| ch.is_whitespace()) {
                     return false;
                 }
-                let Some(token) = line.split_whitespace().next() else {
+                let header = line.strip_prefix('@').unwrap_or(line);
+                let Some(rest) = header.strip_prefix("test") else {
                     return false;
                 };
-                let recipe = token.strip_prefix('@').unwrap_or(token);
-                recipe == "test" || recipe.strip_suffix(':') == Some("test")
+                if rest.starts_with(':') {
+                    return !rest.starts_with(":=");
+                }
+                if rest.chars().next().is_some_and(char::is_whitespace) {
+                    let parameters = rest.trim_start();
+                    return !parameters.starts_with("::=") && !parameters.starts_with(":=");
+                }
+                false
             })
         {
             return true;
@@ -1307,6 +1346,12 @@ fn run_task_in(
     } else {
         RunEnd::Exited
     };
+    let report_nodes = match (&task.ingestion, &task.report_glob) {
+        (crate::panel::Ingestion::Report, Some(glob)) => Some(
+            crate::testkit::report::parse_glob_since(&worktree, glob, started_at),
+        ),
+        _ => None,
+    };
     TaskOutcome {
         worktree: worktree.to_string_lossy().into_owned(),
         generation,
@@ -1321,6 +1366,8 @@ fn run_task_in(
         started_at,
         truncated: out.truncated,
         stdout_stderr: out.text,
+        stdout: out.stdout,
+        report_nodes,
         end,
     }
 }
@@ -1784,10 +1831,10 @@ fn discovery_test_name(matcher: &str, line: &str) -> Option<String> {
 pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
     use crate::panel::Ingestion;
     // Structured ingestion is preferred where the runner provides it; text
-    // scraping is the fragile fallback. Report-file ingestion lands in a later
-    // phase (parsed from disk by the caller, not from captured stdout).
+    // scraping is the fragile fallback. Report files were already read on the
+    // blocking worker and are carried on the outcome as parsed nodes.
     if outcome.task.ingestion == Ingestion::Json {
-        let nodes = crate::testkit::json::parse(&outcome.task.matcher, &outcome.stdout_stderr);
+        let nodes = crate::testkit::json::parse(&outcome.task.matcher, &outcome.stdout);
         if !nodes.is_empty() {
             return nodes;
         }
@@ -1795,7 +1842,7 @@ pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
         // (e.g. the runner failed before emitting any events).
     }
     if outcome.task.ingestion == Ingestion::Tap {
-        let nodes = crate::testkit::tap::parse(&outcome.stdout_stderr);
+        let nodes = crate::testkit::tap::parse(&outcome.stdout);
         if !nodes.is_empty() {
             return nodes;
         }
@@ -1805,13 +1852,10 @@ pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
         // File-based report (Maven/Gradle/sbt/.NET/PHP) when a glob is set;
         // otherwise the runner wrote the report to stdout (e.g. deno --reporter
         // junit), so parse the captured output directly.
-        let nodes = match &outcome.task.report_glob {
-            Some(glob) => crate::testkit::report::parse_glob_since(
-                Path::new(&outcome.worktree),
-                glob,
-                outcome.started_at,
-            ),
-            None => crate::testkit::report::parse_report(&outcome.stdout_stderr),
+        let nodes = match (&outcome.task.report_glob, &outcome.report_nodes) {
+            (Some(_), Some(nodes)) => nodes.clone(),
+            (Some(_), None) => Vec::new(),
+            (None, _) => crate::testkit::report::parse_report(&outcome.stdout),
         };
         if !nodes.is_empty() {
             return nodes;
@@ -2150,6 +2194,8 @@ mod tests {
             started_at: SystemTime::now(),
             truncated: false,
             stdout_stderr: "error at src/lib.rs:7:1".into(),
+            stdout: String::new(),
+            report_nodes: None,
             end: RunEnd::Exited,
         };
         let nodes = parse_task_outcome(&outcome);
@@ -2376,6 +2422,12 @@ mod tests {
             started_at: SystemTime::UNIX_EPOCH,
             truncated: false,
             stdout_stderr: String::new(),
+            stdout: String::new(),
+            report_nodes: Some(crate::testkit::report::parse_glob_since(
+                &wt,
+                "target/surefire-reports/*.xml",
+                SystemTime::UNIX_EPOCH,
+            )),
             end: RunEnd::Exited,
         };
         let nodes = parse_task_outcome(&outcome);
@@ -2395,28 +2447,47 @@ mod tests {
         let wt = temp_dir("stale-report");
         let reports = wt.join("target/surefire-reports");
         std::fs::create_dir_all(&reports).unwrap();
+        let stale_report = reports.join("TEST-OldTests.xml");
         std::fs::write(
-            reports.join("TEST-OldTests.xml"),
+            &stale_report,
             r#"<testsuite><testcase name="stale" classname="Old"/></testsuite>"#,
+        )
+        .unwrap();
+        std::fs::File::open(stale_report)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let started_at = SystemTime::now();
+        std::fs::write(
+            reports.join("TEST-During.xml"),
+            r#"<testsuite><testcase name="fresh" classname="During"/></testsuite>"#,
         )
         .unwrap();
         let task = TestTask::new("maven", "mvn -q test", "junit")
             .with_ingestion(crate::panel::Ingestion::Report)
             .with_report_glob("target/surefire-reports/*.xml");
+        let report_nodes = crate::testkit::report::parse_glob_since(
+            &wt,
+            "target/surefire-reports/*.xml",
+            started_at,
+        );
         let outcome = TaskOutcome {
             worktree: wt.to_string_lossy().into_owned(),
             generation: 1,
             task,
             exit_code: Some(1),
             duration_ms: 1,
-            started_at: SystemTime::now() + Duration::from_secs(1),
+            started_at,
             truncated: false,
             stdout_stderr: "compilation failed".into(),
+            stdout: String::new(),
+            report_nodes: Some(report_nodes),
             end: RunEnd::Exited,
         };
         let nodes = parse_task_outcome(&outcome);
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].id, "maven");
+        assert!(nodes.iter().any(|node| node.id == "maven" && node.state == TestState::Fail));
+        assert!(!nodes.iter().any(|node| node.id.contains("OldTests")));
+        assert!(nodes.iter().any(|node| node.id == "During::fresh"));
         let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
@@ -2722,15 +2793,21 @@ mod tests {
         }
         for (with_live, stdout) in [(true, true), (true, false), (false, true)] {
             let mut whole = ReaderState::default();
-            whole.push(&bytes, with_live, stdout);
+            whole.push(&bytes, with_live);
+            if stdout {
+                whole.push_stdout(&bytes);
+            }
             let mut chunked = ReaderState::default();
             for chunk in bytes.chunks(777) {
-                chunked.push(chunk, with_live, stdout);
+                chunked.push(chunk, with_live);
+                if stdout {
+                    chunked.push_stdout(chunk);
+                }
             }
             assert_eq!(chunked.produced, whole.produced);
             assert_eq!(chunked.produced, bytes.len());
+            assert_eq!(chunked.capture, whole.capture);
             assert_eq!(chunked.stdout_capture, whole.stdout_capture);
-            assert_eq!(chunked.stderr_capture, whole.stderr_capture);
             assert_eq!(chunked.tail(), whole.tail());
             // Only a live reader keeps a tail; a capture-only push leaves it empty.
             if with_live {
@@ -2739,6 +2816,24 @@ mod tests {
                 assert!(chunked.tail().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn stderr_cannot_evict_or_corrupt_structured_stdout() {
+        let mut state = ReaderState::default();
+        state.push(&vec![b'x'; MAX_CAPTURE_BYTES], false);
+        let json = b"{\"type\":\"test\",\"name\":\"kept\",\"event\":\"ok\"}\n";
+        for chunk in json.chunks(3) {
+            state.push(chunk, false);
+            state.push_stdout(chunk);
+        }
+        assert_eq!(state.capture.len(), MAX_CAPTURE_BYTES);
+        assert_eq!(state.stdout_capture, json);
+        let parsed = crate::testkit::json::parse(
+            "nextest",
+            &String::from_utf8_lossy(&state.stdout_capture),
+        );
+        assert!(parsed.iter().any(|node| node.id.contains("kept")), "{parsed:?}");
     }
 
     #[test]
@@ -3879,9 +3974,9 @@ fn discover_package_json(worktree: &Path) -> Vec<Task> {
 }
 
 fn discover_cargo_toml(worktree: &Path) -> Vec<Task> {
-    let Ok(text) = std::fs::read_to_string(worktree.join("Cargo.toml")) else {
+    if std::fs::read_to_string(worktree.join("Cargo.toml")).is_err() {
         return Vec::new();
-    };
+    }
     let mut tasks = vec![
         make_task("cargo build", "cargo build", TaskKind::Build),
         make_task("cargo test", "cargo test --workspace", TaskKind::Test),
@@ -3890,29 +3985,26 @@ fn discover_cargo_toml(worktree: &Path) -> Vec<Task> {
         make_task("cargo check", "cargo check --workspace", TaskKind::Lint),
     ];
     // Cargo aliases belong to .cargo/config.toml or the legacy .cargo/config.
-    let alias_text = [".cargo/config.toml", ".cargo/config"]
+    let alias_text = [".cargo/config", ".cargo/config.toml"]
         .into_iter()
         .find_map(|name| std::fs::read_to_string(worktree.join(name)).ok())
         .unwrap_or_default();
-    let mut in_alias = false;
-    for line in alias_text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[alias]" {
-            in_alias = true;
+    let aliases = alias_text
+        .parse::<toml::Value>()
+        .ok()
+        .and_then(|value| value.get("alias").and_then(toml::Value::as_table).cloned())
+        .unwrap_or_default();
+    for (name, value) in aliases {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
             continue;
         }
-        if trimmed.starts_with('[') {
-            in_alias = false;
-        }
-        if in_alias && let Some(eq) = trimmed.find('=') {
-            let name = trimmed[..eq].trim().trim_matches('"');
-            let val = trimmed[eq + 1..].trim().trim_matches(['"', '\'']);
-            if !name.is_empty() {
-                let cmd = format!("cargo {name}");
-                let kind = infer_kind(val);
-                tasks.push(make_task(format!("cargo {name}"), cmd, kind));
-            }
-        }
+        let cmd = format!("cargo {name}");
+        let kind = infer_kind(&value.to_string());
+        tasks.push(make_task(format!("cargo {name}"), cmd, kind));
     }
     tasks
 }
@@ -4091,33 +4183,35 @@ pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
     let mut seen: std::collections::HashSet<(String, u64, String)> =
         std::collections::HashSet::new();
 
-    let lines: Vec<&str> = output.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
+    let mut pending_rustc = None;
+    for line in output.lines() {
         if out.len() >= 500 {
             break;
         }
-        // rustc/cargo: severity header followed by `--> path:line:col`.
-        if let Some((severity_word, message, code)) = parse_rustc_header(line)
-            && let Some(location_line) = lines[index + 1..]
-                .iter()
-                .find(|candidate| candidate.trim_start().starts_with("--> "))
-            && let Some(mut diagnostic) =
-                parse_rustc_location(location_line, severity_word, message, source)
-        {
-            diagnostic.code = code;
-            let key = (
-                diagnostic.file.clone(),
-                diagnostic.line,
-                diagnostic.message.clone(),
-            );
-            if seen.insert(key) {
-                out.push(diagnostic);
+        if let Some(header) = parse_rustc_header(line) {
+            pending_rustc = Some(header);
+            continue;
+        }
+        if line.trim_start().starts_with("--> ") {
+            if let Some((severity_word, message, code)) = pending_rustc.take()
+                && let Some(mut diagnostic) = parse_rustc_location(line, severity_word, &message, source)
+            {
+                diagnostic.code = code;
+                let key = (
+                    diagnostic.file.clone(),
+                    diagnostic.line,
+                    diagnostic.message.clone(),
+                );
+                if seen.insert(key) {
+                    out.push(diagnostic);
+                }
             }
             continue;
         }
         // GCC/clang: file:line:col: severity: message
         // Also handles: file:line: severity: message (no col)
         if let Some(d) = parse_gcc_line(line, source) {
+            pending_rustc = None;
             let key = (d.file.clone(), d.line, d.message.clone());
             if seen.insert(key) {
                 out.push(d);
@@ -4125,6 +4219,7 @@ pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
             continue;
         }
         if let Some(diagnostic) = parse_go_line(line, source) {
+            pending_rustc = None;
             let key = (
                 diagnostic.file.clone(),
                 diagnostic.line,
@@ -4137,6 +4232,7 @@ pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
         }
         // Python/pytest: "FAILED path/test.py::TestClass::test_name"
         if let Some(d) = parse_pytest_line(line, source) {
+            pending_rustc = None;
             let key = (d.file.clone(), d.line, d.message.clone());
             if seen.insert(key) {
                 out.push(d);
@@ -4183,13 +4279,17 @@ fn parse_rustc_location(
 
 fn parse_go_line(line: &str, source: &str) -> Option<ExtractedDiag> {
     let line = line.trim();
-    let mut parts = line.rsplitn(3, ':');
-    let message = parts.next()?.trim();
-    let col = parts.next()?.trim().parse::<u64>().ok()?;
-    let line_and_path = parts.next()?.trim();
+    let (location, message) = line.split_once(": ")?;
+    let message = message.trim();
+    let (line_and_path, col) = location.rsplit_once(':')?;
+    let col = col.parse::<u64>().ok()?;
     let (file, line_no) = line_and_path.rsplit_once(':')?;
     let line_no = line_no.parse::<u64>().ok()?;
-    if file.is_empty() || message.is_empty() || file.contains("://") {
+    if file.is_empty()
+        || message.is_empty()
+        || file.contains("://")
+        || !(file.contains('/') || file.contains('\\') || file.rsplit_once('.').is_some())
+    {
         return None;
     }
     Some(ExtractedDiag {
@@ -4371,13 +4471,36 @@ mod discovery_tests {
         std::fs::create_dir_all(dir.join(".cargo")).unwrap();
         std::fs::write(
             dir.join(".cargo/config.toml"),
-            "[alias]\nci = \"test --workspace\"\n",
+            "[alias] # Cargo permits comments on table headers\nci = \"test --workspace\"\n\"bad;touch-PWNED\" = \"test\"\n",
         )
         .unwrap();
         let tasks = discover_cargo_toml(&dir);
         let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
         assert!(names.contains(&"cargo ci"), "{names:?}");
         assert!(!names.contains(&"cargo wrong"), "{names:?}");
+        assert!(!names.iter().any(|name| name.contains("PWNED")), "{names:?}");
+        assert_eq!(
+            tasks.iter().find(|task| task.name == "cargo ci").unwrap().command,
+            "cargo ci"
+        );
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_cargo_aliases_prefers_legacy_config_when_both_exist() {
+        let dir = temp_dir2("cargo-alias-precedence");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(dir.join(".cargo/config"), "[alias]\nlegacy = \"test\"\n").unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[alias]\nmodern = \"check\"\n",
+        )
+        .unwrap();
+        let tasks = discover_cargo_toml(&dir);
+        let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+        assert!(names.contains(&"cargo legacy"), "{names:?}");
+        assert!(!names.contains(&"cargo modern"), "{names:?}");
         let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
@@ -4388,6 +4511,12 @@ mod discovery_tests {
         assert!(has_just_test(&dir));
         std::fs::write(dir.join("justfile"), "test:=value\n").unwrap();
         assert!(!has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "test := \"value\"\n").unwrap();
+        assert!(!has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "test:build\n").unwrap();
+        assert!(has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "@test:\n    echo ok\n").unwrap();
+        assert!(has_just_test(&dir));
         std::fs::write(dir.join("justfile"), "    test:\n").unwrap();
         assert!(!has_just_test(&dir));
         let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -4407,6 +4536,21 @@ mod discovery_tests {
             Some(2)
         );
         cancel_slot(slot);
+    }
+
+    #[test]
+    fn older_pending_start_is_rejected_after_newer_run_finishes() {
+        let dir = private_temp_dir();
+        let slot = test_slot(dir.path());
+        let newer_cancel = Arc::new(AtomicBool::new(false));
+        assert!(register_slot(&slot, 2, Arc::clone(&newer_cancel)));
+        assert!(!finish_slot(&slot, 2));
+        assert!(!registry().lock().unwrap().contains_key(&slot));
+        assert!(!slot_active(dir.path()));
+        let older_cancel = Arc::new(AtomicBool::new(false));
+        assert!(!register_slot(&slot, 1, Arc::clone(&older_cancel)));
+        assert!(older_cancel.load(Ordering::Acquire));
+        assert!(!slot_active(dir.path()));
     }
 
     #[test]
@@ -4438,6 +4582,33 @@ mod discovery_tests {
             && diag.line == 10
             && diag.col == Some(2)
             && diag.message == "undefined: y"));
+    }
+
+    #[test]
+    fn locationless_rustc_warning_does_not_borrow_the_next_error_location() {
+        let output = "warning: cargo metadata warning\n\
+                      error[E0308]: mismatched types\n\
+                       --> src/main.rs:4:5\n";
+        let diagnostics = extract_diagnostics(output, "cargo");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].file, "src/main.rs");
+        assert_eq!(diagnostics[0].severity, DiagSeverity::Error);
+        assert_eq!(diagnostics[0].message, "mismatched types");
+    }
+
+    #[test]
+    fn extract_diagnostics_preserves_go_message_colons_and_rejects_timestamps() {
+        let output = "./x.go:10:2: undefined: y\nC:\\src\\x.go:11:4: undefined: z: detail\n12:34:56: starting\n";
+        let diagnostics = extract_diagnostics(output, "compiler");
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(diagnostics.iter().any(|diag| {
+            diag.file == "./x.go" && diag.line == 10 && diag.col == Some(2)
+                && diag.message == "undefined: y"
+        }));
+        assert!(diagnostics.iter().any(|diag| {
+            diag.file == "C:\\src\\x.go" && diag.line == 11 && diag.col == Some(4)
+                && diag.message == "undefined: z: detail"
+        }));
     }
 
     #[test]
