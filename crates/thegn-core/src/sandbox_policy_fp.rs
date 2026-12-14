@@ -168,7 +168,11 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
     optional(&mut encoded, "seal_home", spec.seal_home.as_deref());
     // THE-2695: the masks `standard` lays over its read-only `$HOME`. Absent
     // masks add no entries to the encoding.
-    for value in sorted_values(spec.hidden_paths.iter().map(String::as_str)) {
+    for value in sorted_values(
+        spec.hidden_paths
+            .iter()
+            .map(|path| path.to_str().unwrap_or("<non-utf8>")),
+    ) {
         field(&mut encoded, "hidden_path", value);
     }
     // FileAccess has no stable label method yet; its Debug form is the enum's

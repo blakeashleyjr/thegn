@@ -656,6 +656,65 @@ fn prepare_sandbox_env_reuses_failed_podman_probe_and_keeps_warnings() {
     crate::sandbox_fallback_memo::clear_all();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_sandbox_env_refuses_unrepresentable_hidden_paths_before_host_fallback() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let _memo_guard = crate::sandbox_fallback_memo::TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::sandbox_fallback_memo::reset_for_test();
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch
+        .path()
+        .join(std::ffi::OsString::from_vec(b"home-\xff".to_vec()));
+    std::fs::create_dir_all(home.join(".aws")).unwrap();
+    let bin = scratch.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let podman = bin.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let _env = thegn_core::testenv::EnvGuard::set_os(&[
+        ("HOME", home.as_os_str()),
+        ("PATH", path.as_os_str()),
+    ]);
+    thegn_core::sandbox_backend::clear_probe_cache();
+
+    let mut cfg = Config::default();
+    cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+    cfg.sandbox.backend_chain = vec!["podman-rootless".into(), "host".into()];
+    cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+    let worktree = "/wt/non-utf8-home";
+    let key = crate::sandbox_fallback_memo::Key::new("dev", "local", worktree);
+    let generation = crate::config_startup::display()
+        .map_or(0, |admitted| admitted.revision().generation);
+    crate::sandbox_fallback_memo::remember_failure(
+        generation,
+        key,
+        "podman-rootless",
+        "earlier runtime failure",
+    );
+    let loc = GitLoc::from_db(worktree, None);
+    let error = prepare_sandbox_env(&cfg, Path::new("/repo"), worktree, &loc, None, false, None)
+        .expect_err("unrepresentable hidden paths must refuse before host fallback");
+    let halt = error
+        .downcast_ref::<crate::agent::SandboxHalt>()
+        .expect("hidden-path policy must surface as a pane halt");
+    assert!(
+        halt.reason.contains("hidden-path-unrepresentable"),
+        "{}",
+        halt.reason
+    );
+    assert!(halt.reason.contains("\\u{fffd}"), "{}", halt.reason);
+    crate::sandbox_backend::clear_probe_cache();
+    crate::sandbox_fallback_memo::clear_all();
+}
+
 #[test]
 fn vpn_attach_failure_is_classified_by_its_typed_error() {
     let error = anyhow::Error::new(super::VpnAttachFailed("fixture failure".into()));

@@ -36,7 +36,7 @@ pub enum EventsCap {
 /// Which event stream to subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
-    /// `exec` + `die`: what ran inside each container (the audit panel's
+    /// `exec` + `exec_died`: what ran inside each container (the audit panel's
     /// command log).
     Exec,
     /// `network`: container network attach/detach rows (podman's `network`
@@ -50,7 +50,7 @@ pub enum EventKind {
 pub struct RawEvent {
     /// The container's runtime name (`thegn-{slug}`).
     pub container: String,
-    /// Audit kind (`exec`, `die`, `network`).
+    /// Audit kind (`exec`, `exec_died`, `network`).
     pub kind: String,
     /// Free-form detail (the execID, the network name).
     pub detail: Option<String>,

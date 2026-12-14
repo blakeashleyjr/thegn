@@ -869,6 +869,7 @@ fn refusal_constructor_preserves_each_class_and_field() {
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
+        RefusalClass::HiddenPathUnrepresentable,
     ] {
         let error = refusal(
             &spec,
@@ -909,6 +910,7 @@ fn refusal_remediation_every_class_has_label_and_text() {
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
         RefusalClass::NetworkUnexpressible,
+        RefusalClass::HiddenPathUnrepresentable,
     ] {
         let label = class.label();
         assert!(!label.is_empty());
@@ -8286,9 +8288,71 @@ fn hidden_paths_fixture(backend: Backend) -> (tempfile::TempDir, PathBuf, Sandbo
     );
     sandbox.hidden_paths = [".aws", ".netrc", "code/other"]
         .iter()
-        .map(|rel| home.join(rel).display().to_string())
+        .map(|rel| home.join(rel))
         .collect();
     (temp, home, sandbox)
+}
+
+#[cfg(unix)]
+#[test]
+fn hidden_path_with_non_utf8_name_refuses_lossy_backend_arguments() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut sandbox = spec(Backend::Bwrap);
+    sandbox
+        .hidden_paths
+        .push(PathBuf::from(std::ffi::OsString::from_vec(b"/home/user/caf\xff".to_vec())));
+
+    let error = enter_argv(&sandbox, "true").expect_err("a lossy hidden path must refuse");
+    let EnterError::Refused(refusal) = error else {
+        panic!("expected a typed refusal, got {error:?}");
+    };
+    assert_eq!(refusal.class, RefusalClass::HiddenPathUnrepresentable);
+    assert_eq!(refusal.path.as_deref(), Some("/home/user/caf\u{fffd}"));
+    let rendered = refusal_context(&anyhow::Error::new(EnterError::Refused(refusal)));
+    assert!(rendered.contains("/home/user/caf\\u{fffd}"), "{rendered}");
+    assert!(!rendered.contains('\n'), "{rendered}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resolver_reads_non_utf8_home_from_os_environment() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp
+        .path()
+        .join(std::ffi::OsString::from_vec(b"home-\xff".to_vec()));
+    std::fs::create_dir_all(home.join(".aws")).unwrap();
+    std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+    let podman = temp.path().join("bin/podman");
+    std::fs::write(&podman, "#!/bin/sh\nexit 0\n").unwrap();
+    crate::fsperm::make_executable_for_test(&podman).unwrap();
+    let path = std::ffi::OsString::from(format!(
+        "{}:/usr/bin:/bin",
+        temp.path().join("bin").display()
+    ));
+    let _env = crate::testenv::EnvGuard::set_os(&[
+        ("HOME", home.as_os_str()),
+        ("PATH", path.as_os_str()),
+    ]);
+    crate::sandbox_backend::clear_probe_cache();
+
+    let cfg = crate::config::SandboxConfig {
+        backend: crate::config::SandboxBackend::Podman,
+        backend_chain: vec!["podman".into()],
+        file_access: crate::config::FileAccess::Worktree,
+        on_missing: crate::config::OnMissing::Warn,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/non-utf8-home", None);
+    let spec = resolve(&cfg, &loc, "non-utf8-home").expect("fake Podman resolves");
+    assert!(
+        spec.hidden_paths.contains(&home.join(".aws")),
+        "resolver lost HOME's native bytes: {:?}",
+        spec.hidden_paths
+    );
+    crate::sandbox_backend::clear_probe_cache();
 }
 
 #[test]
