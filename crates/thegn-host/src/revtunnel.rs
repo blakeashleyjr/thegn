@@ -118,10 +118,7 @@ fn prune_worktree(
     stale
         .into_iter()
         .filter_map(|key| tasks.remove(&key).map(|(_, task)| task))
-        .map(|task| {
-            task.abort();
-            task
-        })
+        .inspect(|task| task.abort())
         .collect()
 }
 

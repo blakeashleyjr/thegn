@@ -98,7 +98,9 @@ fn op_error(error: WorkerOpError) -> ControlError {
             ControlError::FailedPrecondition(message)
         }
         WorkerOpError::Unrecorded(_) => ControlError::NotFound(message),
-        WorkerOpError::CollectFirst(_) | WorkerOpError::WrongState { .. } => {
+        WorkerOpError::CollectFirst(_)
+        | WorkerOpError::WrongState { .. }
+        | WorkerOpError::ApprovalNotPending { .. } => {
             ControlError::Conflict(message)
         }
         WorkerOpError::Provider(P::NotFound) => ControlError::NotFound(message),
@@ -527,9 +529,8 @@ fn land_bundle(worktree: &Path, bundle: &str, worker_id: &str) -> (bool, Option<
     let heads = fenced_git().args(["bundle", "list-heads"]).arg(path).output();
     let advertised = match heads {
         Ok(out) if out.status.success() => {
-            let mut parts = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .map(str::to_string);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut parts = stdout.split_whitespace().map(str::to_string);
             match (parts.next(), parts.next()) {
                 (Some(sha), Some(reference))
                     if matches!(sha.len(), 40 | 64)

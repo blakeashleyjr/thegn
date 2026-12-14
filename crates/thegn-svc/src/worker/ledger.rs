@@ -199,7 +199,7 @@ impl WorkerLedger {
                 let steps = transitions
                     .into_iter()
                     .map(|(from, to)| StateStep::new(&row, from, to))
-                    .collect();
+                    .collect::<Vec<_>>();
                 Ok((fresh, steps))
             })
             .await?;

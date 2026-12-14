@@ -276,6 +276,7 @@ pub struct ContentHit {
 /// `is_cancelled` is polled before each file so a superseded keystroke's grep
 /// stops early instead of walking the whole tree on the blocking pool; a
 /// cancelled search returns what it had collected so far.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn content_search(
     root: &Path,
     query: &str,
@@ -366,8 +367,9 @@ where
     }
 
     let mut builder = ignore::WalkBuilder::new(root);
+    let include_hidden = walk.include_hidden;
     builder
-        .hidden(!walk.include_hidden)
+        .hidden(!include_hidden)
         .follow_links(false)
         .git_ignore(true)
         .git_exclude(true)
@@ -376,10 +378,10 @@ where
         .parents(false)
         .require_git(false)
         .sort_by_file_name(|left, right| left.cmp(right))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let name = entry.file_name();
             name != std::ffi::OsStr::new(".git")
-                && (walk.include_hidden || !name.to_string_lossy().starts_with('.'))
+                && (include_hidden || !name.to_string_lossy().starts_with('.'))
         });
 
     let mut hits = Vec::new();

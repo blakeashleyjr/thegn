@@ -468,7 +468,7 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
 /// Read a local seed artifact (bundle or pack), sizing it on disk first so one
 /// over `cap` bytes is refused before any of it is loaded into memory.
 fn read_seed_artifact(path: &Path, cap: u64) -> anyhow::Result<Vec<u8>> {
-    read_seed_artifact_with(path, cap, std::fs::read)
+    read_seed_artifact_with(path, cap, |path: &Path| std::fs::read(path))
 }
 
 fn read_seed_artifact_with(

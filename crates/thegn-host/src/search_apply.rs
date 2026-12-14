@@ -82,8 +82,8 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
 
     // 2. Symlink-escape defense: the resolved real path must stay under root.
     //    Fail closed — a path we cannot resolve is a path we cannot vouch for.
-    let canon = match abs.canonicalize() {
-        Ok(canon) if canon.starts_with(canon_root) => canon,
+    match abs.canonicalize() {
+        Ok(canon) if canon.starts_with(canon_root) => {}
         Ok(_) => {
             result.error = Some("path resolves outside the worktree root".to_string());
             return result;
@@ -96,7 +96,7 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
             result.error = Some(format!("path could not be resolved: {e}"));
             return result;
         }
-    };
+    }
 
     // 3. Pin the selected parent directory and keep the selected filename.
     //    The canonical path is only a containment check: using its parent or

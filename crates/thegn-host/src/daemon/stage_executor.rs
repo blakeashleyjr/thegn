@@ -1541,6 +1541,7 @@ mod tests {
             ValidationEnd::TimedOut,
             60,
             "-----BEGIN PRIVATE KEY-----\nsecret prefix".into(),
+            false,
         );
         let SandboxedRun::Done { text, .. } = run else {
             panic!("timeout must preserve a validation result")

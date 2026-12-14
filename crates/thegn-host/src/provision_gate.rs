@@ -505,7 +505,6 @@ pub(crate) fn deferred_attach_refusal(
     } else {
         "Run `thegn env up` from the worktree to wait for it".to_string()
     };
-    let worktree = crate::provision_bg::clean(worktree);
     Some(format!(
         "{choice} is not started yet: its CLI and login are still being set up in the background ({step}); it opens once setup finishes. {retry}"
     ))

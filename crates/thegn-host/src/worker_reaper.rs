@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use thegn_core::config::{Config, PlacementMode};
 use thegn_core::outln;
@@ -141,9 +141,9 @@ fn run_pass(envs: &[WorkerEnv], idle: u64) {
         };
         let now = thegn_core::util::now_ms();
         let result = crate::agent::block_on_provider(|| async {
-            let registered = ledger.read(|db| registered_worktrees(db)).await?;
+            let registered = ledger.read(registered_worktrees).await?;
             let plan = runtime.reap_plan(&registered, idle, now).await?;
-            let registered = ledger.read(|db| registered_worktrees(db)).await?;
+            let registered = ledger.read(registered_worktrees).await?;
             Ok(runtime.reap_apply(&plan, &registered, idle, now).await)
         });
         match result {
@@ -350,7 +350,7 @@ async fn reap_envs(
     for (entry, runtime) in report.envs.iter_mut().zip(&runtimes) {
         if let Some(runtime) = runtime {
             let registered = ledger
-                .read(|db| registered_worktrees(db))
+                .read(registered_worktrees)
                 .await
                 .context("worktree registry unreadable; refusing worker archives")?;
             entry.outcomes = runtime.reap_apply(&entry.plan, &registered, opts.idle, opts.now_ms).await;

@@ -1854,7 +1854,7 @@ mod tests {
         let s = SshPlacement::plain("u@h".into(), 22, false, TransportKind::Ssh);
         let joined = s.ssh_base(true).join(" ");
         // The placement goes through the host-aware decision, never `NoHost`.
-        let expected = control_mux("u@h", 22);
+        let expected = crate::remote::control_mux_for_ssh("u@h", 22, None, None, None, &[]);
         assert_ne!(expected, ControlMux::Off(MuxOffReason::NoHost));
         for arg in mux_args(&expected, 0)
             .iter()

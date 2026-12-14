@@ -2602,7 +2602,7 @@ fn badge_detail(
 /// - **Logs** — one quiet entry point into thegn.log (never a red alert;
 ///   self-diagnostics are gated off by default, see `surface_self_log_errors`).
 fn unified_detail(model: &FrameModel, screen: Rect) -> Option<DetailOverlay> {
-    use notif_tree::{Leaf, is_stale};
+    use notif_tree::Leaf;
     use thegn_core::notification::Priority;
     let now = thegn_core::util::now();
 

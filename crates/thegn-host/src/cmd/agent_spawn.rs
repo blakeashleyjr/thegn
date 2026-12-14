@@ -1935,10 +1935,13 @@ mod tests {
 
     #[test]
     fn provider_sandbox_summary_uses_the_opened_session_policy() {
-        let mut initial = thegn_svc::control::SessionInfo::default();
-        initial.provider_sandbox = Some(
-            "provider VM boundary owns command isolation; Codex command sandbox disabled".into(),
-        );
+        let initial = thegn_svc::control::SessionInfo {
+            provider_sandbox: Some(
+                "provider VM boundary owns command isolation; Codex command sandbox disabled"
+                    .into(),
+            ),
+            ..Default::default()
+        };
         assert!(provider_sandbox_summary(&initial).is_some());
 
         // Daemon-side launch-time fallback returns a session with the local
@@ -2539,7 +2542,7 @@ mod tests {
         else {
             panic!("expected agent run");
         };
-        assert_eq!(agent, "codex");
+        assert_eq!(agent.as_deref(), Some("codex"));
         assert_eq!(worktree, "/tmp/wt");
         assert_eq!(env, None);
         assert_eq!(brief_file, None);
@@ -2569,7 +2572,7 @@ mod tests {
         let crate::cmd::agent::Action::Run { agent, backend, .. } = action else {
             panic!("expected agent run");
         };
-        assert_eq!(agent, "pipeline-coder");
+        assert_eq!(agent.as_deref(), Some("pipeline-coder"));
         assert_eq!(backend.as_deref(), Some("codex-pro"));
     }
 

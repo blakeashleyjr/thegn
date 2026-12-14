@@ -206,6 +206,7 @@ fn resolve(
                         warnings: Vec::new(),
                         degraded: false,
                         remote: false,
+                        provider_sandbox: false,
                     });
                 } else {
                     match crate::agent::launch_spec_center_with(

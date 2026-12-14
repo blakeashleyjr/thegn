@@ -256,7 +256,6 @@ fn load_map_from_rows(
     rows: Vec<SemEntityRow>,
     listed_ts_files: Option<usize>,
 ) -> MapLoad {
-    let root_s = crate::platform::path_index_key(root);
     let ts_files = listed_ts_files
         .unwrap_or_else(|| git_ts_files(root).map_or(0, |listing| listing.files.len()));
     let partial = ts_files > cap.max(1);

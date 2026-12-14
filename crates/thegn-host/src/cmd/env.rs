@@ -857,7 +857,6 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
 /// Build the generic API provider ([`thegn_svc::provider::Provider`]) for a
 /// worktree's resolved env, or explain why not.
 fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::provider::Provider> {
-    use thegn_svc::provider::Provider;
     let diagnostic_worktree = worktree.clone();
     let env = resolve_for(cfg, worktree)?;
     if let Some(reason) = env.placement.transport_refusal() {

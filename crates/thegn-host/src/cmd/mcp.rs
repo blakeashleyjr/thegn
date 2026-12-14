@@ -1136,7 +1136,7 @@ async fn fetch_state(
                     .ok_or("missing `id`")?;
                 let (method, path, body) = thegn_svc::control::routes::build_call(
                     "workers.status",
-                    json!({ "id": id }),
+                    serde_json::Map::from_iter([("id".to_string(), json!(id))]),
                 )?;
                 let status = c
                     .call_raw(method, &path, body)

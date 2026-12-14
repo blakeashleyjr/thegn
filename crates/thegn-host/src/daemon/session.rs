@@ -1970,7 +1970,7 @@ mod tests {
 
     #[test]
     fn daemon_snapshot_keeps_screen_and_keyboard_mode_at_applied_boundary() {
-        let BuiltActor { actor: mut actor, .. } =
+        let BuiltActor { mut actor, .. } =
             build_actor_cfg("cat", None, "sh", Config::default());
 
         actor.on_output(b"\x1b[?2026hnew\x1b[>4;2m");

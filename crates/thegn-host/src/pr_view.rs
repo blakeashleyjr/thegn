@@ -1767,7 +1767,7 @@ mod tests {
         let mut focus = crate::focus::FocusState::default();
         let cfg = thegn_core::config::Config::default();
         let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (waker, _waker_fixture) = crate::platform::sound_process::test_waker();
+        let (waker, _waker_fixture) = crate::platform::sound_process::test_support::test_waker();
         let mut model = crate::chrome::FrameModel::default();
         let mut active_menu = None;
         let (ide_tx, _ide_rx) = tokio::sync::mpsc::unbounded_channel();

@@ -237,8 +237,8 @@ async fn approvals_round_trip_accept_and_decline() {
         .filter_map(|e| match &e.kind {
             EventKind::ApprovalRequested {
                 request_id,
-                summary,
-            } => Some((request_id.clone(), summary.clone())),
+                command,
+            } => Some((request_id.clone(), command.clone())),
             _ => None,
         })
         .collect();

@@ -111,7 +111,7 @@ async fn worker_logs_carry_call_fields_and_never_secrets_prompts_or_transcripts(
         EventKind::Output("transcript-sentinel".into()),
         EventKind::ApprovalRequested {
             request_id: "req-1".into(),
-            summary: "approval-sentinel".into(),
+            command: "approval-sentinel".into(),
         },
         EventKind::State(WorkerState::Completed),
     ]);
@@ -411,7 +411,11 @@ fn incomplete_empty_inventory_does_not_claim_no_orphans() {
         workers: &WorkersConfig::default(),
         billing: BillingClass::Included,
     });
-    let (level, detail) = row_of(&rows, "ledger.orphans");
+    let (level, detail) = rows
+        .iter()
+        .find(|row| row.check == "ledger.orphans")
+        .map(|row| (row.level, row.detail.clone()))
+        .unwrap();
     assert_eq!(level, DoctorLevel::Warn);
     assert!(detail.contains("inventory incomplete"));
     assert!(detail.contains("0 known"));

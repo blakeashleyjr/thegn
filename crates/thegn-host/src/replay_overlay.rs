@@ -233,10 +233,8 @@ impl ReplayOverlay {
         let target_seq = rec.sequence_through(self.cursor_ms);
         // Reconciliation can require replaying almost the whole retained ring.
         // Resubmit at the latest target and leave the displayed frame intact.
-        if !usable || done.fed_seq != target_seq {
-            if self.request_rebuild(rec, self.cursor_ms) {
-                return true;
-            }
+        if (!usable || done.fed_seq != target_seq) && self.request_rebuild(rec, self.cursor_ms) {
+            return true;
         }
         self.scratch = done.scratch;
         self.fed_seq = done.fed_seq;

@@ -505,6 +505,7 @@ pub(crate) fn try_provider_for_named(
         K::Machine0 => try_machine0_provider_for_with_key(pc, name, None).map(Provider::Machine0),
         K::Vercel => try_vercel_provider_for(pc, name).map(Provider::Vercel),
         K::Custom => Err("custom provider has no API provider".to_string()),
+        K::ClaudeManaged => Err("claude-managed provider has no API provider".to_string()),
     }
 }
 
@@ -1706,8 +1707,7 @@ mod tests {
             PUB,
             Some("/worktree"),
         )
-        .err()
-        .expect("rotation recovery blocks alias retirement");
+        .expect_err("rotation recovery blocks alias retirement");
         assert!(error.to_string().contains("unfinished key rotation"));
         assert!(
             thegn_core::managed_ssh::list().unwrap()[0]

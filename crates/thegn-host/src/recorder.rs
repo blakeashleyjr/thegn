@@ -64,12 +64,11 @@ pub(crate) struct RecorderWorkers {
 impl RecorderWorkers {
     pub(crate) fn reap(&self) {
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
-        if worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Some(worker) = worker.take() {
-                if let Err(error) = worker.join() {
-                    tracing::debug!(target: "thegn::lifecycle", ?error, "recording writer panicked");
-                }
-            }
+        if worker.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(worker) = worker.take()
+            && let Err(error) = worker.join()
+        {
+            tracing::debug!(target: "thegn::lifecycle", ?error, "recording writer panicked");
         }
     }
 
@@ -342,19 +341,10 @@ mod tests {
                 rows: 24,
             },
         );
-        let text = (0..surface.get_lines().num_lines())
-            .map(|row| {
-                surface
-                    .get_lines()
-                    .get_row(row)
-                    .map(|cells| {
-                        cells
-                            .iter()
-                            .map(|cell| cell.str().to_string())
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default()
-            })
+        let text = surface
+            .screen_lines()
+            .iter()
+            .map(|line| line.as_str().into_owned())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Recording stopped: the disk could not keep up"));

@@ -751,6 +751,7 @@ pub fn train(args: TrainArgs, config: &thegn_core::config::ReleaseConfig) -> Res
     run_train_with_config(&release_root()?, &default_state_dir(), args, config)
 }
 
+#[cfg(test)]
 fn run_train(root: &Path, state_dir: &Path, args: TrainArgs) -> Result<()> {
     run_train_with_config(
         root,
@@ -915,6 +916,7 @@ pub fn status(args: StatusArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // `release status` wiring is a later THE-2968 sub-lane.
 fn render_status(state: &TrainState, json: bool) -> String {
     if json {
         state.status_json().to_string()

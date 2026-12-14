@@ -221,7 +221,7 @@ mod tests {
             for _ in 0..MAX_ATTEMPTS {
                 let (mut stream, _) = listener.accept().expect("retry request");
                 let mut request = [0_u8; 4096];
-                stream.read(&mut request).expect("request bytes");
+                let _read = stream.read(&mut request).expect("request bytes");
                 stream
                     .write_all(
                         b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

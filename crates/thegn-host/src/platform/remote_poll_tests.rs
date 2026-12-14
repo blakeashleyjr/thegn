@@ -4,9 +4,8 @@
 mod unix {
     use std::os::unix::fs::PermissionsExt;
 
-    use super::super::super::{
-        claim, git, release_fetch_result, run_fetch_with_timeout,
-    };
+    use super::super::tests::git;
+    use super::super::{claim, release_fetch_result, run_fetch_with_timeout};
 
     #[test]
     fn fetch_timeout_kills_selected_ssh_program_and_releases_claim() {

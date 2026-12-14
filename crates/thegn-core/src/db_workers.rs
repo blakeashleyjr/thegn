@@ -116,6 +116,9 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
     })
 }
 
+/// A legal `(from, to)` worker state transition.
+pub type WorkerTransition = (WorkerState, WorkerState);
+
 impl Db {
     /// Record the intent for a worker (ledger row + roster row, one
     /// transaction). Idempotent on `id`; the boolean is true when this call
@@ -314,7 +317,7 @@ impl Db {
         id: &str,
         events: &[NewWorkerEvent],
         cursor: Option<&str>,
-    ) -> Result<(Vec<WorkerEventRow>, Vec<(WorkerState, WorkerState)>)> {
+    ) -> Result<(Vec<WorkerEventRow>, Vec<WorkerTransition>)> {
         self.transaction_immediate(|db| {
             let Some(initial) = db.cloud_worker(id)? else {
                 bail!("unknown cloud worker {id}");

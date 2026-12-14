@@ -5,7 +5,9 @@ use std::time::Duration;
 use thegn_core::config::PushKind;
 use thegn_core::config_push::PushSinkConfig;
 use thegn_core::notification::Priority;
-use thegn_core::notification_render::{MarkdownFlavor, RenderedNotification, truncate_escaped};
+use thegn_core::notification_render::{
+    MarkdownFlavor, RenderedNotification, truncate_chars, truncate_escaped,
+};
 use thegn_core::seam::{Availability, BoxFuture, ProbeReport};
 
 use super::{

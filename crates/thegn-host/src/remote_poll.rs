@@ -356,6 +356,10 @@ fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
 
 const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the poller's background thread; reaps a child already killed after its deadline"
+)]
 fn run_fetch_with_timeout(
     loc: &GitLoc,
     remote: &str,
@@ -1283,7 +1287,7 @@ mod tests {
     // non-interactive fetch argv, the ahead/behind read) does move it — with a
     // local clone standing in for the network.
     #[expect(clippy::disallowed_methods)] // test-only git plumbing, never on the loop
-    fn git(dir: &std::path::Path, args: &[&str]) {
+    pub(super) fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = thegn_core::util::git_cmd(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args)
@@ -1661,6 +1665,8 @@ mod tests {
         release(&repo, 1_500, true, 300);
     }
 
-    #[path = "platform/remote_poll_tests.rs"]
-    mod platform_remote_poll_tests;
 }
+
+#[cfg(test)]
+#[path = "platform/remote_poll_tests.rs"]
+mod platform_remote_poll_tests;

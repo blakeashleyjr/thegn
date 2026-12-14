@@ -549,11 +549,9 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
 
 fn codex_provider_sandbox_command(command: &str) -> Option<String> {
     let words = shell_words_with_spans(command);
-    let Some(exec_index) = words.windows(2).position(|pair| {
+    let exec_index = words.windows(2).position(|pair| {
         pair[0].value.rsplit('/').next() == Some("codex") && pair[1].value == "exec"
-    }) else {
-        return None;
-    };
+    })?;
     let exec_word = &words[exec_index + 1];
     let mut removals = Vec::new();
     let mut auto_review = false;
@@ -610,7 +608,7 @@ fn codex_provider_sandbox_command(command: &str) -> Option<String> {
         " -c 'sandbox_mode=\"danger-full-access\"'"
     };
     removals.push((exec_word.end, exec_word.end));
-    removals.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+    removals.sort_unstable_by_key(|left| std::cmp::Reverse(left.0));
     for (start, end) in removals {
         if start == end {
             result.insert_str(start, overrides);

@@ -809,7 +809,7 @@ async fn relay_backpressures_slow_consumers_and_exits_when_receiver_drops() {
         .await
         .expect("large events appended");
 
-    let (tx, rx) = tokio::sync::mpsc::channel(super::source::CHANNEL_CAPACITY);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::source::CHANNEL_CAPACITY);
     let source: Arc<dyn super::source::WorkerEventSource> = Arc::new(ledger);
     let relay = spawn_relay(
         source,

@@ -512,6 +512,7 @@ pub(crate) fn record_with_facts(
     record_with_facts_and_persistence(db, state, kind, source_ref, message, worktree, facts, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_with_facts_and_persistence(
     db: &thegn_core::db::Db,
     state: &NotifyState,

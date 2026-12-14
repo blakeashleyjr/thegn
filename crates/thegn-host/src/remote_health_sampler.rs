@@ -872,7 +872,7 @@ mod tests {
         // ...without storing the sample, journaling or notifying anywhere.
         let stored = db.remote_health("sx/s1").unwrap().unwrap().sample.unwrap();
         assert_eq!(stored.boot_id.as_deref(), Some("boot-a"));
-        assert!(db.remote_events("sx/s1", 10).unwrap().is_empty());
+        assert!(db.remote_events("sx/s1", NOW + 600_000, 10).unwrap().is_empty());
         assert!(db.get_unread_notifications().unwrap().is_empty());
         // The sampler's next visit raises the restart for the owning worktree.
         let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)

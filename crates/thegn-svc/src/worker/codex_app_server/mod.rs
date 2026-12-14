@@ -236,7 +236,7 @@ impl CodexAppServerProvider {
 
     fn connection(&self) -> (Arc<dyn Transport>, String) {
         let connection = self.transport.read().unwrap_or_else(|e| e.into_inner());
-        (connection.transport.clone(), connection.generation)
+        (connection.transport.clone(), connection.generation.clone())
     }
 
     async fn call(&self, name: &str, params: Value) -> Result<Value, ProviderError> {
@@ -359,19 +359,20 @@ impl CodexAppServerProvider {
     /// the app-server was restarted): `thread/resume` re-subscribes and
     /// returns its turns; `thread/items/list` rebuilds the transcript.
     async fn ensure(&self, thread: &str) -> Result<(), ProviderError> {
-        let state = self.lock();
-        if let Some(error) = state.unavailable.get(thread) {
-            return Err(error.clone());
-        }
-        if let Some(track) = state.threads.get(thread) {
-            if !track.state.is_terminal() && !self.transport().is_healthy() {
-                return Err(ProviderError::Transient(
-                    "app-server connection is closed".into(),
-                ));
+        {
+            let state = self.lock();
+            if let Some(error) = state.unavailable.get(thread) {
+                return Err(error.clone());
             }
-            return Ok(());
+            if let Some(track) = state.threads.get(thread) {
+                if !track.state.is_terminal() && !self.transport().is_healthy() {
+                    return Err(ProviderError::Transient(
+                        "app-server connection is closed".into(),
+                    ));
+                }
+                return Ok(());
+            }
         }
-        drop(state);
         self.resume(thread).await
     }
 
@@ -626,7 +627,7 @@ fn fold(state: &mut State, message: Incoming, generation: &str) -> Option<Value>
                 now,
                 EventKind::ApprovalRequested {
                     request_id,
-                    summary,
+                    command: summary,
                 },
             );
             None
