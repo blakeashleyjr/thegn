@@ -174,6 +174,13 @@ modify or remove entries it did not mark. `--remove` MUST restore the settings
 to their pre-wire state with respect to thegn's entries. The `[[agents]]` list
 is the source of truth for which agents are wired by default.
 
+Settings and preset writes MUST stage complete content beside the destination
+and atomically replace it, preserving the existing file's permissions and
+leaving the original intact if staging or replacement fails. A symlinked
+settings path MUST continue to refer to its resolved regular-file target;
+dangling symlinks, non-regular destinations, and read-only files MUST be
+refused without replacing the destination.
+
 #### Scenario: Wire twice, one entry
 
 - **WHEN** `thegn mcp wire` runs twice for the same agent
@@ -184,6 +191,12 @@ is the source of truth for which agents are wired by default.
 - **WHEN** an agent's settings contain a user-authored MCP entry and
   `thegn mcp wire --remove` runs
 - **THEN** only thegn-marked entries are removed
+
+#### Scenario: Failed staged write preserves the original settings
+
+- **WHEN** a wire or preset write cannot read or safely replace its existing
+  settings file
+- **THEN** the command fails and the original file and symlink remain intact
 
 ### Requirement: Upstreams partition by workspace or worktree
 

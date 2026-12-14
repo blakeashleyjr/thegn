@@ -55,8 +55,8 @@ Remote offload (`remote`, `providers`, `placement`) graduated and is
 **stable**: Sprites and Vercel environments, SSH/mosh remotes, Kubernetes and
 other `[env.*]` placements, `[host.*]`, and `[placement]` all load on the
 stable channel. If a worktree's `[sandbox] default_env` names an env that is
-missing, its pane halts by default with a hint; `failover = "ask"` prompts
-instead. With `failover = "auto"`, the pane falls back to the host.
+missing, its pane halts with a hint; `failover = "ask"` prompts
+instead. `failover = "auto"` halts too: it never falls back to the host.
 
 Issue trackers including Linear, Jira, Kaneo, and GitHub are available in both
 channels. GitHub PR viewing is also stable. See [[review-a-pr]].
@@ -139,7 +139,13 @@ commit, tag or push; review the diff and commit it yourself.
 - `--dry-run` shows the files that would change and writes nothing (it also
   works with `--from <ref>`: the files are read from that ref). `--json`
   prints the result as one JSON object.
-- Every rewrite is computed before anything changes, so a refusal (already
-  bumped, a missing marker) leaves your branch and files untouched.
+- Every rewrite is computed and staged beside the originals before anything
+  changes. A refusal or staging error leaves your branch and files untouched,
+  including when `--from` points at another commit.
+- After staging succeeds, the release branch is created and the files are
+  replaced in order. If a replacement fails, the error names the branch, the
+  file that could not be replaced, and any files already replaced; inspect the
+  worktree before continuing because a late replacement failure can leave a
+  partial bump.
 
 Running it twice refuses: the changelog already has the new version's heading.

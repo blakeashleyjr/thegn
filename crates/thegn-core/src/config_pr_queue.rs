@@ -31,6 +31,29 @@ config_enum! {
     } default = AutoMerge;
 }
 
+/// Deserialize `[pr_queue] merge_mode`. A typo must not fall back to the enum
+/// default `auto_merge` — that is a forge WRITE the operator may have meant to
+/// forbid (`"readyy"`). Production admission rejects unknown values before
+/// Serde; a tolerant direct load warns and fails closed to `ready`, the mode
+/// that never merges.
+fn de_merge_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PrMergeMode, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(PrMergeMode::from_str_validated(&s).unwrap_or_else(|e| {
+        config_warn(&format!(
+            "{e}; merge_mode fails closed to \"ready\" (never merge)"
+        ));
+        PrMergeMode::Ready
+    }))
+}
+
+/// The `Option` form of `de_merge_mode` for the repo overlay: only invoked
+/// when the key is present (absence ⇒ `None` via `#[serde(default)]`).
+fn de_merge_mode_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PrMergeMode>, D::Error> {
+    de_merge_mode(d).map(Some)
+}
+
 config_enum! {
     /// `[pr_queue] merge_method` — how the forge should combine the commits.
     pub enum PrMergeMethod : "PR merge method" {
@@ -120,7 +143,10 @@ pub struct PrQueueConfig {
     /// Never let the agent write to a pull request you did not author. Watching
     /// and displaying someone else's PR is still fine.
     pub own_prs_only: bool,
-    /// What to do with a PR that is finally green.
+    /// What to do with a PR that is finally green. Production admission rejects
+    /// unknown values; tolerant direct loads fail closed to `ready` (never
+    /// merge), through `de_merge_mode`.
+    #[serde(deserialize_with = "de_merge_mode")]
     pub merge_mode: PrMergeMode,
     /// Merge strategy requested of the forge.
     pub merge_method: PrMergeMethod,
@@ -259,7 +285,10 @@ pub struct PrQueueOverlay {
     pub pause_on_foreign_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub own_prs_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_merge_mode_opt"
+    )]
     pub merge_mode: Option<PrMergeMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_method: Option<PrMergeMethod>,
@@ -590,6 +619,22 @@ mod tests {
         assert_eq!(base.ci_failure, "r-ci");
         assert_eq!(base.conflict, "g-conflict");
         assert_eq!(base.review, "g-review");
+    }
+
+    #[test]
+    fn unknown_merge_mode_fails_closed_to_ready() {
+        // THE-3352: a typo used to fall back to `auto_merge`, a forge write.
+        let c: PrQueueConfig = toml::from_str("merge_mode = \"readyy\"\n").unwrap();
+        assert_eq!(c.merge_mode, PrMergeMode::Ready);
+        let c: PrQueueConfig = toml::from_str("merge_mode = \"direct\"\n").unwrap();
+        assert_eq!(c.merge_mode, PrMergeMode::Thegn);
+        let c: PrQueueConfig = toml::from_str("").unwrap();
+        assert_eq!(c.merge_mode, PrMergeMode::AutoMerge);
+        // The repo overlay's optional key fails closed the same way.
+        let o: PrQueueOverlay = toml::from_str("merge_mode = \"readyy\"\n").unwrap();
+        assert_eq!(o.merge_mode, Some(PrMergeMode::Ready));
+        let o: PrQueueOverlay = toml::from_str("").unwrap();
+        assert_eq!(o.merge_mode, None);
     }
 
     #[test]

@@ -664,7 +664,10 @@ the agent step.
   project and provider on the first interactive launch: forward and remember,
   not now (this launch only), or never. The answer is stored per project, so
   later launches do not ask. A headless launch with no stored answer withholds
-  and prints the hint instead of blocking. `thegn doctor` and config validation
+  and prints the hint instead of blocking, except `thegn agent run` with a
+  Claude or Codex harness, which refuses instead of starting logged out. A
+  stored "forward" answer lifts that refusal, and a quota retry onto another
+  backend is checked again for its harness. `thegn doctor` and config validation
   report an unset Sprites value as waiting for that answer. Names you add to
   `env_passthrough` yourself are not affected. Not yet verified live.
 - **Sprites destroy needs proof.** After the provider accepts the DELETE,
@@ -1183,6 +1186,13 @@ copy and close again. Files and directories excluded by `.gitignore`, `.ignore`,
 `.git/info/exclude` or your global git excludes file are not compared or copied
 back (the upload skips them too), so build output never blocks the sync. Files
 deleted in the sandbox are not deleted locally.
+
+An SSH `sync` projection pulls the remote tree on its initial mount and pushes
+local changes on refresh and close. A later mount refuses to pull into an
+existing working copy because the projection has no durable baseline to tell
+unchanged cached files from local edits, and an open pane could save during a
+transfer. The error lists the paths it found and leaves both trees untouched.
+Keep the working copy and resolve or copy its files manually before retrying.
 
 SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
 deadlines and bounded error output. A transport is refused on platforms where

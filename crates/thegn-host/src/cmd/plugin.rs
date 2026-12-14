@@ -73,7 +73,7 @@ fn list_containment_note() -> String {
 /// instead of filling it in.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "reserved live states; see the doc comment")
+    allow(dead_code, reason = "reserved live states; see the doc comment")
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]

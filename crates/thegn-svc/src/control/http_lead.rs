@@ -55,7 +55,7 @@ async fn lead_post(
     call: LeadCall,
 ) -> Response {
     let target = lead_target(verb, &body);
-    let ctx = match authed_target(state, headers, verb, &target) {
+    let ctx = match authed_target(state, headers, verb, &target).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -143,7 +143,7 @@ pub(super) async fn mcp_proxy_profile_env(
         Verb::McpProxyProfileEnv,
         "",
         &thegn_core::lead_confine::RequestShape::DaemonGated,
-    ) {
+    ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };

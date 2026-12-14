@@ -42,18 +42,45 @@ MUST be ignored with a surfaced warning.
 Evaluation SHALL depend only on rules, event, ledger, and injected time. It
 SHALL enforce enabled override, debounce, bounded once-per-key state, per-rule
 and per-action hourly limits, bounded templates, and origin loop suppression.
+If `last_fired_at` is later than the injected current time, evaluation SHALL
+continue without treating the rule as debounced, so a backward wall-clock step
+does not block the rule until the clock catches up. A full once-per-key ledger
+SHALL evict the oldest admitted key, preserving admission order rather than
+sorting keys.
+Existing SQLite rows retain their serialized key order for eviction until
+those keys age out, because the previous ledger format did not preserve
+admission order.
 Every matched rule SHALL produce either a rendered plan with its exact ledger
 transition or an explicit auditable skip reason.
+
+Issue-refresh overflow counting SHALL use the same candidate set and prior-ID
+mapping as event intake, including duplicate-ID behavior.
 
 #### Scenario: Origin suppresses recursion
 
 - **WHEN** an event contains automation origin ancestry
 - **THEN** a matching rule returns `loop_suppressed` and dispatches nothing
 
-#### Scenario: A once key is durable
+#### Scenario: A retained once key is durable
 
 - **WHEN** a once-per-key rule has already admitted the same stable event key
+- **AND** the key remains in its bounded ledger
 - **THEN** subsequent evaluation returns `once_per_key`
+
+#### Scenario: A future last-fire timestamp permits evaluation
+
+- **WHEN** a rule's last-fire timestamp is later than the injected current time
+- **THEN** debounce does not suppress evaluation
+
+#### Scenario: A full once-key ledger evicts by admission order
+
+- **WHEN** a once-per-key rule admits a new key while its bounded ledger is full
+- **THEN** the oldest admitted key is evicted and the new key remains retained
+
+#### Scenario: Issue-refresh overflow matches event intake candidates
+
+- **WHEN** cached and refreshed issue lists contain duplicate IDs
+- **THEN** overflow counting uses the same candidate set as event intake
 
 ### Requirement: Admission and execution are durable and bounded
 

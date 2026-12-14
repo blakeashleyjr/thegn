@@ -7596,6 +7596,30 @@ fn git_probe(fx: &GitFixture, branch: &str, target: Option<&str>) -> GitProbe {
     }
 }
 
+#[test]
+fn git_ignorecase_read_failure_keeps_protected_carve_out_read_only() {
+    use crate::config::SandboxGitMode;
+    use crate::git_run::{GitOutcome, GitTextError};
+
+    let fx = git_fixture();
+    let mut probe = git_probe(&fx, "TG/lane", Some("tg/main"));
+    assert!(!git_ignore_case(Ok("false".into())));
+    assert!(!git_ignore_case(Err(GitTextError::Failed(GitOutcome::Exit {
+        code: Some(1),
+        stderr_tail: String::new(),
+    }))));
+    probe.ignore_case = git_ignore_case(Err(GitTextError::Failed(GitOutcome::Timeout)));
+
+    let (mounts, warning) = git_policy_mounts(&git_cfg(SandboxGitMode::CommitOnly), &fx.wt, &probe);
+    assert!(probe.ignore_case);
+    assert!(warning.is_some());
+    assert!(
+        !mounts
+            .iter()
+            .any(|mount| !mount.ro && mount.host.ends_with("/refs/heads/TG"))
+    );
+}
+
 fn git_cfg(mode: crate::config::SandboxGitMode) -> crate::config::SandboxGitConfig {
     crate::config::SandboxGitConfig {
         mode,
@@ -8738,4 +8762,66 @@ fn background_entry_never_requests_a_tty() {
     let before = bwrap.clone();
     super::detach_background_tty(&mut bwrap);
     assert_eq!(bwrap, before, "non-OCI argv is untouched");
+}
+
+// --- prune reports only confirmed removals (THE-3308) ------------------------
+
+/// A fake podman listing: one stopped owned container, two owned images, one
+/// prunable volume and one persistent volume.
+fn prune_fixture_list(_b: Backend, argv: &[String]) -> Option<String> {
+    Some(match argv.first().map(String::as_str) {
+        Some("ps") => r#"[{"Names":["thegn-wt-gone"],"Image":"x","Status":"Exited (0) 1 hour ago"}]"#
+            .to_string(),
+        Some("images") => r#"[
+            {"Id":"aaa","Names":["localhost/thegn/base:one"],"Size":100},
+            {"Id":"bbb","Names":["localhost/thegn/base:two"],"Size":200}
+        ]"#
+        .to_string(),
+        Some("volume") => r#"[
+            {"Name":"thegn-scratch","Labels":{"thegn.managed":"true"},"Size":50},
+            {"Name":"thegn-nix-store","Labels":{"thegn.managed":"true","thegn.volume.role":"thegn-nix-store"}}
+        ]"#
+        .to_string(),
+        _ => return None,
+    })
+}
+
+#[test]
+fn prune_execute_reports_only_resources_whose_rm_succeeded() {
+    // The runtime refuses to remove image `aaa` and the volume; everything else
+    // succeeds. Before the fix every listed resource was reported removed.
+    let rep = prune_with(
+        PruneKinds::all(),
+        true,
+        &[Backend::Podman],
+        prune_fixture_list,
+        |_b, sub| !sub.iter().any(|a| a == "aaa" || a == "thegn-scratch"),
+    );
+    assert_eq!(rep.containers, vec!["thegn-wt-gone"]);
+    assert_eq!(rep.images, vec!["localhost/thegn/base:two"]);
+    assert!(
+        rep.volumes.is_empty(),
+        "refused volume rm is not reported removed"
+    );
+    assert_eq!(rep.bytes, 200, "only the removed image's size is reclaimed");
+    assert_eq!(rep.kept_volumes, vec!["thegn-nix-store"]);
+    assert_eq!(
+        rep.failed,
+        vec!["image localhost/thegn/base:one", "volume thegn-scratch"]
+    );
+}
+
+#[test]
+fn prune_plan_lists_everything_without_running_rm() {
+    let rep = prune_with(
+        PruneKinds::all(),
+        false,
+        &[Backend::Podman],
+        prune_fixture_list,
+        |_b, _sub| panic!("a plan must not remove anything"),
+    );
+    assert_eq!(rep.images.len(), 2);
+    assert_eq!(rep.volumes, vec!["thegn-scratch"]);
+    assert_eq!(rep.bytes, 350);
+    assert!(rep.failed.is_empty());
 }

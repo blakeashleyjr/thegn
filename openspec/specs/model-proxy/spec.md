@@ -236,9 +236,11 @@ accounting.
 
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
-Provider `api_key` values MUST be SecretRefs (`env:VAR` or `file:PATH`). A raw
-literal key MUST fail `thegn config validate` and MUST prevent proxy start with
-a diagnostic naming the offending provider. Resolved key material SHALL exist
+Provider `api_key` and `api_keys` values MUST be SecretRefs with non-empty
+operands (`env:VAR` or `file:PATH`). A raw literal key or empty-operand SecretRef
+MUST fail `thegn config validate` and MUST prevent proxy start with a diagnostic
+naming the offending provider. An Azure OpenAI provider MUST have at least one
+configured key reference with a non-empty operand. Resolved key material SHALL exist
 only in the proxy process's memory: it MUST NOT be written to the state DB,
 logs, status output, or debug formatting, and the host MUST pass providers to
 the daemon by reference, resolving SecretRefs inside the proxy process.
@@ -248,6 +250,13 @@ the daemon by reference, resolving SecretRefs inside the proxy process.
 - **WHEN** a provider entry sets `api_key = "sk-live-abc123"`
 - **THEN** validation fails, the proxy does not start, and the diagnostic names
   the provider and the accepted SecretRef forms
+
+#### Scenario: An empty SecretRef operand is refused
+
+- **WHEN** a provider sets `api_key = "env:"` or `api_keys = ["file:"]`
+- **THEN** validation fails, the proxy does not start, and the diagnostic names
+  the provider; an Azure OpenAI provider with only empty-operand key references
+  also fails its required-key check
 
 #### Scenario: Status output never leaks a key
 

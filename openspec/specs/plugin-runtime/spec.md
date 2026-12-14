@@ -6,15 +6,39 @@ How thegn _runs_ plugins: discovery (`[[plugins]]` + `plugins/*/plugin.toml`), v
 
 ## Requirements
 
+### Requirement: Synthetic preview recordings contain replayable input
+
+When `thegn plugin preview` records a synthetic fixture, it SHALL validate
+each converted input with the same `ScriptInput` validation used by replay.
+Inputs that replay would reject SHALL be omitted, and a log warning SHALL be
+emitted while recording. Non-recording previews SHALL not emit this recording
+warning.
+
+#### Scenario: An oversized paste arrives during recording
+
+- **WHEN** a synthetic fixture recording receives a paste larger than 32 KiB
+- **THEN** that input is omitted from the trace and the trace remains replayable
+- **AND** the preview emits a log warning that the input was skipped
+
+#### Scenario: An unsupported key arrives without recording
+
+- **WHEN** a synthetic fixture preview receives a key that replay validation
+  would reject and no recording is active
+- **THEN** the preview does not emit a recording warning
+
 ### Requirement: Plugins load from config and plugin directories
 
-The host SHALL discover plugins from `[[plugins]]` config entries and from `<config_dir>/plugins/<dir>/plugin.toml` files (directory plugins defaulting `cwd` to their own directory), skip disabled entries, and validate each spec against the host contract (`HostContract::negotiate`): api compatibility, command presence, and contribution acceptance. `thegn plugin list` SHALL print the discovered set with mode/enabled/negotiation status, and `thegn plugin check` SHALL exit non-zero when any enabled spec fails validation, naming the problems.
+The host SHALL discover plugins from `[[plugins]]` config entries and from `<config_dir>/plugins/<dir>/plugin.toml` files (directory plugins defaulting `cwd` to their own directory and resolving a relative `cwd` against that directory, never against the host's working directory), skip disabled entries, and validate each spec against the host contract (`HostContract::negotiate`): api compatibility, command presence, and contribution acceptance. `thegn plugin list` SHALL print the discovered set with mode/enabled/negotiation status, and `thegn plugin check` SHALL exit non-zero when any enabled spec fails validation, naming the problems.
 
 An enabled plugin is capability-gated when its manifest declares any
 non-surface capability or any scope. The host SHALL refuse to run an enabled
 gated plugin unless its user-config `[[plugins]]` entry sets
 `trusted_native = true`; a directory plugin's own `plugin.toml` SHALL NOT
 grant that trust.
+
+Directory-plugin relative `cwd` values SHALL
+resolve beneath the canonical plugin directory; drive-relative, root-relative,
+and canonical targets outside that directory SHALL be refused.
 
 #### Scenario: A directory plugin is discovered
 
@@ -32,9 +56,48 @@ grant that trust.
   scope and sets `trusted_native = true` only in its `plugin.toml`
 - **THEN** the loader ignores that value and refuses the plugin as untrusted
 
+#### Scenario: A directory plugin cannot escape its directory through cwd
+
+- **WHEN** a directory plugin uses a relative `cwd` that resolves through a
+  parent component or symlink outside its canonical plugin directory
+- **THEN** launch validation refuses the plugin before creating its sandbox
+
+### Requirement: Trusted-native launches preserve the ambient environment
+
+Trusted-native launches SHALL preserve the complete ambient environment,
+including non-UTF-8 names and values, while configured plugin environment
+entries override ambient values.
+
+#### Scenario: Trusted-native environment keeps non-UTF-8 variables
+
+- **WHEN** a trusted-native plugin starts with ambient variables whose names
+  or values are not UTF-8
+- **THEN** those variables reach the child process and configured entries
+  override matching ambient names
+
 ### Requirement: Both plugin modes run without touching the idle loop
 
 Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON (`activate` on start, `render` per their cadence, `deactivate` on shutdown), with stdout parsed on a reader thread that forwards messages over a channel and pulses the terminal waker. One-shot plugins SHALL be executed on their `Interval` cadence by a scheduler thread through `spawn_ndjson`. No plugin work SHALL run on the event loop thread or before the first frame, and an idle session with plugins configured SHALL still make the loop block in `poll_input(None)`.
+
+#### Scenario: A one-shot plugin whose cwd is gone is not started
+
+- **WHEN** a one-shot plugin's configured or default `cwd` does not exist (for example, its plugin directory was renamed)
+- **THEN** the sandbox resolver or `spawn_ndjson` refuses the launch with an error naming the missing working directory, and never starts the program in thegn's own working directory
+
+#### Scenario: A one-shot failure retains the stderr tail
+
+- **WHEN** a one-shot plugin exits non-zero after writing more than 8 KiB of stderr
+- **THEN** the error carries the last 8 KiB of stderr, so a fatal message printed last is shown
+
+#### Scenario: An exit observation error is not a timeout
+
+- **WHEN** the operation that observes a one-shot plugin's exit status returns an error before the run deadline
+- **THEN** the run is reported as a protocol error, not as a timeout
+
+#### Scenario: A one-shot run deadline expires
+
+- **WHEN** the run deadline expires before the plugin's exit status is observed
+- **THEN** the run is reported as a timeout, including when the exit status is unavailable at that deadline
 
 #### Scenario: Resident output wakes the loop
 
@@ -99,6 +162,22 @@ construction (no admin row lists the plugin surface).
 - **THEN** a plugin with the required scope can `host.call` it immediately,
   with no new dispatch arm
 
+#### Scenario: Preview denies host calls under inbox and writer pressure
+
+- **WHEN** a live preview receives host-call requests behind an inbox flood or
+  while denial replies cannot yet be admitted by the resident writer
+- **THEN** it retains each bounded pending request until its denial is admitted
+  and resumes when writer capacity returns
+- **AND** exhaustion of the bounded request queue closes the session with a
+  visible failure instead of silently dropping a request
+
+#### Scenario: Preview transient notes follow arrival order
+
+- **WHEN** a rejected view or dropped event is followed by a valid view before
+  the same preview pump
+- **THEN** the valid view clears the earlier transient note
+- **AND** a later delivery diagnostic remains visible
+
 #### Scenario: A granted git call performs the verb
 
 - **WHEN** a plugin with the `git` scope calls `merge.add` for a worktree
@@ -121,7 +200,20 @@ Accepted `PaletteAction` contributions SHALL appear as command-palette rows keye
 
 ### Requirement: A plugin can be an issue provider
 
-A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` and `ForgeProvider` SHALL be accepted wire vocabulary negotiated unsupported until their seams support dynamic selection.
+A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` SHALL be accepted and adapted to the CI seam, but remain non-selectable by `[ci] provider` until dynamic provider selection is implemented. `ForgeProvider` SHALL remain negotiated unsupported until its seam and selection path are implemented.
+
+Plugin CI adapters SHALL refuse local worktree paths that are not UTF-8 before
+sending a provider call. Workflow rows SHALL be exposed only when their ids
+pass the same selector validation used by trigger, and the adapter SHALL keep
+at most 256 rows from one reply. `CiProvider` remains non-selectable via
+`[ci] provider` until dynamic provider selection is implemented.
+
+#### Scenario: Plugin CI workflows are safe to display and trigger
+
+- **WHEN** a plugin CI provider returns malformed, untriggerable, or more than
+  256 workflow rows
+- **THEN** the adapter drops invalid and excess rows before exposing them
+- **AND** a non-UTF-8 local worktree path is refused before a provider call
 
 #### Scenario: Plugin issues join the panel feed
 
@@ -277,6 +369,28 @@ only the generation it owns.
 - **WHEN** a plugin writes a complete provider reply immediately before exiting
 - **THEN** the bounded output drain routes the reply to its originating bridge
 - **AND** late responses cannot satisfy a replacement session's correlation id
+
+#### Scenario: Exit-readiness syscall is unavailable
+
+- **WHEN** Linux `pidfd_open` fails with ENOSYS, EINVAL or EPERM (an old kernel,
+  or a seccomp/LSM filter such as a container default profile)
+- **THEN** the session keeps SIGCHLD exit readiness
+- **AND** the fallback can observe exit when the host permits Tokio's SIGCHLD
+  wake path; a syscall filter that blocks its wake socket can still prevent
+  waiter notification
+- **AND** any other pidfd failure still fails the start through owned cleanup
+
+#### Scenario: Process group cannot be signalled but the leader can
+
+- **WHEN** termination signals the leader but signalling its process group fails
+- **THEN** the receipt records the group failure and still reports termination requested
+- **AND** cleanup waits for and reaps the signalled leader within the shared deadline
+
+#### Scenario: Windows cancellation keeps failing
+
+- **WHEN** `CancelSynchronousIo` fails for a pipe worker with an error other than ERROR_NOT_FOUND
+- **THEN** shutdown records that worker's cancellation error once
+- **AND** keeps retrying silently until settlement or the deadline
 
 #### Scenario: Windows cancellation precedes synchronous I/O
 

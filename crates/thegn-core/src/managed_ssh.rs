@@ -637,7 +637,24 @@ pub fn publish_if_unchanged_at(
 }
 
 pub fn record_revoked(provider: &str, account: &str, instance: &str) -> Result<()> {
-    let existing = revoke_at(&dir(), provider, account, instance)?;
+    record_revoked_audited_at(&dir(), provider, account, instance)
+}
+
+/// Retire the custody row and emit the audit event. When no row existed the
+/// outcome is `absent`, so a destroy with nothing in custody is never logged
+/// as indistinguishable from a real revocation.
+fn record_revoked_audited_at(
+    dir: &Path,
+    provider: &str,
+    account: &str,
+    instance: &str,
+) -> Result<()> {
+    let existing = revoke_at(dir, provider, account, instance)?;
+    let outcome = if existing.is_some() {
+        "revoked"
+    } else {
+        "absent"
+    };
     tracing::info!(
         target: "thegn::secret::audit",
         consumer = "managed-ssh:destroy",
@@ -648,7 +665,7 @@ pub fn record_revoked(provider: &str, account: &str, instance: &str) -> Result<(
             .as_ref()
             .map(|r| r.key_fingerprint.as_str())
             .unwrap_or("unknown"),
-        outcome = "revoked",
+        outcome,
         "managed SSH key authorization retired with instance",
     );
     Ok(())
@@ -851,6 +868,59 @@ mod tests {
             proxy_worktree: None,
             rotation_recovery: None,
         }
+    }
+
+    fn capture_audit(f: impl FnOnce()) -> String {
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(capture.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Regression (THE-3392): destroying an instance with no custody row
+    /// audited `outcome="revoked"`, indistinguishable from a real revocation.
+    #[test]
+    fn revoke_audit_reports_absent_when_no_custody_row_existed() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = record();
+        let log = capture_audit(|| {
+            record_revoked_audited_at(temp.path(), &input.provider, &input.account, "missing")
+                .unwrap();
+        });
+        assert!(log.contains("outcome=\"absent\""), "{log}");
+        assert!(!log.contains("outcome=\"revoked\""), "{log}");
+
+        record_authorized_at(temp.path(), &input).unwrap();
+        let log = capture_audit(|| {
+            record_revoked_audited_at(
+                temp.path(),
+                &input.provider,
+                &input.account,
+                &input.instance,
+            )
+            .unwrap();
+        });
+        assert!(log.contains("outcome=\"revoked\""), "{log}");
+        assert!(
+            log.contains(&format!("account=\"{}\"", input.account)),
+            "{log}"
+        );
     }
 
     #[test]

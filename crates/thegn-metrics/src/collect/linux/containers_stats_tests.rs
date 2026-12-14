@@ -305,3 +305,36 @@ fn buffer_and_previous_table_reuse_capacity_over_steady_ticks() {
     assert_eq!(sampler.priority.capacity(), priority_capacity);
     assert_eq!(sampler.fs.reads, 64 * 11 * 2000);
 }
+
+#[test]
+fn unreadable_scopes_rotate_with_healthy_remainder_scopes() {
+    // 56 priority slots go to scopes 0..56 (all idle, ties by index); the
+    // 16 remainder scopes share 8 rotating slots. Scopes 64..72 never yield a
+    // `cpu` sample, so they must not reclaim the rotation every tick.
+    let mut fs = FakeFs::default();
+    let scopes: Vec<ResolvedContainerScope> = (0..72)
+        .map(|index| {
+            let path = PathBuf::from(format!("group-{index}"));
+            if index < 64 {
+                set_group(&mut fs, &root().join(&path), 1_000_000, 100, 200, 4096);
+            }
+            scope(format!("container-{index}"), path)
+        })
+        .collect();
+    let mut sampler = ContainerStatsSampler::new(fs, filter(), root());
+    let start = Instant::now();
+    let mut healthy_remainder_samples = 0;
+    for tick in 0..6 {
+        let rows = sampler.sample(&scopes, start + Duration::from_secs(tick));
+        healthy_remainder_samples += rows
+            .iter()
+            .filter(|row| {
+                row.id[10..]
+                    .parse::<usize>()
+                    .is_ok_and(|index| (56..64).contains(&index))
+            })
+            .count();
+    }
+    // Fair rotation samples the 8 healthy remainder scopes on ticks 0, 2, 4.
+    assert_eq!(healthy_remainder_samples, 24);
+}

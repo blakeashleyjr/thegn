@@ -38,7 +38,9 @@ const T_EXIT: u8 = 7;
 const T_LAGGED: u8 = 8;
 const T_NOTICE: u8 = 9;
 
-/// The maximum number of bytes accepted for a session filter.
+/// The maximum number of bytes accepted for a session filter, and for a session
+/// id at creation: bounding ids keeps every pane frame header representable in
+/// its `u16` length prefix (see `EventFrame::try_encode`).
 pub const MAX_FEED_SESSION_LEN: usize = 256;
 
 /// Stable kinds accepted by generic observer subscriptions.
@@ -443,8 +445,17 @@ const TRUNCATE_PREFIX: &[u8] = b"\x1b[0m\x1b\\\x1b[2J\x1b[H";
 /// trusting the producer — the producer path (daemon `snapshot_frame`) has no
 /// per-line or total size guard. We keep the **tail** (most recent output) and
 /// prepend a reset so a mid-sequence cut is harmless.
-fn encode_pane_payload(header: &PaneHeader, bytes: &[u8]) -> Vec<u8> {
+///
+/// The header length is a `u16`, so a header over `u16::MAX` bytes (a session
+/// id beyond ~64 KiB) cannot be represented: it is refused with
+/// [`WireError::PayloadTooLarge`] rather than written with a wrapped length the
+/// decoder would reject as `BadPayload`. Bounding the header this way also
+/// guarantees the bytes budget below always has room for the reset prefix.
+fn encode_pane_payload(header: &PaneHeader, bytes: &[u8]) -> Result<Vec<u8>, WireError> {
     let h = serde_json::to_vec(header).expect("pane header json");
+    let Ok(hlen) = u16::try_from(h.len()) else {
+        return Err(WireError::PayloadTooLarge(2 + h.len() + bytes.len()));
+    };
     // Bytes budget so `[tag][len][hdr-len][hdr][bytes]` fits MAX_WIRE_PAYLOAD.
     let overhead = 5 + 2 + h.len();
     let budget = MAX_WIRE_PAYLOAD.saturating_sub(overhead);
@@ -460,10 +471,11 @@ fn encode_pane_payload(header: &PaneHeader, bytes: &[u8]) -> Vec<u8> {
         std::borrow::Cow::Borrowed(bytes)
     };
     let mut out = Vec::with_capacity(2 + h.len() + bytes.len());
-    out.extend_from_slice(&(h.len() as u16).to_be_bytes());
+    out.extend_from_slice(&hlen.to_be_bytes());
     out.extend_from_slice(&h);
     out.extend_from_slice(&bytes);
-    out
+    debug_assert!(out.len() <= MAX_WIRE_PAYLOAD, "bounded pane payload");
+    Ok(out)
 }
 
 fn decode_pane_payload(tag: u8, payload: &[u8]) -> Result<(PaneHeader, Vec<u8>), WireError> {
@@ -508,7 +520,26 @@ impl EventFrame {
     }
 
     /// Serialize a frame to its wire bytes.
+    ///
+    /// Infallible convenience for frames known to fit the wire cap (tests and
+    /// fixed-size frames). **Panics** on a frame [`try_encode`](Self::try_encode)
+    /// refuses; transport send paths must use `try_encode` and drop the frame.
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .unwrap_or_else(|error| panic!("{} frame cannot be encoded: {error}", self.kind()))
+    }
+
+    /// Serialize a frame to its wire bytes, refusing any frame the decoder
+    /// would reject.
+    ///
+    /// [`EventDecoder`] treats `len > MAX_WIRE_PAYLOAD` as fatal and tears the
+    /// stream down, so one oversized frame (an activity/notice JSON body, a
+    /// hello, or a pairing label over the cap) must never reach the wire: this
+    /// returns [`WireError::PayloadTooLarge`] instead, and the sender drops that
+    /// one frame while the subscriber stays connected. Pane frames bound their
+    /// raw bytes themselves and only fail when the session id makes the header
+    /// unrepresentable.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
         let (tag, payload): (u8, Vec<u8>) = match self {
             EventFrame::Hello(h) => (T_HELLO, serde_json::to_vec(h).expect("hello json")),
             EventFrame::PaneSnapshot {
@@ -527,7 +558,7 @@ impl EventFrame {
                         rows: Some(*rows),
                     },
                     bytes,
-                ),
+                )?,
             ),
             EventFrame::PaneDelta {
                 session,
@@ -543,7 +574,7 @@ impl EventFrame {
                         rows: None,
                     },
                     bytes,
-                ),
+                )?,
             ),
             EventFrame::Activity { json } => (T_ACTIVITY, json.as_bytes().to_vec()),
             EventFrame::Lease {
@@ -598,11 +629,14 @@ impl EventFrame {
                 (T_NOTICE, payload)
             }
         };
+        if payload.len() > MAX_WIRE_PAYLOAD {
+            return Err(WireError::PayloadTooLarge(payload.len()));
+        }
         let mut out = Vec::with_capacity(5 + payload.len());
         out.push(tag);
         out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         out.extend_from_slice(&payload);
-        out
+        Ok(out)
     }
 }
 
@@ -1086,6 +1120,97 @@ mod tests {
         let mut d = EventDecoder::new();
         d.push(&framed);
         assert_eq!(d.next_frame(), Err(WireError::BadPayload(T_ACTIVITY)));
+    }
+
+    #[test]
+    fn pane_header_over_u16_is_refused_not_wrapped() {
+        // THE-3357: a session id past ~64 KiB made `h.len() as u16` wrap, so the
+        // decoder failed `BadPayload` and tore the attach stream down. The
+        // encoder must refuse the frame instead of emitting a corrupt one.
+        let session = "s".repeat(u16::MAX as usize + 1);
+        for frame in [
+            EventFrame::PaneDelta {
+                session: session.clone(),
+                seq: 1,
+                bytes: b"x".to_vec(),
+            },
+            EventFrame::PaneSnapshot {
+                session: session.clone(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                bytes: b"x".to_vec(),
+            },
+        ] {
+            assert!(
+                matches!(frame.try_encode(), Err(WireError::PayloadTooLarge(_))),
+                "{} with an unrepresentable header must be refused",
+                frame.kind()
+            );
+        }
+        // A header near 1 MiB is refused too (it used to zero the bytes budget
+        // and still append the reset prefix, overflowing the cap).
+        let huge = EventFrame::PaneSnapshot {
+            session: "s".repeat(MAX_WIRE_PAYLOAD - 16),
+            seq: 1,
+            cols: 80,
+            rows: 24,
+            bytes: vec![b'x'; 64],
+        };
+        assert!(matches!(
+            huge.try_encode(),
+            Err(WireError::PayloadTooLarge(_))
+        ));
+        // The longest session id the daemon accepts still round-trips.
+        let ok = EventFrame::PaneDelta {
+            session: "s".repeat(MAX_FEED_SESSION_LEN),
+            seq: 2,
+            bytes: vec![b'x'; MAX_WIRE_PAYLOAD],
+        };
+        let mut d = EventDecoder::new();
+        d.push(&ok.try_encode().expect("bounded session id encodes"));
+        assert!(matches!(
+            d.next_frame(),
+            Ok(Some(EventFrame::PaneDelta { seq: 2, .. }))
+        ));
+    }
+
+    #[test]
+    fn oversized_non_pane_frames_are_refused_at_encode() {
+        // THE-3357: the decoder fatals on `len > MAX_WIRE_PAYLOAD`, so one
+        // oversized activity/notice/hello/pairing frame used to disconnect every
+        // subscriber that received it. Encoding must refuse it instead.
+        let big = "x".repeat(MAX_WIRE_PAYLOAD + 1);
+        let frames = [
+            EventFrame::Activity { json: big.clone() },
+            EventFrame::Notice {
+                kind: NoticeKind::Notification,
+                json: big.clone(),
+            },
+            EventFrame::Pairing {
+                pairing_id: "p".into(),
+                label: big.clone(),
+                scope: "read".into(),
+                state: PairingState::Requested,
+            },
+        ];
+        for frame in &frames {
+            assert!(
+                matches!(frame.try_encode(), Err(WireError::PayloadTooLarge(n)) if n > MAX_WIRE_PAYLOAD),
+                "{} over the cap must be refused",
+                frame.kind()
+            );
+        }
+        // Exactly at the cap is still a legal frame the decoder accepts.
+        let at_cap = EventFrame::Activity {
+            json: "x".repeat(MAX_WIRE_PAYLOAD),
+        };
+        let mut d = EventDecoder::new();
+        d.push(&at_cap.try_encode().expect("at-cap frame encodes"));
+        assert!(matches!(
+            d.next_frame(),
+            Ok(Some(EventFrame::Activity { .. }))
+        ));
     }
 
     #[test]

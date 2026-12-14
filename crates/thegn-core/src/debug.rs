@@ -54,14 +54,23 @@ pub fn unsupported_reason() -> Option<&'static str> {
     }
 }
 
-/// argv to launch `program` (with `args`) under the debugger: `bs <program>
-/// [-- args…]`. BugStalker takes the debugee as a positional argument and its
-/// arguments only after `--`, so an option-looking debugee argument is never
-/// parsed as a `bs` flag. Callers refuse an option-looking `program` first
-/// ([`program_refusal`]): `bs` would parse it as its own flag, and a `--` in
-/// front of it would make it a debugee argument instead.
-pub fn launch_argv(bin: &str, program: &str, args: &[String]) -> Vec<String> {
-    let mut argv = vec![bin.to_string(), program.to_string()];
+/// argv to launch `program` (with `args`) under the debugger: `bs
+/// [bin_args…] <program> [-- args…]`. `bin_args` are the debugger's own extra
+/// arguments (a `[managed_tools.bugstalker] args` override). BugStalker takes
+/// the debugee as a positional argument and its arguments only after `--`, so
+/// an option-looking debugee argument is never parsed as a `bs` flag. Callers
+/// refuse an option-looking `program` first ([`program_refusal`]): `bs` would
+/// parse it as its own flag, and a `--` in front of it would make it a debugee
+/// argument instead.
+pub fn launch_argv(
+    bin: &str,
+    bin_args: &[String],
+    program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = vec![bin.to_string()];
+    argv.extend(bin_args.iter().cloned());
+    argv.push(program.to_string());
     if !args.is_empty() {
         argv.push("--".to_string());
         argv.extend(args.iter().cloned());
@@ -95,9 +104,14 @@ pub fn pid_refusal(pid: i64) -> Option<String> {
     })
 }
 
-/// argv to attach the debugger to a running process: `bs -p <pid>`.
-pub fn attach_argv(bin: &str, pid: i64) -> Vec<String> {
-    vec![bin.to_string(), "-p".to_string(), pid.to_string()]
+/// argv to attach the debugger to a running process: `bs [bin_args…] -p
+/// <pid>`, with `bin_args` as in [`launch_argv`].
+pub fn attach_argv(bin: &str, bin_args: &[String], pid: i64) -> Vec<String> {
+    let mut argv = vec![bin.to_string()];
+    argv.extend(bin_args.iter().cloned());
+    argv.push("-p".to_string());
+    argv.push(pid.to_string());
+    argv
 }
 
 /// Debugger implementations accepted by the provider-neutral debug seam.
@@ -173,13 +187,22 @@ impl SeamError for DebugAdapterError {
 pub trait DebugAdapter: Probe + Send + Sync {
     fn kind(&self) -> DebugAdapterKind;
     fn caps(&self) -> DebugAdapterCaps;
+    /// Plan a launch. `bin_args` are the debugger's own extra arguments (from a
+    /// managed-tool override) and go right after `bin`.
     fn launch_argv(
         &self,
         bin: &str,
+        bin_args: &[String],
         program: &str,
         args: &[String],
     ) -> Result<Vec<String>, DebugAdapterError>;
-    fn attach_argv(&self, _bin: &str, _pid: i64) -> Result<Vec<String>, DebugAdapterError> {
+    /// Plan an attach; `bin_args` as in `launch_argv`.
+    fn attach_argv(
+        &self,
+        _bin: &str,
+        _bin_args: &[String],
+        _pid: i64,
+    ) -> Result<Vec<String>, DebugAdapterError> {
         Err(DebugAdapterError::unsupported("attach_argv"))
     }
 }
@@ -211,6 +234,7 @@ impl DebugAdapter for BugStalkerAdapter {
     fn launch_argv(
         &self,
         bin: &str,
+        bin_args: &[String],
         program: &str,
         args: &[String],
     ) -> Result<Vec<String>, DebugAdapterError> {
@@ -222,10 +246,15 @@ impl DebugAdapter for BugStalkerAdapter {
                 "program name must not be empty or start with '-'",
             ));
         }
-        Ok(launch_argv(bin, program, args))
+        Ok(launch_argv(bin, bin_args, program, args))
     }
 
-    fn attach_argv(&self, bin: &str, pid: i64) -> Result<Vec<String>, DebugAdapterError> {
+    fn attach_argv(
+        &self,
+        bin: &str,
+        bin_args: &[String],
+        pid: i64,
+    ) -> Result<Vec<String>, DebugAdapterError> {
         if let Some(reason) = unsupported_reason() {
             return Err(DebugAdapterError::Platform(reason));
         }
@@ -234,7 +263,7 @@ impl DebugAdapter for BugStalkerAdapter {
                 "pid must be a positive 32-bit process id",
             ));
         }
-        Ok(attach_argv(bin, pid))
+        Ok(attach_argv(bin, bin_args, pid))
     }
 }
 
@@ -360,7 +389,12 @@ mod tests {
     #[test]
     fn launch_argv_builds_program_and_args() {
         assert_eq!(
-            launch_argv("bs", "./target/debug/app", &["--flag".into(), "x".into()]),
+            launch_argv(
+                "bs",
+                &[],
+                "./target/debug/app",
+                &["--flag".into(), "x".into()]
+            ),
             vec![
                 "bs".to_string(),
                 "./target/debug/app".into(),
@@ -371,7 +405,7 @@ mod tests {
         );
         // No extra args → just the debugee.
         assert_eq!(
-            launch_argv("/opt/bs", "prog", &[]),
+            launch_argv("/opt/bs", &[], "prog", &[]),
             vec!["/opt/bs".to_string(), "prog".into()]
         );
     }
@@ -387,7 +421,7 @@ mod tests {
         assert_eq!(program_refusal("prog"), None);
         if platform_supported() {
             assert!(matches!(
-                BugStalkerAdapter::new(None).launch_argv("bs", "--version", &[]),
+                BugStalkerAdapter::new(None).launch_argv("bs", &[], "--version", &[]),
                 Err(DebugAdapterError::InvalidTarget(_))
             ));
         }
@@ -402,7 +436,7 @@ mod tests {
         assert_eq!(pid_refusal(i64::from(i32::MAX)), None);
         if platform_supported() {
             assert!(matches!(
-                BugStalkerAdapter::new(None).attach_argv("bs", 0),
+                BugStalkerAdapter::new(None).attach_argv("bs", &[], 0),
                 Err(DebugAdapterError::InvalidTarget(_))
             ));
         }
@@ -411,8 +445,35 @@ mod tests {
     #[test]
     fn attach_argv_builds_pid_form() {
         assert_eq!(
-            attach_argv("bs", 4242),
+            attach_argv("bs", &[], 4242),
             vec!["bs".to_string(), "-p".into(), "4242".into()]
+        );
+    }
+
+    #[test]
+    fn override_args_follow_the_binary_in_launch_and_attach() {
+        // Regression: `[managed_tools.bugstalker] args` were dropped.
+        let extra = vec!["--theme".to_string(), "none".to_string()];
+        assert_eq!(
+            launch_argv("/opt/bs", &extra, "prog", &["a".into()]),
+            vec![
+                "/opt/bs".to_string(),
+                "--theme".into(),
+                "none".into(),
+                "prog".into(),
+                "--".into(),
+                "a".into()
+            ]
+        );
+        assert_eq!(
+            attach_argv("/opt/bs", &extra, 7),
+            vec![
+                "/opt/bs".to_string(),
+                "--theme".into(),
+                "none".into(),
+                "-p".into(),
+                "7".into()
+            ]
         );
     }
 
@@ -443,20 +504,20 @@ mod tests {
         );
         if platform_supported() {
             assert_eq!(
-                adapter.launch_argv("bs", "prog", &args).unwrap(),
-                launch_argv("bs", "prog", &args)
+                adapter.launch_argv("bs", &args, "prog", &args).unwrap(),
+                launch_argv("bs", &args, "prog", &args)
             );
             assert_eq!(
-                adapter.attach_argv("bs", 4242).unwrap(),
-                attach_argv("bs", 4242)
+                adapter.attach_argv("bs", &args, 4242).unwrap(),
+                attach_argv("bs", &args, 4242)
             );
         } else {
             assert!(matches!(
-                adapter.launch_argv("bs", "prog", &args),
+                adapter.launch_argv("bs", &[], "prog", &args),
                 Err(DebugAdapterError::Platform(_))
             ));
             assert!(matches!(
-                adapter.attach_argv("bs", 4242),
+                adapter.attach_argv("bs", &[], 4242),
                 Err(DebugAdapterError::Platform(_))
             ));
         }
@@ -560,6 +621,7 @@ mod tests {
             fn launch_argv(
                 &self,
                 _bin: &str,
+                _bin_args: &[String],
                 _program: &str,
                 _args: &[String],
             ) -> Result<Vec<String>, DebugAdapterError> {
@@ -568,7 +630,7 @@ mod tests {
         }
 
         use crate::seam::SeamError;
-        let error = LaunchOnly.attach_argv("bs", 1).unwrap_err();
+        let error = LaunchOnly.attach_argv("bs", &[], 1).unwrap_err();
         assert_eq!(error.class(), ErrorClass::Unsupported);
         assert_eq!(
             error.to_string(),

@@ -155,3 +155,30 @@ operations, and preserve the current selection.
 - **WHEN** the user cycles project boards from Issues
 - **THEN** each account/project pair remains a distinct board, and creating
   from the selected board targets that account even if it has no visible tasks
+
+### Requirement: Kaneo task status follows its board column
+
+A Kaneo task's status SHALL be derived from its project column: a final column
+is Done whatever its slug, so a single-task read or update reports the same
+status as the board listing. Column names without a final flag SHALL be
+classified by whole words, so negated or prefixed forms ("Not started",
+"Not in progress", "Inactive", "Undone", "Incomplete") never land in the
+bucket of the word they contain. A status write SHALL be verified against the
+refetched task's project; if the task moved projects, the write SHALL be
+reported as unverified. A "my issues" listing that cannot resolve the
+authenticated user SHALL report an empty partial list rather than every task
+in scope. Device login SHALL bound polling waits and requests, including
+response bodies, by its deadline. It SHALL keep polling through server errors
+with no non-empty OAuth error code and report the last server error if it times
+out.
+
+#### Scenario: A task sits in a final column with a custom slug
+
+- **WHEN** a task is in an `isFinal` column whose slug is `deployed`
+- **THEN** listing, board, get, and update all report it as Done
+
+#### Scenario: My issues under API-key auth
+
+- **WHEN** `assignee_me` is requested and Kaneo returns no session user
+- **THEN** the listing is reported as partial with no rows, never as other
+  people's tasks

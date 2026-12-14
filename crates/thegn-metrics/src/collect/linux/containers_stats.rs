@@ -104,6 +104,14 @@ struct PreviousSample {
     present_generation: u64,
 }
 
+/// Rotation bookkeeping for a scope whose last read yielded no `cpu` sample,
+/// so failing scopes take turns in the remainder slots like healthy ones.
+#[derive(Debug, Clone, Copy)]
+struct FailedScope {
+    seen_generation: u64,
+    present_generation: u64,
+}
+
 /// Reads at most 64 caller-resolved cgroup scopes per tick and derives rates.
 pub struct ContainerStatsSampler<F> {
     fs: F,
@@ -113,6 +121,7 @@ pub struct ContainerStatsSampler<F> {
     sample: CgroupSample,
     path: PathBuf,
     previous: HashMap<std::sync::Arc<str>, PreviousSample>,
+    failed: HashMap<std::sync::Arc<str>, FailedScope>,
     rows: Vec<ContainerStatsRow>,
     prioritized: Vec<usize>,
     selected: Vec<usize>,
@@ -130,6 +139,7 @@ impl<F> ContainerStatsSampler<F> {
             sample: CgroupSample::default(),
             path: PathBuf::new(),
             previous: HashMap::new(),
+            failed: HashMap::new(),
             rows: Vec::with_capacity(MAX_CONTAINER_SCOPES_PER_TICK),
             prioritized: Vec::new(),
             selected: Vec::with_capacity(MAX_CONTAINER_SCOPES_PER_TICK),
@@ -162,9 +172,14 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
             if let Some(previous) = self.previous.get_mut(scope.id.as_ref()) {
                 previous.present_generation = self.generation;
             }
+            if let Some(failed) = self.failed.get_mut(scope.id.as_ref()) {
+                failed.present_generation = self.generation;
+            }
         }
         self.previous
             .retain(|_, previous| previous.present_generation == self.generation);
+        self.failed
+            .retain(|_, failed| failed.present_generation == self.generation);
         self.rows.clear();
 
         self.select_scopes(scopes);
@@ -183,8 +198,18 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
             );
             let Some(cpu) = self.sample.cpu else {
                 self.previous.remove(&scope.id);
+                let failed = FailedScope {
+                    seen_generation: self.generation,
+                    present_generation: self.generation,
+                };
+                if let Some(entry) = self.failed.get_mut(&scope.id) {
+                    *entry = failed;
+                } else {
+                    self.failed.insert(scope.id.clone(), failed);
+                }
                 continue;
             };
+            self.failed.remove(&scope.id);
             let old = self.previous.get(&scope.id);
             let dt = old.map(|previous| at.saturating_duration_since(previous.at).as_secs_f64());
             let counter_decreased =
@@ -280,14 +305,16 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
             self.prioritized
                 .extend((0..scopes.len()).filter(|index| !self.priority[*index]));
             self.prioritized.sort_unstable_by(|left, right| {
-                let left_seen = self
-                    .previous
-                    .get(&scopes[*left].id)
-                    .map_or(0, |previous| previous.seen_generation);
-                let right_seen = self
-                    .previous
-                    .get(&scopes[*right].id)
-                    .map_or(0, |previous| previous.seen_generation);
+                let seen = |index: usize| {
+                    let id = &scopes[index].id;
+                    self.previous
+                        .get(id)
+                        .map(|previous| previous.seen_generation)
+                        .or_else(|| self.failed.get(id).map(|failed| failed.seen_generation))
+                        .unwrap_or(0)
+                };
+                let left_seen = seen(*left);
+                let right_seen = seen(*right);
                 left_seen.cmp(&right_seen).then_with(|| left.cmp(right))
             });
             self.selected

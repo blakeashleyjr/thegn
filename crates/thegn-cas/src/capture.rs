@@ -83,8 +83,9 @@ pub fn capture_worktree(
         let path = worktree.join(relative);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A tracked path absent from the worktree is a deletion.
+            Err(error) if is_absent(&error) => {
+                // A tracked path absent from the worktree is a deletion,
+                // including one whose parent directory became a file.
                 absent.insert(relative.clone());
                 continue;
             }
@@ -156,8 +157,7 @@ pub fn capture_worktree(
     }
     for relative in absent {
         ensure!(
-            fs::symlink_metadata(worktree.join(&relative))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            fs::symlink_metadata(worktree.join(&relative)).is_err_and(|e| is_absent(&e)),
             "deleted input reappeared: {}",
             relative.display()
         );
@@ -173,6 +173,13 @@ pub fn capture_worktree(
     let captured = CapturedRoot { root, objects };
     captured.verify()?;
     Ok(captured)
+}
+
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 fn validate_policy(policy: &CapturePolicy) -> Result<()> {

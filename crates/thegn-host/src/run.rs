@@ -68,6 +68,16 @@ const PANE_EVENT_CHANNEL_CAPACITY: usize = 256;
 static CLIPBOARD_PASTE_ADMITTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Apply an off-loop status message and mark the statusbar for the next frame.
+pub(crate) fn apply_pr_action_status(
+    model: &mut FrameModel,
+    statusbar_dirty: &mut bool,
+    status: String,
+) {
+    model.status = status;
+    *statusbar_dirty = true;
+}
+
 fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
     admitted
         .compare_exchange(
@@ -247,8 +257,8 @@ fn rebuild_keymap(
 
 /// A one-line status summary if the resolved keymap has chord conflicts, else
 /// `None`. Non-fatal: drives the launch/reload warning banner.
-fn keybind_conflict_summary(cfg: &thegn_core::config::Config) -> Option<String> {
-    let cols = thegn_core::keymap::detect_collisions(&thegn_core::keymap::effective(cfg));
+fn keybind_conflict_summary(actions: &[thegn_core::keymap::Resolved]) -> Option<String> {
+    let cols = thegn_core::keymap::detect_collisions(actions);
     if cols.is_empty() {
         return None;
     }
@@ -941,6 +951,7 @@ pub async fn main(
     // DB-stored hosts were composed into the admitted generation already.
     crate::e2e_freeze::pin_locale(&mut cfg.ui.language);
     let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
     let lang = std::env::var("LANG").ok();
     let pseudolocale_requested = cfg!(debug_assertions)
         && std::env::var_os("THEGN_PSEUDOLOCALE")
@@ -948,6 +959,7 @@ pub async fn main(
     thegn_core::i18n::init(
         &cfg.ui.language,
         lc_all.as_deref(),
+        lc_messages.as_deref(),
         lang.as_deref(),
         crate::e2e_freeze::active(),
         pseudolocale_requested,
@@ -1052,7 +1064,7 @@ pub async fn main(
     model.config_banner = crate::config_startup::banner();
     apply_mode_status(&mut model, mode, &cfg);
     // Surface keybind conflicts at launch (non-fatal — the shell always opens).
-    if let Some(summary) = keybind_conflict_summary(&cfg) {
+    if let Some(summary) = keybind_conflict_summary(&keymap.effective_registry()) {
         model.status = summary;
     }
     // Surface a newer-schema DB (a different-branch build wrote this shared DB):
@@ -2445,7 +2457,28 @@ fn connect_worktree_bridge(
                 return;
             }
         };
-        let env = cfg.resolve_env(&repo_root, &loc, &wt, &selection);
+        let mut env = cfg.resolve_env(&repo_root, &loc, &wt, &selection);
+        if let thegn_core::placement::Placement::Provider(placement) = &mut env.placement {
+            let repo_name = repo_root.file_name().and_then(|name| name.to_str());
+            match crate::provider_factory::provider_sandbox_name_for_path(
+                &cfg,
+                &wt,
+                repo_name,
+                &env.name,
+                &placement.id,
+            ) {
+                Ok(id) => placement.id = id,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thegn::bridge",
+                        worktree = %wt.display(),
+                        error = %format!("{error:#}"),
+                        "resident bridge connect skipped because provider identity resolution failed"
+                    );
+                    return;
+                }
+            }
+        }
         let host_cache_port = cfg
             .env
             .get(&env.name)
@@ -6183,9 +6216,8 @@ fn drain_drag_events(
         (first.x as usize).saturating_sub(1),
     );
     let mut last = first;
-    let mut crossed_slop = press.is_some_and(|(y, x)| {
-        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
-    });
+    let mut crossed_slop = press
+        .is_some_and(|(y, x)| first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1);
     loop {
         match next() {
             Some(InputEvent::Mouse(m))
@@ -6677,17 +6709,19 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> Option<String> {
-    let root = db
-        .repo_root_for(worktree)
-        .ok()
-        .flatten()
-        .filter(|s| !s.is_empty())?;
+fn bundle_scope_slug(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     let base = std::path::Path::new(&root)
-        .file_name()?
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("registered repo path has no final component"))?
         .to_string_lossy()
         .into_owned();
-    db.slug_for_repo_nowait(&root, &base).ok()
+    Ok(Some(db.slug_for_repo_nowait(&root, &base)?))
 }
 
 /// Spawn the worktree's interactive shell pane in `dir`, routing through the
@@ -7943,7 +7977,10 @@ async fn event_loop<T: Terminal>(
         keymap.config().ui.sidebar_wide_ratio,
     );
     layout::set_window_cols(cols);
-    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups(keymap.config());
+    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
+        keymap.config(),
+        keymap.keybind_layers(),
+    );
     // Resolve `[calendar]` once: the zone lookups and `auto` week-start/clock
     // resolution are the only environment reads the popup needs, and doing them
     // here keeps opening the popup allocation-cheap.
@@ -12034,8 +12071,10 @@ async fn event_loop<T: Terminal>(
                 }
                 run_pending_db::PendingDbResult::Template {
                     tab,
+                    worktree,
                     fallback_commands,
                     spec,
+                    remember_agent,
                 } => {
                     if let Some(target) =
                         session.worktrees.iter().position(|group| group.name == tab)
@@ -12057,6 +12096,13 @@ async fn event_loop<T: Terminal>(
                                 chrome.center,
                             );
                             need_relayout = true;
+                        }
+                        if let Some(agent) = remember_agent {
+                            crate::db_task::persist(move |db| {
+                                if let Err(error) = db.set_worktree_agent(&worktree, &agent) {
+                                    tracing::debug!(target: "thegn::db", %error, "worktree agent cache persist failed");
+                                }
+                            });
                         }
                         if let Some(restore) = plan.restore
                             && restore < session.worktrees.len()
@@ -14963,7 +15009,7 @@ async fn event_loop<T: Terminal>(
                         // the runtime launch menu. If the template also sets no
                         // explicit `agent`, the preset's first agent-resolving
                         // command claims the worktree's remembered agent.
-                        let (eff_layout, eff_commands) = match tmpl
+                        let (eff_layout, eff_commands, preset_agent) = match tmpl
                             .preset
                             .as_deref()
                             .map(str::trim)
@@ -14971,28 +15017,16 @@ async fn event_loop<T: Terminal>(
                         {
                             Some(pname) => match keymap.config().preset(pname).cloned() {
                                 Some(preset) => {
-                                    if tmpl
-                                        .agent
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .unwrap_or("")
-                                        .is_empty()
-                                        && let Some(agent) =
-                                            crate::handlers::launch::first_agent_of_preset(
-                                                keymap.config(),
-                                                &preset,
-                                            )
-                                    {
-                                        let worktree = payload.path.clone();
-                                        crate::db_task::persist(move |db| {
-                                            if let Err(error) =
-                                                db.set_worktree_agent(&worktree, &agent)
-                                            {
-                                                tracing::debug!(target: "thegn::db", %error, "worktree agent cache persist failed");
-                                            }
-                                        });
-                                    }
-                                    (preset.layout.clone(), preset.commands.clone())
+                                    let preset_agent =
+                                        crate::handlers::launch::first_agent_of_preset(
+                                            keymap.config(),
+                                            &preset,
+                                        );
+                                    (
+                                        preset.layout.clone(),
+                                        preset.commands.clone(),
+                                        preset_agent,
+                                    )
                                 }
                                 None => {
                                     let message = format!(
@@ -15008,10 +15042,10 @@ async fn event_loop<T: Terminal>(
                                         std::time::Instant::now(),
                                         crate::toast::DEFAULT_TTL,
                                     );
-                                    (tmpl.layout.clone(), tmpl.commands.clone())
+                                    (tmpl.layout.clone(), tmpl.commands.clone(), None)
                                 }
                             },
-                            None => (tmpl.layout.clone(), tmpl.commands.clone()),
+                            None => (tmpl.layout.clone(), tmpl.commands.clone(), None),
                         };
                         let named_layout = eff_layout.filter(|name| !name.trim().is_empty());
                         let has_named_layout = named_layout.is_some();
@@ -15020,21 +15054,38 @@ async fn event_loop<T: Terminal>(
                             // pending-DB drain.
                             run_pending_db::queue_template(
                                 payload.tab.clone(),
+                                payload.path.clone(),
                                 named_layout,
                                 eff_commands.clone(),
+                                tmpl.agent.clone(),
+                                preset_agent,
                                 &pending_db_tx,
                                 &waker,
                             );
-                        } else if !eff_commands.is_empty() {
-                            let spec = crate::layout_spec::LayoutSpec::even_split(&eff_commands);
-                            apply_layout_to_active_tab(
-                                &spec,
-                                &mut session,
-                                &mut panes,
-                                keymap.config(),
-                                chrome.center,
-                            );
-                            need_relayout = true;
+                        } else {
+                            if !eff_commands.is_empty() {
+                                let spec = crate::layout_spec::LayoutSpec::even_split(&eff_commands);
+                                apply_layout_to_active_tab(
+                                    &spec,
+                                    &mut session,
+                                    &mut panes,
+                                    keymap.config(),
+                                    chrome.center,
+                                );
+                                need_relayout = true;
+                            }
+                            if let Some(agent) = run_pending_db::template_agent_claim(
+                                tmpl.agent.as_deref(),
+                                None,
+                                preset_agent,
+                            ) {
+                                let worktree = payload.path.clone();
+                                crate::db_task::persist(move |db| {
+                                    if let Err(error) = db.set_worktree_agent(&worktree, &agent) {
+                                        tracing::debug!(target: "thegn::db", %error, "worktree agent cache persist failed");
+                                    }
+                                });
+                            }
                         }
                         // Start the template's pins by name.
                         let ws = (!session.id.is_empty()).then_some(session.id.as_str());
@@ -15413,6 +15464,12 @@ async fn event_loop<T: Terminal>(
                             panel_cols_pref,
                         },
                     );
+                    if plan.runs(ReloadHook::Panel) {
+                        panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
+                            keymap.config(),
+                            keymap.keybind_layers(),
+                        );
+                    }
                     if let Some(width) = reload_outcome.panel_width {
                         layout::set_panel_width_cfg(width.normal_cols, width.half_ratio);
                     }
@@ -15441,7 +15498,7 @@ async fn event_loop<T: Terminal>(
                     }
                     // What applied live and what waits for a restart; a keymap
                     // conflict still wins the status line.
-                    model.status = keybind_conflict_summary(&new_cfg)
+                    model.status = keybind_conflict_summary(&keymap.effective_registry())
                         .or_else(|| reload_class::summary(&plan))
                         .unwrap_or_else(|| "Config reloaded".into());
                     // Live theme reload: colors apply on the next repaint.
@@ -15918,7 +15975,9 @@ async fn event_loop<T: Terminal>(
                     want_pr_refresh |= !skip_net;
                     want_model_refresh = true;
                 }
-                RefreshKind::PrActionStatus(status) => model.status = status,
+                RefreshKind::PrActionStatus(status) => {
+                    apply_pr_action_status(&mut model, &mut statusbar_dirty, status)
+                }
                 RefreshKind::Issues => {
                     want_issue_refresh |= !skip_net;
                     want_model_refresh = true;
@@ -16859,9 +16918,14 @@ async fn event_loop<T: Terminal>(
             current_config.ui.full_mode_chip,
             voice.is_recording() || voice.shutdown_pending(),
         );
-        model.keyhints = crate::keyhint::context_hints(&focus, &panel_ui, keymap.config());
-        model.sidebar_hints = crate::sidebar_keytable::footer_hints(
+        model.keyhints = crate::keyhint::context_hints_with_layers(
+            &focus,
+            &panel_ui,
             keymap.config(),
+            keymap.keybind_layers(),
+        );
+        model.sidebar_hints = crate::sidebar_keytable::footer_hints_with_layers(
+            keymap.keybind_layers(),
             model.ctrl_digits_reportable,
             sb.view.sort,
         );
@@ -16871,7 +16935,11 @@ async fn event_loop<T: Terminal>(
         model.chord_hints = crate::chrome::INLINE_CHORD_IDS
             .iter()
             .filter_map(|id| {
-                crate::keymap::chord_hint_for_mode(keymap.config(), id, mode)
+                crate::keymap::chord_hint_for_mode_with_layers(
+                    id,
+                    mode,
+                    keymap.keybind_layers(),
+                )
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
@@ -22045,13 +22113,21 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 // Modal: the "Add environment" wizard. Submit writes the env via
-                // the shared create_env path (config_write + secret backend).
+                // the shared create_env path (config_write + secret backend) on
+                // a blocking worker, which posts the status line back.
                 if env_wizard_ui.is_some() {
                     let outcome = env_wizard_ui
                         .as_mut()
                         .unwrap()
                         .handle_key(&k.key, k.modifiers);
-                    crate::env_wizard::apply_outcome(outcome, &mut env_wizard_ui, &mut model);
+                    crate::env_wizard::apply_outcome(
+                        outcome,
+                        &mut env_wizard_ui,
+                        &mut model,
+                        |args| {
+                            crate::env_wizard::spawn_create(args, refresh_tx.clone(), waker.clone())
+                        },
+                    );
                     dirty = true;
                     continue;
                 }
@@ -24230,7 +24306,11 @@ async fn event_loop<T: Terminal>(
                                         crate::help::pages::registry_logged(&current_config);
                                     if registry.page(page).is_some() {
                                         let badge =
-                                            crate::keymap::chord_hint_for(&current_config, "help")
+                                            crate::keymap::chord_hint_for_mode_with_layers(
+                                                "help",
+                                                mode,
+                                                keymap.keybind_layers(),
+                                            )
                                                 .unwrap_or_else(|| "help".to_string());
                                         help_overlay = Some(crate::help::HelpOverlay::new(
                                             std::sync::Arc::new(registry),
@@ -28905,7 +28985,7 @@ async fn event_loop<T: Terminal>(
                                     &palette_db_tx,
                                     &waker,
                                     move |db| {
-                                        let slug = bundle_scope_slug(db, &wt_s);
+                                        let slug = bundle_scope_slug(db, &wt_s).ok().flatten();
                                         run_palette_db::PaletteRows::Items(
                                             crate::palette::build_bundle_palette(
                                                 &cfg,
@@ -28943,7 +29023,7 @@ async fn event_loop<T: Terminal>(
                                     &palette_db_tx,
                                     &waker,
                                     move |db| {
-                                        let slug = bundle_scope_slug(db, &wt_s);
+                                        let slug = bundle_scope_slug(db, &wt_s).ok().flatten();
                                         run_palette_db::PaletteRows::Items(
                                             crate::palette::build_identity_palette(
                                                 &cfg,

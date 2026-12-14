@@ -189,24 +189,29 @@ pub fn set_active(
     slug: Option<&str>,
     name: &str,
 ) -> anyhow::Result<()> {
-    let scope = match bind {
-        Bind::Global => scope_global(),
-        Bind::Workspace => scope_ws(slug.unwrap_or_default()),
-        Bind::Worktree => scope_wt(worktree),
-    };
+    let scope = bind_scope(bind, worktree, slug)?;
     db.set_ui_state(&scope, "active", name)?;
     Ok(())
 }
 
 /// Clear the active-bundle binding at the given scope.
 pub fn clear_active(db: &Db, bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<()> {
-    let scope = match bind {
-        Bind::Global => scope_global(),
-        Bind::Workspace => scope_ws(slug.unwrap_or_default()),
-        Bind::Worktree => scope_wt(worktree),
-    };
+    let scope = bind_scope(bind, worktree, slug)?;
     db.del_ui_state(&scope, "active")?;
     Ok(())
+}
+
+/// The ui_state scope for a binding. A workspace bind needs a non-empty slug:
+/// storing under `bundle:ws:` would bind nothing anyone reads.
+fn bind_scope(bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<String> {
+    Ok(match bind {
+        Bind::Global => scope_global(),
+        Bind::Workspace => match slug {
+            Some(slug) if !slug.is_empty() => scope_ws(slug),
+            _ => anyhow::bail!("bundle: a workspace binding needs a workspace slug"),
+        },
+        Bind::Worktree => scope_wt(worktree),
+    })
 }
 
 // --- composition -----------------------------------------------------------
@@ -827,6 +832,19 @@ pub fn materialize_dotfiles(
     dest_home: &std::path::Path,
     residue_owner_alive: &dyn Fn(u32) -> bool,
 ) -> Result<usize, DotfilesError> {
+    materialize_dotfiles_with(spec, dest_home, residue_owner_alive, &|from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// [`materialize_dotfiles`] with the publish-step rename injectable (tests
+/// fault it to exercise the publish-failure path).
+fn materialize_dotfiles_with(
+    spec: &crate::config::DotfilesSpec,
+    dest_home: &std::path::Path,
+    residue_owner_alive: &dyn Fn(u32) -> bool,
+    rename: &dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Result<usize, DotfilesError> {
     use crate::config::DotfileMode;
     let source = std::path::PathBuf::from(util::expand_tilde(&spec.source));
     if !source.is_dir() {
@@ -836,7 +854,8 @@ pub fn materialize_dotfiles(
         path: dest_home.to_path_buf(),
         error,
     })?;
-    // Idempotency: skip when the source signature (entry names + mtimes) is
+    // Idempotency: skip when the source signature (symlink mode: top-level
+    // names + mtimes; template mode: a hash of the whole bounded tree) is
     // unchanged since the last materialization.
     let sig = dotfiles_signature(&source, spec.mode);
     let meta = dest_home.join(".thegn-dotfiles.json");
@@ -938,9 +957,15 @@ pub fn materialize_dotfiles(
                 break;
             }
         };
+        // rename(2) only replaces an existing *directory* target with a
+        // directory, and never a non-empty one — so a real directory target is
+        // always moved aside first (a template→symlink switch, or a source
+        // directory that became a file), as is any target of a directory stage.
         let old_target_moved = match (stage_is_directory, std::fs::symlink_metadata(target)) {
-            (true, Ok(_)) => {
-                if let Err(error) = std::fs::rename(target, &old) {
+            (stage_is_dir, Ok(metadata))
+                if stage_is_dir || (metadata.is_dir() && !metadata.file_type().is_symlink()) =>
+            {
+                if let Err(error) = rename(target, &old) {
                     first_error = Some(format!(
                         "cannot move dotfile target {} aside: {error}",
                         target.display()
@@ -959,9 +984,9 @@ pub fn materialize_dotfiles(
                 break;
             }
         };
-        if let Err(error) = std::fs::rename(stage, target) {
+        if let Err(error) = rename(stage, target) {
             let mut publish_error = format!("cannot publish dotfile {}: {error}", from.display());
-            if old_target_moved && let Err(restore_error) = std::fs::rename(&old, target) {
+            if old_target_moved && let Err(restore_error) = rename(&old, target) {
                 tracing::warn!(target: "thegn::bundle", %restore_error, path = %target.display(), old_path = %old.display(), "could not restore dotfile target after publish failure");
                 write!(
                     publish_error,
@@ -1055,6 +1080,24 @@ fn remove_dotfile_stages(staged: &[(std::path::PathBuf, std::path::PathBuf, std:
 const MAX_DOTFILE_DEPTH: usize = 32;
 const MAX_DOTFILE_ENTRIES: usize = 10_000;
 
+fn collect_bounded_entries<T>(
+    entries: impl IntoIterator<Item = std::io::Result<T>>,
+    queued: &mut usize,
+    mut overflow: impl FnMut(),
+) -> Option<Vec<T>> {
+    let mut collected = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if *queued >= MAX_DOTFILE_ENTRIES {
+            overflow();
+            return None;
+        }
+        *queued += 1;
+        collected.push(entry);
+    }
+    Some(collected)
+}
+
 fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()> {
     let slug = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -1086,6 +1129,9 @@ fn ensure_directory_nofollow(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn dotfiles_signature(source: &std::path::Path, mode: crate::config::DotfileMode) -> String {
+    if mode == crate::config::DotfileMode::Template {
+        return template_signature(source);
+    }
     let mut items: Vec<String> = std::fs::read_dir(source)
         .into_iter()
         .flatten()
@@ -1104,6 +1150,106 @@ fn dotfiles_signature(source: &std::path::Path, mode: crate::config::DotfileMode
         .collect();
     items.sort();
     format!("{}|{}", mode.as_str(), items.join(","))
+}
+
+/// Template-mode signature: a SHA-256 over the bounded tree walk of `source`
+/// (lossless filesystem name, kind, size and signed nanosecond mtime of every
+/// entry, traversed in sorted order), so an edit anywhere below the top level
+/// — even within the same second — changes it. Walks within `MAX_DOTFILE_DEPTH` /
+/// `MAX_DOTFILE_ENTRIES`; past either bound the walk stops and records an
+/// overflow marker (the copy itself then fails on the same bound).
+fn template_signature(source: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    fn field(digest: &mut Sha256, bytes: &[u8]) {
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    fn walk(
+        dir: &std::path::Path,
+        depth: usize,
+        entries: &mut usize,
+        queued: &mut usize,
+        digest: &mut Sha256,
+    ) -> bool {
+        if depth > MAX_DOTFILE_DEPTH {
+            field(digest, b"overflow");
+            return false;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else {
+            field(digest, b"unreadable");
+            return true;
+        };
+        // Keep the queued set bounded too: a very wide single directory must
+        // not be fully allocated before we notice that the walk is over budget.
+        let Some(mut children) = collect_bounded_entries(read, queued, || {
+            field(digest, b"overflow");
+        }) else {
+            return false;
+        };
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            if *entries >= MAX_DOTFILE_ENTRIES {
+                field(digest, b"overflow");
+                return false;
+            }
+            *entries += 1;
+            field(digest, &os_str_bytes(&child.file_name()));
+            let Ok(metadata) = std::fs::symlink_metadata(child.path()) else {
+                field(digest, b"missing");
+                continue;
+            };
+            let kind: &[u8] = if metadata.file_type().is_symlink() {
+                b"l"
+            } else if metadata.is_dir() {
+                b"d"
+            } else if metadata.is_file() {
+                b"f"
+            } else {
+                b"o"
+            };
+            field(digest, kind);
+            field(digest, &metadata.len().to_be_bytes());
+            let mtime = metadata.modified().ok().map(|time| {
+                match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(duration) => duration.as_nanos() as i128,
+                    Err(error) => -(error.duration().as_nanos() as i128),
+                }
+            });
+            match mtime {
+                Some(mtime) => {
+                    field(digest, b"time");
+                    field(digest, &mtime.to_be_bytes());
+                }
+                None => field(digest, b"time-unknown"),
+            }
+            if kind == b"d" && !walk(&child.path(), depth + 1, entries, queued, digest) {
+                return false;
+            }
+        }
+        true
+    }
+    let mut digest = Sha256::new();
+    let mut entries = 0;
+    let mut queued = 0;
+    walk(source, 0, &mut entries, &mut queued, &mut digest);
+    format!("template|v3|{}", util::hex_lower(digest.finalize()))
+}
+
+#[cfg(unix)]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().flat_map(u16::to_be_bytes).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    value.to_string_lossy().as_bytes().to_vec()
 }
 
 #[cfg(unix)]
@@ -1202,13 +1348,13 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Deterministic content signature for the `.env` allowlist (stable across runs;
-/// std's `DefaultHasher` uses fixed keys).
+/// Content identity for the `.env` allowlist: lowercase hex SHA-256 of the
+/// file content (64 chars). Stable across toolchains, unlike std's
+/// `DefaultHasher`. Values stored by older builds (16-hex SipHash) never equal
+/// a 64-hex digest, so they read as "not allowed" and the user re-approves once.
 fn content_hash(s: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    format!("{:016x}", h.finish())
+    use sha2::{Digest, Sha256};
+    util::hex_lower(Sha256::digest(s.as_bytes()))
 }
 
 fn dotenv_scope(path: &str) -> String {
@@ -1400,6 +1546,48 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("claude account selection"))
         );
+    }
+
+    #[test]
+    fn compose_refuses_an_empty_adopted_account_dir_without_mounting_config_dir() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "codex".into(),
+            command: "codex".into(),
+            hints: vec![],
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        cfg.accounts.push(Account {
+            name: "empty".into(),
+            provider: "codex".into(),
+            dir: Some(String::new()),
+        });
+        account::set_active(&db, account::Bind::Global, "/wt", None, "codex", "empty")
+            .unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, Some("codex"));
+        let config_dir = crate::util::thegn_config_dir().to_string_lossy().into_owned();
+
+        assert!(resolved.mounts.iter().all(|mount| mount.host != config_dir));
+        assert!(resolved
+            .overrides
+            .iter()
+            .all(|(key, _)| key != "CODEX_HOME"));
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("codex account selection")));
     }
 
     #[test]
@@ -2048,6 +2236,26 @@ mod tests {
         assert!(
             copy_tree_bounded(&source, &dest, MAX_DOTFILE_DEPTH + 1, &mut empty_budget).is_err()
         );
+    }
+
+    #[test]
+    fn signature_entry_enumeration_stops_at_limit_plus_one() {
+        let mut queued = 0;
+        let mut enumerated = 0;
+        let mut overflow = 0;
+        let result = collect_bounded_entries(
+            (0..MAX_DOTFILE_ENTRIES + 100).map(|n| {
+                enumerated += 1;
+                Ok(n)
+            }),
+            &mut queued,
+            || overflow += 1,
+        );
+
+        assert!(result.is_none());
+        assert_eq!(queued, MAX_DOTFILE_ENTRIES);
+        assert_eq!(enumerated, MAX_DOTFILE_ENTRIES + 1);
+        assert_eq!(overflow, 1);
     }
 
     #[test]
@@ -2808,9 +3016,21 @@ mod tests {
             source: source.to_string_lossy().into_owned(),
             mode: DotfileMode::Template,
         };
+        // Fault the publish rename (stage → target); moving the old target
+        // aside and restoring it still use the real rename.
+        let faulted = |from: &std::path::Path, to: &std::path::Path| {
+            let is_stage = from
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".thegn-stage-"));
+            if is_stage {
+                Err(std::io::Error::other("injected publish failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
 
         assert!(matches!(
-            materialize_dotfiles(&spec, &home, &|_| false),
+            materialize_dotfiles_with(&spec, &home, &|_| false, &faulted),
             Err(DotfilesError::Publish(_))
         ));
         assert_eq!(
@@ -2888,5 +3108,214 @@ mod tests {
                 "{error:?} should display with prefix {prefix:?}"
             );
         }
+    }
+
+    fn dotfiles_spec(
+        source: &std::path::Path,
+        mode: crate::config::DotfileMode,
+    ) -> crate::config::DotfilesSpec {
+        crate::config::DotfilesSpec {
+            source: source.to_string_lossy().into_owned(),
+            mode,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn switching_template_to_symlink_replaces_a_directory_target() {
+        use crate::config::DotfileMode;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("bundle/home");
+        std::fs::create_dir_all(source.join(".config/nvim")).unwrap();
+        std::fs::write(source.join(".config/nvim/init.lua"), "a").unwrap();
+
+        materialize_dotfiles(
+            &dotfiles_spec(&source, DotfileMode::Template),
+            &home,
+            &|_| false,
+        )
+        .unwrap();
+        assert!(home.join(".config").is_dir());
+
+        let published = materialize_dotfiles(
+            &dotfiles_spec(&source, DotfileMode::Symlink),
+            &home,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(published, 1);
+        let target = std::fs::symlink_metadata(home.join(".config")).unwrap();
+        assert!(target.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(home.join(".config")).unwrap(),
+            source.join(".config")
+        );
+        // The moved-aside directory is cleaned up.
+        assert_eq!(
+            std::fs::read_dir(&home)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".thegn-old-"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn template_source_directory_becoming_a_file_replaces_the_target() {
+        use crate::config::DotfileMode;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("bundle/home");
+        std::fs::create_dir_all(source.join(".gitconfig")).unwrap();
+        std::fs::write(source.join(".gitconfig/inner"), "x").unwrap();
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+        assert!(home.join(".gitconfig").is_dir());
+
+        std::fs::remove_dir_all(source.join(".gitconfig")).unwrap();
+        std::fs::write(source.join(".gitconfig"), "[user]\n").unwrap();
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".gitconfig")).unwrap(),
+            "[user]\n"
+        );
+    }
+
+    #[test]
+    fn template_mode_picks_up_nested_edits_within_the_same_second() {
+        use crate::config::DotfileMode;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("bundle/home");
+        std::fs::create_dir_all(source.join(".config/nvim")).unwrap();
+        let file = source.join(".config/nvim/init.lua");
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let set_mtime = |path: &std::path::Path, t: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        std::fs::write(&file, "aaaa").unwrap();
+        set_mtime(&file, base);
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        assert!(materialize_dotfiles(&spec, &home, &|_| false).unwrap() > 0);
+
+        // Same size, same whole second, two levels below the top entry: only
+        // the nested nanosecond mtime differs.
+        std::fs::write(&file, "bbbb").unwrap();
+        set_mtime(&file, base + std::time::Duration::from_millis(500));
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".config/nvim/init.lua")).unwrap(),
+            "bbbb"
+        );
+        // And unchanged again is a no-op.
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_mode_signature_distinguishes_non_utf8_nested_names() {
+        use crate::config::DotfileMode;
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let nested = source.join(".config/nvim");
+        std::fs::create_dir_all(&nested).unwrap();
+        let first_name = std::ffi::OsString::from_vec(vec![0xff]);
+        let second_name = std::ffi::OsString::from_vec(vec![0xfe]);
+        let first = nested.join(&first_name);
+        let second = nested.join(&second_name);
+        std::fs::write(&first, "same").unwrap();
+        let dir_time = std::fs::metadata(&nested).unwrap().modified().unwrap();
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        let home = root.path().join("bundle/home");
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+
+        std::fs::rename(&first, &second).unwrap();
+        std::fs::File::open(&nested)
+            .unwrap()
+            .set_modified(dir_time)
+            .unwrap();
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert!(!home.join(".config/nvim").join(first_name).exists());
+        assert_eq!(
+            std::fs::read(home.join(".config/nvim").join(second_name)).unwrap(),
+            b"same"
+        );
+    }
+
+    #[test]
+    fn template_mode_signature_distinguishes_pre_epoch_nanosecond_times() {
+        use crate::config::DotfileMode;
+        use std::time::{Duration, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("item");
+        std::fs::write(&file, "aaaa").unwrap();
+        let set_mtime = |time: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_mtime(UNIX_EPOCH - Duration::from_secs(2));
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        let home = root.path().join("bundle/home");
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+
+        std::fs::write(&file, "bbbb").unwrap();
+        set_mtime(UNIX_EPOCH - Duration::from_secs(1));
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(home.join("item")).unwrap(), "bbbb");
+    }
+
+    #[test]
+    fn dotenv_hash_is_sha256_and_legacy_values_are_not_allowed() {
+        assert_eq!(
+            content_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let db = Db::open_memory().unwrap();
+        let path = "/wt/.env";
+        // A value stored by a pre-SHA-256 build (16-hex SipHash) is not trusted.
+        use std::hash::{Hash, Hasher};
+        let mut legacy = std::collections::hash_map::DefaultHasher::new();
+        "FOO=1\n".hash(&mut legacy);
+        let legacy = format!("{:016x}", legacy.finish());
+        db.set_ui_state(&dotenv_scope(path), "hash", &legacy).unwrap();
+        assert!(!dotenv_allowed(&db, path, "FOO=1\n"));
+        allow_dotenv(&db, path, "FOO=1\n").unwrap();
+        assert!(dotenv_allowed(&db, path, "FOO=1\n"));
+        assert!(!dotenv_allowed(&db, path, "FOO=2\n"));
+    }
+
+    #[test]
+    fn workspace_bind_without_a_slug_is_an_error() {
+        let db = Db::open_memory().unwrap();
+        assert!(set_active(&db, Bind::Workspace, "/wt", None, "work").is_err());
+        assert!(set_active(&db, Bind::Workspace, "/wt", Some(""), "work").is_err());
+        assert_eq!(db.get_ui_state("bundle:ws:", "active").unwrap(), None);
+        db.set_ui_state("bundle:ws:", "active", "sentinel").unwrap();
+        assert!(clear_active(&db, Bind::Workspace, "/wt", None).is_err());
+        assert_eq!(
+            db.get_ui_state("bundle:ws:", "active").unwrap().as_deref(),
+            Some("sentinel")
+        );
+        set_active(&db, Bind::Workspace, "/wt", Some("proj"), "work").unwrap();
+        assert_eq!(
+            db.get_ui_state("bundle:ws:proj", "active")
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
     }
 }

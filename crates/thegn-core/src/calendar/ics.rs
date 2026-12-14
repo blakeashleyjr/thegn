@@ -120,10 +120,15 @@ impl IcsReport {
         ) {
             self.document_failure = true;
         }
-        if self.diagnostics.len() < MAX_ICS_DIAGNOSTICS {
+        // Every validator rejection is paired with an InvalidEvent recorded next by the
+        // caller, so a RejectedEvent needs two free slots: retaining it in the last slot
+        // would push its InvalidEvent to `overflow` and count a rejection with no
+        // matching quarantine.
+        let rejected = matches!(diagnostic, IcsDiagnostic::RejectedEvent(_));
+        let needed = if rejected { 2 } else { 1 };
+        if self.diagnostics.len() + needed <= MAX_ICS_DIAGNOSTICS {
             self.diagnostics.push(diagnostic);
-        } else if !matches!(diagnostic, IcsDiagnostic::RejectedEvent(_)) {
-            // Every validator rejection is paired with an InvalidEvent by the caller.
+        } else if !rejected {
             self.overflow = self.overflow.saturating_add(1);
         }
     }
@@ -1157,7 +1162,11 @@ struct Builder {
     end_reminders: Vec<u32>,
     organizer: String,
     categories: String,
-    last_modified: i64,
+    /// `LAST-MODIFIED`, the event's own modification time; preferred.
+    last_modified: Option<i64>,
+    /// `DTSTAMP`, the export time; only a fallback when `LAST-MODIFIED` is
+    /// absent, since feeds such as Google Calendar refresh it on every fetch.
+    dtstamp: Option<i64>,
     sequence: Option<u32>,
     extra: BTreeMap<String, String>,
     seen_singletons: BTreeSet<&'static str>,
@@ -1481,10 +1490,15 @@ impl Builder {
                 }
             }
             "LAST-MODIFIED" | "DTSTAMP" => {
-                if self.last_modified == 0
+                let slot = if line.name == "LAST-MODIFIED" {
+                    &mut self.last_modified
+                } else {
+                    &mut self.dtstamp
+                };
+                if slot.is_none()
                     && let Some(d) = parse_ics_datetime(&line.value)
                 {
-                    self.last_modified = d.and_utc().timestamp_millis();
+                    *slot = Some(d.and_utc().timestamp_millis());
                 }
             }
             // Anything else worth keeping for a round trip, but only the
@@ -1584,7 +1598,7 @@ impl Builder {
             }
         }
         e.reminders = self.reminders;
-        e.updated_at_ms = self.last_modified;
+        e.updated_at_ms = self.last_modified.or(self.dtstamp).unwrap_or(0);
         e.extra = self.extra;
         if !self.rrules.is_empty() || !self.rdates.is_empty() || !self.exdates.is_empty() {
             e.recurrence = Some(Recurrence {

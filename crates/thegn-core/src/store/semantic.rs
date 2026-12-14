@@ -50,6 +50,12 @@ pub trait SemanticStore {
     /// file/name/kind.
     fn upsert_entity(&self, entity: &SemEntityRow) -> Result<()>;
 
+    /// Record that `file` parsed to zero entities at `source_hash`: drops its
+    /// entity rows (as `replace_file_entities(file, &[])` would) and keeps a
+    /// hash-only marker so [`SemanticStore::file_source_hash`] still answers and
+    /// an unchanged empty file is skipped on the next crawl.
+    fn replace_file_without_entities(&self, file: &str, source_hash: &str) -> Result<()>;
+
     /// The stored `source_hash` for a file (any of its rows share it), or `None`
     /// if the file has no rows — the fast skip-on-unchanged check.
     fn file_source_hash(&self, file: &str) -> Result<Option<String>>;
@@ -58,6 +64,16 @@ pub trait SemanticStore {
     /// (delete-then-insert), so a re-parse rewrites only the changed callees'
     /// incoming edges.
     fn replace_edges_for_dsts(&self, dst_ids: &[String], edges: &[SemEdgeRow]) -> Result<()>;
+
+    /// The edges whose caller (`src_id`) is an entity of `file`, each paired
+    /// with the callee entity's stored name. Edges whose callee has no entity
+    /// row are omitted. Used to re-validate a re-parsed caller file's outgoing
+    /// edges, which `replace_edges_for_dsts` never revisits for an unchanged
+    /// callee.
+    fn edges_from_file(&self, file: &str) -> Result<Vec<(SemEdgeRow, String)>>;
+
+    /// Delete the given `(src_id, dst_id)` edges.
+    fn delete_edges(&self, edges: &[(String, String)]) -> Result<()>;
 
     /// The caller entities that reach `dst_id` (join `sem_edge.dst_id` →
     /// `sem_entity` on `src_id`). Empty when the graph has no edges for it.

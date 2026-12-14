@@ -273,11 +273,9 @@ pub fn redeem(
         return Ok(None);
     };
     // Hash-check BEFORE consuming: a wrong secret must not burn the code.
-    let Some(row) = store
-        .pairings()?
-        .into_iter()
-        .find(|p| p.pairing_id == parts.id && p.kind == "code")
-    else {
+    // Point lookup by id: this route is unauthenticated, so it must not
+    // scan every pairing row per attempt.
+    let Some(row) = store.pairing_by_id(&parts.id)?.filter(|p| p.kind == "code") else {
         return Ok(None);
     };
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
@@ -457,6 +455,170 @@ mod tests {
         db.put_pairing(&m.row).unwrap();
         assert!(verify(&db, &m.token, 4_999).is_some());
         assert!(verify(&db, &m.token, 5_000).is_none());
+    }
+
+    /// A [`Db`]-backed store whose full-table `pairings()` scan panics, so a
+    /// redeem that still scans every row fails the test (THE-3333).
+    struct NoScanStore(Db);
+
+    impl ControlStore for NoScanStore {
+        fn put_daemon(&self, row: &thegn_core::store::DaemonRow) -> anyhow::Result<()> {
+            self.0.put_daemon(row)
+        }
+        fn daemons(&self) -> anyhow::Result<Vec<thegn_core::store::DaemonRow>> {
+            self.0.daemons()
+        }
+        fn daemons_in_scope(
+            &self,
+            scope: &str,
+        ) -> anyhow::Result<Vec<thegn_core::store::DaemonRow>> {
+            self.0.daemons_in_scope(scope)
+        }
+        fn daemons_in_scope_newest(
+            &self,
+            scope: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<thegn_core::store::DaemonRow>> {
+            self.0.daemons_in_scope_newest(scope, limit)
+        }
+        fn expired_daemons_in_scope(
+            &self,
+            scope: &str,
+            heartbeat_before: i64,
+            limit: usize,
+        ) -> anyhow::Result<Vec<thegn_core::store::DaemonRow>> {
+            self.0
+                .expired_daemons_in_scope(scope, heartbeat_before, limit)
+        }
+        fn del_daemon(&self, daemon_id: &str) -> anyhow::Result<()> {
+            self.0.del_daemon(daemon_id)
+        }
+        fn touch_daemon_heartbeat(&self, daemon_id: &str, now_ms: i64) -> anyhow::Result<()> {
+            self.0.touch_daemon_heartbeat(daemon_id, now_ms)
+        }
+        fn live_daemons(
+            &self,
+            scope: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> anyhow::Result<Vec<thegn_core::store::DaemonRow>> {
+            self.0.live_daemons(scope, now_ms, ttl_ms)
+        }
+        fn freshest_live_daemon(
+            &self,
+            scope: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> anyhow::Result<Option<thegn_core::store::DaemonRow>> {
+            self.0.freshest_live_daemon(scope, now_ms, ttl_ms)
+        }
+        fn put_lease(
+            &self,
+            session_id: &str,
+            daemon_id: &str,
+            client_id: Option<&str>,
+            kind: &str,
+            expires_at: Option<i64>,
+            now_ms: i64,
+        ) -> anyhow::Result<i64> {
+            self.0
+                .put_lease(session_id, daemon_id, client_id, kind, expires_at, now_ms)
+        }
+        fn leases(&self, daemon_id: &str) -> anyhow::Result<Vec<thegn_core::store::LeaseRow>> {
+            self.0.leases(daemon_id)
+        }
+        fn refresh_lease(&self, lease_id: i64, expires_at: i64) -> anyhow::Result<()> {
+            self.0.refresh_lease(lease_id, expires_at)
+        }
+        fn release_lease(&self, lease_id: i64) -> anyhow::Result<()> {
+            self.0.release_lease(lease_id)
+        }
+        fn release_session_leases(&self, session_id: &str) -> anyhow::Result<()> {
+            self.0.release_session_leases(session_id)
+        }
+        fn reap_expired_leases(
+            &self,
+            daemon_id: &str,
+            now_ms: i64,
+        ) -> anyhow::Result<Vec<thegn_core::store::LeaseRow>> {
+            self.0.reap_expired_leases(daemon_id, now_ms)
+        }
+        fn clear_daemon_leases(&self, daemon_id: &str) -> anyhow::Result<()> {
+            self.0.clear_daemon_leases(daemon_id)
+        }
+        fn put_pairing(&self, row: &PairingRow) -> anyhow::Result<()> {
+            self.0.put_pairing(row)
+        }
+        fn pairings(&self) -> anyhow::Result<Vec<PairingRow>> {
+            panic!("redeem must look the code up by id, not scan every pairing row")
+        }
+        fn pairing_by_id(&self, pairing_id: &str) -> anyhow::Result<Option<PairingRow>> {
+            self.0.pairing_by_id(pairing_id)
+        }
+        fn pairing_for_auth(
+            &self,
+            pairing_id: &str,
+            now_ms: i64,
+        ) -> anyhow::Result<Option<PairingRow>> {
+            self.0.pairing_for_auth(pairing_id, now_ms)
+        }
+        fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<()> {
+            self.0.approve_pairing(pairing_id, now_ms)
+        }
+        fn redeem_pairing_code(
+            &self,
+            pairing_id: &str,
+            now_ms: i64,
+        ) -> anyhow::Result<Option<PairingRow>> {
+            self.0.redeem_pairing_code(pairing_id, now_ms)
+        }
+        fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<()> {
+            self.0.revoke_pairing(pairing_id, now_ms)
+        }
+        fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> anyhow::Result<bool> {
+            self.0.slide_pairing_expiry(pairing_id, expires_at)
+        }
+    }
+
+    #[test]
+    fn redeem_looks_the_code_up_by_id_without_scanning_pairings() {
+        let store = NoScanStore(Db::open_memory().unwrap());
+        let code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            Some(60_000),
+            1_000,
+        );
+        store.put_pairing(&code.row).unwrap();
+        // A control token's id + secret presented as a code is not
+        // redeemable: the hash matches, so only the kind check rejects it.
+        let token = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "t",
+            None,
+            None,
+            1_000,
+        );
+        store.put_pairing(&token.row).unwrap();
+        let secret = token.token.rsplit('_').next().unwrap();
+        let forged = thegn_core::control::format_token(
+            TokenKind::PairingCode,
+            &token.row.pairing_id,
+            secret,
+        );
+        assert!(
+            redeem(&store, &forged, "x", false, 2_000)
+                .unwrap()
+                .is_none()
+        );
+
+        let minted = redeem(&store, &code.token, "phone", false, 2_000)
+            .unwrap()
+            .expect("valid code redeems");
+        assert!(verify(&store, &minted.token, 3_000).is_some());
     }
 
     #[test]

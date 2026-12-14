@@ -135,6 +135,9 @@ pub trait ControlStore {
     // --- pairings ---
     fn put_pairing(&self, row: &PairingRow) -> Result<()>;
     fn pairings(&self) -> Result<Vec<PairingRow>>;
+    /// One pairing row (any kind or state) by its public id, read by primary
+    /// key so a lookup never materialises the whole pairings table.
+    fn pairing_by_id(&self, pairing_id: &str) -> Result<Option<PairingRow>>;
     /// Live-token lookup by public id for request auth: `kind = "token"`,
     /// approved, unrevoked, unexpired at `now_ms`. The caller compares the
     /// secret hash.

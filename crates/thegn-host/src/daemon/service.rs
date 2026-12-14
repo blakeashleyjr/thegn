@@ -2433,6 +2433,12 @@ impl DaemonService {
                     None,
                 ),
             };
+            // The `{prompt_file}` (if any) rides to the session, which holds it
+            // for its whole life (THE-3302).
+            let (resolved, prompt_file) = match resolved {
+                Some(r) => (Some(r.spec), r.prompt_file),
+                None => (None, None),
+            };
             // A Lead worker must actually have entered a sandbox: judged on
             // the resolved launch (its argv-reconciled backend), never on the
             // configured intent. Nothing has been spawned yet.
@@ -2564,6 +2570,7 @@ impl DaemonService {
                     recipe,
                     forked_from: None,
                     handoff: None,
+                    prompt_file,
                 },
             )
             .await
@@ -4039,7 +4046,10 @@ impl ControlApi for DaemonService {
                 let loc = thegn_core::remote::GitLoc::for_worktree(&branch_path);
                 let branch = loc
                     .git_out(&["rev-parse", "--abbrev-ref", "HEAD"])
-                    .filter(|branch| !branch.is_empty());
+                    // A detached HEAD reports the literal "HEAD": that is not a
+                    // branch, so neither the provider filter nor the cache key
+                    // may use it.
+                    .filter(|branch| !branch.is_empty() && branch != "HEAD");
                 let context = thegn_svc::ci::cache_context(&loc, &branch_cfg);
                 let repo_root = thegn_core::repo::main_worktree(&branch_path)
                     .unwrap_or_else(|| branch_path.clone());
@@ -4109,6 +4119,10 @@ impl ControlApi for DaemonService {
             });
 
             let cfg = self.config.ci.clone();
+            // The provider list is written through as the shared repo/branch
+            // cache row the panel, sidebar and log ingestion read, so fetch the
+            // configured history depth and truncate only this reply.
+            let fetch_limit = crate::ci_refresh::daemon_ci_provider_limit(requested, cfg.max_runs);
             let provider_path = path.clone();
             let provider_branch = branch.clone();
             let runs_permit =
@@ -4124,7 +4138,7 @@ impl ControlApi for DaemonService {
                     Some((client, context)) => (
                         Some(
                             client
-                                .runs(&loc, provider_branch.as_deref(), requested)
+                                .runs(&loc, provider_branch.as_deref(), fetch_limit)
                                 .map_err(|error| anyhow::anyhow!("CI provider: {error}"))
                                 .map_err(|error| format!("{error:#}")),
                         ),
@@ -4170,9 +4184,11 @@ impl ControlApi for DaemonService {
             if let Some(reason) = reply.stale_reason.as_deref() {
                 tracing::warn!(target: "thegn::ci", reason = %reason, "ci.runs served the last good cached list");
             }
+            let mut runs = reply.runs;
+            runs.truncate(requested);
             Ok(thegn_svc::control::CiRunsReply {
                 worktree: path_string,
-                runs: serde_json::to_value(reply.runs).unwrap_or_default(),
+                runs: serde_json::to_value(runs).unwrap_or_default(),
                 discarded_rows: reply.discarded_rows,
                 source: reply.source.into(),
                 fetched_at: reply.fetched_at,
@@ -5289,6 +5305,7 @@ impl ControlApi for DaemonService {
                         detail.issue.branch_hint.as_deref(),
                         &detail.issue.number,
                     )
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?
                 }
                 _ => {
                     return Err(ControlError::Conflict(
@@ -6977,6 +6994,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         )
         .await
@@ -9013,6 +9031,222 @@ mod tests {
     /// only when the worktree's current provider context is known and equal.
     const TEST_CI_CONTEXT: &str = "github:github.com/o/b#account:41";
 
+    /// A GitHub-origin worktree with one commit on `feature`, so
+    /// `rev-parse --abbrev-ref HEAD` resolves; `detach` leaves HEAD detached.
+    #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
+    fn github_origin_worktree_with_commit(detach: bool) -> tempfile::TempDir {
+        let dir = github_origin_worktree();
+        let commit = [
+            "-c",
+            "user.name=Thegn Test",
+            "-c",
+            "user.email=thegn@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ];
+        let detach_args = ["checkout", "-q", "--detach"];
+        let steps: &[&[&str]] = if detach {
+            &[&commit, &detach_args]
+        } else {
+            &[&commit]
+        };
+        for args in steps {
+            let status = thegn_core::util::git_cmd(dir.path())
+                .args(*args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        dir
+    }
+
+    /// Fake `gh` that appends each argv to `log` and, like the real CLI,
+    /// lists at most `--limit` of its `runs` runs.
+    fn fake_gh_run_list(bin_dir: &std::path::Path, log: &std::path::Path, runs: usize) -> bool {
+        let row = |id: usize| {
+            serde_json::json!({
+                "databaseId": id,
+                "name": "ci",
+                "workflowName": "ci",
+                "displayTitle": "ci",
+                "headBranch": "feature",
+                "headSha": "abc",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "number": id,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:01:00Z",
+                "url": "https://github.com/o/b/actions/runs/1",
+            })
+        };
+        for count in 1..=runs {
+            let rows: Vec<serde_json::Value> = (1..=count).map(row).collect();
+            std::fs::write(
+                bin_dir.join(format!("runs-{count}.json")),
+                serde_json::to_string(&rows).unwrap(),
+            )
+            .unwrap();
+        }
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "printf '%s\\n' \"$*\" >> '{log}'\n",
+                "case \" $* \" in\n",
+                "  *\" api user \"*) printf '41\\n' ;;\n",
+                "  *\" run list \"*)\n",
+                "    n={runs}\n",
+                "    while [ \"$#\" -gt 0 ]; do\n",
+                "      if [ \"$1\" = --limit ]; then n=$2; fi\n",
+                "      shift\n",
+                "    done\n",
+                "    if [ \"$n\" -gt {runs} ]; then n={runs}; fi\n",
+                "    cat '{dir}/runs-'\"$n\"'.json' ;;\n",
+                "  *) printf '[]\\n' ;;\n",
+                "esac\n",
+            ),
+            log = log.display(),
+            runs = runs,
+            dir = bin_dir.display(),
+        );
+        let gh = bin_dir.join("gh");
+        std::fs::write(&gh, script).unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).is_ok()
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test runs an isolated child test process")]
+    fn run_fake_gh_test_in_subprocess(test_filter: &str) {
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg(test_filter)
+            .arg("--nocapture")
+            .env("THEGN_FAKE_GH_TEST_CHILD", "1")
+            .status()
+            .expect("spawn isolated fake-gh test process");
+        assert!(status.success(), "fake-gh test subprocess failed");
+    }
+
+    async fn register_ci_worktree(service: &DaemonService, worktree: &std::path::Path) {
+        let repo_path = worktree.display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ci_runs_on_a_detached_head_does_not_ask_the_provider_for_branch_head() {
+        if std::env::var_os("THEGN_FAKE_GH_TEST_CHILD").is_none() {
+            run_fake_gh_test_in_subprocess(
+                "ci_runs_on_a_detached_head_does_not_ask_the_provider_for_branch_head",
+            );
+            return;
+        }
+        let worktree = github_origin_worktree_with_commit(true);
+        let gh_bin = tempfile::tempdir().unwrap();
+        let log = gh_bin.path().join("gh.log");
+        if !fake_gh_run_list(gh_bin.path(), &log, 3) {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            gh_bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _gh = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let (service, _) = service(0);
+        register_ci_worktree(&service, worktree.path()).await;
+
+        let reply = service
+            .ci_runs(worktree.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+
+        assert_eq!(reply.source, "provider");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let run_list = calls
+            .lines()
+            .find(|line| line.contains("run list"))
+            .expect("provider run list call");
+        assert!(
+            !run_list.contains("--branch"),
+            "detached HEAD must not filter by a branch: {run_list}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ci_runs_with_a_small_limit_keeps_the_full_shared_cache_row() {
+        if std::env::var_os("THEGN_FAKE_GH_TEST_CHILD").is_none() {
+            run_fake_gh_test_in_subprocess(
+                "ci_runs_with_a_small_limit_keeps_the_full_shared_cache_row",
+            );
+            return;
+        }
+        let worktree = github_origin_worktree_with_commit(false);
+        let gh_bin = tempfile::tempdir().unwrap();
+        let log = gh_bin.path().join("gh.log");
+        if !fake_gh_run_list(gh_bin.path(), &log, 5) {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            gh_bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _gh = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let config = thegn_core::config::Config {
+            ci: thegn_core::config_ci::CiConfig {
+                max_runs: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (service, _) = service_with_config(0, config);
+        register_ci_worktree(&service, worktree.path()).await;
+
+        let reply = service
+            .ci_runs(worktree.path().to_str().unwrap(), 1)
+            .await
+            .unwrap();
+        assert_eq!(reply.source, "provider");
+        assert_eq!(reply.runs.as_array().unwrap().len(), 1);
+
+        let host_path = worktree.path().to_path_buf();
+        let cached = service
+            .with_db(move |db| {
+                Ok(crate::ci_refresh::get_ci_cache_entry_for_branch(
+                    db, &host_path, "feature",
+                ))
+            })
+            .await
+            .unwrap()
+            .expect("provider list written through");
+        let cache = thegn_core::ci::decode_run_cache(&cached.0).unwrap();
+        assert_eq!(
+            cache.runs.len(),
+            5,
+            "ci.runs limit=1 must not shrink the shared cache row"
+        );
+    }
+
     /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
     /// resolve a provider context for it.
     #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
@@ -9907,7 +10141,7 @@ mod tests {
                 "-C".into(),
                 remote_repo.to_str().unwrap().into(),
                 "rev-parse".into(),
-                "--abbrev-ref".into(),
+                "--symbolic-full-name".into(),
                 "HEAD".into(),
             ]);
             // Fixture provider: acknowledge only this exact branch lookup,
@@ -10158,6 +10392,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         )
         .await
@@ -10212,6 +10447,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         )
         .await
@@ -13782,6 +14018,105 @@ mod tests {
         svc.kill(&source_id).await.expect("kill source");
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::disallowed_methods, reason = "synchronous Git fixture in a test")]
+    async fn sessions_open_holds_prompt_file_through_prepare_until_actor_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let worktree = tempfile::Builder::new()
+            .prefix("thegn-prompt-session-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private worktree");
+        let state = crate::testenv::IsolatedState::new();
+        let config_dir = state.config_home().join("thegn");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[sandbox]\nenabled = false\n\n[[agents]]\nname = \"filer\"\ncommand = \"sh -c 'cat {prompt_file} >/dev/null; sleep 30'\"\n",
+        )
+        .expect("fresh config");
+        crate::config_source::install(Vec::new(), None);
+        let status = thegn_core::util::git_cmd(worktree.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("initialize worktree repository");
+        assert!(status.success(), "git init succeeds");
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            drawer_scope: Default::default(),
+            drawer_cwd: Default::default(),
+            name: "filer".into(),
+            command: "sh -c 'cat {prompt_file} >/dev/null; sleep 30'".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+        });
+        let (svc, _events) = service_with_config(0, cfg);
+        let open = || OpenSpec {
+            rows: 24,
+            cols: 80,
+            worktree: Some(worktree.path().to_string_lossy().into_owned()),
+            agent: Some(thegn_svc::control::AgentLaunch {
+                agent: "filer".into(),
+                backend: None,
+                prompt: "service-held-prompt".into(),
+                headless: Some(true),
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..OpenSpec::default()
+        };
+
+        let first = svc.open(open()).await.expect("open first session");
+        let prompt_dir = worktree.path().join(".git/thegn-task");
+        let first_prompt = std::fs::read_dir(&prompt_dir)
+            .expect("prompt directory")
+            .map(|entry| entry.expect("prompt entry").path())
+            .next()
+            .expect("first prompt file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&first_prompt)
+            .expect("open prompt metadata handle")
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .expect("age prompt file");
+
+        let second = svc.open(open()).await.expect("second prepare session");
+        assert!(
+            first_prompt.exists(),
+            "the live session prompt survives sweep"
+        );
+
+        svc.kill(&first.id).await.expect("kill first session");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while first_prompt.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "teardown removes prompt file"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        svc.kill(&second.id).await.expect("kill second session");
+        svc.shutdown_sessions().await;
+        drop(state);
+    }
+
     /// THE-121: `session open --stage` is headless, so it never reaches the
     /// compositor's PTY drain. The daemon event observer must stamp both a clean
     /// and a failed headless process exit, with duplicate observers remaining
@@ -14334,6 +14669,43 @@ mod tests {
         assert!(svc.sessions.lock().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn spawn_refuses_a_session_id_the_wire_cannot_carry() {
+        // THE-3357: pane frame headers carry the session id behind a u16 length
+        // prefix, so ids are bounded at creation; an oversized id is refused
+        // before any PTY is opened or session registered.
+        let (svc, _events) = service(0);
+        let spawn = |id: String| {
+            crate::daemon::fork::spawn_session(
+                &svc,
+                crate::daemon::fork::SpawnRequest {
+                    id,
+                    argv: vec!["true".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                    rows: 24,
+                    cols: 80,
+                    worktree: None,
+                    program: "true".into(),
+                    recipe: None,
+                    forked_from: None,
+                    handoff: None,
+                    prompt_file: None,
+                },
+            )
+        };
+        let long = "s".repeat(thegn_core::control_wire::MAX_FEED_SESSION_LEN + 1);
+        assert!(matches!(
+            spawn(long).await,
+            Err(ControlError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            spawn(String::new()).await,
+            Err(ControlError::InvalidArgument(_))
+        ));
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn spawn_refused_after_open_reaps_the_child() {
@@ -14365,6 +14737,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");

@@ -497,13 +497,7 @@ pub fn origin_nwo(loc: &GitLoc) -> Option<String> {
 
 fn scope_for_identity(identity: &ForgeRepoIdentity) -> Option<String> {
     let path = identity.path.clone();
-    (path.matches('/').count() == 1).then(|| {
-        if identity.host.eq_ignore_ascii_case("github.com") {
-            path
-        } else {
-            format!("{}/{}", identity.host, path)
-        }
-    })
+    (path.matches('/').count() == 1).then(|| format!("{}/{}", identity.host, path))
 }
 
 fn gh_repo_scope_origin(loc: &GitLoc) -> Result<String, GhError> {
@@ -602,6 +596,47 @@ pub fn open_pr_for_branch(loc: &GitLoc, branch: &str) -> Result<(), GhError> {
     gh_run(loc, &args)
 }
 
+/// The verified `<number> --repo <scope>` selector for the worktree's own PR.
+///
+/// A bare `gh pr <verb>` lets `gh` infer the PR from the branch's push/upstream
+/// config, which can land on ANOTHER branch's PR (e.g. a worktree branch
+/// auto-tracking `origin/main`). Resolve it the way [`pr_status_raw`] does --
+/// captured checkout scope plus a scoped `--head` lookup -- so every mutating
+/// verb names the exact PR and repository it acts on.
+fn current_pr_target(loc: &GitLoc) -> Result<Vec<String>, GhError> {
+    let checkout = checkout_scope(loc)?;
+    let number = branch_pr_number(loc, &checkout)?;
+    let scope = scope_for_checkout(&checkout)?;
+    Ok(vec![number.to_string(), "--repo".into(), scope])
+}
+
+/// The `gh pr <verb>` selector for `pr`: an explicit number as given, or the
+/// verified current-branch target from [`current_pr_target`].
+fn pr_target(loc: &GitLoc, pr: PrRef) -> Result<Vec<String>, GhError> {
+    match pr {
+        PrRef::Number(n) => Ok(vec![n.to_string()]),
+        PrRef::Current => current_pr_target(loc),
+    }
+}
+
+/// `["pr", verb, <target>..., <rest>...]` as owned strings.
+fn pr_cmd(verb: &str, target: &[String], rest: &[&str]) -> Vec<String> {
+    let mut args = vec!["pr".to_owned(), verb.to_owned()];
+    args.extend(target.iter().cloned());
+    args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+    args
+}
+
+fn gh_run_owned(loc: &GitLoc, args: &[String]) -> Result<(), GhError> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_run(loc, &argv)
+}
+
+fn gh_out_owned(loc: &GitLoc, args: &[String]) -> Result<String, GhError> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_out(loc, &argv)
+}
+
 #[cfg(test)]
 mod branch_resolution_tests {
     use super::{cli_head_repo_path, pr_status_raw};
@@ -688,7 +723,7 @@ esac
         assert_eq!(status.number, 42);
         assert_eq!(status.head_ref_name, "123");
         let args = std::fs::read_to_string(&log).unwrap();
-        assert!(args.contains("--repo\norg/base\n"));
+        assert!(args.contains("--repo\ngithub.com/org/base\n"));
     }
 }
 
@@ -1071,16 +1106,18 @@ pub fn create_pr(loc: &GitLoc, o: &CreateOpts) -> Result<String, GhError> {
 }
 
 pub fn open_pr(loc: &GitLoc) -> Result<(), GhError> {
-    gh_run(loc, &["pr", "view", "--web"])
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &pr_cmd("view", &target, &["--web"]))
 }
 
 pub fn approve_pr(loc: &GitLoc, body: Option<&str>) -> Result<(), GhError> {
-    let mut args = vec!["pr", "review", "--approve"];
+    let mut rest = vec!["--approve"];
     if let Some(b) = body {
-        args.push("--body");
-        args.push(b);
+        rest.push("--body");
+        rest.push(b);
     }
-    gh_run(loc, &args)
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &pr_cmd("review", &target, &rest))
 }
 
 pub fn merge_pr(
@@ -1089,43 +1126,151 @@ pub fn merge_pr(
     delete_branch: bool,
     auto: bool,
 ) -> Result<(), GhError> {
-    let mut args = vec!["pr", "merge", method.flag()];
-    if delete_branch {
-        args.push("--delete-branch");
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &merge_args(&target, method, delete_branch, None, auto))
+        .map(|()| cleanup_current_branch_after_merge(loc, &target, delete_branch, auto))
+}
+
+/// Best-effort local branch cleanup after an immediate merge. `gh pr merge`
+/// disables its local cleanup whenever `--repo` is set, so keep that verified
+/// selector on the merge and reproduce the safe primary-worktree case here.
+fn cleanup_current_branch_after_merge(
+    loc: &GitLoc,
+    target: &[String],
+    delete_branch: bool,
+    auto: bool,
+) {
+    if !delete_branch || auto {
+        return;
     }
-    if auto {
-        args.push("--auto");
+    let view = pr_cmd("view", target, &["--json", "state,headRefName,baseRefName"]);
+    let Ok(json) = gh_out_owned(loc, &view) else {
+        return;
+    };
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CleanupPr {
+        state: String,
+        head_ref_name: String,
+        base_ref_name: String,
     }
-    gh_run(loc, &args)
+    let Ok(pr) = serde_json::from_str::<CleanupPr>(&json) else {
+        return;
+    };
+    if pr.state != "MERGED" || pr.head_ref_name.is_empty() || pr.base_ref_name.is_empty() {
+        return;
+    }
+    let Ok(worktrees) = loc.git_text(&["worktree", "list", "--porcelain", "-z"]) else {
+        return;
+    };
+    let Some(entries) = crate::util::parse_worktree_entries(&worktrees) else {
+        return;
+    };
+    let current_path = loc.path();
+    let Some(current) = entries.iter().find(|entry| entry.path == current_path) else {
+        return;
+    };
+    let checked_out_head = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(pr.head_ref_name.as_str())
+            && entry.path != current_path
+    });
+    let base_checked_out_elsewhere = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(pr.base_ref_name.as_str())
+            && entry.path != current_path
+    });
+    if checked_out_head || base_checked_out_elsewhere {
+        return;
+    }
+    if current.branch.as_deref() == Some(pr.head_ref_name.as_str()) {
+        // gh leaves the branch alone in linked worktrees. In the primary
+        // worktree, switch to the base only when the checkout is clean.
+        let Ok(status) = loc.git_text(&["status", "--porcelain", "--untracked-files=all"])
+        else {
+            return;
+        };
+        if entries.first().is_none_or(|entry| entry.path != current_path)
+            || !status.is_empty()
+            || !git_action(
+                loc,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "switch",
+                    "--quiet",
+                    &pr.base_ref_name,
+                ],
+            )
+        {
+            return;
+        }
+    }
+    let _deleted = git_action(
+        loc,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "branch",
+            "-D",
+            "--",
+            &pr.head_ref_name,
+        ],
+    );
+}
+
+fn git_action(loc: &GitLoc, args: &[&str]) -> bool {
+    let mut command = loc.git_command(args);
+    let limits = thegn_proc::Limits::silent(Duration::from_secs(60));
+    let run = thegn_proc::run(
+        &mut command,
+        &limits,
+        &AtomicBool::new(false),
+    );
+    matches!(run.end, thegn_proc::End::LeaderExited)
+        && matches!(run.leader, thegn_proc::Leader::Reaped(status) if status.success())
+        && run.group == thegn_proc::GroupState::Drained
 }
 
 /// Convert the worktree's PR to a draft (`draft = true`) or mark it ready for
 /// review (`draft = false`). Ported from the forge-features work.
 pub fn set_draft_pr(loc: &GitLoc, draft: bool) -> Result<(), GhError> {
-    let flag = if draft { "--undo" } else { "" };
-    // `gh pr ready` marks ready; `gh pr ready --undo` converts back to draft.
-    let mut args = vec!["pr", "ready"];
-    if !flag.is_empty() {
-        args.push(flag);
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &ready_args(&target, draft))
+}
+
+/// `gh pr ready <target>` marks ready; `--undo` converts back to draft.
+fn ready_args(target: &[String], draft: bool) -> Vec<String> {
+    pr_cmd("ready", target, if draft { &["--undo"] } else { &[] })
+}
+
+/// `gh pr merge <target> --auto <method>` or `--disable-auto`.
+fn auto_merge_args(target: &[String], enable: bool, method: MergeMethod) -> Vec<String> {
+    if enable {
+        pr_cmd("merge", target, &["--auto", method.flag()])
+    } else {
+        pr_cmd("merge", target, &["--disable-auto"])
     }
-    gh_run(loc, &args)
 }
 
 /// Enable (`enable = true`) or disable auto-merge for the worktree's PR.
 pub fn set_auto_merge(loc: &GitLoc, enable: bool) -> Result<(), GhError> {
-    let args = if enable {
-        vec!["pr", "merge", "--auto", "--squash"]
-    } else {
-        vec!["pr", "merge", "--disable-auto"]
-    };
-    gh_run(loc, &args)
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &auto_merge_args(&target, enable, MergeMethod::Squash))
 }
 
 /// Print review comments / reviews as JSON.
 pub fn reviews(loc: &GitLoc) -> Result<String, GhError> {
-    gh_out(
+    let target = current_pr_target(loc)?;
+    gh_out_owned(
         loc,
-        &["pr", "view", "--json", "reviews,latestReviews,comments"],
+        &pr_cmd(
+            "view",
+            &target,
+            &["--json", "reviews,latestReviews,comments"],
+        ),
     )
 }
 
@@ -1162,31 +1307,45 @@ pub fn conversation(
 
 /// Fetch the PR's unified diff (`gh pr diff`) and parse it into a [`PrDiff`].
 pub fn pr_diff(loc: &GitLoc) -> Result<PrDiff, GhError> {
-    let raw = gh_out(loc, &["pr", "diff"])?;
+    let target = current_pr_target(loc)?;
+    let raw = gh_out_owned(loc, &pr_cmd("diff", &target, &[]))?;
     Ok(parse_unified_diff(&raw))
 }
 
-/// Post a PR-level comment (`gh pr comment --body <body>`).
+/// Post a PR-level comment (`gh pr comment <n> --repo <scope> --body <body>`).
 pub fn comment_pr(loc: &GitLoc, body: &str) -> Result<(), GhError> {
-    gh_run(loc, &["pr", "comment", "--body", body])
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &pr_cmd("comment", &target, &["--body", body]))
 }
 
 /// Submit a review with an explicit state + optional body. `gh` requires a body
 /// for `--request-changes` and `--comment`; we surface that as a clear error
 /// rather than a raw `gh` failure.
 pub fn submit_review(loc: &GitLoc, state: ReviewState, body: Option<&str>) -> Result<(), GhError> {
+    let body = review_body(state, body)?;
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &review_args(&target, state, body))
+}
+
+/// The trimmed review body, or the clear "body required" error for a
+/// request-changes / comment review whose body is missing or blank.
+fn review_body(state: ReviewState, body: Option<&str>) -> Result<Option<&str>, GhError> {
     let body = body.map(str::trim).filter(|b| !b.is_empty());
     if matches!(state, ReviewState::RequestChanges | ReviewState::Comment) && body.is_none() {
         return Err(GhError::Other(
             "a review body is required for request-changes / comment".into(),
         ));
     }
-    let mut args = vec!["pr", "review", state.flag()];
+    Ok(body)
+}
+
+fn review_args(target: &[String], state: ReviewState, body: Option<&str>) -> Vec<String> {
+    let mut rest = vec![state.flag()];
     if let Some(b) = body {
-        args.push("--body");
-        args.push(b);
+        rest.push("--body");
+        rest.push(b);
     }
-    gh_run(loc, &args)
+    pr_cmd("review", target, &rest)
 }
 
 const THREAD_REPLY_MUTATION: &str = "mutation($threadId:ID!,$body:String!){\
@@ -1331,11 +1490,9 @@ fn rerun_args(id: u64) -> Vec<String> {
 
 /// Re-run failed workflow runs pinned to the PR's current head commit. A total
 /// rerun failure is returned as an error; partial success returns its count.
-fn rerun_failed_for_pr<F, R>(
-    number: Option<u64>,
-    mut output: F,
-    mut rerun: R,
-) -> Result<u32, GhError>
+/// `target` is the PR selector from [`pr_target`]: a number, plus `--repo
+/// <scope>` for the current-branch PR, which then also scopes the run calls.
+fn rerun_failed_for_pr<F, R>(target: &[String], mut output: F, mut rerun: R) -> Result<u32, GhError>
 where
     F: FnMut(&[&str]) -> Result<String, GhError>,
     R: FnMut(&[&str]) -> Result<(), GhError>,
@@ -1347,11 +1504,12 @@ where
         head_ref_oid: String,
     }
 
-    let mut pr_args = vec!["pr".to_owned(), "view".to_owned()];
-    if let Some(number) = number {
-        pr_args.push(number.to_string());
-    }
-    pr_args.extend(["--json".to_owned(), "headRefName,headRefOid".to_owned()]);
+    let repo: Vec<String> = target
+        .iter()
+        .position(|arg| arg == "--repo")
+        .map(|index| target[index..].to_vec())
+        .unwrap_or_default();
+    let pr_args = pr_cmd("view", target, &["--json", "headRefName,headRefOid"]);
     let pr_refs: Vec<&str> = pr_args.iter().map(String::as_str).collect();
     let pr_json = output(&pr_refs)?;
     let pr_head: PrHead = serde_json::from_str(&pr_json)
@@ -1360,14 +1518,16 @@ where
         return Err(GhError::Other("PR has an empty head branch or SHA".into()));
     }
 
-    let list_args = run_list_args(&pr_head.head_ref_name);
+    let mut list_args = run_list_args(&pr_head.head_ref_name);
+    list_args.extend(repo.iter().cloned());
     let list_refs: Vec<&str> = list_args.iter().map(String::as_str).collect();
     let run_json = output(&list_refs)?;
     let ids = failed_run_ids(&run_json, &pr_head.head_ref_oid)?;
     let mut count = 0;
     let mut first_error: Option<GhError> = None;
     for id in ids {
-        let args = rerun_args(id);
+        let mut args = rerun_args(id);
+        args.extend(repo.iter().cloned());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match rerun(&refs) {
             Ok(()) => count += 1,
@@ -1389,7 +1549,7 @@ where
     F: FnMut(&[&str]) -> Result<String, GhError>,
     R: FnMut(&[&str]) -> Result<(), GhError>,
 {
-    rerun_failed_for_pr(Some(number), output, rerun)
+    rerun_failed_for_pr(&[number.to_string()], output, rerun)
 }
 
 // ---------------------------------------------------------------------------
@@ -1500,7 +1660,7 @@ impl Forge for GithubCli {
     }
     fn pr_diff_raw(&self, loc: &GitLoc, pr: PrRef) -> Result<String, GhError> {
         match pr {
-            PrRef::Current => gh_out(loc, &["pr", "diff"]),
+            PrRef::Current => gh_out_owned(loc, &pr_cmd("diff", &current_pr_target(loc)?, &[])),
             PrRef::Number(n) => gh_out(loc, &["pr", "diff", &n.to_string()]),
         }
     }
@@ -1516,20 +1676,24 @@ impl Forge for GithubCli {
         expected_head: Option<&str>,
         auto: bool,
     ) -> Result<(), GhError> {
-        let args = merge_args(pr, method, delete_branch, expected_head, auto);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        gh_run(loc, &args)
+        let branch = match pr {
+            PrRef::Current => Some(checkout_scope(loc)?.branch),
+            PrRef::Number(_) => None,
+        };
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(
+            loc,
+            &merge_args(&target, method, delete_branch, expected_head, auto),
+        )
+        .map(|()| {
+            if branch.is_some() {
+                cleanup_current_branch_after_merge(loc, &target, delete_branch, auto);
+            }
+        })
     }
     fn set_draft(&self, loc: &GitLoc, pr: PrRef, draft: bool) -> Result<(), GhError> {
-        let num = pr.number().map(|n| n.to_string());
-        let mut args: Vec<&str> = vec!["pr", "ready"];
-        if let Some(n) = num.as_deref() {
-            args.push(n);
-        }
-        if draft {
-            args.push("--undo");
-        }
-        gh_run(loc, &args)
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(loc, &ready_args(&target, draft))
     }
     fn set_auto_merge(
         &self,
@@ -1538,27 +1702,12 @@ impl Forge for GithubCli {
         enable: bool,
         method: MergeMethod,
     ) -> Result<(), GhError> {
-        let num = pr.number().map(|n| n.to_string());
-        let mut args: Vec<&str> = vec!["pr", "merge"];
-        if let Some(n) = num.as_deref() {
-            args.push(n);
-        }
-        if enable {
-            args.push("--auto");
-            args.push(method.flag());
-        } else {
-            args.push("--disable-auto");
-        }
-        gh_run(loc, &args)
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(loc, &auto_merge_args(&target, enable, method))
     }
     fn comment(&self, loc: &GitLoc, pr: PrRef, body: &str) -> Result<(), GhError> {
-        let num = pr.number().map(|n| n.to_string());
-        let mut args: Vec<&str> = vec!["pr", "comment"];
-        if let Some(n) = num.as_deref() {
-            args.push(n);
-        }
-        args.extend_from_slice(&["--body", body]);
-        gh_run(loc, &args)
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(loc, &pr_cmd("comment", &target, &["--body", body]))
     }
     fn submit_review(
         &self,
@@ -1585,17 +1734,10 @@ impl Forge for GithubCli {
                 gh_run(loc, &args)
             }
             (PrRef::Number(n), None) => {
-                if !matches!(state, ReviewState::Approve) && body.is_none() {
-                    return Err(GhError::Other(
-                        "a body is required for request-changes / comment reviews".into(),
-                    ));
-                }
-                let n = n.to_string();
-                let mut args: Vec<&str> = vec!["pr", "review", &n, state.flag()];
-                if let Some(b) = body {
-                    args.extend_from_slice(&["--body", b]);
-                }
-                gh_run(loc, &args)
+                // Trim like the current-PR path: a blank body must fail here
+                // with the clear error, not later with gh's raw rejection.
+                let body = review_body(state, body)?;
+                gh_run_owned(loc, &review_args(&[n.to_string()], state, body))
             }
         }
     }
@@ -1623,16 +1765,8 @@ impl Forge for GithubCli {
         )
     }
     fn rerun_failed(&self, loc: &GitLoc, pr: PrRef) -> Result<u32, GhError> {
-        match pr {
-            PrRef::Current => {
-                rerun_failed_for_pr(None, |args| gh_out(loc, args), |args| gh_run(loc, args))
-            }
-            PrRef::Number(number) => rerun_failed_for_pr(
-                Some(number),
-                |args| gh_out(loc, args),
-                |args| gh_run(loc, args),
-            ),
-        }
+        let target = pr_target(loc, pr)?;
+        rerun_failed_for_pr(&target, |args| gh_out(loc, args), |args| gh_run(loc, args))
     }
     fn issue_rows(&self, loc: &GitLoc, limit: usize) -> Result<Vec<IssueRow>, GhError> {
         issue_list(loc, limit)
@@ -1652,22 +1786,7 @@ impl Forge for GithubCli {
         serde_json::from_str(&json).map_err(|e| GhError::Other(format!("parse error: {e}")))
     }
     fn issue_create(&self, loc: &GitLoc, opts: &CreateIssueOpts) -> Result<ForgeIssue, GhError> {
-        let mut args: Vec<String> = vec![
-            "issue".into(),
-            "create".into(),
-            "--title".into(),
-            opts.title.clone(),
-        ];
-        if let Some(body) = &opts.body {
-            args.push("--body".into());
-            args.push(body.clone());
-        }
-        if !opts.labels.is_empty() {
-            args.push("--label".into());
-            args.push(opts.labels.join(","));
-        }
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let url = gh_out(loc, &refs)?;
+        let url = gh_out_owned(loc, &issue_create_args(opts))?;
         // `gh issue create` prints the new issue's URL.
         let number = url
             .rsplit('/')
@@ -1705,17 +1824,45 @@ impl Forge for GithubCli {
     }
 }
 
+/// `gh issue create` argv. Each label gets its own `--label` flag: gh parses
+/// every flag value as one CSV record (pflag `StringSlice`), so a label
+/// containing a comma, quote or newline is CSV-quoted to stay one label.
+fn issue_create_args(opts: &CreateIssueOpts) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "issue".into(),
+        "create".into(),
+        "--title".into(),
+        opts.title.clone(),
+    ];
+    if let Some(body) = &opts.body {
+        args.push("--body".into());
+        args.push(body.clone());
+    }
+    for label in &opts.labels {
+        args.push("--label".into());
+        args.push(csv_field(label));
+    }
+    args
+}
+
+/// One CSV field as Go's `encoding/csv` reads it: quoted (with `"` doubled)
+/// when it holds a separator, quote or line break, else verbatim.
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
 fn merge_args(
-    pr: PrRef,
+    target: &[String],
     method: MergeMethod,
     delete_branch: bool,
     expected_head: Option<&str>,
     auto: bool,
 ) -> Vec<String> {
-    let mut args = vec!["pr".into(), "merge".into()];
-    if let Some(number) = pr.number() {
-        args.push(number.to_string());
-    }
+    let mut args = pr_cmd("merge", target, &[]);
     args.push(method.flag().into());
     if delete_branch {
         args.push("--delete-branch".into());
@@ -1841,8 +1988,9 @@ mod numbered_rerun_tests {
     fn current_rerun_resolves_the_current_pr_head_and_reruns_only_its_failed_runs() {
         let mut commands = Vec::<Vec<String>>::new();
         let mut reruns = Vec::<Vec<String>>::new();
+        let target = ["42", "--repo", "github.com/org/base"].map(str::to_owned);
         let count = rerun_failed_for_pr(
-            None,
+            &target,
             |args| {
                 commands.push(args.iter().map(|arg| (*arg).to_owned()).collect());
                 if args.first() == Some(&"pr") {
@@ -1867,13 +2015,21 @@ mod numbered_rerun_tests {
         assert_eq!(
             commands,
             vec![
-                ["pr", "view", "--json", "headRefName,headRefOid"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                run_list_args("feature/pr-42"),
+                [
+                    "pr",
+                    "view",
+                    "42",
+                    "--repo",
+                    "github.com/org/base",
+                    "--json",
+                    "headRefName,headRefOid"
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                [run_list_args("feature/pr-42"), target[1..].to_vec()].concat(),
             ]
         );
-        assert_eq!(reruns, vec![rerun_args(1)]);
+        assert_eq!(reruns, vec![[rerun_args(1), target[1..].to_vec()].concat()]);
         assert!(!commands.iter().flatten().any(|arg| arg == "rev-parse"));
     }
 
@@ -1881,7 +2037,7 @@ mod numbered_rerun_tests {
     fn current_rerun_propagates_pr_lookup_failure_without_listing_runs() {
         let mut output_calls = 0;
         let error = rerun_failed_for_pr(
-            None,
+            &["42".to_owned()],
             |_| {
                 output_calls += 1;
                 Err(GhError::NoPr)
@@ -1897,7 +2053,7 @@ mod numbered_rerun_tests {
     fn rerun_reports_the_first_error_when_every_rerun_fails() {
         let mut rerun_calls = 0;
         let result = rerun_failed_for_pr(
-            Some(42),
+            &["42".to_owned()],
             |args| {
                 if args.first() == Some(&"pr") {
                     Ok(r#"{"headRefName":"feature/pr-42","headRefOid":"abc123"}"#.into())
@@ -1927,7 +2083,7 @@ mod numbered_rerun_tests {
     fn rerun_counts_partial_success() {
         let mut rerun_calls = 0;
         let result = rerun_failed_for_pr(
-            Some(42),
+            &["42".to_owned()],
             |args| {
                 if args.first() == Some(&"pr") {
                     Ok(r#"{"headRefName":"feature/pr-42","headRefOid":"abc123"}"#.into())
@@ -1957,7 +2113,7 @@ mod numbered_rerun_tests {
     fn current_rerun_rejects_a_malformed_run_list() {
         let mut commands = Vec::<Vec<String>>::new();
         let result = rerun_failed_for_pr(
-            None,
+            &["42".to_owned()],
             |args| {
                 commands.push(args.iter().map(|arg| (*arg).to_owned()).collect());
                 if args.first() == Some(&"pr") {
@@ -1977,14 +2133,13 @@ mod numbered_rerun_tests {
 #[cfg(test)]
 mod merge_args_tests {
     use super::merge_args;
-    use crate::forge::PrRef;
     use crate::forge::model::MergeMethod;
 
     #[test]
     fn merge_args_carry_match_head_commit() {
         assert_eq!(
             merge_args(
-                PrRef::Number(42),
+                &["42".to_owned()],
                 MergeMethod::Squash,
                 true,
                 Some("deadbeef"),
@@ -2002,7 +2157,7 @@ mod merge_args_tests {
             ]
         );
         assert_eq!(
-            merge_args(PrRef::Number(42), MergeMethod::Squash, true, None, true),
+            merge_args(&["42".to_owned()], MergeMethod::Squash, true, None, true),
             vec![
                 "pr".to_owned(),
                 "merge".to_owned(),
@@ -2105,5 +2260,373 @@ mod review_args_tests {
             ),
             Err(ForgeError::Unsupported("submit_review expected head"))
         ));
+    }
+}
+
+/// HUNT-core-53 follow-ups (THE-3381): current-PR verbs must name the verified
+/// PR and repository, issue labels must survive commas, and a blank numbered
+/// review body must fail with the clear guard error.
+#[cfg(test)]
+mod current_pr_target_tests {
+    use super::GhError;
+    use crate::forge::model::{MergeMethod, ReviewState};
+    use crate::forge::{CreateIssueOpts, Forge, PrRef};
+    use crate::github::GithubCli;
+    use crate::remote::GitLoc;
+    use std::path::{Path, PathBuf};
+
+    /// A fake `gh` that logs each call as `arg|arg|...|` and answers the
+    /// branch lookup with `$FAKE_GH_ROWS`.
+    const FAKE_GH: &str = r#"#!/bin/sh
+for arg in "$@"; do printf '%s|' "$arg" >> "$FAKE_GH_LOG"; done
+printf '\n' >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  "pr list") printf '%s\n' "$FAKE_GH_ROWS" ;;
+  "pr view") state=$(cat "$FAKE_GH_STATE_FILE"); printf '%s\n' "{\"number\":42,\"title\":\"t\",\"state\":\"$state\",\"url\":\"https://github.com/org/base/pull/42\",\"headRefName\":\"feature\",\"headRefOid\":\"abc123\",\"baseRefName\":\"main\"}" ;;
+  "run list") printf '%s\n' '[{"databaseId":7,"conclusion":"FAILURE","headSha":"abc123"}]' ;;
+  "issue create") printf '%s\n' 'https://github.com/org/base/issues/9' ;;
+  "issue view") printf '%s\n' '{"number":9,"title":"t","state":"OPEN","url":"https://github.com/org/base/issues/9"}' ;;
+esac
+"#;
+    const ROWS_42: &str = r#"[{"number":42,"state":"OPEN","headRefName":"feature","headRepository":{"nameWithOwner":"org/base"}}]"#;
+
+    struct Fixture {
+        // Dropped first: restores PATH while `bin` still exists.
+        _env: crate::testenv::EnvGuard,
+        _repo: tempfile::TempDir,
+        bin: tempfile::TempDir,
+        loc: GitLoc,
+    }
+
+    impl Fixture {
+        fn log(&self) -> PathBuf {
+            self.bin.path().join("calls")
+        }
+        fn clear_log(&self) {
+            if self.log().exists() {
+                std::fs::remove_file(self.log()).unwrap();
+            }
+        }
+        fn set_pr_state(&self, state: &str) {
+            std::fs::write(self.bin.path().join("pr-state"), state).unwrap();
+        }
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.log())
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = crate::util::git_cmd(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed: {status}");
+    }
+
+    /// A worktree on branch `feature` whose upstream auto-tracks
+    /// `origin/main` -- the config that sends a bare `gh pr <verb>` to main's
+    /// PR instead of this branch's. The branch lookup answers `rows`.
+    ///
+    /// The env guard is taken before the fixture runs `git`: another test
+    /// points PATH at an empty directory while it holds the same lock.
+    fn fixture(rows: &str) -> Option<Fixture> {
+        let repo = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, FAKE_GH).unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return None;
+        }
+        // Read the ambient PATH under the lock: unlocked, it can catch
+        // another test's temporary value.
+        let old_path = {
+            let _lock = crate::testenv::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::var_os("PATH").unwrap_or_default()
+        };
+        let path = format!("{}:{}", bin.path().display(), old_path.to_string_lossy());
+        let log = bin.path().join("calls").to_string_lossy().into_owned();
+        let state_file = bin.path().join("pr-state");
+        std::fs::write(&state_file, "OPEN").unwrap();
+        let state_file = state_file.to_string_lossy().into_owned();
+        let env = crate::testenv::EnvGuard::set(&[
+            ("PATH", &path),
+            ("FAKE_GH_LOG", &log),
+            ("FAKE_GH_ROWS", rows),
+            ("FAKE_GH_STATE_FILE", &state_file),
+            ("GH_HOST", "enterprise.example.invalid"),
+        ]);
+        let dir = repo.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "scope-test"]);
+        git(dir, &["config", "user.email", "scope@example.invalid"]);
+        std::fs::write(dir.join("README"), "scope\n").unwrap();
+        git(dir, &["add", "README"]);
+        git(dir, &["commit", "-qm", "scope"]);
+        git(dir, &["branch", "-M", "main"]);
+        git(dir, &["branch", "feature"]);
+        git(dir, &["checkout", "-q", "feature"]);
+        git(
+            dir,
+            &["remote", "add", "origin", "https://github.com/org/base.git"],
+        );
+        git(dir, &["config", "branch.feature.remote", "origin"]);
+        git(dir, &["config", "branch.feature.merge", "refs/heads/main"]);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        Some(Fixture {
+            _env: env,
+            _repo: repo,
+            bin,
+            loc,
+        })
+    }
+
+    /// Every current-PR verb, through the Forge trait and the free helpers.
+    type Verb = Box<dyn Fn(&GitLoc) -> Result<(), GhError>>;
+
+    fn current_pr_verbs() -> Vec<(&'static str, Verb)> {
+        let f = GithubCli::new();
+        vec![
+            ("forge merge_pr", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| {
+                    f.merge_pr(l, PrRef::Current, MergeMethod::Squash, true, None, false)
+                })
+            }),
+            ("forge set_draft", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.set_draft(l, PrRef::Current, true))
+            }),
+            ("forge set_auto_merge", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| {
+                    f.set_auto_merge(l, PrRef::Current, true, MergeMethod::Rebase)
+                })
+            }),
+            ("forge comment", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.comment(l, PrRef::Current, "hi"))
+            }),
+            ("forge submit_review", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| {
+                    f.submit_review(l, PrRef::Current, ReviewState::Comment, Some("hi"), None)
+                })
+            }),
+            ("forge rerun_failed", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.rerun_failed(l, PrRef::Current).map(drop))
+            }),
+            ("forge pr_diff_raw", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.pr_diff_raw(l, PrRef::Current).map(drop))
+            }),
+            ("forge pr_diff", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.pr_diff(l, PrRef::Current).map(drop))
+            }),
+            ("forge reviews_json", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.reviews_json(l).map(drop))
+            }),
+            ("forge open_in_browser", {
+                Box::new(move |l: &GitLoc| f.open_in_browser(l, None))
+            }),
+            (
+                "approve_pr",
+                Box::new(|l: &GitLoc| super::approve_pr(l, None)),
+            ),
+            (
+                "merge_pr",
+                Box::new(|l: &GitLoc| super::merge_pr(l, MergeMethod::Merge, false, false)),
+            ),
+            (
+                "set_draft_pr",
+                Box::new(|l: &GitLoc| super::set_draft_pr(l, false)),
+            ),
+            (
+                "set_auto_merge",
+                Box::new(|l: &GitLoc| super::set_auto_merge(l, false)),
+            ),
+            (
+                "comment_pr",
+                Box::new(|l: &GitLoc| super::comment_pr(l, "hi")),
+            ),
+            (
+                "submit_review",
+                Box::new(|l: &GitLoc| super::submit_review(l, ReviewState::Approve, None)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn current_pr_verbs_name_the_verified_number_and_repo() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        for (name, verb) in current_pr_verbs() {
+            fx.clear_log();
+            verb(&fx.loc).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let calls = fx.calls();
+            let acting: Vec<&String> = calls
+                .iter()
+                .filter(|call| !call.starts_with("pr|list|"))
+                .collect();
+            assert!(!acting.is_empty(), "{name}: no gh call ran: {calls:?}");
+            for call in acting {
+                assert!(
+                    call.contains("|--repo|github.com/org/base|"),
+                    "{name}: call is not repo-scoped: {call}"
+                );
+                if call.starts_with("pr|") {
+                    let verb = call.split('|').nth(1).unwrap();
+                    assert!(
+                        call.starts_with(&format!("pr|{verb}|42|")),
+                        "{name}: call does not name PR 42: {call}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn current_pr_verbs_act_on_nothing_when_the_branch_has_no_pr() {
+        let Some(fx) = fixture("[]") else { return };
+        for (name, verb) in current_pr_verbs() {
+            fx.clear_log();
+            assert_eq!(verb(&fx.loc), Err(GhError::NoPr), "{name}");
+            let calls = fx.calls();
+            assert!(
+                calls.iter().all(|call| call.starts_with("pr|list|")),
+                "{name}: acted without a verified PR: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_checkout_scope_overrides_enterprise_default_for_pr_and_actions() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+        assert_eq!(forge.rerun_failed(&fx.loc, PrRef::Current).unwrap(), 1);
+
+        let calls = fx.calls();
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "pr|list|--head|feature|--state|all|--json|number,state,headRefName,headRepository,headRepositoryOwner|--limit|20|--repo|github.com/org/base|"
+            )),
+            "branch lookup lost the public GitHub host: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "pr|view|42|--repo|github.com/org/base|--json|headRefName,headRefOid|"
+            )),
+            "PR view lost its verified public repository: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "run|list|--branch|feature|--json|databaseId,conclusion,headSha|--limit|20|--repo|github.com/org/base|"
+            )),
+            "Actions lookup lost the public repository: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "run|rerun|7|--failed|--repo|github.com/org/base|"
+            )),
+            "Actions mutation lost the public repository: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn current_merge_cleans_the_local_branch_only_after_confirmed_merge() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+
+        forge
+            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .unwrap();
+        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "feature");
+        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_some());
+
+        fx.set_pr_state("MERGED");
+        forge
+            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .unwrap();
+        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "main");
+        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_none());
+    }
+
+    #[test]
+    fn current_merge_skips_local_cleanup_for_a_linked_worktree() {
+        let Some(mut fx) = fixture(ROWS_42) else { return };
+        let root = match &fx.loc {
+            GitLoc::Local(path) => path.clone(),
+            GitLoc::Remote { .. } | GitLoc::Provider { .. } => return,
+        };
+        git(&root, &["checkout", "-q", "main"]);
+        let linked = fx._repo.path().join("linked-feature");
+        git(
+            &root,
+            &["worktree", "add", "--quiet", linked.to_str().unwrap(), "feature"],
+        );
+        fx.loc = GitLoc::Local(linked);
+        fx.set_pr_state("MERGED");
+
+        GithubCli::new()
+            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .unwrap();
+
+        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "feature");
+        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_some());
+    }
+
+    #[test]
+    fn issue_labels_with_commas_stay_one_label_each() {
+        let Some(fx) = fixture("[]") else { return };
+        let opts = CreateIssueOpts {
+            title: "t".into(),
+            body: None,
+            labels: vec!["area: ui, ux".into(), "bug".into(), "say \"hi\"".into()],
+        };
+        let issue = GithubCli::new().issue_create(&fx.loc, &opts).unwrap();
+        assert_eq!(issue.number, 9);
+        let create = fx
+            .calls()
+            .into_iter()
+            .find(|call| call.starts_with("issue|create|"))
+            .unwrap();
+        assert_eq!(
+            create,
+            "issue|create|--title|t|--label|\"area: ui, ux\"|--label|bug|--label|\"say \"\"hi\"\"\"|"
+        );
+    }
+
+    #[test]
+    fn numbered_review_rejects_a_blank_body_before_calling_gh() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+        for state in [ReviewState::RequestChanges, ReviewState::Comment] {
+            for body in [Some(""), Some("   "), None] {
+                let result = forge.submit_review(&fx.loc, PrRef::Number(7), state, body, None);
+                assert!(
+                    matches!(&result, Err(GhError::Other(m)) if m.contains("body is required")),
+                    "{state:?} {body:?}: {result:?}"
+                );
+            }
+        }
+        assert!(fx.calls().is_empty(), "gh ran: {:?}", fx.calls());
+        forge
+            .submit_review(
+                &fx.loc,
+                PrRef::Number(7),
+                ReviewState::Comment,
+                Some("  note  "),
+                None,
+            )
+            .unwrap();
+        assert_eq!(fx.calls(), vec!["pr|review|7|--comment|--body|note|"]);
     }
 }

@@ -25,6 +25,93 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
 }
 
 #[test]
+fn hydration_reports_quarantine_reconcile_failure_and_keeps_uncontested_rows() {
+    // Regression: hydration used to discard the reconcile error with `let _ =`.
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use thegn_core::store::WorkspaceStore;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a",
+        "feat/a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a-2",
+        "feat-a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/solo",
+        "/repo/app",
+        "/repo/.worktrees/solo",
+        "solo",
+        None,
+        None,
+    )
+    .unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_quarantine_stamp BEFORE UPDATE OF identity_state ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'quarantine stamp rejected'); END;",
+        )
+        .unwrap();
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (listed, _) =
+            super::db_worktree_list_with_snapshot(&db, &thegn_core::config::Config::default());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "/repo/.worktrees/solo");
+    });
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN thegn::db:"), "log: {log}");
+    assert!(
+        log.contains("legacy tab quarantine reconcile failed"),
+        "log: {log}"
+    );
+}
+
+#[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }
@@ -1734,9 +1821,27 @@ fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
     assert!(rows.iter().any(|row| row.worktree == dormant_local));
-    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().folder_gone);
-    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().folder_gone);
-    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().folder_gone);
+    assert!(
+        listed
+            .iter()
+            .find(|row| row.path == dormant_local)
+            .unwrap()
+            .folder_gone
+    );
+    assert!(
+        !listed
+            .iter()
+            .find(|row| row.path == ssh)
+            .unwrap()
+            .folder_gone
+    );
+    assert!(
+        !listed
+            .iter()
+            .find(|row| row.path == kubernetes)
+            .unwrap()
+            .folder_gone
+    );
 }
 
 #[test]
@@ -2194,7 +2299,11 @@ fn prune_reaps_a_branch_group_whose_dir_is_a_dot_git_less_remnant() {
         1
     );
     assert!(session.worktrees.is_empty());
-    assert_eq!(db.worktrees().unwrap().len(), 1, "the gone registry row remains available for explicit Forget");
+    assert_eq!(
+        db.worktrees().unwrap().len(),
+        1,
+        "the gone registry row remains available for explicit Forget"
+    );
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2281,7 +2390,10 @@ fn db_worktree_list_keeps_a_remnant_row_git_still_lists() {
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, far_s);
-    assert!(listed[0].folder_gone, "a .git-less remnant is not a live checkout");
+    assert!(
+        listed[0].folder_gone,
+        "a .git-less remnant is not a live checkout"
+    );
     assert_eq!(db.worktrees().unwrap().len(), 1);
 }
 
@@ -3926,6 +4038,9 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
 #[test]
 fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
     assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
-    assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
+    assert!(!super::branch_names_issue(
+        "release-2026.12",
+        "RELEASE-2026"
+    ));
     assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
 }

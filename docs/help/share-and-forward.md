@@ -132,7 +132,7 @@ container of that name, forwarding is paused for that worktree and the status
 line says why.
 
 Reverse tunnels have a per-run connection cap (`forward.reverse_max_connections`,
-default 256) and a process-wide host cap
+default 256, applied on both ends of the tunnel) and a process-wide host cap
 (`forward.reverse_max_connections_total`, default 1024). Zero rejects all
 connections; values above Tokio's internal permit maximum are clamped. The
 process-wide value is read when the first reverse tunnel starts, so restart
@@ -145,7 +145,10 @@ running tunnel keeps its starting values. The idle, lifetime and write-stall
 deadlines are configurable; the dial timeout and retry behavior stay fixed. A
 local write stall closes that connection, while a stall of
 `reverse_write_stall_secs` writing to the shared tunnel ends the tunnel run;
-the host supervisor reconnects it with bounded backoff. On the sandbox side,
+the host supervisor reconnects it with bounded backoff. Connections share one
+outbound queue on the tunnel, so on a slow link a busy connection can wait for
+its turn longer than `reverse_write_stall_secs`; that wait is not a stall and
+does not close the connection while the tunnel keeps moving data. On the sandbox side,
 transient accept errors such as running out of file descriptors are retried
 with a short backoff instead of stopping the tunnel. Rejection warnings are
 limited to one per minute per reason across the process. With `THEGN_PERF=1`,

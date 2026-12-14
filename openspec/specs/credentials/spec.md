@@ -37,6 +37,14 @@ uniformly on every secret field, including issue-tracker and CI tokens.
   rewrites the field to the returned ref via the comment-preserving config
   write path, and the raw value no longer appears in the file
 
+#### Scenario: Migrate leaves an issue account from another layer alone
+
+- **WHEN** `thegn secret migrate` finds a literal issue-account token whose
+  account is not defined in the config file being rewritten, or whose token
+  there is not the effective one
+- **THEN** it stores nothing, writes no stub `[[issues.issue_accounts]]`
+  entry, and prints a message to move the token by hand
+
 ### Requirement: All secret resolution goes through one broker seam
 
 thegn SHALL resolve every secret through a single broker chokepoint backed by
@@ -109,7 +117,9 @@ out).
 
 Every broker resolution SHALL emit a structured tracing event (target
 `thegn::secret::audit`) carrying the ref name, backend kind, consumer
-component tag, and outcome. The instrumentation MUST be free when no
+component tag, and outcome. Managed SSH custody retirement SHALL use the same
+audit target and distinguish `absent` custody from a successfully `revoked`
+record. The instrumentation MUST be free when no
 subscriber is installed and MUST NOT add event-loop work or wake sources.
 `thegn secret audit` SHALL summarize configured refs with backend and current
 presence outcome. Persistence is delegated to the tracing subscriber; no
@@ -121,6 +131,13 @@ separate audit-file config is advertised.
   tracing enabled
 - **THEN** an audit event records the ref name, the backend that answered,
   `provider:fly` as consumer, and success — and contains no token bytes
+
+#### Scenario: Destroy with no custody row is audited as absent
+
+- **WHEN** provider destroy retires an instance that has no managed SSH
+  custody row
+- **THEN** the audit event reports `outcome="absent"`, distinct from a
+  successful revocation
 
 #### Scenario: A calendar token is brokered and listed value-free
 

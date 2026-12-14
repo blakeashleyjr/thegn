@@ -527,7 +527,15 @@ fn timed_out_dump_is_gone_and_registry_reopens_before_next_sample() {
         &mut frame,
     );
     assert_eq!(opens.load(Ordering::SeqCst), 3);
-    let next_sample_tick = first_sample_tick + 5;
+    // The first sample is immediate (newly demanded); the next one waits for
+    // the collector's phase and retry backoff.
+    let next_sample_tick = (first_sample_tick + 1..first_sample_tick + 20)
+        .find(|tick| {
+            registry
+                .due(Mode::Open, demand, *tick)
+                .contains(CollectorId::NetSockets)
+        })
+        .unwrap();
     registry.tick(
         Mode::Open,
         demand,

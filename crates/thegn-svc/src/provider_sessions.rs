@@ -4,7 +4,7 @@
 
 use super::{
     CONTROL_TIMEOUT, ExecControl, ExecSpec, ExecStderr, Provider, SpritesProvider, StderrTail,
-    StreamingExec,
+    StreamingExec, redacted_transport_error,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -95,9 +95,9 @@ impl SpritesProvider {
     /// (OpenAPI "Kill Exec Session").
     ///
     /// A missing session is already in the requested state, so 404 is treated
-    /// as success. The NDJSON response body is drained without exposing its
-    /// contents and is capped at 64 KiB to prevent an unbounded control-plane
-    /// response.
+    /// as success without reading its body. A successful NDJSON response body
+    /// is drained without exposing its contents and is capped at 64 KiB to
+    /// prevent an unbounded control-plane response.
     pub async fn kill_exec_session(&self, id: &str, session: &str) -> Result<()> {
         let id = super::checked_sprite_name(id)?;
         let session = super::checked_exec_session(session)?;
@@ -110,7 +110,9 @@ impl SpritesProvider {
             .push("exec")
             .push(session)
             .push("kill");
-        url.query_pairs_mut().append_pair("signal", "SIGHUP");
+        url.query_pairs_mut()
+            .append_pair("signal", "SIGHUP")
+            .append_pair("timeout", "5s");
 
         let mut response = self
             .client
@@ -119,26 +121,25 @@ impl SpritesProvider {
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: kill exec session")?;
-        const MAX_KILL_BODY_BYTES: usize = 64 * 1024;
-        let mut body_len = 0;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("sprites: read kill exec response")?
-        {
-            if chunk.len() > MAX_KILL_BODY_BYTES.saturating_sub(body_len) {
-                bail!("sprites: kill exec response exceeds size limit");
-            }
-            body_len += chunk.len();
-        }
-
+            .map_err(|error| redacted_transport_error("sprites", "kill exec session", &error))?;
+        // Status first: a "session already gone" 404 is success however large
+        // its body, and an error status needs no body to report.
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
         if !status.is_success() {
             bail!("sprites: kill exec session request failed ({status})");
+        }
+        const MAX_KILL_BODY_BYTES: usize = 64 * 1024;
+        let mut body_len = 0;
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            redacted_transport_error("sprites", "read kill exec response", &error)
+        })? {
+            if chunk.len() > MAX_KILL_BODY_BYTES.saturating_sub(body_len) {
+                bail!("sprites: kill exec response exceeds size limit");
+            }
+            body_len += chunk.len();
         }
         Ok(())
     }
@@ -210,7 +211,7 @@ impl SpritesProvider {
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: query session roster")?;
+            .map_err(|error| redacted_transport_error("sprites", "query session roster", &error))?;
         if response.status() != reqwest::StatusCode::OK {
             bail!(
                 "sprites: session roster request failed ({})",
@@ -222,7 +223,7 @@ impl SpritesProvider {
         while let Some(chunk) = response
             .chunk()
             .await
-            .context("sprites: read session roster")?
+            .map_err(|error| redacted_transport_error("sprites", "read session roster", &error))?
         {
             if chunk.len() > MAX_ROSTER_BYTES.saturating_sub(bytes.len()) {
                 bail!("sprites: session roster exceeds size limit");
@@ -460,8 +461,49 @@ mod tests {
                 .into_owned()
                 .collect::<Vec<_>>();
             assert!(query.contains(&("signal".into(), "SIGHUP".into())));
+            assert!(query.contains(&("timeout".into(), "5s".into())));
             assert_eq!(authorization.as_deref(), Some("Bearer test-token"));
             drop(requests);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_exec_session_404_with_oversized_body_is_idempotent_success() {
+        use axum::Router;
+        use axum::routing::any;
+
+        let big = "x".repeat(256 * 1024);
+        for (status, expected_ok) in [
+            (axum::http::StatusCode::NOT_FOUND, true),
+            (axum::http::StatusCode::OK, false),
+        ] {
+            let body = big.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new().fallback(any(move || {
+                        let body = body.clone();
+                        async move { (status, body) }
+                    })),
+                )
+                .await
+                .unwrap();
+            });
+            let provider =
+                SpritesProvider::new(&format!("http://{address}/v1"), "test-token", "test");
+            let result = provider.kill_exec_session("test", "gone").await;
+            if expected_ok {
+                assert!(result.is_ok(), "status {status}: {result:?}");
+            } else {
+                let error = result.expect_err("oversized success body must fail");
+                assert!(
+                    error.to_string().contains("exceeds size limit"),
+                    "status {status} returned the wrong error: {error}"
+                );
+            }
             server.abort();
         }
     }

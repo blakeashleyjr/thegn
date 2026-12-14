@@ -495,11 +495,9 @@ impl SnapshotSource for DirSnapshot {
             );
             let bytes = std::fs::read(entry.path())
                 .with_context(|| format!("cannot read snapshot file {rel}"))?;
-            content.insert_file(
-                &rel,
-                bytes,
-                crate::plugin::platform::is_executable_file(&metadata),
-            )?;
+            let executable =
+                crate::plugin::platform::snapshot_file_is_executable(&metadata, &bytes);
+            content.insert_file(&rel, bytes, executable)?;
         }
         Ok(content)
     }
@@ -3569,6 +3567,35 @@ mod tests {
         let files: Vec<_> = snapshot.files().map(|(path, _)| path).collect();
 
         assert_eq!(files, ["src/main.rs"]);
+    }
+
+    #[test]
+    fn captured_snapshot_marks_only_runnable_files_executable() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        let script = root.path().join("bin/run.sh");
+        let text = root.path().join("README.md");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(&text, "plain text\n").unwrap();
+        // Unix keeps the real mode bits; Windows has none, so its content
+        // heuristic must not mark the plain file +x for the Linux sprite.
+        crate::plugin::platform::set_mode_for_test(&script, 0o755).unwrap();
+        crate::plugin::platform::set_mode_for_test(&text, 0o644).unwrap();
+
+        let snapshot = DirSnapshot::new(root.path()).capture().unwrap();
+
+        assert!(snapshot.is_executable("bin/run.sh"));
+        assert!(!snapshot.is_executable("README.md"));
+    }
+
+    #[test]
+    fn snapshot_content_heuristic_recognises_scripts_and_elf_only() {
+        use crate::plugin::platform::content_looks_executable;
+        assert!(content_looks_executable(b"#!/usr/bin/env python3\n"));
+        assert!(content_looks_executable(b"\x7fELF\x02\x01\x01"));
+        assert!(!content_looks_executable(b"fn main() {}\n"));
+        assert!(!content_looks_executable(b"MZ\x90\x00"));
+        assert!(!content_looks_executable(b""));
     }
 
     #[test]

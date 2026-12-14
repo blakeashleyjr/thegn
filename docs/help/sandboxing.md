@@ -660,10 +660,13 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   scripts and `--dry-run` never removes anything. Narrow it with `--containers`,
   `--images` or `--volumes`. Volumes that carry a **persistent role** (the
   seeded nix-store / cargo warm caches — potential user state) are always kept
-  and named in the listing.
+  and named in the listing. Only removals the runtime confirmed are reported;
+  anything it refused is listed as `failed` and the command exits non-zero.
 - `thegn sandbox prune --host <name>` runs the same owned-only prune on a
   provisioned host over its control channel — the way to reclaim the on-host
-  images and volumes that `thegn host rm`/`rm-cache` leave behind.
+  images and volumes that `thegn host rm`/`rm-cache` leave behind. If the
+  host is unreachable or a listing fails there, the prune fails with the
+  host's error instead of reporting nothing to remove.
 
 `thegn doctor` lists, per detected backend, which management operations it
 supports.

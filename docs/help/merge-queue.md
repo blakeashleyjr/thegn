@@ -149,7 +149,7 @@ verifies the new commits. Otherwise they refuse with the reason; use
 - When a drain holds a row, `thegn merge add` (re-enqueue) and `thegn merge rm`
   refuse and name the drain; `thegn merge retry` and `thegn merge land` refuse;
   `thegn merge clear` removes unclaimed rows, names kept claimed rows, and exits
-  non-zero; deleting the worktree keeps its row. The control API answers
+  non-zero. The control API answers
   `conflict` for a local row's claimed-row refusal on add and clear. A claim
   that expired on a row already marked landed (for example, if a drain stopped
   after recording the land) is released by `thegn merge rm`, re-enqueueing
@@ -161,6 +161,11 @@ verifies the new commits. Otherwise they refuse with the reason; use
   claims the row, but they do not record the landed row and report that it was
   not recorded.
 - Deleting a worktree keeps its queue row while an active drain has claimed it.
+- Closing a tab or removing a workspace registration (including keep-files
+  removal) removes unclaimed queue rows and their events. A row held by an
+  active drain stays until the drain releases it, and a recognized
+  `BranchRetained` cleanup hold stays as retained history. `thegn repo forget
+  --apply` keeps the forget event it records after removing the queue row.
 - Automatic landed-worktree cleanup (`on_landed = "remove"`/`"detach"`, the
   `expire` sweep, and `thegn merge sweep`) skips a row another drain still
   holds: nothing is removed, and the sweep lists it as `merge_claimed` without
@@ -187,7 +192,9 @@ verifies the new commits. Otherwise they refuse with the reason; use
   also names the target base: the commit the target branch pointed at before
   the land, so history shows candidate, base and result for every drain
   landing. Up to 200 events, including drain transitions, are kept per
-  worktree; a removed worktree's history is dropped with it. When a matching
+  worktree. Normal removal drops history with an unclaimed queue row; claimed
+  rows and `BranchRetained` cleanup holds keep their history. Offline
+  `thegn repo forget --apply` retains the forget event it records. When a matching
   queue row exists, a refused `thegn merge land` (or the panel's land key) is
   recorded as operation `land` with its outcome (for example `not_ready`,
   `candidate_moved` or `claimed`); the row stays unchanged, and an audit-write
@@ -463,7 +470,9 @@ are kept out of the rendered command and `$THEGN_TASK_PROMPT`; the file path
 itself is visible in the command line. thegn deletes the file when the run
 ends; a remote sandbox placement refuses the run. A prompt file left by an
 interrupted run is removed when a later local agent run prepares that
-directory, if the regular `prompt-*` file is over 30 days old. Without
+directory, if the regular `prompt-*` file is over 30 days old. A prompt file
+that a running daemon session still holds is kept, however old; the daemon
+removes it when the session ends. Without
 `{prompt_file}`, an oversized prompt is shortened to fit (about 100 KiB) with
 a `... task data omitted ...` marker. The `$THEGN_TASK_PROMPT` and
 `$THEGN_MERGE_PROMPT` copies have the same limit, so a large prompt does not

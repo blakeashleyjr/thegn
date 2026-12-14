@@ -300,14 +300,18 @@ impl Collector for CpuIrqCollector {
         self.previous_soft = SoftirqTable::default();
     }
 }
-fn delta32(current: u32, previous: u32) -> Option<u64> {
+/// Counter delta. Kernels that keep these counters in 32 bits wrap them at
+/// `u32::MAX`; that wrap is honoured only when both readings fit in `u32` and
+/// the previous one was near the top. Wider counters going backwards are a
+/// reset, never a wrap.
+fn counter_delta(current: u64, previous: u64) -> Option<u64> {
     if current >= previous {
-        Some(u64::from(current - previous))
-    } else if previous > 0xC000_0000 {
-        Some(u64::from(current.wrapping_sub(previous)))
-    } else {
-        None
+        return Some(current - previous);
     }
+    let (Ok(current), Ok(previous)) = (u32::try_from(current), u32::try_from(previous)) else {
+        return None;
+    };
+    (previous > 0xC000_0000).then(|| u64::from(current.wrapping_sub(previous)))
 }
 
 fn rate_from_delta(delta: u64, previous_ms: Option<u64>, now_ms: u64) -> Option<f64> {
@@ -329,7 +333,7 @@ fn soft_cell_rate(
     let current_col = cpu_column(&current.cpu_ids[..current.cpu_count], id)?;
     let old_col = cpu_column(&old.cpu_ids[..old.cpu_count], id)?;
     rate_from_delta(
-        delta32(current.counts[row][current_col], old.counts[row][old_col])?,
+        counter_delta(current.counts[row][current_col], old.counts[row][old_col])?,
         then,
         now,
     )
@@ -345,7 +349,10 @@ fn soft_total_rate(
     let mut delta = 0_u64;
     for (col, &id) in current.cpu_ids[..current.cpu_count].iter().enumerate() {
         let old_col = cpu_column(&old.cpu_ids[..old.cpu_count], id)?;
-        delta = delta.checked_add(delta32(current.counts[row][col], old.counts[row][old_col])?)?;
+        delta = delta.checked_add(counter_delta(
+            current.counts[row][col],
+            old.counts[row][old_col],
+        )?)?;
     }
     rate_from_delta(delta, then, now)
 }
@@ -363,7 +370,7 @@ fn named_cell_rate(
     let current_col = cpu_column(&current.cpu_ids[..current.cpu_count], cpu_id)?;
     let old_col = cpu_column(&previous.cpu_ids[..previous.cpu_count], cpu_id)?;
     rate_from_delta(
-        delta32(
+        counter_delta(
             *current_row.counts.get(current_col)?,
             *old_row.counts.get(old_col)?,
         )?,
@@ -409,15 +416,15 @@ fn irq_row_total_rate(
 fn irq_columns_total_rate(
     current: &InterruptsTable,
     previous: &InterruptsTable,
-    counts: &[u32],
-    old_counts: &[u32],
+    counts: &[u64],
+    old_counts: &[u64],
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
     let mut delta = 0_u64;
     for (col, &id) in current.cpu_ids[..current.cpu_count].iter().enumerate() {
         let old_col = cpu_column(&previous.cpu_ids[..previous.cpu_count], id)?;
-        delta = delta.checked_add(delta32(*counts.get(col)?, *old_counts.get(old_col)?)?)?;
+        delta = delta.checked_add(counter_delta(*counts.get(col)?, *old_counts.get(old_col)?)?)?;
     }
     rate_from_delta(delta, then, now)
 }
@@ -467,7 +474,7 @@ mod tests {
         let write = |path: &std::path::Path, bytes: &[u8]| {
             let file = fs::OpenOptions::new().write(true).open(path).unwrap();
             file.set_len(0).unwrap();
-            file.write_at(bytes, 0).unwrap();
+            file.write_all_at(bytes, 0).unwrap();
         };
         write(&soft, b" CPU0 CPU1\nTIMER: 20 30\nNET_RX: 25 45\n");
         write(&irq, b" CPU0 CPU1\nRES: 20 30\nCAL: 20 30\nTLB: 20 30\nLOC: 20 30\nTHR: 3 4\nMCE: 3 4\nDFR: 3 4\n7: 20 30 device\n");
@@ -641,6 +648,59 @@ mod tests {
 
     #[test]
     fn wrapped_u32_cells_produce_a_rate() {
-        assert_eq!(super::delta32(16, u32::MAX - 15), Some(32));
+        assert_eq!(super::counter_delta(16, u64::from(u32::MAX - 15)), Some(32));
+    }
+
+    #[test]
+    fn counters_above_u32_produce_rates_and_never_fake_a_wrap() {
+        let big = 1_u64 << 32;
+        assert_eq!(super::counter_delta(big + 10, big - 10), Some(20));
+        assert_eq!(super::counter_delta(big + 10, big + 20), None);
+        assert_eq!(super::counter_delta(5, big + 20), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let soft = dir.path().join("softirqs");
+        let irq = dir.path().join("interrupts");
+        fs::write(&soft, b" CPU0 CPU1\nTIMER: 4294967296 20\n").unwrap();
+        fs::write(
+            &irq,
+            b" CPU0 CPU1\nRES: 4294967296 20\n7: 4294967296 20 device\n",
+        )
+        .unwrap();
+        let mut collector = CpuIrqCollector::at(&soft, &irq);
+        assert_eq!(collector.discover(&Env::default()), Health::Warming);
+        let mut frame = MonitorFrame::default();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 1000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(0).unwrap();
+            file.write_at(bytes, 0).unwrap();
+        };
+        write(&soft, b" CPU0 CPU1\nTIMER: 4294967306 20\n");
+        write(
+            &irq,
+            b" CPU0 CPU1\nRES: 4294967306 20\n7: 4294967306 20 device\n",
+        );
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 6000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(frame.parts.cpu_irq.cores[0].res_per_s, Some(2.0));
+        assert_eq!(frame.parts.cpu_irq.cores[0].softirq_per_s[0], Some(2.0));
+        assert_eq!(frame.parts.cpu_irq.numeric_top.len(), 1);
+        assert_eq!(frame.parts.cpu_irq.numeric_top[0].per_s, Some(2.0));
     }
 }

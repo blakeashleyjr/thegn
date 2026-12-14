@@ -36,7 +36,7 @@ struct ChipGate<H> {
 pub(crate) struct BaseTemp<F: HwmonFs = RealFs> {
     fs: F,
     hwmon: PathBuf,
-    hwmon_count: Option<usize>,
+    hwmon_dirs: Option<Vec<PathBuf>>,
     slots: Vec<Slot<F::Handle>>,
     gates: Vec<ChipGate<F::Handle>>,
     thermal: Vec<Slot<F::Handle>>,
@@ -56,7 +56,7 @@ impl<F: HwmonFs> BaseTemp<F> {
         Self {
             fs,
             hwmon: root.join("class/hwmon"),
-            hwmon_count: None,
+            hwmon_dirs: None,
             slots: Vec::new(),
             gates: Vec::new(),
             thermal: Vec::new(),
@@ -68,10 +68,12 @@ impl<F: HwmonFs> BaseTemp<F> {
     /// Check for directory changes and reread held inputs and power gates.
     pub(crate) fn fill(&mut self) -> Vec<(String, f32)> {
         let dirs = self.hwmon_dirs();
-        if self.hwmon_count != Some(dirs.len()) || self.rediscover {
-            self.hwmon_count = Some(dirs.len());
+        // Compare names, not just the count: a device swap between ticks keeps
+        // the count but leaves stale handles and labels behind.
+        if self.hwmon_dirs.as_ref() != Some(&dirs) || self.rediscover {
             self.rediscover = false;
             self.discover(&dirs);
+            self.hwmon_dirs = Some(dirs);
         }
         self.refresh_gates();
         let mut values: Vec<(String, f32)> = Vec::with_capacity(self.slots.len());
@@ -327,6 +329,11 @@ mod tests {
             }
             self.files.insert(path, value.to_vec());
         }
+
+        fn remove_dir(&mut self, dir: &Path) {
+            self.files.retain(|path, _| !path.starts_with(dir));
+            self.dirs.retain(|path| !path.starts_with(dir));
+        }
     }
 
     impl HwmonFs for FakeFs {
@@ -516,6 +523,31 @@ mod tests {
                 .iter()
                 .any(|(label, value)| label == "acpitz temp1" && *value == 39.0)
         );
+    }
+
+    #[test]
+    fn swapped_hwmon_device_with_same_count_rebuilds_the_inventory() {
+        let mut reader = fixture();
+        assert!(
+            reader
+                .fill()
+                .iter()
+                .any(|(label, _)| label == "spd5118 temp1")
+        );
+        // One device leaves and another arrives between ticks: the directory
+        // count is unchanged but the held handles and labels are stale.
+        reader.fs.remove_dir(Path::new("/fake/class/hwmon/hwmon3"));
+        reader.fs.put("/fake/class/hwmon/hwmon5/name", b"acpitz\n");
+        reader
+            .fs
+            .put("/fake/class/hwmon/hwmon5/temp1_input", b"39000\n");
+        let temps = reader.fill();
+        assert!(
+            temps
+                .iter()
+                .any(|(label, value)| label == "acpitz temp1" && *value == 39.0)
+        );
+        assert!(!temps.iter().any(|(label, _)| label == "spd5118 temp1"));
     }
 
     #[test]

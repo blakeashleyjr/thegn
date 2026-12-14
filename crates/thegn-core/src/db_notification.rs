@@ -181,6 +181,74 @@ impl NotificationStore for Db {
         )?)
     }
 
+    fn upsert_notification_by_source(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<()> {
+        self.transaction_immediate(|db| {
+            let mut stmt = db.conn().prepare(
+                "SELECT id, read FROM notifications
+                 WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map(params![kind, source_ref, worktree_path], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            if let Some((keep_id, _)) = rows.first().copied() {
+                let read = i64::from(rows.iter().all(|(_, read)| *read != 0));
+                db.conn().execute(
+                    "UPDATE notifications SET message=?2, read=?3
+                     WHERE id=?1",
+                    params![keep_id, message, read],
+                )?;
+                db.conn().execute(
+                    "DELETE FROM notifications
+                     WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 AND id<>?4",
+                    params![kind, source_ref, worktree_path, keep_id],
+                )?;
+            } else {
+                db.conn().execute(
+                    "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
+                     VALUES(?1,?2,?3,?4,0,?5)",
+                    params![kind, source_ref, message, util::now(), worktree_path],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn put_notification_if_source_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<bool> {
+        self.transaction_immediate(|db| {
+            let exists: bool = db.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM notifications
+                 WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3)",
+                params![kind, source_ref, worktree_path],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Ok(false);
+            }
+            db.conn().execute(
+                "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
+                 VALUES(?1,?2,?3,?4,0,?5)",
+                params![kind, source_ref, message, util::now(), worktree_path],
+            )?;
+            Ok(true)
+        })
+    }
+
     fn put_notification_once_id(
         &self,
         kind: &str,
@@ -222,6 +290,18 @@ impl NotificationStore for Db {
         )
     }
 
+    fn get_inbox_item_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>> {
+        self.notifications_query(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications WHERE kind='inbox_item' \
+             ORDER BY created_at_ms DESC, id DESC",
+            limit,
+        )
+    }
+
     /// Inbox ordering keeps every unread row ahead of read history.
     fn get_inbox_notifications(
         &self,
@@ -235,10 +315,10 @@ impl NotificationStore for Db {
     }
 
     /// Mark a single notification as read.
-    fn mark_notification_read(&self, id: i64) -> Result<()> {
-        self.conn()
-            .execute("UPDATE notifications SET read=1 WHERE id=?1", params![id])?;
-        Ok(())
+    fn mark_notification_read(&self, id: i64) -> Result<usize> {
+        Ok(self
+            .conn()
+            .execute("UPDATE notifications SET read=1 WHERE id=?1", params![id])?)
     }
 
     fn mark_notification_read_by_source(
@@ -346,10 +426,14 @@ impl NotificationStore for Db {
     }
 
     /// Delete a single notification row (dismiss).
-    fn delete_notification(&self, id: i64) -> Result<()> {
-        self.conn()
-            .execute("DELETE FROM notifications WHERE id=?1", params![id])?;
-        Ok(())
+    fn delete_notification(&self, id: i64) -> Result<usize> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM notifications WHERE id=?1", params![id])?)
+    }
+
+    fn delete_all_notifications(&self) -> Result<usize> {
+        Ok(self.conn().execute("DELETE FROM notifications", [])?)
     }
 
     fn put_attention_ack(

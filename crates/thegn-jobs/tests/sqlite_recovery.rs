@@ -320,3 +320,52 @@ fn jobs_persist_across_reopen() {
     let second = reopened.claim("run", "pool", "worker-b", 100).unwrap();
     assert_eq!(second.epoch, first.epoch + 1);
 }
+
+#[test]
+fn publish_rejects_duplicate_artifact_names_without_sql_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+    let duplicate = [
+        ("out.tar".to_string(), "sha256:a".to_string()),
+        ("out.tar".to_string(), "sha256:b".to_string()),
+    ];
+
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &duplicate),
+        Err(QueueError::Invalid)
+    ));
+    // The rejected publish left nothing behind and the attempt is still live.
+    assert!(queue.artifacts("run").unwrap().is_empty());
+    assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    let unique = [("out.tar".to_string(), "sha256:a".to_string())];
+    assert_eq!(
+        queue
+            .publish(&attempt, "fingerprint", "receipt", &unique)
+            .unwrap(),
+        CommitOutcome::Published("receipt".into())
+    );
+}
+
+#[test]
+fn admit_replay_after_deadline_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let now = Arc::new(AtomicU64::new(10));
+    let clock = now.clone();
+    let mut queue = Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    now.store(2_000, Ordering::SeqCst);
+
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    assert!(matches!(
+        queue.admit("run", "submit", "other-digest", 1_000),
+        Err(QueueError::Conflict)
+    ));
+    assert!(matches!(
+        queue.admit("fresh", "fresh-submit", "digest", 1_000),
+        Err(QueueError::Invalid)
+    ));
+}

@@ -59,6 +59,15 @@ pub(crate) async fn read_branch(worktree: Option<String>) -> Option<String> {
     .flatten()
 }
 
+/// A resolved agent launch and the `{prompt_file}` it reads, if any. The
+/// session spawned from `spec` must take `prompt_file`: it owns the file for
+/// its whole life and removes it when it ends (THE-3302).
+#[derive(Debug)]
+pub(crate) struct ResolvedLaunch {
+    pub spec: LaunchSpec,
+    pub prompt_file: Option<crate::agent_run::PromptFile>,
+}
+
 /// Resolve an agent launch into the same `LaunchSpec` an interactive pane gets.
 /// `branch` is the live branch, read by the caller outside the DB lock
 /// ([`read_branch`]).
@@ -68,7 +77,7 @@ pub(crate) fn resolve(
     spec: &OpenSpec,
     launch: &AgentLaunch,
     branch: Option<String>,
-) -> Result<LaunchSpec> {
+) -> Result<ResolvedLaunch> {
     // Keep direct callers on the same admission boundary as sessions.open.
     // A tools-only name must not become an agent merely because this resolver
     // can otherwise find a command for it.
@@ -277,7 +286,8 @@ pub(crate) fn resolve_fork(
     // namespace on that route as well.
     ensure_configured_agent(cfg, launch.agent.trim())?;
     validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)?;
-    resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
+    // A fork renders its own command and never writes a prompt file.
+    resolve_inner(cfg, db, spec, launch, Some(source_command), branch).map(|resolved| resolved.spec)
 }
 
 fn validate_fork_harness(
@@ -304,7 +314,7 @@ fn resolve_inner(
     launch: &AgentLaunch,
     fork_command: Option<&str>,
     branch: Option<String>,
-) -> Result<LaunchSpec> {
+) -> Result<ResolvedLaunch> {
     // NOTE: `cfg` already carries the per-request agent/tool/pipeline registry:
     // `service.rs` re-loads the recorded config source, narrowly overlays those
     // registries on the boot snapshot, and falls back to that snapshot when the
@@ -459,14 +469,6 @@ fn resolve_inner(
         spec.env.retain(|(existing, _)| existing != &key);
         spec.env.push((key, value));
     }
-    // The launch is committed: the daemon-owned session outlives this call, so
-    // the prompt file stays until the age sweep in `prompt_file_dir` removes it.
-    // Any refusal above dropped the still-armed file instead.
-    if let Some(file) = prompt_file {
-        let path = file.persist();
-        tracing::debug!(target: "thegn::daemon", path = %path.display(), "prompt file handed to the session");
-    }
-
     if launch.bind_worktree {
         // Not just bookkeeping: this is what tells the sidebar's activity model
         // that the worktree carries an agent, so its needs-you dot stops being
@@ -476,7 +478,10 @@ fn resolve_inner(
         }
     }
 
-    Ok(spec)
+    // The launch is committed: the prompt file goes to the caller with the
+    // spec, for the daemon-owned session to hold for its whole life. Any
+    // refusal above dropped (and so removed) the file instead.
+    Ok(ResolvedLaunch { spec, prompt_file })
 }
 
 /// `(THEGN_SPRITE_HOLD_SECS, ceiling)` for an `autonomous` (headless or
@@ -2157,8 +2162,10 @@ mod tests {
         };
 
         let resolved = resolve(&config, &db, &spec, &launch, None).expect("small prompt resolves");
+        assert!(resolved.prompt_file.is_none());
         assert!(
             resolved
+                .spec
                 .env
                 .iter()
                 .any(|(key, value)| key == "THEGN_PROMPT" && value == &launch.prompt),
@@ -2287,7 +2294,7 @@ mod tests {
         if let Some(mode) = thegn_core::fsperm::mode_bits(path).expect("prompt file mode") {
             assert_eq!(mode, 0o600, "prompt file must be owner-only");
         }
-        let argv = resolved.argv.join(" ");
+        let argv = resolved.spec.argv.join(" ");
         assert!(
             argv.contains(path.to_str().expect("utf-8 path")),
             "the command names the prompt file: {argv}"
@@ -2297,16 +2304,29 @@ mod tests {
             "a prompt-file launch keeps the prompt out of argv: {argv}"
         );
         assert!(
-            resolved.env.iter().all(|(key, _)| key != "THEGN_PROMPT"),
+            resolved
+                .spec
+                .env
+                .iter()
+                .all(|(key, _)| key != "THEGN_PROMPT"),
             "a prompt-file launch keeps the prompt out of the environment"
         );
         assert!(
             resolved
+                .spec
                 .env
                 .iter()
                 .all(|(_, value)| !value.contains(&prompt)),
             "no environment value carries the prompt"
         );
+        // THE-3302: the file goes to the session with the spec, and lives
+        // exactly as long as whoever holds it.
+        let file = resolved
+            .prompt_file
+            .expect("the session receives the prompt file");
+        assert_eq!(file.path(), path.as_path());
+        drop(file);
+        assert!(!path.exists(), "the session's end removes its prompt file");
     }
 
     #[test]

@@ -114,13 +114,24 @@ fn host_deadlines(deadlines: TunnelDeadlineSecs) -> TunnelDeadlines {
     }
 }
 
-fn bridge_argv(bridge_path: String, port: u16, deadlines: &TunnelDeadlineSecs) -> Vec<String> {
-    let defaults = thegn_core::config::ForwardConfig::default().tunnel_deadlines();
+fn bridge_argv(
+    bridge_path: String,
+    port: u16,
+    max_connections: usize,
+    deadlines: &TunnelDeadlineSecs,
+) -> Vec<String> {
+    let forward_defaults = thegn_core::config::ForwardConfig::default();
+    let defaults = forward_defaults.tunnel_deadlines();
     let mut argv = vec![
         bridge_path,
         "bridge-revtunnel".to_string(),
         port.to_string(),
     ];
+    // The sandbox endpoint holds accepted sockets against its own cap, so it
+    // must match the host's configured cap rather than the built-in default.
+    if max_connections != forward_defaults.reverse_max_connections {
+        argv.extend(["--max-connections".to_string(), max_connections.to_string()]);
+    }
     if deadlines.write_stall != defaults.write_stall {
         argv.extend([
             "--write-stall-secs".to_string(),
@@ -145,9 +156,10 @@ fn bridge_argv(bridge_path: String, port: u16, deadlines: &TunnelDeadlineSecs) -
 fn tunnel_exec_argv(
     bridge: &crate::bridge_sup::ResidentBridge,
     port: u16,
+    max_connections: usize,
     deadlines: &TunnelDeadlineSecs,
 ) -> Vec<String> {
-    let argv = bridge_argv(bridge.path().to_string(), port, deadlines);
+    let argv = bridge_argv(bridge.path().to_string(), port, max_connections, deadlines);
     crate::bridge_sup::verified_exec_argv(bridge, &argv[1..])
 }
 
@@ -215,7 +227,12 @@ impl ReverseTunnelSupervisor {
         }
         let task = handle.spawn(async move {
             let spec = ExecSpec {
-                argv: tunnel_exec_argv(&bridge, sandbox_port, &limits.deadline_secs),
+                argv: tunnel_exec_argv(
+                    &bridge,
+                    sandbox_port,
+                    limits.max_connections,
+                    &limits.deadline_secs,
+                ),
                 tty: false,
                 cols: 0,
                 rows: 0,
@@ -362,7 +379,7 @@ mod tests {
     fn tunnel_exec_argv_runs_through_the_verify_wrapper() {
         let bridge = crate::bridge_sup::resident_bridge_for(b"tunnel bridge");
         let deadlines = thegn_core::config::ForwardConfig::default().tunnel_deadlines();
-        let argv = tunnel_exec_argv(&bridge, 8383, &deadlines);
+        let argv = tunnel_exec_argv(&bridge, 8383, 256, &deadlines);
         assert_eq!(&argv[..2], &["/bin/sh", "-c"]);
         assert_eq!(
             &argv[3..6],
@@ -392,7 +409,7 @@ mod tests {
     fn bridge_argv_only_adds_nondefault_deadline_flags() {
         let defaults = thegn_core::config::ForwardConfig::default().tunnel_deadlines();
         assert_eq!(
-            bridge_argv("/bridge".to_string(), 8383, &defaults),
+            bridge_argv("/bridge".to_string(), 8383, 256, &defaults),
             vec![
                 "/bridge".to_string(),
                 "bridge-revtunnel".to_string(),
@@ -455,7 +472,40 @@ mod tests {
         ];
         for (deadlines, expected) in cases {
             assert_eq!(
-                bridge_argv("/bridge".to_string(), 8383, &deadlines),
+                bridge_argv("/bridge".to_string(), 8383, 256, &deadlines),
+                expected.into_iter().map(String::from).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_argv_passes_configured_connection_cap_to_the_sandbox() {
+        let defaults = thegn_core::config::ForwardConfig::default().tunnel_deadlines();
+        for (cap, expected) in [
+            (
+                17,
+                vec![
+                    "/bridge",
+                    "bridge-revtunnel",
+                    "8383",
+                    "--max-connections",
+                    "17",
+                ],
+            ),
+            (
+                0,
+                vec![
+                    "/bridge",
+                    "bridge-revtunnel",
+                    "8383",
+                    "--max-connections",
+                    "0",
+                ],
+            ),
+            (256, vec!["/bridge", "bridge-revtunnel", "8383"]),
+        ] {
+            assert_eq!(
+                bridge_argv("/bridge".to_string(), 8383, cap, &defaults),
                 expected.into_iter().map(String::from).collect::<Vec<_>>()
             );
         }

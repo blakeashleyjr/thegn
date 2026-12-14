@@ -173,3 +173,6 @@ provider_identity_marker.rs
 
 # TEST-ONLY cfg, not per-OS production code (cint-4 integration): a non-UTF-8 path fixture (THE-3403)
 mcp_proxy/context.rs
+# TEST-ONLY cfg (cmd/session_track.rs, THE-3310): the whitespace-basename tracking
+# regression also creates a basename ending in `:`, which Windows cannot name.
+cmd/session_track.rs

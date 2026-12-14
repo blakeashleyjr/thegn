@@ -3037,8 +3037,11 @@ impl GitBackend for CliGit {
     }
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
-        Ok(run(loc, &["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
+        let full = run(loc, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+        let full = full.trim();
+        Ok(full
+            .strip_prefix("refs/heads/")
+            .unwrap_or(full)
             .to_string())
     }
 
@@ -4987,6 +4990,18 @@ mod tests {
                 .count(),
             expected_heads
         );
+    }
+
+    #[test]
+    fn cli_current_branch_ignores_same_named_tag() {
+        let repo = testutil::TestRepo::new("branch-tag");
+        std::fs::write(repo.dir.join("tracked.txt"), "topic\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "tracked.txt"]);
+        testutil::git_in(&repo.dir, &["commit", "-q", "-m", "initial"]);
+        testutil::git_in(&repo.dir, &["branch", "-M", "topic"]);
+        testutil::git_in(&repo.dir, &["tag", "topic"]);
+
+        assert_eq!(CliGit.current_branch(&repo.loc()).unwrap(), "topic");
     }
 
     #[test]

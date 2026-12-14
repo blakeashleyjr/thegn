@@ -19,15 +19,20 @@ Two equivalent homes:
 - A `[[plugins]]` entry in your config (the full spec: id, name, version,
   `api = "0.6.0"`, `command = ["…"]`, contributions).
 - A directory: `<config dir>/plugins/<name>/plugin.toml` with the same
-  fields. Its `cwd` defaults to that directory.
+  fields. Its `cwd` defaults to that directory, and a relative `cwd` is
+  resolved against that directory. It must resolve inside the plugin directory;
+  parent paths and symlinks that leave the directory are refused. A one-shot
+  launch refuses a configured or default `cwd` that no longer exists (say the
+  directory was renamed).
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system
 variables a process needs) are passed through, along with the plugin's own
 `env` map. Tokens, agent sockets, and thegn's own variables are not passed
 through unless the user's `[[plugins]]` entry sets `trusted_native = true`,
-which keeps the full environment. In particular, untrusted plugins do not
-receive `XDG_*` config, state, data, or runtime paths; `DISPLAY`,
+which keeps the full environment, including variables whose name or value
+is not UTF-8. In particular, untrusted plugins do not receive `XDG_*`
+config, state, data, or runtime paths; `DISPLAY`,
 `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `SHELL`, `SSL_CERT_FILE`,
 `NIX_SSL_CERT_FILE`, `RUST_LOG`, or proxy variables. Notification and GUI
 plugins, plugins that need HTTPS certificate configuration on non-NixOS
@@ -211,15 +216,21 @@ For a resident plugin, set `background = true` and declare the
 account, network or plugin process. Add `--headless` for a one-line JSON screen snapshot (`--size COLSxROWS` sets the
 geometry), or pass `--fixture <file>` with your own `{"view": ..., "inputs": [...]}` document. `--record <file>` writes a
 new owner-only trace (an existing file is never overwritten); only synthetic fixtures recorded with `--include-content`
-can be replayed with `--replay <file>`. If a fixture file in the current directory is named `gallery`, pass it as
+can be replayed with `--replay <file>`. Input that replay would refuse (a paste over 32 KiB, a function key above F35,
+a control-character key) is left out of the trace, with a log warning while recording. If a fixture file in the
+current directory is named `gallery`, pass it as
 `--fixture ./gallery` to distinguish it from the bundled fixture. Use `--plugin-dir <DIR> --headless [--wait-ms N]` to
 preview the first valid view from the resident plugin in DIR; its manifest must declare mode `resident` and an `AppTab`
 contribution. The preview grants `surface:app` only, answers plugin requests with `denied`, and reads no secrets, manifest
 environment or plugin state. The JSON snapshot includes a `live` object with `plugin`, `surface`, `revision`,
 `rejected_views` and `junk_lines`. Without `--headless`, the plugin's views render live in the terminal; keyboard,
 paste and resize input is forwarded as `on_event`, and Ctrl+Q closes the preview. A crash keeps the last view visible
-with a status note. `--wait-ms` applies only to headless previews. A headless crash, timeout or unclean shutdown exits
-non-zero; the plugin is stopped and reaped before the command exits.
+with a status note; notes about rejected views or dropped events clear when a
+later valid view arrives. Host-call denials wait for writer capacity, and an
+exhausted bounded request queue closes the session with a visible failure.
+`--wait-ms` applies only to headless previews. A headless crash, timeout or
+unclean shutdown exits non-zero; the plugin is stopped and reaped before the
+command exits.
 `--record <file>` also works with `--plugin-dir`: it writes a new owner-only trace of what the plugin and thegn exchanged,
 as metadata only (method name, request id and an error flag per frame, never a payload, and the real session token is not
 recorded). A live trace is capped at 8 MiB and 20,000 records, is written even when the preview fails (a crash trace),
@@ -312,8 +323,10 @@ under a Seatbelt profile thegn generates for that plugin and runs through
 - **Filesystem.** Your home directory, thegn's own config, state, data and
   cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
   `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
-  hidden. The plugin sees its own directory (or configured `cwd`) and its
-  program read-only by default, and its `THEGN_PLUGIN_STATE_DIR` read-write. A
+  hidden. The plugin sees its own directory (or configured `cwd`, a relative
+  one resolved against the host's working directory, where it also starts)
+  and its program read-only by default, and its `THEGN_PLUGIN_STATE_DIR`
+  read-write. A
   permitted writable grant can cover the plugin directory or program. An
   `fs` capability names an absolute path: `fs:/srv/notes` (read-only) or
   `fs:rw:/srv/out` (read-write). Ordinary subpaths of your home may be

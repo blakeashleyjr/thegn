@@ -309,19 +309,56 @@ fn conflicts(issue: &str, summary: bool, json: bool, decision_args: &[String]) -
         );
         return Ok(());
     }
-    let mut decisions = std::collections::BTreeMap::new();
-    for arg in decision_args {
-        let (key, text) = arg
-            .split_once('=')
-            .filter(|(key, text)| !key.is_empty() && !text.trim().is_empty())
-            .with_context(|| format!("invalid --decision {arg:?}; expected KEY=TEXT"))?;
-        decisions.insert(key.to_string(), text.to_string());
-    }
+    let decisions = parse_decisions(&files, decision_args)?;
     outln!(
         "{}",
         thegn_core::merge_classify::render_chunk(issue, &files, &decisions)
     );
     Ok(())
+}
+
+/// Parse `--decision KEY=TEXT` arguments against the conflicted items.
+///
+/// Paths may themselves contain `=`, so splitting at the first `=` attached
+/// `cfg/a=b.toml:12=keep both` to the nonexistent key `cfg/a`. Instead the key
+/// is the LONGEST known item key (`path:line` for a hunk, `path` for an
+/// unclassified file) that the argument starts with, followed by `=`. An
+/// argument matching no known key falls back to the first `=` so a typo still
+/// reaches the chunk as an unmatched (and therefore non-READY) decision.
+fn parse_decisions(
+    files: &[thegn_core::merge_classify::FileConflicts],
+    decision_args: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let known: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            file.hunks
+                .iter()
+                .map(|hunk| format!("{}:{}", file.path, hunk.line))
+                .chain(
+                    file.inspection_error
+                        .is_some()
+                        .then(|| file.path.clone()),
+                )
+        })
+        .collect();
+    let mut decisions = std::collections::BTreeMap::new();
+    for arg in decision_args {
+        let matched = known
+            .iter()
+            .filter(|key| {
+                arg.strip_prefix(key.as_str())
+                    .is_some_and(|rest| rest.starts_with('='))
+            })
+            .max_by_key(|key| key.len())
+            .map(|key| (key.as_str(), &arg[key.len() + 1..]));
+        let (key, text) = matched
+            .or_else(|| arg.split_once('='))
+            .filter(|(key, text)| !key.is_empty() && !text.trim().is_empty())
+            .with_context(|| format!("invalid --decision {arg:?}; expected KEY=TEXT"))?;
+        decisions.insert(key.to_string(), text.to_string());
+    }
+    Ok(decisions)
 }
 
 /// Ask Git for raw, NUL-delimited paths. Newline parsing and Git's display
@@ -574,6 +611,42 @@ fn queue_error_context(err: anyhow::Error) -> anyhow::Error {
     err.context(format!("merge queue unavailable ({hint})"))
 }
 
+/// Emit the `--json` queue error document for `error` (when `json`) and hand
+/// the error back for the caller to return, so a failure never leaves a
+/// `--json` invocation without its one document on stdout.
+fn drain_json_error(json: bool, error: anyhow::Error) -> Result<anyhow::Error> {
+    drain_json_error_to(json, error, super::emit_json)
+}
+
+fn drain_json_error_to(
+    json: bool,
+    error: anyhow::Error,
+    emit: impl FnOnce(&serde_json::Value) -> Result<()>,
+) -> Result<anyhow::Error> {
+    if json {
+        emit(&queue_error_json(&error))?;
+    }
+    Ok(error)
+}
+
+/// Return a fallible drain step's value, or emit its queue-error document
+/// before returning the original error.
+fn drain_checked<T>(
+    json: bool,
+    step: impl FnOnce() -> Result<T>,
+    emit: impl FnOnce(&serde_json::Value) -> Result<()>,
+) -> Result<T> {
+    match step() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if json {
+                emit(&queue_error_json(&error))?;
+            }
+            Err(error)
+        }
+    }
+}
+
 fn queue_error_json(err: &anyhow::Error) -> serde_json::Value {
     let (kind, retryable) = queue_error_kind(err);
     serde_json::json!({
@@ -667,7 +740,10 @@ fn list(json: bool) -> Result<()> {
     // Scope to the current repo (same membership rule as `drain`) so a shared
     // state DB holding several repos' queues doesn't leak other repos' rows into
     // this repo's listing — `merge` is per-repo, and `list` must match `drain`.
-    let root = repo_root()?;
+    let root = match repo_root() {
+        Ok(root) => root,
+        Err(error) => return Err(drain_json_error(json, error)?),
+    };
     let db = match Db::open() {
         Ok(db) => db,
         Err(error) if json => {
@@ -1125,7 +1201,7 @@ fn provider_row_warning(branch: &str, worktree: &str, env: &str, sandbox: &str) 
 }
 
 fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
-    let root = repo_root()?;
+    let root = drain_checked(json, repo_root, super::emit_json)?;
     let mq = &cfg.repo_merge_queue(&root);
     if std::env::var_os(crate::gate_sandbox::REQUIRE_SEALED_ENV).is_some()
         && (!mq.gate_on || mq.gate_command.trim().is_empty())
@@ -1160,7 +1236,8 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         };
         if let Some(msg) = guard {
             // Guard refusal: bail so the exit code is non-zero for scripting/CI.
-            anyhow::bail!("{msg}");
+            let error = anyhow::anyhow!("{msg}");
+            return Err(drain_checked(json, || Err(error), super::emit_json)?);
         }
     }
     // `--json` means EXACTLY one document on stdout (see `cmd::emit_json`), so
@@ -1170,16 +1247,26 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // stream of prose with one JSON object somewhere in the middle.
     let mut add_refusal_warning = None;
     if all {
-        add_refusal_warning =
-            crate::merge_ops::drain_add_result(add_quiet(cfg, Vec::new(), true, json))?;
+        add_refusal_warning = match crate::merge_ops::drain_add_result(add_quiet(
+            cfg,
+            Vec::new(),
+            true,
+            json,
+        )) {
+            Ok(warning) => warning,
+            Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+        };
     }
     let had_add_refusals = add_refusal_warning.is_some();
     let target = integrate::resolve_target(mq, &root);
     let rows = match rows_for_repo(&root) {
         Ok(rows) => rows,
         Err(error) if json => {
-            super::emit_json(&queue_error_json(&error))?;
-            return Err(error.context("merge queue unreadable"));
+            return Err(drain_checked(
+                json,
+                || Err(error.context("merge queue unreadable")),
+                super::emit_json,
+            )?);
         }
         Err(error) => return Err(queue_error_context(error)),
     };
@@ -1257,7 +1344,12 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         }
     }
 
-    let db = Db::open()?;
+    // `--json` promises exactly one document per invocation, so these late
+    // failures route through the same error document as the earlier DB paths.
+    let db = match Db::open() {
+        Ok(db) => db,
+        Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+    };
     // The run's effective target may differ from the one frozen on each row at
     // enqueue time (e.g. under `--set merge_queue.target_branch=…`), which is
     // why `merge list` used to keep showing the stale value. Re-stamp it.
@@ -1269,7 +1361,10 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
                 .chain()
                 .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>());
             let observed = if active_error {
-                Some(db.observe_merge_claim(&it.worktree)?)
+                match db.observe_merge_claim(&it.worktree) {
+                    Ok(observed) => Some(observed),
+                    Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+                }
             } else {
                 None
             };
@@ -1713,8 +1808,63 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod conflict_tests {
-    use super::parse_conflicted_paths;
+    use super::{parse_conflicted_paths, parse_decisions};
     use std::path::PathBuf;
+    use thegn_core::merge_classify::{FileConflicts, classify_file};
+
+    fn conflicted(path: &str) -> FileConflicts {
+        let body = "a\n<<<<<<< ours\nx = 1\n||||||| base\n=======\ny = 2\n>>>>>>> theirs\nb\n";
+        FileConflicts {
+            path: path.to_string(),
+            hunks: classify_file(body),
+            inspection_error: None,
+        }
+    }
+
+    fn unclassified(path: &str) -> FileConflicts {
+        FileConflicts {
+            path: path.to_string(),
+            hunks: vec![],
+            inspection_error: Some("binary conflict".to_string()),
+        }
+    }
+
+    /// THE-3305: a path containing `=` must not be split at its first `=`.
+    #[test]
+    fn decision_key_with_equals_in_path_matches_the_known_item() {
+        let file = conflicted("cfg/a=b.toml");
+        let line = file.hunks.first().expect("one hunk").line;
+        let key = format!("cfg/a=b.toml:{line}");
+        let decisions = parse_decisions(
+            &[file, unclassified("cfg/a")],
+            &[format!("{key}=keep both"), "cfg/a=b=c".to_string()],
+        )
+        .unwrap();
+        assert_eq!(decisions.get(&key).map(String::as_str), Some("keep both"));
+        // `cfg/a=b=c`: the only known key it starts with (plus `=`) is the
+        // unclassified-file key `cfg/a`, so the text is `b=c`.
+        assert_eq!(decisions.get("cfg/a").map(String::as_str), Some("b=c"));
+        assert_eq!(decisions.len(), 2);
+    }
+
+    #[test]
+    fn classified_bare_path_does_not_shadow_another_files_hunk_key() {
+        let first = conflicted("cfg/a");
+        let line = first.hunks.first().expect("one hunk").line;
+        let second = conflicted(&format!("cfg/a:{line}=keep"));
+        let key = format!("cfg/a:{line}");
+        let decisions = parse_decisions(&[first, second], &[format!("{key}=keep=both")]).unwrap();
+
+        assert_eq!(decisions.get(&key).map(String::as_str), Some("keep=both"));
+    }
+
+    #[test]
+    fn unknown_decision_key_falls_back_to_first_equals_and_empty_text_errors() {
+        let decisions = parse_decisions(&[], &["x.rs:3=ours".to_string()]).unwrap();
+        assert_eq!(decisions.get("x.rs:3").map(String::as_str), Some("ours"));
+        assert!(parse_decisions(&[conflicted("x.rs")], &["x.rs=  ".to_string()]).is_err());
+        assert!(parse_decisions(&[], &["no-equals".to_string()]).is_err());
+    }
 
     #[test]
     fn nul_paths_preserve_whitespace_quotes_and_newlines() {
@@ -1835,6 +1985,57 @@ mod queue_error_tests {
             supported: 1,
         });
         assert_eq!(queue_error_kind(&error), ("queue_incompatible", false));
+    }
+
+    fn injected_drain_failure(
+        error: anyhow::Error,
+    ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+        let mut docs = Vec::new();
+        let result = super::drain_checked(true, || Err(error), |doc| {
+            docs.push(doc.clone());
+            Ok(())
+        });
+        (result, docs)
+    }
+
+    #[test]
+    fn late_drain_database_open_failure_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("injected late database open failure"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn claim_observation_failure_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("injected claim observation failure"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn outside_repository_refusal_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn drain_routes_late_failures_and_early_refusal_through_checked_emitter() {
+        let source = include_str!("merge.rs");
+        let start = source.find("\nfn drain(").expect("drain exists");
+        let end = start + source[start..].find("\n}\n").expect("drain ends");
+        let body = &source[start..end];
+        assert!(body.contains("drain_checked(json, repo_root, super::emit_json)?"));
+        assert!(body.contains(
+            "Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),"
+        ));
+        assert!(body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);"));
     }
 
     #[test]

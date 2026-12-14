@@ -304,24 +304,31 @@ async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
         now.saturating_sub(state.started_ms).max(0) / 1000
     )
     .expect("writing to String cannot fail");
-    out.push_str(
+    // Each family's samples follow its own HELP/TYPE header; the exposition
+    // format does not allow interleaving two families.
+    let mut exhausted = String::from(
         "# HELP model_proxy_backend_exhausted Backend is cooling down.\n# TYPE model_proxy_backend_exhausted gauge\n",
+    );
+    let mut next_probe = String::from(
+        "# HELP model_proxy_backend_next_probe_seconds Seconds until a cooling backend is probed again.\n# TYPE model_proxy_backend_next_probe_seconds gauge\n",
     );
     for (ident, _reason, next_probe_ms, healthy) in state.health.status(now) {
         if !healthy {
             writeln!(
-                out,
+                exhausted,
                 "model_proxy_backend_exhausted{{backend=\"{ident}\"}} 1"
             )
             .expect("writing to String cannot fail");
             writeln!(
-                out,
+                next_probe,
                 "model_proxy_backend_next_probe_seconds{{backend=\"{ident}\"}} {}",
                 (next_probe_ms - now).max(0) / 1000
             )
             .expect("writing to String cannot fail");
         }
     }
+    out.push_str(&exhausted);
+    out.push_str(&next_probe);
     (
         [(
             header::CONTENT_TYPE,
@@ -339,8 +346,13 @@ async fn resolved(State(state): State<SharedState>) -> Response {
 }
 
 /// Receives a `[usage]` headroom snapshot from the shell (the proxy never fetches
-/// quota itself). Loopback-only in practice; feeds usage-aware lane ordering.
-async fn push_usage(State(state): State<SharedState>, body: Bytes) -> Response {
+/// quota itself); feeds usage-aware lane ordering. The push replaces the whole
+/// snapshot, so it requires the same signed virtual key as the model endpoints:
+/// reaching the listener alone must not let a process skew lane ordering.
+async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(reason) = resolve_identity(virtual_key(&headers).as_deref()).rejected {
+        return error_json(401, &reason, "authentication_error");
+    }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
             state.set_usage_snapshot(push.providers);
@@ -634,5 +646,107 @@ mod tests {
             assert_eq!(accepted.load(Ordering::SeqCst), before + 1);
         }
         upstream_task.abort();
+    }
+
+    fn bare_state() -> SharedState {
+        let raw = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let config = crate::config::build(&raw).unwrap();
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        crate::budget::install_test_attribution_secret();
+        crate::state::AppState::new(config, db, crate::shared::now_ms())
+    }
+
+    #[tokio::test]
+    async fn usage_push_requires_a_valid_virtual_key() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let state = bare_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = state.clone();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(served)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let push = |key: Option<String>, percent: f32| {
+            let mut request = client
+                .post(format!("http://{address}/usage"))
+                .json(&json!({"providers": {"anthropic": percent}}));
+            if let Some(key) = key {
+                request = request.bearer_auth(key);
+            }
+            request.send()
+        };
+
+        let wrong_secret = test_key(b"another-test-secret", crate::shared::now_ms() + 60_000);
+        for key in [None, Some(wrong_secret), Some(edited_payload_key())] {
+            let response = push(key, 99.0).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(state.provider_used_percent("anthropic"), None);
+        }
+
+        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(valid), 42.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn every_metric_family_has_help_and_type_before_its_samples() {
+        let state = bare_state();
+        let now = crate::shared::now_ms();
+        for backend in ["build-host-1/a", "build-host-1/b"] {
+            state.health.mark_exhausted(
+                backend,
+                "m",
+                "HTTP 429 (rate limit)",
+                Some(now + 60_000),
+                now,
+            );
+        }
+        let response = metrics(State(state)).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("model_proxy_backend_next_probe_seconds{"));
+
+        let mut helped = std::collections::HashSet::new();
+        let mut typed = std::collections::HashSet::new();
+        let mut finished = std::collections::HashSet::new();
+        let mut current: Option<String> = None;
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                helped.insert(rest.split(' ').next().unwrap().to_string());
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                typed.insert(rest.split(' ').next().unwrap().to_string());
+                continue;
+            }
+            let family = line.split(['{', ' ']).next().unwrap().to_string();
+            let family = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|suffix| {
+                    family
+                        .strip_suffix(suffix)
+                        .filter(|base| typed.contains(*base))
+                        .map(str::to_string)
+                })
+                .unwrap_or(family);
+            assert!(helped.contains(&family), "no HELP before {line:?}");
+            assert!(typed.contains(&family), "no TYPE before {line:?}");
+            if current.as_deref() != Some(family.as_str()) {
+                assert!(
+                    finished.insert(family.clone()),
+                    "{family} samples are interleaved"
+                );
+                current = Some(family);
+            }
+        }
     }
 }

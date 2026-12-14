@@ -227,6 +227,36 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
 }
 
 #[test]
+fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
+    let mut fixture = Fixture::new();
+    for args in [
+        &["session", "fork", "s1", "--cwd", "src"][..],
+        &[
+            "session",
+            "fork",
+            "s1",
+            "--cwd",
+            "src",
+            "--fork-worktree",
+        ][..],
+    ] {
+        let output = fixture.run(args, None, false);
+        assert!(!output.status.success(), "unexpected success: {args:?}");
+        assert!(
+            output.stderr.contains("--cwd must be an absolute path"),
+            "expected the pre-connect public refusal for {args:?}: {}",
+            output.stderr
+        );
+        assert!(
+            !output.stderr.contains("no daemon")
+                && !output.stderr.contains("could not complete"),
+            "the CLI reached daemon connection or hid the refusal for {args:?}: {}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
 fn static_output_ignores_missing_malformed_config_and_invalid_overrides() {
     for malformed in [false, true] {
         let mut fixture = Fixture::new();
@@ -374,6 +404,23 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     );
     assert!(!fixture.path("config/superzej").exists());
     assert!(fixture.path("app/profiles/fixture-profile/state").is_dir());
+    fixture.close();
+}
+
+#[test]
+fn logs_tail_run_prints_daemon_record_when_only_daemon_log_exists() {
+    let mut fixture = Fixture::new();
+    let log_dir = fixture.path("state/thegn/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("thegn-daemon.log"),
+        b"2026-12-12T10:00:00  INFO  thegn::daemon  run=d-only  daemon up\n",
+    )
+    .unwrap();
+
+    let output = fixture.run(&["logs", "tail", "--run", "d-only"], None, false);
+    success(&output);
+    assert!(output.stdout.contains("daemon up"), "{}", output.stdout);
     fixture.close();
 }
 
@@ -670,7 +717,10 @@ fn doctor_json_schema() {
         assert!(report[key].is_object(), "{key} must be an object");
     }
     // One row per SSH host, SSH env and remote sandbox placement.
-    assert!(report["ssh_persistence"].is_array(), "ssh_persistence must be an array");
+    assert!(
+        report["ssh_persistence"].is_array(),
+        "ssh_persistence must be an array"
+    );
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
@@ -685,7 +735,10 @@ fn doctor_json_schema() {
         for key in ["color", "glyphs"] {
             assert!(caps[key].is_string(), "{key} must be a string");
         }
-        assert!(caps["undercurl"].is_boolean(), "undercurl must be a boolean");
+        assert!(
+            caps["undercurl"].is_boolean(),
+            "undercurl must be a boolean"
+        );
     }
     assert!(report["agents"].as_array().unwrap().iter().all(|row| {
         row["name"].is_string()
@@ -720,6 +773,32 @@ fn json_has_no_ansi_or_color() {
             "JSON command {args:?} emitted an ANSI escape"
         );
     }
+    fixture.close();
+}
+
+#[test]
+fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
+    let mut fixture = Fixture::new();
+    let root = fixture.path("cwd/search-root");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("matches.txt");
+    fs::write(&file, "foo\nfoo\n").unwrap();
+    let config = fixture.path("search.toml");
+    fs::write(&config, "[search]\nmax_results = 1\n").unwrap();
+
+    let root_arg = root.to_string_lossy().into_owned();
+    let output = fixture.run(
+        &[
+            "search", "foo", "--replace", "bar", "--apply", "--max", "1", "--path",
+            &root_arg,
+        ],
+        Some(&config),
+        false,
+    );
+    assert!(!output.status.success());
+    assert!(output.stderr.contains("capped at 1"), "{}", output.stderr);
+    assert!(output.stderr.contains("--max 0"), "{}", output.stderr);
+    assert_eq!(fs::read_to_string(file).unwrap(), "foo\nfoo\n");
     fixture.close();
 }
 

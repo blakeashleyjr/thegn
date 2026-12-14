@@ -331,7 +331,7 @@ fn migration_policy_subprocess_child() {
         return;
     };
     let state_home = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
-    let canonical = state_home.join("thegn/thegn.db");
+    let canonical = db_path();
 
     match case.as_str() {
         "canonical" => {
@@ -367,6 +367,52 @@ fn migration_policy_subprocess_child() {
             assert!(error.downcast_ref::<MigrationAccessError>().is_some());
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION - 1);
             assert_eq!(std::fs::read(&canonical).unwrap(), before);
+        }
+        "newer-override-lock-error" => {
+            install_migration_policy(
+                &crate::config::DatabaseConfig::default(),
+                MigrationActor::Controller,
+            )
+            .unwrap();
+            std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+            {
+                let conn = Connection::open(&canonical).unwrap();
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                    .unwrap();
+            }
+            // A directory where the schema lease file belongs makes opening
+            // the lease fail with an I/O error on every platform.
+            let mut lock = canonical.as_os_str().to_os_string();
+            lock.push(".schema.lock");
+            std::fs::create_dir_all(&lock).unwrap();
+
+            let error = match Db::open_at_allowing_older_build(&canonical) {
+                Ok(_) => panic!("an unopenable schema lease must fail the open"),
+                Err(error) => error,
+            };
+            assert!(
+                !matches!(
+                    error.downcast_ref::<MigrationAccessError>(),
+                    Some(MigrationAccessError::NewerSchema { .. })
+                ),
+                "the override must not misreport a lease failure as a newer schema: {error:#}"
+            );
+            let msg = format!("{error:#}");
+            assert!(msg.contains("schema lease"), "{msg}");
+            assert!(!msg.contains(ALLOW_OLD_BUILD_ENV), "{msg}");
+
+            // Without the override the refusal is still the typed NewerSchema.
+            let error = match Db::open_at(&canonical) {
+                Ok(_) => panic!("a newer schema must refuse without the override"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref::<MigrationAccessError>(),
+                    Some(MigrationAccessError::NewerSchema { .. })
+                ),
+                "{error:#}"
+            );
         }
         "bootstrap" => {
             let db = Db::open().expect("a fresh canonical DB may bootstrap without a controller");
@@ -475,6 +521,7 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "canonical",
         "lexical-alias",
         "tolerant-api",
+        "newer-override-lock-error",
         "bootstrap",
         "temporary",
         "concurrent-bootstrap",
@@ -499,6 +546,8 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
             ])
             .env(MIGRATION_POLICY_CHILD_CASE, case)
             .env("XDG_STATE_HOME", state_home.path())
+            .env("LOCALAPPDATA", state_home.path())
+            .env_remove(ALLOW_OLD_BUILD_ENV)
             .output()
             .unwrap();
         assert!(
@@ -1718,6 +1767,31 @@ fn accounts_crud_roundtrips() {
 }
 
 #[test]
+fn list_accounts_skips_an_undecodable_row_and_keeps_readable_ones() {
+    let db = db();
+    db.put_account("codex", "work", "/creds/work", true, 10)
+        .unwrap();
+    db.put_account("codex", "bad", "/creds/bad", true, 10)
+        .unwrap();
+    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, while the
+    // list logs and skips that row so the readable account stays usable.
+    db.conn()
+        .execute(
+            "UPDATE accounts SET dir=X'FF00' WHERE provider='codex' AND name='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(db.account_dir("codex", "bad").is_err());
+    let names: Vec<String> = db
+        .list_accounts("codex")
+        .unwrap()
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    assert_eq!(names, ["work"]);
+}
+
+#[test]
 fn commit_cache_roundtrips_json_and_timestamp() {
     let db = db();
     assert!(db.get_commit_cache("/wt").unwrap().is_none());
@@ -2027,6 +2101,8 @@ fn repos_recents_order_by_seq() {
     let recents = db.recent_repos(10).unwrap();
     assert_eq!(recents, vec!["/a".to_string(), "/b".to_string()]);
     assert!(db.recent_repos(1).unwrap().len() == 1);
+    // A negative limit is not SQLite's "unlimited" (THE-3308).
+    assert!(db.recent_repos(-1).unwrap().is_empty());
     assert!(db.is_known_repo("/a").unwrap());
     assert!(!db.is_known_repo("/nope").unwrap());
     assert!(db.known_repos().unwrap().contains(&"/b".to_string()));
@@ -3575,6 +3651,49 @@ fn notifications_query_pushes_limit_into_sql() {
 }
 
 #[test]
+fn notifications_query_reports_undecodable_rows() {
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt")
+        .unwrap();
+    // INTEGER affinity keeps a non-numeric text value as TEXT, so the `read`
+    // column of this row no longer decodes as i64.
+    db.conn()
+        .execute(
+            "UPDATE notifications SET read='corrupt' WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.get_all_notifications(100).is_err(),
+        "a row that fails to decode must surface as an error, not a short inbox"
+    );
+}
+
+#[test]
+fn unread_counts_report_undecodable_rows() {
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt")
+        .unwrap();
+    // A BLOB keeps its storage class under TEXT affinity, so this group's
+    // key no longer decodes as a String.
+    db.conn()
+        .execute(
+            "UPDATE notifications SET worktree_path=X'00FF' WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.get_unread_counts_by_worktree(&["status_changed"])
+            .is_err(),
+        "a group that fails to decode must surface as an error, not a short badge map"
+    );
+}
+
+#[test]
 fn notifications_have_supporting_indexes() {
     let db = db();
     let idx: Vec<String> = db
@@ -4123,6 +4242,28 @@ fn get_all_notifications_respects_limit() {
 }
 
 #[test]
+fn get_inbox_item_notifications_is_not_crowded_out_by_newer_kinds() {
+    let db = db();
+    db.put_notification("inbox_item", "work:old", "old inbox", "")
+        .unwrap();
+    for i in 0..20 {
+        db.put_notification("agent_done", &format!("ref:{i}"), "msg", "/wt")
+            .unwrap();
+    }
+    // A cap smaller than the newer non-inbox rows still finds the inbox item.
+    let rows = db.get_inbox_item_notifications(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_ref, "work:old");
+    assert!(
+        db.get_all_notifications(5)
+            .unwrap()
+            .iter()
+            .all(|n| n.source_ref != "work:old"),
+        "the unfiltered cap is what used to hide it"
+    );
+}
+
+#[test]
 fn update_notification_message_by_source_rearms_only_on_change() {
     let db = db();
     db.put_notification_once("ci_run_failed", "src", "a", "/wt")
@@ -4167,6 +4308,34 @@ fn delete_notification_removes_single_row() {
     let remaining = db.get_all_notifications(10).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].id, id);
+}
+
+/// THE-3305: `notify read`/`notify dismiss` must be able to tell "acted on"
+/// from "no such id", so the single-row writes report the affected-row count.
+#[test]
+fn single_notification_writes_report_whether_the_id_existed() {
+    let db = db();
+    let id = db
+        .put_notification("agent_done", "linear:A-1", "done", "/wt")
+        .unwrap();
+    assert_eq!(db.mark_notification_read(id).unwrap(), 1);
+    assert_eq!(db.mark_notification_read(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id).unwrap(), 1);
+    assert_eq!(db.delete_notification(id).unwrap(), 0);
+}
+
+/// THE-3305: `notify dismiss-all` clears the tray in one statement.
+#[test]
+fn delete_all_notifications_clears_every_row_and_counts_them() {
+    let db = db();
+    for n in 0..3 {
+        db.put_notification("agent_done", &format!("linear:A-{n}"), "done", "/wt")
+            .unwrap();
+    }
+    assert_eq!(db.delete_all_notifications().unwrap(), 3);
+    assert!(db.get_all_notifications(10).unwrap().is_empty());
+    assert_eq!(db.delete_all_notifications().unwrap(), 0);
 }
 
 #[test]
@@ -7046,4 +7215,20 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&io));
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
+}
+
+#[test]
+fn recent_repos_propagates_row_errors() {
+    // A non-text path (a BLOB) cannot decode as a String: the error surfaces
+    // instead of the row being silently dropped (THE-3308).
+    let db = db();
+    db.touch_repo("/a", "a").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO repos(path,name,first_seen,last_opened,open_count,seq) \
+             VALUES(X'FF','bad',0,0,1,99)",
+            [],
+        )
+        .unwrap();
+    assert!(db.recent_repos(10).is_err());
 }

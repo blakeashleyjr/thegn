@@ -396,7 +396,7 @@ fn status_for_selected_with_probe(
         local_workspace_folder: String::new(),
         container_workspace_folder: String::new(),
         local_env: &local_env,
-        container_env: &|_| None,
+        container_env: &|key| config.container_env.get(key).cloned(),
     };
     let outcome = thegn_core::devcontainer_overlay::apply_gated_with_policy(
         config,
@@ -426,7 +426,12 @@ fn status_for_selected_with_probe(
         && outcome.substitution.blocked_local_env.is_empty()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
-        && inventory.unknown.is_empty();
+        && inventory.unknown.is_empty()
+        // Status does not run `read-configuration`, so it cannot see privilege
+        // requests merged from image labels or feature metadata. Until that
+        // effective config is checked, retain the native OCI path.
+        && !has_unchecked_cli_metadata(config)
+        && !outcome.warnings.iter().any(|warning| warning.starts_with("refused:"));
     // Eligibility and every pending request settle before executable discovery.
     // This is the same classifier doctor uses with its already-supplied report.
     let refusal = if !source_present {
@@ -444,7 +449,7 @@ fn status_for_selected_with_probe(
     } else if !provider_eligible {
         Some((
             DevcontainerState::Degraded,
-            "config contains fields the CLI provider cannot safely apply",
+            "config contains fields or merged metadata the CLI provider cannot safely apply",
         ))
     } else {
         None
@@ -466,6 +471,15 @@ fn status_for_selected_with_probe(
         },
         reason: probe.reason,
     }
+}
+
+fn has_unchecked_cli_metadata(config: &thegn_core::devcontainer::DevContainer) -> bool {
+    !config.features.is_empty()
+        || match &config.source {
+            thegn_core::devcontainer::ImageSource::Image(image) => !image.is_empty(),
+            thegn_core::devcontainer::ImageSource::Build(_)
+            | thegn_core::devcontainer::ImageSource::Compose(_) => true,
+        }
 }
 
 /// Discover and classify the repo config for read-only surfaces. Selection
@@ -1991,11 +2005,25 @@ mod tests {
                 DevcontainerState::Degraded,
             ),
             (
+                r#"{"name":"named image","image":"repo"}"#,
+                2,
+                false,
+                false,
+                DevcontainerState::Degraded,
+            ),
+            (
+                r#"{"name":"named socket","image":"repo","mounts":[{"source":"/var/run/docker.sock","target":"/run/docker.sock","type":"bind"}]}"#,
+                2,
+                false,
+                false,
+                DevcontainerState::Degraded,
+            ),
+            (
                 r#"{"image":"repo"}"#,
                 2,
                 false,
                 false,
-                DevcontainerState::Ready,
+                DevcontainerState::Degraded,
             ),
         ] {
             std::fs::write(&path, body).unwrap();

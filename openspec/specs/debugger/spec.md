@@ -151,6 +151,14 @@ no extra wiring.
   the 32-bit range
 - **THEN** it refuses before resolving or installing BugStalker
 
+#### Scenario: Override arguments reach the debugger
+
+- **WHEN** `[managed_tools.bugstalker]` sets both `path` and `args` and the user
+  runs `thegn debug run` or `thegn debug attach`
+- **THEN** the session argv is the override `path`, then the override `args`,
+  then the program and its arguments (or the attach flags); the PATH and
+  managed tiers add no extra arguments
+
 #### Scenario: A session inherits its pane's placement
 
 - **WHEN** a debug session is started inside a pane bound to a remote-placed or

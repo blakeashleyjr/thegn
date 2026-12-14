@@ -46,6 +46,32 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
 - **THEN** the provider refuses the retry before sending the mutation request
 - **AND** a complete successful pipeline is not submitted as a retry
 
+### Requirement: GitLab job listing marks partial evidence incomplete
+
+GitLab run detail SHALL page the pipeline's jobs within page, row, byte and
+time budgets and SHALL mark the detail incomplete when any budget stops the
+listing after usable job-page evidence has been collected. A first-page byte
+or deadline cut, before any job-page evidence is available, SHALL remain an
+error. A time-budget cut MUST report the effective page budget, preserving
+fractional seconds. The row budget counts every provider row, including a
+repeated id, while repeated ids are omitted from displayed jobs and the
+malformed-row count. Because GitLab pages by offset, a job id already seen on
+an earlier page SHALL be skipped and the detail marked incomplete rather than
+failing; a duplicate id within one page is a malformed response.
+
+#### Scenario: The job list shifts while it is paged
+
+- **WHEN** a later job page repeats a job id from an earlier page
+- **THEN** the detail shows each job once and is marked incomplete
+- **AND** a retry that needs complete job evidence is refused
+
+#### Scenario: A shorter operation deadline cuts the job list
+
+- **WHEN** an operation deadline shorter than the detail deadline stops the
+  job pages after the first page
+- **THEN** the incomplete reason names the shorter budget with its available
+  fractional-second precision
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
@@ -139,6 +165,25 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
 
+### Requirement: Daemon CI run reads keep the shared run cache whole
+
+The daemon `ci.runs` route SHALL ask the provider for at least `[ci] max_runs`
+runs whenever its reply may replace the shared repo/branch run cache row, and
+SHALL apply a smaller requested `limit` to the reply only. A detached HEAD SHALL
+be treated as an unknown branch: the provider list is not filtered by a branch
+named `HEAD`.
+
+#### Scenario: A small limit does not shrink the cached run list
+
+- **WHEN** `ci.runs` is called with `limit=1` and the provider is consulted
+- **THEN** the reply carries one run and the shared cache row keeps up to
+  `[ci] max_runs` runs
+
+#### Scenario: A detached HEAD lists runs without a branch filter
+
+- **WHEN** `ci.runs` is called for a worktree whose HEAD is detached
+- **THEN** the provider is asked for the repository's runs with no branch filter
+
 ### Requirement: Failing job logs are a cached first-class resource
 
 When a CI run reaches a terminal failed state, thegn SHALL fetch and cache the
@@ -158,6 +203,12 @@ logs per worktree so the table stays bounded.
 - **THEN** the failing jobs' log tails are fetched via the `CiProvider` seam,
   written to the log cache, and subsequent drill/CLI/API reads of that run's
   logs are served from the cache with no provider call
+
+#### Scenario: A run with many failing jobs is ingested across refreshes
+
+- **WHEN** a failed run has more failing jobs than one refresh fetches logs for
+- **THEN** the run is not recorded as fully ingested, and a later refresh
+  fetches the remaining failing jobs' logs without refetching cached ones
 
 #### Scenario: Retention bounds the cache
 
@@ -284,33 +335,55 @@ thegn SHALL support handing a failed CI run to the shared agent-task engine as
 a `pr_ci_failure` task (prompt variables: branch, worktree, workflow, run id and
 URL, job name, and a redacted log excerpt centered on the first failure line),
 governed by `[ci.autofix] mode = "off" | "suggest" | "auto"` (default `off`).
-In `suggest` mode a failure MUST only raise an actionable notification plus a
-fix action requiring a human keypress. In `auto` mode dispatch MUST
-additionally require that the run's head SHA equals the worktree's current
-HEAD, that a per-head-SHA attempt budget is not exhausted, and that the branch
-is owned by neither the PR queue nor the merge queue. The prompt excerpt MUST
-come from the redacted cache, never a fresh fetch, and the shell MUST remain
-fully functional with no agent configured.
+CI autofix SHALL be a handoff to the PR queue, not a separate owner: a
+failure MUST dispatch only through exactly one live PR-queue row for the
+failing worktree (merged and closed rows for the same checkout are history;
+two or more live rows hold the handoff with a notification naming them). With
+no PR-queue row for the worktree a failure MUST only raise a `ci_run_failed`
+notification listing the run's failed jobs. In `suggest` mode a failure MUST
+only raise an actionable notification plus a fix action requiring a human
+keypress. Before any dispatch, automatic or human-authorized, the run's head
+SHA MUST equal the PR's current head and the worktree's HEAD, the PR MUST be
+open, the PR queue MUST be enabled with an agent configured, the row MUST not
+be settled, merging or already running an agent, and the row's
+`agent_max_attempts` budget MUST not be exhausted; every refusal raises or
+updates a single notification for the candidate and spends nothing, except
+that a duplicate claim exits silently and a cached-context mismatch leaves an
+existing candidate notification unchanged. Candidate identity includes the
+worktree, run, job, head SHA, provider attempt when known, and known provider
+context. Each admitted run spends exactly one attempt of the row's budget
+(shared with the PR queue's own agent runs) under the row's PR-agent lease, and
+a candidate with the same identity is never dispatched twice. The prompt
+excerpt MUST come from the redacted cache, never a fresh fetch, and the shell
+MUST remain fully functional with no agent configured.
 
-#### Scenario: Suggest mode waits for the human
+#### Scenario: Suggest mode waits for the human on an eligible handoff
 
 - **WHEN** `mode = "suggest"` and a run fails for a worktree's current branch
+- **AND** exactly one eligible PR-queue row and usable cached log evidence exist
 - **THEN** a notification and a fix action appear, and no agent runs until
   the user invokes the action
 
-#### Scenario: Auto mode refuses a stale or owned branch
+#### Scenario: A failure without a PR-queue row only notifies
 
-- **WHEN** `mode = "auto"` and a run fails whose head SHA is not the
-  worktree's HEAD, or whose branch is enqueued in the PR queue or merge queue
-- **THEN** no agent is dispatched (the PR/merge queue keeps sole ownership of
-  its entries)
+- **WHEN** `mode = "auto"` and a run fails for a worktree that has no PR-queue
+  row
+- **THEN** no agent is dispatched and a `ci_run_failed` notification lists the
+  run's failed jobs
 
-#### Scenario: The attempt budget bounds retries
+#### Scenario: Auto mode refuses a stale head
 
-- **WHEN** an auto dispatch for a head SHA has already consumed the configured
-  attempts
-- **THEN** further failures for that SHA only notify; a new head SHA refills
-  the budget
+- **WHEN** `mode = "auto"` and a run fails whose head SHA is not the PR's
+  current head or the worktree's HEAD
+- **THEN** no agent is dispatched, no attempt is spent, and the candidate's
+  notification says autofix is held
+
+#### Scenario: The PR-queue attempt budget bounds retries
+
+- **WHEN** the worktree's PR-queue row has already consumed its
+  `agent_max_attempts`
+- **THEN** further failures only notify that the PR-queue agent budget is
+  exhausted, and no agent is dispatched
 
 ### Requirement: Local workflow execution is a configured tool, not an embedded engine
 
@@ -352,3 +425,10 @@ unverified where the provider cannot attest them.
 - **WHEN** GitLab CI runs through SSH or a managed provider transport
 - **THEN** the report marks remote authentication as unverified and the
   configured token is never forwarded through a command string
+
+#### Scenario: Doctor reports both credential placements for automatic provider selection
+
+- **WHEN** `ci.provider = "auto"` and Doctor reports credential placement
+- **THEN** both GitHub and GitLab value-free placement rows appear in text and
+  JSON output
+- **AND** each row's rendered evidence reflects that row's current probe state

@@ -1345,7 +1345,8 @@ impl Db {
         let changed = match fence {
             None if expected == AgentDispatchStatus::Unknown => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
-                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1364,7 +1365,8 @@ impl Db {
                 ],
             )?,
             None => tx.execute(
-                "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
+                "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
                 rusqlite::params![status.as_str(), id, expected.as_str()],
             )?,
             Some(run) if done_fence.is_some() => {
@@ -1394,7 +1396,8 @@ impl Db {
             }
             Some(run) => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
-                 AND COALESCE(session_id,'')=?4 AND run_gen=?5",
+                 AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1440,7 +1443,8 @@ impl Db {
         }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
-            "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4",
+            "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
             rusqlite::params![
                 AgentDispatchStatus::WaitingHuman.as_str(),
                 note,
@@ -1473,7 +1477,8 @@ impl Db {
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4 \
-             AND COALESCE(session_id,'')=?5 AND run_gen=?6",
+             AND COALESCE(session_id,'')=?5 AND run_gen=?6 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
             rusqlite::params![
                 AgentDispatchStatus::WaitingHuman.as_str(),
                 note,
@@ -2436,7 +2441,8 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, issue_id, COALESCE(session_id,''), run_gen \
-             FROM agent_dispatches WHERE status=?1",
+             FROM agent_dispatches WHERE status=?1 \
+               AND COALESCE(task_kind,'') <> 'cloud_worker'",
         )?;
         let rows = stmt.query_map([AgentDispatchStatus::Running.as_str()], |r| {
             Ok(crate::issue::DispatchRunRef {
@@ -2463,7 +2469,8 @@ impl Db {
             "SELECT id, issue_id, COALESCE(session_id,''), run_gen, \
                     COALESCE(status_changed_at_ms, dispatched_at_ms) \
              FROM agent_dispatches \
-             WHERE status=?1 AND COALESCE(status_changed_at_ms, dispatched_at_ms) < ?2",
+             WHERE status=?1 AND COALESCE(task_kind,'') <> 'cloud_worker' \
+               AND COALESCE(status_changed_at_ms, dispatched_at_ms) < ?2",
         )?;
         let rows = stmt.query_map(
             rusqlite::params![AgentDispatchStatus::Spawning.as_str(), cutoff_ms],

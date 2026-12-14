@@ -87,6 +87,43 @@ process identifier MUST be treated as reuse and re-baselined.
 - **THEN** the surviving process's advance is still reported, with no false idle
   window
 
+### Requirement: Activity attribution ignores empty worktree paths
+
+The activity scanner SHALL NOT attribute any process to a managed worktree
+whose path is empty. Empty paths remain representable in snapshots, but SHALL
+NOT act as a prefix matching every process working directory.
+
+#### Scenario: An empty worktree path claims no process
+
+- **WHEN** the activity scan receives a managed worktree with an empty path
+- **THEN** it records no process CPU for that worktree and leaves other
+  worktrees' attribution unchanged
+
+### Requirement: Persisted activity dots recover from a missing or corrupt snapshot
+
+Activity snapshot publication SHALL sync each temporary snapshot file before
+atomic replacement and sync the containing directory after replacement. Before
+replacing a valid snapshot, the writer SHALL publish a separately synced backup
+containing the exact validated previous bytes. Readers SHALL try that backup
+when the live snapshot is missing or unreadable; when both files are absent,
+the reader SHALL treat the state as a first run and return the default snapshot.
+
+#### Scenario: A corrupt live snapshot recovers the last-good dot
+
+- **WHEN** the live activity snapshot becomes unreadable while its backup is
+  valid
+- **THEN** the persisted activity state is read from the backup
+
+#### Scenario: A missing live snapshot recovers the last-good dot
+
+- **WHEN** the live activity snapshot disappears while its backup remains
+- **THEN** the persisted activity state is read from the backup
+
+#### Scenario: Both activity snapshots are absent on first run
+
+- **WHEN** neither the live snapshot nor its backup exists
+- **THEN** activity starts with the default empty state
+
 ### Requirement: Solicited repaints are not agent output
 
 Output a pane produces in direct response to a user or transport action SHALL

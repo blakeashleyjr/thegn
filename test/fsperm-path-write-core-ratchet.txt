@@ -1,5 +1,5 @@
 # THE-523 path-based writer caller ledger; this allowlist is SHRINK-ONLY.
 # Enforced by crates/thegn-core/tests/fsperm_path_write_ratchet.rs.
 # Blind spot: crates outside thegn-core, thegn-host, and thegn-svc are not scanned.
-# worktree.rs: rename-intent journal carries no secret; durability claim only.
-worktree.rs
+
+# RATCHET-EMPTY

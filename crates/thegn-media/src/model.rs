@@ -218,6 +218,20 @@ pub fn display_text(value: &str) -> String {
     display_text_parts(&[value])
 }
 
+/// The trimmed field, or `""` when nothing in it survives display filtering.
+fn visible_field(value: &str) -> &str {
+    let value = value.trim();
+    if !value
+        .chars()
+        .filter_map(normalize_display_char)
+        .any(|ch| !ch.is_whitespace())
+    {
+        ""
+    } else {
+        value
+    }
+}
+
 fn normalize_display_char(ch: char) -> Option<char> {
     match ch {
         '\u{00ad}'
@@ -231,7 +245,9 @@ fn normalize_display_char(ch: char) -> Option<char> {
         | '\u{2066}'..='\u{2069}'
         | '\u{206a}'..='\u{206f}'
         | '\u{200b}'..='\u{200d}'
-        | '\u{feff}' => None,
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e007f}' => None,
         '\u{2028}' | '\u{2029}' => Some(' '),
         ch if ch.is_control() => Some(' '),
         ch => Some(ch),
@@ -403,7 +419,9 @@ impl MediaState {
     /// `"Artist — Title"`, falling back gracefully when fields are missing.
     /// Used by both the statusbar badge and the panel header.
     pub fn now_playing(&self) -> String {
-        match (self.artist.trim(), self.title.trim()) {
+        // Judge emptiness after display filtering so an invisible-only field
+        // (e.g. a lone U+200B) falls back instead of rendering a bare glyph.
+        match (visible_field(&self.artist), visible_field(&self.title)) {
             ("", "") => display_text(&self.player),
             ("", title) => display_text(title),
             (artist, "") => display_text(artist),
@@ -682,6 +700,41 @@ mod tests {
             "abcdefg"
         );
         assert_eq!(display_text("a\u{2028}b\u{2029}c"), "a b c");
+    }
+
+    #[test]
+    fn display_text_drops_tag_and_interlinear_annotation_characters() {
+        assert_eq!(
+            display_text("a\u{e0000}b\u{e0001}c\u{e0041}d\u{e007f}e\u{fff9}f\u{fffa}g\u{fffb}h"),
+            "abcdefgh"
+        );
+        // Neighbours of the dropped ranges stay visible.
+        assert_eq!(display_text("\u{fffc}\u{e0080}"), "\u{fffc}\u{e0080}");
+    }
+
+    #[test]
+    fn invisible_only_fields_fall_back_to_visible_text() {
+        let mut s = MediaState {
+            title: "\u{200b}".into(),
+            player: "mpd".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.now_playing(), "mpd");
+        s.artist = "Daft Punk".into();
+        assert_eq!(s.now_playing(), "Daft Punk");
+        s.artist = "\u{feff}\u{e0041}".into();
+        s.title = "Get Lucky".into();
+        assert_eq!(s.now_playing(), "Get Lucky");
+    }
+
+    #[test]
+    fn whitespace_surrounded_by_invisible_title_falls_back_to_player() {
+        let s = MediaState {
+            title: format!("\u{200b}{}\u{200b}", " ".repeat(MAX_LABEL_CHARS + 1)),
+            player: "mpd".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.now_playing(), "mpd");
     }
 
     #[test]

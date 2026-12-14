@@ -65,3 +65,9 @@ plugin/sandbox_tests.rs
 # TEST-ONLY cfg, not per-OS production code (cint-4 integration): unix-only process/path fixtures (THE-3432, THE-3435)
 git/patch.rs
 host/mod.rs
+# plugin/proc_tests.rs: two TEST-ONLY `#[cfg(unix)]` runner fault tests (THE-3341)
+# that run `sh`; no production cfg.
+plugin/proc_tests.rs
+# sessions.rs: one TEST-ONLY `#[cfg(unix)]` symlinked-transcript test (THE-3347);
+# no production cfg.
+sessions.rs

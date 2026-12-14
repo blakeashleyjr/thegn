@@ -984,7 +984,7 @@ fn proc(pid: u32, ppid: Option<u32>, name: &str, cpu: f32, rss: u64) -> thegn_me
         pid,
         ppid,
         name: name.into(),
-        cpu_pct: cpu,
+        cpu_pct: Some(cpu),
         rss_bytes: rss,
         run_secs: 0,
         start_time: 100,
@@ -2058,7 +2058,7 @@ fn passive_process_refresh_follows_identity_after_rank_changes() {
     ov.nav(20);
     ov.sync(&m, &h, screen);
     let identity = (ov.proc_rows[ov.sel].pid, ov.proc_rows[ov.sel].start_time);
-    m.procs.procs[20].cpu_pct = 1000.0;
+    m.procs.procs[20].cpu_pct = Some(1000.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(ov.sel, 0);
@@ -2084,7 +2084,7 @@ fn process_refresh_does_not_yank_a_manually_scrolled_viewport() {
     let mut ov = open_tab(MonitorTab::Procs, &m, &h, screen);
     ov.wheel(15);
     let scroll = ov.scroll();
-    m.procs.procs[0].cpu_pct = -1.0;
+    m.procs.procs[0].cpu_pct = Some(-1.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(ov.sel, 39);
@@ -2131,7 +2131,7 @@ fn reused_process_does_not_inherit_selection_or_signal_escalation() {
     let mut ov = open_tab(MonitorTab::Procs, &m, &h, screen);
     ov.last_termed = Some((1000, 100));
     m.procs.procs[0].start_time = 200;
-    m.procs.procs[0].cpu_pct = -1.0;
+    m.procs.procs[0].cpu_pct = Some(-1.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(
@@ -2182,7 +2182,7 @@ fn paused_process_refresh_does_not_change_the_displayed_snapshot() {
     ov.paused = true;
     let before = ov.proc_rows.clone();
     m.procs.procs.reverse();
-    m.procs.procs[0].cpu_pct = 1000.0;
+    m.procs.procs[0].cpu_pct = Some(1000.0);
     m.process_revision += 1;
     m.fail_processes("sampler stopped while frozen");
     assert!(!ov.refresh(&m, &ctx_at(&h, screen)));
@@ -2196,7 +2196,7 @@ fn process_confirmation_keeps_its_identity_while_ranks_change() {
     let mut m = model_with_n_procs(3);
     let mut ov = open_tab(MonitorTab::Procs, &m, &h, screen);
     ov.begin_signal();
-    m.procs.procs[0].cpu_pct = -1.0;
+    m.procs.procs[0].cpu_pct = Some(-1.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(ov.sel, 2);

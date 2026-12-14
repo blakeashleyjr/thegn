@@ -1456,6 +1456,13 @@
       ]
     },
     {
+      "issue": "THE-2877",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
+    },
+    {
       "issue": "THE-2942",
       "project": "Client API & Remote Access",
       "changes": [
@@ -1648,6 +1655,27 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
+      ]
+    },
+    {
+      "issue": "THE-3128",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "provide-android-sdk-dev-shell"
+      ]
+    },
+    {
+      "issue": "THE-3144",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-session-list-live-state"
+      ]
+    },
+    {
+      "issue": "THE-3192",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-session-input-idempotency"
       ]
     },
     {
@@ -2057,24 +2085,45 @@
       ]
     },
     {
-      "issue": "THE-3128",
-      "project": "Cross-Platform Support & Verification",
+      "issue": "THE-3314",
+      "project": "Workspace Product & Observability",
       "changes": [
-        "provide-android-sdk-dev-shell"
+        "linux-metrics-recovery"
       ]
     },
     {
-      "issue": "THE-3144",
-      "project": "Agent & Workflow Platform",
+      "issue": "THE-3316",
+      "project": "Workspace Product & Observability",
       "changes": [
-        "add-session-list-live-state"
+        "the-3316-metrics-hunt-followups"
       ]
     },
     {
-      "issue": "THE-3192",
+      "issue": "THE-3320",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-proxy-hunt-followups"
+      ]
+    },
+    {
+      "issue": "THE-3344",
       "project": "Client API & Remote Access",
       "changes": [
-        "add-session-input-idempotency"
+        "harden-sprites-transport-and-sync"
+      ]
+    },
+    {
+      "issue": "THE-3346",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "fix-revtunnel-connection-admission"
+      ]
+    },
+    {
+      "issue": "THE-3348",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "the-3348-snapshot-store"
       ]
     },
     {

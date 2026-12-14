@@ -186,7 +186,8 @@ impl StatsSnapshot {
     }
 
     /// Total CPU of all registered children (per-core sum, so it can exceed 100).
-    pub fn children_cpu_pct(&self) -> f32 {
+    /// `None` while any group's CPU delta is still priming.
+    pub fn children_cpu_pct(&self) -> Option<f32> {
         self.children.iter().map(|g| g.cpu_pct).sum()
     }
 
@@ -215,8 +216,9 @@ pub struct ChildGroup {
     pub count: usize,
     pub rss_bytes: u64,
     /// Per-core sum across the group, unclamped (same convention as
-    /// [`StatsSnapshot::self_cpu_pct`]).
-    pub cpu_pct: f32,
+    /// [`StatsSnapshot::self_cpu_pct`]). `None` until the CPU delta is primed
+    /// (the first sample after the tracked set changes or metrics re-enable).
+    pub cpu_pct: Option<f32>,
 }
 
 /// A mounted disk's snapshot. `read_bps`/`write_bps` are bytes/sec over the

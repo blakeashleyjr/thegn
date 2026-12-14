@@ -9,6 +9,18 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Staged stash support follows the detected Git version
+
+thegn SHALL determine whether `git stash push --staged` is supported from the
+Git major and minor version, ignoring vendor suffixes in version output.
+
+#### Scenario: Vendor-suffixed version enables staged stash
+
+- **WHEN** Git reports a supported version with a vendor suffix, such as
+  `git version 2.50 (Vendor 1.2.3)`
+- **THEN** the detected version is `(2, 50, 0)` and staged stash support is
+  enabled
+
 ### Requirement: Byte-exact persistent bridge stdout
 
 The persistent bridge SHALL preserve captured stdout bytes in its response
@@ -28,6 +40,47 @@ payloads before parsing; they MUST NOT parse lossy replacement text.
 - **WHEN** a Git metadata read receives an old or malformed bridge response
 - **THEN** the read fails as unavailable and does not parse the display-text
   field as metadata
+
+### Requirement: Bounded persistent bridge work and subscriptions
+
+The persistent bridge SHALL bound agent-side work to what a client still
+waits for and SHALL release per-connection resources a client gives up.
+`exec.batch` SHALL run under one total deadline (the client's stated wait,
+capped, defaulting to the client's read timeout); past it the agent MUST NOT
+start further commands, MUST kill a running one, and SHALL answer with a
+deadline error. Dropping an `fs.watch` subscription SHALL free its agent
+watcher slot via `fs.unwatch` when the subscription is dropped, without waiting
+for another `fs.watch` call. A streaming process sends its `Exit` event when
+terminal capacity is available; if the receiver backlog is full, the channel
+disconnects after queued output as an explicit terminal overflow.
+
+#### Scenario: Client gives up on a slow batch
+
+- **WHEN** an `exec.batch` runs past its total deadline
+- **THEN** no further command in the batch starts, the running command is
+  killed, and the response is a deadline error
+
+#### Scenario: Re-watching after dropping watches
+
+- **WHEN** a client repeatedly watches and drops more subscriptions than the
+  per-connection watcher cap
+- **THEN** every new watch succeeds and the agent holds only live watchers
+
+#### Scenario: Dropping a watch on an open connection
+
+- **WHEN** a client drops an `fs.watch` subscription and keeps the bridge open
+- **THEN** the agent receives `fs.unwatch` without requiring a later watch call
+
+#### Scenario: Terminal event meets a full process backlog
+
+- **WHEN** a process exits while its receiver backlog is full and unread
+- **THEN** the receiver disconnects after queued output as terminal overflow,
+  without leaving a thread waiting for that receiver
+
+#### Scenario: Process exits with available terminal capacity
+
+- **WHEN** a streaming process exits while its subscriber can accept a terminal event
+- **THEN** the subscriber receives queued output followed by `Exit`
 
 ### Requirement: GitBackend trait with native-first reads
 

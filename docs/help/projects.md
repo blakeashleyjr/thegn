@@ -70,6 +70,7 @@ thegn wt new payments-retry --program shop
 ```
 
 - **`--repos api,web`** restricts creation to a named subset of members.
+  An empty list (`--repos ""`) is refused: name at least one member.
 - Each member runs the ordinary per-repo create pipeline independently. The
   command prints a **per-member outcome** (`created` / `exists` / `failed`),
   and its exit code is non-zero if any member failed.

@@ -146,6 +146,11 @@ a subscribed iCalendar URL, a CalDAV collection, and an external program.
 
 Sources are read-only: thegn MUST NOT modify a provider's data.
 
+For iCalendar events, `updated_at_ms` MUST use a successfully parsed
+`LAST-MODIFIED` value, including the Unix epoch value of zero, and MUST fall
+back to a successfully parsed `DTSTAMP` only when `LAST-MODIFIED` is absent or
+invalid. If neither timestamp parses, it MUST be zero.
+
 Each account MUST be independent — one account failing MUST NOT discard,
 overwrite, or delay another account's events — and every event MUST carry the
 identity of the account it came from, so events with the same provider-side
@@ -165,6 +170,13 @@ a misconfigured value cannot poll a provider in a tight loop.
 - **WHEN** one configured account fails to fetch and another succeeds
 - **THEN** the working account's events are stored and shown, and the failing
   account keeps its previously cached events
+
+#### Scenario: A command account has no program name
+
+- **WHEN** a command account has a missing, empty, or whitespace-only first
+  `command` entry
+- **THEN** configuration validation reports the account's `command` field as
+  required for provider `command`
 
 #### Scenario: A refresh interval of zero
 
@@ -250,6 +262,13 @@ distinct occurrences distinct; one landing in a repeated local time MUST resolve
 to the earlier instant. An excluded occurrence MUST still count against a rule's
 occurrence limit.
 
+Week numbers MUST count weeks starting on the rule's week start, with week 1
+being the first week that has at least four days in the year. A set-position
+selection MUST apply to each interval of the rule's frequency. When BYSETPOS is
+present on a secondly, minutely or hourly rule that uses BYMINUTE/BYSECOND
+expansion, the expander MUST return a typed refusal until it can select from
+the resulting candidate set.
+
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.
 
@@ -265,6 +284,17 @@ no more than one with an end.
 - **WHEN** a monthly recurrence falls on a day-of-month that a given month does
   not have
 - **THEN** no occurrence is produced for that month
+
+#### Scenario: A week-number rule with a Sunday week start
+
+- **WHEN** a yearly rule selects week 1 with weeks starting on Sunday
+- **THEN** week 1 is the Sunday-start week containing January 4th, not the
+  ISO week 1
+
+#### Scenario: A set position on an hourly rule
+
+- **WHEN** an hourly rule limited to some hours selects set position 2
+- **THEN** no occurrence is produced, because each hour holds one candidate
 
 #### Scenario: A rule with no end date
 

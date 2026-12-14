@@ -305,3 +305,80 @@ fn sorted_directory_listing_with_duplicates_is_deduplicated() {
     assert_eq!(table.entries()[0].id.pid, 1);
     assert_eq!(table.entries()[1].id.pid, 2);
 }
+
+#[test]
+fn missing_cgroup_file_keeps_process_with_no_cgroup() {
+    // A kernel without CONFIG_CGROUPS has no /proc/<pid>/cgroup: the read is NotFound
+    // while stat and cmdline succeed, so the process must still be listed.
+    let mut fs = FakeProcFs::new();
+    fs.insert(1, process(1, 10, 3));
+    fs.insert(2, process(2, 10, 3));
+    fs.fail_next_small_read(1, "cgroup", std::io::ErrorKind::NotFound);
+    let mut table = ProcTable::with_kept_max(fs, 8);
+
+    table.pass(Duration::from_secs(1), &[]).unwrap();
+
+    assert_eq!(table.entries().len(), 2);
+    assert_eq!(table.entries()[0].id.pid, 1);
+    assert!(table.entries()[0].cgroup.is_none());
+    assert_eq!(table.entries()[0].cmdline, b"p1\0--test\0");
+    assert!(table.entries()[1].cgroup.is_some());
+}
+
+#[test]
+fn missing_cgroup_file_on_identity_change_does_not_ghost_the_row() {
+    let mut table = table_with(1, 8);
+    table.pass(Duration::from_secs(1), &[1]).unwrap();
+    table.fs_mut().insert(1, process(1, 99, 0));
+    table
+        .fs_mut()
+        .fail_next_small_read(1, "cgroup", std::io::ErrorKind::NotFound);
+
+    table.pass(Duration::from_secs(2), &[1]).unwrap();
+
+    assert_eq!(table.entries().len(), 1);
+    let entry = &table.entries()[0];
+    assert_eq!(entry.id.start_ticks, 99);
+    assert!(!entry.ghost);
+    assert!(entry.cgroup.is_none());
+    assert_eq!(entry.last_seen, Duration::from_secs(2));
+}
+
+#[test]
+fn transient_kept_fd_read_error_clears_previous_cpu_delta() {
+    let mut table = table_with(1, 8);
+    table.pass(Duration::from_secs(1), &[1]).unwrap();
+    table.fs_mut().insert(1, process(1, 10, 8));
+    table.pass(Duration::from_secs(2), &[1]).unwrap();
+    assert!(table.entries()[0].cpu_delta.is_some());
+    assert!(table.entries()[0].has_kept_fd());
+
+    table
+        .fs_mut()
+        .fail_next_read(1, std::io::ErrorKind::Interrupted);
+    table.pass(Duration::from_secs(3), &[1]).unwrap();
+
+    assert_eq!(table.entries().len(), 1);
+    assert!(table.entries()[0].cpu_delta.is_none());
+    // The last successful sample time is kept so the next delta covers the whole gap.
+    assert_eq!(table.entries()[0].last_seen, Duration::from_secs(2));
+}
+
+#[test]
+fn transient_fresh_open_error_clears_previous_cpu_delta() {
+    // kept_max = 0: every pass reopens the stat file.
+    let mut table = table_with(1, 0);
+    table.pass(Duration::from_secs(1), &[1]).unwrap();
+    table.fs_mut().insert(1, process(1, 10, 8));
+    table.pass(Duration::from_secs(2), &[1]).unwrap();
+    assert!(table.entries()[0].cpu_delta.is_some());
+    assert!(!table.entries()[0].has_kept_fd());
+
+    table
+        .fs_mut()
+        .fail_next_open(1, std::io::ErrorKind::WouldBlock);
+    table.pass(Duration::from_secs(3), &[1]).unwrap();
+
+    assert_eq!(table.entries().len(), 1);
+    assert!(table.entries()[0].cpu_delta.is_none());
+}

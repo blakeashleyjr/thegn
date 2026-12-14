@@ -12,6 +12,13 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
+/// A termination request that reached the leader. A group signal failure
+/// (Unix) stays separate because the leader must still be waited for and reaped.
+#[derive(Debug, Default)]
+pub(crate) struct Terminated {
+    pub group_error: Option<std::io::Error>,
+}
+
 pub(crate) fn is_windows() -> bool {
     cfg!(windows)
 }
@@ -21,6 +28,21 @@ pub(crate) fn is_windows() -> bool {
 /// rules after regular-file validation.
 pub(crate) fn is_executable_file(metadata: &std::fs::Metadata) -> bool {
     platform_is_executable_file(metadata)
+}
+
+/// Whether a file copied into a Sprites snapshot should carry the executable
+/// bit on the Linux sprite. Unix keeps the file's own mode bits. Windows has
+/// none, and its spawn lookup treats every regular file as runnable, so it
+/// marks only files whose content says they run: a shebang or an ELF header.
+pub(crate) fn snapshot_file_is_executable(metadata: &std::fs::Metadata, contents: &[u8]) -> bool {
+    platform_snapshot_file_is_executable(metadata, contents)
+}
+
+/// Content heuristic for a file that runs on a Unix host: a `#!` script or an
+/// ELF binary. Used where the source filesystem has no mode bits.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn content_looks_executable(contents: &[u8]) -> bool {
+    contents.starts_with(b"#!") || contents.starts_with(b"\x7fELF")
 }
 
 /// Refuse executables that can be replaced by an unrelated local user.

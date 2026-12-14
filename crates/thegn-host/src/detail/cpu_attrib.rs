@@ -108,7 +108,7 @@ fn tree(model: &FrameModel, sort: SortKey) -> cpu_attrib::AttribTree {
         .map(|p| TopProc {
             pid: p.pid,
             name: p.name.clone(),
-            cpu_pct: p.cpu_pct,
+            cpu_pct: p.cpu_pct.unwrap_or(0.0),
             rss: p.rss_bytes,
             owner: match p.owner {
                 thegn_metrics::ProcOwner::Pane(id) => Owner::Pane(id),
@@ -542,7 +542,7 @@ mod tests {
                     start_time: 0,
                     start_ticks: None,
                     name: "node".into(),
-                    cpu_pct: 30.0,
+                    cpu_pct: Some(30.0),
                     rss_bytes: 1 << 20,
                     run_secs: 0,
                     owner: thegn_metrics::ProcOwner::Pane(1),

@@ -64,6 +64,14 @@ axis; a sum above `u64::MAX` is ineligible. These arithmetic guarantees
 describe the in-memory check. The SQLite reservation statement is a separate
 numeric boundary and is not covered by this in-memory guarantee.
 
+#### Scenario: Saturated SQLite ceiling permits a representable request
+
+- **WHEN** a host spec or computed ceiling exceeds SQLite's signed integer
+  range and is persisted as a saturated ceiling of `i64::MAX`
+- **THEN** the reservation guard treats that ceiling as `i64::MAX` and admits
+  a normal request whose floor fits, while refusing memory floors that exceed
+  the representable range
+
 ### Requirement: Hosts with unknown specs never pack
 
 thegn SHALL treat a host without an authoritative resource spec as
@@ -91,6 +99,51 @@ automatically eligible again when its cooldown expires. Budget/count ceilings
 - **WHEN** the first template lane's create call fails
 - **THEN** the lane is cooled down, the next request provisions from the
   second lane, and after the cooldown expires the first lane is tried again
+
+#### Scenario: Failed registration leaves no host definition behind
+
+- **WHEN** a lane's create succeeds but recording the new host's capacity
+  fails
+- **THEN** the lane is cooled down, the host definition persisted for it is
+  removed again, and when the orphan reaper later destroys the unregistered
+  instance it also removes any host definition of that name, so no engine
+  host pointing at a destroyed instance stays in the host catalog
+
+### Requirement: Queued worktree hints follow observed capacity changes
+
+thegn SHALL hint a queued worktree to retry only after this process observes
+an actual capacity change since that worktree was queued, such as releasing a
+live tenancy, clearing an existing lane failure marker, or scaling down a
+managed host. Missing or already released tenancies and absent markers SHALL
+not produce a retry hint. A queued worktree SHALL be removed from the retry
+queue after successful placement or deletion.
+
+#### Scenario: Unchanged capacity does not prompt a retry
+
+- **WHEN** a worktree is queued and a release finds no live tenancy or a lane
+  clear finds no marker
+- **THEN** no retry hint is emitted for that worktree
+
+#### Scenario: An observed capacity change prompts queued worktrees once
+
+- **WHEN** a live tenancy is released or an existing lane marker is cleared
+  after worktrees were queued
+- **THEN** those queued worktrees receive a retry hint once, while worktrees
+  that already placed successfully or were deleted receive none
+
+### Requirement: Unreadable scale-down state is reported
+
+When the database cannot be opened or host capacity cannot be read during a
+scale-down tick, thegn SHALL emit a rate-limited warning containing the error
+and report that idle engine hosts remain running and billing.
+
+#### Scenario: Scale-down state cannot be read
+
+- **WHEN** opening the database or reading host capacity fails during a
+  scale-down tick
+- **THEN** a warning includes the failure and says idle engine hosts keep
+  running and billing, with repeated warnings suppressed during the quiet
+  interval
 
 ### Requirement: Only Managed hosts are ever destroyed
 
@@ -340,6 +393,20 @@ onto already-paid hosts keeps serving.
 - **WHEN** thegn is closed for a week while a managed host lives
 - **THEN** the next accrual tick adds exactly the gap's cost, once
 
+#### Scenario: Budget CLI refuses a scope nothing charges
+
+- **WHEN** `thegn placement budget --scope zone:typo --set-limit 10` (or
+  `--kill`/`--unkill`) names a scope that is not `global`, a configured zone,
+  or a configured provider
+- **THEN** the command fails without writing a cap, unless `--force` is given
+
+#### Scenario: Relative placement target resolves to its Git worktree root
+
+- **WHEN** `placement plan` or `placement explain` receives an explicit relative
+  `--worktree` from a subdirectory inside a local Git worktree
+- **THEN** it uses the owning worktree root for environment pins and decision
+  traces, while an explicit remote path remains unchanged
+
 ### Requirement: Presets set preferences, never constraints
 
 thegn SHALL expand a named placement preset into only the preference keys
@@ -353,6 +420,25 @@ still flows through the zone floor and mode clamp.
   `pack_strategy = "spread"`
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
+
+### Requirement: Unknown mode floors are refused or fail closed
+
+thegn SHALL reject an unknown placement-mode constraint floor
+(`[placement] strictest_allowed_mode`, `[zone.<name>] placement_floor`) at
+configuration admission, before normal deserialization. Tolerant internal loads
+that bypass admission SHALL warn and map the unknown value to `dedicated`, the
+strictest class. They MUST NOT map it to `auto`, which means "no floor".
+
+#### Scenario: Production admission refuses a typo in the floor
+
+- **WHEN** admitted config sets `strictest_allowed_mode = "dedicate"`
+- **THEN** config admission refuses the value before placement can run
+
+#### Scenario: A tolerant load fails closed on an unknown floor
+
+- **WHEN** a tolerant deserialization sets `strictest_allowed_mode = "dedicate"`
+- **THEN** it warns and maps the floor to `dedicated`, so a packed request is
+  clamped to the strictest class
 
 ### Requirement: An ssh host with systemd lingering off is flagged once
 

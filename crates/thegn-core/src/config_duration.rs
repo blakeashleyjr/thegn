@@ -77,7 +77,7 @@ pub(crate) fn retain_valid_env_durations(
                 && u128::from(value) > u128::from($max)
             {
                 errors.push(format!(
-                    "environment.{}: duration exceeds supported range (got {value}); override ignored",
+                    "environment.{}: duration exceeds supported range; override ignored",
                     $name
                 ));
                 $field = None;
@@ -90,7 +90,7 @@ pub(crate) fn retain_valid_env_durations(
                 && (!value.is_finite() || value < 0.0 || value > $max as f64)
             {
                 errors.push(format!(
-                    "environment.{}: duration exceeds supported range (got {value}); override ignored",
+                    "environment.{}: duration exceeds supported range; override ignored",
                     $name
                 ));
                 $field = None;
@@ -194,18 +194,26 @@ pub fn introduced(before: &[String], after: Vec<String>) -> Result<(), String> {
     }
 }
 
-pub(crate) fn check_number(
+fn check_number(
     obj: &SchemaObject,
     value: &serde_json::Value,
     path: &str,
     errors: &mut Vec<String>,
 ) {
-    let Some(maximum) = obj.number.as_ref().and_then(|number| number.maximum) else {
-        return;
-    };
+    if let Some(message) = number_error(obj, value) {
+        errors.push(format!("{path}: {message}"));
+    }
+}
+
+/// The duration-bound violation for `value` under `obj`, without a path
+/// prefix, or `None` when the value is in range (or not a bounded number).
+pub(crate) fn number_error(obj: &SchemaObject, value: &serde_json::Value) -> Option<String> {
+    let maximum = obj.number.as_ref().and_then(|number| number.maximum)?;
     if let Some(number) = value.as_f64() {
         if !number.is_finite() || number < 0.0 || number > maximum {
-            errors.push(format!("{path}: duration must be in 0..={maximum} in the field's documented units (got {value})"));
+            return Some(format!(
+                "duration must be in 0..={maximum} in the field's documented units (got {value})"
+            ));
         }
     } else if value.is_null()
         && obj.instance_type.as_ref().is_some_and(|types| match types {
@@ -218,8 +226,9 @@ pub(crate) fn check_number(
     {
         // serde_json represents a parsed floating NaN/Infinity as null. A
         // genuine optional duration includes Null in its schema and is valid.
-        errors.push(format!("{path}: duration must be finite"));
+        return Some("duration must be finite".to_string());
     }
+    None
 }
 
 // These are the two serde field aliases on numeric durations. Keep raw strict

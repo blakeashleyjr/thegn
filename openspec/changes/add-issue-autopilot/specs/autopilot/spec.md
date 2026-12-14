@@ -117,7 +117,10 @@ request itself, and MUST NOT widen any PR-queue safety default.
 
 When the PR queue observes that a pull request autopilot opened has merged,
 thegn SHALL set the linked issue's tracker status to done, when configured
-(default on, autopilot-started runs only). Tracker writes from autopilot MUST
+(default on, autopilot-started runs only), only while its run is in
+`PrOpened` or `Shepherding`. Stopped, needs-human, done, and other ineligible
+run states SHALL be left open and SHALL NOT trigger a tracker status write.
+Tracker writes from autopilot MUST
 be limited to the in-progress and done status transitions and the optional
 pickup comment — never closing, re-scoping, or otherwise editing items — and
 a run needing a human MUST write no status.

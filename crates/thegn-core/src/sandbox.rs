@@ -1708,7 +1708,13 @@ pub fn build_vpn_spec(cfg: &VpnConfig, name: &str, profile: SandboxProfile) -> O
         provider: cfg.provider,
         mode: cfg.mode,
         on_error: cfg.on_error,
-        dns_mode: cfg.dns,
+        // Reserved `filter-front` survives the lenient load (so validation can
+        // name it) but behaves as `tunnel` at runtime, fingerprint included.
+        dns_mode: if crate::seam::Kind::is_reserved(cfg.dns) {
+            VpnDnsMode::Tunnel
+        } else {
+            cfg.dns
+        },
         ready_timeout: Duration::from_secs(cfg.ready_timeout_secs),
         ephemeral: cfg.ephemeral,
         sidecar_image: {
@@ -1843,6 +1849,9 @@ pub(crate) struct GitProbe {
     pub(crate) target: Option<String>,
     /// The repository's default branch, when known (never `HEAD`).
     pub(crate) default: Option<String>,
+    /// `core.ignorecase`, or `true` when the probe failed so ref policy is
+    /// conservative; case-insensitive comparisons then protect shared refs.
+    pub(crate) ignore_case: bool,
     /// `objects/info/alternates` lists at least one non-comment path (read
     /// before the read-only pin creates the file empty).
     pub(crate) alternates_nonempty: bool,
@@ -1957,6 +1966,7 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         .filter(|t| !t.is_empty() && t != "auto")
         .or_else(|| default.clone());
     let identity = cached_git_identity(repo_root, &|args| loc.git_out(args));
+    let ignore_case = git_ignore_case(loc.git_text(&["config", "--bool", "core.ignorecase"]));
     let (alternates, objects_symlinks, commondir_outside) =
         probe_object_store(common, admin.as_deref());
     GitProbe {
@@ -1965,11 +1975,30 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         branch,
         target,
         default,
+        ignore_case,
         alternates_nonempty: !alternates.is_empty(),
         alternates,
         objects_symlinks,
         commondir_outside,
         identity,
+    }
+}
+
+/// Treat a failed `core.ignorecase` probe conservatively: a case-insensitive
+/// comparison can only reduce a writable ref carve-out. Exit status 1 is git's
+/// successful indication that the setting is unset.
+fn git_ignore_case(result: Result<String, crate::git_run::GitTextError>) -> bool {
+    match result {
+        Ok(value) => match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => true,
+        },
+        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+            code: Some(1),
+            ..
+        })) => false,
+        Err(_) => true,
     }
 }
 
@@ -2167,7 +2196,7 @@ fn git_policy_mounts(
     let plan = match (&structural, &probe.admin, &probe.branch) {
         // `read-only` confines nothing per lane, so any worktree qualifies.
         _ if git.mode == SandboxGitMode::ReadOnly => {
-            plan_git_mounts(git, common, common, worktree, "", None, None)
+            plan_git_mounts(git, common, common, worktree, "", None, None, false)
         }
         (None, Some(admin), Some(branch)) => plan_git_mounts(
             git,
@@ -2177,6 +2206,7 @@ fn git_policy_mounts(
             branch,
             probe.target.as_deref(),
             probe.default.as_deref(),
+            probe.ignore_case,
         ),
         (Some(reason), ..) => Err(reason.clone()),
         _ => Err("the lane branch could not be read".to_string()),
@@ -2194,8 +2224,9 @@ fn git_policy_mounts(
         Err(reason) => {
             let mut ro_git = git.clone();
             ro_git.mode = SandboxGitMode::ReadOnly;
-            let mut plan = plan_git_mounts(&ro_git, common, common, worktree, "", None, None)
-                .unwrap_or_default();
+            let mut plan =
+                plan_git_mounts(&ro_git, common, common, worktree, "", None, None, false)
+                    .unwrap_or_default();
             // Read-only git for the SHARED .git only: the worktree stays
             // writable unless the configured mode is itself `read-only`.
             plan.worktree_ro = git.mode == SandboxGitMode::ReadOnly;
@@ -7122,6 +7153,10 @@ pub struct PruneReport {
     pub kept_volumes: Vec<String>,
     /// Reclaimable bytes across images + volumes, where the engine reported size.
     pub bytes: u64,
+    /// Resources an executing prune tried and FAILED to remove, as
+    /// `"<kind> <name>"` (e.g. `"image localhost/thegn/base:abc"`). Never in the
+    /// removed lists above: a report only claims removals whose `rm` exited zero.
+    pub failed: Vec<String>,
 }
 
 impl PruneReport {
@@ -7137,26 +7172,58 @@ impl PruneReport {
 /// named. When `execute` is false this only lists candidates (the dry-run /
 /// pre-confirm plan); when true it removes each and returns what it removed.
 pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
+    let backends: Vec<Backend> = [Backend::Podman, Backend::PodmanRootful, Backend::Docker]
+        .into_iter()
+        .filter(|b| available(&Placement::Local, *b) == RuntimeProbe::Present)
+        .collect();
+    prune_with(
+        kinds,
+        execute,
+        &backends,
+        |backend, argv| {
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_local_output(&backend_prefix(backend), &a)
+        },
+        |backend, sub| {
+            let mut a = backend_prefix(backend);
+            a.extend(sub);
+            status_with_timeout(&a, PROBE_TIMEOUT) == Some(true)
+        },
+    )
+}
+
+/// The runtime-agnostic body of [`prune_local`]: `list` runs a listing argv on
+/// a backend (stdout, or `None`), `rm` runs a removal sub-argv and reports
+/// whether it exited zero. A resource lands in the removed lists (and its size
+/// in `bytes`) only when `execute` is false (the plan) or its `rm` succeeded;
+/// a failed `rm` is recorded in `failed` instead.
+fn prune_with(
+    kinds: PruneKinds,
+    execute: bool,
+    backends: &[Backend],
+    list: impl Fn(Backend, &[String]) -> Option<String>,
+    rm: impl Fn(Backend, Vec<String>) -> bool,
+) -> PruneReport {
     use crate::sandbox_manage as m;
     let mut rep = PruneReport::default();
-    let run = |prefix: &[String], argv: &[String]| -> Option<String> {
-        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-        run_local_output(prefix, &a)
-    };
-    let rm = |prefix: &[String], sub: Vec<String>| {
-        let mut a = prefix.to_vec();
-        a.extend(sub);
-        let _ = status_with_timeout(&a, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-    };
-    for backend in [Backend::Podman, Backend::PodmanRootful, Backend::Docker] {
-        if available(&Placement::Local, backend) != RuntimeProbe::Present {
-            continue;
-        }
-        let prefix = backend_prefix(backend);
+    // `true` when the resource counts as removed (or, in a plan, removable);
+    // a failed or unbuildable removal is recorded in `failed`.
+    let attempt =
+        |rep: &mut PruneReport, backend: Backend, sub: Option<Vec<String>>, label: String| {
+            if !execute {
+                return true;
+            }
+            let ok = sub.is_some_and(|sub| rm(backend, sub));
+            if !ok {
+                rep.failed.push(label);
+            }
+            ok
+        };
+    for &backend in backends {
         // Containers first, so their images/volumes are free to remove next.
         if kinds.containers
             && let Some(argv) = m::mgmt_list_argv(backend)
-            && let Some(out) = run(&prefix, &argv)
+            && let Some(out) = list(backend, &argv)
         {
             let rows = if backend == Backend::Docker {
                 parse_docker_ps(&out)
@@ -7168,42 +7235,39 @@ pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
                 .filter(|c| c.ours && !m::container_running(&c.status))
             {
                 if let Some(owned) = m::OwnedContainer::claim(&c.name) {
-                    if execute
-                        && let Some(sub) =
-                            m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned)
-                    {
-                        rm(&prefix, sub);
+                    let sub = m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned);
+                    if attempt(&mut rep, backend, sub, format!("container {}", c.name)) {
+                        rep.containers.push(c.name.clone());
                     }
-                    rep.containers.push(c.name.clone());
                 }
             }
         }
         if kinds.images
             && let Some(argv) = m::mgmt_image_list_argv(backend)
-            && let Some(out) = run(&prefix, &argv)
+            && let Some(out) = list(backend, &argv)
         {
             for img in m::parse_owned_images(&out) {
-                if execute && let Some(sub) = m::mgmt_image_rm_argv(backend, &img) {
-                    rm(&prefix, sub);
+                let sub = m::mgmt_image_rm_argv(backend, &img);
+                if attempt(&mut rep, backend, sub, format!("image {}", img.reference)) {
+                    rep.bytes += img.size_bytes.unwrap_or(0);
+                    rep.images.push(img.reference);
                 }
-                rep.bytes += img.size_bytes.unwrap_or(0);
-                rep.images.push(img.reference);
             }
         }
         if kinds.volumes
             && let Some(argv) = m::mgmt_volume_list_argv(backend)
-            && let Some(out) = run(&prefix, &argv)
+            && let Some(out) = list(backend, &argv)
         {
             for vol in m::parse_owned_volumes(&out) {
                 if vol.is_persistent() {
                     rep.kept_volumes.push(vol.name().to_string());
                     continue;
                 }
-                if execute && let Some(sub) = m::mgmt_volume_rm_argv(backend, &vol) {
-                    rm(&prefix, sub);
+                let sub = m::mgmt_volume_rm_argv(backend, &vol);
+                if attempt(&mut rep, backend, sub, format!("volume {}", vol.name())) {
+                    rep.bytes += vol.size_bytes.unwrap_or(0);
+                    rep.volumes.push(vol.name().to_string());
                 }
-                rep.bytes += vol.size_bytes.unwrap_or(0);
-                rep.volumes.push(vol.name().to_string());
             }
         }
     }

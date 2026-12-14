@@ -553,17 +553,18 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
         // `failover = "ask"`: surface the real cause and offer an explicit host
         // escape hatch beside the retry — the pane is NOT silently degraded.
         let body = format!(
-            "{} — [r] retry the bring-up, or [h] run this worktree on the host for \
-             now (you'll see it's degraded in the sidebar). Set `failover = \"auto\"` \
-             under [env.{}] / [sandbox] to skip this prompt.",
+            "{} — [r] retry the bring-up, or [h] explicitly run this worktree on the \
+             host for now (you'll see it's degraded in the sidebar). Set \
+             `failover = \"halt\"` under [env.{}] / [sandbox] to skip this choice \
+             and always refuse a host fallback.",
             halt.reason, halt.env_name
         );
         return menu::sandbox_ask_menu(title, body);
     }
     let body = format!(
-        "{} — failover is off, so thegn won't drop to the host. Fix the env \
-         (e.g. set its token) then retry, or set `failover = \"ask\"`/`\"auto\"` under \
-         [env.{}] / [sandbox] to allow a host fallback.",
+        "{} — thegn won't drop to the host. Fix the env (for example, set its \
+         token) and retry, or set `failover = \"ask\"` under [env.{}] / [sandbox] \
+         to offer an explicit run-on-host choice.",
         halt.reason, halt.env_name
     );
     menu::sandbox_halt_menu(title, body)

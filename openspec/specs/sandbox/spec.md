@@ -346,6 +346,34 @@ where the runner cannot terminate the whole process tree.
 - **THEN** the command is refused before spawn and reports that bounded process-tree
   termination is unavailable
 
+### Requirement: Sync projection refuses unsafe re-pulls
+
+A `sync` projection SHALL stage its initial pull before replacing the empty
+local working copy. It SHALL refuse to pull into a working copy that already
+exists, including a claimed working copy, because it has no durable baseline to
+distinguish unchanged cached files from local edits and cannot exclude writes
+from an already-open pane during a transfer. The refusal SHALL list the local
+paths found and SHALL leave the local and remote trees untouched.
+
+#### Scenario: A cached file was deleted remotely
+
+- **WHEN** a file remains in the local cache after it was deleted remotely and
+  the projection is mounted again
+- **THEN** the mount reports the cached path and neither pushes the cache nor
+  pulls into the working copy
+
+#### Scenario: A local edit might be skipped by rsync
+
+- **WHEN** a local edit is present in an existing working copy, including one
+  that `rsync --update` could skip because the remote mtime is newer
+- **THEN** the mount reports the edited path without pushing or pulling
+
+#### Scenario: A pane writes while a re-pull would run
+
+- **WHEN** a pane can still write to an existing working copy
+- **THEN** the mount refuses before starting a transfer, so the write cannot be
+  overwritten by a re-pull
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.
@@ -502,6 +530,18 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 
 - **WHEN** the worktree closes
 - **THEN** the `-tgvpn` sidecar is removed and the ephemeral node de-registers
+
+### Requirement: Background close reports unreadable environment selections
+
+When a background close cannot read a worktree's environment selection, it
+SHALL send the warning through the shared close warning path before performing
+path-only sandbox cleanup.
+
+#### Scenario: An unreadable selection warns before path-only cleanup
+
+- **WHEN** a background close cannot read the worktree's environment selection
+- **THEN** the warning is delivered through the shared close warning path
+- **AND** cleanup proceeds by worktree path only
 
 ### Requirement: SealedTunnel profile has no direct host egress
 
@@ -903,6 +943,22 @@ headlessly.
 - **THEN** the env is written to global config, the token is stored via the
   secret writer, and no secret is printed
 
+#### Scenario: `env create` refuses an empty token reference
+
+- **WHEN** `thegn env create <name> --provider fly --token-env ""` (or
+  `--token-file` with an empty or whitespace-only value) runs
+- **THEN** it fails naming the flag and writes no `api_key_env = "env:"` /
+  `"file:"` reference
+
+#### Scenario: A failed config write does not orphan a stored token
+
+- **WHEN** `thegn env create <name> --token <value>` stores a token but the
+  config write then fails, including while rewriting an env whose prior token
+  reference points to `env:` or another backend
+- **THEN** only the secret account owned by that create attempt is forgotten;
+  existing or concurrently committed credentials remain intact, and an
+  unreadable or invalid config fails before any token is stored
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -932,6 +988,13 @@ back over the refresh channel and pulse the waker (no idle polling).
   a token, and submits with bind-to-current-worktree
 - **THEN** the env is written, the token stored, and the current worktree is
   bound to that env
+
+#### Scenario: The wizard writes the env off the event loop
+
+- **WHEN** the user submits the Add-environment wizard
+- **THEN** the status line reads "creating environment …" at once, the config
+  write and secret store run on a blocking worker, and the worker posts the
+  created/failed status back over the refresh channel and pulses the waker
 
 #### Scenario: The Environments panel row actions manage a live env
 
@@ -1093,6 +1156,13 @@ location so a later `env up` can seed it again.
 - **THEN** `thegn env down` reports the pull result and whether the remote
   directory was removed, and clears the recorded remote location
 
+#### Scenario: A refused `--stop` leaves the sshfs projection mounted
+
+- **WHEN** `thegn env down --stop` runs on an SSH or local env (with or without
+  `data = "sshfs"`)
+- **THEN** it refuses before unmounting anything, so the projection stays
+  mounted
+
 ### Requirement: Host state is inspectable and failures are actionable
 
 thegn SHALL surface each host's state (state-machine position, runtime info,
@@ -1188,6 +1258,13 @@ setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
+When setup is enabled, a configured setup script that exists on the host MUST
+be read as host-backed setup content; unreadable or non-UTF-8 host scripts
+MUST be reported as a failed best-effort setup step. A missing host path, or
+a path that cannot exist on the host because an intermediate component is a
+file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
+setup-script resolution entirely. A resolution failure MUST NOT skip other
+host provisioning steps or record the success marker.
 
 #### Scenario: Agent logins ride into a host sandbox
 
@@ -1202,6 +1279,13 @@ blocking the pane).
 - **THEN** thegn removes only its marked MCP entries because the in-environment
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
+
+#### Scenario: Host parity without Nix skips Nix-dependent personal-layer steps
+
+- **WHEN** a host-backed sandbox uses the host-parity shell strategy with
+  `allow_nix = false`
+- **THEN** its plan omits closure transfer, profile installation, substitution,
+  and home-manager activation steps that require Nix
 
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
@@ -1239,6 +1323,13 @@ workspace mounts); it is not controlled by the repository's `.thegn.*` file.
 The repository's top-level `env` selector MAY name a globally configured
 environment only when its resulting sandbox does not weaken the clamped base;
 otherwise the selector is denied and the configured default is used.
+For resource limits, a `cpu`, `memory`, `cpu_total` or `memory_total` of `0`
+disables the cap, so a selected environment carrying `0` under a nonzero
+trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
+and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
+absolute trusted ceiling and is denied with a reason saying so. For
+`memory_high`, `%` is relative to the pane's `memory` limit, but repo clamp
+comparison still requires an absolute size.
 Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
@@ -1278,14 +1369,25 @@ event as `hooks.<event>` categories): such a request MUST NOT be applied
 unless a matching approval has been recorded. An unapproved additive request
 is surfaced as pending, not applied, and the worktree still opens — an
 unapproved hook in particular MUST NOT run and MUST NOT block the lifecycle
-operation it is attached to. Approval is matched by the request's canonical
-form, so a later edit that changes the requested set re-prompts.
+operation it is attached to. Each unapproved sandbox request (mounts, volumes,
+`image`, `ports`, `gpu`) also records a denial in the clamp trace, so
+`thegn config explain --repo <path>` shows it. Ports, image and GPU use the
+`Gated` classification; volumes use `AccumulateGated`. Approval is matched by
+the request's canonical form, so a later edit that changes the requested set
+re-prompts.
 
 #### Scenario: An unapproved mount is not applied
 
 - **WHEN** a repo overlay requests `mounts = ["/etc:/host-etc:ro"]` with no
   recorded approval
 - **THEN** the mount is not bound and the request is surfaced as pending
+
+#### Scenario: An unapproved volume appears in the clamp trace
+
+- **WHEN** a repo overlay requests `volumes = { "/host/cache" = "/cache" }`
+  with no recorded approval
+- **THEN** the volume is not bound, the request is pending, and the clamp
+  trace records a denial for `sandbox.volumes`
 
 #### Scenario: An approved request applies on the next launch
 
@@ -1545,6 +1647,22 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
   result (`structuredContent` or the text content block), and surfaces an
   `isError` result or a JSON-RPC error as a failure
 
+#### Scenario: Notifications on the SSE stream are not taken as the response
+
+- **WHEN** a `text/event-stream` answer to a `tools/call` carries
+  notifications or server requests alongside the response, in any order
+- **THEN** thegn uses the event whose JSON-RPC `id` equals the request id and
+  carries a `result` or `error`, and ignores the rest
+
+#### Scenario: An expired MCP session is refreshed
+
+- **WHEN** a stateful MCP endpoint answers HTTP 404 to a `tools/call` that
+  carried an `Mcp-Session-Id`
+- **THEN** thegn clears the session, re-runs the `initialize` handshake, and
+  retries the call once if the tool is idempotent (never a `*_create*` verb);
+  a transport failure during `initialize` leaves the handshake to be retried
+  on the next call rather than spending it
+
 #### Scenario: Destroy is idempotent
 
 - **WHEN** a machine0 sandbox is destroyed but the VM no longer exists
@@ -1599,8 +1717,15 @@ WSS-native exec provider.
 
 - **WHEN** `thegn env snapshot` runs against a machine0 sandbox and `env
 restore <image>` is later invoked
-- **THEN** an `image_create` captures the VM, and restore destroys the VM and
-  recreates it from the saved image under the same sandbox name
+- **THEN** checkpoint creation first ensures the VM is STOPPED before
+  `image_create`, and restore destroys the VM and recreates it from the saved
+  image under the same sandbox name
+
+#### Scenario: Checkpoint refuses when a VM cannot be stopped without its id
+
+- **WHEN** checkpoint creation needs to stop a machine0 VM but `vm_get_by_name`
+  has no VM id, including when its id disappears while the VM settles
+- **THEN** thegn refuses the checkpoint and does not call `image_create`
 
 #### Scenario: An idle machine0 sandbox suspends instead of being destroyed
 
@@ -1777,7 +1902,23 @@ sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
-because the optional cache is absent.
+because the optional cache is absent. The fail-soft wrapper a sandbox executes
+SHALL be private to that launch identity and bound read-only; its host source
+SHALL not be inside any writable sandbox mount. Only its own fallback log
+directory SHALL be writable. If effective file access or a conflicting mount
+prevents that protection, auto mode SHALL use direct rustc. Private cache
+sources SHALL stay distinct for distinct worktree identities, sandbox names and
+destinations, even when their display or sanitized names match.
+
+#### Scenario: One sandbox cannot replace another's compiler wrapper
+
+- **WHEN** two sandboxes launch with compiler cache auto and one renames a file over its wrapper path
+- **THEN** the attempt fails on the read-only bind, and the other sandbox runs only the host-written wrapper from its own private directory
+
+#### Scenario: Unrestricted access cannot protect the wrapper source
+
+- **WHEN** compiler cache auto is requested with unrestricted file access or a writable mount covering the wrapper source
+- **THEN** the launch uses direct rustc without applying the compiler wrapper
 
 #### Scenario: The dev shell injects a disabled wrapper
 
@@ -2051,6 +2192,11 @@ Environment selection precedence SHALL be worktree > workspace > repo `.thegn.to
 
 - **WHEN** `thegn env set <remote> --workspace` has registered worktrees without their own env selection
 - **THEN** it prints how many existing worktrees will inherit the selection and asks for confirmation before saving it
+
+#### Scenario: Clearing a worktree selection that resolves to the same env is not a switch
+
+- **WHEN** a worktree and its workspace both select the same env and `thegn env clear` clears the worktree selection
+- **THEN** `env set` compares the env resolved before and after the write, finds it unchanged, and neither pulls the bound sandbox nor warns that the previous sandbox is still running
 
 ### Requirement: Host patterns have one grammar
 

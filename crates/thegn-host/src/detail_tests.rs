@@ -9,6 +9,22 @@ fn screen() -> Rect {
     }
 }
 
+#[test]
+fn network_badge_says_mcps_may_still_need_network() {
+    let overlay = open_detail_for(
+        &BarItemId::Badge(BarBadge::Network),
+        item_at(0),
+        &FrameModel::default(),
+        &StatusCtx::new_for_test(&TelemetryHistory::default()),
+    )
+    .expect("network badge has a detail view");
+    let DetailContent::KeyVal(detail) = overlay.content else {
+        panic!("network detail should be key/value content");
+    };
+    assert!(detail.pairs[0].1.contains("MCPs may still need network"));
+    assert!(!detail.pairs[0].1.contains("MCPs paused"));
+}
+
 fn item_at(y: usize) -> Rect {
     Rect {
         x: 80,

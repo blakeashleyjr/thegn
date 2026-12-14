@@ -320,6 +320,45 @@ fn try_load_layered_handles_overrides_and_invalid_overrides() {
 }
 
 #[test]
+fn layered_loaders_warn_for_set_override_without_equals() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(&file, "").unwrap();
+    let opaque = "credential-without-assignment-123";
+    let overrides = vec!["sandbox.enabled".to_string(), opaque.to_string()];
+    let (result, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::try_load_layered(&MapEnv::default(), &overrides, Some(file.clone()))
+    });
+    result.unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("--set sandbox.enabled: expected key=value")),
+        "missing '=' must be reported: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains(opaque)),
+        "opaque malformed arguments must not appear in diagnostics: {warnings:?}"
+    );
+
+    // The parse-error fallback path applies overrides itself; it must report too.
+    std::fs::write(&file, "[unterminated\n").unwrap();
+    let (_, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::load_layered(&MapEnv::default(), &overrides, Some(file.clone()))
+    });
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("--set sandbox.enabled: expected key=value")),
+        "fallback path must report missing '=': {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains(opaque)),
+        "fallback diagnostics must omit opaque malformed arguments: {warnings:?}"
+    );
+}
+
+#[test]
 fn override_str_parses_types_correctly_and_handles_bad_paths() {
     let mut cfg = Config::default();
     // Number
@@ -1713,6 +1752,33 @@ fn strip_config_defaults_and_clamps() {
         visible: false,
     };
     assert_eq!(hi.clamped_ratio(), 0.9);
+}
+
+#[test]
+fn strip_clamped_ratio_rejects_non_finite_values() {
+    let default = StripConfig::default().ratio;
+    for ratio in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let strip = StripConfig {
+            ratio,
+            visible: true,
+        };
+        assert_eq!(strip.clamped_ratio(), default, "ratio {ratio}");
+    }
+    let parsed: StripConfig = toml::from_str("ratio = nan").unwrap();
+    assert_eq!(parsed.clamped_ratio(), default);
+}
+
+#[test]
+fn pins_for_workspace_none_excludes_star_named_workspace_pins() {
+    let body = "[[pins]]\nname='g'\ncommand='c'\nscope='global'\n\
+                [[pins]]\nname='star'\ncommand='c'\nscope='workspace'\nworkspace='*'\n";
+    let cfg: Config = toml::from_str(body).unwrap();
+    let home: Vec<_> = cfg
+        .pins_for_workspace(None)
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    assert_eq!(home, vec!["g"]);
 }
 
 #[test]
@@ -3731,7 +3797,10 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+    assert_eq!(
+        graduated.clamp_to_channel(Channel::Stable),
+        [Feature::Observe]
+    );
     assert!(!graduated.observe.enabled);
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
@@ -4980,11 +5049,42 @@ fn post_process_resets_unsafe_calendar_row_formats_to_inheritance() {
     assert!(cfg.calendar.clocks[3].format.is_empty());
 }
 
+#[test]
+fn post_process_pure_resets_calendar_row_formats_without_warning() {
+    let mut cfg = Config {
+        calendar: CalendarConfig {
+            clocks: vec![
+                WorldClock {
+                    zone: "UTC".into(),
+                    format: "%H:%M:%S".into(),
+                    ..Default::default()
+                },
+                WorldClock {
+                    zone: "UTC".into(),
+                    format: "%Q".into(),
+                    ..Default::default()
+                },
+            ],
+            ..CalendarConfig::default()
+        },
+        ..Config::default()
+    };
+    let paths = PathExpansionContext::from_home(PathBuf::from("/home/build-host-1"));
+    let ((), warnings, _) =
+        crate::config_diagnostics::capture_quiet(|| cfg.post_process_pure(&paths));
+    assert!(
+        !warnings.iter().any(|w| w.contains("calendar.clocks")),
+        "pure normalization must not emit diagnostics: {warnings:?}"
+    );
+    assert!(cfg.calendar.clocks[0].format.is_empty());
+    assert!(cfg.calendar.clocks[1].format.is_empty());
+}
+
 #[path = "config_tests_coverage.rs"]
 mod coverage;
 
 #[test]
-fn config_enum_reserved_marker_emits_kind_and_lenient_default() {
+fn config_enum_reserved_marker_emits_kind_and_lenient_keeps_reserved() {
     use crate::config_ci::CiProviderKind;
     use crate::seam::Kind;
     assert_eq!(CiProviderKind::ALL.len(), 8);
@@ -5007,9 +5107,13 @@ fn config_enum_reserved_marker_emits_kind_and_lenient_default() {
     // Strict parse rejects by name…
     let e = CiProviderKind::from_str_validated("jenkins").unwrap_err();
     assert!(e.contains("\"jenkins\" is reserved"), "{e}");
-    // …but the lenient loader warns and takes the default so a launch is
-    // never blocked by a forward-compatible config.
+    // …but the lenient loader warns and keeps the reserved kind, so a launch
+    // is never blocked and runtime `is_reserved()` guards can diagnose or
+    // skip it (THE-3351: it used to silently become the default kind).
     let cfg: Config = toml::from_str("[ci]\nprovider = \"jenkins\"\n").unwrap();
+    assert_eq!(cfg.ci.provider, CiProviderKind::Jenkins);
+    // Only an unknown spelling falls back to the default.
+    let cfg: Config = toml::from_str("[ci]\nprovider = \"no-such-ci\"\n").unwrap();
     assert_eq!(cfg.ci.provider, CiProviderKind::Auto);
     // Serialization of an implemented kind is unchanged.
     assert_eq!(CiProviderKind::Gitlab.as_str(), "gitlab");

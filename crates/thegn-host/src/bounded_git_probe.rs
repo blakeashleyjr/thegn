@@ -31,6 +31,8 @@ impl CaptureLane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeErrorKind {
     Timeout,
+    /// The child's output exceeded the capture's byte bound.
+    OutputLimit,
     Other,
 }
 
@@ -235,9 +237,10 @@ fn map_capture(
             )));
         }
         End::OutputLimit(_) => {
-            return Err(probe_error(format!(
-                "{prefix} probe output exceeded the safety bound"
-            )));
+            return Err(ProbeError {
+                message: format!("{prefix} probe output exceeded the safety bound"),
+                kind: ProbeErrorKind::OutputLimit,
+            });
         }
         End::Cancelled => return Err(probe_error(format!("{prefix} wait failed: cancelled"))),
         End::Supervise(error) => return Err(probe_error(format!("{prefix} wait failed: {error}"))),

@@ -1404,7 +1404,10 @@ fn sha256_file_local(path: &std::path::Path) -> Result<Digest, String> {
     if !out.ok {
         return Err(out.msg(&label));
     }
-    Digest::from_hex(out.stdout.split_whitespace().next().unwrap_or(""))
+    let checksum = out.stdout.split_whitespace().next().unwrap_or("");
+    // GNU sha256sum prefixes the digest with a backslash when it escapes a
+    // filename containing a backslash or newline.
+    Digest::from_hex(checksum.strip_prefix('\\').unwrap_or(checksum))
 }
 
 /// sha256 of a string via the local `sha256sum` (also the cloud adapter's

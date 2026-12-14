@@ -53,6 +53,24 @@ fn close_selection(
     }
 }
 
+/// The env selection for a background close, or `None` after reporting an
+/// unreadable selection through `warn` (the caller then tears down by path).
+fn selection_for_close(
+    path: &str,
+    read: Result<Option<String>, String>,
+    warn: impl FnOnce(&str),
+) -> Option<Option<String>> {
+    match close_selection(path, read.map_err(anyhow::Error::msg)) {
+        Ok(selected) => Some(selected),
+        Err(warning) => {
+            tracing::warn!(target: "thegn::lifecycle", worktree = path, %warning,
+                "environment selection unreadable during close; tearing down by path only");
+            warn(&warning);
+            None
+        }
+    }
+}
+
 /// The location a background close tears down; an unreadable location produces a warning because path-only cleanup
 /// can leave a remote sandbox running.
 fn close_location(path: &str, resolved: Result<GitLoc, String>) -> Result<GitLoc, String> {
@@ -180,17 +198,9 @@ pub(crate) fn background_close_with(
         .unwrap_or_else(|| {
             thegn_core::repo::main_worktree(worktree).unwrap_or_else(|| worktree.to_path_buf())
         });
-    let selected = match close_selection(path, snap.env.map_err(anyhow::Error::msg)) {
-        Ok(selected) => selected,
-        Err(warning) => {
-            tracing::warn!(target: "thegn::lifecycle", worktree = path, %warning,
-                "environment selection unreadable during close; tearing down by path only");
-            if let Some(notify) = crate::notify::global() {
-                notify.emit_toast(&warning, thegn_core::notification::Priority::Notice);
-            }
-            thegn_core::sandbox::teardown_by_path(path);
-            return;
-        }
+    let Some(selected) = selection_for_close(path, snap.env, warn_visible) else {
+        thegn_core::sandbox::teardown_by_path(path);
+        return;
     };
     let env = cfg.resolve_env(
         &repo_root,
@@ -208,7 +218,7 @@ pub(crate) fn background_close_with(
 mod tests {
     use super::{
         CloseSnapshot, Route, capture, close_location, close_selection, placed_teardown_warning,
-        route, snapshot_location, sync_failure_warning, warn_visible_with,
+        route, selection_for_close, snapshot_location, sync_failure_warning, warn_visible_with,
     };
     use thegn_core::db::Db;
     use thegn_core::placement::{Placement, ProviderPlacement, SshPlacement, TransportKind};
@@ -247,6 +257,23 @@ mod tests {
         };
         assert!(warning.contains("SSH sandbox container running"));
         assert!(warning.contains("unavailable"));
+    }
+
+    #[test]
+    fn selection_for_close_warns_visibly_on_an_unreadable_selection() {
+        let mut warned: Option<String> = None;
+        let selected = selection_for_close("/wt", Err("unavailable".into()), |text| {
+            warned = Some(text.to_string())
+        });
+        assert_eq!(selected, None);
+        let warned = warned.expect("unreadable selection must reach warn_visible");
+        assert!(warned.contains("SSH sandbox container running"));
+        assert!(warned.contains("unavailable"));
+
+        let mut warned = false;
+        let selected = selection_for_close("/wt", Ok(Some("box".into())), |_| warned = true);
+        assert_eq!(selected, Some(Some("box".into())));
+        assert!(!warned);
     }
 
     #[test]

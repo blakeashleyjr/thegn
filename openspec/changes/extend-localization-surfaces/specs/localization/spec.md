@@ -127,3 +127,17 @@ The active locale SHALL resolve exactly once at startup; editing `[ui] language`
 
 - **WHEN** `[ui] language` changes while thegn is running
 - **THEN** chrome language is unchanged until the next start
+
+### Requirement: Automatic locale follows POSIX message precedence
+
+With `[ui] language = "auto"` the startup locale SHALL be taken from the first non-empty of `LC_ALL`, `LC_MESSAGES` and `LANG`, in that order, falling back to `en-US`. POSIX spellings (`ja_JP.UTF-8`, `ja_JP@calendar`) MUST be normalized to BCP-47 before parsing. An explicit `[ui] language` value, the e2e freeze and the pseudolocale hook take precedence over the environment.
+
+#### Scenario: LC_MESSAGES overrides LANG
+
+- **WHEN** `[ui] language` is `auto`, `LC_ALL` is unset, `LC_MESSAGES=ja_JP.UTF-8` and `LANG=en_US.UTF-8`
+- **THEN** the active locale is `ja-JP`
+
+#### Scenario: LC_ALL overrides LC_MESSAGES
+
+- **WHEN** `[ui] language` is `auto`, `LC_ALL=de_DE.UTF-8` and `LC_MESSAGES=ja_JP.UTF-8`
+- **THEN** the active locale is `de-DE`

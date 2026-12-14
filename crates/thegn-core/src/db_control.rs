@@ -350,6 +350,18 @@ impl ControlStore for Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn pairing_by_id(&self, pairing_id: &str) -> Result<Option<PairingRow>> {
+        let row = self
+            .conn()
+            .query_row(
+                &format!("SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1"),
+                params![pairing_id],
+                pairing_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     fn pairing_for_auth(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>> {
         let row = self
             .conn()
@@ -446,6 +458,24 @@ mod tests {
             approved_at: Some(1_000),
             revoked_at: None,
         }
+    }
+
+    #[test]
+    fn pairing_by_id_returns_one_row_of_any_kind_or_state() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("code-1", "code", "h1", Some(5_000)))
+            .unwrap();
+        db.put_pairing(&pairing("tok-1", "token", "h2", None))
+            .unwrap();
+        db.revoke_pairing("tok-1", 2_000).unwrap();
+        let code = db.pairing_by_id("code-1").unwrap().expect("code row");
+        assert_eq!(
+            (code.kind.as_str(), code.token_hash.as_str()),
+            ("code", "h1")
+        );
+        let revoked = db.pairing_by_id("tok-1").unwrap().expect("revoked row");
+        assert_eq!(revoked.revoked_at, Some(2_000));
+        assert!(db.pairing_by_id("missing").unwrap().is_none());
     }
 
     #[test]

@@ -40,6 +40,21 @@ fn compiled_command_keeps_configured_timeout_and_validates_its_range() {
     assert!(!errors[0].contains("echo safe"));
 }
 
+#[test]
+fn terminal_mode_ignores_timeout_range() {
+    // Terminal-mode commands are not timed, so an out-of-range timeout must
+    // not refuse an otherwise valid command; captured modes still reject it.
+    for timeout in [0, MAX_TIMEOUT_SECS + 1] {
+        let mut cmd = config("echo safe");
+        cmd.output = GitCmdOutput::Terminal;
+        cmd.timeout_secs = timeout;
+        assert!(validate_commands(std::slice::from_ref(&cmd)).is_empty());
+        assert!(compile(&cmd, &TemplateCtx::default()).is_ok());
+        cmd.output = GitCmdOutput::None;
+        assert_eq!(validate_commands(&[cmd]).len(), 1);
+    }
+}
+
 fn context(value: &str) -> TemplateCtx {
     TemplateCtx {
         selected_commit: Some(CommitVars {

@@ -42,6 +42,8 @@ thegn SHALL represent each externally-acquired tool as a declarative
 version, an update policy, and PATH fallback command names. The spec MUST be
 substrate-agnostic domain data in `thegn-core` (no HTTP client, no tokio, no
 side effects), so its resolution logic is unit-testable and coverage-gated.
+Configured override paths SHALL be trimmed before being returned as the
+resolved executable path; a whitespace-only path is treated as unset.
 
 The source MUST be one of: a GitHub release (repository plus a per-platform,
 per-architecture asset selector) or an npm package. The update policy MUST be
@@ -74,6 +76,12 @@ the download; the actual fetch is a separate side-effecting step.
 - **WHEN** the user has configured a binary path for a tool
 - **THEN** resolution selects the override tier and uses the configured path and
   arguments, without PATH lookup or download
+
+#### Scenario: Override whitespace is removed
+
+- **WHEN** an override path has surrounding whitespace
+- **THEN** resolution returns the trimmed path; a whitespace-only override is
+  treated as unset
 
 #### Scenario: PATH fallback before download
 

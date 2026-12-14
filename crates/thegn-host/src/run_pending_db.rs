@@ -3,7 +3,6 @@
 //! Critical jobs whose database cannot be opened remain retained for retry, so their pending UI status
 //! stays until the database returns; this is intentional because those writes have not been lost.
 
-use std::path::Path;
 use thegn_core::store::{AccountStore, WorkspaceStore};
 
 /// Sends a terminal failure if a pending-result job disappears before its
@@ -57,8 +56,10 @@ pub(crate) enum PendingDbResult {
     },
     Template {
         tab: String,
+        worktree: String,
         fallback_commands: Vec<String>,
         spec: Option<crate::layout_spec::LayoutSpec>,
+        remember_agent: Option<String>,
     },
     Dropped {
         seq: u64,
@@ -215,6 +216,17 @@ pub(crate) fn template_spec(
         (!fallback_commands.is_empty())
             .then(|| crate::layout_spec::LayoutSpec::even_split(fallback_commands))
     })
+}
+
+pub(crate) fn template_agent_claim(
+    template_agent: Option<&str>,
+    saved_layout: Option<&crate::layout_spec::LayoutSpec>,
+    preset_agent: Option<String>,
+) -> Option<String> {
+    let explicit_agent = template_agent.is_some_and(|agent| !agent.trim().is_empty());
+    (!explicit_agent && saved_layout.is_none())
+        .then_some(preset_agent)
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,10 +515,14 @@ pub(crate) fn queue_preset_layout(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_template(
     tab: String,
+    worktree: String,
     layout_name: Option<String>,
     fallback_commands: Vec<String>,
+    template_agent: Option<String>,
+    preset_agent: Option<String>,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
@@ -516,16 +532,25 @@ pub(crate) fn queue_template(
         let fallback_tx = tx.clone();
         let fallback_wake = waker.clone();
         let job_tab = tab.clone();
+        let job_worktree = worktree.clone();
         let job_commands = fallback_commands.clone();
+        let fallback_worktree = worktree.clone();
+        let fallback_template_agent = template_agent.clone();
+        let fallback_agent = preset_agent.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         crate::db_task::persist(move |db| {
+            let spec = spec_from_db(db, &name);
+            let remember_agent =
+                template_agent_claim(template_agent.as_deref(), spec.as_ref(), preset_agent);
             send_result(
                 &job_tx,
                 &job_wake,
                 PendingDbResult::Template {
                     tab: job_tab,
+                    worktree: job_worktree,
                     fallback_commands: job_commands,
-                    spec: spec_from_db(db, &name),
+                    spec,
+                    remember_agent,
                 },
             );
             if done_tx.send(()).is_err() {
@@ -539,8 +564,14 @@ pub(crate) fn queue_template(
                     &fallback_wake,
                     PendingDbResult::Template {
                         tab,
+                        worktree: fallback_worktree,
                         fallback_commands,
                         spec: None,
+                        remember_agent: template_agent_claim(
+                            fallback_template_agent.as_deref(),
+                            None,
+                            fallback_agent,
+                        ),
                     },
                 );
             }
@@ -551,8 +582,10 @@ pub(crate) fn queue_template(
             waker,
             PendingDbResult::Template {
                 tab,
+                worktree,
                 fallback_commands,
                 spec: None,
+                remember_agent: None,
             },
         );
     }
@@ -630,23 +663,7 @@ fn set_account_binding(
     provider: &str,
     name: &str,
 ) -> anyhow::Result<()> {
-    let repo_root = match db.repo_root_for(worktree) {
-        Ok(root) => root.filter(|root| !root.is_empty()),
-        Err(error) => {
-            tracing::debug!(target: "thegn::db", %error, "account binding workspace lookup failed; using global scope");
-            None
-        }
-    };
-    let slug = repo_root.and_then(|root| {
-        let base = Path::new(&root).file_name()?.to_string_lossy().into_owned();
-        match db.slug_for_repo(&root, &base) {
-            Ok(slug) => Some(slug),
-            Err(error) => {
-                tracing::debug!(target: "thegn::db", %error, "account binding slug lookup failed; using global scope");
-                None
-            }
-        }
-    });
+    let slug = super::bundle_scope_slug(db, worktree)?;
     let bind = if slug.is_some() {
         thegn_core::account::Bind::Workspace
     } else {
@@ -657,42 +674,52 @@ fn set_account_binding(
 
 pub(crate) fn persist_bundle_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::bundle::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::bundle::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_bundle_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "bundle binding persist failed");
         }
     });
 }
 
+fn set_bundle_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree)?;
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::bundle::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::bundle::clear_active(db, bind, worktree, slug.as_deref()),
+    }
+}
+
 pub(crate) fn persist_identity_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::identity::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::identity::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_identity_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "identity binding persist failed");
         }
     });
+}
+
+fn set_identity_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree)?;
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::identity::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::identity::clear_active(db, bind, worktree, slug.as_deref()),
+    }
 }
 
 #[cfg(test)]
@@ -840,6 +867,26 @@ mod tests {
     }
 
     #[test]
+    fn template_preset_agent_claim_depends_on_saved_layout_resolution() {
+        let saved_layout = sample_spec();
+        assert_eq!(
+            template_agent_claim(None, Some(&saved_layout), Some("claude".into())),
+            None,
+            "a resolved saved layout decides what runs"
+        );
+        assert_eq!(
+            template_agent_claim(None, None, Some("claude".into())),
+            Some("claude".into()),
+            "missing saved layout uses the preset fallback commands"
+        );
+        assert_eq!(
+            template_agent_claim(Some("codex"), None, Some("claude".into())),
+            None,
+            "an explicit template agent remains authoritative"
+        );
+    }
+
+    #[test]
     fn account_add_drain_distinguishes_closed_and_unwritable_panes() {
         assert_eq!(
             account_add_drain_status(false, false),
@@ -883,6 +930,75 @@ mod tests {
                 "claude"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn binding_writes_preserve_global_bindings_when_repo_slug_decode_fails() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("bindings.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.put_worktree("repo/main", "/repo", "/repo/main", "main", None, None)
+            .unwrap();
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/repo/main",
+            None,
+            "claude",
+            "global-account",
+        )
+        .unwrap();
+        thegn_core::bundle::set_active(
+            &db,
+            thegn_core::bundle::Bind::Global,
+            "/repo/main",
+            None,
+            "global-bundle",
+        )
+        .unwrap();
+        thegn_core::identity::set_active(
+            &db,
+            thegn_core::bundle::Bind::Global,
+            "/repo/main",
+            None,
+            "global-identity",
+        )
+        .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO repo_slugs(repo_path, slug) VALUES('/other', X'00ff')",
+                [],
+            )
+            .unwrap();
+
+        assert!(set_account_binding(&db, "/repo/main", "claude", "workspace-account").is_err());
+        assert!(set_bundle_binding(&db, "/repo/main", Some("workspace-bundle")).is_err());
+        assert!(set_identity_binding(&db, "/repo/main", None).is_err());
+
+        assert_eq!(
+            thegn_core::account::active_name(
+                &thegn_core::config::Config::default(),
+                &db,
+                "/repo/main",
+                None,
+                "claude"
+            ),
+            Some("global-account".to_string())
+        );
+        assert_eq!(
+            thegn_core::bundle::active_name(
+                &thegn_core::config::Config::default(),
+                &db,
+                "/repo/main",
+                None
+            ),
+            Some("global-bundle".to_string())
+        );
+        assert_eq!(
+            thegn_core::identity::active_name(&db, "/repo/main", None),
+            Some("global-identity".to_string())
         );
     }
 

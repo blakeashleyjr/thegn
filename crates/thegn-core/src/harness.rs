@@ -159,6 +159,10 @@ pub struct SessionLayout {
     pub name_prefix: &'static str,
     /// …and ends with this extension, without the dot (`"jsonl"`).
     pub extension: &'static str,
+    /// The session id is the UUID that ends the stem rather than the whole
+    /// stem (`true` for Codex, whose rollout filename carries the native
+    /// thread UUID at the end or immediately before a revised-rollout suffix).
+    pub id_is_trailing_uuid: bool,
 }
 
 impl SessionLayout {
@@ -171,16 +175,45 @@ impl SessionLayout {
     }
 
     /// The session id carried by a transcript filename: its stem (the name with
-    /// the extension stripped). `None` when the name is not one of ours.
+    /// the extension stripped), or the Codex native thread UUID when
+    /// `id_is_trailing_uuid`. Revised Codex rollouts carry a separate rollout
+    /// UUID after `_`; `None` when the name is not ours or lacks a valid id.
     pub fn session_id(&self, filename: &str) -> Option<String> {
         if !self.matches(filename) {
             return None;
         }
-        std::path::Path::new(filename)
+        let stem = std::path::Path::new(filename)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty())?;
+        if !self.id_is_trailing_uuid {
+            return Some(stem);
+        }
+        let thread_stem = if let Some((thread, rollout)) = stem.rsplit_once('_') {
+            if !is_uuid(rollout) {
+                return None;
+            }
+            thread
+        } else {
+            &stem
+        };
+        let tail = thread_stem.get(thread_stem.len().checked_sub(UUID_LEN)?..)?;
+        let boundary_ok = thread_stem.len() == UUID_LEN
+            || thread_stem[..thread_stem.len() - UUID_LEN].ends_with('-');
+        (boundary_ok && is_uuid(tail)).then(|| tail.to_string())
     }
+}
+
+/// Length of a hyphenated UUID (`8-4-4-4-12`).
+const UUID_LEN: usize = 36;
+
+/// Whether `s` is a hyphenated UUID (`8-4-4-4-12` hex digits).
+fn is_uuid(s: &str) -> bool {
+    s.len() == UUID_LEN
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// A one-line, credential-free summary parsed from a transcript's head. Never a
@@ -429,6 +462,7 @@ impl Harness for Codex {
             store_subdir: "sessions",
             name_prefix: "rollout-",
             extension: "jsonl",
+            id_is_trailing_uuid: true,
         })
     }
     fn parse_session_summary(&self, bytes: &[u8]) -> Option<SessionSummary> {
@@ -521,6 +555,7 @@ impl Harness for Claude {
             store_subdir: "projects",
             name_prefix: "",
             extension: "jsonl",
+            id_is_trailing_uuid: false,
         })
     }
     fn parse_session_summary(&self, bytes: &[u8]) -> Option<SessionSummary> {
@@ -756,6 +791,15 @@ fn message_text(content: &serde_json::Value) -> Option<String> {
     (!out.trim().is_empty()).then_some(out)
 }
 
+/// Split a transcript head into lines over the raw bytes, skipping any line that
+/// is not valid UTF-8 — one stray byte (pasted binary in an early tool result, or
+/// a head cut mid-character) must cost only that line, not the whole summary.
+fn utf8_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+}
+
 /// One-line cap for a discovered session's summary.
 const SUMMARY_MAX: usize = 120;
 
@@ -763,10 +807,9 @@ const SUMMARY_MAX: usize = 120;
 /// and the first user turn's text. Lenient and best-effort — a transcript being
 /// written can have a truncated tail — and never returns transcript bodies.
 pub fn parse_claude_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
-    let text = std::str::from_utf8(bytes).ok()?;
     let mut out = SessionSummary::default();
     let mut found = false;
-    for line in text.lines() {
+    for line in utf8_lines(bytes) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -801,10 +844,9 @@ pub fn parse_claude_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
 /// (from a `session_meta` / `turn_context` payload) and the first user message.
 /// Lenient — Codex has drifted its record shapes — and credential-free.
 pub fn parse_codex_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
-    let text = std::str::from_utf8(bytes).ok()?;
     let mut out = SessionSummary::default();
     let mut found = false;
-    for line in text.lines() {
+    for line in utf8_lines(bytes) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1271,11 +1313,23 @@ mod tests {
             "non-rollout is not a session"
         );
         assert!(!codex.matches("rollout-2026.txt"), "wrong extension");
+        // This is Codex's native thread ID, not the rollout filename stem.
+        let rollout = "rollout-2026-08-12T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl";
+        assert!(codex.matches(rollout));
         assert_eq!(
-            codex
-                .session_id("rollout-2026-08-12T10-00-00-abc.jsonl")
-                .as_deref(),
-            Some("rollout-2026-08-12T10-00-00-abc")
+            codex.session_id(rollout).as_deref(),
+            Some("0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b")
+        );
+        let revised = "rollout-2026-08-12T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b_0299a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5c.jsonl";
+        assert_eq!(
+            codex.session_id(revised).as_deref(),
+            Some("0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"),
+            "revised rollout IDs remain the native thread UUID"
+        );
+        assert_eq!(
+            codex.session_id("rollout-2026-08-12T10-00-00-abc.jsonl"),
+            None,
+            "a rollout without a trailing uuid has no resumable id"
         );
 
         let claude = harness("claude").unwrap().session_layout().unwrap();
@@ -1333,6 +1387,28 @@ mod tests {
         // JSON with no cwd/user turn → Some, but empty fields.
         let s = parse_claude_session_summary(br#"{"type":"system"}"#).unwrap();
         assert!(s.cwd.is_none() && s.summary.is_empty());
+    }
+
+    #[test]
+    fn session_summary_parsers_skip_invalid_utf8_lines() {
+        // An early line with an invalid byte (pasted binary in a tool result)
+        // must not hide the cwd and first user turn on later lines.
+        let mut claude = br#"{"type":"tool_result","content":"bin"#.to_vec();
+        claude.extend_from_slice(b"\xff\xfe\"}\n");
+        claude.extend_from_slice(br#"{"type":"user","cwd":"/w","message":{"content":"Fix it"}}"#);
+        let s = parse_claude_session_summary(&claude).unwrap();
+        assert_eq!(s.cwd.as_deref(), Some("/w"));
+        assert_eq!(s.summary, "Fix it");
+
+        let mut codex = b"\xc3\n".to_vec();
+        codex.extend_from_slice(br#"{"type":"session_meta","payload":{"cwd":"/srv/app"}}"#);
+        codex.extend_from_slice(b"\n");
+        codex.extend_from_slice(
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Add a flag"}}"#,
+        );
+        let s = parse_codex_session_summary(&codex).unwrap();
+        assert_eq!(s.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(s.summary, "Add a flag");
     }
 
     #[test]

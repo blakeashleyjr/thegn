@@ -1149,29 +1149,17 @@ fn providers_json(cfg: &Config, detail: IdentityDetail) -> serde_json::Value {
 }
 
 fn ci_credential_placement_rows(cfg: &Config) -> Vec<thegn_svc::ci_credential_report::Row> {
-    use thegn_core::config::CiProviderKind;
     use thegn_core::secretref::BareAs;
-    use thegn_svc::ci_credential_report::{self, CredentialMode, Placement, Provider};
+    use thegn_svc::ci_credential_report;
 
-    let (provider, mode) = match cfg.ci.provider {
-        CiProviderKind::Github => (Provider::Github, CredentialMode::GithubCliManaged),
-        CiProviderKind::Auto | CiProviderKind::Gitlab => (
-            Provider::Gitlab,
-            ci_credential_report::gitlab_mode(
-                &cfg.ci.gitlab.token,
-                &thegn_svc::secret::resolve_outcome(
-                    &cfg.ci.gitlab.token,
-                    BareAs::Literal,
-                    "ci:gitlab",
-                ),
-            ),
-        ),
-        _ => return Vec::new(),
-    };
-    Placement::ALL
-        .map(|placement| ci_credential_report::report(provider, mode, placement))
-        .into_iter()
-        .collect()
+    // `auto` yields both providers' rows: the resolver may pick either per
+    // worktree origin.
+    ci_credential_report::placement_rows(cfg.ci.provider, || {
+        ci_credential_report::gitlab_mode(
+            &cfg.ci.gitlab.token,
+            &thegn_svc::secret::resolve_outcome(&cfg.ci.gitlab.token, BareAs::Literal, "ci:gitlab"),
+        )
+    })
 }
 
 fn ci_credential_placement_report(cfg: &Config) {
@@ -1181,7 +1169,7 @@ fn ci_credential_placement_report(cfg: &Config) {
     }
     outln!("CI credential placement");
     for row in rows {
-        outln!("  {}", row.note);
+        outln!("  {}", row.note());
     }
 }
 
@@ -1884,9 +1872,10 @@ fn channel_report(cfg: &Config) {
     }
 }
 
-/// One feature row's state text for the `doctor` release-channel table. The
-/// sandbox + remote programme features (WS00-P1-01) read "not yet implemented"
-/// until each owner item replaces the text.
+/// One feature row's state text for the `doctor` release-channel table. Stable
+/// graduated features report as enabled; only experimental features report as
+/// dev-only on stable. The sandbox programme row still notes that its future
+/// config-defined/plugin backends are not yet implemented.
 fn feature_state_line(
     feature: thegn_core::channel::Feature,
     channel: thegn_core::channel::Channel,
@@ -8030,6 +8019,10 @@ fn connectivity_str(c: thegn_core::connectivity::Connectivity) -> &'static str {
     }
 }
 
+fn offline_network_summary() -> &'static str {
+    "when offline  pause PR/CI/issue refreshes; MCPs may still need network (caches served stale)"
+}
+
 fn network_report(cfg: &Config) {
     // `cfg` is post-processed, so the forced mode is already installed into the
     // holder; `current()` reflects `[network] mode` here.
@@ -8047,7 +8040,7 @@ fn network_report(cfg: &Config) {
         "  recovery probe every {}s while offline",
         cfg.network.recovery_probe_secs
     );
-    outln!("  when offline  pause PR/CI/issue refreshes + skip network MCPs (caches served stale)");
+    outln!("  {}", offline_network_summary());
 }
 
 fn network_json(cfg: &Config) -> serde_json::Value {
@@ -8248,6 +8241,13 @@ mod pins;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_diagnostic_does_not_claim_network_mcps_are_skipped() {
+        let diagnostic = offline_network_summary();
+        assert!(diagnostic.contains("MCPs may still need network"));
+        assert!(!diagnostic.contains("skip network MCPs"));
+    }
 
     #[test]
     fn macos_doctor_reports_configured_memory_and_unenforced_matrix_cells() {
@@ -8791,11 +8791,29 @@ mod tests {
             &cfg.ci.gitlab.token,
             &thegn_svc::secret::resolve_outcome(&cfg.ci.gitlab.token, BareAs::Literal, "ci:gitlab"),
         );
-        let expected = Placement::ALL
-            .map(|placement| ci_credential_report::report(Provider::Gitlab, mode, placement).note)
-            .into_iter()
-            .collect::<Vec<_>>();
+        // `auto` may resolve to either provider per worktree origin, so the
+        // GitHub rows show beside the GitLab ones (THE-3333).
+        let expected = [
+            (Provider::Github, CredentialMode::GithubCliManaged),
+            (Provider::Gitlab, mode),
+        ]
+        .into_iter()
+        .flat_map(|(provider, mode)| {
+            Placement::ALL.map(|placement| ci_credential_report::report(provider, mode, placement))
+        })
+        .map(|row| row.note())
+        .collect::<Vec<_>>();
         assert_eq!(notes, expected);
+        let json_providers = provider["credential_placements"]
+            .as_array()
+            .expect("auto credential placement JSON rows")
+            .iter()
+            .map(|row| row["provider"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            json_providers,
+            ["github", "github", "github", "gitlab", "gitlab", "gitlab"]
+        );
         assert!(
             notes
                 .iter()
@@ -8834,11 +8852,11 @@ mod tests {
             let rows = ci_credential_placement_rows(&cfg);
             assert_eq!(rows.len(), 3);
             for row in &rows {
-                assert!(row.note.contains("configured (not probed)"));
-                assert!(!row.note.contains("ready"));
-                assert!(!row.note.contains("OK"));
+                assert!(row.note().contains("configured (not probed)"));
+                assert!(!row.note().contains("ready"));
+                assert!(!row.note().contains("OK"));
                 if let Some(secret) = expected_secret {
-                    assert!(!row.note.contains(secret));
+                    assert!(!row.note().contains(secret));
                 }
             }
 

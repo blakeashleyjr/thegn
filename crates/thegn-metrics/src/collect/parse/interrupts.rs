@@ -7,12 +7,12 @@ pub const MAX_NAMED: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrqRow {
     pub irq: u32,
-    pub counts: Vec<u32>,
+    pub counts: Vec<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedRow {
     pub hash: u64,
-    pub counts: Vec<u32>,
+    pub counts: Vec<u64>,
 }
 #[derive(Debug)]
 pub struct InterruptsTable {
@@ -80,7 +80,7 @@ pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
             row.irq = irq as u32;
             row.counts.clear();
             for token in fields(tail) {
-                let Some(value) = parse_u64(token).and_then(|v| u32::try_from(v).ok()) else {
+                let Some(value) = parse_u64(token) else {
                     break;
                 };
                 if row.counts.len() == out.cpu_count {
@@ -106,7 +106,7 @@ pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
         row.hash = name_hash(label);
         row.counts.clear();
         for token in fields(tail) {
-            let Some(value) = parse_u64(token).and_then(|v| u32::try_from(v).ok()) else {
+            let Some(value) = parse_u64(token) else {
                 break;
             };
             if row.counts.len() == out.cpu_count {
@@ -200,5 +200,21 @@ mod tests {
         assert_eq!(table.named[2].counts.as_slice(), &[6, 7, 8]);
         assert!(table.named.iter().any(|row| row.hash == name_hash(b"XYZ")));
         assert_eq!(table.numeric.len(), 1);
+    }
+
+    #[test]
+    fn keeps_rows_with_counts_above_u32() {
+        let mut table = InterruptsTable::with_capacity();
+        assert!(parse(
+            b" CPU0 CPU1\nLOC: 4294967296 5 local\n7: 4294967296 1 dev\n",
+            &mut table
+        ));
+        assert_eq!(table.numeric.len(), 1);
+        assert_eq!(table.numeric[0].irq, 7);
+        assert_eq!(u128::from(table.numeric[0].counts[0]), 4_294_967_296);
+        assert_eq!(u128::from(table.numeric[0].counts[1]), 1);
+        assert_eq!(table.named.len(), 1);
+        assert_eq!(u128::from(table.named[0].counts[0]), 4_294_967_296);
+        assert_eq!(u128::from(table.named[0].counts[1]), 5);
     }
 }

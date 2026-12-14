@@ -188,7 +188,9 @@ missing or unavailable; presence checks do not cache that result as absent.
 - `[sandbox.limits] heavy_slots` and `max_load` serialize heavyweight merge
   and dispatch gates on the local host; both are off by default. `heavy_slots`
   is a slot count, while `max_load` is an absolute one-minute load-average
-  ceiling.
+  ceiling. `max_load` must be finite and non-negative in the global table and
+  in every `[profiles.<name>.sandbox.limits]` / `[env.<name>.sandbox.limits]`
+  overlay.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.
@@ -202,6 +204,14 @@ missing or unavailable; presence checks do not cache that result as absent.
   `conditional_create = false` only for a compatible store that rejects that
   request header. Each hibernation capture uses its own immutable id with a
   128-bit random generation suffix, even when captures share a HEAD and second.
+  A relative local `dir` resolves against `$XDG_STATE_HOME/thegn`, never the
+  working directory; if `XDG_STATE_HOME` is not absolute, the host falls back
+  to `$HOME/.local/state`. Stray non-directory entries in a snapshot prefix
+  (including names that are not valid snapshot IDs) are skipped with a warning;
+  symlinked entries are refused. Before upgrading with an existing relative
+  `dir`, set it to the absolute path of the old store or move that store to the
+  new state-relative location before restarting the host. Otherwise restore
+  looks for saved IDs under the newly resolved root.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the
@@ -616,7 +626,9 @@ thegn keys hints --zone sidebar   # what that zone's hint strip renders
 
 When GitHub or GitLab CI is selected, `thegn doctor` prints a value-free `CI credential placement` section with
 `credential placement: github/local`, `github/ssh`, `github/provider` (or the
-matching `gitlab/...` rows) under `Providers`; `--json` keeps these notes under
+matching `gitlab/...` rows) under `Providers`. With `provider = "auto"` the
+provider is resolved per worktree origin, so both the `github/...` and the
+`gitlab/...` rows are shown; `--json` keeps these notes under
 `providers` and adds matching `credential_placements` rows with a stable
 `probe` state. The placement rows say `configured (not probed)` unless an
 existing bounded local probe supplies stronger evidence; `thegn doctor` does
@@ -687,12 +699,15 @@ show safe error categories and source locations without echoing config values.
 Diagnostic and recovery verbs deliberately stay usable when the
 configuration or the state database is what is broken: `config
 show/get/validate/explain`, `config edit`, `config set`, `doctor`, `logs`,
-`notify`, `host list`, `host rm`, the stdio bridges and `automations test`
+`notify`, `host rm`, the stdio bridges and `automations test`
 run on a tolerant display projection that is never published as authority.
 If the state database cannot be read (a newer schema, a refused migration, a
 damaged host row) the configuration is still admitted — without the stored
 hosts — and a statusbar banner says so; agent and tool launches are refused
 until it is fixed.
+`host list` reads stored host definitions to build its catalog, so it fails
+when the state database cannot be opened or queried instead of reporting an
+empty catalog.
 If the database cannot be opened at all when a pane launches, configured
 agents and tools are refused because the worktree's saved sandbox override and
 credential-overlay gate cannot be checked. A plain shell, including the
@@ -903,6 +918,11 @@ discovery exposes `hostDiscoveryTailnetEnabled` and
 `host_discovery.tailnet.tag_filter` and `host_discovery.tailnet.tailscale_bin`
 are omitted. The `[workers]` keys are also intentionally omitted from dedicated
 Home Manager options; configure them in the generated TOML file.
+
+`keys list`, `keys validate` and the hint strip read the active profile's
+`[profiles.<name>.keybinds]` under the global `[keybinds]`, in the same order
+the keymap applies them, so a profile rebind and the conflicts it creates show
+up there too. `leader` and `Space` are the same key.
 
 `keys list` covers the keymap registry **and** the zone-local tables — the
 sidebar's row keys and each panel section's row-mode keys. Those are handled

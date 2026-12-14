@@ -13,6 +13,13 @@ stored selections or creating a duplicate event.
 - **THEN** both calls identify the same lane row and only the first call
   creates its queued event
 
+#### Scenario: Padded legacy queue names remain idempotent after upgrade
+
+- **WHEN** an existing attempt was stored under a queue name with surrounding
+  whitespace and the same issue is added to its trimmed queue name
+- **THEN** the existing row is returned and no duplicate attempt or queued
+  event is created
+
 ### Requirement: Pure lane slot and queue selection policy
 
 Core policy SHALL determine whether another lane may start from the running

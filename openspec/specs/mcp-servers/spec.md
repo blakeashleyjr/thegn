@@ -25,13 +25,23 @@ settings can consume.
 thegn SHALL acquire a declared server's binary through the shared managed-tool
 resolver only when the server's declared grants permit that acquisition, and MUST
 otherwise refuse with a clear message naming the missing grant. This applies when
-a server specifies an acquisition `source` (npm / cargo / github-release).
+a server specifies an acquisition `source` (npm / cargo / github-release). An
+optional `source.bin` SHALL select the installed executable; when omitted or
+blank, it defaults to the `[mcp_servers.<name>]` key. The effective value MUST
+be one filename, and installed-binary currentness checks MUST use that value.
 
 #### Scenario: Granted acquisition proceeds
 
 - **WHEN** `thegn mcp install <name>` runs for a server whose grants cover its
   source acquisition
 - **THEN** the binary is acquired via the resolver and pinned
+
+#### Scenario: Source selects a differently named executable
+
+- **WHEN** `source.bin` is set to an executable name that differs from the
+  server key
+- **THEN** install checks and reports that executable under the managed tool
+  directory, and an already-current copy is reused
 
 #### Scenario: Ungranted acquisition is refused
 

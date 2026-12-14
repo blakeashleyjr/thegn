@@ -52,6 +52,13 @@ degraded so it cannot authorize new launches; a later valid reload may recover.
 Byte and structure budgets SHALL be checked before TOML parsing. Final config
 file symlinks SHALL be refused by startup, reload and health validation.
 Diagnostics SHALL preserve source locations without echoing config values.
+Admission SHALL apply every `--set` override before checking cross-field
+semantics, so diagnostics name the override that leaves the final candidate
+invalid rather than an earlier override that only creates a temporary invalid
+state. Rejection details SHALL compose the base and selected profile layers
+when attributing overrides and SHALL report environment budget refusals without
+echoing values. A transient profile read failure SHALL remain retryable and
+MUST NOT be classified as an invalid profile.
 
 #### Scenario: Malformed sandbox policy
 
@@ -73,10 +80,66 @@ Diagnostics SHALL preserve source locations without echoing config values.
 - **WHEN** a trusted config contains either `refs/heads/release./*` or `refs/heads/release./**` in `sandbox.git.deny_refs`
 - **THEN** admission accepts the glob because it can match valid refs such as `refs/heads/release./candidate`
 
+#### Scenario: Invalid overlay load limit
+
+- **WHEN** a `[profiles.<name>.sandbox.limits]` or `[env.<name>.sandbox.limits]` overlay sets `max_load` to a negative or non-finite value
+- **THEN** validation reports an error naming that layer (for example `env.ci.sandbox.limits.max_load`), as it does for the global `[sandbox.limits]`, instead of letting the applied overlay silently disable the load gate
+
+#### Scenario: Sandbox ref policy on a case-insensitive git dir
+
+- **WHEN** the repository has `core.ignorecase = true` and a sandbox ref differs from the merge target, the default branch or a `sandbox.git.deny_refs` glob only in ASCII case (for example `refs/heads/MAIN` against `main`, or a `TG/x` lane against target `tg/main`)
+- **THEN** pull-back, push-lane and the commit-only carve-out treat it as the protected ref, because the loose ref is the same file
+
 #### Scenario: Final config symlink
 
 - **WHEN** a config source is a final symlink, even when its target is an ordinary file
 - **THEN** startup, reload and health validation report a source refusal without following the link
+
+#### Scenario: Override attribution follows the composed layers
+
+- **WHEN** a map-keyed `--set` targets an entry declared in the base or profile
+  layer and another setting ultimately causes admission to refuse
+- **THEN** the diagnostic identifies the failing source or override and does
+  not call the valid map-keyed override invalid because the entry is absent
+  from built-in defaults
+
+#### Scenario: Temporary semantic errors do not stop override replay
+
+- **WHEN** an early `--set` temporarily conflicts with a later override and a
+  subsequent override is invalid
+- **THEN** the diagnostic names the invalid override after all assignments
+  have been applied
+
+#### Scenario: Environment budget refusal is identified
+
+- **WHEN** a captured `THEGN_*` value exceeds an admission size limit
+- **THEN** the refusal detail identifies the environment size limit without
+  including the variable's value
+
+#### Scenario: Transient profile read failure remains retryable
+
+- **WHEN** reading the selected profile overlay fails transiently
+- **THEN** admission reports a retryable I/O failure rather than `ProfileInvalid`
+
+### Requirement: Runtime configuration warnings omit supplied values
+
+An environment or `--set` value that fails to parse SHALL be reported with a
+warning built only from the key and the expected value kind, recorded through
+the typed supplied-value signal rather than detected from warning prose. A
+selected repo overlay that fails to parse SHALL be warned about with its path,
+the line and column when the parser provides them, and a fixed error class
+(syntax or schema); the parser's message and rendered source snippet MUST NOT
+appear in the warning.
+
+#### Scenario: Malformed repo overlay holds a token
+
+- **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
+- **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Invalid environment value
+
+- **WHEN** `THEGN_SKILLS_ENABLED` holds a value that is not a boolean
+- **THEN** the warning reads `THEGN_SKILLS_ENABLED: invalid boolean value (ignored)` and does not contain the value
 
 ### Requirement: Every key is documented
 
@@ -129,6 +192,13 @@ deserialize the remaining configuration MUST still be reported as an error.
 - **THEN** the report names the `.thegn.toml` path alongside
   `sandbox.enabeld: unknown key` and the command exits non-zero
 
+#### Scenario: Repo overlay diagnostics preserve structured paths
+
+- **WHEN** `validate_repo_overlay` checks a document with the unknown quoted
+  key `"odd: key"` or a document-level type error from a root array
+- **THEN** the quoted key's diagnostic has `path = "odd: key"`, while the
+  document-level diagnostic has an empty `path` and retains its full message
+
 #### Scenario: Profile overlay is covered
 
 - **WHEN** the active profile's `config.toml` overlay contains an unknown key
@@ -170,20 +240,39 @@ type, and `config set` MUST retain its atomic rollback behavior.
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
 
+#### Scenario: Digit-only value for a string key stays a string
+
+- **WHEN** `thegn config set weather.location 02134` targets a string-typed key
+- **THEN** the file holds `location = "02134"` (leading zero kept, not the
+  integer `2134`); the writer chooses the value's TOML type from the target
+  field's schema, so a leading-zero value for an integer-typed key such as
+  `window_margin` remains an integer. An inferred bool/integer/float that the
+  schema rejects where the literal string fits is written as a string, even if
+  another field in the existing document has a deserialization error.
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` — in that precedence order, first existing
-file wins. When more than one `.thegn.*` candidate exists in a repo root, the
-load MUST warn once, naming the file used and the file(s) ignored, by path
-only (never echoing file contents).
+`.thegn.yml`, or `.thegn.json` — in that precedence order, the first readable
+regular file within the source size limit wins. Existing candidates that
+cannot be read, including oversized files, MUST remain visible to config
+validation and health reporting. When more than one readable `.thegn.*`
+candidate exists in a repo root, the load MUST warn once, naming the file used
+and the file(s) ignored, by path only (never echoing file contents).
 
 #### Scenario: A shadowed overlay is named
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
 - **THEN** the `.thegn.toml` is applied and a warning names `.thegn.yaml` as
   ignored
+
+#### Scenario: An oversized overlay is skipped and reported
+
+- **WHEN** a repo root contains an oversized `.thegn.toml` and a readable
+  `.thegn.yaml`
+- **THEN** the `.thegn.yaml` is applied
+- **AND** config health reports the oversized `.thegn.toml` path as unreadable
 
 #### Scenario: YAML is not read at the trusted layers
 

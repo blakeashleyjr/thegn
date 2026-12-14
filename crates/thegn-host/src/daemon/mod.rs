@@ -1873,6 +1873,51 @@ async fn run(
         endpoint: ep.display(),
     });
 
+    // Restore cloud worker drivers from the durable ledger before the daemon
+    // begins accepting normal control traffic. Provider construction is gated
+    // by the resolved channel in provider_factory.
+    for (environment, env_config) in &cfg.env {
+        if env_config.placement != thegn_core::config::PlacementMode::AgentOnly {
+            continue;
+        }
+        let Some(provider) =
+            crate::provider_factory::worker_provider_for(env_config.provider.provider.trim())
+        else {
+            continue;
+        };
+        let opened = tokio::task::spawn_blocking(thegn_core::db::Db::open).await;
+        let ledger_db = match opened {
+            Ok(Ok(db)) => db,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "thegn::worker", environment, %error, "could not open worker recovery ledger");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(target: "thegn::worker", environment, %error, "worker recovery database task failed");
+                continue;
+            }
+        };
+        let provider_account = if env_config.provider.api_key_env.trim().is_empty() {
+            "default"
+        } else {
+            env_config.provider.api_key_env.trim()
+        };
+        let runtime = thegn_svc::worker::WorkerRuntime::new_scoped(
+            thegn_svc::worker::WorkerLedger::new(ledger_db),
+            provider,
+            environment.clone(),
+            provider_account,
+        );
+        if let Err(error) = thegn_svc::worker::driver::reattach_all(
+            &runtime,
+            thegn_svc::worker::driver::DriverConfig::default(),
+        )
+        .await
+        {
+            tracing::warn!(target: "thegn::worker", environment, %error, "worker recovery pass failed");
+        }
+    }
+
     // The socket is bound: from here on every exit, including a startup error
     // (`thegn serve --bind` on a port in use, a failed registry or pairing
     // write), must run teardown or a dead endpoint stays discoverable until

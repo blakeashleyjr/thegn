@@ -197,7 +197,8 @@ plain text plus Enter, so named keys cannot work for a Lead.
 launch recipe and reports the parent in `forked_from`; it never clones the
 source process or screen. `--scrollback` gives the child a bounded,
 owner-only handoff file, `--tab` adopts it in a new tab, and
-`--fork-worktree` creates a separate worktree before launching. Exited sessions
+`--fork-worktree` creates a separate worktree before launching (it cannot be
+combined with `--worktree`). `--cwd` must be an absolute path. Exited sessions
 must be reopened with `session open`; native agent conversations can also be
 forked by supplying their recorded harness id.
 

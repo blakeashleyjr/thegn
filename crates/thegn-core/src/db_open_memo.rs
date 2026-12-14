@@ -13,8 +13,21 @@ pub(super) struct VerificationKey {
 
 impl VerificationKey {
     pub(super) fn for_path(path: &Path, version: i64) -> Option<Self> {
+        Self::for_path_with_identity(path, version, crate::util::file_identity_for_memo)
+    }
+
+    fn for_path_with_identity(
+        path: &Path,
+        version: i64,
+        identity_for_path: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<Self> {
         let path = std::fs::canonicalize(path).ok()?;
-        let identity = crate::util::file_identity(&path)?;
+        let identity = identity_for_path(&path);
+        Self::from_canonical_path(path, version, identity)
+    }
+
+    fn from_canonical_path(path: PathBuf, version: i64, identity: Option<String>) -> Option<Self> {
+        let identity = identity?;
         Some(Self {
             path,
             identity,
@@ -140,5 +153,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(verification_count(), before + 2);
+    }
+
+    #[test]
+    fn verification_key_is_not_created_without_reliable_file_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        assert!(
+            VerificationKey::for_path_with_identity(path, 1, |_| None).is_none(),
+            "a canonical path alone must not memoize schema verification"
+        );
     }
 }

@@ -550,7 +550,11 @@ pub fn forecast_exhaustion(
     resets_at: Option<i64>,
 ) -> Option<i64> {
     let run = current_run(samples);
-    let (first, last) = (run.first()?, run.last()?);
+    // The history writer retains the first and latest endpoint of a steady
+    // plateau. Anchor the burn rate at that latest prior sample so idle time
+    // before the climb does not dilute its slope.
+    let last = run.last()?;
+    let first = run.get(run.len().checked_sub(2)?)?;
     let span = last.0.checked_sub(first.0)?;
     if span < MIN_FORECAST_SPAN_SECS {
         return None;
