@@ -2171,6 +2171,33 @@ class PublicationLedgerTests(unittest.TestCase):
         self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
         self.assertTrue(ledger["targets"]["homebrew"]["candidate_bundle"])
 
+    def test_lost_ledger_creation_race_is_retried(self) -> None:
+        # The other broker creates the ledger ref between this push's ref
+        # advertisement and its server-side update; the server then rejects
+        # the create with "reference already exists" rather than a stale lease.
+        real_git = release._ledger_git
+        raced = []
+
+        def racing_git(*arguments: str, cwd: Path) -> str:
+            if "push" in arguments and not raced:
+                raced.append(True)
+                with mock.patch.object(release, "_ledger_git", real_git):
+                    self.intent("aur")
+                raise release.ReleaseError(
+                    "publication ledger git operation failed: remote: error: cannot lock ref "
+                    "'refs/heads/release-publication-ledger/x': reference already exists\n"
+                    " ! [remote rejected] HEAD -> release-publication-ledger/x "
+                    "(reference already exists)"
+                )
+            return real_git(*arguments, cwd=cwd)
+
+        with mock.patch.object(release, "_ledger_git", racing_git):
+            self.intent("homebrew")
+        self.assertEqual([True], raced)
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        self.assertEqual("1" * 40, ledger["targets"]["homebrew"]["candidate_oid"])
+        self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
+
     def test_intent_survives_crash_before_first_external_push(self) -> None:
         self.intent("homebrew")
         self.intent("aur")
