@@ -764,6 +764,7 @@ pub(crate) fn services_argv(target: &ComposeTarget, project: &str, c: &ComposeSp
 
 /// `docker compose … config --format json`. This uses the final file list,
 /// including the owner-label override, and the same project and engine as up.
+#[cfg(test)]
 pub(crate) fn config_json_argv(
     target: &ComposeTarget,
     project: &str,
@@ -1088,6 +1089,7 @@ fn inspect_argv(engine_prefix: &[String], ids: &[String]) -> Vec<String> {
     argv
 }
 
+#[cfg(test)]
 fn runtime_down_argv(
     target: &ComposeTarget,
     backend: Backend,
@@ -1533,10 +1535,9 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|host| !host.is_empty())
+        && !(host.starts_with("unix://") || host.starts_with("npipe://"))
     {
-        if !(host.starts_with("unix://") || host.starts_with("npipe://")) {
-            return Some("sandbox.oci_host selects a non-local endpoint".into());
-        }
+        return Some("sandbox.oci_host selects a non-local endpoint".into());
     }
     if spec.backend == Backend::Docker
         && spec.oci_host.is_none()
@@ -1552,10 +1553,7 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
 }
 
 fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
-    let context = match std::env::var("DOCKER_CONTEXT") {
-        Ok(context) => Some(context),
-        Err(_) => None,
-    };
+    let context = std::env::var("DOCKER_CONTEXT").ok();
     let host = match std::env::var("DOCKER_HOST") {
         Ok(host) if !host.trim().is_empty() => Some(host),
         Ok(_) | Err(_) => None,
@@ -1868,14 +1866,14 @@ fn up_attested(
                         ));
                     }
                 }
-                if require_verified {
-                    if let Some(reason) = unresolved_launch_inputs(&output).map_err(|error| {
+                if require_verified
+                    && let Some(reason) = unresolved_launch_inputs(&output).map_err(|error| {
                         anyhow::anyhow!("effective Compose config could not be verified: {error}")
-                    })? {
-                        return Err(anyhow::anyhow!(
-                            "effective Compose launch inputs could not be pinned: {reason}"
-                        ));
-                    }
+                    })?
+                {
+                    return Err(anyhow::anyhow!(
+                        "effective Compose launch inputs could not be pinned: {reason}"
+                    ));
                 }
                 inspected_config = Some(output);
                 None
