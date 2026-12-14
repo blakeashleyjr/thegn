@@ -469,6 +469,13 @@ partial fold or failing obscurely.
 - **THEN** thegn declines to fold locally and reports the host on which the drain
   must be run (where off-host branch tips are fetched in automatically)
 
+#### Scenario: A malformed target location fails closed
+
+- **WHEN** the target repo has a non-empty, non-local location descriptor that
+  cannot be parsed
+- **THEN** drain, land, and integrate fail with an invalid-location error rather
+  than treating the target as local
+
 ### Requirement: The ambient queue signal lives on the project row, not the bottom bar
 
 thegn SHALL surface each repo's merge-queue state as a token on that
@@ -944,6 +951,12 @@ so a stale operator request cannot act on a replacement row.
 - **THEN** it removes every known unclaimed row and retains claimed and unknown rows
 - **AND** it reports the removed count and each retained worktree with its conflict
 
+#### Scenario: Clear reports progress when a later dequeue fails
+
+- **WHEN** a repo clear removes or retains rows and a later dequeue fails
+- **THEN** it reports the removed count, retained claimed rows, and the dequeue
+  cause while preserving the cause for control-API error classification
+
 ### Requirement: The merge queue is manageable from the panel section
 
 thegn SHALL let a user manage the merge queue from the Work ▸ Merge queue
@@ -1028,6 +1041,18 @@ configuration.
 - **THEN** the statusbar chip turns red, the branch's sidebar row shows the ✋
   chip, and a `queue_needs_human` alert notification is recorded (toast/sound
   per routing rules)
+
+#### Scenario: A persistence notice can be raised again after it is read
+
+- **WHEN** a CLI or TUI drain reports the same persistence failure after its
+  earlier inbox notice was read
+- **THEN** the failure is recorded as a new unread inbox notice
+
+#### Scenario: Distinct unread persistence messages remain distinct
+
+- **WHEN** two persistence failures have messages where one is a prefix of the other
+- **THEN** each exact message is recorded once while unread, and reading one allows
+  that exact message to be recorded again
 
 ### Requirement: Only target advancement authorizes a landed outcome
 

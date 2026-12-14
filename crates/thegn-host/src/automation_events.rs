@@ -139,6 +139,35 @@ pub(crate) fn insert_routed(
     Ok(id)
 }
 
+/// Persist a routed notice only if its exact unread message is absent, then
+/// submit automation with the inserted inbox row's stable identity.
+pub(crate) fn insert_routed_if_unread_absent(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    decision: &RouteDecision,
+) -> anyhow::Result<Option<i64>> {
+    if !decision.record {
+        return Ok(None);
+    }
+    let id = db.put_notification_if_unread_absent(kind, source_ref, message, worktree)?;
+    if let Some(id) = id {
+        submit_notification(
+            id,
+            kind,
+            source_ref,
+            message,
+            worktree,
+            decision.effective_priority,
+            facts,
+        );
+    }
+    Ok(id)
+}
+
 /// Persist a usage alert through its durable claim ledger. Only a fresh claim
 /// creates an automation event or emits routed transient channels.
 pub(crate) fn insert_usage_alert(

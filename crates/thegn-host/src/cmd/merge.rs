@@ -1069,6 +1069,9 @@ fn clear_error_context(err: anyhow::Error) -> anyhow::Error {
     if err
         .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
         .is_some()
+        || err
+            .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
+            .is_some()
     {
         err
     } else {
@@ -1217,7 +1220,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // `push` mode drains this clone locally and pushes to origin, so it skips the
     // remote-target guard; `route_to_host` keeps the fold on the target host.
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
-    if !push_mode {
+    {
         let db = match Db::open().context("remote-target guard database unavailable") {
             Ok(db) => db,
             Err(error) if json => {
@@ -1226,7 +1229,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             }
             Err(error) => return Err(queue_error_context(error)),
         };
-        let guard = match crate::merge_ops::remote_target_guard(&db, &root) {
+        let guard = match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
             Ok(guard) => guard,
             Err(error) if json => {
                 super::emit_json(&queue_error_json(&error))?;
