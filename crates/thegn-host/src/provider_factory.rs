@@ -59,6 +59,7 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
             K::Fly => "FLY_API_TOKEN",
             K::Machine0 => "MACHINE0_API_KEY",
             K::Vercel => "VERCEL_TOKEN",
+            K::ClaudeManaged => "claude-managed",
             K::Custom => "default",
         }
     };
@@ -300,6 +301,7 @@ pub(crate) fn provider_for_inventory(
             vercel_provider_from(pc, "", &key, token).map(Provider::Vercel)
         }
         K::Custom => Err("custom provider has no inventory API".to_string()),
+        K::ClaudeManaged => Err("claude-managed is an agent-only worker provider".to_string()),
     }
 }
 
@@ -347,7 +349,7 @@ pub(crate) fn provider_for_named_with_key(
         // No ssh: a managed keypair has no meaning for vercel.
         K::Vercel => vercel_provider_for(pc, name).map(Provider::Vercel),
         // exec_command-driven: no lifecycle API to build a provider for.
-        K::Custom => None,
+        K::Custom | K::ClaudeManaged => None,
     }
 }
 
@@ -402,6 +404,7 @@ pub(crate) fn token_ref(pc: &thegn_core::config::EnvProviderConfig) -> Option<St
         K::Fly => "FLY_API_TOKEN",
         K::Machine0 => "MACHINE0_API_KEY",
         K::Vercel => "VERCEL_TOKEN",
+        K::ClaudeManaged => return None,
         K::Custom => return None,
     };
     Some(
@@ -1154,6 +1157,15 @@ mod tests {
         };
         assert!(provider_for_inventory(&vercel("team_A1", "prj_B2")).is_ok());
         assert!(provider_for_inventory(&vercel("", "")).is_err());
+
+        let managed = thegn_core::config::EnvProviderConfig {
+            provider: "claude-managed".into(),
+            api_key_env: "TG_TEST_INV_TOKEN".into(),
+            ..Default::default()
+        };
+        assert!(provider_for_inventory(&managed).is_err());
+        assert!(provider_for_named(&managed, "build-host-1").is_none());
+        assert_eq!(token_ref(&managed), None);
     }
 
     #[test]

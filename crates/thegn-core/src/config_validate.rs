@@ -919,11 +919,20 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     batch!(cfg.autopilot.validate("autopilot"));
     batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
+        let provider_kind = crate::config::EnvProviderKind::of(env.provider.provider.trim());
         if env.placement == crate::config::PlacementMode::AgentOnly
-            && env.provider.provider.trim().is_empty()
+            && provider_kind != crate::config::EnvProviderKind::ClaudeManaged
         {
             errs.push(format!(
-                "env.{name}.provider.provider must name the agent-only provider"
+                "env.{name}.provider.provider must be \"claude-managed\" for placement = \"agent-only\""
+            ));
+            stop!();
+        }
+        if provider_kind == crate::config::EnvProviderKind::ClaudeManaged
+            && env.placement != crate::config::PlacementMode::AgentOnly
+        {
+            errs.push(format!(
+                "env.{name}.placement must be \"agent-only\" for provider = \"claude-managed\""
             ));
             stop!();
         }
@@ -2049,6 +2058,21 @@ mod tests {
             diagnostic.severity == ValidationSeverity::Error
                 && diagnostic.message.contains("client.scope.medai")
         }));
+    }
+
+    #[test]
+    fn claude_managed_requires_agent_only_placement() {
+        let misplaced = validate_str(
+            "[env.cloud-dev]\nplacement = \"provider\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
+        );
+        assert!(misplaced.iter().any(|error| {
+            error.contains("env.cloud-dev.placement") && error.contains("agent-only")
+        }), "{misplaced:#?}");
+
+        let valid = validate_str(
+            "[env.cloud-dev]\nplacement = \"agent-only\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
+        );
+        assert!(valid.is_empty(), "{valid:#?}");
     }
 
     #[test]
