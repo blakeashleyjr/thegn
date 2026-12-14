@@ -4436,6 +4436,68 @@ fn provider_spec_without_transport() -> thegn_core::sandbox::SandboxSpec {
     spec
 }
 
+fn provider_spec_with_transport() -> thegn_core::sandbox::SandboxSpec {
+    let mut spec = provider_spec_without_transport();
+    spec.placement = thegn_core::placement::Placement::Provider(
+        thegn_core::placement::ProviderPlacement {
+            provider: "sprites".into(),
+            id: "build-host-1".into(),
+            interactive_prefix: vec!["sprite-exec".into(), "--".into()],
+            control_prefix: vec!["sprite-exec".into(), "--".into()],
+            up_command: Vec::new(),
+            down_command: Vec::new(),
+        },
+    );
+    spec
+}
+
+#[test]
+fn provider_codex_command_sandbox_override_is_placement_scoped() {
+    let cfg = cfg_with(&[("codex", "codex"), ("claude", "claude")], &[]);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let provider = outcome_for(Some(provider_spec_with_transport()), true, None);
+    let explicit = LaunchExtras {
+        cmd_override: Some("codex exec --sandbox read-only pwd"),
+        ..Default::default()
+    };
+    let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &provider, explicit)
+        .expect("provider command composes");
+    let joined = spec.argv.join(" ");
+    assert!(
+        joined.contains("sandbox_mode=\\\"danger-full-access\\\""),
+        "{joined}"
+    );
+    assert!(
+        !joined.contains("--sandbox read-only"),
+        "superseded sandbox flag remains: {joined}"
+    );
+
+    let local = outcome_for(None, false, None);
+    let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &local, explicit)
+        .expect("local command composes");
+    assert!(!spec.argv.join(" ").contains("sandbox_mode"));
+
+    let agent_only = thegn_core::placement::Placement::AgentOnly {
+        provider: "sprites".into(),
+        environment: "agent-only".into(),
+    };
+    assert!(!provider_sandbox_disabled(&cfg, "codex", None, Some(&agent_only)));
+    let claude = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "claude",
+        &loc,
+        &provider,
+        LaunchExtras {
+            cmd_override: Some("claude -p pwd"),
+            ..Default::default()
+        },
+    )
+    .expect("Claude provider command composes");
+    assert!(!claude.argv.join(" ").contains("sandbox_mode"));
+}
+
 /// THE-2044: no settled outcome that claims a remote/provider env may compose
 /// a host argv, and a provider spec with no transport is refused.
 #[test]

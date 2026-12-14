@@ -337,6 +337,13 @@ pub trait Harness: Send + Sync {
     fn autonomous_args(&self) -> Option<Vec<String>> {
         None
     }
+    /// Argv tokens that disable this harness's command sandbox when the
+    /// command is already inside a confirmed provider VM boundary. The caller
+    /// shell-quotes each token. `None` when the harness has no nested sandbox
+    /// managed by thegn.
+    fn provider_sandbox_off_args(&self) -> Option<&'static [&'static str]> {
+        None
+    }
     /// Fold one transcript's token counters into a host-wide rollup (`TOKENS`).
     fn fold_transcript(
         &self,
@@ -410,6 +417,10 @@ impl Harness for Codex {
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("-m {model}")
+    }
+    fn provider_sandbox_off_args(&self) -> Option<&'static [&'static str]> {
+        // Codex's command-scoped config override leaves approval policy intact.
+        Some(&["-c", "sandbox_mode=\"danger-full-access\""])
     }
     fn caps(&self) -> HarnessCaps {
         HarnessCaps::of(&[

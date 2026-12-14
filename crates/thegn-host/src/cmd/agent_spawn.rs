@@ -412,6 +412,36 @@ pub(crate) fn exit_hint(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
+/// Summary for the policy applied to the selected backend on a confirmed
+/// provider VM. The backend's harness is authoritative when the role has
+/// alternate backends; `None` means this launch kept its configured sandbox.
+pub(crate) fn provider_sandbox_summary(
+    cfg: &Config,
+    agent: &str,
+    backend: Option<&str>,
+    provider_vm: bool,
+) -> Option<String> {
+    if !provider_vm {
+        return None;
+    }
+    let harness = if let Some(backend_name) = backend {
+        cfg.agents
+            .iter()
+            .find(|entry| entry.name == agent)?
+            .backends
+            .iter()
+            .find(|candidate| candidate.name == backend_name)?
+            .harness
+            .clone()
+    } else {
+        thegn_core::agent_task::effective_agent(cfg, agent, None)
+            .ok()?
+            .harness
+    };
+    thegn_core::harness::harness(&harness)?.provider_sandbox_off_args()?;
+    Some("provider VM boundary owns command isolation; Codex command sandbox disabled".into())
+}
+
 pub(crate) fn progress_line(session: &str, elapsed: Duration, tail: &[u8]) -> String {
     let last = output_tail(tail)
         .lines()
@@ -682,6 +712,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
     };
     let target = crate::provision_gate::provider_target(cfg, &wt)?;
+    let configured_provider_vm = target.is_some();
     if let Some((env_name, _)) = target
         && let Some(env_cfg) = cfg.env.get(&env_name)
         && let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider)
@@ -753,6 +784,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             }
         }
     };
+    let provider_vm = configured_provider_vm && fallback_notice.is_none();
+    let provider_sandbox =
+        provider_sandbox_summary(cfg, effective_agent, backend.as_deref(), provider_vm);
     let warn = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
@@ -822,11 +856,15 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "provision": provision.as_str(),
                 "backend": backend,
                 "fallback": fallback_json(fallback_notice.as_ref()),
+                "provider_sandbox": provider_sandbox,
             }))?;
         } else {
             outln!("{}", display_cell(&info.id));
             if let Some(backend) = backend.as_deref() {
                 outln!("backend {backend}");
+            }
+            if let Some(summary) = provider_sandbox.as_deref() {
+                outln!("provider sandbox: {summary}");
             }
             if let Some(row) = row {
                 outln!("dispatch {row} tracked");
@@ -1002,6 +1040,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             "duration_ms": duration_ms,
             "backend": backend,
             "fallback": fallback_json(fallback_notice.as_ref()),
+            "provider_sandbox": provider_sandbox,
         });
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
@@ -1036,6 +1075,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
+        }
+        if let Some(summary) = provider_sandbox.as_deref() {
+            outln!("[agent run: provider sandbox: {summary}]");
         }
         if let Some(row) = row {
             outln!("dispatch {row} tracked");
@@ -1736,8 +1778,8 @@ mod tests {
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
         exit_hint, fallback_json, local_fallback_env, model_credentials_required,
         other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
-        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status,
+        provider_sandbox_summary, pull_result, should_stop_after_run, stop_result, strip_ansi,
+        tail_lines, tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -1776,6 +1818,45 @@ mod tests {
                 .expect("typed refusal message")
                 .contains("security:")
         );
+    }
+
+    #[test]
+    fn provider_sandbox_summary_follows_the_selected_backend_and_placement() {
+        use thegn_core::config::{AgentBackend, NamedCommand};
+        let mut cfg = Config::default();
+        cfg.agents.push(NamedCommand {
+            name: "coder".into(),
+            command: "claude".into(),
+            backends: vec![
+                AgentBackend {
+                    name: "codex".into(),
+                    harness: "codex".into(),
+                    model: None,
+                    env: Default::default(),
+                    account: None,
+                },
+                AgentBackend {
+                    name: "claude".into(),
+                    harness: "claude".into(),
+                    model: None,
+                    env: Default::default(),
+                    account: None,
+                },
+            ],
+            hints: Vec::new(),
+            provider: Some("claude".into()),
+            harness: Some("claude".into()),
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        assert!(provider_sandbox_summary(&cfg, "coder", Some("codex"), true).is_some());
+        assert!(provider_sandbox_summary(&cfg, "coder", Some("claude"), true).is_none());
+        assert!(provider_sandbox_summary(&cfg, "coder", Some("codex"), false).is_none());
     }
 
     #[test]
