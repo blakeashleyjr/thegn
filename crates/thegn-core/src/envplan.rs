@@ -132,10 +132,19 @@ if [ -d conf.d ] && [ ! -L conf.d ]; then
     emit_toolchain_file CONFIG "$file"
   done
 fi
-case "${MISE_ENV:-}" in
-  ''|*[!A-Za-z0-9_-]*) ;;
-  *) emit_toolchain_file CONFIG "mise.${MISE_ENV}.toml" ;;
-esac
+mise_envs="${MISE_ENV:-}"
+while [ -n "$mise_envs" ]; do
+  mise_env_name="${mise_envs%%,*}"
+  case "$mise_envs" in *,*) mise_envs="${mise_envs#*,}" ;; *) mise_envs= ;; esac
+  case "$mise_env_name" in
+    ''|*[!A-Za-z0-9_-]*) continue ;;
+  esac
+  for suffix in toml local.toml; do
+    for prefix in .config/mise/config. .config/mise. mise/config. mise. .mise/config. .mise.; do
+      emit_toolchain_file CONFIG "${prefix}${mise_env_name}.${suffix}"
+    done
+  done
+done
 for file in .tool-versions .nvmrc .node-version .python-version .ruby-version .go-version .java-version; do
   emit_toolchain_file PIN "$file"
 done
@@ -1964,6 +1973,20 @@ mod tests {
             "conf.d/20-last.toml",
             "conf.d/01-first.toml",
             "mise.ci.toml",
+            "mise.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            // Second `MISE_ENV` entry: every comma-separated env is loaded.
+            "mise.test.toml",
+            ".config/mise/config.test.local.toml",
         ];
         let pins = [
             ".tool-versions",
@@ -1980,7 +2003,15 @@ mod tests {
             }
             write(&d, name, "declared");
         }
-        let local = detect_with_mise_env(&d, Some("ci"));
+        // Not selected by `MISE_ENV`, so neither detector may report it.
+        write(&d, "mise.prod.toml", "unselected");
+        let local = detect_with_mise_env(&d, Some("ci,test"));
+        let mut expected = config
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(local.toolchain_files.config_files(), expected.as_slice());
         let probe = config
             .iter()
             .map(|name| format!("TOOLCHAIN_CONFIG={name}"))
@@ -1991,10 +2022,25 @@ mod tests {
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         assert!(local.tool_versions && remote.tool_versions);
 
+        // Run the real probe in the worktree so the shell enumeration of
+        // env-scoped names cannot drift from the local detector.
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(DETECT_PROBE_SCRIPT)
+                .current_dir(&d)
+                .env("MISE_ENV", "ci,test")
+                .output()
+                .expect("probe shell");
+            let probed = detect_from_probe(&String::from_utf8_lossy(&out.stdout));
+            assert_eq!(local.toolchain_files, probed.toolchain_files);
+        }
+
         // Pin the probe's discovery vocabulary beside the parity assertion so
         // extending only the local list cannot make this test pass vacuously.
         for name in config.iter().chain(&pins) {
-            if name.starts_with("conf.d/") || *name == "mise.ci.toml" {
+            if name.starts_with("conf.d/") || name.contains(".ci.") || name.contains(".test.") {
                 continue;
             }
             assert!(DETECT_PROBE_SCRIPT.contains(name), "probe omits {name}");

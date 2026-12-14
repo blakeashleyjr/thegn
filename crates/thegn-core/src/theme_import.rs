@@ -253,23 +253,55 @@ pub fn convert_gogh(scheme: &GoghScheme) -> Result<UserTheme, ThemeImportError> 
     Ok(theme)
 }
 
+/// A JSON object read as its raw `(key, value)` pairs in document order.
+/// `serde_json::Value` keeps only the last of repeated keys, which would let a
+/// duplicate Gogh field slip through where YAML rejects it.
+struct JsonPairs(Vec<(String, serde_json::Value)>);
+
+impl<'de> serde::Deserialize<'de> for JsonPairs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PairsVisitor;
+        impl<'de> serde::de::Visitor<'de> for PairsVisitor {
+            type Value = JsonPairs;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonPairs, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry::<String, serde_json::Value>()? {
+                    pairs.push(pair);
+                }
+                Ok(JsonPairs(pairs))
+            }
+        }
+        deserializer.deserialize_map(PairsVisitor)
+    }
+}
+
 fn parse_json(text: &str) -> Result<GoghScheme, ThemeImportError> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| ThemeImportError::InvalidJson(error.to_string()))?;
-    let object = value.as_object().ok_or(ThemeImportError::NotAnObject)?;
+    if !value.is_object() {
+        return Err(ThemeImportError::NotAnObject);
+    }
+    let JsonPairs(pairs) = serde_json::from_str(text)
+        .map_err(|error| ThemeImportError::InvalidJson(error.to_string()))?;
     let mut fields = BTreeMap::new();
-    for (key, value) in object {
+    for (key, value) in pairs {
         if !FIELDS.contains(&key.as_str()) {
-            return Err(ThemeImportError::UnknownField(key.clone()));
+            return Err(ThemeImportError::UnknownField(key));
         }
         if fields
             .insert(key.clone(), value.as_str().map(str::to_owned))
             .is_some()
         {
-            return Err(ThemeImportError::DuplicateField(key.clone()));
+            return Err(ThemeImportError::DuplicateField(key));
         }
         if !value.is_string() {
-            return Err(ThemeImportError::NonStringField(key.clone()));
+            return Err(ThemeImportError::NonStringField(key));
         }
     }
     from_fields(fields)
@@ -556,6 +588,27 @@ mod tests {
             parse_gogh(b"name: x\nnope: y\n"),
             Err(ThemeImportError::UnknownField(_))
         ));
+    }
+
+    #[test]
+    fn duplicate_json_field_is_rejected_like_yaml() {
+        let yaml_dup = format!("{}background: '#ffffff'\n", yaml());
+        assert!(matches!(
+            parse_gogh(yaml_dup.as_bytes()),
+            Err(ThemeImportError::DuplicateField(field)) if field == "background"
+        ));
+        let mut object = serde_json::json!({ "name": "Dup", "background": "#000000",
+            "foreground": "#ffffff", "cursor": "#ffffff" });
+        for index in 1..=16 {
+            object[format!("color_{index:02}")] = serde_json::json!("#808080");
+        }
+        let body = serde_json::to_string(&object).unwrap();
+        let json_dup = format!("{},\"background\":\"#ffffff\"}}", &body[..body.len() - 1]);
+        assert!(matches!(
+            parse_gogh(json_dup.as_bytes()),
+            Err(ThemeImportError::DuplicateField(field)) if field == "background"
+        ));
+        assert!(parse_gogh(body.as_bytes()).is_ok(), "{body}");
     }
 
     #[test]

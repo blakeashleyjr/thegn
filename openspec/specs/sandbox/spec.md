@@ -1469,6 +1469,15 @@ diagnostics.
 - **THEN** both local and remote detection classify it as mise-managed and
   include that relative path in the identity
 
+#### Scenario: Every env-scoped config mise loads joins the identity
+
+- **WHEN** `MISE_ENV` is a comma-separated list and the worktree contains any
+  env-scoped file mise loads for an entry `E` (`mise.E.toml`, `.mise.E.toml`,
+  `.config/mise.E.toml`, `mise/config.E.toml`, `.mise/config.E.toml`,
+  `.config/mise/config.E.toml`, or the `.local.toml` form of each)
+- **THEN** both local and remote detection include it, so an edit to it
+  invalidates an earlier `mise.env` approval
+
 ### Requirement: Launch activation never waits for mise
 
 Mise detection/resolution and target probes SHALL run off the event loop and

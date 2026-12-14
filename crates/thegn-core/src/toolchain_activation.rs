@@ -25,6 +25,20 @@ const CONFIG_FILES: &[&str] = &[
     ".config/mise/config.toml",
 ];
 
+/// Prefixes of the environment-scoped config files mise loads for each
+/// `MISE_ENV` entry `E`: `<prefix>E.toml` and `<prefix>E.local.toml` (mise
+/// `src/config/mod.rs` `env_config_patterns`: `{dir}/config.E.toml` and
+/// `{dir}.E.toml` for `dir` in `.config/mise`, `mise`, `.mise`). The POSIX
+/// remote probe in `envplan::DETECT_PROBE_SCRIPT` enumerates the same list.
+const ENV_CONFIG_PREFIXES: &[&str] = &[
+    ".config/mise/config.",
+    ".config/mise.",
+    "mise/config.",
+    "mise.",
+    ".mise/config.",
+    ".mise.",
+];
+
 const PIN_FILES: &[&str] = &[
     ".tool-versions",
     ".nvmrc",
@@ -99,10 +113,17 @@ impl DetectedToolchainFiles {
             }
         }
 
-        if let Some(env) = mise_env.filter(|env| safe_env_name(env)) {
-            let relative = format!("mise.{env}.toml");
-            if readable_regular_file(worktree, &relative).is_some() {
-                config_files.push(relative);
+        // `MISE_ENV` is a comma-separated list; mise loads every entry's
+        // env-scoped files, so each must be part of the trust identity.
+        for env in mise_env
+            .into_iter()
+            .flat_map(|envs| envs.split(','))
+            .filter(|env| safe_env_name(env))
+        {
+            for relative in env_config_names(env) {
+                if readable_regular_file(worktree, &relative).is_some() {
+                    config_files.push(relative);
+                }
             }
         }
 
@@ -175,9 +196,24 @@ fn is_config_name(path: &str) -> bool {
     if let Some(name) = path.strip_prefix("conf.d/") {
         return safe_leaf_toml(name);
     }
-    path.strip_prefix("mise.")
-        .and_then(|name| name.strip_suffix(".toml"))
-        .is_some_and(safe_env_name)
+    ENV_CONFIG_PREFIXES.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .and_then(|name| name.strip_suffix(".toml"))
+            .map(|env| env.strip_suffix(".local").unwrap_or(env))
+            .is_some_and(safe_env_name)
+    })
+}
+
+/// Every env-scoped config name mise loads for one `MISE_ENV` entry.
+fn env_config_names(env: &str) -> Vec<String> {
+    [".toml", ".local.toml"]
+        .iter()
+        .flat_map(|suffix| {
+            ENV_CONFIG_PREFIXES
+                .iter()
+                .map(move |prefix| format!("{prefix}{env}{suffix}"))
+        })
+        .collect()
 }
 
 fn safe_leaf_toml(name: &str) -> bool {
@@ -673,6 +709,43 @@ mod tests {
             DetectedToolchainFiles::detect(dir.path(), Some("ci")).config_files(),
             &["mise.ci.toml"]
         );
+    }
+
+    #[test]
+    fn env_scoped_variants_join_the_trust_identity() {
+        let dir = temp("env-variants");
+        write(dir.path(), "mise.toml", "[tools]\nnode='20'\n");
+        let variants = [
+            "mise.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            "mise/config.test.toml",
+            ".mise/config.test.local.toml",
+        ];
+        for name in variants {
+            write(dir.path(), name, "[env]\nA='1'\n");
+        }
+        let detected = DetectedToolchainFiles::detect(dir.path(), Some("ci,test"));
+        for name in variants {
+            assert!(
+                detected.config_files().contains(&name.to_string()),
+                "{name} missing from {:?}",
+                detected.config_files()
+            );
+        }
+        let first = config_set_identity("repo/worktree", dir.path(), &detected).unwrap();
+        let approvals = Approvals::from_canonical([mise_env_request(&first).canonical()]);
+        write(dir.path(), ".mise.ci.local.toml", "[env]\nA='2'\n");
+        let edited = DetectedToolchainFiles::detect(dir.path(), Some("ci,test"));
+        let second = config_set_identity("repo/worktree", dir.path(), &edited).unwrap();
+        assert_ne!(first.hash, second.hash);
+        assert!(!approvals.is_approved(&mise_env_request(&second)));
+
+        // Unselected envs and unsafe entries never select a path.
+        let other = DetectedToolchainFiles::detect(dir.path(), Some("prod,../ci"));
+        assert_eq!(other.config_files(), &["mise.toml"]);
     }
 
     #[test]
