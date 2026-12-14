@@ -188,6 +188,9 @@ pub fn put_clipped(
     let mut used = 0;
     for ch in text.chars() {
         let cw = ch.width().unwrap_or(0);
+        if cw == 0 {
+            continue;
+        }
         if used + cw > text_width {
             break;
         }
