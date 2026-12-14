@@ -55,6 +55,39 @@ fn terminal_mode_ignores_timeout_range() {
     }
 }
 
+#[test]
+fn reserved_menu_keys_are_rejected_case_insensitively() {
+    for key in ["j", "J", "k", "K", "q", "Q"] {
+        let mut cmd = config("echo safe");
+        cmd.key = key.into();
+        let errors = validate_commands(&[cmd]);
+        assert_eq!(errors.len(), 1, "key {key}");
+        assert!(errors[0].contains("reserved menu key"), "{errors:?}");
+    }
+
+    for key in ["x", "X"] {
+        let mut cmd = config("echo safe");
+        cmd.key = key.into();
+        assert!(validate_commands(&[cmd]).is_empty(), "key {key}");
+    }
+}
+
+#[test]
+fn strict_config_validation_reports_reserved_custom_command_keys() {
+    for key in ["j", "K", "q"] {
+        let body = format!(
+            "[[git_commands]]\nkey = '{key}'\ncommand = 'echo safe'\ntemplate_policy = 'safe'\n"
+        );
+        let errors = crate::config_validate::validate_str(&body);
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("git_commands[0]") && error.contains("reserved menu key")
+            }),
+            "key {key}: {errors:?}"
+        );
+    }
+}
+
 fn context(value: &str) -> TemplateCtx {
     TemplateCtx {
         selected_commit: Some(CommitVars {

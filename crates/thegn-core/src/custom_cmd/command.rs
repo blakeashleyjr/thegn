@@ -290,6 +290,15 @@ fn validate_shell(template: &str) -> Result<(), TemplateError> {
 }
 
 fn validate(cmd: &GitCommand) -> Result<Mode, TemplateError> {
+    if cmd
+        .key
+        .chars()
+        .next()
+        .is_some_and(|key| matches!(key.to_ascii_lowercase(), 'j' | 'k' | 'q'))
+    {
+        return Err(err("key conflicts with a reserved menu key (j, k, or q; case-insensitive)"));
+    }
+
     // Terminal-mode commands run in a pane and are never timed, so only the
     // captured modes (`none`, `popup`) bound the wall-clock limit.
     if cmd.output != GitCmdOutput::Terminal
