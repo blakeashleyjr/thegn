@@ -116,6 +116,17 @@ compose its sandbox-wrapped argv + env and spawn it as the pane's own process.
   `__shell__`)
 - **THEN** the pane runs a plain login shell rather than an agent
 
+### Requirement: Do not respawn a shell after a selected login shell exits
+
+The interactive pane snippet SHALL fall through to another toolchain only when
+the toolchain failed before executing the selected login shell. Any selected
+login shell exit, including a nonzero exit, SHALL close the pane.
+
+#### Scenario: Login shell exits nonzero inside a toolchain
+
+- **WHEN** the selected login shell exits nonzero under direnv, devenv or nix
+- **THEN** the pane does not try another toolchain or start a bare shell
+
 ### Requirement: The worktree remembers its agent
 
 thegn SHALL record which agent a worktree runs (the DB `worktrees.agent`

@@ -173,3 +173,47 @@ credentials.
 - **THEN** it is materialized with private permissions before spawn and removed
   after a failed start or normal stop
 - **AND** the serialized plan and cleanup diagnostics redact its contents
+
+### Requirement: Preserve uncertain sidecar teardown during host shutdown
+
+The host SHALL allow only one owner to claim a sidecar serve teardown. It SHALL
+not hold the teardown mutex while invoking the blocking sidecar operation. A
+failed teardown or worker spawn SHALL retain its plan for an explicit retry. On
+host shutdown, a Tailscale share with an uncertain teardown SHALL keep a saved
+`stopping` row scoped to its generation and preserve its recorded endpoint, so
+startup does not restore it as active or replace another process's row.
+
+#### Scenario: Stop races with sidecar serve startup
+
+- **WHEN** stop arrives while `serve up` is in flight
+- **THEN** either the stop worker or the supervisor claims and runs teardown
+- **AND** the other path does not run teardown again
+- **AND** the teardown mutex remains available while the sidecar command runs
+
+#### Scenario: Host exits during sidecar teardown
+
+- **WHEN** host shutdown occurs before sidecar teardown is confirmed
+- **THEN** the saved share row remains in `stopping` state
+- **AND** startup does not restore it as an active share
+
+#### Scenario: Host exits through a drop-only path during teardown
+
+- **WHEN** the terminal disconnects while a sidecar teardown is pending
+- **THEN** the saved share row remains in `stopping` state
+- **AND** startup does not restore it as an active share
+
+#### Scenario: Failed teardown remains retryable
+
+- **WHEN** a sidecar teardown command or teardown-worker spawn fails
+- **THEN** the teardown plan remains available for the next explicit Stop
+- **AND** only one teardown attempt runs at a time
+
+#### Scenario: Healthy active share keeps its restore intent on quit
+
+- **WHEN** the host exits while a Tailscale share is active and not stopping
+- **THEN** its saved `up` row remains available for session restore
+
+#### Scenario: Failed startup without a teardown plan does not create a retry row
+
+- **WHEN** a Tailscale share failed before acquiring a sidecar teardown plan
+- **THEN** shutdown does not create a `stopping` row for it

@@ -334,6 +334,16 @@ pub trait WorktreeAuxStore {
         state: &str,
     ) -> Result<()>;
 
+    /// Mark this share generation as stopping without replacing a row owned by another
+    /// generation. Preserve an existing endpoint; create a row only when no row exists.
+    fn mark_share_stopping_if_owned(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+    ) -> Result<bool>;
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>>;
 

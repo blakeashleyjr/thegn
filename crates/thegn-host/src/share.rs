@@ -2,13 +2,13 @@
 //!
 //! It manages per-worktree `bore` (or future) tunnel-client children as
 //! **background subprocesses** (not PTY panes). Each share runs on its own OS thread that drives
-//! [`thegn_svc::share`] — spawn the client, wait for its URL, then block on
+//! `thegn_svc::share` — spawn the client, wait for its URL, then block on
 //! the child — and reports state back over a tokio mpsc channel, pulsing the
 //! `TerminalWaker` exactly as the config/LSP/refresh producers do.
 //!
 //! The supervisor itself is pure bookkeeping (no DB, no rendering). Its event
 //! persistence projection is generation-fenced; the loop re-syncs the
-//! [`crate::chrome::FrameModel`] from [`ShareSupervisor::views`].
+//! `crate::chrome::FrameModel` from `ShareSupervisor::views`.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,6 +62,12 @@ pub(crate) enum SharePersist {
         generation: u64,
         provider: String,
         url: String,
+    },
+    MarkStopping {
+        worktree: String,
+        port: u16,
+        generation: u64,
+        provider: String,
     },
     DeleteIfOwned {
         worktree: String,
@@ -148,6 +154,24 @@ pub(crate) fn apply_share_persist(db: &thegn_core::db::Db, op: SharePersist) {
                 tracing::debug!(target: "thegn::db", %error, "share persist failed");
             }
         }
+        SharePersist::MarkStopping {
+            worktree,
+            port,
+            generation,
+            provider,
+        } => match db.mark_share_stopping_if_owned(&worktree, port, generation, &provider) {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(
+                target: "thegn::db",
+                %worktree,
+                port,
+                generation,
+                "stale share stopping write left another generation intact"
+            ),
+            Err(error) => {
+                tracing::debug!(target: "thegn::db", %error, "share stopping persist failed");
+            }
+        },
         SharePersist::DeleteIfOwned {
             worktree,
             port,
@@ -328,7 +352,7 @@ struct ServeTeardown {
     serve: thegn_svc::share::ServePlan,
 }
 
-/// Cross-thread handle to one running share: lets [`ShareSupervisor::stop`] /
+/// Cross-thread handle to one running share: lets `ShareSupervisor::stop` /
 /// shutdown signal and tear it down. A `Process` share carries a `pid` to
 /// SIGTERM; a `SidecarServe` share carries a `teardown` to run `down_argv`.
 struct Shared {
@@ -338,6 +362,51 @@ struct Shared {
     stop_failed: AtomicBool,
     stop: Mutex<Option<thegn_svc::share::StopHandle>>,
     teardown: Mutex<Option<ServeTeardown>>,
+}
+
+fn take_teardown(shared: &Shared) -> Option<ServeTeardown> {
+    shared.teardown.lock().unwrap().take()
+}
+
+fn claim_teardown_for_stop(shared: &Shared) -> Option<ServeTeardown> {
+    take_teardown(shared)
+}
+
+fn claim_teardown_for_supervisor(shared: &Shared) -> Option<ServeTeardown> {
+    take_teardown(shared)
+}
+
+fn release_teardown(shared: &Shared, teardown: ServeTeardown) {
+    let mut slot = shared.teardown.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(teardown);
+    }
+}
+
+fn restore_unstarted_teardown(shared: &Shared, pending: &Mutex<Option<ServeTeardown>>) {
+    if let Some(teardown) = pending.lock().unwrap().take() {
+        release_teardown(shared, teardown);
+    }
+}
+
+fn retain_teardown_on_failure(
+    shared: &Shared,
+    teardown: ServeTeardown,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    if result.is_err() {
+        release_teardown(shared, teardown);
+    }
+    result
+}
+
+fn run_teardown_attempt(
+    shared: &Shared,
+    teardown: ServeTeardown,
+    run: impl FnOnce(&ServeTeardown) -> Result<(), String>,
+) -> Result<(), String> {
+    let result = run(&teardown);
+    retain_teardown_on_failure(shared, teardown, result)
 }
 
 impl Shared {
@@ -394,7 +463,10 @@ impl ShareInstance {
             }
         }
         // Sidecar-serve teardown shells into the VPN sidecar; do it off the loop.
-        if let Some(td) = self.shared.teardown.lock().unwrap().clone() {
+        if let Some(td) = claim_teardown_for_stop(&self.shared) {
+            let pending_teardown = Arc::new(Mutex::new(Some(td)));
+            let worker_teardown = pending_teardown.clone();
+            let worker_shared = self.shared.clone();
             let tx = self.event_tx.clone();
             let waker = self.event_waker.clone();
             let worker_tx = tx.clone();
@@ -405,11 +477,18 @@ impl ShareInstance {
             let provider = self.provider;
             let spawn = thegn_core::thread_name::try_spawn_named("thegn-share-dn", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-                let event = match thegn_svc::share::serve_down_for_worktree(
-                    &td.sidecar,
-                    std::path::Path::new(&worktree),
-                    &td.serve,
-                ) {
+                let Some(td) = worker_teardown.lock().unwrap().take() else {
+                    return;
+                };
+                let result = run_teardown_attempt(&worker_shared, td, |td| {
+                    thegn_svc::share::serve_down_for_worktree(
+                        &td.sidecar,
+                        std::path::Path::new(&worktree),
+                        &td.serve,
+                    )
+                    .map_err(|error| error.to_string())
+                });
+                let event = match result {
                     Ok(()) => ShareEvent::Down {
                         worktree,
                         port,
@@ -436,6 +515,7 @@ impl ShareInstance {
                 }
             });
             if let Err(error) = spawn {
+                restore_unstarted_teardown(&self.shared, &pending_teardown);
                 tracing::warn!(%error, "could not spawn share teardown worker");
                 if let Some(tx) = tx
                     && let Err(send_error) = tx.send(ShareEvent::Failed {
@@ -463,7 +543,7 @@ impl ShareInstance {
 }
 
 /// Tracks the live ingress shares. An event-loop local, mirroring
-/// [`crate::pins::PinSupervisor`].
+/// `crate::pins::PinSupervisor`.
 #[derive(Default)]
 pub struct ShareSupervisor {
     instances: Vec<ShareInstance>,
@@ -858,17 +938,30 @@ impl ShareSupervisor {
     }
 
     /// Immediately kill every child (teardown on quit).
-    pub fn shutdown_all(&mut self) -> Vec<(String, u16, u64)> {
+    pub(crate) fn shutdown_all(&mut self) -> Vec<SharePersist> {
         let stopping = self
             .instances
             .iter()
-            .filter(|instance| matches!(instance.state, ShareState::Stopping))
-            .map(|instance| {
-                (
-                    instance.worktree.clone(),
-                    instance.port,
-                    instance.generation,
-                )
+            .filter_map(|instance| {
+                let teardown_uncertain = matches!(instance.state, ShareState::Stopping)
+                    || (matches!(instance.state, ShareState::Failed(_))
+                        && instance.shared.teardown.lock().unwrap().is_some());
+                if provider_teardown_is_shared(instance.provider) && teardown_uncertain {
+                    Some(SharePersist::MarkStopping {
+                        worktree: instance.worktree.clone(),
+                        port: instance.port,
+                        generation: instance.generation,
+                        provider: instance.provider.to_string(),
+                    })
+                } else if matches!(instance.state, ShareState::Stopping) {
+                    Some(SharePersist::DeleteIfOwned {
+                        worktree: instance.worktree.clone(),
+                        port: instance.port,
+                        generation: instance.generation,
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
         for i in &self.instances {
@@ -890,18 +983,21 @@ impl ShareSupervisor {
     }
 }
 
-/// Kill every tunnel child when the supervisor is dropped (audit run.rs:15915):
-/// the only explicit teardown (`shutdown_all`) was reached solely on the
-/// signal-shutdown path, so `q`/palette-quit/QuitKill leaked the tunnel
-/// children as orphans (the local port stayed publicly exposed, and the next
-/// launch's resurrection spawned a *second* tunnel for the same port). Dropping
-/// `event_loop`'s supervisor now reaps them on every exit path, including
-/// panics. `ShareInstance::kill` is idempotent, so an explicit `shutdown_all`
-/// before drop is harmless.
+/// Kill children and persist uncertain sidecar teardown on every supervisor
+/// exit path. Explicit `shutdown_all` empties the supervisor first, so Drop
+/// does not repeat its teardown or persistence work.
 impl Drop for ShareSupervisor {
     fn drop(&mut self) {
-        for i in &self.instances {
-            i.kill_now();
+        self.recover_on_drop(|op| {
+            crate::db_task::persist_critical(move |db| apply_share_persist(db, op));
+        });
+    }
+}
+
+impl ShareSupervisor {
+    fn recover_on_drop(&mut self, mut persist: impl FnMut(SharePersist)) {
+        for op in self.shutdown_all() {
+            persist(op);
         }
     }
 }
@@ -1059,16 +1155,26 @@ fn supervise(
             );
             match share::serve_up_for_worktree(&sidecar, std::path::Path::new(&worktree), &serve) {
                 Ok(url) => {
-                    *shared.teardown.lock().unwrap() = Some(ServeTeardown {
-                        sidecar,
+                    let teardown_sidecar = sidecar.clone();
+                    let teardown = ServeTeardown {
+                        sidecar: teardown_sidecar.clone(),
                         serve: serve.clone(),
-                    });
+                    };
+                    *shared.teardown.lock().unwrap() = Some(teardown);
                     if shared.shutdown.load(Ordering::SeqCst) {
-                        match share::serve_down_for_worktree(
-                            &shared.teardown.lock().unwrap().as_ref().unwrap().sidecar,
-                            std::path::Path::new(&worktree),
-                            &serve,
-                        ) {
+                        let Some(teardown) = claim_teardown_for_supervisor(&shared) else {
+                            // The stop path already claimed teardown and will report its result.
+                            return;
+                        };
+                        let result = run_teardown_attempt(&shared, teardown, |td| {
+                            share::serve_down_for_worktree(
+                                &teardown_sidecar,
+                                std::path::Path::new(&worktree),
+                                &td.serve,
+                            )
+                            .map_err(|error| error.to_string())
+                        });
+                        match result {
                             Ok(()) => emit(ShareEvent::Down {
                                 worktree,
                                 port,
@@ -1234,6 +1340,65 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_teardown_has_one_claimant_and_releases_the_mutex_before_work() {
+        fn check_race(stop_claims_first: bool) {
+            let shared = Shared::new();
+            *shared.teardown.lock().unwrap() = Some(ServeTeardown {
+                sidecar: "example-sidecar".into(),
+                serve: thegn_svc::share::ServePlan {
+                    up_argv: Vec::new(),
+                    down_argv: Vec::new(),
+                    scheme: "https".into(),
+                    port: 3000,
+                },
+            });
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            let teardown_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let terminal_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let worker_shared = shared.clone();
+            let worker_entered = entered.clone();
+            let worker_release = release.clone();
+            let worker_teardown_count = teardown_count.clone();
+            let worker_terminal_count = terminal_count.clone();
+            let worker = std::thread::spawn(move || {
+                let claimed = if stop_claims_first {
+                    claim_teardown_for_stop(&worker_shared)
+                } else {
+                    claim_teardown_for_supervisor(&worker_shared)
+                };
+                let Some(claimed) = claimed else {
+                    return;
+                };
+                let result = run_teardown_attempt(&worker_shared, claimed, |_| {
+                    worker_entered.wait();
+                    // Model the blocking sidecar command while keeping the shared mutex free.
+                    worker_release.wait();
+                    Ok(())
+                });
+                assert!(result.is_ok());
+                worker_teardown_count.fetch_add(1, Ordering::SeqCst);
+                worker_terminal_count.fetch_add(1, Ordering::SeqCst);
+            });
+            entered.wait();
+            let other_claim = if stop_claims_first {
+                claim_teardown_for_supervisor(&shared)
+            } else {
+                claim_teardown_for_stop(&shared)
+            };
+            assert!(other_claim.is_none());
+            assert!(shared.teardown.lock().unwrap().is_none());
+            release.wait();
+            worker.join().expect("teardown claimant exits");
+            assert_eq!(teardown_count.load(Ordering::SeqCst), 1);
+            assert_eq!(terminal_count.load(Ordering::SeqCst), 1);
+        }
+
+        check_race(true);
+        check_race(false);
+    }
+
+    #[test]
     fn on_event_transitions_and_views() {
         let mut sup = ShareSupervisor::new();
         // Seed an instance without spawning a thread (test the bookkeeping).
@@ -1393,16 +1558,55 @@ mod tests {
             event_tx: None,
             event_waker: None,
         });
+        let failed_claim = claim_teardown_for_stop(&shared).expect("failed teardown claim");
+        assert!(
+            run_teardown_attempt(&shared, failed_claim, |_| {
+                Err("sidecar unavailable".into())
+            })
+            .is_err()
+        );
+        assert!(shared.teardown.lock().unwrap().is_some());
+
         let mut retries = 0;
         let stopped = sup.stop_with("/wt", Some(443), |instance| {
-            assert!(instance.shared.teardown.lock().unwrap().is_some());
-            retries += 1;
-            Ok(())
+            let teardown = claim_teardown_for_stop(&instance.shared)
+                .ok_or_else(|| "retry plan missing".to_string())?;
+            run_teardown_attempt(&instance.shared, teardown, |_| {
+                retries += 1;
+                Ok(())
+            })
         });
         assert_eq!(retries, 1);
         assert!(stopped.removed.is_empty());
         assert_eq!(stopped.pending, vec![(443, 9)]);
         assert!(matches!(sup.instances[0].state, ShareState::Stopping));
+    }
+
+    #[test]
+    fn failed_teardown_worker_spawn_restores_the_claimed_plan() {
+        let shared = Shared::new();
+        *shared.teardown.lock().unwrap() = Some(ServeTeardown {
+            sidecar: "example-sidecar".into(),
+            serve: thegn_svc::share::ServePlan {
+                up_argv: Vec::new(),
+                down_argv: Vec::new(),
+                scheme: "https".into(),
+                port: 443,
+            },
+        });
+        let claimed = claim_teardown_for_stop(&shared).expect("claimed teardown");
+        let pending = Mutex::new(Some(claimed));
+        restore_unstarted_teardown(&shared, &pending);
+        assert!(pending.lock().unwrap().is_none());
+        assert_eq!(
+            shared
+                .teardown
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|td| td.sidecar.as_str()),
+            Some("example-sidecar")
+        );
     }
 
     #[test]
@@ -1992,7 +2196,7 @@ mod tests {
     }
 
     #[test]
-    fn stopping_share_is_deleted_on_quit_before_down_and_not_restored() {
+    fn stopping_sidecar_share_is_retained_as_stopping_on_quit() {
         let db = thegn_core::db::Db::open_memory().expect("in-memory database");
         let generation = 102;
         apply_share_persist(
@@ -2001,7 +2205,7 @@ mod tests {
                 worktree: "/wt".into(),
                 port: 3000,
                 generation,
-                provider: "bore".into(),
+                provider: "tailscale".into(),
                 url: "https://a.test".into(),
             },
         );
@@ -2010,7 +2214,7 @@ mod tests {
             worktree: "/wt".into(),
             port: 3000,
             generation,
-            provider: "bore",
+            provider: "tailscale",
             public: true,
             state: ShareState::Up(PublicEndpoint::parse_url("https://a.test").expect("valid URL")),
             shared: Shared::new(),
@@ -2021,22 +2225,209 @@ mod tests {
         let stopped = sup.stop_with("/wt", Some(3000), |_| Ok(()));
         assert_eq!(stopped.pending, vec![(3000, generation)]);
 
-        // Quit may run before the worker's Down reaches the loop. shutdown_all
-        // returns exactly the stopping owner, and startup only restores "up" rows.
+        // Quit may happen while the detached sidecar teardown is still running.
+        // Preserve a retryable row so startup will not resurrect the share as up.
         let stopping = sup.shutdown_all();
-        assert_eq!(stopping, vec![("/wt".to_string(), 3000, generation)]);
-        for (worktree, port, generation) in stopping {
-            apply_share_persist(
-                &db,
-                SharePersist::DeleteIfOwned {
-                    worktree,
-                    port,
-                    generation,
-                },
-            );
+        assert!(matches!(
+            stopping.as_slice(),
+            [SharePersist::MarkStopping { generation: g, .. }] if *g == generation
+        ));
+        for op in stopping {
+            apply_share_persist(&db, op);
         }
         let rows = db.list_shares().expect("list saved shares");
-        assert!(!rows.iter().any(|row| row.state == "up"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "stopping");
+        assert_eq!(rows[0].public_url.as_deref(), Some("https://a.test"));
+        assert_eq!(
+            restore_plan(&rows[0], std::process::id(), |_| None),
+            RestorePlan::Leave
+        );
+    }
+
+    #[test]
+    fn mark_stopping_is_generation_fenced_and_inserts_only_when_absent() {
+        let db = thegn_core::db::Db::open_memory().expect("in-memory database");
+        apply_share_persist(
+            &db,
+            SharePersist::Upsert {
+                worktree: "/wt".into(),
+                port: 443,
+                generation: 201,
+                provider: "tailscale".into(),
+                url: "https://owned.test".into(),
+            },
+        );
+        let owner = thegn_core::models::ShareOwner {
+            pid: 4242,
+            start_ticks: 99,
+        };
+        assert!(
+            db.set_share_owner("/wt", 443, 201, owner)
+                .expect("set owner")
+        );
+        apply_share_persist(
+            &db,
+            SharePersist::MarkStopping {
+                worktree: "/wt".into(),
+                port: 443,
+                generation: 202,
+                provider: "tailscale".into(),
+            },
+        );
+        let row = db.list_shares().expect("list shares").remove(0);
+        assert_eq!(row.generation, 201);
+        assert_eq!(row.state, "up");
+        assert_eq!(row.public_url.as_deref(), Some("https://owned.test"));
+        assert_eq!(row.owner, Some(owner));
+
+        apply_share_persist(
+            &db,
+            SharePersist::MarkStopping {
+                worktree: "/wt".into(),
+                port: 443,
+                generation: 201,
+                provider: "tailscale".into(),
+            },
+        );
+        let row = db.list_shares().expect("list shares").remove(0);
+        assert_eq!(row.state, "stopping");
+        assert_eq!(row.public_url.as_deref(), Some("https://owned.test"));
+        assert_eq!(row.owner, Some(owner));
+
+        let empty = thegn_core::db::Db::open_memory().expect("in-memory database");
+        let mut in_flight = ShareSupervisor::new();
+        in_flight.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 8443,
+            generation: 203,
+            provider: "tailscale",
+            public: true,
+            state: ShareState::Stopping,
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        for op in in_flight.shutdown_all() {
+            apply_share_persist(&empty, op);
+        }
+        let row = empty.list_shares().expect("list inserted row").remove(0);
+        assert_eq!(row.generation, 203);
+        assert_eq!(row.state, "stopping");
+        assert_eq!(row.public_url, None);
+    }
+
+    #[test]
+    fn process_provider_quit_still_deletes_a_stopped_row() {
+        let db = thegn_core::db::Db::open_memory().expect("in-memory database");
+        let generation = 204;
+        apply_share_persist(
+            &db,
+            SharePersist::Upsert {
+                worktree: "/wt".into(),
+                port: 3000,
+                generation,
+                provider: "bore".into(),
+                url: "https://bore.test".into(),
+            },
+        );
+        let mut sup = ShareSupervisor::new();
+        sup.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation,
+            provider: "bore",
+            public: true,
+            state: ShareState::Stopping,
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        for op in sup.shutdown_all() {
+            apply_share_persist(&db, op);
+        }
+        assert!(db.list_shares().expect("list shares").is_empty());
+    }
+
+    #[test]
+    fn shutdown_preserves_active_restore_intent_and_ignores_failed_startup() {
+        let db = thegn_core::db::Db::open_memory().expect("in-memory database");
+        apply_share_persist(
+            &db,
+            SharePersist::Upsert {
+                worktree: "/wt".into(),
+                port: 443,
+                generation: 206,
+                provider: "tailscale".into(),
+                url: "https://active.test".into(),
+            },
+        );
+        let mut sup = ShareSupervisor::new();
+        sup.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 443,
+            generation: 206,
+            provider: "tailscale",
+            public: true,
+            state: ShareState::Up(
+                PublicEndpoint::parse_url("https://active.test").expect("valid URL"),
+            ),
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        sup.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 444,
+            generation: 207,
+            provider: "tailscale",
+            public: true,
+            state: ShareState::Failed("startup failed".into()),
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        for op in sup.shutdown_all() {
+            apply_share_persist(&db, op);
+        }
+        let rows = db.list_shares().expect("list shares");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 206);
+        assert_eq!(rows[0].state, "up");
+        assert_eq!(rows[0].public_url.as_deref(), Some("https://active.test"));
+    }
+
+    #[test]
+    fn drop_recovery_persists_stopping_for_an_uncertain_sidecar_exit() {
+        let db = thegn_core::db::Db::open_memory().expect("in-memory database");
+        let generation = 205;
+        apply_share_persist(
+            &db,
+            SharePersist::Upsert {
+                worktree: "/wt".into(),
+                port: 443,
+                generation,
+                provider: "tailscale".into(),
+                url: "https://drop.test".into(),
+            },
+        );
+        let mut sup = ShareSupervisor::new();
+        sup.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 443,
+            generation,
+            provider: "tailscale",
+            public: true,
+            state: ShareState::Stopping,
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        sup.recover_on_drop(|op| apply_share_persist(&db, op));
+        let rows = db.list_shares().expect("list shares");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "stopping");
+        assert_eq!(rows[0].generation, generation);
     }
 
     #[test]

@@ -789,6 +789,24 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn mark_share_stopping_if_owned(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+    ) -> Result<bool> {
+        let generation = encode_share_generation(generation);
+        let changed = self.conn().execute(
+            "INSERT INTO shares(worktree,local_port,provider,public_url,state,created_at,generation)
+             VALUES(?1,?2,?3,NULL,'stopping',?4,?5)
+             ON CONFLICT(worktree,local_port) DO UPDATE SET state='stopping'
+             WHERE shares.generation=excluded.generation",
+            params![worktree, local_port as i64, provider, util::now(), generation],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>> {
         let mut stmt = self.conn().prepare(
