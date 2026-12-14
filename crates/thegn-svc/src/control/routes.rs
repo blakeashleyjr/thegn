@@ -261,11 +261,6 @@ pub static ROUTES: &[Route] = &[
     route("/v1/calendar/clocks", &["calendar.clocks"], || {
         get(http::calendar_clocks)
     }),
-    route(
-        "/v1/calendar/sources/{account}/events",
-        &["calendar.ingest"],
-        || post(http::calendar_ingest),
-    ),
     route("/v1/pairings", &["pairings.list", "pairings.issue"], || {
         get(http::list_pairings).post(http::issue_pairing)
     }),
@@ -386,11 +381,6 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("plugins.status", "GET", "/v1/plugins/status"),
     ("calendar.events", "GET", "/v1/calendar/events"),
     ("calendar.clocks", "GET", "/v1/calendar/clocks"),
-    (
-        "calendar.ingest",
-        "POST",
-        "/v1/calendar/sources/{account}/events",
-    ),
     ("pairings.list", "GET", "/v1/pairings"),
     ("pairings.issue", "POST", "/v1/pairings"),
     ("pairings.revoke", "DELETE", "/v1/pairings/{id}"),

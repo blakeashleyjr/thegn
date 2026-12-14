@@ -2299,13 +2299,6 @@ pub struct CalendarQuery {
     to: String,
 }
 
-/// The ingest body: the same `CalEvent` shape a `command` plugin emits, so one
-/// contract serves both a polled plugin and a pushing daemon.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct CalendarIngestBody {
-    events: Vec<thegn_core::calendar::CalEvent>,
-}
-
 pub(super) async fn calendar_events(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -2334,21 +2327,6 @@ pub(super) async fn calendar_clocks(
     }
     match state.api.calendar_clocks().await {
         Ok(clocks) => axum::Json(json!({ "clocks": clocks })).into_response(),
-        Err(e) => e.into_response(),
-    }
-}
-
-pub(super) async fn calendar_ingest(
-    State(state): State<ControlState>,
-    headers: HeaderMap,
-    axum::extract::Path(account): axum::extract::Path<String>,
-    body: axum::Json<CalendarIngestBody>,
-) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::CalendarIngest, &account).await {
-        return r;
-    }
-    match state.api.calendar_ingest(&account, body.0.events).await {
-        Ok(stored) => axum::Json(json!({ "stored": stored })).into_response(),
         Err(e) => e.into_response(),
     }
 }

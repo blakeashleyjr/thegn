@@ -418,10 +418,9 @@ explicit environment selection. A successful create or dispatch MUST leave
 the selected environment pinned to the worktree.
 
 MCP SHALL expose `git.stage` and `git.commit` with the same `git` scope and
-control-route authorization used by the control socket. It SHALL expose
-`calendar.ingest` under `write` scope, with a required account id and an array
-of calendar event objects. The MCP schema and router MUST reject malformed
-argument shapes before forwarding them to the daemon.
+control-route authorization used by the control socket. The MCP schema and
+router MUST reject malformed argument shapes before forwarding them to the
+daemon.
 
 MCP SHALL leave `sessions.detach` and `merge.clear` unexposed while their
 capabilities remain cataloged: MCP does not own a session client id to detach,
@@ -440,13 +439,6 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 - **WHEN** an MCP client calls `git.stage` or `git.commit` with `--scopes git`
 - **THEN** the request uses the matching control route and is authorized by the
   control socket's Git scope check
-
-#### Scenario: Calendar ingestion uses the write control grant
-
-- **WHEN** an MCP client calls `calendar.ingest` with a valid account and event
-  array under `--scopes write`
-- **THEN** the request uses the matching control route and is authorized by the
-  control socket's write scope check
 
 #### Scenario: Malformed arguments are rejected before the daemon is called
 

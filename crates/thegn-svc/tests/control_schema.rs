@@ -20,7 +20,7 @@ use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
 use thegn_svc::control::http::{
-    AgentSessionsQuery, AttachQuery, CalendarIngestBody, CalendarQuery, CommentBody, CommitBody,
+    AgentSessionsQuery, AttachQuery, CalendarQuery, CommentBody, CommitBody,
     DetachBody, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
     IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody,
     SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
@@ -105,7 +105,6 @@ fn wire_schema() -> serde_json::Value {
         CommitBody,
         MergeBody,
         CalendarQuery,
-        CalendarIngestBody,
         AgentSessionsQuery,
         EventsQuery,
         AttachQuery,
@@ -179,6 +178,19 @@ fn removed_browser_drive_is_absent_from_generated_contract_inputs() {
     let proto = include_str!("../proto/thegn/control/v1/control.proto");
     assert!(!proto.contains("DriveBrowser"));
     assert!(!proto.contains("DriveBrowserRequest"));
+}
+
+#[test]
+fn retired_calendar_ingest_is_absent_from_generated_contract_inputs() {
+    let schema = wire_schema();
+    let routes = schema.get("routes").unwrap().as_array().unwrap();
+    assert!(!routes.iter().any(|route| {
+        route.get("cap").and_then(serde_json::Value::as_str) == Some("calendar.ingest")
+    }));
+    assert!(!schema.to_string().contains("calendar.ingest"));
+
+    let proto = include_str!("../proto/thegn/control/v1/control.proto");
+    assert!(!proto.contains("CalendarIngest"));
 }
 
 /// Every DTO an HTTP handler accepts must appear in the published contract.

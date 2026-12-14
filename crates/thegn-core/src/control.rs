@@ -374,10 +374,6 @@ pub enum Verb {
     CalendarEvents,
     /// Read the resolved world clocks.
     CalendarClocks,
-    /// Push events INTO a source's own cache — how a daemon-style plugin
-    /// contributes a calendar. Not a mutation of any upstream provider; thegn
-    /// stays read-only towards those.
-    CalendarIngest,
     Events,
     LeaseStatus,
     Me,
@@ -626,7 +622,6 @@ impl Verb {
         Verb::MergeClear,
         Verb::CalendarEvents,
         Verb::CalendarClocks,
-        Verb::CalendarIngest,
         Verb::Events,
         Verb::LeaseStatus,
         Verb::Me,
@@ -810,7 +805,6 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::KillSession
         | Verb::OpenWorktree
         | Verb::OpenEditor
-        | Verb::CalendarIngest
         | Verb::NotifyPush
         | Verb::McpProxyReload
         | Verb::ProjectCreate
@@ -1327,7 +1321,6 @@ mod tests {
             OpenEditor,
             Split,
             RecordSession,
-            CalendarIngest,
             NotifyPush,
             McpProxyReload,
             ProjectCreate,

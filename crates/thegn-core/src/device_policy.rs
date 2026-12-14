@@ -53,7 +53,6 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::MergeClear
         | Verb::CalendarEvents
         | Verb::CalendarClocks
-        | Verb::CalendarIngest
         | Verb::Events
         | Verb::LeaseStatus
         | Verb::Me

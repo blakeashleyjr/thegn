@@ -1404,7 +1404,6 @@ async fn fetch_state(
         // and `POST /v1/dispatches/{id}/status` do; no extra interlock.
         "git.stage"
         | "git.commit"
-        | "calendar.ingest"
         | "sessions.resize"
         | "sessions.split"
         | "worktrees.open"
@@ -2156,7 +2155,6 @@ mod tests {
         assert!(allowed.contains(&"sessions.open"), "{allowed:?}");
         assert!(allowed.contains(&"sessions.kill"), "{allowed:?}");
         assert!(allowed.contains(&"editor.open"), "{allowed:?}");
-        assert!(allowed.contains(&"calendar.ingest"), "{allowed:?}");
         assert!(!allowed.contains(&"git.stage"), "{allowed:?}");
         assert!(!allowed.contains(&"git.commit"), "{allowed:?}");
         assert!(!allowed.contains(&"sessions.input"), "{allowed:?}");

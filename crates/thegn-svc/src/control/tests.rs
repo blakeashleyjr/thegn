@@ -1501,6 +1501,25 @@ async fn control_unknown_route_404() {
 
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
+async fn retired_calendar_ingest_route_returns_control_not_found() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/calendar/sources/fixture/events")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"events":[]}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::NOT_FOUND, super::ControlErrorCode::NotFound)
+    );
+}
+
+#[tokio::test]
 async fn assembled_control_router_keeps_tonic_fallback() {
     let r = rig(false);
     let assembled =

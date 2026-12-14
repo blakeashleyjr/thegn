@@ -1639,9 +1639,7 @@ pub trait ControlApi: Send + Sync + 'static {
     ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>>;
 
     // --- calendar -----------------------------------------------------------
-    // The third plugin surface: a daemon-style integration that runs on its own
-    // schedule can read the merged calendar and push its own events in, rather
-    // than being polled as a subprocess.
+    // Read-only calendar surfaces expose the merged calendar and resolved clocks.
     //
     // Defaulted to `Unsupported` so transport-only impls and test fakes need no
     // wiring, following the `publish_pairing` precedent.
@@ -1668,22 +1666,6 @@ pub trait ControlApi: Send + Sync + 'static {
     /// home's local dates at the same instant, in `-2..=2`), and `is_home`.
     fn calendar_clocks(&self) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("calendar is not configured")) })
-    }
-
-    /// Push events into one source's cache. Returns how many were stored.
-    ///
-    /// This is *ingest*, not a write to an upstream provider — thegn stays
-    /// read-only towards those.
-    fn calendar_ingest<'a>(
-        &'a self,
-        _account: &'a str,
-        _events: Vec<thegn_core::calendar::CalEvent>,
-    ) -> BoxFuture<'a, ControlResult<usize>> {
-        Box::pin(async {
-            Err(ControlError::Unimplemented(
-                "calendar ingest is not enabled",
-            ))
-        })
     }
 
     /// Cached PR status, one row per worktree with a `pr_cache` entry (the

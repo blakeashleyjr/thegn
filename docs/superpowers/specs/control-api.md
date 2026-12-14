@@ -113,7 +113,6 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/automations/test` | `automations.test` | `read` | `stable` | `http grpc cli mcp plugin` | `AutomationTestRequest` | `AutomationTestReply` | Purely evaluate one automation rule against an event fixture |
 | `GET /v1/calendar/clocks` | `calendar.clocks` | `read` | `stable` | `http grpc cli mcp plugin` | — | `{clocks}` | Resolved world clocks |
 | `GET /v1/calendar/events` | `calendar.events` | `read` | `stable` | `http grpc cli mcp plugin` | `CalendarQuery` | `{events, skipped_rows, incomplete}` | Merged calendar events over a date window |
-| `POST /v1/calendar/sources/{account}/events` | `calendar.ingest` | `write` | `stable` | `http grpc cli mcp plugin` | `CalendarIngestBody` | `{stored}` | Push events into a calendar source's own cache |
 | `GET /v1/ci/logs` | `ci.logs` | `read` | `stable` | `http cli mcp` | `{worktree, run, job, tail_lines}` | `CiLogsReply` | Bounded, redacted cached CI job logs |
 | `GET /v1/ci/runs` | `ci.runs` | `read` | `stable` | `http cli mcp` | `{worktree, limit}` | `CiRunsReply` | Cached CI run and job metadata for a worktree |
 | `POST /v1/daemon/shutdown` | `daemon.shutdown` | `admin` | `stable` | `http cli` | — | `{shutdown}` | Shut the daemon down |
