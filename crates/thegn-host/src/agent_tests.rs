@@ -2702,6 +2702,29 @@ fn native_open_spec_does_not_exec_prefix_the_probe_chain() {
 }
 
 #[test]
+fn native_open_spec_quotes_a_workdir_with_spaces_and_metacharacters() {
+    // Regression: the workdir was spliced into `cd <workdir>` unquoted, so a
+    // configured `workdir` with a space (or `;`) split the cd and ran the rest.
+    let n = NativeShell {
+        provider: thegn_svc::provider::Provider::Sprites(
+            thegn_svc::provider::SpritesProvider::new("", "t", "s"),
+        ),
+        provider_name: "sprites".into(),
+        sandbox_id: "s".into(),
+        inner: "exec sh -l".into(),
+        workdir: "/work space/a;b".into(),
+        env: vec![],
+    };
+    for spec in [n.open_spec(80, 24), n.open_spec_clean(80, 24)] {
+        let script = spec.argv.last().cloned().unwrap_or_default();
+        assert!(
+            script.starts_with("cd '/work space/a;b' 2>/dev/null; "),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn clean_shell_inner_is_rc_free_with_sh_fallback() {
     let clean = clean_shell_inner();
     // Plain bash is the requested fallback and must skip every startup file.

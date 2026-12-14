@@ -1427,6 +1427,20 @@ host provisioning steps or record the success marker.
 - **THEN** its plan omits closure transfer, profile installation, substitution,
   and home-manager activation steps that require Nix
 
+### Requirement: Host-parity home closure pushes are bounded and best-effort
+
+When host-parity provisioning pushes the host home closure to a configured
+binary cache, thegn SHALL run the host's `nix copy` under a 75-second process
+supervision deadline. A timeout, missing Nix executable, or copy failure SHALL
+produce a warning without exposing the cache URL or raw subprocess diagnostics,
+and provisioning SHALL continue so the sandbox can use its other substituters.
+
+#### Scenario: Hosted-cache push exceeds its deadline
+
+- **WHEN** the host-side Nix copy does not finish within 75 seconds
+- **THEN** the process is terminated, the warning reports the timeout without
+  revealing cache credentials, and sandbox provisioning continues
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite
