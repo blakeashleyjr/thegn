@@ -152,8 +152,9 @@ generation. Reload failures SHALL be logged with a useful reason.
 The configured `listen` value SHALL parse as a `SocketAddr`; invalid values
 MUST be reported by start, opted-in agent routing and doctor, and MUST NOT
 silently select the loopback default. A child that remains alive but fails its
-authenticated readiness window SHALL be terminated through its owned process
-handle and reaped before the next spawn attempt.
+authenticated identity probe after spawn SHALL be terminated through its owned
+process handle and reaped before the next spawn attempt, including when the
+probe reports a foreign or nonresponsive listener.
 
 #### Scenario: A replacement fails after the old daemon stops
 
@@ -262,7 +263,10 @@ only in the proxy process's memory: it MUST NOT be written to the state DB,
 logs, status output, or debug formatting, and the host MUST pass providers to
 the daemon by reference, resolving SecretRefs inside the proxy process.
 The host-owned attribution secret SHALL be read only after validating its owner,
-permissions, link count and bounded size with the shared secret-file policy.
+private permissions (no group or world access), link count and bounded size
+with the strict shared secret-file policy. Up to 128 bytes MAY be read before
+trimming so a 64-digit key may include surrounding whitespace; the trimmed key
+MUST still contain exactly 64 hexadecimal digits.
 An existing file that fails that policy SHALL be refused; the host MUST NOT use
 or silently replace it.
 

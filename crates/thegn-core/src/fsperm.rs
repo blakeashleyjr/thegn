@@ -283,6 +283,20 @@ impl std::error::Error for SecretFileError {}
 /// are refused. The managed store uses the separate stricter no-follow checks above.
 /// The returned string is trimmed; callers treat an empty value as missing.
 pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
+    read_secret_file(path, max_bytes, true)
+}
+
+/// Read a host credential from one open handle and refuse all group or world access.
+/// The returned string is trimmed; callers validate its format after trimming.
+pub fn read_private_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
+    read_secret_file(path, max_bytes, false)
+}
+
+fn read_secret_file(
+    path: &Path,
+    max_bytes: u64,
+    allow_group_access: bool,
+) -> Result<String, SecretFileError> {
     let file = open_regular_file_following(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             match std::fs::symlink_metadata(path) {
@@ -313,7 +327,13 @@ pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String
                 path.display()
             )));
         }
-        if mode & 0o070 != 0 {
+        if !allow_group_access && mode & 0o070 != 0 {
+            return Err(SecretFileError::Refused(format!(
+                "secret file {} is group-accessible (mode {mode:o}); refusing to read it (remove group permission bits)",
+                path.display()
+            )));
+        }
+        if allow_group_access && mode & 0o070 != 0 {
             warn_group_access_once(path);
         }
     }

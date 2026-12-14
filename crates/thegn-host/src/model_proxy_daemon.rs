@@ -91,7 +91,7 @@ fn secret_for_path(path: &std::path::Path) -> Result<Vec<u8>> {
 const ATTRIBUTION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn read_host_secret(path: &std::path::Path) -> Result<Vec<u8>> {
-    let raw = thegn_core::fsperm::read_owner_only_secret_file(path, 64)
+    let raw = thegn_core::fsperm::read_private_secret_file(path, 128)
         .with_context(|| format!("read proxy secret {}", path.display()))?;
     thegn_core::proxy::attribution::parse_secret_hex(&raw)
         .with_context(|| format!("invalid model-proxy secret file {}", path.display()))
@@ -397,7 +397,14 @@ fn write_config(cfg: &ModelProxyConfig) -> Result<PathBuf> {
 /// with the authenticated identity probe before deciding whether to reuse it.
 /// Returns `true` if a process was spawned (it may still lose the bind race).
 pub fn spawn(cfg: &ModelProxyConfig) -> Result<bool> {
-    ensure_spawn_slot()?;
+    spawn_into(cfg, &SPAWNED)
+}
+
+fn spawn_into(
+    cfg: &ModelProxyConfig,
+    spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
+) -> Result<bool> {
+    ensure_spawn_slot(spawned_slot)?;
     let config_file = write_config(cfg)?;
     let secret_file = secret_path();
     let _secret = host_secret()?;
@@ -423,7 +430,7 @@ pub fn spawn(cfg: &ModelProxyConfig) -> Result<bool> {
         let _ = child.kill();
         return Err(error).with_context(|| format!("write {}", pid_path().display()));
     }
-    *SPAWNED
+    *spawned_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
     Ok(true)
@@ -459,6 +466,15 @@ pub fn ensure_running(cfg: &ModelProxyConfig) -> Result<bool> {
 }
 
 fn ensure_running_with_secret(cfg: &ModelProxyConfig, secret: &[u8]) -> Result<bool> {
+    ensure_running_with_secret_using(cfg, secret, &SPAWNED, || spawn(cfg))
+}
+
+fn ensure_running_with_secret_using(
+    cfg: &ModelProxyConfig,
+    secret: &[u8],
+    spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
+    spawn_child: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     let addr = listen_addr(cfg)?;
     let probe = || probe_with(addr, secret);
     match probe() {
@@ -477,27 +493,21 @@ fn ensure_running_with_secret(cfg: &ModelProxyConfig, secret: &[u8]) -> Result<b
             secret_path().display()
         ),
     }
-    spawn(cfg)?;
+    spawn_child()?;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(100));
         match probe() {
             ProbeState::Owned => return Ok(true),
             ProbeState::Down => {}
-            ProbeState::Foreign(reason) => anyhow::bail!(
-                "model-proxy port {} is held by a non-thegn or unauthenticated listener ({reason}); stop it or choose another [model_proxy] listen address",
-                cfg.listen
-            ),
-            ProbeState::Incompatible(version) => anyhow::bail!(
-                "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade or stop it",
-                cfg.listen
-            ),
-            ProbeState::LocalError(reason) => anyhow::bail!(
-                "cannot load model-proxy secret {}: {reason}",
-                secret_path().display()
-            ),
+            failed @ (ProbeState::Foreign(_) | ProbeState::Incompatible(_) | ProbeState::LocalError(_)) => {
+                let diagnostic = probe_diagnostic(cfg, failed);
+                terminate_unready_spawned_child(spawned_slot)
+                    .with_context(|| diagnostic.clone())?;
+                anyhow::bail!("{diagnostic}");
+            }
         }
     }
-    terminate_unready_spawned_child()?;
+    terminate_unready_spawned_child(spawned_slot)?;
     match probe() {
         ProbeState::Owned => Ok(true),
         ProbeState::Down => Ok(false),
@@ -513,6 +523,24 @@ fn ensure_running_with_secret(cfg: &ModelProxyConfig, secret: &[u8]) -> Result<b
             "cannot load model-proxy secret {}: {reason}",
             secret_path().display()
         ),
+    }
+}
+
+fn probe_diagnostic(cfg: &ModelProxyConfig, state: ProbeState) -> String {
+    match state {
+        ProbeState::Foreign(reason) => format!(
+            "model-proxy port {} is held by a non-thegn or unauthenticated listener ({reason}); stop it or choose another [model_proxy] listen address",
+            cfg.listen
+        ),
+        ProbeState::Incompatible(version) => format!(
+            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade or stop it",
+            cfg.listen
+        ),
+        ProbeState::LocalError(reason) => format!(
+            "cannot load model-proxy secret {}: {reason}",
+            secret_path().display()
+        ),
+        ProbeState::Down | ProbeState::Owned => String::new(),
     }
 }
 
@@ -804,6 +832,10 @@ fn applied_after_restart(
     }
 }
 
+fn applied_after_ensure(desired: &ModelProxyConfig) -> Option<ModelProxyConfig> {
+    listen_addr(desired).ok().map(|_| desired.clone())
+}
+
 fn reap_spawned_child() -> bool {
     let mut spawned = SPAWNED
         .lock()
@@ -825,8 +857,10 @@ fn reap_spawned_child() -> bool {
     }
 }
 
-fn ensure_spawn_slot() -> Result<()> {
-    let mut spawned = SPAWNED
+fn ensure_spawn_slot(
+    spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
+) -> Result<()> {
+    let mut spawned = spawned_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let status = match spawned.as_mut() {
@@ -843,10 +877,16 @@ fn ensure_spawn_slot() -> Result<()> {
     }
 }
 
-/// Kill and reap only the child held by our `Child` handle after its readiness
-/// window expired. The handle remains bound to the process we spawned.
-fn terminate_unready_spawned_child() -> Result<()> {
-    let mut spawned = SPAWNED
+/// Kill and reap only the child held by our `Child` handle after a failed
+/// readiness probe. The handle remains bound to the process we spawned.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only by the supervisor thread or one-shot proxy CLI, both off the event loop"
+)]
+fn terminate_unready_spawned_child(
+    spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
+) -> Result<()> {
+    let mut spawned = spawned_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(child) = spawned.as_mut() else {
@@ -1129,7 +1169,7 @@ pub fn spawn_supervisor(cfg: &Config) {
                                 }
                             }
                         }
-                        applied = Some(desired.clone());
+                        applied = applied_after_ensure(&desired);
                     }
                     SupervisorStep::Idle => {}
                 }
@@ -1378,11 +1418,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn host_secret_refuses_a_world_readable_existing_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("secret");
         std::fs::write(
@@ -1390,10 +1427,44 @@ mod tests {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if !set_test_mode(&path, 0o644) {
+            return;
+        }
 
         let error = read_host_secret(&path).unwrap_err();
-        assert!(error.to_string().contains("world-accessible"));
+        assert!(format!("{error:#}").contains("world-accessible"));
+    }
+
+    #[test]
+    fn host_secret_refuses_group_and_world_readable_existing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        for mode in [0o640, 0o644] {
+            let path = directory.path().join(format!("secret-{mode:o}"));
+            std::fs::write(
+                &path,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .unwrap();
+            if !set_test_mode(&path, mode) {
+                return;
+            }
+
+            let error = read_host_secret(&path).unwrap_err();
+            let chain = format!("{error:#}");
+            assert!(chain.contains("accessible"), "{chain}");
+        }
+    }
+
+    #[test]
+    fn host_secret_accepts_a_private_newline_terminated_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("secret");
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(&path, format!("{key}\n")).unwrap();
+        if !set_test_mode(&path, 0o600) {
+            return;
+        }
+        assert_eq!(read_host_secret(&path).unwrap().as_slice(), key.as_bytes());
     }
 
     #[test]
@@ -1439,28 +1510,172 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn readiness_timeout_cleanup_kills_and_reaps_the_owned_child() {
+    fn malformed_cold_start_does_not_block_valid_reload_readiness() {
+        let malformed = ModelProxyConfig {
+            enabled: true,
+            listen: "localhost:8383".into(),
+            ..Default::default()
+        };
+        let mut applied = None;
+        assert_eq!(
+            supervisor_step(&malformed, applied.as_ref()),
+            SupervisorStep::Ensure
+        );
+        assert!(ensure_running_with_secret(&malformed, b"reload-test-secret").is_err());
+        applied = applied_after_ensure(&malformed);
+        assert!(applied.is_none());
+
+        let secret = b"reload-test-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_secret = secret.to_vec();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 128];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            let challenge = request
+                .split("challenge=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let proof = thegn_core::proxy::attribution::identity_proof(&server_secret, challenge);
+            let body = format!(
+                r#"{{"protocol":{},"proof":"{proof}"}}"#,
+                thegn_core::proxy::attribution::IDENTITY_PROTOCOL_VERSION
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let valid = ModelProxyConfig {
+            enabled: true,
+            listen: addr.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(supervisor_step(&valid, applied.as_ref()), SupervisorStep::Ensure);
+        assert!(ensure_running_with_secret(&valid, secret).unwrap());
+        applied = applied_after_ensure(&valid);
+        assert_eq!(applied, Some(valid));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn readiness_path_reaps_children_after_no_bind_and_unanswered_probe() {
         if !crate::platform::sound_process::test_support::UNIX {
             return;
         }
+        let no_bind_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let no_bind_addr = no_bind_listener.local_addr().unwrap();
+        drop(no_bind_listener);
+        let no_bind_cfg = ModelProxyConfig {
+            enabled: true,
+            listen: no_bind_addr.to_string(),
+            ..Default::default()
+        };
+        let no_bind_slot = std::sync::Mutex::new(None);
+        assert!(!ensure_running_with_secret_using(
+            &no_bind_cfg,
+            b"readiness-test-secret",
+            &no_bind_slot,
+            || spawn_sleeping_child(&no_bind_slot),
+        )
+        .unwrap());
+        assert!(no_bind_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none());
+        ensure_spawn_slot(&no_bind_slot).unwrap();
+        spawn_sleeping_child(&no_bind_slot).unwrap();
+        terminate_unready_spawned_child(&no_bind_slot).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            listen: addr.to_string(),
+            ..Default::default()
+        };
+        let slot = std::sync::Mutex::new(None);
+        let error = ensure_running_with_secret_using(
+            &cfg,
+            b"readiness-test-secret",
+            &slot,
+            || spawn_hanging_probe_child(&slot, addr),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("identity response unavailable"));
+        assert!(slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none());
+        ensure_spawn_slot(&slot).unwrap();
+        spawn_sleeping_child(&slot).unwrap();
+        terminate_unready_spawned_child(&slot).unwrap();
+    }
+
+    #[test]
+    fn readiness_child_binds_and_never_answers() {
+        let Ok(addr) = std::env::var("THEGN_PROXY_TEST_HANG_ADDR") else {
+            return;
+        };
+        let listener = TcpListener::bind(addr).unwrap();
+        let (_stream, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    fn spawn_sleeping_child(
+        slot: &std::sync::Mutex<Option<std::process::Child>>,
+    ) -> Result<bool> {
         let child = std::process::Command::new("sleep")
             .arg("30")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .unwrap();
-        *SPAWNED
+            .context("spawn sleeping test child")?;
+        *slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+        Ok(true)
+    }
 
-        terminate_unready_spawned_child().unwrap();
-
-        assert!(SPAWNED
+    fn spawn_hanging_probe_child(
+        slot: &std::sync::Mutex<Option<std::process::Child>>,
+        addr: SocketAddr,
+    ) -> Result<bool> {
+        let test_name = format!("{}::readiness_child_binds_and_never_answers", module_path!());
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(test_name)
+            .env("THEGN_PROXY_TEST_HANG_ADDR", addr.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("spawn hanging-probe test child")?;
+        *slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+        Ok(true)
+    }
+
+    fn set_test_mode(path: &std::path::Path, mode: u32) -> bool {
+        match thegn_core::fsperm::set_mode_for_test(path, mode) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => false,
+            Err(error) => panic!("could not set fixture mode: {error}"),
+        }
     }
 
     fn make_tgproxy(directory: &std::path::Path, mode: u32) -> PathBuf {
