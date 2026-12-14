@@ -130,6 +130,47 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     Ok(IntentGuard::at(dir, name))
 }
 
+/// Reserve a new create intent without replacing any existing Sprites record.
+/// Existing ready records are reusable only through their prior ownership
+/// proof; unresolved intents must be reconciled before another create.
+pub fn reserve_create_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    name: &str,
+    cap: usize,
+) -> Result<IntentGuard> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if scope.owner.is_empty() || scope.account.is_empty() {
+        bail!("sprites: no owner scope; refusing to create an unrecorded sprite");
+    }
+    let cap = if cap == 0 { usize::MAX } else { cap };
+    let intent = record(scope, name, "creating", thegn_core::util::now());
+    let mut existing_record = None;
+    let reserved = registry::reserve_checked_at(
+        dir,
+        &intent,
+        cap,
+        ReserveScope::Provider(LEDGER_PROVIDER),
+        |existing| {
+            existing_record = Some(existing.state.clone());
+            if existing.provider != LEDGER_PROVIDER {
+                bail!("recorded by another provider");
+            }
+            if in_scope(existing, scope) {
+                bail!("an existing Sprites record must not be replaced by a create intent");
+            }
+            Ok(())
+        },
+    );
+    if let Some(state) = existing_record {
+        bail!(
+            "sprites: {name} already has a {state} record; refusing to replace it during create"
+        );
+    }
+    reserved.map_err(|error| reserve_error(name, error))?;
+    Ok(IntentGuard::at(dir, name))
+}
+
 /// What [`adopt`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptOutcome {
@@ -316,7 +357,13 @@ pub fn prove_owned_at(
     let existing = registry::read_checked_at(dir, name)
         .with_context(|| format!("sprites: cannot read the ledger record for {name}"))?;
     match existing {
-        Some(existing) if in_scope(&existing, scope) => Ok(Proof::Ledger),
+        Some(existing) if in_scope(&existing, scope) && existing.state == "ready" => {
+            Ok(Proof::Ledger)
+        }
+        Some(existing) if in_scope(&existing, scope) => bail!(
+            "sprites: the ledger record for {name} is unresolved ({}); refusing to treat it as ours",
+            existing.state
+        ),
         Some(existing) if existing.provider != LEDGER_PROVIDER => bail!(
             "sprites: {name} is recorded by another provider ({}); refusing to treat it as a sprite of ours",
             existing.provider
@@ -472,6 +519,35 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unresolved_intent_does_not_prove_ownership_but_ready_record_does() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &scope(), "sx-a", 0)
+            .unwrap()
+            .preserve();
+        assert!(prove_owned_at(dir.path(), &scope(), "sx-a", &[]).is_err());
+        commit_at(dir.path(), &scope(), "sx-a").unwrap();
+        assert_eq!(
+            prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap(),
+            Proof::Ledger
+        );
+    }
+
+    #[test]
+    fn create_reservation_cannot_replace_existing_intent_or_ready_record() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &scope(), "sx-a", 0)
+            .unwrap()
+            .preserve();
+        let before = registry::read_checked_at(dir.path(), "sx-a").unwrap();
+        assert!(reserve_create_at(dir.path(), &scope(), "sx-a", 0).is_err());
+        assert_eq!(registry::read_checked_at(dir.path(), "sx-a").unwrap(), before);
+        commit_at(dir.path(), &scope(), "sx-a").unwrap();
+        let ready = registry::read_checked_at(dir.path(), "sx-a").unwrap();
+        assert!(reserve_create_at(dir.path(), &scope(), "sx-a", 0).is_err());
+        assert_eq!(registry::read_checked_at(dir.path(), "sx-a").unwrap(), ready);
     }
 
     #[test]

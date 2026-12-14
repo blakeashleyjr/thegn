@@ -1480,43 +1480,46 @@ impl RemoteProvider for SpritesProvider {
                 ));
             }
             let dir = self.ledger_dir();
-            // Proven before the reserve, so a 409 can tell "ours from an earlier
-            // attempt" from "someone else's name": the fresh intent written
-            // below must never be what proves a foreign sprite ours.
-            let prior = {
-                let (dir, scope, name, legacy) = (
-                    dir.clone(),
-                    scope.clone(),
-                    self.name.clone(),
-                    self.legacy_ids.clone(),
-                );
+            // A ready record proves prior ownership. An unresolved intent is a
+            // hard stop, and the fresh intent below must never prove ownership.
+            let prior_record = {
+                let (dir, scope, name) = (dir.clone(), scope.clone(), self.name.clone());
                 tokio::task::spawn_blocking(move || {
-                    crate::sprites::ledger::prove_owned_at(&dir, &scope, &name, &legacy)
+                    crate::sprites::ledger::scoped_record_at(&dir, &scope, &name)
                 })
                 .await
-                .context("sprites: ledger worker failed")?
-                .is_ok()
+                .context("sprites: ledger worker failed")??
             };
-            let mut guard = {
-                let (dir, scope, name, cap) = (
-                    dir.clone(),
-                    scope.clone(),
-                    self.name.clone(),
-                    self.max_instances,
-                );
-                tokio::task::spawn_blocking(move || {
-                    crate::sprites::ledger::reserve_at(&dir, &scope, &name, cap)
-                })
-                .await
-                .context("sprites: ledger worker failed")?
-                .context("sprites: could not record the create intent; refusing to create")?
+            let prior = match prior_record.as_ref() {
+                Some(record) if record.state == "ready" => true,
+                Some(_) => {
+                    return Err(anyhow!(
+                        "sprites: {} has an unresolved create intent; reconcile it before retrying",
+                        self.name
+                    ));
+                }
+                None => false,
             };
-            // From here the POST may take effect, and this future may be
-            // cancelled mid-request: keep the intent unless the create was
-            // definitively refused (removed explicitly below), so the reaper can
-            // resolve an ambiguous outcome.
-            guard.preserve();
-            drop(guard);
+            if !prior {
+                let mut guard = {
+                    let (dir, scope, name, cap) = (
+                        dir.clone(),
+                        scope.clone(),
+                        self.name.clone(),
+                        self.max_instances,
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        crate::sprites::ledger::reserve_create_at(&dir, &scope, &name, cap)
+                    })
+                    .await
+                    .context("sprites: ledger worker failed")?
+                    .context("sprites: could not record the create intent; refusing to create")?
+                };
+                // From here the POST may take effect, and cancellation or an
+                // ambiguous response must leave the intent for reconciliation.
+                guard.preserve();
+                drop(guard);
+            }
 
             // Bounded per-request timeout + a small retry budget: a cold-booting
             // control plane can stall or transiently 5xx, and an untimed create is
@@ -1542,7 +1545,9 @@ impl RemoteProvider for SpritesProvider {
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
-                                self.forget_record(&dir, &self.name).await;
+                                if !prior {
+                                    self.forget_record(&dir, &self.name).await;
+                                }
                                 let shown = echoed
                                     .chars()
                                     .filter(|character| !character.is_control())
@@ -1564,7 +1569,9 @@ impl RemoteProvider for SpritesProvider {
                                     "sprites: an earlier create attempt may have succeeded; its ledger intent is retained",
                                 ));
                             }
-                            self.forget_record(&dir, &self.name).await;
+                            if !prior {
+                                self.forget_record(&dir, &self.name).await;
+                            }
                             return Err(error);
                         }
                         if status == reqwest::StatusCode::CONFLICT {
@@ -1575,10 +1582,25 @@ impl RemoteProvider for SpritesProvider {
                             }
                             // Someone else's name: drop the fresh intent so it
                             // can never prove a foreign sprite ours.
-                            self.forget_record(&dir, &self.name).await;
                             let ambiguity = if ambiguous {
-                                " (an earlier attempt in this create may have made it: thegn env reap --provider sprites --unrecorded lists it, and thegn env adopt records it)"
+                                drop(_permit);
+                                match self.list_inventory().await {
+                                    crate::vps::Inventory::Complete(rows)
+                                        if rows.iter().any(|row| row == &self.name) =>
+                                    {
+                                        " (the same name is listed after an earlier create attempt; run `thegn env reap --provider sprites --unrecorded` to reconcile before retrying)"
+                                    }
+                                    crate::vps::Inventory::Complete(_) => {
+                                        " (the earlier create and same-name conflict disagree with complete inventory; run `thegn env reap --provider sprites --unrecorded` to reconcile before retrying)"
+                                    }
+                                    crate::vps::Inventory::Partial { .. }
+                                    | crate::vps::Inventory::Unknown(_)
+                                    | crate::vps::Inventory::UnknownError(_) => {
+                                        " (an earlier create may have succeeded; run `thegn env reap --provider sprites --unrecorded` to reconcile before retrying)"
+                                    }
+                                }
                             } else {
+                                self.forget_record(&dir, &self.name).await;
                                 ""
                             };
                             return Err(anyhow!(
@@ -1603,7 +1625,9 @@ impl RemoteProvider for SpritesProvider {
                             "{:#}",
                             redacted_transport_error("sprites", "POST /sprites", &e)
                         ));
-                        if !transient_err(&e) {
+                        // `send` has not produced an HTTP status: resets during
+                        // an exchange are ambiguous but retryable within budget.
+                        if e.status().is_some() && !transient_err(&e) {
                             break;
                         }
                     }
@@ -1613,8 +1637,20 @@ impl RemoteProvider for SpritesProvider {
                 }
             }
             let Some(name) = created else {
-                if refused {
-                    self.forget_record(&dir, &self.name).await;
+                if refused && !prior {
+                    let absent = if ambiguous {
+                        drop(_permit);
+                        matches!(
+                            self.list_inventory().await,
+                            crate::vps::Inventory::Complete(rows)
+                                if !rows.iter().any(|row| row == &self.name)
+                        )
+                    } else {
+                        true
+                    };
+                    if !ambiguous || absent {
+                        self.forget_record(&dir, &self.name).await;
+                    }
                 }
                 // Otherwise (transport failure, exhausted 5xx) the intent stays
                 // for the reaper: the sprite may exist.

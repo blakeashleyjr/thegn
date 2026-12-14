@@ -1144,8 +1144,13 @@ fn recorded(base: &str, name: &str) -> (SpritesProvider, tempfile::TempDir) {
 enum CreateReply {
     Created,
     BadRequest,
+    Conflict,
     /// Close the connection without answering (an ambiguous outcome).
     Drop,
+    DropThenBadRequestAbsent,
+    DropThenBadRequestPartialInventory,
+    DropThenBadRequestInventoryUnknown,
+    DropThenConflictListed,
 }
 
 /// What the scripted create mock saw: POSTs, and the ledger state of the
@@ -1154,6 +1159,7 @@ enum CreateReply {
 struct CreateSeen {
     posts: usize,
     states_at_post: Vec<Option<String>>,
+    methods: Vec<String>,
 }
 
 /// A create mock that, on each `POST /sprites`, reads `ledger/<name>.json`
@@ -1180,6 +1186,8 @@ fn start_ledger_create_mock(
                     return;
                 }
                 let method = line.split_whitespace().next().unwrap_or("").to_string();
+                let request_path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                shared.lock().unwrap().methods.push(method.clone());
                 let mut content_length = 0usize;
                 loop {
                     let mut h = String::new();
@@ -1208,6 +1216,7 @@ fn start_ledger_create_mock(
                         seen.posts += 1;
                         seen.states_at_post.push(state);
                     }
+                    let attempt = shared.lock().unwrap().posts;
                     match reply {
                         CreateReply::Created => (
                             "200 OK",
@@ -1216,7 +1225,41 @@ fn start_ledger_create_mock(
                         CreateReply::BadRequest => {
                             ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
                         }
+                        CreateReply::Conflict => ("409 Conflict", br#"{}"#.to_vec()),
                         CreateReply::Drop => return, // close without a response
+                        CreateReply::DropThenBadRequestAbsent if attempt == 1 => return,
+                        CreateReply::DropThenBadRequestAbsent => {
+                            ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
+                        }
+                        CreateReply::DropThenBadRequestPartialInventory if attempt == 1 => return,
+                        CreateReply::DropThenBadRequestPartialInventory => {
+                            ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
+                        }
+                        CreateReply::DropThenBadRequestInventoryUnknown if attempt == 1 => return,
+                        CreateReply::DropThenBadRequestInventoryUnknown => {
+                            ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
+                        }
+                        CreateReply::DropThenConflictListed if attempt == 1 => return,
+                        CreateReply::DropThenConflictListed => {
+                            ("409 Conflict", br#"{}"#.to_vec())
+                        }
+                    }
+                } else if method == "GET" && path_has_sprites_inventory(&request_path) {
+                    match reply {
+                        CreateReply::DropThenBadRequestAbsent => ("200 OK", b"[]".to_vec()),
+                        CreateReply::DropThenBadRequestPartialInventory => (
+                            "200 OK",
+                            format!(r#"[{{"name":"{name}"}},{{"name":"{name}"}}]"#)
+                                .into_bytes(),
+                        ),
+                        CreateReply::DropThenBadRequestInventoryUnknown => {
+                            ("503 Service Unavailable", b"{}".to_vec())
+                        }
+                        CreateReply::DropThenConflictListed => (
+                            "200 OK",
+                            format!(r#"[{{"name":"{name}"}}]"#).into_bytes(),
+                        ),
+                        _ => ("404 Not Found", b"no route".to_vec()),
                     }
                 } else {
                     ("404 Not Found", b"no route".to_vec())
@@ -1232,6 +1275,10 @@ fn start_ledger_create_mock(
         }
     });
     (format!("http://127.0.0.1:{port}/v1"), seen)
+}
+
+fn path_has_sprites_inventory(request_path: &str) -> bool {
+    request_path == "/v1/sprites"
 }
 
 fn ledger_state(ledger: &tempfile::TempDir, name: &str) -> Option<String> {
@@ -1304,6 +1351,99 @@ fn create_with_a_dropped_connection_keeps_the_creating_record() {
         Some("creating"),
         "an ambiguous create keeps its intent for the reaper"
     );
+}
+
+#[test]
+fn sprites_create_connection_reset_rolls_back() {
+    for (reply, expected_posts, expected_gets, expected_record) in [
+        (CreateReply::DropThenBadRequestAbsent, 2, 1, None),
+        (CreateReply::BadRequest, 1, 0, None),
+        (
+            CreateReply::DropThenBadRequestInventoryUnknown,
+            2,
+            1,
+            Some("creating"),
+        ),
+    ] {
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, seen) =
+            start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", reply);
+        let p = SpritesProvider::new(&base, "tok", "sx-new")
+            .with_scope(scope())
+            .with_ledger_dir(ledger.path().to_path_buf());
+        rt().block_on(p.create()).unwrap_err();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.posts, expected_posts);
+        assert_eq!(
+            seen.methods.iter().filter(|method| *method == "GET").count(),
+            expected_gets
+        );
+        drop(seen);
+        assert_eq!(ledger_state(&ledger, "sx-new").as_deref(), expected_record);
+    }
+}
+
+#[test]
+fn sprites_partial_create_marked_for_reap() {
+    for reply in [
+        CreateReply::DropThenBadRequestPartialInventory,
+        CreateReply::DropThenBadRequestInventoryUnknown,
+        CreateReply::DropThenConflictListed,
+    ] {
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, seen) =
+            start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", reply);
+        let p = SpritesProvider::new(&base, "tok", "sx-new")
+            .with_scope(scope())
+            .with_ledger_dir(ledger.path().to_path_buf());
+        let error = rt().block_on(p.create()).unwrap_err();
+        assert!(error.to_string().contains("sx-new"), "{error:#}");
+        assert_eq!(seen.lock().unwrap().posts, 2);
+        assert_eq!(ledger_state(&ledger, "sx-new").as_deref(), Some("creating"));
+        assert!(seen
+            .lock()
+            .unwrap()
+            .methods
+            .iter()
+            .all(|method| method == "POST" || method == "GET"));
+        // An unresolved intent cannot authorize a retry or be overwritten.
+        rt().block_on(p.create()).unwrap_err();
+        assert_eq!(seen.lock().unwrap().posts, 2);
+    }
+}
+
+#[test]
+fn create_refusal_preserves_an_existing_ready_record() {
+    let ledger = tempfile::tempdir().unwrap();
+    let (base, seen) =
+        start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", CreateReply::BadRequest);
+    thegn_svc::sprites::ledger::reserve_at(ledger.path(), &scope(), "sx-new", 0)
+        .unwrap()
+        .preserve();
+    thegn_svc::sprites::ledger::commit_at(ledger.path(), &scope(), "sx-new").unwrap();
+    let p = SpritesProvider::new(&base, "tok", "sx-new")
+        .with_scope(scope())
+        .with_ledger_dir(ledger.path().to_path_buf());
+    let before = ledger_state(&ledger, "sx-new");
+    rt().block_on(p.create()).unwrap_err();
+    assert_eq!(seen.lock().unwrap().posts, 1);
+    assert_eq!(ledger_state(&ledger, "sx-new"), before);
+}
+
+#[test]
+fn create_foreign_name_conflict_does_not_mutate_or_adopt() {
+    let ledger = tempfile::tempdir().unwrap();
+    let (base, seen) =
+        start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", CreateReply::Conflict);
+    let p = SpritesProvider::new(&base, "tok", "sx-new")
+        .with_scope(scope())
+        .with_ledger_dir(ledger.path().to_path_buf());
+    let error = rt().block_on(p.create()).unwrap_err();
+    assert!(error.to_string().contains("not recorded"), "{error:#}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.posts, 1);
+    assert_eq!(seen.methods, vec!["POST".to_string()]);
+    assert_eq!(ledger_state(&ledger, "sx-new"), None);
 }
 
 #[test]

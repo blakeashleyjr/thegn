@@ -741,6 +741,35 @@ env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
 
+### Requirement: Sprites create intents do not grant ownership
+
+A Sprites `creating` record SHALL block another create and SHALL NOT prove
+ownership for reuse or deletion. A fresh intent may be removed after a
+definitive refusal, or after an ambiguous attempt only when a complete scoped
+inventory confirms that the sprite is absent. Listed, partial, or unavailable
+inventory SHALL retain the intent for reconciliation. A foreign same-name
+sprite SHALL never receive a DELETE or creation marker based on that intent.
+Previously recorded `ready` ownership SHALL survive a failed create attempt.
+
+#### Scenario: A reset followed by refusal confirms absence
+
+- **WHEN** a create exchange resets, a retry receives a definitive refusal,
+  and complete inventory omits the requested sprite
+- **THEN** the fresh intent is removed
+
+#### Scenario: An ambiguous create remains unresolved
+
+- **WHEN** a create exchange resets before a refusal or same-name conflict and
+  inventory lists the sprite or is partial or unavailable
+- **THEN** the creating intent remains for reconciliation and does not authorize
+  reuse, deletion, or marker writes
+
+#### Scenario: A refused fresh attempt preserves ready ownership
+
+- **WHEN** a previously ready Sprites record exists and a create attempt is
+  refused
+- **THEN** the ready ownership record remains unchanged
+
 ### Requirement: Vercel capacity refusals identify their holders
 
 When a Vercel `max_instances` cap is full, the refusal SHALL list each known
