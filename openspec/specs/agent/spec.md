@@ -22,19 +22,35 @@ approval policy and MUST leave one effective sandbox mode. Local launches,
 local fallback, SSH, Kubernetes, and placements without a confirmed provider
 VM SHALL retain their configured Codex sandbox. Claude launches SHALL retain
 thegn's existing launch settings; Claude user settings may independently
-enable Claude's bash sandbox.
+enable Claude's bash sandbox. Text and JSON launch summaries SHALL report the
+policy applied by daemon-side composition for the session returned to the
+caller, including launch-time fallback and backend retry.
 
 #### Scenario: Codex launches inside a provider VM
 
 - **WHEN** a Codex agent launches on a confirmed provider VM
 - **THEN** the provider VM owns command isolation and Codex's nested command
   sandbox is disabled in the final launch configuration
+- **AND** text and JSON launch summaries identify provider VM command isolation
 
 #### Scenario: A non-provider launch retains the configured sandbox
 
 - **WHEN** Codex launches locally, on SSH or Kubernetes, through local
   fallback, or without a confirmed provider VM
 - **THEN** the configured Codex sandbox remains effective
+- **AND** the launch summary does not report provider sandbox takeover
+
+#### Scenario: Launch-time fallback reports the local policy
+
+- **WHEN** daemon-side preparation falls back from a provider target to local
+- **THEN** the opened session and launch summary report the local configured
+  Codex sandbox policy
+
+#### Scenario: Backend retry reports the returned session policy
+
+- **WHEN** a quota retry switches from Codex to a Claude backend
+- **THEN** the text and JSON summaries do not report provider sandbox takeover
+  for the returned Claude session
 
 #### Scenario: Claude settings are independent
 

@@ -198,6 +198,9 @@ pub struct LaunchSpec {
     /// host shell?" is `backend == "host" && !remote` — see
     /// [`reject_host_prewarm`].
     pub remote: bool,
+    /// Codex's nested command sandbox was replaced by a confirmed provider VM
+    /// boundary for this launch.
+    pub provider_sandbox: bool,
 }
 
 impl LaunchSpec {
@@ -6796,29 +6799,14 @@ pub fn compose_spec(
         resolve_command(cfg, choice).map_err(|why| anyhow::anyhow!("{why}"))?
     };
     let placement = sb.spec.as_ref().map(|s| &s.placement);
-    let provider_sandbox_disabled =
-        provider_sandbox_disabled(cfg, choice, extras.stage, placement);
-    let cmd = if provider_sandbox_disabled {
-        let cmd = without_codex_sandbox_options(&cmd);
-        let harness = thegn_core::agent_task::effective_agent_with(
-            cfg,
-            choice,
-            extras.stage,
-            extras.permissions,
-            extras.widen_permissions,
-        )
-        .map(|agent| agent.harness)
-        .unwrap_or_default();
-        let suffix = thegn_core::harness::harness(&harness)
-            .and_then(thegn_core::harness::Harness::provider_sandbox_off_args)
-            .unwrap_or(&[])
-            .iter()
-            .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
-            .collect::<String>();
-        format!("{cmd}{suffix}")
-    } else {
-        cmd
-    };
+    let provider_sandbox = provider_sandbox_vm_target(placement)
+        .then(|| {
+            let codex = thegn_core::harness::harness("codex")?;
+            codex.provider_sandbox_command(&cmd)
+        })
+        .flatten();
+    let provider_sandbox_disabled = provider_sandbox.is_some();
+    let cmd = provider_sandbox.unwrap_or(cmd);
     // A provider pane lands at $HOME; prefix `cd <workdir>` so direnv/devShell load.
     let cmd = crate::provider_workdir::with_workdir_cd(choice, placement, cmd);
     let cmd = if sb.is_remote {
@@ -7003,82 +6991,35 @@ pub fn compose_spec(
         warnings,
         degraded,
         remote,
+        provider_sandbox: provider_sandbox_disabled,
     })
 }
 
-/// Remove explicit Codex sandbox flags before adding the provider policy. This
-/// keeps the final command to one sandbox setting even when the configured
-/// command already selected one with `--sandbox` / `-s`.
-fn without_codex_sandbox_options(command: &str) -> String {
-    let mut words = Vec::new();
-    let mut start = None;
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, ch) in command.char_indices() {
-        if start.is_none() && !ch.is_whitespace() {
-            start = Some(index);
-        }
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, ch) {
-            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-            (None, '\'') | (None, '"') => quote = Some(ch),
-            (None, '\\') => escaped = true,
-            (None, c) if c.is_whitespace() => {
-                if let Some(begin) = start.take() {
-                    words.push((begin, index, &command[begin..index]));
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(begin) = start {
-        words.push((begin, command.len(), &command[begin..]));
-    }
-    let mut removals = Vec::new();
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index].2;
-        if word == "--sandbox" || word == "-s" {
-            let end = words.get(index + 1).map_or(words[index].1, |next| next.1);
-            removals.push((words[index].0, end));
-            index += if words.get(index + 1).is_some() { 2 } else { 1 };
-        } else if word.starts_with("--sandbox=") || word.starts_with("-s=") {
-            removals.push((words[index].0, words[index].1));
-            index += 1;
-        } else {
-            index += 1;
-        }
-    }
-    let mut result = command.to_string();
-    for (start, end) in removals.into_iter().rev() {
-        result.replace_range(start..end, "");
-    }
-    result.trim().to_string()
-}
-
-/// True when the selected harness has a thegn-managed command sandbox and the
-/// final placement is a provider VM. Agent-only placements are not proof of a
-/// VM boundary, and local, SSH, Kubernetes, and fallback launches keep their
-/// harness sandbox configuration.
-pub(crate) fn provider_sandbox_disabled(
-    cfg: &Config,
-    choice: &str,
-    stage: Option<&str>,
+/// A confirmed built-in provider VM target. Configured exec bridges do not
+/// provide evidence about the isolation boundary they reach.
+fn provider_sandbox_vm_target(
     placement: Option<&thegn_core::placement::Placement>,
 ) -> bool {
-    if !matches!(placement, Some(thegn_core::placement::Placement::Provider(_))) {
-        return false;
-    }
-    let Ok(effective) = thegn_core::agent_task::effective_agent_with(cfg, choice, stage, &[], false)
-    else {
+    let Some(thegn_core::placement::Placement::Provider(provider)) = placement else {
         return false;
     };
-    thegn_core::harness::harness(&effective.harness)
-        .and_then(thegn_core::harness::Harness::provider_sandbox_off_args)
-        .is_some()
+    let kind = thegn_core::config_env_tables::EnvProviderKind::of(&provider.provider);
+    let bridge = match kind {
+        thegn_core::config_env_tables::EnvProviderKind::Sprites => "sprite-exec",
+        thegn_core::config_env_tables::EnvProviderKind::Vercel => "vercel-exec",
+        thegn_core::config_env_tables::EnvProviderKind::Machine0 => "machine0-ssh",
+        thegn_core::config_env_tables::EnvProviderKind::Fly
+        | thegn_core::config_env_tables::EnvProviderKind::Hetzner
+        | thegn_core::config_env_tables::EnvProviderKind::DigitalOcean => "vps-ssh",
+        _ => return false,
+    };
+    let expected = vec![
+        thegn_core::util::self_exe_str(),
+        bridge.to_string(),
+        provider.id.clone(),
+        "--".to_string(),
+    ];
+    provider.control_prefix == expected && provider.interactive_prefix == expected
 }
 
 /// Compose the [`LaunchSpec`] for running `choice` in `worktree`. Records the

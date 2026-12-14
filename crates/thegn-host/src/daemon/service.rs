@@ -2444,7 +2444,13 @@ impl DaemonService {
                     );
                 }
             }
-            let info = info?;
+            let mut info = info?;
+            if resolved.as_ref().is_some_and(|launch| launch.provider_sandbox) {
+                info.provider_sandbox = Some(
+                    "provider VM boundary owns command isolation; Codex command sandbox disabled"
+                        .to_string(),
+                );
+            }
 
             // THE-733: a tracker dispatch names the row it recorded before the
             // session existed; bind the fresh session id to it NOW, in the

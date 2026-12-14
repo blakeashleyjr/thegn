@@ -289,6 +289,7 @@ fn fork_one(
         warnings: Vec::new(),
         degraded: false,
         remote: false,
+        provider_sandbox: false,
     };
     let center = crate::layout::compute(120, 30, true, true).center;
     panes

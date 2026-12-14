@@ -311,6 +311,7 @@ fn info_to_proto(i: &super::SessionInfo) -> proto::SessionInfo {
         lease_expires_at: i.lease_expires_at,
         error_active: i.error_active,
         forked_from: i.forked_from.clone(),
+        provider_sandbox: i.provider_sandbox.clone(),
     }
 }
 
@@ -1709,6 +1710,16 @@ mod tests {
         };
         let wire = super::info_to_proto(&info);
         assert_eq!(wire.forked_from.as_deref(), Some("parent"));
+        assert_eq!(wire.provider_sandbox, None);
+
+        let applied = crate::control::SessionInfo {
+            provider_sandbox: Some("provider VM boundary owns command isolation".into()),
+            ..info
+        };
+        assert_eq!(
+            super::info_to_proto(&applied).provider_sandbox.as_deref(),
+            Some("provider VM boundary owns command isolation")
+        );
 
         let legacy = crate::control::SessionInfo::default();
         assert_eq!(super::info_to_proto(&legacy).forked_from, None);

@@ -412,34 +412,8 @@ pub(crate) fn exit_hint(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
-/// Summary for the policy applied to the selected backend on a confirmed
-/// provider VM. The backend's harness is authoritative when the role has
-/// alternate backends; `None` means this launch kept its configured sandbox.
-pub(crate) fn provider_sandbox_summary(
-    cfg: &Config,
-    agent: &str,
-    backend: Option<&str>,
-    provider_vm: bool,
-) -> Option<String> {
-    if !provider_vm {
-        return None;
-    }
-    let harness = if let Some(backend_name) = backend {
-        cfg.agents
-            .iter()
-            .find(|entry| entry.name == agent)?
-            .backends
-            .iter()
-            .find(|candidate| candidate.name == backend_name)?
-            .harness
-            .clone()
-    } else {
-        thegn_core::agent_task::effective_agent(cfg, agent, None)
-            .ok()?
-            .harness
-    };
-    thegn_core::harness::harness(&harness)?.provider_sandbox_off_args()?;
-    Some("provider VM boundary owns command isolation; Codex command sandbox disabled".into())
+fn provider_sandbox_summary(info: &thegn_svc::control::SessionInfo) -> Option<String> {
+    info.provider_sandbox.clone()
 }
 
 pub(crate) fn progress_line(session: &str, elapsed: Duration, tail: &[u8]) -> String {
@@ -784,9 +758,6 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             }
         }
     };
-    let provider_vm = configured_provider_vm && fallback_notice.is_none();
-    let provider_sandbox =
-        provider_sandbox_summary(cfg, effective_agent, backend.as_deref(), provider_vm);
     let warn = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
@@ -828,6 +799,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
+    let mut provider_sandbox = provider_sandbox_summary(&info);
     if let Some((from, to, reason)) = fallback_notice.as_ref() {
         let note = format!("fell back from {from} to local env {to}: {reason}");
         let worktree_for_notice = wt.clone();
@@ -949,6 +921,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 .await?;
                 info = retry_info;
                 backend = Some(next_backend);
+                provider_sandbox = provider_sandbox_summary(&info);
                 observed = observe_until_exit(
                     &client,
                     &info.id,
@@ -1821,42 +1794,22 @@ mod tests {
     }
 
     #[test]
-    fn provider_sandbox_summary_follows_the_selected_backend_and_placement() {
-        use thegn_core::config::{AgentBackend, NamedCommand};
-        let mut cfg = Config::default();
-        cfg.agents.push(NamedCommand {
-            name: "coder".into(),
-            command: "claude".into(),
-            backends: vec![
-                AgentBackend {
-                    name: "codex".into(),
-                    harness: "codex".into(),
-                    model: None,
-                    env: Default::default(),
-                    account: None,
-                },
-                AgentBackend {
-                    name: "claude".into(),
-                    harness: "claude".into(),
-                    model: None,
-                    env: Default::default(),
-                    account: None,
-                },
-            ],
-            hints: Vec::new(),
-            provider: Some("claude".into()),
-            harness: Some("claude".into()),
-            model: None,
-            env: Default::default(),
-            permissions: Vec::new(),
-            resume: false,
-            route_via_proxy: false,
-            drawer_scope: None,
-            drawer_cwd: None,
-        });
-        assert!(provider_sandbox_summary(&cfg, "coder", Some("codex"), true).is_some());
-        assert!(provider_sandbox_summary(&cfg, "coder", Some("claude"), true).is_none());
-        assert!(provider_sandbox_summary(&cfg, "coder", Some("codex"), false).is_none());
+    fn provider_sandbox_summary_uses_the_opened_session_policy() {
+        let mut initial = thegn_svc::control::SessionInfo::default();
+        initial.provider_sandbox = Some(
+            "provider VM boundary owns command isolation; Codex command sandbox disabled".into(),
+        );
+        assert!(provider_sandbox_summary(&initial).is_some());
+
+        // Daemon-side launch-time fallback returns a session with the local
+        // configured sandbox, so it carries no provider takeover summary.
+        let fallback = thegn_svc::control::SessionInfo::default();
+        assert!(provider_sandbox_summary(&fallback).is_none());
+
+        // A quota retry on a Claude backend reports the retry session's actual
+        // policy, even when the first Codex session used the provider boundary.
+        let retry = thegn_svc::control::SessionInfo::default();
+        assert!(provider_sandbox_summary(&retry).is_none());
     }
 
     #[test]

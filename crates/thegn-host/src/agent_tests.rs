@@ -276,6 +276,7 @@ fn automatic_prewarm_keeps_remote_native_specs() {
         warnings: Vec::new(),
         degraded: false,
         remote,
+        provider_sandbox: false,
     };
     // A remote native pane labels itself `host` but is not a local host shell.
     let mut remote = Ok(vec![(1, spec(true))]);
@@ -851,6 +852,7 @@ fn automatic_prewarm_rejects_host_specs_but_keeps_contained_specs() {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         },
     )]);
     reject_host_prewarm(&mut host);
@@ -869,6 +871,7 @@ fn automatic_prewarm_rejects_host_specs_but_keeps_contained_specs() {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         },
     )]);
     reject_host_prewarm(&mut contained);
@@ -912,6 +915,7 @@ fn automatic_prewarm_rejects_host_reintroduced_by_remembered_agent_relaunch() {
                         warnings: Vec::new(),
                         degraded: false,
                         remote: false,
+                        provider_sandbox: false,
                     },
                 )])
             },
@@ -2951,6 +2955,7 @@ fn inject_devshell_host_prepends_path_and_merges_vars() {
         warnings: vec![],
         degraded: false,
         remote: false,
+        provider_sandbox: false,
     };
     // `inject_devshell_host` prepends to the *process* PATH, so set a known
     // base under the env guard. Without restoring it, `/usr/bin:/bin` would
@@ -4438,12 +4443,18 @@ fn provider_spec_without_transport() -> thegn_core::sandbox::SandboxSpec {
 
 fn provider_spec_with_transport() -> thegn_core::sandbox::SandboxSpec {
     let mut spec = provider_spec_without_transport();
+    let bridge = vec![
+        thegn_core::util::self_exe_str(),
+        "sprite-exec".into(),
+        "build-host-1".into(),
+        "--".into(),
+    ];
     spec.placement = thegn_core::placement::Placement::Provider(
         thegn_core::placement::ProviderPlacement {
             provider: "sprites".into(),
             id: "build-host-1".into(),
-            interactive_prefix: vec!["sprite-exec".into(), "--".into()],
-            control_prefix: vec!["sprite-exec".into(), "--".into()],
+            interactive_prefix: bridge.clone(),
+            control_prefix: bridge,
             up_command: Vec::new(),
             down_command: Vec::new(),
         },
@@ -4453,40 +4464,92 @@ fn provider_spec_with_transport() -> thegn_core::sandbox::SandboxSpec {
 
 #[test]
 fn provider_codex_command_sandbox_override_is_placement_scoped() {
-    let cfg = cfg_with(&[("codex", "codex"), ("claude", "claude")], &[]);
+    use thegn_core::config::{AgentBackend, NamedCommand};
+    let mut cfg = cfg_with(&[("codex", "codex"), ("claude", "claude")], &[]);
+    cfg.agents.push(NamedCommand {
+        name: "coder".into(),
+        command: "codex exec --json {prompt}".into(),
+        backends: vec![AgentBackend {
+            name: "claude".into(),
+            harness: "claude".into(),
+            model: None,
+            env: Default::default(),
+            account: None,
+        }],
+        hints: Vec::new(),
+        provider: Some("codex".into()),
+        harness: Some("codex".into()),
+        resume: false,
+        route_via_proxy: false,
+        model: None,
+        env: Default::default(),
+        permissions: Vec::new(),
+        drawer_scope: None,
+        drawer_cwd: None,
+    });
     let loc = GitLoc::from_db("/wt/x", None);
     let provider = outcome_for(Some(provider_spec_with_transport()), true, None);
     let explicit = LaunchExtras {
-        cmd_override: Some("codex exec --sandbox read-only pwd"),
+        cmd_override: Some("codex exec \"--sandbox\" read-only --json pwd"),
         ..Default::default()
     };
     let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &provider, explicit)
         .expect("provider command composes");
     let joined = spec.argv.join(" ");
     assert!(
-        joined.contains("sandbox_mode=\\\"danger-full-access\\\""),
+        joined.contains("sandbox_mode=\"danger-full-access\""),
         "{joined}"
     );
     assert!(
-        !joined.contains("--sandbox read-only"),
+        !joined.contains("--sandbox"),
         "superseded sandbox flag remains: {joined}"
+    );
+    assert!(spec.provider_sandbox, "launch policy must match final argv");
+    assert!(
+        joined.contains("--json pwd"),
+        "unrelated arguments were lost: {joined}"
     );
 
     let local = outcome_for(None, false, None);
     let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &local, explicit)
         .expect("local command composes");
-    assert!(!spec.argv.join(" ").contains("sandbox_mode"));
+    assert!(spec.argv.join(" ").contains("--sandbox"));
+    assert!(!spec.provider_sandbox);
 
-    let agent_only = thegn_core::placement::Placement::AgentOnly {
+    // A custom bridge has a transport but is not proof of a VM boundary.
+    let mut custom_bridge = provider_spec_with_transport();
+    if let thegn_core::placement::Placement::Provider(p) = &mut custom_bridge.placement {
+        p.control_prefix = vec!["custom-bridge".into(), "build-host-1".into()];
+        p.interactive_prefix = p.control_prefix.clone();
+    }
+    let custom = outcome_for(Some(custom_bridge), true, None);
+    let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &custom, explicit)
+        .expect("unconfirmed custom bridge keeps Codex settings");
+    assert!(spec.argv.join(" ").contains("--sandbox"));
+    assert!(!spec.provider_sandbox);
+
+    let mut agent_only_spec = provider_spec_without_transport();
+    agent_only_spec.placement = thegn_core::placement::Placement::AgentOnly {
         provider: "sprites".into(),
         environment: "agent-only".into(),
     };
-    assert!(!provider_sandbox_disabled(&cfg, "codex", None, Some(&agent_only)));
+    let agent_only = outcome_for(Some(agent_only_spec), true, None);
+    assert!(
+        compose_spec(&cfg, "/wt/x", None, "codex", &loc, &agent_only, explicit).is_err()
+    );
+
+    let mut fallback = outcome_for(None, false, None);
+    fallback.degraded_from_provider = true;
+    let local_fallback = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &fallback, explicit)
+        .expect("local fallback composes");
+    assert!(local_fallback.argv.join(" ").contains("--sandbox"));
+    assert!(!local_fallback.provider_sandbox);
+
     let claude = compose_spec(
         &cfg,
         "/wt/x",
         None,
-        "claude",
+        "coder",
         &loc,
         &provider,
         LaunchExtras {
@@ -4494,8 +4557,9 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
             ..Default::default()
         },
     )
-    .expect("Claude provider command composes");
+    .expect("named Claude backend on a Codex role composes");
     assert!(!claude.argv.join(" ").contains("sandbox_mode"));
+    assert!(!claude.provider_sandbox);
 }
 
 /// THE-2044: no settled outcome that claims a remote/provider env may compose

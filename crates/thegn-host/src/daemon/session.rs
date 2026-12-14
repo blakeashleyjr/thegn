@@ -192,6 +192,7 @@ impl SessionMeta {
             // The open handler's `honoured` echo (WS00-P1-11); listing rows
             // never carry one.
             honoured: Vec::new(),
+            provider_sandbox: None,
         }
     }
 }

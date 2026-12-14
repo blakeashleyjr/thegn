@@ -217,6 +217,7 @@ mod tests {
             value.get("honoured").is_none(),
             "an empty echo is never serialised, so existing replies are byte-identical"
         );
+        assert!(value.get("provider_sandbox").is_none());
         let back: SessionInfo = serde_json::from_value(value).unwrap();
         assert!(back.honoured.is_empty());
         assert_eq!(back, info);

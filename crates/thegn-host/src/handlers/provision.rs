@@ -1665,6 +1665,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         spec_tx
             .send(SpecBatch {
@@ -1904,6 +1905,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         spec_tx
             .send(SpecBatch {
@@ -2043,6 +2045,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         spec_tx
             .send(SpecBatch {
@@ -2615,6 +2618,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         // Leaf 99 belonged to the tab that was closed; index 1 now names a
         // different, live tab (leaf 6).
