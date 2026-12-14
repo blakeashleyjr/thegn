@@ -219,7 +219,13 @@ fn sandbox_exec_profile_escapes_profile_string_literals() {
 fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
     let fx = fixture();
     let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
-    let plugin = loaded(spec("p", &["/bin/sh", "-c", "true"], &[]));
+    let program = fx.state.join("plugin=worker");
+    std::fs::write(&program, "fixture").unwrap();
+    let plugin = loaded(spec(
+        "p",
+        &[program.to_str().unwrap(), "argument=kept"],
+        &[],
+    ));
     let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
     assert_eq!(launch.containment, CONTAINMENT_SANDBOX_EXEC);
     assert_eq!(launch.argv[0], "/usr/bin/sandbox-exec");
@@ -229,16 +235,14 @@ fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
         "{}",
         launch.argv[2]
     );
-    assert_eq!(launch.argv[3], "/usr/bin/env");
+    assert_eq!(launch.argv[3], "/bin/sh");
     assert!(
-        launch.argv[4..]
+        launch
+            .argv
             .iter()
-            .any(|arg| arg.starts_with("THEGN_PLUGIN_STATE_DIR="))
+            .any(|arg| arg == program.to_str().unwrap())
     );
-    assert_eq!(
-        &launch.argv[launch.argv.len() - 3..],
-        ["/bin/sh", "-c", "true"]
-    );
+    assert!(launch.argv.iter().any(|arg| arg == "argument=kept"));
     assert!(launch.env.is_empty());
     // The plugin starts in its state directory, which the profile grants.
     let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
@@ -408,30 +412,43 @@ fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
 fn sandboxed_plugin_env_is_applied_after_bwrap_containment() {
     let fx = fixture();
     let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
-    let mut plugin = loaded(spec("loader-env", &["/bin/true"], &[]));
+    let executable = fx.state.join("plugin");
+    std::fs::write(&executable, "fixture").unwrap();
+    let mut plugin = loaded(spec("loader-env", &[executable.to_str().unwrap()], &[]));
     plugin
         .spec
         .env
         .insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+    plugin
+        .spec
+        .env
+        .insert("GIT_DIR".into(), "/tmp/redirected-git".into());
+    plugin
+        .spec
+        .env
+        .insert("SSH_AUTH_SOCK".into(), "/tmp/redirected-agent".into());
 
     let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
 
     assert!(launch.env.is_empty());
-    let setenv = launch
-        .argv
-        .windows(3)
-        .position(|args| {
-            args[0] == "--setenv"
-                && args[1] == "LD_PRELOAD"
-                && args[2] == "/tmp/hook.so"
-        })
-        .expect("plugin loader variable is set inside bwrap");
     let delimiter = launch
         .argv
         .iter()
         .position(|arg| arg == "--")
         .expect("bwrap separates its arguments from the plugin command");
-    assert!(setenv < delimiter, "--setenv must precede the inner command");
+    assert!(
+        !launch.argv[..delimiter].iter().any(|arg| arg == "--setenv"),
+        "manifest environment must not be applied by bwrap before containment"
+    );
+    assert_eq!(launch.argv[delimiter + 1], "/bin/sh");
+    assert!(launch.argv[delimiter + 1..]
+        .iter()
+        .any(|arg| arg == "LD_PRELOAD=/tmp/hook.so"));
+    assert!(!launch.argv.iter().any(|arg| arg.starts_with("GIT_DIR=")));
+    assert!(!launch
+        .argv
+        .iter()
+        .any(|arg| arg.starts_with("SSH_AUTH_SOCK=")));
 }
 
 #[test]

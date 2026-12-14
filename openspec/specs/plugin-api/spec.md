@@ -187,10 +187,10 @@ manifest SHALL NOT grant trust.
 
 For sandboxed plugins, manifest environment variables SHALL be applied only
 inside the operating-system sandbox. The outer launcher SHALL receive only the
-fixed ambient environment allowlist; Linux bwrap SHALL set manifest values
-inside the namespace, and macOS SHALL apply them from a helper process started
-inside the Seatbelt profile. Sandboxed manifests SHALL reject `LD_*` and
-`DYLD_*` environment keys because they configure dynamic loaders.
+fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start
+a helper inside containment that applies manifest values before executing the
+plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
+because they configure dynamic loaders.
 
 #### Scenario: A surface-only plugin loads sandboxed
 
