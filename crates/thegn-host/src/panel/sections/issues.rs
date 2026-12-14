@@ -349,14 +349,15 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("L", "label"),
         ("m", "move"),
     ]));
+    // `s start` made the row wider than the 60-column view: wrap `b branch`.
     rows.push(hint_row(&[
         ("↵", "details"),
         ("s", "start"),
         ("l", "link"),
         ("o", "browser"),
         ("a", "assign me"),
-        ("b", "branch"),
     ]));
+    rows.push(hint_row(&[("b", "branch")]));
     rows
 }
 
