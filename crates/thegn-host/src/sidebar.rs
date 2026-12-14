@@ -948,15 +948,31 @@ pub(crate) fn terminal_host(conn: &str, kind: &str) -> (String, String, bool) {
         .trim();
     let mut args = command.split_whitespace();
     let mut target = None;
-    while let Some(arg) = args.next() {
-        if matches!(arg, "-p" | "-i" | "-l" | "-o" | "-F" | "-J" | "-S" | "-W") {
-            args.next().is_some();
-        } else if arg.starts_with('-') {
-            continue;
-        } else {
-            target = Some(arg);
+    'arguments: while let Some(arg) = args.next() {
+        if arg == "--" {
+            target = args.next();
             break;
         }
+        if let Some(options) = arg.strip_prefix('-') {
+            let mut flags = options.chars();
+            while let Some(flag) = flags.next() {
+                if matches!(
+                    flag,
+                    'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm'
+                        | 'O' | 'o' | 'p' | 'Q' | 'R' | 'S' | 'W' | 'w'
+                ) {
+                    if flags.next().is_none() {
+                        let Some(_value) = args.next() else {
+                            break 'arguments;
+                        };
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        target = Some(arg);
+        break;
     }
     let target = target.unwrap_or(command);
     let host = target.rsplit('@').next().unwrap_or(target).trim();
@@ -4469,6 +4485,14 @@ mod tests {
             ("prod".into(), "prod".into(), false)
         );
         assert_eq!(
+            terminal_host("ssh -b 192.0.2.10 user@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -vp 2222 user@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
             terminal_host("mosh root@prod", "remote"),
             ("prod".into(), "prod".into(), false)
         );
@@ -4724,6 +4748,12 @@ mod tests {
         assert!(rows.iter().any(|r| {
             r.kind == RowKind::Terminal && r.label == "t1" && r.visible
         }));
+        assert!(rows
+            .iter()
+            .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod" && r.visible));
+        assert!(rows
+            .iter()
+            .any(|r| r.kind == RowKind::SectionHeading && r.label == "TERMINALS" && r.visible));
     }
 
     #[test]

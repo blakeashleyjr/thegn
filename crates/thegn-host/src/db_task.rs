@@ -113,9 +113,24 @@ impl Drop for InFlightGuard<'_> {
 
 fn writer() -> MutexGuard<'static, Writer> {
     static W: OnceLock<Mutex<Writer>> = OnceLock::new();
-    W.get_or_init(|| Mutex::new(spawn_writer(Db::open)))
+    let mut writer = W
+        .get_or_init(|| Mutex::new(spawn_writer(Db::open)))
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        static STATE_HOME: OnceLock<Mutex<std::path::PathBuf>> = OnceLock::new();
+        let current = thegn_core::util::xdg_state_home();
+        let mut previous = STATE_HOME
+            .get_or_init(|| Mutex::new(current.clone()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *previous != current {
+            *writer = spawn_writer(Db::open);
+            *previous = current;
+        }
+    }
+    writer
 }
 
 /// Spawn the writer thread with a connection opener and return its send handle.
@@ -337,6 +352,7 @@ fn enqueue_job(writer: &Writer, job: Job) -> Result<bool, Job> {
     Ok(true)
 }
 
+#[cfg(test)]
 fn enqueue(writer: &Writer, job: impl FnOnce(&Db) + Send + 'static) -> bool {
     match enqueue_job(writer, Box::new(job)) {
         Ok(accepted) => accepted,
@@ -502,7 +518,12 @@ pub(crate) struct ShutdownFlush {
 /// Bounded shutdown barrier with enough detail to report writes still queued or lost.
 pub(crate) fn shutdown_flush(timeout: Duration) -> ShutdownFlush {
     let writer = writer();
-    shutdown_flush_for(&writer, timeout)
+    let snapshot = Writer {
+        tx: writer.tx.clone(),
+        state: Arc::clone(&writer.state),
+    };
+    drop(writer);
+    shutdown_flush_for(&snapshot, timeout)
 }
 
 fn shutdown_flush_for(writer: &Writer, timeout: Duration) -> ShutdownFlush {
@@ -625,6 +646,24 @@ mod tests {
             db.get_ui_state("t", "recovered").unwrap().as_deref(),
             Some("yes")
         );
+    }
+
+    #[test]
+    fn sidebar_writer_rebinds_between_isolated_state_roots() {
+        for value in ["first-root", "second-root"] {
+            let _state = crate::testenv::IsolatedState::new();
+            let value = value.to_string();
+            persist(move |db| {
+                db.set_ui_state("sidebar", "writer_isolation", &value)
+                    .unwrap();
+            });
+            let flushed = shutdown_flush(Duration::from_secs(5));
+            assert!(flushed.drained, "sidebar state write was not drained");
+
+            let db = Db::open().unwrap();
+            let stored = db.get_ui_state("sidebar", "writer_isolation").unwrap();
+            assert_eq!(stored.as_deref(), Some(value.as_str()));
+        }
     }
 
     #[test]
