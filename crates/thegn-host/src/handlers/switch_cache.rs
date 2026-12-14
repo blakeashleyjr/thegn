@@ -31,6 +31,7 @@ pub(crate) struct WorktreeSlice {
     pub container_name: String,
     pub placement_kind: Option<String>,
     pub placement_label: Option<String>,
+    pub preview_ssh: Option<thegn_core::placement::SshPlacement>,
     pub loc: Option<thegn_core::loc::LocReport>,
     pub disk: Option<u64>,
     pub container_events: Vec<thegn_core::models::ContainerEvent>,
@@ -52,6 +53,7 @@ impl WorktreeSlice {
             container_name: model.active_container_name.clone(),
             placement_kind: model.active_placement_kind.clone(),
             placement_label: model.active_placement_label.clone(),
+            preview_ssh: model.active_preview_ssh.clone(),
             loc: model.loc.clone(),
             disk: model.active_worktree_disk,
             container_events: model.container_events.clone(),
@@ -80,6 +82,7 @@ impl WorktreeSlice {
         model.active_container_name = self.container_name.clone();
         model.active_placement_kind = self.placement_kind.clone();
         model.active_placement_label = self.placement_label.clone();
+        model.active_preview_ssh = self.preview_ssh.clone();
         model.loc = self.loc.clone();
         model.active_worktree_disk = self.disk;
         model.container_events = self.container_events.clone();

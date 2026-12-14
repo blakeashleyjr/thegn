@@ -445,7 +445,7 @@ reminder_default_mins = [10]
 # label = "tokyo"           # "" derives one from the zone ("New_York" → "New York")
 # format = ""               # per-row minute-safe strftime; "" inherits time_format
 # enabled = true
-# show_date = false         # YYYY-MM-DD instead of weekday/±1d for this row
+# show_date = false         # YYYY-MM-DD instead of weekday/signed day marker
 #                            # seconds-bearing formats are rejected/normalized
 
 # Where events come from. `name` is the cache key, so it must be unique and

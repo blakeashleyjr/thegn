@@ -33,6 +33,7 @@ pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
+pub mod idempotency;
 #[cfg(feature = "iroh")]
 pub mod iroh;
 pub mod open_fields;
@@ -154,9 +155,18 @@ pub struct SessionInfo {
     pub exit_code: Option<i32>,
     /// The agent state this session held at the moment it finished
     /// (`blocked` · `working` · `done` · `idle`). `None` for a live session —
-    /// ask `wait`, or read the `Activity` feed, for that.
+    /// read `state`, ask `wait`, or read the `Activity` feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_state: Option<String>,
+    /// Live agent state (`blocked` · `working` · `done` · `idle`) for a live
+    /// agent session. `None` for a finished session (see `final_state`) and
+    /// for a pane that does not run an agent program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// True when the live pane runs an agent program (same rule the sidebar
+    /// uses). Omitted when false. Finished rows report `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
     /// Set while (or just after) this session is being recorded as an
     /// asciicast: the on-disk path of the `.cast` file. The API returns the
     /// path so a client can audit and locate the recording — never its
@@ -1443,6 +1453,24 @@ pub trait ControlApi: Send + Sync + 'static {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>>;
 
+    /// Validate a Lead's ownership of a session without writing input.
+    /// Cached HTTP replays use this to preserve listener confinement while
+    /// still returning the original response without dispatching again.
+    /// Implementations must audit both authorized and refused checks. The
+    /// default refuses so an API without Lead ownership tracking fails closed.
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        _caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            Err(ControlError::FailedPrecondition(format!(
+                "{}this daemon does not record who opened {session}",
+                thegn_core::lead_confine::REFUSAL_PREFIX
+            )))
+        })
+    }
+
     /// `sessions.input` for a Lead-confined caller ([`thegn_core::lead_confine`]).
     /// The transport has already checked the bytes are plain text and Enter
     /// ([`thegn_core::lead_input::check`]); the impl must also prove, before
@@ -1615,7 +1643,8 @@ pub trait ControlApi: Send + Sync + 'static {
     /// popup-rendered `time`, `format` (`"h12"`, `"h24"`, or the custom
     /// strftime string), `show_date`, and timezone metadata including
     /// `utc_offset_secs`, `is_dst`, `abbrev`, `delta_from_home_mins`,
-    /// `day_delta`, and `is_home`.
+    /// `day_delta` (the signed integer difference between the row's and
+    /// home's local dates at the same instant, in `-2..=2`), and `is_home`.
     fn calendar_clocks(&self) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("calendar is not configured")) })
     }

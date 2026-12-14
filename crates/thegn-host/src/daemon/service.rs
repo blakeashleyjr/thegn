@@ -3189,6 +3189,23 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            let _mailbox = self.lead_input_precheck(session, b"x\r", &caller).await?;
+            thegn_svc::control::http::audit_lead_allowed(
+                &caller.pairing_id,
+                &caller.label,
+                thegn_core::control::Verb::SendInput,
+                session,
+            );
+            Ok(())
+        })
+    }
+
     fn send_input_confined<'a>(
         &'a self,
         session: &'a str,
@@ -6737,6 +6754,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lead_input_precheck_authorizes_and_audits_without_writing() {
+        let captured = lead_audit_capture::Captured::default();
+        let _guard =
+            tracing::subscriber::set_default(lead_audit_capture::AuditSubscriber(captured.clone()));
+        let (svc, _rx) = service(0);
+        let written = insert_input_probe(&svc, "w1").await;
+        svc.mark_lead_opened("w1", "lead:g/0").await;
+        ControlApi::lead_input_precheck(&svc, "w1", lead_caller())
+            .await
+            .expect("a Lead may validate its own worker");
+        settle().await;
+        assert!(written.lock().unwrap().is_empty());
+        let recs = input_audits(&captured);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].get("outcome").map(String::as_str), Some("ok"));
+        assert_eq!(recs[0].get("label").map(String::as_str), Some("lead:g/0"));
+        assert_eq!(recs[0].get("resource").map(String::as_str), Some("w1"));
+    }
+
+    #[tokio::test]
     async fn lead_input_to_a_session_the_user_opened_is_refused_and_audited() {
         let captured = lead_audit_capture::Captured::default();
         let _guard =
@@ -9148,6 +9185,7 @@ mod tests {
                 server_label: "test thegn".into(),
                 cors_origins: Vec::new(),
                 event_streams: Default::default(),
+                input_idempotency: Default::default(),
                 lead_listener: false,
                 lead_token_ttl_secs: 0,
             };
@@ -9305,6 +9343,133 @@ mod tests {
             row.exited_at_ms.is_some(),
             "and marked finished, so a caller can tell it from a live session"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn list_sessions_reports_live_blocked_state() {
+        let (svc, mut events) = service(0);
+        crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "a1".into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '\\033]9;pick a branch\\007'; exec cat".into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "claude".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+            },
+        )
+        .await
+        .expect("spawn agent session");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(frame) => {
+                        if let EventFrame::Activity { json } = &*frame
+                            && let Ok(event) = serde_json::from_str::<SessionActivityEvent>(json)
+                            && event.session == "a1"
+                            && event.state == "blocked"
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("activity feed closed"),
+                }
+            }
+        })
+        .await
+        .expect("actor publishes blocked activity");
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows.iter().find(|row| row.id == "a1").expect("live row");
+        assert!(row.agent);
+        assert_eq!(row.state.as_deref(), Some("blocked"));
+        assert_eq!(row.final_state, None);
+        let json = serde_json::to_value(row).expect("serialize row");
+        assert_eq!(json["state"], "blocked");
+        assert_eq!(json["agent"], true);
+        svc.shutdown_sessions().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn list_sessions_omits_agent_fields_for_ordinary_command() {
+        let (svc, _events) = service(0);
+        crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "cat1".into(),
+                argv: vec!["/bin/cat".into()],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "/bin/cat".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+            },
+        )
+        .await
+        .expect("spawn ordinary command");
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows.iter().find(|row| row.id == "cat1").expect("live row");
+        assert!(!row.agent);
+        assert!(row.state.is_none());
+        let json = serde_json::to_value(row).expect("serialize row");
+        assert!(json.get("agent").is_none());
+        assert!(json.get("state").is_none());
+        svc.shutdown_sessions().await;
+    }
+
+    #[tokio::test]
+    async fn list_sessions_omits_state_for_shell_pane() {
+        let (svc, _rx) = service(0);
+        insert_stub_session(&svc, "shell1").await;
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows
+            .iter()
+            .find(|row| row.id == "shell1")
+            .expect("shell row");
+        assert!(!row.agent);
+        assert!(row.state.is_none());
+        let json = serde_json::to_value(row).expect("serialize row");
+        assert!(json.get("state").is_none());
+        assert!(json.get("agent").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_keeps_final_state_for_tombstone() {
+        let (svc, _rx) = service(0);
+        svc.tombs.lock().await.insert(
+            "dead1".into(),
+            super::super::tombstone::tests::tomb("dead1", Some(0)),
+            now_ms(),
+        );
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows
+            .iter()
+            .find(|row| row.id == "dead1")
+            .expect("corpse row");
+        assert_eq!(row.final_state.as_deref(), Some("done"));
+        assert!(row.state.is_none());
+        assert!(!row.agent);
     }
 
     #[tokio::test]
@@ -10717,6 +10882,7 @@ mod tests {
             server_label: "test thegn".into(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         }
@@ -11797,6 +11963,7 @@ mod tests {
             server_label: "test thegn".into(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         };
@@ -11934,6 +12101,7 @@ mod tests {
             server_label: "test thegn".into(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         };

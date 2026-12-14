@@ -1048,7 +1048,9 @@ impl SnapshotStoreConfig {
 
     /// The per-artifact byte ceiling, `None` when uncapped.
     pub fn max_artifact_bytes(&self) -> Option<u64> {
-        (self.max_artifact_mb > 0).then(|| self.max_artifact_mb * 1024 * 1024)
+        // Saturate: a huge `max_artifact_mb` must mean "effectively uncapped",
+        // not panic (debug) or wrap to a tiny cap that refuses every artifact.
+        (self.max_artifact_mb > 0).then(|| self.max_artifact_mb.saturating_mul(1024 * 1024))
     }
 }
 
@@ -1455,6 +1457,19 @@ mod tests {
         // keep=0 would prune the only copy of just-captured work; clamp to 1.
         assert_eq!(zero.keep_clamped(), 1);
         assert_eq!(zero.max_artifact_bytes(), None);
+    }
+
+    #[test]
+    fn a_huge_max_artifact_mb_saturates_instead_of_overflowing() {
+        // 2^44 MiB is exactly 2^64 bytes: an unchecked multiply panics in a
+        // debug build and wraps to 0 in release, refusing every artifact.
+        for mb in [1u64 << 44, u64::MAX] {
+            let s = SnapshotStoreConfig {
+                max_artifact_mb: mb,
+                ..Default::default()
+            };
+            assert_eq!(s.max_artifact_bytes(), Some(u64::MAX), "{mb}");
+        }
     }
 
     #[test]

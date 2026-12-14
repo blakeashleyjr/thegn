@@ -320,7 +320,11 @@ surface and is listed/callable only when its `required_scope` is within the
 requested set; live data comes from the daemon, with a cache fallback where
 honest, and a clean error naming the daemon when live data is required but
 unreachable. `MCP_STATE_CAPS` SHALL list exactly the implemented
-capabilities. A tool MAY declare an argument schema (name, type, required);
+capabilities. The server SHALL initialize and list tools when the state
+directory is read-only; its offline worktree inventory fallback SHALL open the
+current database read-only and SHALL label its source as `db-cache`. A read
+scope SHALL NOT expose or call write-scoped tools. A tool MAY declare an
+argument schema (name, type, required);
 when it does, `tools/list` MUST publish that schema as the tool's
 `inputSchema`, and a `tools/call` whose arguments do not satisfy it MUST be
 rejected with a JSON-RPC "Invalid params" error before any daemon call is
@@ -402,6 +406,14 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 - **WHEN** a tool requires both a scope and an additional opt-in, and the
   server is launched with the scope but not the opt-in
 - **THEN** the tool is neither listed nor callable
+
+#### Scenario: Read-scope MCP serves from a read-only state directory
+
+- **WHEN** `thegn mcp serve --scopes read` initializes in a sandbox with a
+  read-only state directory
+- **THEN** initialize and `tools/list` succeed, and `worktrees_list` returns
+  the daemon inventory or the read-only DB cache with its source label
+- **AND** a write-scoped tool is refused
 
 ### Requirement: The catalog is callable generically
 

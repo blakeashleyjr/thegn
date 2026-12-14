@@ -13,7 +13,18 @@ x86_64-linux-musl) at the archive root, and the Homebrew, AUR, deb and rpm packa
 SHALL install it next to `thegn`. Release validation SHALL reject an archive
 without it.
 
+Before a release tag is created, maintainers SHALL build the Nix
+`packages.x86_64-linux.thegn-musl` output on an x86_64-linux-capable builder so
+the cross-built bridge derivation used by `.#default` is verified. The x86_64
+CI workflow-dispatch gate builds this output and `.#default`.
+
 #### Scenario: archive missing the bridge
 
 - **WHEN** a unix release archive lacks `thegn-musl`
 - **THEN** release validation fails with a missing-root-file error
+
+#### Scenario: pre-tag Nix bridge check
+
+- **WHEN** a maintainer verifies release readiness before creating a tag
+- **THEN** the x86_64-linux-capable builder builds `packages.x86_64-linux.thegn-musl`
+  and fails if the Nix bridge derivation does not link

@@ -65,6 +65,22 @@ pub fn ref_glob_error(pattern: &str) -> Option<String> {
     if stem.split('/').any(str::is_empty) {
         return Some(format!("ref glob {pattern:?} has an empty path component"));
     }
+    // A component git's `check-ref-format` refuses can never name a real ref,
+    // so the glob would silently match nothing (a `deny_refs` entry with a
+    // stray space protects no branch).
+    if stem.contains("@{")
+        || pattern.ends_with('.')
+        || stem
+            .chars()
+            .any(|c| c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '[' | '\\'))
+        || stem
+            .split('/')
+            .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Some(format!(
+            "ref glob {pattern:?} is not a valid git ref name (see git check-ref-format)"
+        ));
+    }
     None
 }
 
@@ -544,6 +560,59 @@ mod tests {
         ] {
             assert!(ref_glob_error(bad).is_some(), "{bad:?} should be invalid");
         }
+    }
+
+    /// HUNT-core-23: a glob whose fixed part is not a legal git ref name can
+    /// never match a ref `check_pull_ref` accepts, so a `deny_refs` typo such
+    /// as a trailing space silently protected nothing and passed validation.
+    #[test]
+    fn glob_errors_reject_names_git_refuses() {
+        for bad in [
+            "refs/heads/main ",
+            "refs/heads/release /*",
+            "refs/heads/a\tb",
+            "refs/heads/a~1",
+            "refs/heads/a^",
+            "refs/heads/a:b",
+            "refs/heads/a?",
+            "refs/heads/a[b/**",
+            "refs/heads/a\\b",
+            "refs/heads/a@{1}",
+            "refs/heads/a.",
+            "refs/heads/.hidden/*",
+            "refs/heads/x.lock",
+        ] {
+            assert!(ref_glob_error(bad).is_some(), "{bad:?} should be invalid");
+            let refname = bad.trim_end_matches("/**").trim_end_matches("/*");
+            assert!(
+                check_pull_ref(&SandboxGitConfig::default(), refname, None, None).is_err()
+                    || !refname.starts_with("refs/heads/"),
+                "{refname:?}"
+            );
+        }
+        for good in [
+            "refs/heads/tg/a.b@c",
+            "refs/heads/release-1.2/*",
+            "refs/heads/release./*",
+            "refs/heads/release./**",
+            "refs/tags/**",
+        ] {
+            assert_eq!(ref_glob_error(good), None, "{good:?}");
+        }
+        assert!(ref_glob_matches(
+            "refs/heads/release./*",
+            "refs/heads/release./candidate"
+        ));
+        assert!(ref_glob_matches(
+            "refs/heads/release./**",
+            "refs/heads/release./candidate/next"
+        ));
+        assert!(ref_glob_error("refs/heads/release.").is_some());
+        let warns = validate(&SandboxGitConfig {
+            deny_refs: vec!["refs/heads/main ".into()],
+            ..SandboxGitConfig::default()
+        });
+        assert_eq!(warns.len(), 1, "{warns:?}");
     }
 
     #[test]

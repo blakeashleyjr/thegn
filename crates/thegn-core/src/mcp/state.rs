@@ -425,8 +425,9 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
     },
     StateToolSpec {
         cap: "calendar.clocks",
-        description: "Read the resolved home and configured world clocks. Read-only; \
-                      requires a running daemon.",
+        description: "Read the resolved home and configured world clocks. Each row's \
+                      `day_delta` is the signed local-date difference from home (-2 to +2). \
+                      Read-only; requires a running daemon.",
         args: &[],
     },
     StateToolSpec {

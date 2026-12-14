@@ -91,6 +91,14 @@ boots from it; a mismatch refuses to boot.
 - **THEN** delivery falls back to the registry-less transfer with a status
   note, not a provisioning failure
 
+#### Scenario: Local archive staging preserves tool argument boundaries
+
+- **WHEN** a local OCI archive is staged from an image using a cache path with
+  spaces or shell punctuation
+- **THEN** podman and skopeo receive the complete archive path and each image
+  transport reference as intact arguments, preserving local-image staging
+  before registry fallbacks
+
 #### Scenario: Digest mismatch refuses to boot
 
 - **WHEN** a delivered image's digest does not match the resolved per-arch

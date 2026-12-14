@@ -107,12 +107,19 @@ For sandboxed worktrees ([[sandboxing]]), dev-server ports detected inside
 the local container sandbox (podman or docker) are forwarded to the Thegn
 process host for local browser preview. `bind` defaults to loopback; a
 non-loopback bind is refused unless `[forward] allow_external_bind = true`.
-This route is supported for local container sandboxes only. SSH/Mosh,
-Kubernetes, and managed-provider worktrees do not currently get a private
-browser-client forward from their placement to the reviewer’s machine. A
-`localhost` URL always names the machine where the browser runs; a service’s
-remote loopback URL is not a client-reachable preview. Use the provider’s own
-authorized forwarding workflow or open the app from a browser on that host.
+This route is supported for local container sandboxes only. SSH/Mosh placements
+also support a private, loopback-only preview forward to the selected discovered
+service; Kubernetes, managed-provider and agent-only placements do not currently
+have a supported private preview transport. A `localhost` URL always names the
+machine where the browser runs; a service’s remote loopback URL is not a
+client-reachable preview. Unsupported placements require the provider’s own
+authorized forwarding workflow or a browser on that host.
+SSH preview URLs use the client's loopback address and the selected app port.
+If a local port conflict remaps that port, configure a dev server's browser-
+facing WebSocket/HMR port accordingly (Vite: `server.hmr.clientPort`). Vite's
+`server.allowedHosts` checks hostnames, and IP addresses are allowed by default.
+The forward carries raw app TCP, including HTTP and WebSocket traffic, and opens
+the site in a top-level tab.
 The **system → forward** section lists the
 active forwards: `↵` copies the preview URL, `o` opens it, `n` starts
 watching a port, `a` adds a container port (the host port is auto-picked within

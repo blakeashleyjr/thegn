@@ -344,6 +344,10 @@ jobs:
       # gets it, bridge included.
       - run: nix build .#thegn-nobridge --print-build-logs
         if: ${{ github.event_name != 'workflow_dispatch' }}
+      # Keep the Nix cross-built bridge itself in the release gate. The direct
+      # Cargo bridge build in release.yml does not exercise this derivation.
+      - run: nix build .#thegn-musl --print-build-logs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
       - run: nix build .#default --print-build-logs
         if: ${{ github.event_name == 'workflow_dispatch' }}
       # Realize the closures a provider dev-env needs so cachix pushes them: the

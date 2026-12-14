@@ -56,7 +56,10 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Theme { .. }, ["theme", "list"]);
     case!(Command::Share { .. }, ["share", "list"]);
     case!(Command::Forward { .. }, ["forward", "list"]);
-    case!(Command::Wt { .. }, ["wt", "list"]);
+    assert_eq!(
+        classify(parse(&["wt", "list"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
     case!(Command::Repo { .. }, ["repo", "list"]);
     case!(
         Command::Open {
@@ -66,7 +69,10 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         ["open", "fixture", "--no-launch"]
     );
     case!(Command::Diff { .. }, ["diff"]);
-    case!(Command::List { .. }, ["list"]);
+    assert_eq!(
+        classify(parse(&["list"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
     case!(Command::Map { .. }, ["map"]);
     case!(
         Command::Integrate {
@@ -90,8 +96,20 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Placement { .. }, ["placement", "list"]);
     case!(Command::Fleet { .. }, ["fleet", "list"]);
     case!(Command::Job { .. }, ["job", "run", "cargo-build"]);
-    case!(Command::Info(..), ["info"]);
+    assert_eq!(
+        classify(parse(&["info"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
     case!(Command::Mcp { .. }, ["mcp", "list"]);
+    assert_eq!(
+        classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
+        CommandIntent::Configured,
+        "without configuration, the flag alone cannot establish the effective ceiling"
+    );
+    assert_eq!(
+        classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
+        CommandIntent::Configured
+    );
     case!(Command::Agent { .. }, ["agent", "list"]);
     case!(Command::Skills { .. }, ["skills", "list"]);
     case!(Command::Plugin { .. }, ["plugin", "list"]);
@@ -117,6 +135,91 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Project { .. }, ["project", "list"]);
     assert_eq!(
         classify(parse(&[]).command.as_ref()),
+        CommandIntent::Configured
+    );
+}
+
+#[test]
+fn mcp_serve_default_scope_is_read_only() {
+    let cfg = thegn_core::config::Config::default();
+    assert_eq!(
+        classify_with_config(parse(&["mcp", "serve"]).command.as_ref(), &cfg, "default"),
+        CommandIntent::StateReadOnly
+    );
+}
+
+#[test]
+fn mcp_serve_scope_respects_global_ceiling() {
+    let mut read_ceiling = thegn_core::config::Config::default();
+    read_ceiling.mcp.serve.scopes = Some(vec!["read".to_string()]);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &read_ceiling,
+            "default",
+        ),
+        CommandIntent::StateReadOnly
+    );
+    let cfg = thegn_core::config::Config::default();
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &cfg,
+            "default",
+        ),
+        CommandIntent::Configured
+    );
+}
+
+#[test]
+fn mcp_serve_scope_respects_profile_ceiling() {
+    let mut profile_ceiling = thegn_core::config::Config::default();
+    let mut profile = thegn_core::config::ProfileConfig::default();
+    profile.mcp_serve.scopes = Some(vec!["read".to_string()]);
+    profile_ceiling
+        .profiles
+        .insert("reader".to_string(), profile);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read,write"])
+                .command
+                .as_ref(),
+            &profile_ceiling,
+            "reader",
+        ),
+        CommandIntent::StateReadOnly
+    );
+}
+
+#[test]
+fn mcp_serve_read_flag_narrows_write_ceiling() {
+    let mut write_ceiling = thegn_core::config::Config::default();
+    write_ceiling.mcp.serve.scopes = Some(vec!["read".to_string(), "write".to_string()]);
+    assert_eq!(
+        classify_with_config(
+            parse(&["mcp", "serve", "--scopes", "read"])
+                .command
+                .as_ref(),
+            &write_ceiling,
+            "default",
+        ),
+        CommandIntent::StateReadOnly,
+        "the effective grant is read-only after the flag narrows the configured ceiling"
+    );
+}
+
+#[test]
+fn only_environment_show_uses_read_only_state_intent() {
+    assert_eq!(
+        classify(parse(&["env", "show"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
+    assert_eq!(
+        classify(parse(&["env", "list"]).command.as_ref()),
         CommandIntent::Configured
     );
 }

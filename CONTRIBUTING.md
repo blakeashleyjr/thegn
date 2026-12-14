@@ -102,8 +102,9 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.
 
-> There is one dev shell — the flake's — and `.envrc` is a plain `use flake`, so
-> `nix develop` and `direnv allow` land you in the same place CI runs every gate
+> The flake's default dev shell is used for development and CI, and `.envrc` is a
+> plain `use flake`, so `nix develop` and `direnv allow` land you in the same
+> place CI runs every gate
 > (`nix develop --command just <gate>`). If a gate behaves differently for you,
 > check you aren't nested inside another Nix shell that shadowed the toolchain.
 

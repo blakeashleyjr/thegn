@@ -1544,13 +1544,11 @@ INSERT INTO tab_layout VALUES
   ('/r', 'app/feat',    'worktree', '/wt/feat', '{"leaf":1}', 1, 0),
   ('/r', 'app/feat ·2', 'worktree', '/wt/feat', '{"leaf":2}', 2, 0);
 SQL
-  # `migration_authority` defaults to `controller`, and `thegn list` is an
-  # ordinary CLI — it may USE a matching schema but never advance one. The
-  # subject here is the v5→v6 data transform, not who is allowed to run it, so
-  # opt this one call into the legacy "first opener migrates" rule. (The seeded
-  # `user_version = 5` is what makes this an upgrade rather than a bootstrap;
-  # `observed == 0` would have been exempt.)
-  THEGN_DATABASE_MIGRATION_AUTHORITY=any "$SZ" list >/dev/null 2>&1 || true
+  # `list` is a read-only state command and must not migrate. Use a mutating
+  # command that opens the DB to exercise this legacy first-opener migration
+  # fixture; no forward is recorded, so stop is a no-op after opening it.
+  # `observed == 5` makes this an upgrade rather than an exempt bootstrap.
+  THEGN_DATABASE_MIGRATION_AUTHORITY=any "$SZ" forward stop 65535 --worktree "$WT" >/dev/null 2>&1 || true
   groups="$(sqlite3 "$DB" "SELECT count(*) FROM tab_groups WHERE session_name='/r'")"
   feat_tabs="$(sqlite3 "$DB" "SELECT count(*) FROM group_tabs WHERE session_name='/r' AND group_name='app/feat'")"
   legacy="$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='tab_layout'")"

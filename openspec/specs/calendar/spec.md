@@ -98,10 +98,13 @@ validation and normalized to inheritance during tolerant loading, because the
 world-clock popup refreshes at minute resolution. Formatted output MUST be
 bounded and terminal-safe before it becomes a cell.
 
+Each clock reading's `day_delta` MUST be the signed difference in local
+calendar dates from home at the displayed instant, in the range `-2..=2`.
 When `show_date = true`, a row MUST show its local date as `YYYY-MM-DD` and
-MUST omit the redundant `+1d` / `-1d` marker. When `show_date = false`, the
-row MUST retain the weekday and existing conditional relative marker. These
-rules apply independently to each row, including the synthesized home row.
+MUST omit the redundant day marker. When `show_date = false`, the row MUST
+retain the weekday and show `format!("{d:+}d")` for every nonzero `day_delta`.
+These rules apply independently to each row, including the synthesized home
+row.
 
 #### Scenario: A zone on a sub-hour offset
 
@@ -126,7 +129,7 @@ rules apply independently to each row, including the synthesized home row.
   override, and a third sets `show_date = true`
 - **THEN** each row uses its own resolved policy; the date row shows
   `YYYY-MM-DD` without a relative marker, while rows with `show_date = false`
-  retain the weekday and conditional marker
+  retain the weekday and signed day marker when their dates differ
 
 #### Scenario: A seconds-bearing row format
 

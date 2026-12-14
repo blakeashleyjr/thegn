@@ -295,8 +295,8 @@ pub struct WorldClock {
     pub format: String,
     /// Show this clock? Disabled rows stay in config but are skipped.
     pub enabled: bool,
-    /// Always show the local date as `YYYY-MM-DD`, not the weekday and `±1d`
-    /// marker used when this is false.
+    /// Always show the local date as `YYYY-MM-DD`, not the weekday and signed
+    /// day-difference marker used when this is false.
     pub show_date: bool,
 }
 
