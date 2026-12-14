@@ -22,3 +22,14 @@ The center tab strip SHALL use sanitized terminal display-cell widths and whole 
 - **WHEN** the pointer enters or moves over an abbreviated tab chip
 - **THEN** the status line shows that tab's full title
 - **AND** leaving the tab strip restores the status that preceded the hover
+
+#### Scenario: Opening, resuming or forking an agent adds its tab to the strip
+
+- **WHEN** an agent is opened, resumed or forked into a tab
+- **THEN** its tab appears in the active worktree's tab strip
+- **AND** the active tab remains visible and focused
+
+#### Scenario: Tab changes repaint the strip
+
+- **WHEN** a tab is added or its title changes
+- **THEN** the next rendered frame shows the updated tab strip
