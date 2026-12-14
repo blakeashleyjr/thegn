@@ -1139,6 +1139,7 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
             &mut spec_rx,
             &mut crate::handlers::provision::SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -1590,10 +1591,7 @@ fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
     // tolerant loads retain the fail-closed fallback. A resolved provider with
     // a recent connect failure must halt through the shell launch path under auto.
     {
-        let _state = crate::testenv::IsolatedState::with_env_unset(
-            &[],
-            &["TG_TEST_M0A_TOKEN"],
-        );
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["TG_TEST_M0A_TOKEN"]);
         let cfg: Config = toml::from_str(
             "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
         )

@@ -148,6 +148,28 @@ When repositories exist under the configured root directories, the native create
   control characters into either picker field
 - **THEN** the picker strips control characters and inserts the rest as one line
 
+### Requirement: Removing a live tab or group preserves positional runtime state
+
+When a live tab is removed, the host SHALL discard its tab-scoped runtime
+bookkeeping and keep each surviving tab's bookkeeping attached after tab
+indices shift. When a whole group is removed, the host SHALL discard its marks
+from `respawn_crash_count`, `shell_watchdog_fired`, and
+`shell_watchdog_extended`, and shift later groups' marks to their new indices.
+The whole-group guarantee in THE-3604 applies to those three positional
+collections.
+
+#### Scenario: Close a tab with a neighbor to its right
+
+- **WHEN** a tab exits or is closed while another tab follows it in the group
+- **THEN** the surviving tab keeps its own materialization and startup-watchdog
+  state, and does not inherit the removed tab's marks
+
+#### Scenario: Remove a group before a surviving group
+
+- **WHEN** a live worktree or terminal group is removed from a session
+- **THEN** later groups retain their own respawn and startup-watchdog state at
+  their new positions
+
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
 Deleting a workspace SHALL require confirmation and MUST remove the database registration while leaving the workspace's worktree files on disk when the user chooses to keep them, reporting how many worktrees remain, and MUST switch to the next available workspace or fall back to an empty home when none remain; a destructive option that also deletes the branch worktree directories from disk MAY be offered as an explicit confirmed choice.

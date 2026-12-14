@@ -112,6 +112,7 @@ pub(crate) fn remove_workspace(
     keep_files: bool,
     cfg: &thegn_core::config::Config,
     waker: Option<termwiz::terminal::TerminalWaker>,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> String {
     let was_active = session.id == repo_path;
 
@@ -147,7 +148,7 @@ pub(crate) fn remove_workspace(
                 .map(|error| format!("{path}: {error}"))
         })
         .collect();
-    remove_workspace_in_memory(session, panes, slug);
+    remove_workspace_in_memory(session, panes, slug, Some(&mut *group_indexed_state));
     let session_id = session.id.clone();
     let repo_path_owned = repo_path.to_string();
     let slug_owned = slug.to_string();
@@ -165,6 +166,7 @@ pub(crate) fn remove_workspace(
     // The caller queues the next workspace through the normal switch path.
     if was_active {
         land_after_workspace_removed(session);
+        group_indexed_state.clear();
     }
 
     let mut status = workspace_removed_status(display, keep_files, live_dirs.len());
@@ -263,7 +265,19 @@ pub(crate) fn remove_workspace_with_db(
             tracing::debug!(%error, slug, "workspace removal could not prune matching groups from every persisted session");
         }
     }
-    remove_workspace_in_memory(session, panes, slug);
+    let mut counts = std::collections::HashMap::new();
+    let mut fired = std::collections::HashSet::new();
+    let mut extended = std::collections::HashSet::new();
+    remove_workspace_in_memory(
+        session,
+        panes,
+        slug,
+        Some(&mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        }),
+    );
 
     if let Some(db) = db {
         // Prune every DB trace so the workspace doesn't re-render or resurrect.
@@ -300,6 +314,7 @@ pub(crate) fn remove_workspace_in_memory(
     session: &mut crate::session::Session,
     panes: &mut Panes,
     slug: &str,
+    mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) {
     let mut targets: Vec<usize> = session
         .worktrees
@@ -327,6 +342,9 @@ pub(crate) fn remove_workspace_in_memory(
         crate::panel_git_cache::remove_worktree(Path::new(&dir));
         session.switch_to(gi);
         session.close_active_group();
+        if let Some(state) = group_indexed_state.as_deref_mut() {
+            state.on_group_removed(gi);
+        }
         if !dir.is_empty() {
             crate::drawer_state::request_worktree_eviction(Path::new(&dir));
         }
@@ -633,7 +651,19 @@ mod tests {
                 .stash_key(key.clone(), 100 + i as u32, 8, &mut panes);
         }
 
-        remove_workspace_in_memory(&mut session, &mut panes, "lib");
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        remove_workspace_in_memory(
+            &mut session,
+            &mut panes,
+            "lib",
+            Some(&mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            }),
+        );
         assert!(runtime.drain_evictions(&mut panes));
 
         assert!(runtime.pool.contains_key(&keys[0]), "app drawer survives");

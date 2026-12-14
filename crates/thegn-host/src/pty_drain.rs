@@ -465,7 +465,15 @@ pub(crate) struct DrainCtx<'a> {
     pub loading_state: &'a mut crate::loading::track::LoadingTracker,
     pub loading_remote: &'a mut HashMap<(String, usize), bool>,
     pub loading_retired: &'a mut HashSet<(String, usize)>,
+    pub materialize_inflight: &'a mut HashSet<(String, usize)>,
+    pub materialize_failed: &'a mut HashSet<(String, usize)>,
+    pub prewarm_inflight: &'a mut HashSet<(String, usize)>,
+    pub prewarm_failed: &'a mut HashSet<(String, usize)>,
+    pub halt_dismissed: &'a mut HashSet<(String, usize)>,
+    pub creating_tabs: &'a mut HashSet<(String, usize)>,
     pub respawn_crash_count: &'a mut HashMap<(usize, usize), u32>,
+    pub shell_watchdog_fired: &'a mut HashSet<(usize, usize)>,
+    pub shell_watchdog_extended: &'a mut HashSet<(usize, usize)>,
     /// Fast provider failures waiting for the matching leaf's materialize
     /// worker. Keyed by stable pane id so a stale failure cannot mark a later
     /// tab or worktree unhealthy.
@@ -1341,7 +1349,20 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         .find(|(_, _, t)| t.center.pane_ids().contains(&id))
         .map(|(gi, ti, t)| (gi, ti, t.center.pane_ids().len() == 1));
     if owner.is_none()
-        && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(id)
+        && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(
+            id,
+            &mut crate::handlers::tab_keys::NamedTabScopedState {
+                loading_state: &mut *ctx.loading_state,
+                loading_remote: &mut *ctx.loading_remote,
+                loading_retired: &mut *ctx.loading_retired,
+                materialize_inflight: &mut *ctx.materialize_inflight,
+                materialize_failed: &mut *ctx.materialize_failed,
+                prewarm_inflight: &mut *ctx.prewarm_inflight,
+                prewarm_failed: &mut *ctx.prewarm_failed,
+                halt_dismissed: &mut *ctx.halt_dismissed,
+                creating_tabs: &mut *ctx.creating_tabs,
+            },
+        )
     {
         let age = pane_age;
         ctx.panes.forget_spawn_time(id);
@@ -1355,11 +1376,6 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             );
         }
         if exit.group_closed {
-            ctx.loading_state
-                .remove(&(exit.name.clone(), exit.tab_index));
-            ctx.loading_remote
-                .retain(|(group, _), _| group != &exit.name);
-            ctx.loading_retired.retain(|(group, _)| group != &exit.name);
             if interactive_close
                 && let Some(pos) = ctx
                     .model
@@ -1380,18 +1396,6 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             } else {
                 format!("Terminal \"{}\" exited", exit.name)
             };
-        } else if exit.tab_closed {
-            ctx.loading_state.on_tab_closed(&exit.name, exit.tab_index);
-            crate::handlers::tab_keys::shift_named_map(
-                ctx.loading_remote,
-                &exit.name,
-                exit.tab_index,
-            );
-            crate::handlers::tab_keys::shift_named_set(
-                ctx.loading_retired,
-                &exit.name,
-                exit.tab_index,
-            );
         }
         crate::run::persist_session_layout_cached(&exit.snapshot);
         crate::run::refresh_tab_model(ctx.model, ctx.session, ctx.sb);
@@ -1923,8 +1927,7 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     // Bound before the detach: on the multi-tab path only tab `ti` is removed,
     // and the loop's `(group, tab index)` / `(group index, tab index)` keyed
     // state has to be re-keyed with it (see `handlers::tab_keys`). DrainCtx
-    // carries the splash/crash-count slice of that state; the rest is re-keyed
-    // by the interactive close path.
+    // carries all tab-scoped keys used by the exit and watchdog paths.
     let group_name = ctx.session.worktrees.get(gi).map(|g| g.name.clone());
     let closed_group = detach_exited_terminal(
         ctx.session,
@@ -1932,6 +1935,11 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
         gi,
         ti,
         delete_registry,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut *ctx.respawn_crash_count,
+            shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+        },
     );
     if let Some(group) = &group_name {
         crate::lead::mcp::revoke_closed_tab_off_loop(
@@ -1943,11 +1951,21 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     if closed_group.is_none()
         && let Some(group) = group_name
     {
-        // Only the dead TAB left the group: shift the tab-index-keyed state.
-        ctx.loading_state.on_tab_closed(&group, ti);
-        crate::handlers::tab_keys::shift_named_map(ctx.loading_remote, &group, ti);
-        crate::handlers::tab_keys::shift_named_set(ctx.loading_retired, &group, ti);
-        crate::handlers::tab_keys::shift_indexed_map(ctx.respawn_crash_count, gi, ti);
+        crate::handlers::tab_keys::TabScopedState {
+            loading_state: &mut *ctx.loading_state,
+            loading_remote: &mut *ctx.loading_remote,
+            loading_retired: &mut *ctx.loading_retired,
+            materialize_inflight: &mut *ctx.materialize_inflight,
+            materialize_failed: &mut *ctx.materialize_failed,
+            prewarm_inflight: &mut *ctx.prewarm_inflight,
+            prewarm_failed: &mut *ctx.prewarm_failed,
+            halt_dismissed: &mut *ctx.halt_dismissed,
+            creating_tabs: &mut *ctx.creating_tabs,
+            respawn_crash_count: &mut *ctx.respawn_crash_count,
+            shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+        }
+        .on_named_tab_closed(&group, ti);
     }
     if let Some((name, db_id)) = closed_group {
         // Keep-case leaves the registry row in the snapshot (above), so the
@@ -1994,6 +2012,7 @@ fn detach_exited_terminal(
     gi: usize,
     ti: usize,
     remove_from_snapshot: bool,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> Option<(String, Option<i64>)> {
     // Keep focus on whatever group the user was on (the terminal may have been a
     // background one); restore it by name after the remove shifts indices.
@@ -2006,6 +2025,7 @@ fn detach_exited_terminal(
         if g.active_tab >= g.tabs.len() {
             g.active_tab = g.tabs.len().saturating_sub(1);
         }
+        group_indexed_state.on_tab_closed(gi, ti);
         None
     } else {
         // Last tab: drop the group. On an interactive close also remove the
@@ -2021,6 +2041,7 @@ fn detach_exited_terminal(
         };
         session.switch_to(gi);
         session.close_active_group();
+        group_indexed_state.on_group_removed(gi);
         Some((name, db_id))
     };
 
@@ -2343,12 +2364,29 @@ mod tests {
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        let mut crash_count = std::collections::HashMap::from([((1, 0), 8), ((1, 1), 3)]);
+        let mut watchdog_fired = std::collections::HashSet::from([(1, 0), (1, 1)]);
+        let mut watchdog_extended = watchdog_fired.clone();
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         assert_eq!(closed, Some(("local".to_string(), Some(7))));
         assert!(session.worktrees.iter().all(|g| g.name != "local"));
         assert_eq!(session.worktrees.len(), 1, "only the home worktree remains");
         assert!(db_terminals.is_empty(), "registry snapshot row removed");
+        assert!(crash_count.is_empty());
+        assert!(watchdog_fired.is_empty());
+        assert!(watchdog_extended.is_empty());
     }
 
     #[test]
@@ -2363,7 +2401,21 @@ mod tests {
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, false);
+        let mut crash_count = std::collections::HashMap::new();
+        let mut watchdog_fired = std::collections::HashSet::new();
+        let mut watchdog_extended = std::collections::HashSet::new();
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            false,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         // Still reports the closed terminal (for status), but keeps the snapshot.
         assert_eq!(closed, Some(("local".to_string(), Some(7))));
@@ -2386,8 +2438,22 @@ mod tests {
         session.add_group(term); // gi 1
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
+        let mut crash_count = std::collections::HashMap::from([((1, 0), 8), ((1, 1), 3)]);
+        let mut watchdog_fired = std::collections::HashSet::from([(1, 0), (1, 1)]);
+        let mut watchdog_extended = watchdog_fired.clone();
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         assert_eq!(closed, None, "the terminal survives, so nothing to delete");
         let g = session
@@ -2397,6 +2463,9 @@ mod tests {
             .expect("terminal still present");
         assert_eq!(g.tabs.len(), 1, "only the dead tab was closed");
         assert_eq!(db_terminals.len(), 1, "DB registry row untouched");
+        assert_eq!(crash_count, std::collections::HashMap::from([((1, 0), 3)]));
+        assert_eq!(watchdog_fired, std::collections::HashSet::from([(1, 0)]));
+        assert_eq!(watchdog_extended, std::collections::HashSet::from([(1, 0)]));
     }
 
     #[test]
@@ -2409,8 +2478,22 @@ mod tests {
         session.add_group(WorktreeGroup::terminal("local")); // gi 1 (background)
         session.switch_to(0);
         let mut db_terminals = vec![term_row(7, "local")];
+        let mut crash_count = std::collections::HashMap::new();
+        let mut watchdog_fired = std::collections::HashSet::new();
+        let mut watchdog_extended = std::collections::HashSet::new();
 
-        detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         assert_eq!(
             session.active_group().map(|g| g.name.as_str()),

@@ -95,6 +95,7 @@ pub(crate) struct DeleteCtx<'a> {
     pub cfg: &'a thegn_core::config::Config,
     pub center: Rect,
     pub confirm_delete: bool,
+    pub group_indexed_state: crate::handlers::tab_keys::GroupIndexedState<'a>,
 }
 
 fn remote_delete_description(
@@ -238,7 +239,12 @@ pub(crate) fn perform_close(cx: &mut DeleteCtx<'_>, targets: Vec<usize>) {
     targets.sort_unstable_by(|a, b| b.cmp(a));
     let mut active_removed = false;
     for gi in targets {
-        active_removed |= remove_group(cx.session, cx.panes, gi);
+        active_removed |= remove_group(
+            cx.session,
+            cx.panes,
+            gi,
+            Some(&mut cx.group_indexed_state),
+        );
     }
     if active_removed {
         landing.land(cx.session);
@@ -785,6 +791,7 @@ pub(crate) fn remove_group(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     gi: usize,
+    group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> bool {
     let Some(group) = session.worktrees.get(gi) else {
         return false;
@@ -803,6 +810,9 @@ pub(crate) fn remove_group(
     let prior = session.active_group().map(|g| g.name.clone());
     session.switch_to(gi);
     session.close_active_group();
+    if let Some(state) = group_indexed_state {
+        state.on_group_removed(gi);
+    }
     if !was_active
         && let Some(name) = prior
         && let Some(idx) = session.worktrees.iter().position(|g| g.name == name)

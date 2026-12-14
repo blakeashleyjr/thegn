@@ -111,6 +111,13 @@ impl LoadingTracker {
         self.map.remove(key)
     }
 
+    /// Drop every loading entry owned by a removed group.
+    pub(crate) fn remove_group(&mut self, group: &str) {
+        self.ctx_memo.get_mut().clear();
+        self.env.retain(|(g, _), _| g != group);
+        self.map.retain(|(g, _), _| g != group);
+    }
+
     /// Move an entry to a new key verbatim (worktree-creation settles its
     /// optimistic name); stamps ride along untouched.
     pub(crate) fn rename(&mut self, old: &Key, new: Key) {

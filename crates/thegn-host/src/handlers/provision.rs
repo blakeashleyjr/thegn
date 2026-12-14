@@ -605,6 +605,7 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
 /// locals, borrowed for the duration of one drain call.
 pub(crate) struct SpecDrainCtx<'a> {
     pub session: &'a mut crate::session::Session,
+    pub workspace_pool: &'a crate::workspace_pool::WorkspacePool,
     pub panes: &'a mut crate::panes::Panes,
     pub model: &'a mut crate::chrome::FrameModel,
     pub active_menu: &'a mut Option<MenuOverlay>,
@@ -926,15 +927,31 @@ pub(crate) fn drain_specs(
         }
         let Some(gi) = ctx.session.worktrees.iter().position(|g| g.name == name) else {
             crate::perf_timing::pane_request_phase(request_id, "stale_completion", None);
-            // No group with this name exists, so this completed request cannot
-            // belong to a replacement tab. Release only its own origin's key.
-            // A recreated group takes the stable-leaf guard below instead.
+            // A workspace can be parked while a materialize/prewarm worker is
+            // still running. Its numeric index may have shifted on a parked
+            // PTY exit, so settle only the reservation belonging to the stable
+            // target leaves in the resident session.
+            let parked_tab = ctx
+                .workspace_pool
+                .resident_groups()
+                .filter(|group| group.name == name)
+                .find_map(|group| {
+                    group.tabs.iter().position(|tab| {
+                        let leaves = tab.center.pane_ids();
+                        target_leaves.iter().any(|id| leaves.contains(id))
+                    })
+                });
+            // The active session has no group with this name. A resident target
+            // uses its current index; otherwise release only the captured key.
+            let settle_key = parked_tab
+                .map(|current| (name.clone(), current))
+                .unwrap_or(tab_key);
             match origin {
                 SpecOrigin::Materialize => {
-                    ctx.materialize_inflight.remove(&tab_key);
+                    ctx.materialize_inflight.remove(&settle_key);
                 }
                 SpecOrigin::Prewarm => {
-                    ctx.prewarm_inflight.remove(&tab_key);
+                    ctx.prewarm_inflight.remove(&settle_key);
                 }
             }
             continue;
@@ -1902,6 +1919,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2007,6 +2025,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2151,6 +2170,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2290,6 +2310,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2405,6 +2426,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2531,6 +2553,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2655,6 +2678,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2768,6 +2792,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2877,6 +2902,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -2991,6 +3017,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -3029,6 +3056,117 @@ mod tests {
     #[test]
     fn drain_specs_releases_materialize_reservation_when_group_disappears() {
         vanished_group_reservation(SpecOrigin::Materialize);
+    }
+
+    #[test]
+    fn drain_specs_settles_shifted_reservations_for_parked_targets() {
+        for origin in [SpecOrigin::Materialize, SpecOrigin::Prewarm] {
+            let mut session = Session {
+                id: "active".into(),
+                worktrees: Vec::new(),
+                active: 0,
+            };
+            let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
+            let mut panes = crate::panes::Panes::new(pane_tx);
+            let mut parked_group = WorktreeGroup::new("parked/home", GroupKind::Home, "");
+            parked_group.tabs[0].center = crate::center::CenterTree::Leaf(22);
+            parked_group.tabs[0].focused_pane = 22;
+            parked_group.add_tab();
+            parked_group.tabs[1].center = crate::center::CenterTree::Leaf(33);
+            parked_group.tabs[1].focused_pane = 33;
+            let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+            workspace_pool.stash(
+                "parked".into(),
+                crate::workspace_pool::ResidentWorkspace {
+                    worktrees: vec![parked_group],
+                    active: 0,
+                },
+                &mut panes,
+            );
+
+            let cfg = thegn_core::config::Config::default();
+            let mut model = crate::chrome::FrameModel::default();
+            let mut active_menu: Option<MenuOverlay> = None;
+            let mut loading_state = crate::loading::track::LoadingTracker::default();
+            let loading_retired = std::collections::HashSet::new();
+            let mut loading_remote = std::collections::HashMap::new();
+            let mut materialize_inflight = std::collections::HashSet::new();
+            let mut prewarm_inflight = std::collections::HashSet::new();
+            match origin {
+                SpecOrigin::Materialize => {
+                    materialize_inflight.insert(("parked/home".into(), 0));
+                    materialize_inflight.insert(("parked/home".into(), 1));
+                }
+                SpecOrigin::Prewarm => {
+                    prewarm_inflight.insert(("parked/home".into(), 0));
+                    prewarm_inflight.insert(("parked/home".into(), 1));
+                }
+            }
+            let mut materialize_failed = std::collections::HashSet::new();
+            let mut prewarm_failed = std::collections::HashSet::new();
+            let mut halt_dismissed = std::collections::HashSet::new();
+            let mut last_pool_reconcile = None;
+            let mut center_dormant = false;
+            let mut need_relayout = false;
+            let mut dirty = false;
+            let mut loop_perf = crate::perf::LoopPerf::new();
+            let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
+            spec_tx
+                .send(SpecBatch {
+                    group: "parked/home".into(),
+                    worktree: String::new(),
+                    tab: 1,
+                    target_leaves: vec![22],
+                    origin,
+                    specs: Err(SpecError::PrewarmSkipped),
+                    relaunch: RelaunchOutcome::NotAttempted,
+                    attach: Vec::new(),
+                    remote: false,
+                    remembered_agent: None,
+                })
+                .unwrap();
+
+            drain_specs(
+                &mut spec_rx,
+                &mut SpecDrainCtx {
+                    session: &mut session,
+                    workspace_pool: &workspace_pool,
+                    panes: &mut panes,
+                    model: &mut model,
+                    active_menu: &mut active_menu,
+                    current_config: &cfg,
+                    center: crate::layout::compute(160, 40, true, true).center,
+                    loading_state: &mut loading_state,
+                    loading_retired: &loading_retired,
+                    loading_remote: &mut loading_remote,
+                    materialize_inflight: &mut materialize_inflight,
+                    prewarm_inflight: &mut prewarm_inflight,
+                    materialize_failed: &mut materialize_failed,
+                    prewarm_failed: &mut prewarm_failed,
+                    halt_dismissed: &mut halt_dismissed,
+                    last_pool_reconcile: &mut last_pool_reconcile,
+                    center_dormant: &mut center_dormant,
+                    need_relayout: &mut need_relayout,
+                    dirty: &mut dirty,
+                    loop_perf: &mut loop_perf,
+                },
+            );
+
+            let reservations = match origin {
+                SpecOrigin::Materialize => &materialize_inflight,
+                SpecOrigin::Prewarm => &prewarm_inflight,
+            };
+            assert!(reservations.contains(&("parked/home".into(), 1)));
+            assert!(!reservations.contains(&("parked/home".into(), 0)));
+            let restored = workspace_pool.take("parked").expect("parked workspace");
+            session.worktrees = restored.worktrees;
+            assert_eq!(session.worktrees[0].tabs[0].center.pane_ids(), [22]);
+            assert!(reservations.contains(&("parked/home".into(), 1)));
+            assert!(
+                !reservations.contains(&("parked/home".into(), 0)),
+                "the restored target can materialize without a stale reservation"
+            );
+        }
     }
 
     fn vanished_group_reservation(origin: SpecOrigin) {
@@ -3079,6 +3217,7 @@ mod tests {
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
