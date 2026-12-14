@@ -456,6 +456,11 @@ impl UiConfig {
             .collect()
     }
 
+    /// Whether an empty resolved detail list means the user left the list empty.
+    pub fn detail_fields_use_branch_fallback(&self) -> bool {
+        self.sidebar_detail_fields.is_empty()
+    }
+
     /// Resolve the ordered detail list, retaining valid plugin entries even
     /// when their producer is not installed. Duplicate built-in and plugin
     /// entries are dropped while preserving the first occurrence.
@@ -636,6 +641,13 @@ mod tests {
         );
         let cfg: UiConfig = toml::from_str("sidebar_detail_fields = []").unwrap();
         assert!(cfg.detail_fields_resolved().is_empty());
+        assert!(cfg.detail_fields_use_branch_fallback());
+        let cfg: UiConfig = toml::from_str(
+            "sidebar_detail_fields = [\"branch_stat\"]\nsidebar_detail_branch_stat = false",
+        )
+        .unwrap();
+        assert!(cfg.detail_fields_resolved().is_empty());
+        assert!(!cfg.detail_fields_use_branch_fallback());
     }
 
     #[test]
