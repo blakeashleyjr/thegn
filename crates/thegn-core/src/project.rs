@@ -130,11 +130,17 @@ pub fn plan_batched_create(
 
     let unknown_repos = match repos_filter {
         None => Vec::new(),
-        Some(filter) => filter
-            .iter()
-            .filter(|f| !members.iter().any(|m| &m.repo_name == *f))
-            .cloned()
-            .collect(),
+        Some(filter) => {
+            // Dedup while keeping first-seen order: `--repos typo,typo` names
+            // one unknown repo, not two.
+            let mut unknown: Vec<String> = Vec::new();
+            for f in filter {
+                if !members.iter().any(|m| &m.repo_name == f) && !unknown.contains(f) {
+                    unknown.push(f.clone());
+                }
+            }
+            unknown
+        }
     };
 
     let planned = selected
@@ -253,6 +259,22 @@ mod tests {
         let names: Vec<&str> = plan.members.iter().map(|m| m.repo_name.as_str()).collect();
         assert_eq!(names, vec!["api", "web"]);
         assert_eq!(plan.unknown_repos, vec!["typo".to_string()]);
+    }
+
+    #[test]
+    fn duplicate_unknown_repos_are_reported_once_in_first_seen_order() {
+        let members = vec![member("/api", "api", false)];
+        let filter: Vec<String> = ["typo", "api", "other", "typo", "api", "other"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let plan = plan_batched_create("tg/x", &members, Some(&filter));
+        let names: Vec<&str> = plan.members.iter().map(|m| m.repo_name.as_str()).collect();
+        assert_eq!(names, vec!["api"]);
+        assert_eq!(
+            plan.unknown_repos,
+            vec!["typo".to_string(), "other".to_string()]
+        );
     }
 
     #[test]

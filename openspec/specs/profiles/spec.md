@@ -16,6 +16,16 @@ A profile SHALL run as its own OS process rooted at a profile scope resolved fro
 - **THEN** its DB, logs, activity, and sockets resolve under `profiles/work/`
   while worktrees stay at their existing absolute paths
 
+#### Scenario: Selecting the default profile from a named profile's pane
+
+- **WHEN** a process inherits a named profile's rerooted environment (its
+  `THEGN_PROFILE` marker and `THEGN_DIR` at that profile's root) and is started
+  with `--profile default`
+- **THEN** `THEGN_DIR` and `XDG_STATE_HOME` are restored to the shared base and
+  the pre-profile state home, the profile marker is removed, and credential
+  variables still pinned to the named profile's root are unset, so the DB, logs
+  and credentials resolve to the default profile
+
 #### Scenario: Singleton per profile
 
 - **WHEN** a second process starts for an already-running profile
@@ -263,3 +273,9 @@ appended in a stable, deterministic order rather than reordering the known ones.
 - **WHEN** the order is read or written
 - **THEN** it resolves under the real `XDG_CONFIG_HOME` (never a rerooted
   per-profile state root), so every profile's process observes one shared order
+
+#### Scenario: Order writes are atomic
+
+- **WHEN** the order is saved while another process reads or saves it
+- **THEN** the file is replaced by a same-directory rename, so readers observe
+  either the previous or the new complete order, never a truncated file

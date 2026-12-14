@@ -449,6 +449,23 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
     // the default profile's state and credentials.
     let env_profile = std::env::var("THEGN_PROFILE").ok();
     let selector = resolve_selector(cli_profile, env_profile.as_deref())?;
+    // `--profile default` from inside a named profile's pane: the inherited
+    // environment still points THEGN_DIR, XDG_STATE_HOME and the credential
+    // vars at that profile. Undo the reroot so storage matches the selection.
+    let restore = default_restore_env(
+        &selector.name,
+        env_profile.as_deref(),
+        &util::thegn_dir(),
+        &|var| std::env::var_os(var),
+    );
+    for (var, value) in restore {
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
     // A child process (the pane daemon the UI spawns, a pane shell) inherits an
     // environment this function already rewrote. Re-rooting that would nest
     // `profiles/<name>/profiles/<name>` and register a different state scope,
@@ -498,6 +515,48 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
 /// Env var carrying the pre-reroot state home to children, so a re-entrant
 /// [`reroot`] keeps [`default_state_home`] pointing at the legacy default root.
 const DEFAULT_STATE_HOME_ENV: &str = "THEGN_DEFAULT_STATE_HOME";
+
+/// The environment edits that undo an inherited named-profile reroot when the
+/// default profile is selected: `(VAR, Some(value))` to set, `(VAR, None)` to
+/// unset. Empty unless `selected` is `default` and `current_dir` is the root of
+/// the named profile advertised by the `THEGN_PROFILE` marker.
+///
+/// `THEGN_DIR` returns to the un-rerooted base, `XDG_STATE_HOME` to the
+/// pre-reroot state home carried in `THEGN_DEFAULT_STATE_HOME` (unset when that
+/// is missing, so the platform default applies), the profile markers are
+/// removed, and each credential var still pinned to the inherited root is
+/// unset. A credential var the user pointed elsewhere is left alone.
+fn default_restore_env(
+    selected: &str,
+    marker: Option<&str>,
+    current_dir: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    if selected != "default" {
+        return Vec::new();
+    }
+    let Some(marker) = marker.filter(|m| !m.is_empty() && *m != "default") else {
+        return Vec::new();
+    };
+    let Some(base) = inherited_base(current_dir, marker) else {
+        return Vec::new();
+    };
+    let state_home = env(DEFAULT_STATE_HOME_ENV).filter(|prior| !prior.is_empty());
+    let mut out = vec![
+        ("THEGN_DIR", Some(base.into_os_string())),
+        ("XDG_STATE_HOME", state_home),
+        ("THEGN_PROFILE", None),
+        (DEFAULT_STATE_HOME_ENV, None),
+    ];
+    let key = current_dir.join("ssh/id");
+    for (var, pinned) in credential_env(current_dir, Some(&key)) {
+        let Some(pinned) = pinned else { continue };
+        if env(var).is_some_and(|value| value == std::ffi::OsStr::new(&pinned)) {
+            out.push((var, None));
+        }
+    }
+    out
+}
 
 /// When `dir` is already `<base>/profiles/<name>` for the requested profile
 /// (an inherited, already-rerooted `THEGN_DIR`), the un-rerooted `<base>`.
@@ -1049,16 +1108,45 @@ pub mod order {
     }
 
     /// Write `order` to `path`, creating the parent dir.
+    ///
+    /// Atomic replace: the JSON goes to a unique temporary in the same
+    /// directory and is renamed over `path`, so a concurrent reader (or a
+    /// second process saving at the same time) sees either the old or the new
+    /// complete file, never a truncated one that [`load_from`] would read as
+    /// empty and the next save would then overwrite with the fallback order.
     fn save_to(path: &std::path::Path, order: &[String]) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => std::path::Path::new("."),
+        };
+        std::fs::create_dir_all(dir)?;
         let doc = OrderFile {
             order: order.to_vec(),
         };
         let json =
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{\"order\":[]}".to_string());
-        std::fs::write(path, json)
+        let tmp = dir.join(format!(
+            ".profiles-order.json.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(json.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            std::fs::remove_file(&tmp).ok(); // best-effort: the temp may not exist; the write error is what the caller needs
+        }
+        written
     }
 
     /// The persisted profile order from the shared config sidecar (empty when
@@ -1146,6 +1234,41 @@ pub mod order {
             assert!(load_from(&path).is_empty(), "missing file ⇒ empty");
             save_to(&path, &v(&["school", "default", "personal"])).unwrap();
             assert_eq!(load_from(&path), v(&["school", "default", "personal"]));
+            std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn save_replaces_by_rename_never_truncating_in_place() {
+            let dir = std::env::temp_dir().join(format!(
+                "tg-order-atomic-{}-{}",
+                std::process::id(),
+                crate::util::now()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("profiles-order.json");
+            save_to(&path, &v(&["work", "default"])).unwrap();
+            // A second name for the original inode: an in-place truncate+write
+            // would change what it reads, an atomic rename leaves it intact.
+            let witness = dir.join("witness.json");
+            std::fs::hard_link(&path, &witness).unwrap();
+            save_to(&path, &v(&["default", "work", "school"])).unwrap();
+            assert_eq!(load_from(&path), v(&["default", "work", "school"]));
+            assert_eq!(
+                load_from(&witness),
+                v(&["work", "default"]),
+                "the previous file must be replaced, not rewritten in place"
+            );
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                v(&["profiles-order.json", "witness.json"]),
+                "no temp left"
+            );
             std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
         }
 
@@ -1275,6 +1398,62 @@ mod tests {
         assert_eq!(inherited_base(base, "work"), None);
         assert_eq!(inherited_base(&root, "other"), None);
         assert_eq!(inherited_base(&root, "default"), None);
+    }
+
+    #[test]
+    fn default_from_named_pane_restores_base_storage_and_drops_pinned_credentials() {
+        let base = std::path::Path::new("/home/x/.thegn");
+        let root = profile_root(base, "work").unwrap();
+        let mut env: std::collections::HashMap<&str, std::ffi::OsString> =
+            std::collections::HashMap::new();
+        env.insert(DEFAULT_STATE_HOME_ENV, "/home/x/.local/state".into());
+        let key = root.join("ssh/id");
+        for (var, value) in credential_env(&root, Some(&key)) {
+            if let Some(value) = value {
+                env.insert(var, value.into());
+            }
+        }
+        // A user-chosen gh dir that is not the profile's must survive.
+        env.insert("GH_CONFIG_DIR", "/elsewhere/gh".into());
+        let lookup = |var: &str| env.get(var).cloned();
+
+        let edits = default_restore_env("default", Some("work"), &root, &lookup);
+        let get = |var: &str| {
+            edits
+                .iter()
+                .find(|(v, _)| *v == var)
+                .map(|(_, x)| x.clone())
+        };
+        assert_eq!(get("THEGN_DIR"), Some(Some(base.as_os_str().to_owned())));
+        assert_eq!(
+            get("XDG_STATE_HOME"),
+            Some(Some("/home/x/.local/state".into()))
+        );
+        assert_eq!(get("THEGN_PROFILE"), Some(None));
+        assert_eq!(get(DEFAULT_STATE_HOME_ENV), Some(None));
+        assert_eq!(get("GIT_CONFIG_GLOBAL"), Some(None));
+        assert_eq!(get("GNUPGHOME"), Some(None));
+        assert_eq!(get("GIT_SSH_COMMAND"), Some(None));
+        assert_eq!(get("GH_CONFIG_DIR"), None, "a non-profile value is kept");
+
+        // Missing pre-reroot state home ⇒ unset, so the platform default applies.
+        let bare = |_: &str| None;
+        let edits = default_restore_env("default", Some("work"), &root, &bare);
+        assert!(edits.contains(&("XDG_STATE_HOME", None)));
+    }
+
+    #[test]
+    fn default_restore_is_a_noop_outside_an_inherited_named_root() {
+        let base = std::path::Path::new("/home/x/.thegn");
+        let root = profile_root(base, "work").unwrap();
+        let env = |_: &str| Some(std::ffi::OsString::from("x"));
+        // Plain default launch, a named selection, or a marker that does not
+        // match the current root leave the environment alone.
+        assert!(default_restore_env("default", None, base, &env).is_empty());
+        assert!(default_restore_env("default", Some("default"), base, &env).is_empty());
+        assert!(default_restore_env("work", Some("work"), &root, &env).is_empty());
+        assert!(default_restore_env("default", Some("other"), &root, &env).is_empty());
+        assert!(default_restore_env("default", Some("work"), base, &env).is_empty());
     }
 
     #[test]
