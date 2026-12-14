@@ -101,7 +101,10 @@ pub const PRE_PROGRAMME_FIELDS: &[&str] = &[
 /// `OpenSpec` properties added since the programme began that carry no
 /// security property, each with the reason. A new property must be listed
 /// here or in [`OpenField::ALL`].
-pub const NON_SECURITY_FIELDS: &[(&str, &str)] = &[];
+pub const NON_SECURITY_FIELDS: &[(&str, &str)] = &[(
+    "pane_request_id",
+    "compositor launch-telemetry correlation token; never gates or alters the session",
+)];
 
 /// The refusal returned when the daemon did not echo a security-relevant field
 /// the client sent: the running daemon predates it.
