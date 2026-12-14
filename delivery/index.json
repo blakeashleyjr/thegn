@@ -4294,6 +4294,18 @@
         }
       ],
       "summary": "Specify durable canonical ownership, recoverable transactional switching, generation fencing, and safe legacy claims for subprofile storage."
+    },
+    {
+      "change": "fail-closed-interactive-rebase",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-373",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Make interactive rebase planning, prepared todo consumption, live todo edits, and outcome classification fail closed against exact repository generations."
     }
   ]
 }
