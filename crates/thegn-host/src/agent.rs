@@ -5087,12 +5087,11 @@ fn provision_provider_env_inner_run(
             }
         }
         journal::JournalAction::MarkFailed => {
-            if let Some((label, detail)) = deferred_failure
-                && !journal::read(&id)
-                    .is_some_and(|entry| entry.state == journal::DeferredState::Cancelled)
-            {
+            if let Some((label, detail)) = deferred_failure {
+                // The cancel check and the write share the journal lock, so a
+                // concurrent cancel is never overwritten.
                 let failed = journal::Journal::failed(worktree, env_name, &label, &detail);
-                if let Err(error) = journal::write(&id, &failed) {
+                if let Err(error) = journal::fail_unless_cancelled(&id, &failed) {
                     tracing::warn!(target: "thegn::provider", %id, %error, "could not record failed deferred provision");
                 }
             }
