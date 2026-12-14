@@ -322,7 +322,6 @@ crates/thegn-host/src/workspace_picker.rs
 crates/thegn-media/src/lib.rs
 crates/thegn-media/src/mediaremote.rs
 crates/thegn-media/src/ratchet.rs
-crates/thegn-media/src/smtc.rs
 crates/thegn-metrics/src/battery.rs
 crates/thegn-metrics/src/lib.rs
 crates/thegn-metrics/src/ratchet.rs
