@@ -13020,6 +13020,7 @@ mod tests {
             pane_tx,
             None,
             None,
+            None,
         )
         .expect("open silent PTY child");
         let child_pid_file = temp.path().join("c.pid");

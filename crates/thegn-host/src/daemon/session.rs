@@ -1707,6 +1707,7 @@ mod tests {
             pane_tx.clone(),
             None,
             None, // no grid in the daemon — no off-thread feed sink
+            None,
         )
         .expect("open pty");
         let (events, _keep) = broadcast::channel(64);

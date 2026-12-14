@@ -4338,6 +4338,72 @@ fn secret_env_guard_drop_unlinks_unspawned_systemd_env_file() {
 }
 
 #[test]
+fn secret_env_guard_from_parts_lives_until_the_backend_owner_drops() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sentinel-lifecycle-value")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-owner-transfer".into();
+    s.env = vec![("API_KEY".into(), "sentinel-lifecycle-value".into())];
+
+    let guarded = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = guarded
+        .argv()
+        .iter()
+        .find(|arg| arg.starts_with("EnvironmentFile="))
+        .expect("EnvironmentFile property")
+        .clone();
+    let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
+    let (argv, owner) = guarded.into_parts();
+    assert!(argv.iter().any(|arg| arg == &property));
+    let owner = owner.expect("host secret owner");
+    let backend_owner = owner.clone();
+    drop(owner);
+    assert!(path.is_file(), "the backend owner retains the launch input");
+    drop(backend_owner);
+    assert!(
+        !path.exists(),
+        "backend completion releases the launch input"
+    );
+}
+
+#[test]
+fn secret_env_guard_from_parts_cleans_up_after_pre_exec_failure() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sentinel-preexec-value")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-preexec-failure".into();
+    s.env = vec![("API_KEY".into(), "sentinel-preexec-value".into())];
+
+    let guarded = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = guarded
+        .argv()
+        .iter()
+        .find(|arg| arg.starts_with("EnvironmentFile="))
+        .expect("EnvironmentFile property")
+        .clone();
+    let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
+    let (_, owner) = guarded.into_parts();
+    assert!(path.is_file());
+    drop(owner);
+    assert!(
+        !path.exists(),
+        "a failed pre-exec launch releases its input"
+    );
+}
+
+#[test]
 fn secret_env_guard_into_spawned_keeps_env_file() {
     let state = tempfile::tempdir().unwrap();
     let state_home = state.path().to_string_lossy().into_owned();

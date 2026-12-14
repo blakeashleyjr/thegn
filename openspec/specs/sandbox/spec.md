@@ -1971,6 +1971,14 @@ pairs whose values are absent from the host environment (for example
   value, too many variables, or too many bytes
 - **THEN** the launch is refused with an error that names no secret value
 
+#### Scenario: A pane launch plan owns its secret input through spawn completion
+
+- **WHEN** a pane launch plan is dropped before spawning, a pane backend fails
+  before starting the child, or a spawned child exits
+- **THEN** the launch-scoped secret input is removed; daemon-backed panes retain
+  the same owner through session completion, and secret values stay out of argv
+  and diagnostics
+
 ### Requirement: Interactive env up opens before background setup finishes
 
 `thegn env up` on a provider env run from a terminal SHALL return once a shell can open and SHALL finish the deferred steps (agent install, agent logins, history sync, snapshot) in a detached `env up --wait`, whose failure is recorded in the deferred journal and shown by `env show`. `--wait` and any non-terminal run SHALL wait for every step; `--shell-ready` SHALL return without starting the background run.

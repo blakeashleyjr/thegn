@@ -314,6 +314,7 @@ mod tests {
             argv: vec!["bwrap".into(), "--".into(), "true".into()],
             cwd: Some(std::path::PathBuf::from("/notes")),
             env: vec![("THEGN_CALLER".into(), "lead:wake/0".into())],
+            secret_env_file: None,
             backend: "bwrap".into(),
             warnings: Vec::new(),
             degraded: false,

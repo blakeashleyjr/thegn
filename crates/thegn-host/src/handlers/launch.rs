@@ -229,7 +229,16 @@ pub(crate) fn apply_launch(
     let (focus, replaced) = apply_launch_with(
         apply,
         session,
-        &mut |spec| panes.spawn_argv_env(&spec.argv, spec.cwd.as_deref(), &spec.env, center),
+        &mut |spec| {
+            panes.spawn_argv_env_in_with_secret(
+                &spec.argv,
+                spec.cwd.as_deref(),
+                spec.cwd.as_deref(),
+                &spec.env,
+                spec.secret_env_file.clone(),
+                center,
+            )
+        },
         crate::launch_notice::post,
     );
     for old in replaced {
@@ -470,6 +479,7 @@ mod tests {
             argv: vec![argv0.to_string()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,

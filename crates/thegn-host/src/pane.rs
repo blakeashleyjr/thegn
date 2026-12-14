@@ -378,6 +378,21 @@ impl PtyPane {
         tx: tokio_mpsc::Sender<PaneEvent>,
         waker: Option<TerminalWaker>,
     ) -> Result<Self> {
+        Self::spawn_with_env_and_secret(id, argv, cwd, env, rows, cols, tx, waker, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_env_and_secret(
+        id: u32,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        rows: u16,
+        cols: u16,
+        tx: tokio_mpsc::Sender<PaneEvent>,
+        waker: Option<TerminalWaker>,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    ) -> Result<Self> {
         // Off-thread grid feed: the reader thread owns a FeedSink (the shared
         // FairMutex<Term> + its own Processor — alacritty's shipped
         // reader/render split), so the expensive escape parsing runs on the
@@ -402,6 +417,7 @@ impl PtyPane {
             tx,
             waker,
             feeder.map(|f| (f, Arc::clone(&loop_fed))),
+            secret_env_file,
         )?;
 
         Ok(Self {
@@ -462,6 +478,37 @@ impl PtyPane {
         waker: Option<TerminalWaker>,
         rt: &tokio::runtime::Handle,
     ) -> Self {
+        Self::spawn_stream_with_secret(
+            id,
+            source,
+            provider_name,
+            sandbox_id,
+            open,
+            program,
+            rows,
+            cols,
+            tx,
+            waker,
+            rt,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_stream_with_secret(
+        id: u32,
+        source: Arc<dyn crate::pane_source::ExecSource>,
+        provider_name: String,
+        sandbox_id: String,
+        open: ExecOpen,
+        program: String,
+        rows: u16,
+        cols: u16,
+        tx: tokio_mpsc::Sender<PaneEvent>,
+        waker: Option<TerminalWaker>,
+        rt: &tokio::runtime::Handle,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    ) -> Self {
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(256);
         let session_cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         // An ATTACH pane already knows its session id — seed the cell NOW, not
@@ -481,7 +528,7 @@ impl PtyPane {
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (lifetime, owner_gone) = tokio::sync::oneshot::channel();
         let spawn_phase = crate::perf_timing::LaunchPhase::start("pane.stream_relay_schedule");
-        rt.spawn(relay_exec_owned(
+        rt.spawn(relay_exec_owned_with_secret(
             id,
             source,
             provider_name.clone(),
@@ -494,6 +541,7 @@ impl PtyPane {
             detach_on_drop.clone(),
             pid_cell.clone(),
             Some(owner_gone),
+            secret_env_file,
         ));
         spawn_phase.finish();
         Self {
@@ -1507,6 +1555,40 @@ async fn relay_exec_owned(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_exec_owned_with_secret(
+    id: u32,
+    source: Arc<dyn crate::pane_source::ExecSource>,
+    provider_name: String,
+    sandbox_id: String,
+    open: ExecOpen,
+    tx: tokio_mpsc::Sender<PaneEvent>,
+    waker: Option<TerminalWaker>,
+    ctrl_rx: tokio_mpsc::Receiver<ExecControl>,
+    session_cell: Arc<Mutex<Option<String>>>,
+    detach_on_drop: Arc<std::sync::atomic::AtomicBool>,
+    pid_cell: Arc<std::sync::atomic::AtomicU32>,
+    owner_gone: Option<tokio::sync::oneshot::Receiver<()>>,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+) {
+    relay_exec_owned(
+        id,
+        source,
+        provider_name,
+        sandbox_id,
+        open,
+        tx,
+        waker,
+        ctrl_rx,
+        session_cell,
+        detach_on_drop,
+        pid_cell,
+        owner_gone,
+    )
+    .await;
+    drop(secret_env_file);
 }
 
 /// Bridge an already-open [`ExecSession`] to the pane's `PaneEvent` channel until

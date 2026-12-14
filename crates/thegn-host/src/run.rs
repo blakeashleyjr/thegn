@@ -6740,11 +6740,12 @@ pub(crate) fn spawn_worktree_shell_pane(
                     ..Default::default()
                 },
             )?;
-            panes.spawn_argv_env_in(
+            panes.spawn_argv_env_in_with_secret(
                 &spec.argv,
                 spec.cwd.as_deref().or(Some(dir)),
                 Some(dir),
                 &spec.env,
+                spec.secret_env_file.clone(),
                 center,
             )
         })();
@@ -6789,11 +6790,12 @@ pub(crate) fn spawn_clean_shell_pane(
         // Daemon-routed like the shell it replaces — same `--die-with-parent`
         // gate (see `launch_spec_center`).
         let spec = crate::agent::launch_spec_center(cfg, &wt, None, "clean-shell")?;
-        return panes.spawn_argv_env_in(
+        return panes.spawn_argv_env_in_with_secret(
             &spec.argv,
             spec.cwd.as_deref().or(Some(dir)),
             Some(dir),
             &spec.env,
+            spec.secret_env_file.clone(),
             center,
         );
     }
@@ -7184,7 +7186,14 @@ fn attach_agent_pane(
     let env = spec.env.clone();
     let argv = spec.argv.clone();
     let root = std::path::PathBuf::from(&session.worktrees[gi].path);
-    match panes.spawn_argv_env_in(&argv, cwd.as_deref(), Some(&root), &env, center) {
+    match panes.spawn_argv_env_in_with_secret(
+        &argv,
+        cwd.as_deref(),
+        Some(&root),
+        &env,
+        spec.secret_env_file.clone(),
+        center,
+    ) {
         Ok(id) => {
             // Reap any panes the group's active tab already had, then back it
             // with the agent pane.

@@ -285,6 +285,7 @@ fn fork_one(
         argv: argv.iter().map(|a| a.to_string()).collect(),
         cwd: None,
         env: Vec::new(),
+        secret_env_file: None,
         backend: "host".into(),
         warnings: Vec::new(),
         degraded: false,

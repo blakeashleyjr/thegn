@@ -63,6 +63,7 @@ pub(crate) async fn spawn_session(
         pane_tx,
         None,
         None,
+        None,
     )
     .map_err(|error| {
         cleanup_handoff(request.handoff.as_deref());

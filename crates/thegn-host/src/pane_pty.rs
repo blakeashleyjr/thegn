@@ -481,6 +481,7 @@ pub(crate) fn open_pty(
         Box<dyn crate::emulator::FeedSink>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     )>,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
 ) -> Result<PtyHandle> {
     let mut launch_env = thegn_core::util::host_base_env();
     // Match the existing CommandBuilder environment layering exactly.
@@ -617,6 +618,7 @@ pub(crate) fn open_pty(
                 let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         }
+        drop(secret_env_file);
     });
 
     Ok(PtyHandle {
@@ -1073,7 +1075,7 @@ mod tests {
         // Capacity 1: the reader blocks on the second send, so dropping the
         // receiver reliably lands us on the failed-send path under test.
         let (tx, rx) = tokio_mpsc::channel(1);
-        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None).expect("open pty");
+        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None, None).expect("open pty");
 
         // Let the child produce and the reader fill the channel.
         std::thread::sleep(std::time::Duration::from_millis(250));

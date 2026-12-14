@@ -5978,38 +5978,32 @@ fn cleanup_oci_env_file(dir: &std::path::Path, path: Option<&std::path::Path>) {
     }
 }
 
-/// Owns a systemd secret env-file until its unit is spawned.
-#[derive(Debug)]
+/// Owns a systemd secret env-file until its pane launch owner is released.
+#[derive(Clone, Debug)]
 pub struct SecretEnvFile {
+    owner: std::sync::Arc<SecretEnvFileOwner>,
+}
+
+#[derive(Debug)]
+struct SecretEnvFileOwner {
     dir: PathBuf,
     path: PathBuf,
-    armed: bool,
+    armed: std::sync::atomic::AtomicBool,
 }
 
-impl SecretEnvFile {
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    /// Transfer cleanup ownership to the spawned systemd unit's ExecStopPost.
-    pub fn keep(mut self) -> PathBuf {
-        self.armed = false;
-        self.path.clone()
-    }
-
-    pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
-        Self {
-            dir,
-            path,
-            armed: true,
-        }
+impl PartialEq for SecretEnvFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path() == other.path()
     }
 }
 
-impl Drop for SecretEnvFile {
+impl Eq for SecretEnvFile {}
+
+impl Drop for SecretEnvFileOwner {
     fn drop(&mut self) {
-        if self.armed
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
             && let Err(error) = remove_oci_env_file_in(&self.dir, &self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::debug!(
                 target: "thegn::sandbox",
@@ -6017,6 +6011,30 @@ impl Drop for SecretEnvFile {
                 path = %self.path.display(),
                 "unable to remove unspawned systemd secret env-file"
             );
+        }
+    }
+}
+
+impl SecretEnvFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.owner.path
+    }
+
+    /// Transfer cleanup ownership to the spawned systemd unit's ExecStopPost.
+    pub fn keep(self) -> PathBuf {
+        self.owner
+            .armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.path().to_path_buf()
+    }
+
+    pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
+        Self {
+            owner: std::sync::Arc::new(SecretEnvFileOwner {
+                dir,
+                path,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
         }
     }
 }

@@ -623,6 +623,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         argv: cap_local_shell(connection, argv),
         cwd: None,
         env: vec![],
+        secret_env_file: None,
         backend: "host".to_string(),
         warnings: vec![],
         degraded: false,
@@ -656,6 +657,7 @@ fn admitted_terminal_spec(
         argv,
         cwd: None,
         env: vec![],
+        secret_env_file: None,
         backend,
         warnings,
         degraded,
@@ -1181,13 +1183,33 @@ impl Panes {
         env: &[(String, String)],
         center: Rect,
     ) -> Result<u32> {
+        self.spawn_argv_env_in_with_secret(argv, cwd, root, env, None, center)
+    }
+
+    pub(crate) fn spawn_argv_env_in_with_secret(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        root: Option<&std::path::Path>,
+        env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+        center: Rect,
+    ) -> Result<u32> {
         let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
         let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
         let env = git_scrubbed_env(env);
         let _admission =
             crate::worktree_admission::admit_pane_open(root).map_err(|why| anyhow::anyhow!(why))?;
         if self.daemon_cfg.is_some() {
-            match self.spawn_daemon_backed(argv, cwd, &env, center, None, None) {
+            match self.spawn_daemon_backed_with_secret(
+                argv,
+                cwd,
+                &env,
+                center,
+                None,
+                None,
+                secret_env_file.clone(),
+            ) {
                 Ok(id) => return Ok(id),
                 Err(e) => {
                     let line = spawn_failure_line(&e);
@@ -1204,7 +1226,7 @@ impl Panes {
                 }
             }
         }
-        self.spawn_in_process(argv, cwd, &env, center)
+        self.spawn_in_process(argv, cwd, &env, secret_env_file, center)
     }
 
     /// As [`Panes::spawn_argv_env`], but ALWAYS in-process — never
@@ -1223,7 +1245,7 @@ impl Panes {
         let env = git_scrubbed_env(env);
         let _admission =
             crate::worktree_admission::admit_pane_open(cwd).map_err(|why| anyhow::anyhow!(why))?;
-        self.spawn_in_process(argv, cwd, &env, center)
+        self.spawn_in_process(argv, cwd, &env, None, center)
     }
 
     /// The in-process PTY spawn shared by the chokepoint's fallback and the
@@ -1233,11 +1255,12 @@ impl Panes {
         argv: &[String],
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
         center: Rect,
     ) -> Result<u32> {
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_with_env(
+        let pane = PtyPane::spawn_with_env_and_secret(
             id,
             argv,
             cwd,
@@ -1246,6 +1269,7 @@ impl Panes {
             center.cols.max(1) as u16,
             self.tx.clone(),
             self.waker.clone(),
+            secret_env_file,
         )?;
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1270,6 +1294,19 @@ impl Panes {
         center: Rect,
         attach: Option<String>,
         label: Option<&str>,
+    ) -> Result<u32> {
+        self.spawn_daemon_backed_with_secret(argv, cwd, env, center, attach, label, None)
+    }
+
+    fn spawn_daemon_backed_with_secret(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        center: Rect,
+        attach: Option<String>,
+        label: Option<&str>,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     ) -> Result<u32> {
         #[cfg(test)]
         if self.test_daemon_spawn.is_some() {
@@ -1341,7 +1378,7 @@ impl Panes {
         });
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_stream(
+        let pane = PtyPane::spawn_stream_with_secret(
             id,
             source,
             "daemon".to_string(),
@@ -1356,6 +1393,7 @@ impl Panes {
             self.tx.clone(),
             self.waker.clone(),
             &rt,
+            secret_env_file,
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1677,13 +1715,14 @@ impl Panes {
                         attach_target.map(|(_, t)| t.program.as_str())
                     };
                     match self.spawn_for_leaf(*old, |panes| {
-                        panes.spawn_daemon_backed(
+                        panes.spawn_daemon_backed_with_secret(
                             &spec.argv,
                             spec.cwd.as_deref().or(cwd.as_deref()),
                             &spec.env,
                             center,
                             Some(session),
                             label,
+                            spec.secret_env_file.clone(),
                         )
                     }) {
                         Ok(fresh) => {
@@ -1858,7 +1897,14 @@ impl Panes {
                 .or(spec.cwd.as_deref())
                 .or(cwd.as_deref());
             match self.spawn_for_leaf(*old, |panes| {
-                panes.spawn_argv_env(&spec.argv, spawn_cwd, &spec.env, center)
+                panes.spawn_argv_env_in_with_secret(
+                    &spec.argv,
+                    spawn_cwd,
+                    spawn_cwd,
+                    &spec.env,
+                    spec.secret_env_file.clone(),
+                    center,
+                )
             }) {
                 Ok(fresh) => {
                     // Repaint this leaf's captured scrollback so the restored pane
@@ -2603,6 +2649,7 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -2639,6 +2686,7 @@ mod tests {
             argv: argv.iter().map(|a| (*a).to_string()).collect(),
             cwd: None,
             env,
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
