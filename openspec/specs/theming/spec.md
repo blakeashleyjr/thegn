@@ -66,19 +66,22 @@ MUST match the published plugin theme-slot labels.
 - **WHEN** a frontend resolves a published plugin theme-slot label
 - **THEN** the label maps to the same named palette slot in core
 
-### Requirement: User theme names have one collision-safe identity
+### Requirement: User themes use stable versioned IDs
 
-Theme storage, scanning, CLI selection, the builder catalog, and palette
-resolution SHALL use one shared identity derived by NFC-normalizing the name
-and applying thegn's lowercase ASCII slug rules. Saves MUST refuse a slug
-collision with a different theme and MUST reserve identities belonging to
-built-in presets. A save may replace only the exact named theme whose loaded
-file version it is updating. Scans MUST report duplicate exact names,
-normalized identities, built-in collisions, and filename-to-name mismatches
-with the source file paths; ambiguous themes MUST be excluded from selectable
-catalogs. Palette resolution MUST fail closed for ambiguous user identities
-instead of selecting the first file. The bounded catalog MUST retain the
-configured active user theme even when it falls beyond the ordinary file cap.
+Each current user-theme file SHALL persist a versioned opaque ID separately
+from its exact display name. Config selection, CLI, the builder, watcher
+pinning, and palette resolution SHALL use the same ID-backed catalog. An
+unambiguous legacy name selection SHALL resolve to its user-theme ID; an
+ambiguous legacy selection MUST be reported and MUST NOT select a file. A
+rename SHALL preserve the ID. Scans MUST detect duplicate IDs and continue to
+report duplicate exact names, normalized identities, built-in collisions,
+and filename-to-name mismatches with source paths. Ambiguous themes MUST be
+excluded from selectable catalogs. The bounded scan MUST retain the active
+theme selected by ID even when its file falls beyond the ordinary file cap.
+Legacy version 1 files remain readable and receive a deterministic migration
+ID when read; writes use the current versioned format. Existing NFC-normalized
+name collision checks, built-in reservations, and save generation checks remain
+in force.
 
 #### Scenario: A normalized identity collision is visible
 
@@ -87,9 +90,10 @@ configured active user theme even when it falls beyond the ordinary file cap.
 - **THEN** a deterministic warning names the affected files and the ambiguous
   theme is not selectable
 
-#### Scenario: The active theme falls beyond the catalog limit
+#### Scenario: The active theme ID falls beyond the catalog limit
 
-- **WHEN** the configured user theme sorts after the bounded catalog limit
+- **WHEN** the configured user-theme ID belongs to a file beyond the bounded
+  catalog limit
 - **THEN** scanning still loads the selected theme and reports that the
   catalog was bounded
 
@@ -99,6 +103,12 @@ configured active user theme even when it falls beyond the ordinary file cap.
   removed
 - **THEN** the rename reports the filesystem error instead of saying the file
   changed
+
+#### Scenario: An ambiguous legacy selection cannot migrate
+
+- **WHEN** a legacy display name resolves to more than one catalog entry
+- **THEN** selection reports ambiguity and palette resolution does not choose
+  the first entry
 
 ### Requirement: Theme reloads live via the config watch
 

@@ -15910,12 +15910,13 @@ async fn event_loop<T: Terminal>(
                     );
                     if new_cfg.theme.preset != current_config.theme.preset {
                         theme_store.set_active(&new_cfg.theme.preset);
-                        if !theme_users.iter().any(|theme| {
-                            thegn_core::theme_identity::matches(
-                                &theme.meta.name,
-                                &new_cfg.theme.preset,
-                            )
-                        }) && let Err(error) = theme_store.scan()
+                        if !thegn_core::theme_identity::is_builtin(&new_cfg.theme.preset)
+                            && thegn_core::theme_identity::ThemeCatalog::new(&theme_users)
+                                .resolve_user(&new_cfg.theme.preset)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            && let Err(error) = theme_store.scan()
                         {
                             tracing::debug!(
                                 target: "thegn::theme",

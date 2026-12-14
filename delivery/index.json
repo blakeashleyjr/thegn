@@ -3895,7 +3895,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Use one Unicode-normalized theme identity across storage, catalog, CLI, builder, and palette resolution; surface collisions with their source files."
+      "summary": "Use versioned theme IDs with unambiguous legacy-name lookup across storage, catalog, CLI, builder, watcher, config, and palette resolution; surface collisions with their source files."
     },
     {
       "change": "truthful-git-panel-hydration",

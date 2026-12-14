@@ -500,13 +500,28 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
         let expected = format!("{identity}.toml");
         if !identity.is_empty()
             && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
-            && identities.insert(identity)
+            && !crate::theme_identity::is_builtin(&theme.meta.name)
         {
-            users.push(theme.meta.name);
+            users.push((identity, theme));
         }
     }
-    users.sort();
-    out.extend(users.into_iter().map(Candidate::new));
+    let mut identity_counts = std::collections::HashMap::<String, usize>::new();
+    let mut id_counts = std::collections::HashMap::<crate::theme_identity::ThemeId, usize>::new();
+    for (identity, theme) in &users {
+        *identity_counts.entry(identity.clone()).or_default() += 1;
+        *id_counts.entry(theme.id()).or_default() += 1;
+    }
+    let mut names = users
+        .into_iter()
+        .filter(|(identity, theme)| {
+            identity_counts.get(identity) == Some(&1)
+                && id_counts.get(&theme.id()) == Some(&1)
+                && identities.insert(identity.clone())
+        })
+        .map(|(_, theme)| theme.meta.name)
+        .collect::<Vec<_>>();
+    names.sort();
+    out.extend(names.into_iter().map(Candidate::new));
     out
 }
 
@@ -805,6 +820,32 @@ mod tests {
         assert_eq!(users.first().map(String::as_str), Some("user-000"));
         assert_eq!(users.last().map(String::as_str), Some("user-255"));
         assert!(!users.iter().any(|name| name == "user-256"));
+    }
+
+    #[test]
+    fn theme_completion_excludes_distinct_names_with_a_duplicate_persisted_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let mut first = crate::theme_user::UserTheme::from_palette("first", &cfg.palette());
+        let mut second = crate::theme_user::UserTheme::from_palette("second", &cfg.palette());
+        second.meta.id = first.meta.id.clone();
+        first.meta.name = "First Theme".into();
+        second.meta.name = "Second Theme".into();
+        std::fs::write(
+            dir.path().join("first-theme.toml"),
+            first.to_toml().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("second-theme.toml"),
+            second.to_toml().unwrap(),
+        )
+        .unwrap();
+
+        let candidates = theme_candidates_from_dir(dir.path());
+        assert!(!candidates.iter().any(|candidate| {
+            candidate.value == "First Theme" || candidate.value == "Second Theme"
+        }));
     }
 
     #[test]
