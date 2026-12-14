@@ -42,8 +42,9 @@ const MAX_QUEUED_BRIDGE_WORK: usize = 32;
 const MAX_QUEUED_WAIT: Duration = Duration::from_secs(20);
 /// Per-stream capture ceiling. Readers continue draining after this limit.
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
-/// Worst-case JSON escaping expands captured control bytes sixfold. Five
-/// commands × two streams × the capture limit stays below the 64 MiB frame cap.
+/// Worst-case JSON escaping expands captured control bytes sixfold, and stdout
+/// also has a base64 copy. Five full results can exceed the 64 MiB frame cap;
+/// shed display stdout only when the complete serialized response needs it.
 const MAX_BATCH_CMDS: usize = 5;
 /// Per-command limits keep OS argument/environment blocks comfortably below ARG_MAX.
 const MAX_ARGV_ITEMS: usize = 256;
@@ -507,6 +508,10 @@ pub enum ProcEvent {
 struct Request {
     id: u64,
     method: String,
+    /// Defaulted so a request without `params` still reaches its handler and
+    /// gets an id-correlated error instead of being dropped (host would wait
+    /// out the full RPC deadline).
+    #[serde(default)]
     params: serde_json::Value,
 }
 
@@ -2285,7 +2290,30 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
             ),
         );
     }
-    resp_ok(req.id, results)
+    let mut response = resp_ok(req.id, results);
+    shrink_batch_for_frame(&mut response);
+    response
+}
+
+/// Keep an `exec.batch` reply under the frame cap. Each result carries stdout
+/// twice (display `stdout` plus byte-exact `stdout_b64`) and JSON escapes control
+/// bytes sixfold, so five full captures can exceed `MAX_FRAME_LEN` and make the
+/// host drop the whole connection. Measure the complete response, including its
+/// envelope, so batches that fit retain their display output. The client rebuilds
+/// `stdout` from `stdout_b64` if the display copy must be shed.
+fn shrink_batch_for_frame(response: &mut Response) {
+    let exceeds_frame = serde_json::to_string(response)
+        .map_or(true, |wire| wire.len() > framing::MAX_FRAME_LEN);
+    if exceeds_frame && let Some(serde_json::Value::Array(results)) = response.ok.as_mut() {
+        for result in results {
+            if let Some(field) = result
+                .as_object_mut()
+                .and_then(|fields| fields.get_mut("stdout"))
+            {
+                *field = serde_json::Value::String(String::new());
+            }
+        }
+    }
 }
 
 fn read_response(req: &Request) -> Response {
@@ -3819,6 +3847,78 @@ mod tests {
         assert_eq!(
             results.iter().map(|r| r.exit).collect::<Vec<_>>(),
             vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn exec_batch_reply_preserves_display_stdout_when_the_full_frame_fits() {
+        // Three NUL-heavy results serialize to about 40 MiB: above the former
+        // 32 MiB cutoff, but still within the actual 64 MiB frame budget.
+        let cmd = vec![
+            "sh".to_string(),
+            "-c".into(),
+            "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2".into(),
+        ];
+        let req = Request {
+            id: 1,
+            method: "exec.batch".into(),
+            params: serde_json::json!({"cmds": vec![cmd; 3], "env": []}),
+        };
+        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        assert!(response.err.is_none(), "{:?}", response.err);
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(wire.len() > framing::MAX_FRAME_LEN / 2);
+        assert!(wire.len() < framing::MAX_FRAME_LEN, "{} bytes", wire.len());
+        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        assert_eq!(results.len(), 3);
+        for result in results {
+            assert_eq!(result.stdout.len(), 1_048_576);
+            assert!(result.stdout.chars().all(|byte| byte == '\0'));
+        }
+    }
+
+    #[test]
+    fn exec_batch_worst_case_output_recovers_through_client_and_keeps_connection() {
+        // 1 MiB of NULs per stream per command: JSON escapes each as \u0000.
+        let cmd = vec![
+            "sh".to_string(),
+            "-c".into(),
+            "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2".into(),
+        ];
+        let c = connect();
+        let results = c.exec_batch(&vec![cmd; MAX_BATCH_CMDS], &[]).unwrap();
+        assert_eq!(results.len(), MAX_BATCH_CMDS);
+        for result in &results {
+            assert_eq!(result.exit, 0);
+            let stdout = result.stdout_bytes().unwrap();
+            assert_eq!(stdout.len(), 1_048_576);
+            assert!(stdout.iter().all(|byte| *byte == 0));
+            assert_eq!(result.stderr.len(), 1_048_576);
+            assert!(result.stderr.chars().all(|byte| byte == '\0'));
+        }
+        let subsequent = c.exec(&["printf", "after"], None, &[]).unwrap();
+        assert_eq!(subsequent.stdout, "after");
+    }
+
+    #[test]
+    fn request_without_params_gets_an_error_reply_not_silence() {
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let wire = framing::encode(r#"{"id":9,"method":"proc.stdin"}"#);
+        serve(std::io::Cursor::new(wire), Capture(written.clone()));
+        let out = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains(r#""id":9"#) && out.contains("bad proc.stdin params"),
+            "{out}"
         );
     }
 

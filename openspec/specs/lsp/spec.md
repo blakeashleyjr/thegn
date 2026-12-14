@@ -332,6 +332,35 @@ LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work 
 - **WHEN** the pending request table's lock has been poisoned by a panicking holder
 - **THEN** the reader and writer SHALL keep using the table, so a closed stream still latches closed and releases every waiter
 
+### Requirement: Bridge requests and batch replies preserve usable wire results
+
+The bridge agent SHALL accept a request with an omitted `params` field as a
+request with null params, allowing method validation to return an
+id-correlated error instead of silently dropping the request. An `exec.batch`
+response SHALL fit within the framed body limit, including the response
+envelope. The bridge SHALL preserve each result's display `stdout` when the
+complete response fits; when necessary to fit the frame, it MAY omit display
+`stdout` while retaining byte-exact `stdout_b64`, which the client SHALL use
+to restore the display field.
+
+#### Scenario: Request omits params
+
+- **WHEN** a bridge request has an `id` and `method` but no `params`
+- **THEN** the agent returns an error response carrying that same `id` when
+  the method rejects null params
+
+#### Scenario: Batch output fits only when display copies are omitted
+
+- **WHEN** a batch's complete serialized response exceeds the frame body limit
+- **THEN** the agent omits display `stdout` as needed to fit while preserving
+  `stdout_b64`, and the client restores the complete stdout for every result
+
+#### Scenario: Batch output fits with display copies present
+
+- **WHEN** a batch's complete serialized response, including the envelope,
+  fits within the frame body limit
+- **THEN** the wire response preserves the display `stdout` for every result
+
 ### Requirement: File URI conversion preserves platform path identity
 
 LSP OS-path identities SHALL use typed file-URL conversion. Conversion SHALL
