@@ -3743,7 +3743,7 @@ pub use crate::config_calendar::{
 // reason `[calendar]` does.
 pub use crate::config_weather::{WeatherConfig, WeatherProviderKind, WeatherUnits};
 // `[inbox]` (THE-2214): global-only, in no overlay; its own module.
-pub use crate::config_inbox::{InboxAccount, InboxConfig, InboxKind};
+pub use crate::config_inbox::{InboxAccount, InboxConfig, InboxKind, SlackSocketConfig};
 
 /// `[apps]` — top-level sub-app tab ordering and startup focus.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
