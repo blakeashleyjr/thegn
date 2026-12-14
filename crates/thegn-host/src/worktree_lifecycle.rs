@@ -2972,7 +2972,7 @@ mod tests {
             session: "s689".into(),
             groups: vec![g1, g2],
             tabs: vec![t1, t2],
-            active: None,
+            active: Some("app/gone".into()),
             now: 1,
         };
         // Sweep removes one worktree, then the queued snapshot is written.
@@ -2988,6 +2988,11 @@ mod tests {
         );
         let tabs = db.group_tabs_for_session("s689").unwrap();
         assert!(tabs.iter().all(|t| t.group_name == "app/kept"));
+        assert_eq!(
+            db.active_tab("s689").unwrap().as_deref(),
+            Some("app/kept"),
+            "active group must fall back to the first surviving group"
+        );
         // A re-created directory is a live worktree again: no filtering.
         std::fs::create_dir_all(&gone).unwrap();
         crate::session::Session::write_layout(&db, &snap).unwrap();

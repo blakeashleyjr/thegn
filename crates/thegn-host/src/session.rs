@@ -186,6 +186,12 @@ impl Tab {
         } else {
             serde_json::from_str(&row.scrollback_snapshot).unwrap_or_default()
         };
+        let pane_ids = center.pane_ids();
+        let focused_pane = u32::try_from(row.focused_pane.max(0))
+            .ok()
+            .filter(|focused| pane_ids.contains(focused))
+            .or_else(|| pane_ids.first().copied())
+            .unwrap_or(0);
         Tab {
             title: if row.title.is_empty() {
                 (row.ordinal + 1).to_string()
@@ -193,7 +199,7 @@ impl Tab {
                 row.title.clone()
             },
             center,
-            focused_pane: row.focused_pane.max(0) as u32,
+            focused_pane,
             focus_history: Vec::new(),
             pane_cwds,
             pane_cmds,
@@ -852,7 +858,12 @@ impl Session {
             for row in &tabs {
                 db.put_group_tab(&snap.session, row)?;
             }
-            if let Some(active) = &snap.active {
+            let active = snap
+                .active
+                .as_deref()
+                .filter(|active| groups.iter().any(|group| group.name.as_str() == *active))
+                .or_else(|| groups.first().map(|group| group.name.as_str()));
+            if let Some(active) = active {
                 db.set_active_tab(&snap.session, active, snap.now)?;
             }
             Ok(())
@@ -1802,12 +1813,12 @@ mod tests {
 
     #[test]
     fn malformed_pane_tree_degrades_to_single_pane() {
-        let row = GroupTabRow {
+        let mut row = GroupTabRow {
             group_name: "x/home".into(),
             ordinal: 0,
             title: String::new(),
             pane_tree: "this is not json".into(),
-            focused_pane: 0,
+            focused_pane: 7,
             pane_cwds: String::new(),
             pane_cmds: String::new(),
             pane_sessions: String::new(),
@@ -1815,7 +1826,33 @@ mod tests {
         };
         let tab = Tab::from_row(&row);
         assert_eq!(tab.center, CenterTree::Leaf(0));
+        assert_eq!(tab.focused_pane, 0, "focus must name a pane in the fallback tree");
         assert_eq!(tab.title, "1", "empty title falls back to ordinal+1");
+
+        row.pane_tree = r#"{"Leaf":5}"#.into();
+        row.focused_pane = 7;
+        let tab = Tab::from_row(&row);
+        assert_eq!(tab.center.pane_ids(), vec![5]);
+        assert_eq!(tab.focused_pane, 5, "stale focus falls back to the first live pane");
+    }
+
+    #[test]
+    fn tab_row_focus_above_u32_max_falls_back_to_first_pane() {
+        let row = GroupTabRow {
+            group_name: "x/home".into(),
+            ordinal: 0,
+            title: "1".into(),
+            pane_tree: r#"{"Leaf":5}"#.into(),
+            focused_pane: i64::from(u32::MAX) + 1,
+            pane_cwds: String::new(),
+            pane_cmds: String::new(),
+            pane_sessions: String::new(),
+            scrollback_snapshot: String::new(),
+        };
+
+        let tab = Tab::from_row(&row);
+
+        assert_eq!(tab.focused_pane, 5);
     }
 
     fn group(name: &str) -> WorktreeGroup {
