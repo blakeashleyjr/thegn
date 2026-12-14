@@ -597,6 +597,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         .enumerate()
         .map(|(i, issue)| {
             let linked = data.tracker_links.contains(&issue.id);
+            let blocked = !issue.blocked_by.is_empty();
             let sel_mark = if i == cursor { "▶ " } else { "  " };
             let link_mark = if linked { "◈" } else { " " };
             let number = display_clip(&issue.number, 10);
@@ -608,7 +609,18 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             (
                 vec![
                     seg(if i == cursor { t() } else { g() }, sel_mark.to_string()),
-                    seg(status_hue(issue.status), issue.status.glyph().to_string()),
+                    seg(
+                        if blocked {
+                            hue(Hue::Red)
+                        } else {
+                            status_hue(issue.status)
+                        },
+                        if blocked {
+                            "⊘".to_string()
+                        } else {
+                            issue.status.glyph().to_string()
+                        },
+                    ),
                     seg(g(), " "),
                     seg(d(), number),
                     seg(g2(), account_tag),
@@ -1150,6 +1162,42 @@ mod tests {
             .collect();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].hit, Some(PanelHit::Row(Section::Issues, 1)));
+    }
+
+    #[test]
+    fn full_issues_list_marks_blocked_rows_with_a_red_glyph() {
+        let mut blocked = issue("ABC-1", IssuePriority::High, IssueStatus::Todo, "");
+        blocked.blocked_by = vec!["ABC-0".into()];
+        let model = crate::chrome::FrameModel {
+            panel: panel_with(vec![blocked]),
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Issues,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 24,
+        });
+        let left = rows
+            .iter()
+            .find_map(|row| match &row.line {
+                Line::Split { l, .. } | Line::SplitMinLeft { l, .. }
+                    if l.iter().any(|segment| segment.text == "ABC-1") =>
+                {
+                    Some(l)
+                }
+                _ => None,
+            })
+            .expect("full list contains the issue row");
+        assert!(left.iter().any(|segment| {
+            segment.text == "⊘"
+                && segment.fg == crate::seg::Tok::Hue(thegn_core::theme::Hue::Red)
+        }));
     }
 
     #[test]

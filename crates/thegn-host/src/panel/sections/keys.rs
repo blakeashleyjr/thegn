@@ -37,19 +37,25 @@ fn panel_group(ui: &PanelUi) -> KeyGroup {
     };
     let n = ui.tab_sections().len();
     let jump = match n {
-        0..=9 => format!("1-{n}"),
-        _ => "1-9,0".to_string(),
+        0 => None,
+        1 => Some("1".to_string()),
+        2..=9 => Some(format!("1-{n}")),
+        _ => Some("1-9,0".to_string()),
     };
+    let mut rows = Vec::new();
+    if let Some(jump) = jump {
+        rows.push(row(&jump, "jump to section (this tab)"));
+    }
+    rows.extend([
+        row("e", "cycle width"),
+        row("j/k", "walk rows"),
+        row("J/K", "hop sections"),
+        row("↵", "select row"),
+        row("esc", "back"),
+    ]);
     KeyGroup {
         title: "Panel".into(),
-        rows: vec![
-            row(&jump, "jump to section (this tab)"),
-            row("e", "cycle width"),
-            row("j/k", "walk rows"),
-            row("J/K", "hop sections"),
-            row("↵", "select row"),
-            row("esc", "back"),
-        ],
+        rows,
     }
 }
 
@@ -438,6 +444,29 @@ mod tests {
         }));
         assert!(groups.iter().any(|group| group.title == "git ▸ changes"));
         assert!(!groups.iter().any(|group| group.title.ends_with("▸ issues")));
+    }
+
+    #[test]
+    fn panel_jump_keys_match_the_active_tab_section_count() {
+        let mut ui = test_ui();
+        ui.order.clear();
+        let empty = panel_group(&ui);
+        assert!(!empty
+            .rows
+            .iter()
+            .any(|row| row.label == "jump to section (this tab)"));
+
+        ui.tab = Section::Logs.tab();
+        ui.order = vec![Section::Logs];
+        let single = panel_group(&ui);
+        assert_eq!(
+            single
+                .rows
+                .iter()
+                .find(|row| row.label == "jump to section (this tab)")
+                .map(|row| row.chord.as_str()),
+            Some("1")
+        );
     }
 
     #[test]
