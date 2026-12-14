@@ -701,7 +701,19 @@ struct GitDiscoveryInput {
 
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
-    let dot_git_meta = std::fs::metadata(&dot_git).ok();
+    let dot_git_meta = match std::fs::metadata(&dot_git) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::git_memo",
+                path = %dot_git.display(),
+                %error,
+                "could not inspect git discovery entry"
+            );
+            None
+        }
+    };
     let dot_git_content = dot_git_meta
         .as_ref()
         .filter(|meta| !meta.is_dir())

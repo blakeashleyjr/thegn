@@ -13,7 +13,8 @@
 //! the runner's conditional failure write) instead holds the short sibling
 //! journal lock `<id>.jlock` for its read-modify-write; it is never held across
 //! provider I/O and is never removed. A cancel over an unparseable journal keeps
-//! the original bytes as `<id>.json.corrupt` before writing the cancelled one.
+//! the original bytes as `<id>.json.corrupt` before atomically replacing the
+//! active journal with a cancelled one.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -314,21 +315,39 @@ pub fn cancel_in(dir: &Path, id: &str) -> io::Result<bool> {
             return Ok(false);
         }
     };
-    let _lock = journal_lock(&private, id)?;
+    cancel_private(&private, id)
+}
+
+fn cancel_private(private: &crate::fsperm::PrivateDir, id: &str) -> io::Result<bool> {
+    cancel_private_with(private, id, write_private)
+}
+
+fn cancel_private_with<F>(
+    private: &crate::fsperm::PrivateDir,
+    id: &str,
+    write: F,
+) -> io::Result<bool>
+where
+    F: FnOnce(&crate::fsperm::PrivateDir, &str, &Journal) -> io::Result<()>,
+{
+    let _lock = journal_lock(private, id)?;
     let mut journal = match load_private(&private, id) {
         Stored::Absent => return Ok(false),
         Stored::Real(journal) => journal,
         Stored::Unreadable => {
-            // Keep the original bytes for diagnosis; the cancelled journal
-            // written below carries no identity of its own.
-            private.rename_child(&format!("{id}.json"), &format!("{id}.json.corrupt"))?;
+            // Keep both the active name and the original bytes until the
+            // cancelled replacement is atomically published.
+            let mut original = private.open_regular_nofollow(&format!("{id}.json"))?;
+            let mut bytes = Vec::new();
+            original.read_to_end(&mut bytes)?;
+            private.write_owner_only_atomic(&format!("{id}.json.corrupt"), &bytes)?;
             unreadable_journal()
         }
     };
-    if journal.state != DeferredState::Cancelled {
+    if journal.state == DeferredState::Pending {
         journal.state = DeferredState::Cancelled;
         journal.updated_ms = crate::util::now_ms();
-        write_private(&private, id, &journal)?;
+        write(private, id, &journal)?;
     }
     Ok(true)
 }
@@ -514,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_flips_pending_and_failed_and_absent_is_false() {
+    fn cancel_flips_pending_preserves_failed_and_absent_is_false() {
         let dir = journal_dir();
         assert!(read_in(dir.path(), "sandbox-1").is_none());
         assert!(!cancel_in(dir.path(), "sandbox-1").unwrap());
@@ -527,9 +546,10 @@ mod tests {
         let failed = Journal::failed("/workspace", "dev", "step", "detail");
         write_in(dir.path(), "sandbox-1", &failed).unwrap();
         assert!(cancel_in(dir.path(), "sandbox-1").unwrap());
+        assert_eq!(read_in(dir.path(), "sandbox-1"), Some(failed.clone()));
         assert_eq!(
-            read_in(dir.path(), "sandbox-1").unwrap().state,
-            DeferredState::Cancelled
+            agent_gate(read_in(dir.path(), "sandbox-1").as_ref()),
+            AgentGate::GoWithWarning
         );
     }
 
@@ -543,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_keeps_corrupt_journal_bytes() {
+    fn cancel_keeps_corrupt_journal_bytes_and_replaces_active_journal() {
         let dir = journal_dir();
         std::fs::write(dir.path().join("sandbox-1.json"), b"not json").unwrap();
         assert!(cancel_in(dir.path(), "sandbox-1").unwrap());
@@ -591,19 +611,19 @@ mod tests {
     }
 
     #[test]
-    fn journal_writes_and_clears_wait_for_journal_lock() {
+    fn clear_waits_for_journal_lock() {
         let dir = journal_dir();
+        write_in(dir.path(), "sandbox-1", &pending()).unwrap();
         let (_private, lock) = hold_journal_lock(dir.path());
         let path = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            write_in(&path, "sandbox-1", &Journal::pending("/workspace", "dev")).unwrap();
+        let clearer = std::thread::spawn(move || {
             tx.send(clear_in(&path, "sandbox-1").unwrap()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         drop(lock);
         assert!(rx.recv().unwrap());
-        writer.join().unwrap();
+        clearer.join().unwrap();
     }
 
     #[test]
@@ -620,6 +640,66 @@ mod tests {
         write_in(dir.path(), "sandbox-1", &pending()).unwrap();
         assert!(fail_unless_cancelled_in(dir.path(), "sandbox-1", &failed).unwrap());
         assert_eq!(read_in(dir.path(), "sandbox-1"), Some(failed));
+    }
+
+    #[test]
+    fn failed_journal_wins_when_failure_is_published_before_cancel() {
+        let dir = journal_dir();
+        let failed = Journal::failed("/workspace", "dev", "step", "detail");
+        write_in(dir.path(), "sandbox-1", &failed).unwrap();
+        assert!(cancel_in(dir.path(), "sandbox-1").unwrap());
+        let stored = read_in(dir.path(), "sandbox-1").unwrap();
+        assert_eq!(stored, failed);
+        assert_eq!(agent_gate(Some(&stored)), AgentGate::GoWithWarning);
+    }
+
+    #[test]
+    fn corrupt_cancel_write_failure_keeps_gate_waiting() {
+        let dir = journal_dir();
+        std::fs::write(dir.path().join("sandbox-1.json"), b"not json").unwrap();
+        let private = crate::fsperm::open_private_dir(dir.path()).unwrap();
+        let error = cancel_private_with(&private, "sandbox-1", |_, _, _| {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected pre-publication failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(dir.path().join("sandbox-1.json").exists());
+        assert_eq!(
+            agent_gate(read_in(dir.path(), "sandbox-1").as_ref()),
+            AgentGate::Wait
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("sandbox-1.json.corrupt")).unwrap(),
+            b"not json"
+        );
+    }
+
+    #[test]
+    fn failure_writer_waits_for_cancel_publication() {
+        let dir = journal_dir();
+        write_in(dir.path(), "sandbox-1", &pending()).unwrap();
+        let failed = Journal::failed("/workspace", "dev", "step", "detail");
+        let (private, lock) = hold_journal_lock(dir.path());
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            tx.send(fail_unless_cancelled_in(&path, "sandbox-1", &failed).unwrap())
+                .unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        let mut cancelled = pending();
+        cancelled.state = DeferredState::Cancelled;
+        write_private(&private, "sandbox-1", &cancelled).unwrap();
+        drop(lock);
+        assert!(!rx.recv().unwrap());
+        writer.join().unwrap();
+        assert_eq!(
+            read_in(dir.path(), "sandbox-1").unwrap().state,
+            DeferredState::Cancelled
+        );
     }
 
     #[test]
