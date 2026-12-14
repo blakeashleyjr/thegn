@@ -3277,6 +3277,18 @@
       "summary": "Restore descriptor-relative pinned directory listings for managed-home rollback on Darwin; strict native and ARM proof remains pending."
     },
     {
+      "change": "resumable-vps-image-bake",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-526",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Specify resumable image-bake ownership and cleanup. Rust implementation, acceptance tests, and native Hetzner/DigitalOcean leak proofs remain open in THE-526; Hetzner live proof is a dependency of THE-142."
+    },
+    {
       "change": "resurrect-model-proxy",
       "archive_path": "openspec/changes/archive/2026-11-16-resurrect-model-proxy/",
       "lifecycle": "archived",

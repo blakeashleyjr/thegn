@@ -2366,6 +2366,13 @@
       "changes": [
         "bind-diagnostic-evidence-to-worktree-runs"
       ]
+    },
+    {
+      "issue": "THE-526",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "resumable-vps-image-bake"
+      ]
     }
   ]
 }

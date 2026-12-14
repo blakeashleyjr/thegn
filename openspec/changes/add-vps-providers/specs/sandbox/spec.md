@@ -63,6 +63,8 @@ refused beyond the env's `max_instances` cap (default 5).
 - **THEN** a further create fails with an actionable error instead of minting
   another billing instance
 
+## MODIFIED Requirements
+
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
 Because a stopped VPS still bills, thegn SHALL NOT expose
@@ -72,16 +74,27 @@ warm-pool spares (which record no checkpoint) MUST be destroyed — never
 recycled in place — when stale or surplus. `thegn env image-bake` SHALL
 build the speed substitute: a throwaway instance runs the repo-independent
 provisioning prefix (Nix, direnv; docker via first-boot cloud-init), is
-snapshotted and destroyed, and the printed `template = "snapshot:<id>"` makes
-later provisions boot from the baked image.
+snapshotted and destroyed. The snapshot template is printed only after the
+snapshot is verified complete and retained and authoritative inventory proves
+the exact source generation absent under the bound provider authority. If
+cleanup cannot be verified, the snapshot remains retained, cleanup stays
+pending, and the command fails without publishing the template.
 
 #### Scenario: Stale VPS pool spares destroy instead of recycling
 
 - **WHEN** a VPS warm-pool spare ages past the idle ceiling
 - **THEN** the lifecycle destroys it (no restore-in-place path exists)
 
-#### Scenario: image-bake never leaks its throwaway instance
+#### Scenario: image-bake publishes only after terminal cleanup
 
-- **WHEN** `thegn env image-bake` finishes — successfully or not
-- **THEN** the bake instance is destroyed, and on success the snapshot template
-  line is printed for the env config
+- **WHEN** `thegn env image-bake` finishes with verified snapshot readiness
+  and source absence
+- **THEN** the source is destroyed and the snapshot template line is printed
+  for the env config
+
+#### Scenario: Cleanup remains pending after snapshot verification
+
+- **WHEN** the snapshot is verified and retained but source absence cannot be
+  proven
+- **THEN** the command fails, retains the snapshot and cleanup obligation, and
+  does not print a template line
