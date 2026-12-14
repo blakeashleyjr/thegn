@@ -309,11 +309,11 @@ pipeline board — finds the monitor.
 thegn SHALL let a background task name a configured `[[agents]]`/`[[tools]]`
 entry instead of restating a command line, and SHALL resolve that name to a
 non-interactive command that accepts a task prompt as an argument. Resolution
-MUST derive the entry's provider from its explicit `provider` field or, absent
-one, from its command's program basename, and MUST fall back to appending the
-prompt as an argument (with a config warning) for a provider it does not
-recognize, so an unrecognized agent still runs rather than being refused. An
-explicit command template MUST take precedence over a named agent, so any agent
+MUST derive the entry's harness from the first nonblank value in `harness`,
+then `provider`, then its command's program basename, and MUST fall back to
+appending the prompt as an argument (with a config warning) for a provider it
+does not recognize, so an unrecognized agent still runs rather than being
+refused. An explicit command template MUST take precedence over a named agent, so any agent
 remains configurable regardless of what thegn knows about it.
 
 #### Scenario: A named agent resolves to its headless form
@@ -840,10 +840,13 @@ MUST survive, so a wholesale re-load MUST NOT be used.
 ### Requirement: An agent entry declares its harness, model, env overlay and permissions
 
 An `[[agents]]`/`[[tools]]` entry MAY carry `model`, `env` and `permissions`;
-`harness` SHALL name the harness that shapes the launch (precedence over `provider`; both set and disagreeing is a validation error). At every launch of the
-entry thegn SHALL append the model through the harness's model flag, apply the
-env overlay last with secret expansion, and seed the permissions into the
-harness's per-worktree allow-list when the harness has one.
+the first nonblank value among `harness` and `provider` SHALL name the harness
+that shapes the launch (`harness` takes precedence; both set and disagreeing
+is a validation error). A blank `harness` or `provider` SHALL be treated as
+absent. At every launch of the entry thegn SHALL append the model through the
+harness's model flag, apply the env overlay last with secret expansion, and
+seed the permissions into the harness's per-worktree allow-list when the
+harness has one.
 
 #### Scenario: A model rides on the harness flag
 
@@ -859,6 +862,11 @@ harness's per-worktree allow-list when the harness has one.
 
 - WHEN an entry whose harness has no model flag sets `model`
 - THEN `thegn config validate` reports it and the model is never silently dropped
+
+#### Scenario: A blank harness falls back to the explicit provider
+
+- WHEN an entry has `harness = "  "` and `provider = "pi"`
+- THEN headless resolution uses the `pi` harness and its headless command form
 
 #### Scenario: The env overlay wins and never exports a literal secret ref
 

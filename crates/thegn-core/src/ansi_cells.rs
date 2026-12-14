@@ -104,13 +104,23 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
                     None => {}
                 }
             }
+            '\u{9b}' => {
+                let (params, final_byte) = read_csi(&mut chars);
+                if final_byte == Some('m') {
+                    flush(&mut run, &mut cur, &style);
+                    apply_sgr(&params, &mut style);
+                }
+            }
+            '\u{9d}' => consume_osc(&mut chars),
             '\n' => {
                 flush(&mut run, &mut cur, &style);
                 lines.push(std::mem::take(&mut cur));
             }
             '\r' => {} // strip
             '\t' => run.push('\t'),
-            c if (c as u32) < 0x20 => {} // other C0 controls: strip
+            // Other C0 controls, DEL and the C1 range (U+0080–U+009F, which
+            // includes the single-char CSI/OSC introducers) are stripped.
+            c if (c as u32) < 0x20 || ('\u{7f}'..='\u{9f}').contains(&c) => {}
             c => run.push(c),
         }
     }
@@ -139,8 +149,8 @@ fn read_csi(chars: &mut std::iter::Peekable<std::str::Chars>) -> (String, Option
 /// Consume an OSC string (`ESC ] … BEL` or `… ESC \`), dropping it entirely.
 fn consume_osc(chars: &mut std::iter::Peekable<std::str::Chars>) {
     while let Some(c) = chars.next() {
-        if c == '\u{07}' {
-            return; // BEL terminator
+        if c == '\u{07}' || c == '\u{9c}' {
+            return; // BEL or C1 ST terminator
         }
         if c == '\u{1b}' {
             // ST is `ESC \`; swallow the backslash if present.
@@ -159,11 +169,19 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
         *style = CellStyle::default();
         return;
     }
-    // Colon-separated sub-parameter groups (`38:2::r:g:b`, `4:3`) are one
-    // self-contained attribute each; they must never collapse to `0` (reset).
-    // Each `;` group is either a plain number or such a sub-param group.
+    // Each `;` group is a plain number or a colon sub-parameter group
+    // (`38:2::r:g:b`, `4:3`): one self-contained attribute that must never
+    // collapse to `0` (reset). A plain group that is empty means `0`; one that
+    // does not parse is `None` and ignored, never a reset.
     let groups: Vec<&str> = params.split(';').collect();
-    let num = |g: &str| g.trim().parse::<i64>().unwrap_or(0);
+    let plain = |g: &str| {
+        let g = g.trim();
+        if g.is_empty() {
+            Some(0)
+        } else {
+            g.parse::<i64>().ok()
+        }
+    };
     let mut i = 0;
     while i < groups.len() {
         if groups[i].contains(':') {
@@ -171,33 +189,32 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
             i += 1;
             continue;
         }
-        let n = num(groups[i]);
-        match n {
-            0 => *style = CellStyle::default(),
-            1 => style.bold = true,
-            2 => style.dim = true,
-            3 => style.italic = true,
-            4 => style.underline = true,
-            22 => {
+        match plain(groups[i]) {
+            Some(0) => *style = CellStyle::default(),
+            Some(1) => style.bold = true,
+            Some(2) => style.dim = true,
+            Some(3) => style.italic = true,
+            Some(4) => style.underline = true,
+            Some(22) => {
                 style.bold = false;
                 style.dim = false;
             }
-            23 => style.italic = false,
-            24 => style.underline = false,
-            30..=37 => style.fg = Some(ansi16((n - 30) as u8)),
-            39 => style.fg = None,
-            40..=47 => style.bg = Some(ansi16((n - 40) as u8)),
-            49 => style.bg = None,
-            90..=97 => style.fg = Some(ansi16((n - 90 + 8) as u8)),
-            100..=107 => style.bg = Some(ansi16((n - 100 + 8) as u8)),
-            38 | 48 => {
-                // The `;`-separated tail: only the plain-number groups that
-                // directly follow belong to it.
-                let tail: Vec<i64> = groups[i + 1..]
+            Some(23) => style.italic = false,
+            Some(24) => style.underline = false,
+            Some(n @ 30..=37) => style.fg = Some(ansi16((n - 30) as u8)),
+            Some(39) => style.fg = None,
+            Some(n @ 40..=47) => style.bg = Some(ansi16((n - 40) as u8)),
+            Some(49) => style.bg = None,
+            Some(n @ 90..=97) => style.fg = Some(ansi16((n - 90 + 8) as u8)),
+            Some(n @ 100..=107) => style.bg = Some(ansi16((n - 100 + 8) as u8)),
+            Some(n @ (38 | 48)) => {
+                // The `;`-separated tail: only the plain groups that directly
+                // follow belong to it.
+                let tail: Vec<Option<i64>> = groups[i + 1..]
                     .iter()
                     .take(4)
                     .take_while(|g| !g.contains(':'))
-                    .map(|g| num(g))
+                    .map(|g| plain(g))
                     .collect();
                 let Some((rgb, used)) = read_extended(&tail) else {
                     break; // malformed extended colour → stop parsing this run
@@ -209,7 +226,7 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
                 }
                 i += used;
             }
-            _ => {} // unknown attribute: ignore
+            _ => {} // unknown or malformed attribute: ignore
         }
         i += 1;
     }
@@ -228,7 +245,7 @@ fn apply_subparams(group: &str, style: &mut CellStyle) {
         4 => style.underline = parts.get(1).copied().unwrap_or(1) != 0,
         38 | 48 => {
             let rgb = match parts.get(1) {
-                Some(5) => parts.get(2).map(|&n| xterm256(clamp8(n))),
+                Some(5) => parts.get(2).and_then(|&n| u8::try_from(n).ok()).map(xterm256),
                 // `2:cs:r:g:b` (6 parts) or the common `2:r:g:b` (5 parts).
                 Some(2) => {
                     let rgb = if parts.len() >= 6 {
@@ -255,16 +272,18 @@ fn apply_subparams(group: &str, style: &mut CellStyle) {
 
 /// Parse the tail of a `38`/`48` colour: `5;n` (256-colour) or `2;r;g;b`
 /// (truecolor). Returns the colour and how many params it consumed.
-fn read_extended(rest: &[i64]) -> Option<(Rgb, usize)> {
-    match rest.first()? {
+fn read_extended(rest: &[Option<i64>]) -> Option<(Rgb, usize)> {
+    match rest.first().copied().flatten()? {
         5 => {
-            let n = *rest.get(1)? as u8;
+            // An out-of-range index is malformed; never truncate it into a
+            // different (wrong) colour.
+            let n = u8::try_from(rest.get(1).copied().flatten()?).ok()?;
             Some((xterm256(n), 2))
         }
         2 => {
-            let r = clamp8(*rest.get(1)?);
-            let g = clamp8(*rest.get(2)?);
-            let b = clamp8(*rest.get(3)?);
+            let r = clamp8(rest.get(1).copied().flatten()?);
+            let g = clamp8(rest.get(2).copied().flatten()?);
+            let b = clamp8(rest.get(3).copied().flatten()?);
             Some((Rgb::new(r, g, b), 4))
         }
         _ => None,
@@ -414,6 +433,28 @@ mod tests {
     }
 
     #[test]
+    fn c1_controls_and_del_are_stripped() {
+        let line = one_line("a\u{1b}[2Jb\u{9b}2Jc\u{9d}0;x\u{9c}d\u{7f}");
+        assert_eq!(line[0].text, "abcd");
+
+        // C1 ST terminates both seven-bit and C1 OSC introducers without
+        // consuming the visible text that follows.
+        let line = one_line("a\u{1b}]0;x\u{9c}b");
+        assert_eq!(line[0].text, "ab");
+    }
+
+    #[test]
+    fn out_of_range_256_index_is_not_truncated() {
+        // 300 as u8 would wrap to 44; it must be treated as malformed instead.
+        let line = one_line("\u{1b}[38;5;300mx");
+        assert_eq!(line[0].style.fg, None);
+
+        let line = one_line("\u{1b}[31mred\u{1b}[38;5;9223372036854775808mstill red");
+        assert_eq!(line[1].style.fg, Some(Rgb::new(128, 0, 0)));
+        assert_eq!(line[1].text, "still red");
+    }
+
+    #[test]
     fn malformed_sgr_does_not_panic() {
         // Truncated extended colour, stray semicolons, non-numeric params.
         let _ = parse_ansi("\u{1b}[38;2;10mx"); // best-effort: test smoke: this path must not panic
@@ -423,6 +464,12 @@ mod tests {
         // Empty SGR resets.
         let line = one_line("\u{1b}[31mred\u{1b}[mplain");
         assert_eq!(line[1].style, CellStyle::default());
+
+        // An omitted SGR attribute still means reset, even alongside a valid
+        // following attribute.
+        let line = one_line("\u{1b}[1;31mbold red\u{1b}[;32mplain green");
+        assert!(!line[1].style.bold);
+        assert_eq!(line[1].style.fg, Some(Rgb::new(0, 128, 0)));
     }
 
     #[test]
