@@ -5,7 +5,9 @@
 The core SBPL writer SHALL render deterministic complete profiles with a
 version header, deny-default policy, typed filters, and validated parameter
 references. It SHALL reject empty operation lists and unfiltered outbound
-network rules.
+network rules. The lint SHALL accept only the bare `(deny default)` form or a
+single trailing `(with message "...")` list, and SHALL reject other trailing
+items and regex literals used as the message.
 
 #### Scenario: A caller renders a complete profile
 

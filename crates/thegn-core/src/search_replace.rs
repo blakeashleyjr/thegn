@@ -74,7 +74,8 @@ impl SearchMode {
 pub struct SearchSpec {
     pub query: String,
     pub mode: SearchMode,
-    /// `false` ⇒ ASCII case-insensitive.
+    /// `false` ⇒ ASCII case-insensitive for literal mode, Unicode case-insensitive
+    /// for regex mode.
     pub case_sensitive: bool,
     /// Require the match to sit on `\w` word boundaries.
     pub whole_word: bool,
@@ -419,6 +420,8 @@ pub struct AppliedContent {
     pub applied: usize,
     /// Edits skipped because their line drifted since the scan.
     pub skipped_drift: usize,
+    /// Edits skipped because their spans are invalid or overlap another edit.
+    pub skipped_invalid: usize,
 }
 
 /// Apply `edits` to `original`, purely. Per line: re-derive the current line,
@@ -437,17 +440,18 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> AppliedContent {
     }
 
     let mut applied = 0usize;
-    let mut skipped = 0usize;
+    let mut skipped_drift = 0usize;
+    let mut skipped_invalid = 0usize;
     for (line, mut group) in by_line {
         let Some(seg) = lines.get(line.saturating_sub(1)).cloned() else {
             // Line no longer exists (file shrank) — treat as drift.
-            skipped += group.len();
+            skipped_drift += group.len();
             continue;
         };
         let cur_hash = fnv1a_64(seg.as_bytes());
         if group.iter().any(|e| e.content_hash != cur_hash) {
             // The line changed since the scan — skip *all* its edits.
-            skipped += group.len();
+            skipped_drift += group.len();
             continue;
         }
         // Apply right-to-left; drop any edit whose span is out of range or
@@ -462,7 +466,7 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> AppliedContent {
                 || !new_seg.is_char_boundary(e.byte_start)
                 || !new_seg.is_char_boundary(e.byte_end)
             {
-                skipped += 1;
+                skipped_invalid += 1;
                 continue;
             }
             new_seg.replace_range(e.byte_start..e.byte_end, &e.replacement);
@@ -475,7 +479,8 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> AppliedContent {
     AppliedContent {
         content: lines.join("\n"),
         applied,
-        skipped_drift: skipped,
+        skipped_drift,
+        skipped_invalid,
     }
 }
 
@@ -488,6 +493,8 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> AppliedContent {
 pub struct SpanEdit {
     pub byte_start: usize,
     pub byte_end: usize,
+    /// Length of the file snapshot used to validate this structural span.
+    pub snapshot_len: usize,
     /// [`fnv1a_64`] of `original[byte_start..byte_end]` at scan time.
     pub content_hash: u64,
     pub replacement: String,
@@ -508,6 +515,7 @@ impl SpanEdit {
         Some(SpanEdit {
             byte_start: m.byte_start,
             byte_end: m.byte_end,
+            snapshot_len: original.len(),
             content_hash: fnv1a_64(&original.as_bytes()[m.byte_start..m.byte_end]),
             replacement: repl,
         })
@@ -523,31 +531,38 @@ pub fn apply_span_edits(original: &str, edits: &[SpanEdit]) -> AppliedContent {
     sorted.sort_by_key(|e| std::cmp::Reverse(e.byte_start));
     let mut content = original.to_string();
     let mut applied = 0usize;
-    let mut skipped = 0usize;
-    let mut last_start = content.len() + 1;
+    let mut skipped_drift = 0usize;
+    let mut skipped_invalid = 0usize;
+    let mut last_start = None;
     for e in sorted {
+        if e.byte_start > e.byte_end
+            || e.byte_end > e.snapshot_len
+            || last_start.is_some_and(|start| e.byte_end > start)
+        {
+            skipped_invalid += 1;
+            continue;
+        }
         if e.byte_end > content.len()
-            || e.byte_start > e.byte_end
-            || e.byte_end > last_start
             || !content.is_char_boundary(e.byte_start)
             || !content.is_char_boundary(e.byte_end)
         {
-            skipped += 1;
+            skipped_drift += 1;
             continue;
         }
         // Bottom-up ⇒ the bytes at [start,end) are still the originals.
         if fnv1a_64(&content.as_bytes()[e.byte_start..e.byte_end]) != e.content_hash {
-            skipped += 1;
+            skipped_drift += 1;
             continue;
         }
         content.replace_range(e.byte_start..e.byte_end, &e.replacement);
-        last_start = e.byte_start;
+        last_start = Some(e.byte_start);
         applied += 1;
     }
     AppliedContent {
         content,
         applied,
-        skipped_drift: skipped,
+        skipped_drift,
+        skipped_invalid,
     }
 }
 
@@ -559,6 +574,9 @@ pub struct FileApplyResult {
     pub path: String,
     pub applied: usize,
     pub skipped_drift: usize,
+    /// Edits skipped because their spans are invalid or overlap another edit.
+    #[serde(default)]
+    pub skipped_invalid: usize,
     /// Set when the file could not be written (read-only, permission denied);
     /// the batch continues past it.
     pub error: Option<String>,
@@ -581,6 +599,9 @@ impl ApplyReport {
     pub fn total_skipped(&self) -> usize {
         self.files.iter().map(|f| f.skipped_drift).sum()
     }
+    pub fn total_invalid(&self) -> usize {
+        self.files.iter().map(|f| f.skipped_invalid).sum()
+    }
     pub fn files_changed(&self) -> usize {
         self.files.iter().filter(|f| f.applied > 0).count()
     }
@@ -602,6 +623,10 @@ impl ApplyReport {
         );
         if self.total_skipped() > 0 {
             write!(s, "; {} skipped (drifted)", self.total_skipped())
+                .expect("writing to String cannot fail");
+        }
+        if self.total_invalid() > 0 {
+            write!(s, "; {} skipped (invalid)", self.total_invalid())
                 .expect("writing to String cannot fail");
         }
         if self.files_failed() > 0 {
@@ -642,76 +667,95 @@ impl WalkFilter {
 /// a pattern with no `/` matches against the basename too (so `*.rs` matches
 /// `src/a.rs`). Pure and unit-tested.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    if glob_match_inner(pattern.as_bytes(), path.as_bytes()) {
-        return true;
+    glob_match_with_evaluations(pattern, path).0
+}
+
+fn glob_match_with_evaluations(pattern: &str, path: &str) -> (bool, usize) {
+    let mut evaluations = 0;
+    if glob_match_inner(pattern.as_bytes(), path.as_bytes(), &mut evaluations) {
+        return (true, evaluations);
     }
     // Convenience: a slash-free pattern also tries the basename.
     if !pattern.as_bytes().contains(&b'/') {
         let base = path.rsplit('/').next().unwrap_or(path);
-        return glob_match_inner(pattern.as_bytes(), base.as_bytes());
+        return (
+            glob_match_inner(pattern.as_bytes(), base.as_bytes(), &mut evaluations),
+            evaluations,
+        );
     }
-    false
+    (false, evaluations)
 }
 
-fn glob_match_inner(pat: &[u8], txt: &[u8]) -> bool {
-    // Recursive glob: correct for two star groups separated by a `/` (e.g.
-    // `src/**/*.rs`), which single-slot backtracking gets wrong.
-    let mut pi = 0;
-    let mut ti = 0;
-    while pi < pat.len() {
-        match pat[pi] {
-            b'*' => {
-                let double = pi + 1 < pat.len() && pat[pi + 1] == b'*';
-                // Collapse a run of `*`.
-                let mut after = pi + 1;
-                while after < pat.len() && pat[after] == b'*' {
-                    after += 1;
-                }
-                if double {
-                    // `**` matches any run, including `/`. Also allow a following
-                    // `**/` to match *zero* segments (so `a/**/b` matches `a/b`).
-                    let tail = &pat[after..];
-                    if tail.first() == Some(&b'/')
-                        && glob_match_inner(&pat[after + 1..], &txt[ti..])
-                    {
-                        return true;
-                    }
-                    for k in ti..=txt.len() {
-                        if glob_match_inner(tail, &txt[k..]) {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                // Single `*`: any run *within* one path segment (no `/`).
-                let tail = &pat[after..];
-                for k in ti..=txt.len() {
-                    if glob_match_inner(tail, &txt[k..]) {
-                        return true;
-                    }
-                    if k < txt.len() && txt[k] == b'/' {
-                        break;
-                    }
-                }
-                return false;
-            }
-            b'?' => {
-                if ti >= txt.len() || txt[ti] == b'/' {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            c => {
-                if ti >= txt.len() || txt[ti] != c {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
+fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
+    fn match_from(
+        pat: &[u8],
+        txt: &[u8],
+        mut pi: usize,
+        mut ti: usize,
+        memo: &mut std::collections::HashMap<(usize, usize), bool>,
+        evaluations: &mut usize,
+    ) -> bool {
+        let start = (pi, ti);
+        if let Some(&matched) = memo.get(&start) {
+            return matched;
         }
+        *evaluations += 1;
+        let matched = loop {
+            if pi == pat.len() {
+                break ti == txt.len();
+            }
+            match pat[pi] {
+                b'*' => {
+                    let double = pi + 1 < pat.len() && pat[pi + 1] == b'*';
+                    let mut after = pi + 1;
+                    while after < pat.len() && pat[after] == b'*' {
+                        after += 1;
+                    }
+                    let tail = &pat[after..];
+                    let matched = if double {
+                        // `**/` may consume no segment; all other `**` forms
+                        // try each remaining text offset, memoizing suffix states.
+                        (tail.first() == Some(&b'/')
+                            && match_from(pat, txt, after + 1, ti, memo, evaluations))
+                            || (ti..=txt.len())
+                                .any(|k| match_from(pat, txt, after, k, memo, evaluations))
+                    } else {
+                        (ti..=txt.len())
+                            .take_while(|&k| k == ti || txt[k - 1] != b'/')
+                            .any(|k| match_from(pat, txt, after, k, memo, evaluations))
+                    };
+                    break matched;
+                }
+                b'?' => {
+                    if ti >= txt.len() || txt[ti] == b'/' {
+                        break false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+                c => {
+                    if ti >= txt.len() || txt[ti] != c {
+                        break false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+            }
+        };
+        memo.insert(start, matched);
+        matched
     }
-    ti == txt.len()
+
+    // Memoized recursive suffix matching keeps repeated `**` backtracking
+    // bounded to one evaluation per (pattern, text) offset pair.
+    match_from(
+        pat,
+        txt,
+        0,
+        0,
+        &mut std::collections::HashMap::new(),
+        evaluations,
+    )
 }
 
 // ── Structural (AST) tier: the seam vocabulary ──────────────────────────────
@@ -965,6 +1009,42 @@ mod tests {
         assert!("caf\u{e9} test".is_char_boundary(hits[0].start));
     }
 
+    #[test]
+    fn literal_case_folding_and_word_boundaries_are_ascii_only() {
+        let insensitive = Matcher::build(&lit("é")).unwrap();
+        assert!(insensitive.scan_line("É").is_empty());
+        assert_eq!(Matcher::build(&lit("A")).unwrap().scan_line("a").len(), 1);
+
+        let mut unicode_regex = rx("é");
+        unicode_regex.case_sensitive = false;
+        assert_eq!(
+            Matcher::build(&unicode_regex).unwrap().scan_line("É").len(),
+            1
+        );
+
+        let mut whole_word = lit("é");
+        whole_word.whole_word = true;
+        assert_eq!(Matcher::build(&whole_word).unwrap().scan_line("é").len(), 1);
+
+        let mut ascii_boundary = lit("x");
+        ascii_boundary.whole_word = true;
+        assert_eq!(
+            Matcher::build(&ascii_boundary)
+                .unwrap()
+                .scan_line("éx")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn literal_mode_help_documents_ascii_case_and_word_boundaries() {
+        let help = include_str!("../../../docs/help/search-replace.md");
+        assert!(help.contains("Literal mode folds ASCII letters only"));
+        assert!(help.contains("Literal whole-word boundaries always use ASCII `\\w` characters"));
+        assert!(help.contains("regardless of the case option"));
+    }
+
     // ── regex matcher ───────────────────────────────────────────────────────
     #[test]
     fn regex_captures_recorded() {
@@ -1156,6 +1236,24 @@ mod tests {
     }
 
     #[test]
+    fn apply_invalid_spans_are_not_reported_as_drift() {
+        let original = "abcdef";
+        let hash = fnv1a_64(original.as_bytes());
+        let out = apply_edits(
+            original,
+            &[
+                edit(1, 0, 4, hash, "A"),
+                edit(1, 2, 5, hash, "B"),  // overlaps the accepted span
+                edit(1, 9, 10, hash, "C"), // outside the unchanged line
+            ],
+        );
+        assert_eq!(out.content, "abBf");
+        assert_eq!(out.applied, 1);
+        assert_eq!(out.skipped_drift, 0);
+        assert_eq!(out.skipped_invalid, 2);
+    }
+
+    #[test]
     fn edit_from_match_regex() {
         let m = Match {
             path: "a".into(),
@@ -1185,6 +1283,7 @@ mod tests {
             &[SpanEdit {
                 byte_start: start,
                 byte_end: end,
+                snapshot_len: original.len(),
                 content_hash: h,
                 replacement: "bar(a, b)".into(),
             }],
@@ -1201,6 +1300,7 @@ mod tests {
             &[SpanEdit {
                 byte_start: 0,
                 byte_end: 3,
+                snapshot_len: original.len(),
                 content_hash: fnv1a_64(b"XYZ"), // wrong snapshot
                 replacement: "Q".into(),
             }],
@@ -1208,6 +1308,44 @@ mod tests {
         assert_eq!(out.content, "abcdef");
         assert_eq!(out.applied, 0);
         assert_eq!(out.skipped_drift, 1);
+        assert_eq!(out.skipped_invalid, 0);
+    }
+
+    #[test]
+    fn invalid_span_edit_is_not_reported_as_drift() {
+        let out = apply_span_edits(
+            "abcdef",
+            &[SpanEdit {
+                byte_start: 2,
+                byte_end: 8,
+                snapshot_len: "abcdef".len(),
+                content_hash: fnv1a_64(b"cdefgh"),
+                replacement: "X".into(),
+            }],
+        );
+        assert_eq!(out.content, "abcdef");
+        assert_eq!(out.skipped_drift, 0);
+        assert_eq!(out.skipped_invalid, 1);
+    }
+
+    #[test]
+    fn structural_span_truncation_is_reported_as_drift() {
+        let snapshot = "abcdef";
+        let matched = StructuralMatch {
+            path: "a.rs".into(),
+            line: 1,
+            byte_start: 2,
+            byte_end: 6,
+            text: "cdef".into(),
+            replacement: Some("X".into()),
+        };
+        let edit = SpanEdit::from_structural(snapshot, &matched).unwrap();
+        let out = apply_span_edits("abc", &[edit]);
+
+        assert_eq!(out.content, "abc");
+        assert_eq!(out.applied, 0);
+        assert_eq!(out.skipped_drift, 1);
+        assert_eq!(out.skipped_invalid, 0);
     }
 
     #[test]
@@ -1243,22 +1381,26 @@ mod tests {
             path: "a.rs".into(),
             applied: 2,
             skipped_drift: 1,
+            skipped_invalid: 2,
             error: None,
         });
         r.push(FileApplyResult {
             path: "b.rs".into(),
             applied: 0,
             skipped_drift: 0,
+            skipped_invalid: 0,
             error: Some("read-only".into()),
         });
         assert_eq!(r.total_applied(), 2);
         assert_eq!(r.total_skipped(), 1);
+        assert_eq!(r.total_invalid(), 2);
         assert_eq!(r.files_changed(), 1);
         assert_eq!(r.files_failed(), 1);
         assert_eq!(r.files_drifted(), 1);
         let s = r.summary_line();
         assert!(s.contains("2 replacement"));
         assert!(s.contains("drifted"));
+        assert!(s.contains("2 skipped (invalid)"));
         assert!(s.contains("failed"));
     }
 
@@ -1277,6 +1419,20 @@ mod tests {
         assert!(glob_match("a?c", "abc"));
         assert!(!glob_match("a?c", "a/c"));
         assert!(!glob_match("*.rs", "src/main.py"));
+    }
+
+    #[test]
+    fn glob_with_repeated_double_stars_handles_adversarial_suffixes() {
+        let pattern = "**a**a**a**a**a**a**b";
+        let path = "a".repeat(24);
+        let (matched, evaluations) = glob_match_with_evaluations(pattern, &path);
+        assert!(!matched);
+        assert!(
+            evaluations <= 2 * (pattern.len() + 1) * (path.len() + 1),
+            "evaluated {evaluations} suffix states for {} pattern bytes and {} path bytes",
+            pattern.len(),
+            path.len()
+        );
     }
 
     #[test]

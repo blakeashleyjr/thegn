@@ -47,6 +47,7 @@ pub fn apply(root: &Path, files: Vec<(String, FileEdits)>) -> ApplyReport {
                     path: rel,
                     applied: 0,
                     skipped_drift: 0,
+                    skipped_invalid: 0,
                     error: Some(msg.clone()),
                 });
             }
@@ -64,6 +65,7 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
         path: rel.to_string(),
         applied: 0,
         skipped_drift: 0,
+        skipped_invalid: 0,
         error: None,
     };
 
@@ -104,6 +106,7 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
     };
     result.applied = out.applied;
     result.skipped_drift = out.skipped_drift;
+    result.skipped_invalid = out.skipped_invalid;
 
     // 5. Write atomically only if something actually changed.
     if out.applied > 0
@@ -305,6 +308,7 @@ mod tests {
         let span = SpanEdit {
             byte_start: 0,
             byte_end: 6,
+            snapshot_len: "log(x)\n".len(),
             content_hash: h,
             replacement: "debug(x)".into(),
         };
