@@ -2723,6 +2723,7 @@ fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() 
         &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
         thegn_core::sandbox_backend::HostOs::MacOs,
+        &[],
     )
     .unwrap();
     assert!(out.spec.is_none());
@@ -2752,6 +2753,7 @@ fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() 
         &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
         thegn_core::sandbox_backend::HostOs::MacOs,
+        &[],
     )
     .unwrap();
     assert!(out.spec.is_none());
@@ -3251,8 +3253,10 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
     };
     eff.env
         .insert("CODEX_HOME".into(), "/home/u/.thegn/codex-pipeline".into());
-    // A non-home var must not produce a mount.
+    // An absolute non-provider path must not become a credential-home mount.
     eff.env.insert("RUST_LOG".into(), "debug".into());
+    eff.env
+        .insert("XDG_CACHE_HOME".into(), "/tmp/agent-cache".into());
 
     let mounts = provider_home_mounts(Some(&eff));
     assert_eq!(
@@ -3281,6 +3285,73 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
     // A relative value is not a carvable path.
     eff.env.insert("CODEX_HOME".into(), ".codex".into());
     assert!(provider_home_mounts(Some(&eff)).is_empty());
+}
+
+#[test]
+fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
+    let mut eff = thegn_core::agent_task::EffectiveAgent {
+        name: "x".into(),
+        command: "codex".into(),
+        harness: "codex".into(),
+        model: None,
+        env: Default::default(),
+        permissions: vec![],
+        route_via_proxy: false,
+    };
+    eff.env
+        .insert("CODEX_HOME".into(), "~/.codex-work".into());
+
+    let expanded = thegn_core::util::expand_tilde("~/.codex-work");
+    assert_eq!(
+        provider_home_mounts(Some(&eff)),
+        vec![(expanded.clone(), expanded)]
+    );
+}
+
+#[test]
+fn provider_home_creation_plan_and_agent_export_share_the_expanded_path() {
+    let value = thegn_core::util::expand_tilde("~/.codex-work");
+    let env = vec![
+        ("CODEX_HOME".into(), value.clone()),
+        ("XDG_CACHE_HOME".into(), "/tmp/agent-cache".into()),
+    ];
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Podman,
+        name: "thegn-test".into(),
+        worktree: PathBuf::from("/worktree"),
+        ..Default::default()
+    };
+
+    apply_agent_provider_home_env(&mut spec, &env);
+
+    assert_eq!(
+        spec.mounts,
+        vec![thegn_core::sandbox::Mount {
+            host: value.clone(),
+            dest: value.clone(),
+            ro: false,
+            cache: false,
+        }],
+        "the provider home is in the OCI creation mount plan"
+    );
+    assert_eq!(
+        spec.env_overrides.get("CODEX_HOME").map(String::as_str),
+        Some(value.as_str()),
+        "the executed agent receives the same expanded provider home"
+    );
+    assert!(
+        !spec.env_overrides.contains_key("XDG_CACHE_HOME"),
+        "unrelated agent env is not exported as a provider-home override"
+    );
+    let argv = thegn_core::sandbox::enter_argv(&spec, "codex").unwrap();
+    let command = argv.join(" ");
+    let export = format!("export CODEX_HOME='{value}'");
+    let export_at = command.find(&export).expect("provider home export in OCI command");
+    let agent_at = command.find("exec codex").expect("agent exec in OCI command");
+    assert!(
+        export_at < agent_at,
+        "the container shell exports the provider home before executing the agent"
+    );
 }
 
 #[test]

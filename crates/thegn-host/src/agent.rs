@@ -574,6 +574,31 @@ pub fn prepare_sandbox_env_with_selection(
     selection: &thegn_core::sandbox_pin::EnvSelection,
     db: Option<&Db>,
 ) -> anyhow::Result<SandboxOutcome> {
+    prepare_sandbox_env_with_selection_and_provider_env(
+        cfg,
+        repo_root,
+        worktree,
+        loc,
+        backend_choice,
+        choice_is_explicit,
+        selection,
+        db,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sandbox_env_with_selection_and_provider_env(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &str,
+    loc: &GitLoc,
+    backend_choice: Option<&str>,
+    choice_is_explicit: bool,
+    selection: &thegn_core::sandbox_pin::EnvSelection,
+    db: Option<&Db>,
+    provider_env: &[(String, String)],
+) -> anyhow::Result<SandboxOutcome> {
     prepare_sandbox_env_with_selection_on_host_os(
         cfg,
         repo_root,
@@ -584,6 +609,7 @@ pub fn prepare_sandbox_env_with_selection(
         selection,
         db,
         thegn_core::sandbox_backend::host_os(),
+        provider_env,
     )
 }
 
@@ -598,6 +624,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     selection: &thegn_core::sandbox_pin::EnvSelection,
     db: Option<&Db>,
     host_os: thegn_core::sandbox_backend::HostOs,
+    provider_env: &[(String, String)],
 ) -> anyhow::Result<SandboxOutcome> {
     use crate::handlers::repo_trust::resolve_env_trusted;
     let generation =
@@ -999,6 +1026,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             }
         }
         if let Some(mut spec) = resolved {
+            apply_agent_provider_home_env(&mut spec, provider_env);
             if spec.backend == sandbox::Backend::None {
                 // Local `none` = run on the host (plain-shell fallback below). A
                 // remote SSH placement degrading to `none` fails loud (no
@@ -1282,6 +1310,9 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             // sync transmits the worktree, so it must stay behind the same gate
             // as projection acquisition, VPN attachment and container entry.
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
+                for (host, _) in provider_home_mounts_from_env(provider_env) {
+                    let _ = std::fs::create_dir_all(&host); // best-effort: mount reports the real failure
+                }
                 upload_provider_sync_once(
                     cfg,
                     env_data,
@@ -7244,7 +7275,7 @@ pub fn compose_spec(
             extras.widen_permissions,
         )
     {
-        env.extend(eff.expanded_env());
+        env.extend(expand_agent_provider_home_env(eff.expanded_env()));
     }
     let mut warnings = sb.warnings.clone();
     let mut degraded = sb.degraded_from_provider;
@@ -7605,7 +7636,12 @@ pub fn launch_spec_full(
     // restarts even against a non-"auto" config. Empty/NULL → auto (re-resolve).
     let saved_is_override =
         thegn_core::launch_backend::saved_pick_is_override(saved_backend.as_deref());
-    let mut outcome = prepare_sandbox_env_with_selection(
+    let agent_env = eff_agent
+        .as_ref()
+        .map(|eff| expand_agent_provider_home_env(eff.expanded_env()))
+        .unwrap_or_default();
+    let provider_mounts = provider_home_mounts_from_env(&agent_env);
+    let mut outcome = prepare_sandbox_env_with_selection_and_provider_env(
         cfg,
         &repo_root,
         worktree,
@@ -7617,6 +7653,7 @@ pub fn launch_spec_full(
             profile: None,
         },
         db.as_ref(),
+        &agent_env,
     )?;
     if let Some(target) = outcome.route_ssh_target.as_ref() {
         crate::remote_enqueue_auth::reconcile_ssh_credential(cfg, target, &repo_root, worktree)?;
@@ -7952,11 +7989,6 @@ pub fn launch_spec_full(
     // and died unable to write a file — a silent worker death, not a config error.
     // Reserve the entry's keys so the same env wins on both paths.
     let agent_env_keys = eff_agent.as_ref().map(|eff| &eff.env);
-    let agent_env = eff_agent
-        .as_ref()
-        .map(|eff| eff.expanded_env())
-        .unwrap_or_default();
-
     // The sandbox path reverses the same precedence by a different mechanism:
     // `env_overrides` are emitted as `export KEY='…'` lines inside the wrap
     // script (`sandbox::wrap_script`), which runs AFTER the pane's process env
@@ -7966,6 +7998,7 @@ pub fn launch_spec_full(
     // here rather than teaching each of them the rule.
     if let Some(sandbox_spec) = outcome.spec.as_mut() {
         reserve_sandbox_overrides(&mut sandbox_spec.env_overrides, agent_env_keys);
+        apply_agent_provider_home_exports(sandbox_spec, &agent_env);
         // Reserving the key is only half of it. The bundle does not merely SET a
         // credential home, it also carves that path read-write into the sandbox
         // (`bundle::fold_cred_dir`) — because under a read-only `$HOME` the
@@ -7974,12 +8007,11 @@ pub fn launch_spec_full(
         // unmounted, and codex dies before its first turn with
         // `failed to initialize in-process app-server client: Read-only file
         // system`. Carve whichever home the entry actually names.
-        for (host, dir) in provider_home_mounts(eff_agent.as_ref()) {
-            if !sandbox_spec.mounts.iter().any(|m| m.dest == dir) {
-                let _ = std::fs::create_dir_all(&dir); // best-effort: dir prep: the mount reports the real failure
+        for (host, dir) in &provider_mounts {
+            if !sandbox_spec.mounts.iter().any(|m| m.dest == *dir) {
                 sandbox_spec.mounts.push(sandbox::Mount {
-                    dest: dir,
-                    host,
+                    dest: dir.clone(),
+                    host: host.clone(),
                     ro: false,
                     cache: false,
                 });
@@ -8008,9 +8040,9 @@ pub fn launch_spec_full(
     if let Some(stage) = extras.stage
         && let Some(sandbox_spec) = outcome.spec.as_ref()
     {
-        let homes: Vec<PathBuf> = provider_home_mounts(eff_agent.as_ref())
-            .into_iter()
-            .map(|(_, dest)| PathBuf::from(dest))
+        let homes: Vec<PathBuf> = provider_mounts
+            .iter()
+            .map(|(_, dest)| PathBuf::from(dest.as_str()))
             .collect();
         let common = crate::stage_worker_hold::stage_git_common_dir(&sandbox_spec.worktree);
         let callback_ok =
@@ -8102,23 +8134,72 @@ fn extend_reserving(
 /// `bundle::fold_cred_dir` — this replaces the carve the bundle would have made
 /// for the default home, which reserving the key suppresses.
 ///
-/// Values are taken post-expansion, so an `env:`/`file:` ref that did not
-/// resolve yields no mount (there is no path to carve).
+/// Values are taken after secret-ref and tilde expansion, so an unresolved
+/// `env:`/`file:` ref yields no mount (there is no path to carve).
+#[cfg(test)]
 fn provider_home_mounts(
     eff: Option<&thegn_core::agent_task::EffectiveAgent>,
 ) -> Vec<(String, String)> {
     let Some(eff) = eff else { return vec![] };
+    provider_home_mounts_from_env(&expand_agent_provider_home_env(eff.expanded_env()))
+}
+
+fn provider_home_mounts_from_env(env: &[(String, String)]) -> Vec<(String, String)> {
     let homes: Vec<&str> = thegn_core::account::providers()
         .iter()
-        .map(|p| p.home_env)
-        .filter(|e| !e.is_empty())
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
         .collect();
-    eff.expanded_env()
-        .into_iter()
-        .filter(|(k, v)| homes.contains(&k.as_str()) && std::path::Path::new(v).is_absolute())
-        .map(|(_, v)| {
-            let p = thegn_core::util::expand_tilde(&v);
-            (p.clone(), p)
+    env.iter()
+        .filter(|(key, value)| {
+            homes.contains(&key.as_str()) && std::path::Path::new(value).is_absolute()
+        })
+        .map(|(_, value)| (value.clone(), value.clone()))
+        .collect()
+}
+
+fn apply_agent_provider_home_env(spec: &mut sandbox::SandboxSpec, env: &[(String, String)]) {
+    apply_agent_provider_home_exports(spec, env);
+    for (host, dest) in provider_home_mounts_from_env(env) {
+        if !spec.mounts.iter().any(|mount| mount.dest == dest) {
+            spec.mounts.push(sandbox::Mount {
+                host,
+                dest,
+                ro: false,
+                cache: false,
+            });
+        }
+    }
+}
+
+fn apply_agent_provider_home_exports(spec: &mut sandbox::SandboxSpec, env: &[(String, String)]) {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    for (key, value) in env {
+        if homes.contains(&key.as_str()) {
+            spec.env_overrides.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Expand leading tildes only for provider-home variables; other agent env
+/// values pass through unchanged and cannot request credential-home mounts.
+fn expand_agent_provider_home_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    env.into_iter()
+        .map(|(key, value)| {
+            if homes.contains(&key.as_str()) {
+                (key, thegn_core::util::expand_tilde(&value))
+            } else {
+                (key, value)
+            }
         })
         .collect()
 }
