@@ -1242,7 +1242,7 @@ impl Panes {
         let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
         let (argv, env, _admission) = admit_scrubbed_open(argv, env, root)?;
         if self.daemon_cfg.is_some() {
-            match self.spawn_daemon_backed(argv, cwd, &env, center, None, None) {
+            match self.spawn_daemon_backed(argv, cwd, root, &env, center, None, None) {
                 Ok(id) => return Ok(id),
                 Err(e) => {
                     let line = spawn_failure_line(&e);
@@ -1318,6 +1318,7 @@ impl Panes {
         &mut self,
         argv: &[String],
         cwd: Option<&std::path::Path>,
+        admission_root: Option<&std::path::Path>,
         env: &[(String, String)],
         center: Rect,
         attach: Option<String>,
@@ -1386,6 +1387,7 @@ impl Panes {
             cfg: dcfg,
             control_addr: self.control_addr.clone(),
             worktree: cwd_s.clone(),
+            admission_root: admission_root.map(std::path::Path::to_path_buf),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
             // process already attached the same session.
@@ -1753,7 +1755,7 @@ impl Panes {
                     // as every other local pane open. A refusal means no pane
                     // may open in this worktree at all: roll back, no
                     // daemon-fallback notice (the daemon did not fail).
-                    let admission_root = if worktree.is_empty() || worktree_missing {
+                    let admission_root = if worktree.is_empty() {
                         attach_cwd
                     } else {
                         Some(std::path::Path::new(worktree))
@@ -1776,6 +1778,7 @@ impl Panes {
                         panes.spawn_daemon_backed(
                             argv,
                             attach_cwd,
+                            admission_root,
                             &env,
                             center,
                             Some(session),
@@ -1905,7 +1908,6 @@ impl Panes {
                     let notice = format!(
                         "provider pane was not started because its active account could not be read: {reason}; opened a plain shell instead"
                     );
-                    crate::launch_notice::post(worktree, &notice);
                     let (shell, args) = cached_pane_shell_argv_or_default(cfg);
                     let mut argv = vec![shell];
                     argv.extend(args);
@@ -1917,6 +1919,7 @@ impl Panes {
                         panes.spawn_argv(&argv, cwd.as_deref(), center)
                     }) {
                         Ok(fresh) => {
+                            crate::launch_notice::post(worktree, &notice);
                             map.insert(*old, fresh);
                             continue;
                         }
@@ -2859,13 +2862,18 @@ mod tests {
         tab.focused_pane = first;
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
         let mut panes = Panes::new(tx);
+        let refusal_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusal_ran_in_hook = std::sync::Arc::clone(&refusal_ran);
         panes.set_test_account_refusal(move |leaf| {
-            (leaf == second).then(|| {
-                (
+            if leaf == second {
+                refusal_ran_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some((
                     "account store unreadable".to_string(),
                     vec!["/nonexistent/thegn-missing-shell".to_string()],
-                )
-            })
+                ))
+            } else {
+                None
+            }
         });
         let cfg = thegn_core::config::Config::default();
         let specs = [
@@ -2874,9 +2882,15 @@ mod tests {
         ];
         let chrome = layout::compute(160, 40, true, true);
 
-        panes
+        let err = panes
             .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
             .expect_err("a plain-shell spawn failure mid-batch must surface as Err");
+
+        assert!(
+            refusal_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "materialization must reach the second leaf's refusal hook"
+        );
+        assert_eq!(err.to_string(), "spawn child", "the forced shell exec failed");
 
         assert_eq!(tab.center.pane_ids(), vec![first, second]);
         assert_eq!(tab.focused_pane, first, "focus is not remapped");
@@ -2950,6 +2964,38 @@ mod tests {
             "the daemon attach must not be attempted"
         );
         assert!(panes.table.is_empty(), "no pane was opened");
+    }
+
+    #[test]
+    fn daemon_reattach_checks_admission_for_an_already_absent_worktree() {
+        // THE-3479 / THE-728: removal may unlink the directory before it
+        // releases the destroy lock. Admission must still key on the known
+        // worktree root when the fallback cwd has moved to HOME.
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_path_buf();
+        let _destroy = crate::worktree_admission::DestroyLock::try_acquire(&[&path]).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        let (mut session, mut panes, leaf) = daemon_reattach_fixture();
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(leaf, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+
+        let err = panes
+            .materialize_with_specs(
+                &cfg,
+                &mut session.worktrees[0].tabs[0],
+                path.to_str().unwrap(),
+                &specs,
+                chrome.center,
+                &[],
+                None,
+            )
+            .expect_err("a stale tab must not attach while removal still holds its lock");
+
+        assert_eq!(err.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert!(panes.test_daemon_spawn_log.is_empty());
+        assert!(panes.table.is_empty());
     }
 
     #[test]

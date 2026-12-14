@@ -1218,6 +1218,9 @@ pub(crate) struct LazyDaemonSource {
     pub control_addr: Option<ControlAddr>,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
+    /// Owning worktree root used to hold cleanup admission through fresh
+    /// session creation, including an attach or reconnect fallback.
+    pub admission_root: Option<std::path::PathBuf>,
     /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
@@ -1290,6 +1293,10 @@ impl LazyDaemonSource {
 impl ExecSource for LazyDaemonSource {
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>> {
         Box::pin(async move {
+            let _admission = crate::worktree_admission::admit_pane_open(
+                self.admission_root.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
             let phase =
                 crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open");
             let result = self.source().await?.open_and_attach(spec).await;
@@ -1328,6 +1335,48 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
+
+    #[tokio::test]
+    async fn scheduled_fresh_daemon_open_refuses_lock_on_an_absent_worktree() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path().to_path_buf();
+        let source = std::sync::Arc::new(LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: None,
+            worktree: None,
+            admission_root: Some(root),
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: Default::default(),
+        });
+        let spec = ExecSpec {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            cwd: None,
+        };
+        // Match the relay race: the attach has been scheduled, but its
+        // fallback `open` has not run yet. Removal acquires its lock and
+        // unlinks the directory before that async open is polled.
+        let open_source = std::sync::Arc::clone(&source);
+        let open = tokio::spawn(async move { open_source.open(&spec).await });
+        let _destroy = crate::worktree_admission::DestroyLock::try_acquire(&[&root]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let error = match open.await.unwrap() {
+            Ok(_) => panic!("destroy lock refuses the scheduled fresh open"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert!(
+            source.last_client.lock().unwrap().is_none(),
+            "admission is checked before daemon discovery or session creation"
+        );
+    }
 
     fn gap_tracker(window: Duration) -> GapTracker {
         GapTracker::new(window, Default::default())
@@ -2405,6 +2454,7 @@ mod tests {
                 cfg: DaemonConfig::default(),
                 control_addr: None,
                 worktree: None,
+                admission_root: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
@@ -2423,6 +2473,7 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
+            admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2476,6 +2527,7 @@ mod tests {
                 token: "fixture-scoped-token".into(),
             }),
             worktree: None,
+            admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),

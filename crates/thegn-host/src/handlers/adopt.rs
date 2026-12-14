@@ -293,6 +293,7 @@ pub(crate) fn graft(
     let id = match panes.spawn_daemon_backed(
         &argv,
         cwd.as_deref(),
+        (!g.path.is_empty()).then(|| std::path::Path::new(&g.path)),
         &[],
         center,
         Some(sid.to_string()),
