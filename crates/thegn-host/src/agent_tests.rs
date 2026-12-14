@@ -2274,7 +2274,9 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
             msg.contains("explicit sandbox backend")
                 || msg.contains("refusing fallback")
                 || msg.contains("could not be resolved")
-                || msg.contains("sandbox backend 'wsl' is unavailable"),
+                || msg.contains("sandbox backend 'wsl' is unavailable")
+                // THE-3352: failover=auto now halts the env before launch.
+                || msg.contains("will not silently fall back to the host"),
             "{msg}"
         );
     });

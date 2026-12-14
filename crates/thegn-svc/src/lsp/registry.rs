@@ -242,10 +242,7 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || !crate::plugin::platform::is_executable_file(&meta) {
-        return false;
-    }
-    true
+    meta.is_file() && crate::plugin::platform::is_executable_file(&meta)
 }
 
 #[cfg(test)]

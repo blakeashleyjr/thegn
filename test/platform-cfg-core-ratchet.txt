@@ -71,3 +71,7 @@ worktree.rs
 # devcontainer id regression builds a Unix symlink alias of one checkout to prove
 # both spellings hash identically. The id derivation itself is platform-free.
 devcontainer.rs
+# completion/sources.rs: one TEST-ONLY `#[cfg(unix)]` test (THE-3338) proving a
+# symlinked profiles directory is refused; std::os::unix::fs::symlink has no
+# portable equivalent. No production cfg.
+completion/sources.rs

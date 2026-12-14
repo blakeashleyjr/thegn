@@ -1135,9 +1135,10 @@ mod tests {
 
     #[test]
     fn error_classification_and_messages() {
+        // A missing CLI is the typed spawn error, not inferred from stderr.
         assert_eq!(
             classify_stderr("command not found: glab"),
-            CiError::NotInstalled
+            CiError::Other("command not found: glab".into())
         );
         assert_eq!(
             classify_stderr("HTTP 401 Unauthorized"),

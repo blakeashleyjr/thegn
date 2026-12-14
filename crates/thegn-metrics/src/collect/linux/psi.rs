@@ -302,7 +302,7 @@ mod tests {
                 &mut frame,
             )
             .unwrap();
-        fs::write(&memory, b"some avg10=0 avg60=0 avg300=0 total=50_200\n").unwrap();
+        fs::write(&memory, b"some avg10=0 avg60=0 avg300=0 total=50200\n").unwrap();
         collector
             .sample(
                 &TickCtx {
@@ -316,7 +316,7 @@ mod tests {
         assert!(frame.parts.psi.cpu.present);
         assert_eq!(frame.parts.psi.cpu.some_stall_centi, None);
 
-        fs::write(&cpu, b"some avg10=0 avg60=0 avg300=0 total=50_100\n").unwrap();
+        fs::write(&cpu, b"some avg10=0 avg60=0 avg300=0 total=50100\n").unwrap();
         collector
             .sample(
                 &TickCtx {

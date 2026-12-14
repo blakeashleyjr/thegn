@@ -1297,6 +1297,8 @@ mod tests {
         let mut wait = Box::pin(process.leader.wait_ready());
         assert!(matches!(wait.as_mut().poll(&mut context), Poll::Pending));
         drop(process.stdin.take());
+        // `timeout` registers with the reactor when built, before `block_on`.
+        let _enter = runtime.enter();
         let woke = runtime
             .block_on(tokio::time::timeout(Duration::from_secs(5), async {
                 loop {

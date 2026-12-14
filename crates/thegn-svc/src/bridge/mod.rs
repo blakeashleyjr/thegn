@@ -688,7 +688,7 @@ impl BridgeClient {
         let release_writer = writer.clone();
         let release_closed = closed.clone();
         let release_ids = next_id.clone();
-        if let Err(error) = thegn_core::thread_name::try_spawn_named("tg-br-unwatch", move || {
+        if let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-unwatch", move || {
             watch_release_loop(
                 release_dropped,
                 release_gate,
@@ -3756,9 +3756,20 @@ mod tests {
     #[test]
     fn queued_exec_batch_does_not_launch_after_its_deadline() {
         let limiter = Arc::new(AdmissionLimiter::with_queue_wait(Duration::from_secs(2)));
-        let mut permits = Vec::new();
-        while let Some(permit) = limiter.try_acquire() {
-            permits.push(permit);
+        // Fill every worker slot with a job that blocks until released: queued
+        // work is drained by a finishing worker, not by a bare permit drop.
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        for _ in 0..MAX_BRIDGE_WORK {
+            let release_rx = release_rx.clone();
+            limiter
+                .submit(Arc::new(AtomicBool::new(false)), move || {
+                    let _ = release_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                })
+                .unwrap();
         }
         let marker = std::env::temp_dir().join(format!("tg-batch-deadline-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -3783,7 +3794,7 @@ mod tests {
             })
             .unwrap();
         std::thread::sleep(Duration::from_millis(80));
-        drop(permits);
+        drop(release_tx);
         let response = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(response.err.as_deref().is_some_and(|e| e.contains("deadline")));
         assert!(!marker.exists(), "queued command launched after its deadline");

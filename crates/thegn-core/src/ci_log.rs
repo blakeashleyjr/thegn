@@ -1301,9 +1301,8 @@ mod tests {
             ("secret=\"abc\nnext line\n", "abc"),
             ("api_key='xyz\nnext line\n", "xyz"),
             ("PASSWORD: \"hunter2\r\nnext line\r\n", "hunter2"),
-            // Closing quote on a later line: only the first line is masked and
-            // line structure survives.
-            ("db_password=\"p4ss\ncontinued\" done\nnext line\n", "p4ss"),
+            // A closing quote on a later line is a closed multiline value:
+            // see closed_multiline_quoted_secrets_are_masked_through_the_closing_quote.
         ] {
             let out = redact(text);
             assert!(!out.contains(value), "{text:?} -> {out:?}");
