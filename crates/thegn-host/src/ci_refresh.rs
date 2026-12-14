@@ -36,6 +36,7 @@ struct IngestMemoKey {
     sha: String,
     started_at: Option<String>,
     finished_at: Option<String>,
+    attempt: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -405,7 +406,7 @@ pub(crate) fn daemon_ci_cache_usable(
 }
 
 /// Whether a cached row can suppress the local refresh for the current
-/// branch. An unverifiable branch keeps the historical age-only behavior.
+/// branch. Unknown and detached branch identities never count as a match.
 pub(crate) fn cache_row_current(
     fetched_at: Option<i64>,
     cached_branch: Option<&str>,
@@ -414,11 +415,8 @@ pub(crate) fn cache_row_current(
     ttl_secs: u64,
 ) -> bool {
     ci_cache_is_fresh(fetched_at, now, ttl_secs)
-        && match current_branch.filter(|branch| !branch.is_empty() && *branch != "HEAD") {
-            None => true,
-            Some(branch) => cached_branch
-                .is_some_and(|cached| thegn_core::ci::cache_branch_matches(cached, Some(branch))),
-        }
+        && cached_branch
+            .is_some_and(|cached| thegn_core::ci::cache_branch_matches(cached, current_branch))
 }
 
 pub(crate) fn context_row_current(cached_context: &str, current_context: Option<&str>) -> bool {
@@ -438,6 +436,36 @@ pub(crate) fn served_log_cache_hit(
         && thegn_svc::ci::validate_ci_id(&entry.job_id).is_ok()
         && thegn_core::ci_log::cacheable_log_entry(entry)
         && context_row_current(&entry.context, current_context)
+        && entry.attempt.is_some()
+}
+
+pub(crate) fn cached_log_matches_detail(
+    entry: &thegn_core::ci_log::CiLogEntry,
+    detail: &Result<thegn_svc::ci::CiRunDetail, String>,
+    run_id: &str,
+    job_id: &str,
+    current_context: Option<&str>,
+) -> bool {
+    let Ok(detail) = detail else {
+        return false;
+    };
+    if detail.run.id != run_id
+        || detail.run.attempt.is_none()
+        || detail.run.attempt != entry.attempt
+        || detail.run.sha.trim().is_empty()
+        || detail.run.sha != entry.head_sha
+        || !context_row_current(&entry.context, current_context)
+    {
+        return false;
+    }
+    detail.run.jobs.iter().any(|job| {
+        job.id == job_id
+            && thegn_core::ci_log::cached_log_is_evidence_for(
+                entry,
+                &detail.run.sha,
+                job.finished_at.as_deref(),
+            )
+    })
 }
 
 /// Resolve CI context for cache readers without running git on remote/provider
@@ -560,6 +588,10 @@ pub(crate) fn daemon_ci_cache_last_good(
         && thegn_core::ci::cache_context_matches(cached_context, current_context)
 }
 
+pub(crate) fn run_cache_covers(cache: &thegn_core::ci::CiRunCache, requested: usize) -> bool {
+    cache.requested_limit >= requested
+}
+
 /// Resolve provider outcomes: (a) complete lists are returned and cacheable;
 /// (b) partial lists use last-good when available; (c) otherwise partial lists
 /// are returned with their discarded count; (d) errors use last-good when
@@ -678,6 +710,7 @@ pub(crate) fn ci_detail_warnings(detail: &thegn_svc::ci::CiRunDetail) -> Vec<Str
 pub(crate) struct LogFillIdentity {
     pub job_name: String,
     pub head_sha: String,
+    pub attempt: Option<u64>,
     pub warnings: Vec<String>,
 }
 
@@ -690,6 +723,7 @@ pub(crate) fn log_fill_identity(
         Err(error) => LogFillIdentity {
             job_name: String::new(),
             head_sha: String::new(),
+            attempt: None,
             warnings: vec![format!(
                 "CI run {run_id} detail is unavailable ({}); the log is shown without a job name or head and is not cached",
                 thegn_svc::lsp::sanitize_for_terminal(error)
@@ -697,10 +731,13 @@ pub(crate) fn log_fill_identity(
         },
         Ok(detail) => {
             let mut warnings = ci_detail_warnings(detail);
-            if let Some(job) = detail.run.jobs.iter().find(|job| job.id == job_id) {
+            if detail.run.id == run_id
+                && let Some(job) = detail.run.jobs.iter().find(|job| job.id == job_id)
+            {
                 LogFillIdentity {
                     job_name: job.name.clone(),
                     head_sha: detail.run.sha.clone(),
+                    attempt: detail.run.attempt,
                     warnings,
                 }
             } else {
@@ -718,6 +755,7 @@ pub(crate) fn log_fill_identity(
                 LogFillIdentity {
                     job_name: String::new(),
                     head_sha: String::new(),
+                    attempt: None,
                     warnings,
                 }
             }
@@ -832,7 +870,8 @@ fn cached_ci_row_is_current(
                 cfg.ttl_secs,
             )
             && thegn_core::ci::decode_run_cache(json).is_some_and(|decoded| {
-                context_row_current(&decoded.context, current_context.as_deref())
+                decoded.requested_limit >= cfg.max_runs
+                    && context_row_current(&decoded.context, current_context.as_deref())
             })
     })
 }
@@ -1210,6 +1249,7 @@ fn refresh_ci_cache_for(
                     runs: runs.clone(),
                     discarded_rows: result.discarded_rows,
                     context: provider_context.clone().unwrap_or_default(),
+                    requested_limit: cfg.max_runs.min(thegn_core::config_ci::MAX_CI_RUNS),
                 }) && crate::hydrate_schedule::generation_is_current(generation.as_ref())
                     && let Err(error) = put_ci_cache_write_through(
                         &db,
@@ -1329,6 +1369,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
             sha: run.sha.clone(),
             started_at: run.started_at.clone(),
             finished_at: run.finished_at.clone(),
+            attempt: run.attempt,
         };
         let memo = match ingest_memo().lock() {
             Ok(memo) => Some(memo),
@@ -1346,6 +1387,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                     && k.sha == run.sha
                     && k.started_at == run.started_at
                     && k.finished_at == run.finished_at
+                    && k.attempt == run.attempt
             })
         }) {
             (1_u8, 0_i64)
@@ -1366,6 +1408,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
             sha: run.sha.clone(),
             started_at: run.started_at.clone(),
             finished_at: run.finished_at.clone(),
+            attempt: run.attempt,
         };
         if ingest_memo()
             .lock()
@@ -1437,6 +1480,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                 sha: run.sha.clone(),
                 started_at: run.started_at.clone(),
                 finished_at: run.finished_at.clone(),
+                attempt: detail.run.attempt,
             };
             if ingest_memo()
                 .lock()
@@ -1514,7 +1558,10 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                 run_complete = false;
                 continue;
             }
-            if thegn_core::ci_log::cacheable_log_entry(&entry) {
+            if thegn_core::ci_log::cacheable_log_entry(&entry)
+                && entry.attempt.is_some()
+                && !entry.context.is_empty()
+            {
                 match db.put_ci_log(&entry) {
                     Ok(())
                         if crate::hydrate_schedule::generation_is_current(generation.as_ref()) =>
@@ -1540,9 +1587,13 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
         }
         if run_complete
             && !cancel.load(Ordering::Relaxed)
+            && detail.run.attempt.is_some()
             && let Ok(mut memo) = ingest_memo().lock()
         {
-            memo.mark_complete(run_key);
+            memo.mark_complete(IngestMemoKey {
+                attempt: detail.run.attempt,
+                ..run_key
+            });
         }
     }
     if cancel.load(Ordering::Relaxed)
@@ -2442,6 +2493,16 @@ mod tests {
     }
 
     #[test]
+    fn narrow_run_list_cache_cannot_satisfy_a_wider_request() {
+        let cache = thegn_core::ci::CiRunCache {
+            requested_limit: 1,
+            ..Default::default()
+        };
+        assert!(run_cache_covers(&cache, 1));
+        assert!(!run_cache_covers(&cache, 2));
+    }
+
+    #[test]
     fn branch_switch_makes_a_fresh_row_stale() {
         assert!(!cache_row_current(Some(100), Some("b"), Some("a"), 120, 30));
         assert!(cache_row_current(Some(100), Some("a"), Some("a"), 120, 30));
@@ -2449,16 +2510,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_detached_branch_keeps_age_only_freshness() {
+    fn unknown_or_detached_branch_never_suppresses_refresh() {
         for current_branch in [None, Some("HEAD"), Some("")] {
-            assert_eq!(
-                cache_row_current(Some(100), Some("b"), current_branch, 120, 30),
-                ci_cache_is_fresh(Some(100), 120, 30)
-            );
-            assert_eq!(
-                cache_row_current(Some(100), Some("b"), current_branch, 131, 30),
-                ci_cache_is_fresh(Some(100), 131, 30)
-            );
+            assert!(!cache_row_current(
+                Some(100),
+                Some("b"),
+                current_branch,
+                120,
+                30
+            ));
+            assert!(!cache_row_current(
+                Some(100),
+                Some("b"),
+                current_branch,
+                131,
+                30
+            ));
         }
     }
 
@@ -2854,6 +2921,7 @@ mod tests {
             head_sha: "abc".into(),
             text: "log".into(),
             context: context.into(),
+            attempt: Some(1),
             ..Default::default()
         }
     }
@@ -2901,6 +2969,62 @@ mod tests {
             ..entry
         };
         assert!(!served_log_cache_hit(&no_head, "11", "22", None));
+    }
+
+    #[test]
+    fn cached_log_requires_the_exact_live_run_attempt() {
+        let mut entry = served_log("github:github.com/o/a");
+        entry.attempt = Some(2);
+        let detail = thegn_svc::ci::CiRunDetail {
+            run: thegn_core::ci::CiRun {
+                id: "11".into(),
+                sha: "abc".into(),
+                attempt: Some(2),
+                jobs: vec![thegn_core::ci::CiJob {
+                    id: "22".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+
+        assert!(cached_log_matches_detail(
+            &entry,
+            &Ok(detail.clone()),
+            "11",
+            "22",
+            Some("github:github.com/o/a")
+        ));
+        let rerun = thegn_svc::ci::CiRunDetail {
+            run: thegn_core::ci::CiRun {
+                attempt: Some(3),
+                ..detail.run.clone()
+            },
+            ..detail.clone()
+        };
+        assert!(!cached_log_matches_detail(
+            &entry,
+            &Ok(rerun),
+            "11",
+            "22",
+            Some("github:github.com/o/a")
+        ));
+        let unknown = thegn_svc::ci::CiRunDetail {
+            run: thegn_core::ci::CiRun {
+                attempt: None,
+                ..detail.run
+            },
+            ..detail
+        };
+        assert!(!cached_log_matches_detail(
+            &entry,
+            &Ok(unknown),
+            "11",
+            "22",
+            Some("github:github.com/o/a")
+        ));
     }
 
     #[test]
@@ -3360,6 +3484,7 @@ mod tests {
                 runs: ids.iter().map(|id| ci_run(id, "sha")).collect(),
                 discarded_rows,
                 context: "github:github.com/o/r".into(),
+                requested_limit: 10,
             },
             fetched_at: 100,
         }

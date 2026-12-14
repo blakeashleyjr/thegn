@@ -142,6 +142,10 @@ pub struct CiRunCache {
     /// An empty context never matches.
     #[serde(default)]
     pub context: String,
+    /// Maximum number of rows requested from the provider. Smaller-list
+    /// entries cannot satisfy a wider history request.
+    #[serde(default)]
+    pub requested_limit: usize,
 }
 
 /// Decode a current cache envelope or a legacy bare run array.
@@ -152,6 +156,7 @@ pub fn decode_run_cache(json: &str) -> Option<CiRunCache> {
             runs: serde_json::from_value(value).ok()?,
             discarded_rows: 0,
             context: String::new(),
+            requested_limit: 0,
         });
     }
     serde_json::from_value(value).ok()

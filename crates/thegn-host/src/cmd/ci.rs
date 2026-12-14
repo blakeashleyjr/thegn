@@ -280,6 +280,7 @@ fn runs(
                         runs: runs.clone(),
                         discarded_rows: result.discarded_rows,
                         context: context.clone().unwrap_or_default(),
+                        requested_limit: limit,
                     })
                     .unwrap_or_default();
                     if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
@@ -292,7 +293,16 @@ fn runs(
                         tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
                     }
                 }
-                return super::emit_json(&runs);
+                return super::emit_json(&serde_json::json!({
+                    "runs": runs,
+                    "source": "provider",
+                    "scope": { "branch": branch_q },
+                    "fetched_at": thegn_core::util::now(),
+                    "stale_reason": null,
+                    "complete": true,
+                    "requested_limit": limit,
+                    "discarded_rows": 0
+                }));
             }
             if runs.is_empty() {
                 outln!("no CI runs found");
@@ -307,6 +317,7 @@ fn runs(
                     runs: runs.clone(),
                     discarded_rows: result.discarded_rows,
                     context: context.clone().unwrap_or_default(),
+                    requested_limit: limit,
                 })
                 .unwrap_or_default();
                 if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
@@ -439,11 +450,29 @@ fn log(
                 .and_then(|db| db.get_ci_log(&key, run_id, job_id).ok().flatten())
         })
         .flatten();
-    let current_context = cached
-        .as_ref()
-        .and_then(|_| thegn_svc::ci::cache_context(&GitLoc::for_worktree(&wt), &cfg.ci));
+    let (current_context, current_detail) = if cached.is_some() {
+        let loc = GitLoc::for_worktree(&wt);
+        match thegn_svc::ci::provider_and_context_for(&loc, &cfg.ci) {
+            Some((provider, context)) => (
+                context,
+                Some(provider.run_detail(&loc, run_id).map_err(|error| error.to_string())),
+            ),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let cached = cached.filter(|entry| {
         crate::ci_refresh::served_log_cache_hit(entry, run_id, job_id, current_context.as_deref())
+            && current_detail.as_ref().is_some_and(|detail| {
+                crate::ci_refresh::cached_log_matches_detail(
+                    entry,
+                    detail,
+                    run_id,
+                    job_id,
+                    current_context.as_deref(),
+                )
+            })
     });
     let entry = if let Some(mut entry) = cached {
         // Cache rows have already been redacted and bounded. Re-apply the
@@ -522,9 +551,12 @@ fn log(
             );
             entry.truncated |= raw.truncated;
             entry.head_sha = identity.head_sha;
+            entry.attempt = identity.attempt;
             entry.context = context.unwrap_or_default();
             if cfg.ci.log_cache_runs > 0
                 && thegn_core::ci_log::cacheable_log_entry(&entry)
+                && entry.attempt.is_some()
+                && !entry.context.is_empty()
                 && let Ok(db) = Db::open()
             {
                 let _ = db.put_ci_log(&entry);

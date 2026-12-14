@@ -489,14 +489,15 @@ fn collect_attention_inner(
                 .branches
                 .get(path)
                 .and_then(|branch| branch.branch())
+                .filter(|branch| !branch.is_empty() && *branch != "HEAD")
                 .and_then(|branch| {
                     crate::ci_refresh::get_ci_cache_entry_for_branch(
                         db,
                         std::path::Path::new(path),
                         branch,
                     )
+                    .or_else(|| db.get_ci_cache_entry(path).ok().flatten())
                 })
-                .or_else(|| db.get_ci_cache_entry(path).ok().flatten())
                 .and_then(|(json, cached_branch, _)| {
                     if ci
                         .branches
@@ -771,7 +772,10 @@ mod tests {
         let ci = CiReader {
             cfg: &cfg,
             locations: &locations,
-            branches: &std::collections::HashMap::new(),
+            branches: &std::collections::HashMap::from([(
+                path.to_string(),
+                "topic".to_string(),
+            )]),
         };
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
@@ -806,7 +810,10 @@ mod tests {
         let ci = CiReader {
             cfg: &cfg,
             locations: &locations,
-            branches: &std::collections::HashMap::new(),
+            branches: &std::collections::HashMap::from([(
+                path.to_string(),
+                "topic".to_string(),
+            )]),
         };
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
@@ -833,7 +840,10 @@ mod tests {
         let ci = CiReader {
             cfg: &cfg,
             locations: &locations,
-            branches: &std::collections::HashMap::new(),
+            branches: &std::collections::HashMap::from([(
+                path.to_string(),
+                "topic".to_string(),
+            )]),
         };
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
@@ -848,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_current_branch_keeps_cached_ci_attention() {
+    fn unknown_current_branch_does_not_keep_cached_ci_attention() {
         order_memo().lock().unwrap().clear();
         let repo = tempfile::tempdir().unwrap();
         add_github_origin(repo.path());
@@ -880,7 +890,7 @@ mod tests {
 
         collect_attention_with_ci(&session, &db, &mut status, &ci);
 
-        assert_eq!(
+        assert_ne!(
             status.attention[path].reason,
             thegn_core::attention::AttentionReason::CiFailed
         );

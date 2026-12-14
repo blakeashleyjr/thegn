@@ -40,7 +40,8 @@ pub(crate) fn authorize(
     }
     let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
         .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
-    if full.repo_ci(&root).autofix.mode == CiAutofixMode::Off {
+    let ci = full.repo_ci(&root);
+    if ci.autofix.mode == CiAutofixMode::Off || ci.log_cache_runs == 0 {
         return;
     }
     let location = db.location_for(&entry.worktree).ok().flatten();
@@ -277,7 +278,7 @@ fn consider_candidate_with_forge(
     let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
         .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
     let ci = full.repo_ci(&root);
-    if ci.autofix.mode == CiAutofixMode::Off {
+    if ci.autofix.mode == CiAutofixMode::Off || ci.log_cache_runs == 0 {
         return;
     }
 
@@ -298,6 +299,13 @@ fn consider_candidate_with_forge(
     if entry.text.trim().is_empty() {
         notify(format!(
             "CI job {} failed, but no redacted log evidence is available for autofix",
+            entry.job_name
+        ));
+        return;
+    }
+    if entry.head_sha.trim().is_empty() || entry.attempt.is_none() || entry.context.is_empty() {
+        notify(format!(
+            "CI job {} failed, but its provider context, run head, or attempt is unknown; autofix is held",
             entry.job_name
         ));
         return;
@@ -626,13 +634,7 @@ fn consider_candidate_with_forge(
     let sandbox = sandbox.expect("admitted isolation carries a sandbox spec");
     let template = agent.as_deref().expect("agent checked above");
     let item = crate::pr_driver::PrItem::from(&item);
-    let log_text = thegn_core::ci_log::failure_excerpt(
-        &thegn_core::ci_log::redact(&entry.text),
-        thegn_core::agent_task::input_max_bytes(
-            thegn_core::agent_task::TaskKind::PrCiFailure,
-            "log",
-        ),
-    );
+    let log_text = bounded_failure_log(entry, &ci);
     let log = Some(log_text.as_str());
     let prepared = crate::pr_driver::compose_with_log(
         &pq,
@@ -838,6 +840,20 @@ fn consider_candidate_with_forge(
             }
         }
     }
+}
+
+fn bounded_failure_log(entry: &CiLogEntry, ci: &thegn_core::config::CiConfig) -> String {
+    let input_bytes = thegn_core::agent_task::input_max_bytes(
+        thegn_core::agent_task::TaskKind::PrCiFailure,
+        "log",
+    );
+    let (window, _) = thegn_core::ci_log::served_window(
+        &thegn_core::ci_log::redact(&entry.text),
+        None,
+        ci.log_tail_lines,
+        ci.log_max_bytes.min(input_bytes),
+    );
+    thegn_core::ci_log::failure_excerpt(&window, input_bytes)
 }
 
 fn hold_identity_mismatch(
@@ -1136,6 +1152,8 @@ mod tests {
             text: "fixture failure".into(),
             run_id: "run".into(),
             job_id: "job".into(),
+            context: "github:github.com/acme/repo".into(),
+            attempt: Some(1),
             ..Default::default()
         };
         Handoff {
@@ -1788,6 +1806,24 @@ mod tests {
             ..notification
         };
         assert_eq!(candidate_from_notification(&legacy).unwrap().context, "");
+    }
+
+    #[test]
+    fn autofix_handoff_reapplies_current_log_line_and_byte_limits() {
+        let entry = CiLogEntry {
+            text: "error: first failure\nsecond line\nthird line\n".into(),
+            ..Default::default()
+        };
+        let ci = thegn_core::config::CiConfig {
+            log_tail_lines: 2,
+            log_max_bytes: 20,
+            ..Default::default()
+        };
+
+        let text = bounded_failure_log(&entry, &ci);
+
+        assert!(text.lines().count() <= 2);
+        assert!(text.len() <= 20);
     }
 
     #[test]

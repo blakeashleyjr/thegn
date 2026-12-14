@@ -5204,6 +5204,7 @@ esac
                 runs: list.runs,
                 discarded_rows: 0,
                 context: cache_context_for(system, origin).unwrap(),
+                requested_limit: 10,
             };
             let encoded = serde_json::to_string(&cache).unwrap();
             assert_eq!(thegn_core::ci::decode_run_cache(&encoded), Some(cache));

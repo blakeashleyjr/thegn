@@ -151,6 +151,9 @@ impl Db {
         let registered = registered_roots(conn)?;
         let orphan_keys: Vec<String> = keys
             .into_iter()
+            // Repo/branch run-list rows use synthetic keys, not filesystem
+            // paths; leave them to CI cache-specific retention.
+            .filter(|key| !key.starts_with("repo-ci:"))
             .filter(|key| is_removed_root(&registered, key))
             .take(max_keys)
             .collect();
@@ -2660,6 +2663,25 @@ mod tests {
         for key in ["/live", "/remote/wt", existing_path.as_str(), "/gone/wt2"] {
             assert!(glyphs.contains(key), "registered/existing {key} was pruned");
         }
+    }
+
+    #[test]
+    fn orphan_sweep_does_not_treat_repo_ci_keys_as_paths() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at) VALUES('repo-ci:17:/repo/topic','topic','[]',1)",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(db.prune_orphan_worktree_caches(1).unwrap(), 0);
+
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM ci_runs_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

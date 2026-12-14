@@ -154,10 +154,13 @@ termination.
 
 ### Requirement: CI run JSON reports degraded provider results
 
-`thegn ci runs --json` SHALL emit a JSON array when the provider returns a
-complete run list. On a provider error it SHALL emit a JSON error object; when
-the provider returns malformed rows it SHALL emit an error object containing
-`discarded_rows`. Both degraded outcomes SHALL retain exit code 0.
+`thegn ci runs --json` SHALL emit one JSON object containing `runs`, `source`,
+the requested branch scope, `fetched_at`, `stale_reason`, `complete`,
+`requested_limit`, and `discarded_rows`. A successful complete provider list
+uses `source: "provider"`, `stale_reason: null`, and `complete: true`. On a
+provider error it SHALL emit a JSON error object; when the provider returns
+malformed rows it SHALL emit an error object containing `discarded_rows`.
+Both degraded outcomes SHALL retain exit code 0.
 
 #### Scenario: Provider returns malformed rows
 
@@ -184,6 +187,13 @@ named `HEAD`.
 - **WHEN** `ci.runs` is called for a worktree whose HEAD is detached
 - **THEN** the provider is asked for the repository's runs with no branch filter
 
+#### Scenario: A narrow run list does not cover a wider request
+
+- **WHEN** a one-run request warms the cache and a later request asks for more
+  runs
+- **THEN** the cached list is not reported as complete for the wider request
+  and the provider is queried again
+
 ### Requirement: Failing job logs are a cached first-class resource
 
 When a CI run reaches a terminal failed state, thegn SHALL fetch and cache the
@@ -195,6 +205,9 @@ run's log from the cache without
 re-fetching. A cache miss for an in-flight or uncached job MAY fall through to
 a live provider fetch on the TUI/CLI paths; retention MUST evict oldest-run
 logs per worktree so the table stays bounded.
+Cached logs SHALL be admitted only when the current provider context, nonempty
+head SHA, and known run attempt match the live run detail. A missing attempt
+or context SHALL never count as cache evidence or authorize an autofix.
 
 #### Scenario: A run fails and its log is cached once
 
@@ -226,6 +239,9 @@ other credential, so changing accounts invalidates cached run and log data.
 When current context cannot be resolved, cached CI data MAY be exposed only as
 explicitly stale data with provenance; it SHALL NOT suppress refreshes, satisfy
 cache-first API reads, or count as current failure evidence.
+Run-list provenance SHALL retain the provider context, branch scope, fetch
+time, requested row limit, and completeness. A cache entry fetched for a
+smaller row limit SHALL NOT satisfy a wider request.
 
 #### Scenario: Current provider context is unavailable
 
@@ -238,6 +254,19 @@ cache-first API reads, or count as current failure evidence.
 - **WHEN** a user switches to another authenticated account for the same
   provider host and project
 - **THEN** cached run and log data from the previous account are not current
+
+### Requirement: CI run freshness requires a known matching branch
+
+A cached run row SHALL suppress a local refresh or count as current only when
+its recorded branch and the worktree's current branch are both known and
+equal. Unknown and detached branch identities SHALL trigger refresh and SHALL
+NOT count as current failure evidence.
+
+#### Scenario: Current branch is unavailable
+
+- **WHEN** the current branch cannot be resolved or is detached
+- **THEN** an age-fresh cached row does not suppress the provider refresh or
+  count as current failure evidence
 
 ### Requirement: Asynchronous CI detail fills match the selected run identity
 
