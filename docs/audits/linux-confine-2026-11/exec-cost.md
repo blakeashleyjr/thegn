@@ -7,39 +7,45 @@ Script: `scripts/spikes/ws03-p0-02.sh`, probe crate `scripts/spikes/probes/exec-
 
 ## Decision
 
-**Self-exec: `thegn __sandbox-exec`.** No `[[bin]] thegn-confine-exec`, and the
-packaging list stays as it is.
+**Provisional: no helper shape selected yet.** Keep WS03-P1-06 and P1-06b
+blocked on this decision until the specified x86_64 dev-host reference run is
+recorded. The current Xeon VM observations are preliminary and do not bound
+latency on the dev host.
 
-- Rule: if self-exec's p95 overhead over `/bin/true` is above 8 ms on either
-  machine, ship `[[bin]] thegn-confine-exec`; otherwise use self-exec.
-- Measured on x86_64: p95 overhead 6.56 ms (run 1) and 6.41 ms (run 2). Both are
-  below 8 ms.
+- Rule: if self-exec's bare-exec p95 overhead over `/bin/true` is above 8 ms on
+  either reference machine, ship `[[bin]] thegn-confine-exec`; otherwise use
+  self-exec.
+- Preliminary Xeon VM observation: p95 overhead 6.56 ms (run 1) and 6.41 ms
+  (run 2), leaving 1.44 ms and 1.59 ms below the 8 ms trigger. These runs used
+  the PATH-resolved `true`, so they do not verify the required literal
+  `/bin/true` subjects and are not the reference measurement.
+- The x86_64 dev-host run has not been done. Record the machine model, governor
+  or pinned frequency, commands and results below before applying the rule.
 - **aarch64 unverified (x86_64 only).** No aarch64 machine was available. The
   helper stays dev-channel on aarch64 until a measurement exists. Run the same
   command on the `ubuntu-24.04-arm` runner or on a device, then add a section
   here. If aarch64 is above 8 ms, the rule flips the decision to the small binary
   on every platform.
-- **Caveat: this is not the named dev host.** The plan's dev host is x86_64 with
-  kernel 7.2.15 (Ryzen AI 9 HX 370). These numbers come from a 4-vCPU cloud VM
-  (Xeon @ 2.10 GHz, KVM guest, kernel 6.18.44). That machine is probably slower
-  than the dev host, so its numbers are likely an upper bound, but the dev-host
-  run has not been done. Treat the x86_64 verdict as provisional until it has.
+- **Reference run pending.** The plan's dev host is x86_64 with kernel 7.2.15
+  (Ryzen AI 9 HX 370). The preliminary numbers below come from a 4-vCPU cloud VM
+  (Xeon @ 2.10 GHz, KVM guest, kernel 6.18.44). They do not establish an upper
+  bound for dev-host latency. The current work machine (`ws-3`, kernel 7.3.8)
+  is also not the specified reference host.
 
 ### Both comparisons (WS03 plan section 3.6)
 
 | Comparison | Limit | Self-exec (run 1 / run 2) | Static (run 1 / run 2) | Result |
 |---|---|---|---|---|
-| Spike trigger: bare-exec p95 overhead | > 8 ms ships the small binary | 6.56 / 6.41 ms | 0.31 / 0.23 ms | self-exec passes |
-| Whole-helper p95 overhead budget | ≤ 10 ms (2 ms kept for Landlock and seccomp) | 6.56 / 6.41 ms, leaving 3.4–3.6 ms | 0.31 / 0.23 ms | self-exec passes |
-| Whole-helper p50 overhead budget | ≤ 4 ms | **5.42 / 5.12 ms** | 0.18 / 0.16 ms | **self-exec fails** |
+| Spike trigger: bare-exec p95 overhead | > 8 ms ships the small binary | 6.56 / 6.41 ms | 0.31 / 0.23 ms | preliminary headroom: 1.44 / 1.59 ms; reference run pending |
+| Whole-helper p95 overhead budget | ≤ 10 ms (2 ms kept for Landlock and seccomp) | unverified: policy and environment setup are omitted | unverified: policy and environment setup are omitted | unverified |
+| Whole-helper p50 overhead budget | ≤ 4 ms | unverified: policy and environment setup are omitted; preliminary bare-exec p50 was 5.42 / 5.12 ms | unverified: policy and environment setup are omitted; preliminary bare-exec p50 was 0.18 / 0.16 ms | bare-exec p50 is a separate observation |
 
-**Open question for the owner.** The issue's decision rule uses only the p95
-trigger, so the rule selects self-exec. On this machine, however, the bare
-self-exec already costs more than the whole-helper **p50** budget of 4 ms,
-before any Landlock or seccomp work. The small static binary costs about 0.2 ms
-at both percentiles. If the 4 ms p50 budget is binding, this record supports
-`thegn-confine-exec` instead. The decision above follows the rule as written. A
-dev-host run should settle whether the p50 miss holds on the reference machine.
+The issue's binary-selection rule uses the bare-exec p95 trigger. The
+preliminary bare-exec p50 comparison is separate: self-exec is above the 4 ms
+whole-helper p50 budget before Landlock or seccomp, while the static binary is
+about 0.2 ms. Whole-helper p50 and p95 remain unverified because this experiment
+omits policy and environment setup. The reference run and later setup
+measurements are needed to settle those budgets.
 
 ## Where the self-exec time goes
 
@@ -54,7 +60,15 @@ loader does not count is page faults: applying those relocations dirties the
 the PIE's size and dynamic linking, not from anything thegn does before
 dispatch: the throwaway dispatch was the first statement of `run_main`.
 
-## Raw numbers (x86_64)
+## Preliminary numbers (Xeon VM, x86_64)
+
+These are retained as preliminary observations only. The script set
+`true_bin="$(command -v true)"`; Bash's builtin causes that lookup to return
+the token `true`, which the benchmark then resolves through `PATH`. Therefore
+the baseline and both payloads did not establish the cost of invoking the
+required literal `/bin/true`.
+Rerun with the scratch script shown under Reference run; do not apply the
+decision rule to these figures.
 
 Machine: Linux 6.18.44-fc-v1607 x86_64, `Intel(R) Xeon(R) Processor @ 2.10GHz`,
 4 vCPUs, 16 GB, KVM guest. DMI product name: unknown. Governor: unknown (there
@@ -86,9 +100,31 @@ SHA-256 of each image, timed with `sha256sum`, best of 5, warm page cache:
 | `thegn` (146 MB) | 118.7 ms | 114.7 ms |
 | `confine-exec-static` (0.4 MB) | 3.8 ms | 3.6 ms |
 
-The `thegn` hash matches the plan's estimate of about 0.1 s for the
-once-per-process materialisation hash (WS03-P1-06b), which must stay off the
-event loop.
+These are preliminary Xeon VM hash timings. The reference run must time both
+images on the specified dev host. The `thegn` hash here is close to the plan's
+estimate of about 0.1 s for the once-per-process materialisation hash
+(WS03-P1-06b), which must stay off the event loop.
+
+## Reference run (specified x86_64 dev host)
+
+**Pending.** This worktree is on `ws-3` (kernel 7.3.8), not the reference host
+(Ryzen AI 9 HX 370, kernel 7.2.15), and no release subjects or image hashes
+were measured here. Fill this section from the reference run before marking
+THE-2077 done. Record machine model, governor or pinned frequency, exact
+commands, p50/p95 for all three subjects, image SHA-256 timings, and apply the
+8 ms bare-exec p95 rule to the `/bin/true` results.
+
+| Host detail | Reference result |
+|---|---|
+| Machine model / CPU | pending |
+| Kernel | pending |
+| Governor or pinned frequency | pending |
+| Toolchain and release image sizes | pending |
+| `/bin/true` p50 / p95 | pending |
+| self-exec `thegn __sandbox-exec -- /bin/true` p50 / p95 and overhead | pending |
+| static helper `-- /bin/true` p50 / p95 and overhead | pending |
+| `sha256sum` timing: `thegn` / static helper | pending |
+| Decision by bare-exec p95 rule | pending |
 
 ## Commands
 
@@ -101,12 +137,24 @@ cargo build --release -p thegn-host --bin thegn      # 17m59s on 4 vCPUs
 cp target/release/thegn "$SCRATCH/thegn-selfexec"
 git checkout crates/thegn-host/src/main.rs           # drop the throwaway
 
-# 2. Measurement, twice (the musl target was installed, so the probe is static musl)
+# 2. Preliminary VM measurement, twice (the musl target was installed, so the probe is static musl)
 rustup target add x86_64-unknown-linux-musl
 THEGN_SELF_EXEC_BIN="$SCRATCH/thegn-selfexec" scripts/spikes/ws03-p0-02.sh "$SCRATCH/ev-x86" 500
 THEGN_SELF_EXEC_BIN="$SCRATCH/thegn-selfexec" scripts/spikes/ws03-p0-02.sh "$SCRATCH/ev-x86-2" 500
 
-# 3. Attribution
+# 3. Reference run on the named dev host. Keep the change record-only by
+#    patching a scratch copy of the script to use the literal /bin/true for
+#    baseline and both payloads. Point it back to the repository's probes,
+#    then confirm the substitutions before running it.
+spike_dir="$(cd "$(dirname scripts/spikes/ws03-p0-02.sh)" && pwd)"
+sed -e "s|^here=.*|here=\"$spike_dir\"|" \
+  -e 's|^true_bin=.*|true_bin="/bin/true"|' \
+  scripts/spikes/ws03-p0-02.sh > "$SCRATCH/ws03-p0-02-reference.sh"
+rg -n '^(here|true_bin)=' "$SCRATCH/ws03-p0-02-reference.sh"
+THEGN_SELF_EXEC_BIN="$SCRATCH/thegn-selfexec" \
+  bash "$SCRATCH/ws03-p0-02-reference.sh" "$SCRATCH/ev-devhost" 500
+
+# 4. Attribution, using the literal payload path
 LD_DEBUG=statistics "$SCRATCH/thegn-selfexec" __sandbox-exec -- /bin/true
 strace -r -o st.txt "$SCRATCH/thegn-selfexec" __sandbox-exec -- /bin/true
 ```
@@ -129,7 +177,7 @@ P1-06b target the small binary, and the following changes:
   helper.
 - **`smoke-pkg`** (`justfile`): assert that the packaged
   `bin/thegn-confine-exec` exists and that
-  `thegn-confine-exec __sandbox-exec -- true` exits 0.
+  `thegn-confine-exec -- /bin/true` exits 0.
 - **check-cross stub `main`:** non-Linux targets need a stub `main` (an
   error-exit) so that `check-cross` and the Windows/macOS checks still build the
   bin target.
@@ -139,6 +187,7 @@ P1-06b target the small binary, and the following changes:
   `current_exe()`. The image SHA-256 is computed once per process, off the loop;
   that is about 4 ms for the small binary versus about 115 ms for `thegn`.
 
-If self-exec stands, which is this record's decision: no new binary, no
-packaging change, and WS03-P1-06b hashes the `thegn` image once per process
-(about 0.1 s) off the event loop.
+If the reference runs select self-exec, no new binary or packaging change is
+needed, and WS03-P1-06b hashes the `thegn` image once per process off the event
+loop. If the runs select `thegn-confine-exec`, the downstream changes above
+apply.
