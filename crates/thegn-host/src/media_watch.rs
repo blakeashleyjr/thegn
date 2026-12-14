@@ -769,7 +769,7 @@ async fn poll_media(
 /// with both closed, a badge change or badge-visible health change takes the
 /// cheap bars path and a position-only change repaints nothing.
 ///
-/// Returns `(full, bars)` repaint intent for the loop's `dirty` / `bars_dirty`.
+/// Returns `(full, bars, deferred)` repaint intent for the loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drain_snapshots(
     rx: &mut SnapshotReceiver,
@@ -781,15 +781,15 @@ pub(crate) fn drain_snapshots(
     health: &mut MediaHealth,
     coalesce_full: bool,
     last_full: &mut Option<std::time::Instant>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let Ok(true) = rx.has_changed() else {
-        return (false, false);
+        return (false, false, false);
     };
     let Some(delivery) = rx.borrow_and_update().clone() else {
-        return (false, false);
+        return (false, false, false);
     };
     if delivery.generation != generation {
-        return (false, false);
+        return (false, false, false);
     }
     let newest = delivery.snapshot;
     perf.tick(crate::perf::WakeSource::Refresh);
@@ -802,7 +802,7 @@ pub(crate) fn drain_snapshots(
     let shown_state = shown.as_ref().map(|snapshot| snapshot.state.clone());
     let shown_caps = shown.as_ref().map(|snapshot| snapshot.caps);
     if *media == shown_state && *caps == shown_caps && *health == shown_health {
-        return (false, false);
+        return (false, false, false);
     }
     let badge_changed =
         media.as_ref().and_then(|m| m.badge()) != shown_state.as_ref().and_then(|m| m.badge());
@@ -825,7 +825,20 @@ pub(crate) fn drain_snapshots(
     {
         bars = true;
     }
-    (full, bars)
+    (full, bars, coalesce_full && !full && !bars)
+}
+
+/// Consume a coalesced position update's trailing repaint when its deadline is due.
+pub(crate) fn trailing_full_due(
+    deadline: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if deadline.is_some_and(|at| at <= now) {
+        *deadline = None;
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1273,8 +1286,76 @@ mod tests {
             false,
             &mut last_full,
         );
-        assert_eq!(repaint, (false, false));
+        assert_eq!(repaint, (false, false, false));
         assert_eq!(media, Some(first.state));
+    }
+
+    #[test]
+    fn coalesced_position_update_arms_a_trailing_repaint() {
+        let now = std::time::Instant::now();
+        let first = MediaSnapshot {
+            state: MediaState {
+                player: "player".into(),
+                title: "track".into(),
+                position: Some(std::time::Duration::from_secs(1)),
+                ..Default::default()
+            },
+            caps: MediaCaps::default(),
+        };
+        let next = MediaSnapshot {
+            state: MediaState {
+                position: Some(std::time::Duration::from_secs(2)),
+                ..first.state.clone()
+            },
+            caps: first.caps,
+        };
+        let (tx, mut rx) = watch::channel(None);
+        offer(
+            &tx,
+            MediaSnapshotDelivery {
+                generation: 1,
+                snapshot: Some(next),
+                health: Some(MediaHealth::Fresh),
+            },
+        )
+        .unwrap();
+        let mut perf = crate::perf::LoopPerf::new();
+        let mut media = Some(first.state);
+        let mut caps = Some(first.caps);
+        let mut health = MediaHealth::Fresh;
+        let mut last_full = Some(now - std::time::Duration::from_millis(500));
+        let repaint = drain_snapshots(
+            &mut rx,
+            &mut perf,
+            true,
+            1,
+            &mut media,
+            &mut caps,
+            &mut health,
+            true,
+            &mut last_full,
+        );
+
+        assert_eq!(repaint, (false, false, true));
+        let mut deadline = Some(last_full.unwrap() + std::time::Duration::from_millis(900));
+        assert!(!super::trailing_full_due(
+            &mut deadline,
+            now + std::time::Duration::from_millis(399)
+        ));
+        assert!(super::trailing_full_due(
+            &mut deadline,
+            now + std::time::Duration::from_millis(400)
+        ));
+        assert_eq!(deadline, None);
+    }
+
+    #[test]
+    fn no_due_trailing_repaint_without_a_coalesced_frame() {
+        let mut deadline = None;
+        assert!(!super::trailing_full_due(
+            &mut deadline,
+            std::time::Instant::now()
+        ));
     }
 
     #[test]
@@ -1314,7 +1395,7 @@ mod tests {
             &mut last_full,
         );
         assert_eq!(health, MediaHealth::Degraded);
-        assert_eq!(repaint, (true, false));
+        assert_eq!(repaint, (true, false, false));
 
         let (tx, mut rx) = watch::channel(None);
         offer(
@@ -1340,7 +1421,7 @@ mod tests {
             &mut last_full,
         );
         assert_eq!(health, MediaHealth::Degraded);
-        assert_eq!(repaint, (false, false));
+        assert_eq!(repaint, (false, false, false));
     }
 
     #[test]
@@ -1381,7 +1462,7 @@ mod tests {
             &mut last_full,
         );
         assert_eq!(health, MediaHealth::Degraded);
-        assert_eq!(repaint, (false, true));
+        assert_eq!(repaint, (false, true, false));
     }
 
     #[test]
@@ -1422,7 +1503,7 @@ mod tests {
             &mut last_full,
         );
         assert_eq!(health, MediaHealth::Degraded);
-        assert_eq!(repaint, (false, false));
+        assert_eq!(repaint, (false, false, false));
     }
 
     #[test]
@@ -1464,7 +1545,7 @@ mod tests {
         );
 
         assert_eq!(health, MediaHealth::Degraded);
-        assert_eq!(repaint, (false, false));
+        assert_eq!(repaint, (false, false, false));
     }
 
     #[test]

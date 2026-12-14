@@ -44,3 +44,21 @@ command exited cleanly, and MUST NOT type into a pane to deliver a warning.
 - **WHEN** a pane's command exits with status zero, or the user types into the
   pane after an `oom_kill` and then closes it
 - **THEN** it is not restarted, even if an `oom_kill` was recorded shortly before
+
+#### Scenario: A transient cap read failure preserves the previous state
+
+- **WHEN** a pane's `memory.max` read fails for one sample
+- **THEN** the host keeps the previous badge and warning state and does not
+  announce a return to zero percent or re-arm the warning
+
+#### Scenario: A cap is explicitly lifted
+
+- **WHEN** a pane's `memory.max` reads `max` after it was badged near its cap
+- **THEN** the badge clears and the notice says the memory cap was lifted
+
+#### Scenario: User input during an OOM observation interval
+
+- **WHEN** an `oom_kill` increment is first observed and the user typed after
+  the preceding sample
+- **THEN** the host treats that input as possibly following the kill and does
+  not automatically restart the pane

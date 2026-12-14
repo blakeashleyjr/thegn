@@ -7716,6 +7716,7 @@ async fn event_loop<T: Terminal>(
     // media section would otherwise full-recompose the chrome per tick → flicker.
     // Repaint it at most ~1/s; the snapshot data is updated every tick regardless.
     let mut last_media_full: Option<std::time::Instant> = None;
+    let mut media_trailing_full: Option<std::time::Instant> = None;
     let mut media_art_was_visible = false;
     // Throttle the main-checkout self-heal: a `MainRefMoved` can arrive from the
     // ref fs-watcher and the coarse ticker back-to-back; only kick the off-loop
@@ -15203,12 +15204,20 @@ async fn event_loop<T: Terminal>(
         // ticks don't storm the chrome) is documented on `drain_snapshots`.
         let media_position_visible =
             chrome.panel.is_some() && panel_ui.open == crate::panel::Section::Media;
+        if !media_position_visible {
+            media_trailing_full = None;
+        } else if crate::media_watch::trailing_full_due(
+            &mut media_trailing_full,
+            std::time::Instant::now(),
+        ) {
+            dirty = true;
+        }
         if media_art_was_visible && !media_position_visible {
             crate::media_art::cancel_in_flight();
             panel_ui.media.cancel_art_request();
         }
         media_art_was_visible = media_position_visible;
-        let (media_full, media_bars) = crate::media_watch::drain_snapshots(
+        let (media_full, media_bars, media_deferred) = crate::media_watch::drain_snapshots(
             &mut media_rx,
             &mut loop_perf,
             current_config.media.enabled,
@@ -15219,6 +15228,11 @@ async fn event_loop<T: Terminal>(
             media_position_visible,
             &mut last_media_full,
         );
+        if media_full {
+            media_trailing_full = None;
+        } else if media_deferred && let Some(last_full) = last_media_full {
+            media_trailing_full = Some(last_full + std::time::Duration::from_millis(900));
+        }
         model.media_stale = model.panel.media.is_some()
             && panel_ui.media.health == crate::media_watch::MediaHealth::Degraded;
         if let Some(outcome) = crate::media_ctl::take_op_outcome() {
@@ -18883,6 +18897,11 @@ async fn event_loop<T: Terminal>(
         let timeout = crate::idle_poll::fold_deadline(
             timeout,
             toasts.next_expiry(),
+            std::time::Instant::now(),
+        );
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
+            media_trailing_full,
             std::time::Instant::now(),
         );
         let timeout = crate::idle_poll::fold_deadline(

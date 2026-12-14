@@ -223,6 +223,8 @@ struct Watch {
     state: pmw::WatchState,
     /// The badge state last handed to the loop.
     badged: bool,
+    /// Start of the interval in which the next sample's counter changes could occur.
+    last_sample_at: Option<Instant>,
 }
 
 impl Watch {
@@ -232,6 +234,7 @@ impl Watch {
             dir: None,
             state: pmw::WatchState::default(),
             badged: false,
+            last_sample_at: None,
         }
     }
 }
@@ -240,13 +243,15 @@ fn read_file(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-/// One reading of a scope directory; `None` when `memory.current` is gone (the
-/// scope ended).
+/// One reading of a scope directory; `None` when a required file is unreadable,
+/// malformed, or the scope ended.
 fn read_sample(dir: &Path) -> Option<pmw::MemSample> {
     let current = pmw::parse_u64(&read_file(&dir.join("memory.current"))?)?;
+    let max_text = read_file(&dir.join("memory.max"))?;
+    let max = parse_memory_max(&max_text).ok()?;
     Some(pmw::MemSample {
         current,
-        max: read_file(&dir.join("memory.max")).and_then(|text| pmw::parse_limit(&text)),
+        max,
         swap_current: read_file(&dir.join("memory.swap.current"))
             .and_then(|text| pmw::parse_u64(&text))
             .unwrap_or(0),
@@ -254,6 +259,19 @@ fn read_sample(dir: &Path) -> Option<pmw::MemSample> {
             .map(|text| pmw::parse_events(&text))
             .unwrap_or_default(),
     })
+}
+
+/// `Ok(None)` means the cgroup explicitly has no cap; `Err(())` means the
+/// current cap could not be trusted and the sample must be skipped.
+fn parse_memory_max(text: &str) -> Result<Option<u64>, ()> {
+    if text.trim() == "max" {
+        return Ok(None);
+    }
+    pmw::parse_u64(text).map(Some).ok_or(())
+}
+
+fn earliest_oom_at(previous: Option<Instant>, observed: Instant) -> Instant {
+    previous.unwrap_or(observed)
 }
 
 /// The scope directory of `pid`, from its `/proc/<pid>/cgroup`. `Err` means the
@@ -286,6 +304,9 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
     // Applied under one lock at the end of the round.
     let mut agents: Vec<(u32, Option<AgentCache>)> = Vec::new();
     let mut badges: Vec<(u32, Option<u64>)> = Vec::new();
+    let mut oom_marks: Vec<(u32, OomMark)> = Vec::new();
+    let mut alerts: Vec<(u32, String, String)> = Vec::new();
+    let mut toasts: Vec<(String, thegn_core::notification::Priority)> = Vec::new();
     for (id, pid, program, worktree) in &targets {
         let (id, pid) = (*id, *pid);
         let watch = watches.entry(id).or_insert_with(|| Watch::new(pid));
@@ -330,12 +351,47 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
             watch.dir = None;
             continue;
         };
+        let sampled_at = Instant::now();
         let who = who(worktree, agent_name.as_deref().unwrap_or(program));
         let mut warned = false;
         for signal in pmw::step(&mut watch.state, &sample) {
-            warned |= matches!(signal, pmw::Signal::Warn { .. });
-            announce(id, &who, worktree, &sample, signal);
+            match signal {
+                pmw::Signal::Warn { near_cap, .. } => {
+                    warned = true;
+                    let why = if near_cap {
+                        "near the memory cap"
+                    } else {
+                        "throttled at the soft limit"
+                    };
+                    alerts.push((
+                        id,
+                        worktree.clone(),
+                        format!("{who} {why}: {}", pmw::warn_text(&sample)),
+                    ));
+                }
+                pmw::Signal::OomKilled { kills } => {
+                    oom_marks.push((
+                        id,
+                        OomMark {
+                            ms: now_ms(),
+                            at: earliest_oom_at(watch.last_sample_at, sampled_at),
+                        },
+                    ));
+                    tracing::info!(
+                        target: "thegn::memwatch",
+                        pane = id,
+                        kills,
+                        "pane scope OOM-killed a process"
+                    );
+                    alerts.push((
+                        id,
+                        worktree.clone(),
+                        format!("{who}: {}", pmw::oom_text(sample.max)),
+                    ));
+                }
+            }
         }
+        watch.last_sample_at = Some(sampled_at);
         let percent = sample.percent_of_max().unwrap_or(0);
         let badged = watch.state.badged();
         if badged {
@@ -345,17 +401,15 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
             watch.badged = badged;
             if !badged {
                 badges.push((id, None));
-                toast(
-                    format!("{who}: memory back to {percent}% of the cap"),
-                    thegn_core::notification::Priority::Info,
-                );
+                let message = recovery_toast(&who, &sample, percent);
+                toasts.push((message, thegn_core::notification::Priority::Info));
             } else if !warned {
                 // The one-shot warning was already spent on a `high` counter
                 // rise; the badge still needs a repaint and a word.
-                toast(
+                toasts.push((
                     format!("{who} near the memory cap: {}", pmw::warn_text(&sample)),
                     thegn_core::notification::Priority::Notice,
-                );
+                ));
             }
         }
     }
@@ -384,6 +438,9 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
             }
         }
     }
+    for (id, mark) in oom_marks {
+        guard.oom.insert(id, mark);
+    }
     // Expire what outlived its purpose: marks past the exit window, cooldown
     // stamps, undelivered relaunches, and per-pane caches of panes that are gone.
     let live: HashSet<u32> = guard.targets.keys().copied().collect();
@@ -398,11 +455,32 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
         .retain(|_, pending| pending.at.elapsed() < RELAUNCH_TTL);
     guard.agent.retain(|id, _| live.contains(id));
     guard.badge.retain(|id, _| live.contains(id));
+    after_round_update(guard, || {
+        for (id, worktree, message) in alerts {
+            notify_alert(id, &worktree, message);
+        }
+        for (message, priority) in toasts {
+            toast(message, priority);
+        }
+    });
     true
+}
+
+fn after_round_update(guard: MutexGuard<'static, Shared>, effects: impl FnOnce()) {
+    drop(guard);
+    effects();
 }
 
 fn label(program: &str) -> &str {
     if program.is_empty() { "pane" } else { program }
+}
+
+fn recovery_toast(who: &str, sample: &pmw::MemSample, percent: u64) -> String {
+    if sample.max.is_none() {
+        format!("{who}: memory cap lifted")
+    } else {
+        format!("{who}: memory back to {percent}% of the cap")
+    }
 }
 
 /// `feature/x · claude`: the worktree and the pane's program, for messages.
@@ -412,38 +490,6 @@ fn who(worktree: &str, program: &str) -> String {
         format!("pane {program}")
     } else {
         format!("{worktree} \u{00b7} {program}")
-    }
-}
-
-fn announce(id: u32, who: &str, worktree: &str, sample: &pmw::MemSample, signal: pmw::Signal) {
-    match signal {
-        pmw::Signal::Warn { near_cap, .. } => {
-            let why = if near_cap {
-                "near the memory cap"
-            } else {
-                "throttled at the soft limit"
-            };
-            notify_alert(
-                id,
-                worktree,
-                format!("{who} {why}: {}", pmw::warn_text(sample)),
-            );
-        }
-        pmw::Signal::OomKilled { kills } => {
-            lock().oom.insert(
-                id,
-                OomMark {
-                    ms: now_ms(),
-                    at: Instant::now(),
-                },
-            );
-            tracing::info!(target: "thegn::memwatch", pane = id, kills, "pane scope OOM-killed a process");
-            notify_alert(
-                id,
-                worktree,
-                format!("{who}: {}", pmw::oom_text(sample.max)),
-            );
-        }
     }
 }
 
@@ -642,6 +688,55 @@ pub(crate) fn deliver_relaunches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_memory_cap_is_distinct_from_an_explicit_uncapped_scope() {
+        assert_eq!(parse_memory_max("max"), Ok(None));
+        assert_eq!(parse_memory_max("1073741824\n"), Ok(Some(1_073_741_824)));
+        assert_eq!(parse_memory_max("temporarily unreadable"), Err(()));
+    }
+
+    #[test]
+    fn uncapped_recovery_does_not_report_zero_percent() {
+        let sample = pmw::MemSample {
+            current: 2_000_000_000,
+            max: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            recovery_toast("pane shell", &sample, 0),
+            "pane shell: memory cap lifted"
+        );
+    }
+
+    #[test]
+    fn round_effects_observe_the_updated_badge_map() {
+        let id = 9_000_011;
+        let mut guard = lock();
+        guard.badge.insert(id, 91);
+        let mut observed = None;
+        after_round_update(guard, || observed = badge(id));
+        assert_eq!(observed, Some(91));
+        lock().badge.remove(&id);
+    }
+
+    #[test]
+    fn oom_input_guard_uses_the_start_of_the_observation_window() {
+        let previous_sample = Instant::now() - Duration::from_secs(4);
+        let observed = Instant::now();
+        let mark = OomMark {
+            ms: now_ms(),
+            at: earliest_oom_at(Some(previous_sample), observed),
+        };
+        lock().oom.insert(9_000_010, mark);
+        let typed_between_kill_and_observation = Some(previous_sample + Duration::from_secs(2));
+        assert_eq!(
+            on_pane_exit(9_000_010, Some(137), typed_between_kill_and_observation).0,
+            pmw::RestartVerdict::NotOom
+        );
+        lock().oom.remove(&9_000_010);
+        assert_eq!(mark.at, previous_sample);
+    }
 
     fn mark() -> OomMark {
         OomMark {
