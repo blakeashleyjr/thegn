@@ -352,15 +352,15 @@ pub enum Action {
     },
     /// The on-demand status summary (THE-88, `/btw`). Without `row`: active
     /// rows only (or every row with `--all`); with `row`: that row's report
-    /// verbatim plus the notes since `--since` (default: all, capped at the
-    /// last 20).
+    /// and notes since `--since` (default: all, capped at the last 20). Human
+    /// output quotes and bounds report lines; JSON retains the canonical text.
     Status {
-        /// A specific row id to read (the report verbatim + notes since
-        /// `--since`). Refused when the id is unknown.
+        /// A specific row id to read (report and notes since `--since`).
+        /// Refused when the id is unknown.
         row: Option<i64>,
         /// Only notes with `created_at_ms > since` count (epoch-ms; matches
-        /// `dispatched_at_ms` and the note stamp). The row's report is always
-        /// shown in full.
+        /// `dispatched_at_ms` and the note stamp). JSON always includes the
+        /// full canonical report; human output applies the bounded renderer.
         #[arg(long)]
         since: Option<i64>,
         /// Include every row (terminals too), not just active ones.
@@ -1677,6 +1677,7 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
             // The derived liveness, so a supervisor need not re-implement the
             // exited-vs-running distinction (and get it wrong, as one did).
             v["liveness"] = serde_json::json!(pipeline_run::row_liveness(d, now_ms).token());
+            v["display"] = dispatch_display_projection(d, overrides.get(&d.id));
             // The derived verdict, and whether it contradicts the row's status.
             // Derived rather than stored so it can never drift from the report
             // it came from (see `pipeline_report::Verdict`).
@@ -1771,23 +1772,27 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
             d.note.as_deref(),
         );
         let note = note_with_override(&note, overrides.get(&d.id));
-        // The pipeline columns print as `-` when absent rather than collapsing
-        // the row's shape, so the table stays column-aligned for a roster that
-        // mixes pipeline and plain dispatches.
+        outln!("dispatch {}", d.id);
+        outln!("  status: {status_cell}");
+        outln!("  verdict: {verdict_cell}");
+        outln!("  stage: {stage_cell}");
         outln!(
-            "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
-            d.id,
-            status_cell,
-            verdict_cell,
-            stage_cell,
-            d.parent_id
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "-".into()),
-            issue_cell,
-            pipeline_report::display_cell(&d.agent_name),
-            pipeline_report::display_cell(&d.worktree_path),
-            note,
-            chunk_cell(d.chunk_path.as_deref()),
+            "  parent: {}",
+            d.parent_id.map_or_else(|| "-".into(), |p| p.to_string())
+        );
+        outln!("  issue: {issue_cell}");
+        outln!(
+            "  agent: {}",
+            pipeline_report::display_fit(&d.agent_name, 31).trim_end()
+        );
+        outln!(
+            "  worktree: {}",
+            pipeline_report::display_fit(&d.worktree_path, 28).trim_end()
+        );
+        outln!("  note: {}", pipeline_report::display_clip(&note, 32));
+        outln!(
+            "  chunk: {}",
+            pipeline_report::display_clip(&chunk_cell(d.chunk_path.as_deref()), 31)
         );
     }
     if stale > 0 {
@@ -1815,6 +1820,34 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn display_projection(value: &str, cells: usize) -> serde_json::Value {
+    let clipped = pipeline_report::display_clip_meta(value, cells);
+    serde_json::json!({
+        "text": clipped.text,
+        "shown_cells": clipped.shown_cells,
+        "truncated": clipped.truncated,
+    })
+}
+
+fn dispatch_display_projection(
+    row: &AgentDispatch,
+    override_record: Option<&thegn_core::db::DispatchOverride>,
+) -> serde_json::Value {
+    let mut projection = serde_json::json!({
+        "issue_id": display_projection(&row.issue_id, 20),
+        "worktree_path": display_projection(&row.worktree_path, 36),
+        "agent_name": display_projection(&row.agent_name, 16),
+        "stage": display_projection(row.stage.as_deref().unwrap_or("-"), 12),
+        "chunk_path": display_projection(row.chunk_path.as_deref().unwrap_or("-"), 24),
+        "note": row.note.as_deref().map(|text| display_projection(text, 33)),
+        "report": row.report.as_deref().map(|text| display_projection(text, 36)),
+    });
+    if let Some(record) = override_record {
+        projection["force_reason"] = display_projection(&record.reason, 30);
+    }
+    projection
+}
+
 /// The trailing `chunk` column: the basename of the chunk file the row
 /// dispatches under — the pointer, not the scope (the scope lives in the
 /// file's `files:` frontmatter; `dispatch list --json` carries the parsed
@@ -1829,7 +1862,11 @@ fn chunk_cell(chunk_path: Option<&str>) -> String {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         })
-        .map(|name| pipeline_report::display_cell(&name))
+        .map(|name| {
+            pipeline_report::display_fit(&name, 24)
+                .trim_end()
+                .to_string()
+        })
         .unwrap_or_else(|| "-".into())
 }
 
@@ -1861,7 +1898,7 @@ fn note_with_override(
     if let Some(record) = override_record {
         format!(
             "{note} (forced: {})",
-            pipeline_report::display_cell(&record.reason)
+            pipeline_report::display_fit(&record.reason, 16).trim_end()
         )
     } else {
         note.to_string()
@@ -1876,10 +1913,18 @@ fn note_cell(note: Option<&str>) -> String {
     let Some(n) = note else {
         return "-".into();
     };
-    let one_line = n.split_whitespace().collect::<Vec<_>>().join(" ");
-    pipeline_report::display_fit(&one_line, MAX)
+    let sanitized = pipeline_report::display_cell(n);
+    let one_line = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    pipeline_report::display_clip_meta(&one_line, MAX)
+        .text
         .trim_end()
         .to_string()
+}
+
+fn note_detail_cell(note: &str) -> String {
+    let sanitized = pipeline_report::display_cell(note);
+    let one_line = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    pipeline_report::display_clip_meta(&one_line, 36).text
 }
 
 fn display_dispatch_cells(
@@ -1888,18 +1933,37 @@ fn display_dispatch_cells(
     note: Option<&str>,
 ) -> (String, String, String) {
     (
-        pipeline_report::display_cell(issue_id),
-        pipeline_report::display_cell(stage),
+        pipeline_report::display_fit(issue_id, 20)
+            .trim_end()
+            .to_string(),
+        pipeline_report::display_fit(stage, 12)
+            .trim_end()
+            .to_string(),
         note_cell(note),
     )
 }
 
-/// Render legacy multiline text one terminal-safe physical line at a time.
+/// Render legacy multiline text as a bounded, visibly quoted block.
 fn display_multiline(text: &str) -> String {
-    text.lines()
-        .map(pipeline_report::display_cell)
-        .collect::<Vec<_>>()
-        .join("\n")
+    const MAX_LINES: usize = 100;
+    // Leave room for the four-cell quote and keep physical rows safe on a
+    // narrow 40-column terminal. Continuations remain quoted by construction.
+    const MAX_LINE_CELLS: usize = 36;
+
+    let mut lines = text.lines();
+    let mut shown = lines
+        .by_ref()
+        .take(MAX_LINES)
+        .map(|line| {
+            let clipped = pipeline_report::display_clip_meta(line, MAX_LINE_CELLS);
+            format!("  | {}", clipped.text)
+        })
+        .collect::<Vec<_>>();
+    let omitted = lines.count();
+    if omitted > 0 {
+        shown.push(format!("! {omitted} more report lines"));
+    }
+    shown.join("\n")
 }
 
 /// Should recording `status` prompt for a reason that was not given?
@@ -2492,9 +2556,10 @@ fn verify_facts_observed(
         || bytes_before != bytes_after
         || status != status_after;
     if snapshot_moved {
+        let worktree_display = pipeline_report::display_cell(&wt.display().to_string());
         tracing::warn!(
             target: "thegn::dispatch",
-            worktree = %wt.display(),
+            worktree = %worktree_display,
             "verification snapshot moved or was unobservable (HEAD, artifact bytes or status changed while facts were collected)"
         );
         facts.worktree_state = Some(pipeline_run::WorktreeState::Unknown);
@@ -2610,7 +2675,9 @@ pub(crate) fn git_text_local(
 /// Log why a verify-time Git read could not be trusted; the fact then keeps
 /// its fail-closed value.
 fn note_git_read_failure(what: &str, worktree: &std::path::Path, error: &dyn std::fmt::Display) {
-    tracing::warn!(target: "thegn::pipeline", read = what, worktree = %worktree.display(), error = %error,
+    let worktree_display = pipeline_report::display_cell(&worktree.display().to_string());
+    let error_display = pipeline_report::display_cell(&error.to_string());
+    tracing::warn!(target: "thegn::pipeline", read = what, worktree = %worktree_display, error = %error_display,
         "dispatch verify could not read Git; treating the fact as unverified");
 }
 
@@ -3155,21 +3222,33 @@ fn verify_human_text(
     reasons: &[String],
 ) -> (String, Vec<String>, Vec<String>) {
     (
-        pipeline_report::display_cell(artifact.unwrap_or("-")),
+        pipeline_report::display_fit(artifact.unwrap_or("-"), 24)
+            .trim_end()
+            .to_string(),
         warnings
             .iter()
-            .map(|warning| pipeline_report::display_cell(warning))
+            .map(|warning| {
+                pipeline_report::display_fit(warning, 29)
+                    .trim_end()
+                    .to_string()
+            })
             .collect(),
         reasons
             .iter()
-            .map(|reason| pipeline_report::display_cell(reason))
+            .map(|reason| {
+                pipeline_report::display_fit(reason, 30)
+                    .trim_end()
+                    .to_string()
+            })
             .collect(),
     )
 }
 
 fn wait_human_text(stage: &str, report: Option<&str>) -> (String, Option<String>) {
     (
-        pipeline_report::display_cell(stage),
+        pipeline_report::display_fit(stage, 12)
+            .trim_end()
+            .to_string(),
         report
             .filter(|text| !text.trim().is_empty())
             .map(display_multiline),
@@ -3347,11 +3426,11 @@ fn newest_status_notes(notes: &[DispatchNote]) -> &[DispatchNote] {
 /// on-demand status summary (THE-88, `/btw`). Composes with
 /// `pipeline_report::digest`: without `row` → active rows only
 /// (`is_active()`), `--all` → every row; with `row` → that row (error
-/// naming the id when unknown), report verbatim + notes since `--since`
+/// naming the id when unknown), canonical report in JSON plus notes since `--since`
 /// (default all, count plus newest 20 via bounded SQL queries). JSON: the
 /// digest array (row mode: one digest + `notes` array). Human: one line
 /// per row `id status stage issue notes=N last=<truncated latest>` and, in
-/// row mode, the report body printed verbatim under a `report:` line.
+/// row mode, the report and notes use the shared bounded quoted renderer.
 fn status(
     row: Option<i64>,
     since_ms: Option<i64>,
@@ -3410,6 +3489,7 @@ fn read_status(
                 anyhow::anyhow!("selected dispatch row produced no status digest")
             })?;
             let mut v = serde_json::to_value(&digest)?;
+            v["display"] = digest_display_projection(&digest, overrides.get(&digest.id));
             let row_id =
                 row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
             let notes =
@@ -3421,6 +3501,7 @@ fn read_status(
                             "dispatch_id": n.dispatch_id,
                             "created_at_ms": n.created_at_ms,
                             "text": n.text,
+                            "display": display_projection(&n.text, 36),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -3435,6 +3516,7 @@ fn read_status(
                 .map(serde_json::to_value)
                 .collect::<serde_json::Result<Vec<_>>>()?;
             for (value, digest) in values.iter_mut().zip(&digests) {
+                value["display"] = digest_display_projection(digest, overrides.get(&digest.id));
                 annotate_override(value, overrides.get(&digest.id));
             }
             super::emit_json(&values)?;
@@ -3447,21 +3529,24 @@ fn read_status(
                 .map(|(_, text)| text.as_str())
                 .unwrap_or("-");
             let latest = note_cell(Some(latest));
-            let forced = if let Some(entry) = overrides.get(&digest.id) {
-                format!(" forced={}", pipeline_report::display_cell(&entry.reason))
-            } else {
-                String::new()
-            };
+            outln!("dispatch {}", digest.id);
+            outln!("  status: {}", digest.status);
             outln!(
-                "{} {} {} {} notes={} last={}{}",
-                digest.id,
-                digest.status,
-                pipeline_report::display_cell(digest.stage.as_deref().unwrap_or("-")),
-                pipeline_report::display_cell(&digest.issue_id),
-                digest.note_count,
-                latest,
-                forced
+                "  stage: {}",
+                pipeline_report::display_fit(digest.stage.as_deref().unwrap_or("-"), 31).trim_end()
             );
+            outln!(
+                "  issue: {}",
+                pipeline_report::display_fit(&digest.issue_id, 31).trim_end()
+            );
+            outln!("  notes: {}", digest.note_count);
+            outln!("  last: {}", pipeline_report::display_clip(&latest, 32));
+            if let Some(entry) = overrides.get(&digest.id) {
+                outln!(
+                    "  forced: {}",
+                    pipeline_report::display_fit(&entry.reason, 30).trim_end()
+                );
+            }
         }
         if row_mode {
             if let Some(report) = digests.first().and_then(|d| d.report.as_deref()) {
@@ -3472,10 +3557,10 @@ fn read_status(
             if let Some(row_id) = row
                 && let Some(all_notes) = notes_map.get(&row_id)
             {
-                for note in newest_status_notes(all_notes) {
-                    for line in note.text.lines() {
-                        outln!("- {}", pipeline_report::display_cell(line));
-                    }
+                let notes = newest_status_notes(all_notes);
+                for note in notes {
+                    let cell = note_detail_cell(&note.text);
+                    outln!("  - {cell}");
                 }
             }
         }
@@ -3488,6 +3573,22 @@ fn read_status(
         ));
     }
     Ok(())
+}
+
+fn digest_display_projection(
+    digest: &pipeline_report::StatusDigest,
+    override_record: Option<&thegn_core::db::DispatchOverride>,
+) -> serde_json::Value {
+    let mut projection = serde_json::json!({
+        "issue_id": display_projection(&digest.issue_id, 20),
+        "stage": display_projection(digest.stage.as_deref().unwrap_or("-"), 12),
+        "latest_note": digest.latest_note.as_ref().map(|(_, text)| display_projection(text, 33)),
+        "report": digest.report.as_deref().map(|text| display_projection(text, 36)),
+    });
+    if let Some(record) = override_record {
+        projection["force_reason"] = display_projection(&record.reason, 30);
+    }
+    projection
 }
 
 fn attach_note_quota_status(value: &mut serde_json::Value, notes_total: usize, notes_shown: usize) {
@@ -3538,6 +3639,7 @@ fn fence_wait_targets(db: &Db, targets: Vec<WaitTarget>) -> Result<Vec<FencedWai
             let run = db
                 .dispatch_run_ref(target.id)
                 .map_err(|error| {
+                    let error = pipeline_report::display_cell(&error.to_string());
                     anyhow::Error::new(crate::cmd::Retryable(anyhow::anyhow!(
                         "could not fence dispatch {} before wait: {error}",
                         target.id
@@ -4724,6 +4826,23 @@ mod tests {
     }
 
     #[test]
+    fn note_cell_truncation_keeps_combining_marks_with_their_base() {
+        let note = format!("{}e\u{301}z", "a".repeat(32));
+        let shown = note_cell(Some(&note));
+        assert!(shown.ends_with('…'));
+        assert!(!shown.ends_with('\u{301}'));
+        assert_eq!(thegn_core::ui_text::text_cells(&shown), 33);
+    }
+
+    #[test]
+    fn note_cell_truncation_keeps_wide_regional_indicator_grapheme_whole() {
+        let note = format!("{}🇺🇸z", "a".repeat(32));
+        let shown = note_cell(Some(&note));
+        assert_eq!(shown, format!("{}…", "a".repeat(32)));
+        assert_eq!(thegn_core::ui_text::text_cells(&shown), 33);
+    }
+
+    #[test]
     fn note_quota_status_json_reports_total_shown_truncated_and_quota() {
         let (_dir, db) = db("note-quota-status");
         let row = put(
@@ -4805,10 +4924,47 @@ mod tests {
     fn status_multiline_display_sanitizes_each_legacy_line() {
         let shown = display_multiline("report\x1b[2J\n\u{202e}verdict\u{0085}");
         assert_eq!(shown.lines().count(), 2);
+        assert!(shown.lines().all(|line| line.starts_with("  | ")));
         assert!(shown.lines().all(|line| {
             line.chars()
                 .all(|c| !c.is_control() && !pipeline_report::is_format_control(c))
         }));
+    }
+
+    #[test]
+    fn legacy_note_display_is_one_bounded_sanitized_line() {
+        let note = format!(
+            "first\u{0085}second\u{2028}third\u{2029}{}",
+            "x".repeat(200)
+        );
+        let shown = note_detail_cell(&note);
+        assert!(!shown.chars().any(|character| {
+            matches!(
+                character,
+                '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+            )
+        }));
+        assert!(thegn_core::ui_text::text_cells(&shown) <= 36);
+        assert!(shown.contains('�'));
+    }
+
+    #[test]
+    fn status_multiline_display_bounds_rows_and_line_width() {
+        let many_lines = (0..105)
+            .map(|_| "x".repeat(300))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shown = display_multiline(&many_lines);
+        let lines = shown.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 101);
+        assert!(lines[..100].iter().all(|line| line.starts_with("  | ")));
+        assert_eq!(lines[100], "! 5 more report lines");
+        assert!(
+            lines[..100]
+                .iter()
+                .all(|line| thegn_core::ui_text::text_cells(line) <= 40)
+        );
+        assert!(lines[100].starts_with("! "));
     }
 
     #[test]
@@ -4819,6 +4975,9 @@ mod tests {
         );
         let report = report.unwrap();
         assert_eq!(report.lines().count(), 2);
+        assert!(report
+            .lines()
+            .all(|line| line.starts_with("  | ") && thegn_core::ui_text::text_cells(line) <= 40));
         assert!(
             std::iter::once(stage.as_str())
                 .chain(report.lines())

@@ -58,6 +58,46 @@ caller, including launch-time fallback and backend retry.
 - **THEN** thegn does not change Claude's launch settings, while Claude user
   settings may still enable its bash sandbox
 
+### Requirement: Pipeline dispatch text is safe to inspect in terminal output
+
+Human-readable pipeline roster, notification, status, wait, and diagnostic output
+SHALL render persisted dispatch identities, reports, and notes through bounded
+terminal-safe display cells at the final output boundary. Identity admission
+SHALL reject C0/C1 controls, Unicode format controls (including joiners),
+non-NFC text, and values over the shared byte limit. Reports SHALL use NFC text,
+preserve LF as their only line break, and encode other controls visibly; notes
+SHALL use NFC single-line text and encode line breaks visibly. Display output
+SHALL replace disallowed legacy scalars before whitespace folding or layout.
+Report output SHALL quote every displayed line, keep each physical row within
+the 40-cell policy including its prefix, cap rendered lines, and use a distinct
+trusted omission row. Stored notes SHALL render as bounded single-line entries.
+JSON output SHALL preserve canonical values when parsed and add explicit safe
+display fields with shown-cell and clipping metadata.
+
+Session import SHALL inspect identities before target writes and reject
+malformed authorization keys without rewriting them. Imported reports and notes
+SHALL pass the same text validation as new writes. The text log formatter SHALL
+neutralize terminal controls and Unicode formatting in every dynamic field.
+
+#### Scenario: A legacy report cannot forge adjacent status output
+
+- **WHEN** a dispatch status report contains terminal controls, bidi formatting,
+  an over-width line, or more than the display line limit
+- **THEN** controls and formatting are visibly neutralized, each shown line is
+  quoted and clipped safely, and omitted lines are reported
+
+#### Scenario: A clipped note does not split a grapheme
+
+- **WHEN** a roster note is clipped at the cell boundary
+- **THEN** the display preserves complete grapheme clusters and does not exceed
+  the configured display width
+
+#### Scenario: JSON retains canonical values without raw terminal controls
+
+- **WHEN** dispatch JSON contains terminal-sensitive text
+- **THEN** the serialized document uses JSON escapes for those characters and
+  parsing it returns the original stored values
+
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
 The account resolver SHALL reject an empty or whitespace-only account name

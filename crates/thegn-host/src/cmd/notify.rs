@@ -80,12 +80,18 @@ fn run_with(db: &thegn_core::db::Db, action: Action) -> anyhow::Result<()> {
             } else {
                 for n in filtered {
                     let read_tag = if n.read { "[read] " } else { "" };
+                    println!("notification {} {read_tag}", n.id);
                     println!(
-                        "{:>6}  {}  {read_tag}{}  ({})",
-                        n.id,
-                        thegn_core::pipeline_report::display_fit(&n.source_ref, 16),
-                        thegn_core::terminal_text::display_text(&n.message),
-                        thegn_core::terminal_text::display_text(&n.worktree_path),
+                        "  source: {}",
+                        thegn_core::pipeline_report::display_fit(&n.source_ref, 30).trim_end()
+                    );
+                    println!(
+                        "  message: {}",
+                        thegn_core::pipeline_report::display_fit(&n.message, 29).trim_end()
+                    );
+                    println!(
+                        "  worktree: {}",
+                        thegn_core::pipeline_report::display_fit(&n.worktree_path, 28).trim_end()
                     );
                 }
             }

@@ -3651,6 +3651,18 @@
       "summary": "Sanitize forge and CI text at terminal output boundaries while preserving provider identity and lossless JSON values."
     },
     {
+      "change": "terminal-safe-pipeline-roster",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-507",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Bounded roster identities and final-boundary display projections protect reports, notes, notifications, imports, and diagnostics; central compile and renderer verification remain open."
+    },
+    {
       "change": "terminal-search-off-loop",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

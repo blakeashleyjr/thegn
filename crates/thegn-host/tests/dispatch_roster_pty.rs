@@ -47,10 +47,14 @@ fn seed(state_root: &Path) -> i64 {
 }
 
 fn run_in_pty(root: &Path, runtime: &Path, args: &[&str]) -> Vec<u8> {
+    run_in_pty_width(root, runtime, args, 200)
+}
+
+fn run_in_pty_width(root: &Path, runtime: &Path, args: &[&str], cols: u16) -> Vec<u8> {
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize {
             rows: 50,
-            cols: 200,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -63,6 +67,7 @@ fn run_in_pty(root: &Path, runtime: &Path, args: &[&str]) -> Vec<u8> {
     }
     command.env("XDG_RUNTIME_DIR", runtime);
     command.env("TERM", "xterm-256color");
+    command.env("NO_COLOR", "1");
     for key in [
         "THEGN_LOG",
         "THEGN_DATABASE_MIGRATION_EXECUTABLE",
@@ -149,6 +154,97 @@ fn run_in_pty(root: &Path, runtime: &Path, args: &[&str]) -> Vec<u8> {
         pty_output(&captured)
     );
     pty_output(&captured).into_bytes()
+}
+
+#[test]
+fn hostile_report_rows_stay_quoted_and_bounded_at_narrow_pty_widths() {
+    let state = IsolatedState::new();
+    let runtime = runtime_dir();
+    let id = seed(state.root());
+    let mut report = vec!["x".repeat(300), "! 2 more report lines".to_string()];
+    report.extend((0..100).map(|_| "worker output".to_string()));
+    let connection = rusqlite::Connection::open(state.root().join("state/thegn/thegn.db"))
+        .expect("open isolated database");
+    connection
+        .execute(
+            "UPDATE agent_dispatches SET report=?1 WHERE id=?2",
+            rusqlite::params![report.join("\n"), id],
+        )
+        .expect("set hostile multiline report");
+    let id_text = id.to_string();
+
+    for cols in [40, 80, 200] {
+        let output = run_in_pty_width(
+            state.root(),
+            runtime.path(),
+            &["dispatch", "status", &id_text],
+            cols,
+        );
+        let text = String::from_utf8_lossy(&output).replace('\r', "");
+        let lines = text.lines().collect::<Vec<_>>();
+        let start = lines
+            .iter()
+            .position(|line| *line == "report:")
+            .expect("report heading");
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| *line == "notes:")
+            .map(|offset| start + 1 + offset)
+            .expect("notes heading after report");
+        let report_rows = &lines[start + 1..end];
+        assert_eq!(report_rows.len(), 101);
+        assert!(
+            report_rows[..100]
+                .iter()
+                .all(|line| line.starts_with("  | "))
+        );
+        assert_eq!(report_rows[1], "  | ! 2 more report lines");
+        assert_eq!(report_rows[100], "! 2 more report lines");
+        assert!(
+            report_rows
+                .iter()
+                .all(|line| { thegn_core::ui_text::text_cells(line) <= 40 })
+        );
+        assert_eq!(lines[end], "notes:");
+        assert_terminal_safe("dispatch status hostile report", &output);
+    }
+}
+
+#[test]
+fn legacy_notification_fields_are_bounded_labeled_cells() {
+    let state = IsolatedState::new();
+    let runtime = runtime_dir();
+    let db_path = state.root().join("state/thegn/thegn.db");
+    drop(Db::open_at(&db_path).expect("initialize isolated state database"));
+    let connection = rusqlite::Connection::open(&db_path).expect("open initialized database");
+    connection
+        .execute(
+            "INSERT INTO notifications(kind, issue_id, message, created_at_ms, read, worktree_path)
+             VALUES('agent_attention', ?1, ?2, 1, 0, ?3)",
+            rusqlite::params![
+                "linear:THE-507\u{202e}issue",
+                format!("{}\nforged row", "message".repeat(100)),
+                "/tmp/legacy\u{1b}]52;c;AAAA\u{7}",
+            ],
+        )
+        .expect("insert legacy notification");
+    let output = run_in_pty_width(
+        state.root(),
+        runtime.path(),
+        &["notify", "list", "--all"],
+        40,
+    );
+    assert_terminal_safe("notify list legacy row", &output);
+    let text = String::from_utf8_lossy(&output).replace('\r', "");
+    let lines = text.lines().collect::<Vec<_>>();
+    assert!(lines.iter().any(|line| line.starts_with("  source: ")));
+    assert!(lines.iter().any(|line| line.starts_with("  message: ")));
+    assert!(lines.iter().any(|line| line.starts_with("  worktree: ")));
+    assert!(
+        lines
+            .iter()
+            .all(|line| thegn_core::ui_text::text_cells(line) <= 40)
+    );
 }
 
 fn pty_output(captured: &Mutex<Vec<u8>>) -> String {
@@ -270,6 +366,29 @@ fn hostile_roster_json_round_trips_the_stored_text() {
             Some(value)
         );
     }
+    let issue_display = row
+        .get("display")
+        .and_then(|display| display.get("issue_id"))
+        .expect("explicit safe issue display field");
+    assert_eq!(
+        issue_display
+            .get("text")
+            .and_then(serde_json::Value::as_str),
+        Some("linear:EVIL-1�31m�")
+    );
+    assert_eq!(
+        issue_display
+            .get("truncated")
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        row.get("worktree_path").and_then(serde_json::Value::as_str),
+        Some("/tmp/evil\u{1b}]52;c;ZXZpbA==\u{7}")
+    );
+    let worktree_display = &row["display"]["worktree_path"];
+    assert_eq!(worktree_display["truncated"], true);
+    assert!(worktree_display["shown_cells"].as_u64().unwrap() <= 36);
 
     let output = Command::new(env!("CARGO_BIN_EXE_thegn"))
         .args(["dispatch", "status", &id_text, "--json"])
@@ -295,6 +414,12 @@ fn hostile_roster_json_round_trips_the_stored_text() {
         status.get("report").and_then(serde_json::Value::as_str),
         Some("verdict: PASS\u{202e}\u{e0041}\u{1b}[2J")
     );
+    assert!(
+        status
+            .get("display")
+            .and_then(|display| display.get("report"))
+            .is_some()
+    );
     let notes = status
         .get("notes")
         .and_then(serde_json::Value::as_array)
@@ -306,6 +431,12 @@ fn hostile_roster_json_round_trips_the_stored_text() {
             .get("text")
             .and_then(serde_json::Value::as_str),
         Some("note\u{1b}]52;c;ZXZpbA==\u{7}\u{2066}")
+    );
+    assert!(
+        notes[0]
+            .get("display")
+            .and_then(|display| display.get("text"))
+            .is_some()
     );
 }
 
@@ -328,12 +459,24 @@ fn hostile_roster_human_output_emits_no_control_sequence() {
     ] {
         let output = run_in_pty(state.root(), runtime.path(), args);
         assert_terminal_safe(&args.join(" "), &output);
+        let plain = String::from_utf8_lossy(&output).replace('\r', "");
+        assert!(
+            plain
+                .lines()
+                .all(|line| thegn_core::ui_text::text_cells(line) <= 40),
+            "{} emitted an over-width logical row: {plain:?}",
+            args.join(" ")
+        );
         if args.len() == 3 {
-            let text = String::from_utf8_lossy(&output);
+            let text = plain;
             assert!(text.contains(&id_text), "row id missing from {text:?}");
             assert!(
                 text.contains("report:"),
                 "report marker missing from {text:?}"
+            );
+            assert!(
+                text.contains("  - note�"),
+                "single-line note missing from {text:?}"
             );
         }
     }

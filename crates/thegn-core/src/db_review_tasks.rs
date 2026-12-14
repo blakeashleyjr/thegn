@@ -23,6 +23,18 @@ impl Db {
     /// Insert or revise one durable task, admitting new active rows only below
     /// [`Db::ROSTER_ACTIVE_LIMIT`]; revising an active row is always allowed.
     pub fn upsert_review_task(&self, task: &ReviewTaskUpsert) -> Result<i64> {
+        for (field, value) in [
+            ("issue_id", task.issue_id.as_str()),
+            ("worktree_path", task.worktree_path.as_str()),
+            ("agent_name", task.role.as_str()),
+            ("source_key", task.source_key.as_str()),
+            ("source_revision", task.source_revision.as_str()),
+            ("content_revision", task.content_revision.as_str()),
+            ("expected_head_oid", task.expected_head_oid.as_str()),
+        ] {
+            crate::pipeline_report::dispatch_text_field(field, value)
+                .map_err(anyhow::Error::new)?;
+        }
         let base = self.conn();
         let tx = if base.is_autocommit() {
             Some(rusqlite::Transaction::new_unchecked(
@@ -422,6 +434,31 @@ mod tests {
             Some(rows[0].clone())
         );
         assert_eq!(db.get_review_task(id).unwrap(), Some(rows[0].clone()));
+    }
+
+    #[test]
+    fn review_task_writer_rejects_over_limit_and_noncanonical_roster_keys() {
+        let db = Db::open_memory().unwrap();
+        let mut too_long = task("r1", "first");
+        too_long.worktree_path =
+            "x".repeat(crate::pipeline_report::DISPATCH_IDENTITY_MAX_BYTES + 1);
+        let error = db.upsert_review_task(&too_long).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::pipeline_report::DispatchTextRejected>()
+                .is_some_and(|rejected| rejected.field == "worktree_path")
+        );
+
+        let mut decomposed = task("r1", "first");
+        decomposed.issue_id = "e\u{301}".into();
+        let error = db.upsert_review_task(&decomposed).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::pipeline_report::DispatchTextRejected>()
+                .is_some_and(|rejected| rejected.class
+                    == crate::pipeline_report::DispatchTextClass::Normalization)
+        );
+        assert!(db.list_review_tasks().unwrap().is_empty());
     }
 
     #[test]

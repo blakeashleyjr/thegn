@@ -6,7 +6,8 @@ use std::borrow::Cow;
 ///
 /// Line breaks become visible replacement characters so one hostile value
 /// cannot create additional rows. Joiners, variation selectors, combining
-/// marks, RTL letters, and ordinary text remain unchanged.
+/// marks, RTL letters, and ordinary text remain unchanged for legitimate
+/// shaping; dispatch roster fields apply a stricter contextual policy.
 pub fn display_text(text: &str) -> Cow<'_, str> {
     sanitize(text)
 }
