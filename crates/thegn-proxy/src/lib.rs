@@ -14,6 +14,7 @@
 pub mod anthropic_stream;
 pub mod budget;
 pub mod config;
+pub mod gateway;
 pub mod headers;
 pub mod health;
 pub mod metrics;

@@ -76,6 +76,14 @@ cells and may clip them to fit.
 
 ## Current host support (API 0.6)
 
+API 0.6 plugins do not acquire model-gateway hooks during an upgrade. There is
+no automatic conversion from `[[plugins]]` to gateway hook configuration. Any
+future migration must add a separate `gateway_hooks` entry with an explicit
+executable, API major, callback class and failure policy, capability, and
+granted fields. Review the resulting grant diff before enabling that hook;
+omitted grants remain absent. The gateway hook runtime is not currently
+available, so this contract does not enable third-party execution.
+
 The checked-in JSON schema carries this same table as
 `x-thegn-extension-support`; `thegn plugin check` applies it without launching
 the plugin.
