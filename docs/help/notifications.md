@@ -29,7 +29,8 @@ agent session ends, the worktree is removed, or the pipeline lane that raised it
 finishes. On startup thegn also clears the ones left behind by sessions that are
 no longer running or by worktrees that no longer exist. Pipeline lane rows carry
 their lane, so the inbox can group them, and they count as stale after 24 hours,
-as does any informational notification.
+as does any informational notification (judged by its priority after
+`[notifications.priority]` overrides).
 
 ### `agent_error_signatures`
 

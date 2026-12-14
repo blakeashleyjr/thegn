@@ -233,6 +233,45 @@ pub fn truncate_chars(value: &str, max_chars: usize, marker: &str) -> String {
     format!("{prefix}{marker}")
 }
 
+/// [`truncate_chars`] for text already escaped by [`render`] in `flavor`: if
+/// the cut lands inside an escape (a Slack `&amp;` entity or a lone Discord /
+/// CommonMark `\` marker), the partial escape is dropped instead of being
+/// sent as broken markup.
+pub fn truncate_escaped(
+    value: &str,
+    max_chars: usize,
+    marker: &str,
+    flavor: MarkdownFlavor,
+) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let marker: String = marker.chars().take(max_chars).collect();
+    let keep = max_chars.saturating_sub(marker.chars().count());
+    let mut prefix: String = value.chars().take(keep).collect();
+    match flavor {
+        MarkdownFlavor::Plain => {}
+        // Every `&` in Slack output opens an entity; an `&` with no closing
+        // `;` after it in the kept prefix is a split entity.
+        MarkdownFlavor::Slack => {
+            if let Some(amp) = prefix.rfind('&')
+                && !prefix[amp..].contains(';')
+            {
+                prefix.truncate(amp);
+            }
+        }
+        // Escapes are `\x` pairs, so an odd trailing run of backslashes ends
+        // in a marker whose escaped character was cut off.
+        MarkdownFlavor::Discord | MarkdownFlavor::CommonMark => {
+            let run = prefix.chars().rev().take_while(|&c| c == '\\').count();
+            if run % 2 == 1 {
+                prefix.pop();
+            }
+        }
+    }
+    format!("{prefix}{marker}")
+}
+
 fn sanitize(value: &str) -> String {
     value
         .chars()
@@ -372,6 +411,51 @@ mod tests {
         assert_eq!(result, "你好世界…");
         assert_eq!(result.chars().count(), 5);
         assert_eq!(truncate_chars("abc", 2, "…"), "a…");
+    }
+
+    #[test]
+    fn escaped_truncation_never_splits_an_escape() {
+        // Regression: cutting escaped text could leave `&am…` (Slack) or a lone
+        // `\` that escapes the marker (Discord).
+        let slack = "ab&amp;cd";
+        for max in 1..=slack.chars().count() {
+            let out = truncate_escaped(slack, max, "…", MarkdownFlavor::Slack);
+            assert!(out.chars().count() <= max, "{max}: {out}");
+            let body = out.trim_end_matches('…');
+            if let Some(amp) = body.rfind('&') {
+                assert!(body[amp..].contains(';'), "{max}: {out}");
+            }
+        }
+        assert_eq!(
+            truncate_escaped(slack, 5, "…", MarkdownFlavor::Slack),
+            "ab…"
+        );
+        assert_eq!(
+            truncate_escaped(slack, 8, "…", MarkdownFlavor::Slack),
+            "ab&amp;…"
+        );
+
+        let discord = r"a\*b\\cd";
+        assert_eq!(
+            truncate_escaped(discord, 3, "…", MarkdownFlavor::Discord),
+            "a…"
+        );
+        assert_eq!(
+            truncate_escaped(discord, 4, "…", MarkdownFlavor::Discord),
+            r"a\*…"
+        );
+        assert_eq!(
+            truncate_escaped(discord, 6, "…", MarkdownFlavor::Discord),
+            r"a\*b…"
+        );
+        assert_eq!(
+            truncate_escaped(discord, 7, "…", MarkdownFlavor::Discord),
+            r"a\*b\\…"
+        );
+        assert_eq!(
+            truncate_escaped("short", 10, "…", MarkdownFlavor::Discord),
+            "short"
+        );
     }
 
     #[test]

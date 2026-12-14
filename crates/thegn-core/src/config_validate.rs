@@ -1188,6 +1188,13 @@ fn sidebar_detail_warnings(cfg: &Config) -> Vec<String> {
 /// characters in user text are escaped.
 fn list_value_warnings(cfg: &Config) -> Vec<String> {
     let mut warnings = Vec::new();
+    let dnd = &cfg.notifications.dnd;
+    if !dnd.enabled && !dnd.windows.is_empty() {
+        warnings.push(
+            "notifications.dnd.windows is set but notifications.dnd.enabled = false; quiet hours are off (set enabled = true)"
+                .to_string(),
+        );
+    }
     for (i, value) in cfg.notifications.dnd.windows.iter().enumerate() {
         if crate::notification_route::parse_window(value).is_none() {
             warnings.push(format!(
@@ -3015,7 +3022,7 @@ template = "image:registry.example/dev:1"
     fn list_value_warnings_flag_bad_dnd_windows_and_unknown_providers() {
         assert!(list_value_warnings(&Config::default()).is_empty());
         let good = list_config(
-            "[notifications.dnd]\nwindows = [\"22:00-07:00\", \"mon-fri 09:00-17:00\", \"sat,sun 00:00-08:00\"]\n\
+            "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-07:00\", \"mon-fri 09:00-17:00\", \"sat,sun 00:00-08:00\"]\n\
              [usage]\nproviders = [\"codex\", \"claude\", \"antigravity\"]\n",
         );
         assert!(list_value_warnings(&good).is_empty());
@@ -3023,7 +3030,7 @@ template = "image:registry.example/dev:1"
         assert!(list_value_warnings(&empty).is_empty());
         for bad in ["25:00-01:00", "nonsense", ""] {
             let cfg = list_config(&format!(
-                "[notifications.dnd]\nwindows = [\"22:00-07:00\", {bad:?}]\n"
+                "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-07:00\", {bad:?}]\n"
             ));
             let warnings = list_value_warnings(&cfg);
             assert_eq!(warnings.len(), 1, "{bad:?}: {warnings:?}");
@@ -3037,6 +3044,19 @@ template = "image:registry.example/dev:1"
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("usage.providers[1]"), "{warnings:?}");
         assert!(warnings[0].contains("frobnicate"), "{warnings:?}");
+    }
+
+    #[test]
+    fn dnd_windows_without_enabled_warn_that_quiet_hours_are_off() {
+        let cfg = list_config("[notifications.dnd]\nwindows = [\"22:00-07:00\"]\n");
+        let warnings = list_value_warnings(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("notifications.dnd.enabled = false"),
+            "{warnings:?}"
+        );
+        let on = list_config("[notifications.dnd]\nenabled = true\nwindows = [\"22:00-07:00\"]\n");
+        assert!(list_value_warnings(&on).is_empty());
     }
 
     #[test]

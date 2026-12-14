@@ -2111,7 +2111,7 @@ in {
       type = lib.types.nullOr (lib.types.listOf lib.types.str);
       default = null;
       example = lib.literalExpression ''[ "22:00-07:00" "sat,sun 00:00-08:00" ]'';
-      description = "Do-not-disturb windows: \"HH:MM-HH:MM\" with optional leading weekdays (\"mon-fri 09:00-17:00\", \"sat,sun 00:00-08:00\"). Invalid entries are ignored with a load warning. Unset (null) = the binary's default.";
+      description = "Do-not-disturb windows: \"HH:MM-HH:MM\" with optional leading weekdays (\"mon-fri 09:00-17:00\", \"sat,sun 00:00-08:00\"). Only applied while notificationsDndEnabled = true. Invalid entries are ignored with a load warning. Unset (null) = the binary's default.";
     };
 
     notificationsDesktopMinUrgency = lib.mkOption {

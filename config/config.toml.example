@@ -2485,10 +2485,12 @@ active_mode = ""
 # Do-not-disturb / quiet hours (item 426). During DND, notifications below
 # `allow_priority` stay in the inbox but pop no desktop toast, in-app toast, or
 # sound. Toggle at runtime with Ctrl+Alt+d (the toggle overrides the schedule).
+#   enabled — turns the `windows` schedule on (default false: no quiet hours
+#             even when windows are listed; the runtime toggle still works).
 #   windows — "HH:MM-HH:MM" ranges (may wrap past midnight) with an optional
 #             leading weekday token ("Sat", "mon-fri", "sat,sun").
 # [notifications.dnd]
-# enabled = false
+# enabled = true
 # windows = ["22:00-08:00", "sat,sun 00:00-24:00"]
 # allow_priority = "alert"
 

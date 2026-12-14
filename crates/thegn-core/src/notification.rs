@@ -66,13 +66,15 @@ impl Notification {
 
     /// Whether this inbox row has aged out of the active notification surface.
     /// `now` and `created_at_ms` are Unix seconds despite the legacy field name.
+    /// `priority` is the row's effective priority (`NotificationsConfig::priority_of`,
+    /// which honours `[notifications.priority]` overrides).
     /// Info rows age out after a day; an attention row ages out only when a
     /// non-interactive lane wrote it, since a person's agent may still wait.
-    pub fn is_stale(&self, now: i64) -> bool {
+    pub fn is_stale(&self, now: i64, priority: Priority) -> bool {
         if now.saturating_sub(self.created_at_ms) <= STALE_AFTER_SECS {
             return false;
         }
-        self.kind.default_priority() == Priority::Info || self.lane_row().is_some()
+        priority == Priority::Info || self.lane_row().is_some()
     }
 
     /// Whether an unread attention row lost its cause while thegn was down: its
@@ -707,9 +709,9 @@ mod tests {
     fn info_notifications_age_out_after_one_day() {
         let now = 200_000;
         let row = stale_test_row(NotificationKind::WorktreeCreated, "", "ready", now - 86_400);
-        assert!(!row.is_stale(now));
+        assert!(!row.is_stale(now, row.kind.default_priority()));
         let old = stale_test_row(NotificationKind::WorktreeCreated, "", "ready", now - 86_401);
-        assert!(old.is_stale(now));
+        assert!(old.is_stale(now, old.kind.default_priority()));
     }
 
     #[test]
@@ -721,34 +723,49 @@ mod tests {
             "needs input",
             now - 90_000,
         );
-        assert!(!old_interactive.is_stale(now));
+        assert!(!old_interactive.is_stale(now, Priority::Alert));
         let old_hook = stale_test_row(
             NotificationKind::AgentAttention,
             "agent-hook:claude@/repo/wt",
             "needs input",
             now - 90_000,
         );
-        assert!(!old_hook.is_stale(now));
+        assert!(!old_hook.is_stale(now, Priority::Alert));
         let old_pipeline = stale_test_row(
             NotificationKind::AgentAttention,
             "escalation:42@abcdefg:awaiting-approval",
             "Pipeline lane needs you: THE-1 stage plan",
             now - 90_000,
         );
-        assert!(old_pipeline.is_stale(now));
+        assert!(old_pipeline.is_stale(now, Priority::Alert));
         let recent_pipeline = stale_test_row(
             NotificationKind::AgentAttention,
             "escalation:9@abcdefg:validation-failed",
             "Pipeline lane needs you",
             now - 10,
         );
-        assert!(!recent_pipeline.is_stale(now));
+        assert!(!recent_pipeline.is_stale(now, Priority::Alert));
     }
 
     #[test]
     fn other_old_notifications_are_not_stale() {
         let old = stale_test_row(NotificationKind::AgentFailed, "run-1", "failed", 1);
-        assert!(!old.is_stale(200_000));
+        assert!(!old.is_stale(200_000, old.kind.default_priority()));
+    }
+
+    #[test]
+    fn staleness_follows_priority_overrides() {
+        // Regression: `[notifications.priority]` overrides must drive aging, not
+        // the kind's built-in default.
+        let mut cfg = crate::config::NotificationsConfig::default();
+        cfg.priority
+            .insert("worktree_created".into(), "alert".into());
+        cfg.priority.insert("agent_failed".into(), "info".into());
+        let now = 200_000;
+        let promoted = stale_test_row(NotificationKind::WorktreeCreated, "", "ready", 1);
+        assert!(!promoted.is_stale(now, cfg.priority_of(promoted.kind)));
+        let demoted = stale_test_row(NotificationKind::AgentFailed, "run-1", "failed", 1);
+        assert!(demoted.is_stale(now, cfg.priority_of(demoted.kind)));
     }
 
     #[test]
