@@ -24092,7 +24092,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // The git filter line eats printable keys while editing.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.git.filter.as_ref().is_some_and(|f| f.editing)
                 {
                     let mut consumed = true;
@@ -24140,7 +24140,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Notifications filter editing.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Notifications
                     && panel_ui.notifications_filter_editing
                 {
@@ -24172,7 +24172,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Logs filter editing: intercept printable keys and routing.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Logs
                     && panel_ui.logs_filter_editing
                 {
@@ -24207,7 +24207,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Keys filter editing mirrors Logs, including Esc-clears.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Keys
                     && panel_ui.keys_filter_editing
                 {
@@ -24240,7 +24240,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Files filter editing: intercept printable keys and routing.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Files
                     && panel_ui.files_filter_editing
                 {
@@ -24273,7 +24273,7 @@ async fn event_loop<T: Terminal>(
                 }
                 // Tests filter editing lives in TestPanelState so it survives
                 // the panel's normal UI refreshes.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Tests
                     && panel_ui.tests.filter_editing
                 {
@@ -25364,7 +25364,7 @@ async fn event_loop<T: Terminal>(
                 // so the alert badges past LOC are reachable, Enter opens the
                 // focused item's detail view, Esc returns to the center;
                 // everything else is swallowed (bars never forward to a pane).
-                if bar_handler_may_consume_key(&focus, &forced_palette_action)
+                if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && !k.modifiers.contains(Modifiers::CTRL)
                     && !k.modifiers.contains(Modifiers::ALT)
                 {
@@ -25471,7 +25471,7 @@ async fn event_loop<T: Terminal>(
                 // While the inline file preview is open, the panel keys
                 // scroll/close it (esc closes, j/k & friends scroll) instead of
                 // walking the file tree behind it.
-                if panel_handler_may_consume_key(&focus, &forced_palette_action)
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Files
                     && panel_ui.file_preview.is_some()
                 {
@@ -33163,14 +33163,14 @@ fn dispatch_forced_palette_action(
 
 fn bar_handler_may_consume_key(
     focus: &crate::focus::FocusState,
-    forced_palette_action: &Option<crate::keymap::Action>,
+    forced_palette_action: Option<&crate::keymap::Action>,
 ) -> bool {
     forced_palette_action.is_none() && focus.bar()
 }
 
 fn panel_handler_may_consume_key(
     focus: &crate::focus::FocusState,
-    forced_palette_action: &Option<crate::keymap::Action>,
+    forced_palette_action: Option<&crate::keymap::Action>,
 ) -> bool {
     forced_palette_action.is_none() && focus.panel()
 }
@@ -33419,9 +33419,9 @@ mod plugin_action_preemption_tests {
     #[test]
     fn bar_and_panel_filters_leave_plugin_actions_for_dispatch() {
         let source = include_str!("run.rs");
-        assert!(source.contains("if bar_handler_may_consume_key(&focus, &forced_palette_action)"));
+        assert!(source.contains("if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())"));
         assert!(source.contains(
-            "if panel_handler_may_consume_key(&focus, &forced_palette_action)\n                    && panel_ui.open == crate::panel::Section::Files\n                    && panel_ui.file_preview.is_some()"
+            "if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())\n                    && panel_ui.open == crate::panel::Section::Files\n                    && panel_ui.file_preview.is_some()"
         ));
 
         let filters = source
@@ -33431,7 +33431,7 @@ mod plugin_action_preemption_tests {
             .expect("panel filter handlers");
         assert_eq!(
             filters
-                .matches("if panel_handler_may_consume_key(&focus, &forced_palette_action)")
+                .matches("if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())")
                 .count(),
             6,
             "every panel filter handler must leave forced plugin actions for dispatch"
@@ -33500,14 +33500,14 @@ mod plugin_action_preemption_tests {
                     assert!(focus.bar());
                     assert!(!super::bar_handler_may_consume_key(
                         &focus,
-                        &forced_palette_action
+                        forced_palette_action.as_ref()
                     ));
                 }
                 crate::focus::Zone::Panel => {
                     assert!(focus.panel());
                     assert!(!super::panel_handler_may_consume_key(
                         &focus,
-                        &forced_palette_action
+                        forced_palette_action.as_ref()
                     ));
                 }
                 _ => unreachable!(),
