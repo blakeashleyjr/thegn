@@ -2,6 +2,7 @@
 
 use crate::sandbox::output_and_stderr_with_timeout;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,11 @@ fn cache() -> &'static Mutex<Option<Cached>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+fn cache_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
 fn probe_guard() -> &'static Mutex<()> {
     static PROBE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
     PROBE_GUARD.get_or_init(|| Mutex::new(()))
@@ -130,17 +136,29 @@ fn cache_fresh(status: &UsernsStatus, age: Duration) -> bool {
 
 /// Run the shared probe and memoize Present indefinitely and negative answers for 30 seconds.
 pub fn status() -> UsernsStatus {
-    memoized_status(cache(), probe_guard(), probe_uncached)
+    memoized_status(cache(), probe_guard(), cache_generation(), probe_uncached)
 }
 
 fn memoized_status(
     cache: &Mutex<Option<Cached>>,
     probe_guard: &Mutex<()>,
+    generation: &AtomicU64,
     probe: impl FnOnce() -> (UsernsStatus, Option<PathBuf>),
 ) -> UsernsStatus {
     let _probe_guard = probe_guard
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    memoized_status_after_guard(cache, generation, probe, || {})
+}
+
+fn memoized_status_after_guard(
+    cache: &Mutex<Option<Cached>>,
+    generation: &AtomicU64,
+    probe: impl FnOnce() -> (UsernsStatus, Option<PathBuf>),
+    before_cache_read: impl FnOnce(),
+) -> UsernsStatus {
+    let generation_at_start = generation.load(Ordering::Acquire);
+    before_cache_read();
     {
         let slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(cached) = slot.as_ref()
@@ -150,20 +168,25 @@ fn memoized_status(
         }
     }
     let (result, path) = probe();
-    *cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Cached {
-        status: result.clone(),
-        path,
-        at: Instant::now(),
-    });
+    let mut slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if generation.load(Ordering::Acquire) == generation_at_start {
+        *slot = Some(Cached {
+            status: result.clone(),
+            path,
+            at: Instant::now(),
+        });
+    }
     result
 }
 
 /// Forget the process memo after an explicit caller-requested availability recheck.
 pub(crate) fn clear_status_cache() {
-    let _probe_guard = probe_guard()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cache()
+    invalidate_memo(cache(), cache_generation());
+}
+
+fn invalidate_memo(cache: &Mutex<Option<Cached>>, generation: &AtomicU64) {
+    generation.fetch_add(1, Ordering::AcqRel);
+    *cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
@@ -262,6 +285,8 @@ fn is_setuid(_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::sync::Arc;
     #[test]
     fn classifies_restricted_ubuntu_apparmor() {
@@ -345,16 +370,85 @@ mod tests {
     #[test]
     fn status_waits_for_cache_lock_contention_instead_of_returning_unknown() {
         let cache = Arc::new(Mutex::new(None));
-        let probe_guard = Arc::new(Mutex::new(()));
+        let generation = Arc::new(AtomicU64::new(0));
         let held = cache.lock().unwrap();
         let worker_cache = Arc::clone(&cache);
+        let worker_generation = Arc::clone(&generation);
+        let (attempted_tx, attempted_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            memoized_status_after_guard(
+                &worker_cache,
+                &worker_generation,
+                || (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap"))),
+                || attempted_tx.send(()).unwrap(),
+            )
+        });
+        attempted_rx.recv().unwrap();
+        drop(held);
+        assert_eq!(worker.join().unwrap(), UsernsStatus::Available);
+    }
+
+    #[test]
+    fn refresh_during_probe_does_not_repopulate_stale_cache() {
+        let cache = Arc::new(Mutex::new(None));
+        let generation = Arc::new(AtomicU64::new(0));
+        let probe_guard = Arc::new(Mutex::new(()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_cache = Arc::clone(&cache);
+        let worker_generation = Arc::clone(&generation);
         let worker_guard = Arc::clone(&probe_guard);
         let worker = std::thread::spawn(move || {
-            memoized_status(&worker_cache, &worker_guard, || {
+            memoized_status(&worker_cache, &worker_guard, &worker_generation, || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                (UsernsStatus::Denied(BwrapFailure::NoPermissionNs), None)
+            })
+        });
+        started_rx.recv().unwrap();
+        invalidate_memo(&cache, &generation);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            worker.join().unwrap(),
+            UsernsStatus::Denied(BwrapFailure::NoPermissionNs)
+        );
+        assert!(cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn overlapping_status_requests_share_one_probe() {
+        let cache = Arc::new(Mutex::new(None));
+        let generation = Arc::new(AtomicU64::new(0));
+        let probe_guard = Arc::new(Mutex::new(()));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_cache = Arc::clone(&cache);
+        let first_generation = Arc::clone(&generation);
+        let first_guard = Arc::clone(&probe_guard);
+        let first_probes = Arc::clone(&probes);
+        let first = std::thread::spawn(move || {
+            memoized_status(&first_cache, &first_guard, &first_generation, || {
+                first_probes.fetch_add(1, Ordering::Relaxed);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
                 (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap")))
             })
         });
-        drop(held);
-        assert_eq!(worker.join().unwrap(), UsernsStatus::Available);
+        started_rx.recv().unwrap();
+        let second_cache = Arc::clone(&cache);
+        let second_generation = Arc::clone(&generation);
+        let second_guard = Arc::clone(&probe_guard);
+        let second_probes = Arc::clone(&probes);
+        let second = std::thread::spawn(move || {
+            memoized_status(&second_cache, &second_guard, &second_generation, || {
+                second_probes.fetch_add(1, Ordering::Relaxed);
+                (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap")))
+            })
+        });
+        release_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), UsernsStatus::Available);
+        assert_eq!(second.join().unwrap(), UsernsStatus::Available);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
     }
 }

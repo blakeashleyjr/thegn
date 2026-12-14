@@ -81,6 +81,38 @@ fn passthrough_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     )
 }
 
+fn shell_words(script: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in script.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            word.push(ch);
+            escaped = true;
+        } else if quote == Some(ch) {
+            word.push(ch);
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            word.push(ch);
+            quote = Some(ch);
+        } else if quote.is_none() && ch.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
 /// The command words of a shell script body: the first real word of each
 /// command in the pipeline/list, skipping pass-throughs.
 ///
@@ -98,7 +130,8 @@ fn script_command_words(script: &str) -> Vec<String> {
     {
         let mut passthrough: Option<String> = None;
         let mut skip_value = false;
-        for tok in part.split_whitespace() {
+        for tok in shell_words(part) {
+            let tok = tok.as_str();
             if skip_value {
                 skip_value = false;
                 continue;

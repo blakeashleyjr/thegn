@@ -242,6 +242,24 @@ pub fn symlink_file_target_bytes(target: &[u8], link: &Path) -> std::io::Result<
     }
 }
 
+/// Create a UTF-8-visible symlink whose target directory has a non-UTF-8 name.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_non_utf8_dir(parent: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let target = parent.join(std::ffi::OsString::from_vec(b"nonutf8-\xff".to_vec()));
+        std::fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((parent, link));
+        Ok(false)
+    }
+}
+
 /// Set the executable bit in a mode fixture, returning false when the host
 /// platform has no portable executable-bit operation.
 #[cfg(any(test, feature = "test-utils"))]

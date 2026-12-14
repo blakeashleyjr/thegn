@@ -1036,15 +1036,7 @@ fn parse_layer(
     // fallback is never allowed to become an admitted value.
     let _: Config = toml::from_str(&normalized.body)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::SchemaInvalid))?;
-    if config_validate::validate_diagnostics_with_policy(
-        body,
-        config_validate::UnknownKeys::RejectSecurityRelevant,
-    )
-    .iter()
-    .any(|diagnostic| {
-        diagnostic.severity == config_validate::ValidationSeverity::Error
-            && diagnostic.message.contains("invalid ref glob")
-    }) {
+    if config_validate::has_invalid_deny_ref_patterns(&normalized.body) {
         return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
     }
     let diagnostics = bounded_diagnostics(

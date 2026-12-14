@@ -774,13 +774,11 @@ fn mount_exposure_warnings(
         .filter_map(|(label, spec)| {
             crate::sandbox_mounts::parse_mount_checked(spec)
                 .ok()
-                .map(|mut mount| {
-                    mount.host = crate::sandbox_runtime_escape::canonical_or_normalized(
+                .map(|mount| {
+                    let host = crate::sandbox_runtime_escape::canonical_or_normalized(
                         std::path::Path::new(&mount.host),
-                    )
-                    .to_string_lossy()
-                    .into_owned();
-                    (label.as_str(), spec.as_str(), mount)
+                    );
+                    (label.as_str(), spec.as_str(), mount, host)
                 })
         })
         .collect();
@@ -789,6 +787,14 @@ fn mount_exposure_warnings(
         canonical_runtime.as_deref(),
         &canonical_home,
     )
+}
+
+/// Admission needs this one filesystem-free semantic check from the richer
+/// validation diagnostics, which also inspect configured paths on disk.
+pub(crate) fn has_invalid_deny_ref_patterns(body: &str) -> bool {
+    toml::from_str::<Config>(body)
+        .ok()
+        .is_some_and(|cfg| !invalid_deny_ref_patterns(&cfg).is_empty())
 }
 
 fn validate_normalized(body: &str) -> Vec<String> {
@@ -3637,28 +3643,44 @@ sidebar_workspace_sort = "attention"
         assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn mount_exposure_warning_resolves_symlinked_host_and_runtime_paths() {
-        let root = std::env::temp_dir().join(format!(
-            "thegn-mount-warning-{}",
-            std::process::id()
-        ));
-        if root.exists() {
-            std::fs::remove_dir_all(&root).unwrap();
-        }
-        let real_run = root.join("real/run");
-        let runtime = real_run.join("user/1000");
+    fn mount_exposure_warning_resolves_symlinked_mount_source() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let runtime = fixture.real_path().join("user/1000");
         std::fs::create_dir_all(&runtime).unwrap();
-        std::os::unix::fs::symlink(&real_run, root.join("run-link")).unwrap();
-
         let mut cfg = Config::default();
-        cfg.sandbox.mounts = vec![root.join("run-link").display().to_string()];
-        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), &root);
+        cfg.sandbox.mounts = vec![fixture.path().display().to_string()];
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), fixture.real_path());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+    }
 
-        std::fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn mount_exposure_warning_resolves_symlinked_runtime_dir() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let runtime = fixture.path().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec![fixture.real_path().display().to_string()];
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), fixture.real_path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    fn mount_exposure_warning_preserves_non_utf8_resolved_source_bytes() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let alias = fixture.real_path().join("runtime-alias");
+        if !crate::testenv::symlink_non_utf8_dir(fixture.real_path(), &alias).unwrap() {
+            return;
+        }
+        let runtime = std::fs::read_link(&alias).unwrap().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec![alias.join("user").display().to_string()];
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), fixture.real_path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
     }
 
     #[test]

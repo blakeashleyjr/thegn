@@ -423,3 +423,12 @@ fn passthrough_option_values_do_not_hide_the_runtime() {
         Backend::PodmanRootful
     );
 }
+
+#[test]
+fn quoted_env_chdir_value_cannot_become_a_runtime_command() {
+    let argv = ["sh", "-lc", "env -C \"/tmp/path with podman\" sh"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(observed(&argv), Backend::None);
+}
