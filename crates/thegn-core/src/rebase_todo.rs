@@ -315,10 +315,12 @@ pub fn retag(
         let Some(&first) = hits.first() else {
             return Err(TodoError::ShaNotFound((*target).to_string()));
         };
-        if hits
+        let longest = hits
             .iter()
-            .any(|&i| !sha_matches(&out[i].sha, &out[first].sha))
-        {
+            .max_by_key(|&&i| out[i].sha.len())
+            .map(|&i| out[i].sha.as_str())
+            .unwrap_or(&out[first].sha);
+        if hits.iter().any(|&i| !sha_matches(&out[i].sha, longest)) {
             return Err(TodoError::Ambiguous((*target).to_string()));
         }
         for i in hits {
@@ -899,6 +901,19 @@ mod tests {
         assert_eq!(got[0].action, TodoAction::Drop);
         assert_eq!(got[1].action, TodoAction::Pick);
         assert_eq!(got[2].action, TodoAction::Drop);
+    }
+
+    #[test]
+    fn retag_checks_every_match_against_the_longest_sha() {
+        let shared_prefix = vec![
+            commit(TodoAction::Pick, "abcd", "abbreviated"),
+            commit(TodoAction::Pick, "abcd1", "one"),
+            commit(TodoAction::Pick, "abcd2", "two"),
+        ];
+        assert_eq!(
+            retag(&shared_prefix, &["abcd"], TodoAction::Drop).unwrap_err(),
+            TodoError::Ambiguous("abcd".into())
+        );
     }
 
     #[test]

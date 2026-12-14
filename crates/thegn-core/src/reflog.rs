@@ -61,7 +61,9 @@
 //! whose pre-state is the entry just older than the start (the branch before
 //! the rebase) and whose post-state is the finish entry's sha. A span that
 //! contains one of our marks, or whose start lies outside the read window, is
-//! not grouped (each entry stays its own step).
+//! incomplete and kept out of the user-action walk. If only the pre-rebase row
+//! is outside the window, undo safely has no target while redo can still use
+//! the finish sha.
 
 /// What a reflog entry did, parsed from its `%gs` subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +317,15 @@ enum Step {
     User,
 }
 
+/// Open undo provenance. Reset polarity is inferred from the pre-state sha;
+/// checkout marks carry explicit polarity and must not participate in that
+/// comparison even when both actions share a sha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenUndo<'a> {
+    Reset(Option<&'a str>),
+    Checkout,
+}
+
 /// Every entry's [`Step`], plus each user step's pre-state: the index of the
 /// entry holding the state from before that action (the next-older entry,
 /// or for a grouped rebase the entry just older than its start).
@@ -333,7 +344,7 @@ struct Steps {
 /// rebases are then folded into one step (see the module docs).
 fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
     let mut steps = vec![Step::Noise; entries.len()];
-    let mut open: Vec<Option<&str>> = Vec::new();
+    let mut open: Vec<OpenUndo<'_>> = Vec::new();
     for i in (0..entries.len()).rev() {
         steps[i] = match &entries[i].action {
             ReflogAction::Other => Step::Noise,
@@ -343,15 +354,17 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
                 Step::RedoMark
             }
             ReflogAction::OurCheckout { redo: false, .. } => {
-                open.push(entries.get(i + 1).map(|p| p.sha.as_str()));
+                open.push(OpenUndo::Checkout);
                 Step::UndoMark
             }
             ReflogAction::Reset { to } if marks.contains(to) => {
-                if matches!(open.last(), Some(Some(pre)) if sha_matches(to, pre)) {
+                if matches!(open.last(), Some(OpenUndo::Reset(Some(pre))) if sha_matches(to, pre)) {
                     open.pop();
                     Step::RedoMark
                 } else {
-                    open.push(entries.get(i + 1).map(|p| p.sha.as_str()));
+                    open.push(OpenUndo::Reset(
+                        entries.get(i + 1).map(|p| p.sha.as_str()),
+                    ));
                     Step::UndoMark
                 }
             }
@@ -361,14 +374,41 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
     let mut pre: Vec<usize> = (1..=entries.len()).collect();
     let mut i = 0;
     while i < entries.len() {
-        if steps[i] == Step::User
-            && let Some(start) = rebase_start_for(entries, &steps, i)
-        {
-            for step in &mut steps[i + 1..=start] {
-                *step = Step::Noise;
+        if steps[i] == Step::User && rebase_phase(&entries[i].raw) == Some("finish") {
+            if let Some(start) = rebase_start_for(entries, &steps, i) {
+                if start + 1 < entries.len() {
+                    for step in &mut steps[i + 1..=start] {
+                        *step = Step::Noise;
+                    }
+                    pre[i] = start + 1;
+                } else {
+                    // The start is present but its older pre-rebase row was
+                    // truncated. Keep the span grouped: redo can still use
+                    // the finish sha, while undo gets no unsafe fallback.
+                    for step in &mut steps[i + 1..=start] {
+                        *step = Step::Noise;
+                    }
+                    pre[i] = entries.len();
+                }
+                i = start + 1;
+            } else {
+                // A finished span whose start was truncated is incomplete too.
+                // Keep every contiguous rebase phase out of the user-action
+                // walk; otherwise repeated undo can stop at a half-rebased pick.
+                let end = (i + 1..entries.len())
+                    .take_while(|&j| {
+                        rebase_phase(&entries[j].raw).is_some()
+                            || matches!(steps[j], Step::UndoMark | Step::RedoMark)
+                    })
+                    .last()
+                    .unwrap_or(i);
+                for j in i..=end {
+                    if rebase_phase(&entries[j].raw).is_some() {
+                        steps[j] = Step::Noise;
+                    }
+                }
+                i = end + 1;
             }
-            pre[i] = start + 1;
-            i = start + 1;
         } else {
             i += 1;
         }
@@ -910,6 +950,41 @@ mod tests {
     }
 
     #[test]
+    fn checkout_undo_and_reset_undo_keep_distinct_provenance() {
+        // Base A, create feat at A, commit B on feat, then check out main at A.
+        // Undoing the checkout returns to feat at B; the next undo resets feat
+        // to A. That reset must not be mistaken for a redo of the checkout.
+        let checkout_to_feat = "checkout: moving from main to feat";
+        let checkout_to_main = "checkout: moving from feat to main";
+        let mut entries = vec![
+            entry("aaa1", checkout_to_main),
+            entry("bbb2", "commit: one"),
+            entry("aaa1", checkout_to_feat),
+            entry("ppp0", "commit: base"),
+        ];
+        let mut m = OurMarks::default();
+
+        assert_eq!(
+            plan_undo(&entries, &m),
+            checkout_plan("feat", checkout_to_main, false)
+        );
+        entries.insert(0, our_checkout("bbb2", "feat", false));
+        assert_eq!(plan_undo(&entries, &m), hard_reset("aaa1", "commit: one"));
+        assert_eq!(
+            plan_redo(&entries, &m),
+            checkout_plan("main", checkout_to_main, true)
+        );
+
+        entries.insert(0, reset_to("aaa1"));
+        m = marks(&["aaa1"]);
+        assert_eq!(
+            plan_undo(&entries, &m),
+            checkout_plan("main", checkout_to_feat, false)
+        );
+        assert_eq!(plan_redo(&entries, &m), hard_reset("bbb2", "commit: one"));
+    }
+
+    #[test]
     fn undo_walks_back_through_branch_flips_at_one_sha() {
         // Two user checkouts between branches on the same tip: undoing both
         // must walk back through each, never treating our second undo (which
@@ -990,13 +1065,37 @@ mod tests {
     }
 
     #[test]
-    fn rebase_without_its_start_in_the_window_is_not_grouped() {
+    fn rebase_without_its_start_in_the_window_is_not_walked_pick_by_pick() {
         let mut entries = rebased();
         entries.truncate(3); // finish, pick two, pick one — start cut off.
         assert_eq!(
             plan_undo(&entries, &OurMarks::default()),
-            hard_reset("rrr2", "rebase -i (finish): returning to refs/heads/main")
+            UndoPlan::Nothing
         );
+    }
+
+    #[test]
+    fn truncated_rebase_stays_hidden_after_undo_and_redo_push_out_its_start() {
+        let finish = "rebase -i (finish): returning to refs/heads/main";
+        let mut entries = vec![entry("rrr2", finish)];
+        for n in (0..97).rev() {
+            entries.push(entry(&format!("pick{n}"), &format!("rebase -i (pick): {n}")));
+        }
+        entries.push(entry("ppp0", "rebase -i (start): checkout HEAD~97"));
+        entries.push(entry("bbb2", "commit: before rebase"));
+        assert_eq!(entries.len(), 100);
+
+        assert_eq!(plan_undo(&entries, &OurMarks::default()), hard_reset("bbb2", finish));
+        entries.insert(0, reset_to("bbb2"));
+        entries.truncate(100);
+        let mut m = marks(&["bbb2"]);
+
+        assert_eq!(plan_redo(&entries, &m), hard_reset("rrr2", finish));
+        entries.insert(0, reset_to("rrr2"));
+        entries.truncate(100);
+        m = marks(&["bbb2", "rrr2"]);
+
+        assert_eq!(plan_undo(&entries, &m), UndoPlan::Nothing);
     }
 
     #[test]

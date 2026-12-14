@@ -22,12 +22,17 @@ Linear: THE-3529 (HUNT-core-83 follow-ups)
   those entries as our undo/redo marks with explicit polarity. Sha+branch
   marks were rejected: a redo replays the user's original checkout entry
   verbatim (same sha, same branch), so a stored pair would also match the
-  user's own entry.
+  user's own entry. Checkout marks stay on the open undo stack but cannot
+  establish reset polarity by sha, even when a later reset has the same target.
 - A `rebase … (finish)` entry and every entry down to its matching
   `rebase … (start)` are one user action: undo resets to the entry just older
   than the start, redo resets to the finish sha. Spans containing one of our
-  marks, or whose start is outside the 100-entry window, are not grouped.
+  marks, or whose start is outside the 100-entry window, do not expose their
+  individual picks as undo steps. If the start remains but the pre-rebase row
+  is truncated, redo still targets the finish sha and undo returns no plan
+  rather than falling back to a pick.
 - `move_entry`/`place_fixup` return `TodoError::Ambiguous` when a sha matches
   more than one todo row; `retag` does so when the matches are distinct
-  commits. The rebase editor moves the cursor row by index
+  commits, checking all hits against the longest match to avoid non-transitive
+  prefix comparisons. The rebase editor moves the cursor row by index
   (`move_entry_at`).

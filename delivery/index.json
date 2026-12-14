@@ -3682,6 +3682,18 @@
       "summary": "Structured usage reasons, readable identity labels, and truthful network-consent state; remote Mac verification remains."
     },
     {
+      "change": "undo-checkout-and-rebase-steps",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3529",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Undo checkout and finished-rebase actions as walkable steps, reject ambiguous todo SHA targets, and guard truncated reflog spans."
+    },
+    {
       "change": "undo-redo-worktree-provenance",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
