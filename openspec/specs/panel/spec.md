@@ -53,6 +53,19 @@ The right panel SHALL present switchable tabs (e.g. Git / Work / System) each co
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Sandbox state stays visible at every panel width
+
+The Sandbox section SHALL show the active worktree's pinned isolation profile
+and any startup orphan-container cleanup notice at Normal, Half, and Full
+widths.
+
+#### Scenario: Widen the Sandbox section
+
+- **WHEN** the Sandbox section has a pinned profile and a startup orphan cleanup
+  notice, and the panel is Full width
+- **THEN** it shows both pieces of state alongside the container and timeline
+  view
+
 ### Requirement: Plain terminal contexts omit Git noise
 
 Hydration SHALL classify a local cwd outside a Git work tree as NotARepo on a

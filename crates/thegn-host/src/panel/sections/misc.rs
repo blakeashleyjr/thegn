@@ -1082,12 +1082,7 @@ fn sandbox_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     }
     let (model, deep) = (ctx.model, ctx.deep());
     let mut rows: Vec<PanelRow> = Vec::new();
-    if let Some(profile) = model.active_sandbox_profile_pin.as_deref() {
-        rows.push(PanelRow::plain(Line::segs(vec![
-            seg(g(), "isolation  "),
-            seg(f(), format!("{profile} (pinned for this worktree)")),
-        ])));
-    }
+    rows.extend(sandbox_state_rows(model));
     // Full remote-placement detail (ssh:host, k8s:ns/pod, sprite:<id>); the
     // tab bar carries only the terse kind chip. Local worktrees show nothing.
     if let Some(placement) = &model.active_placement_label {
@@ -1189,26 +1184,6 @@ fn sandbox_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
             }
         }
     }
-    // Startup orphan GC notice (shown until the next model hydration clears it).
-    if !model.startup_orphans_removed.is_empty() {
-        rows.push(PanelRow::blank());
-        rows.push(PanelRow::plain(Line::segs(vec![
-            seg(hue(Hue::Amber), "⚠"),
-            seg(
-                g(),
-                format!(
-                    " removed {} orphan container(s) at startup",
-                    model.startup_orphans_removed.len()
-                ),
-            ),
-        ])));
-        for name in &model.startup_orphans_removed {
-            rows.push(PanelRow::plain(Line::segs(vec![
-                sp(2),
-                seg(d(), name.clone()),
-            ])));
-        }
-    }
     // Deep views: every container on the machine — but only under the
     // System-tab "all" toggle (`g`). By default the Sandbox section is scoped
     // to this worktree's own sandbox (the health block above), so a sibling
@@ -1276,6 +1251,7 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     let model = ctx.model;
     let cols = ctx.cols;
     let mut rows: Vec<PanelRow> = Vec::new();
+    rows.extend(sandbox_state_rows(model));
 
     if let Some(placement) = &model.active_placement_label {
         rows.push(PanelRow::plain(Line::segs(vec![
@@ -1410,6 +1386,38 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     );
     if let Some(row) = sandbox_hint(ctx, show_all) {
         rows.push(row);
+    }
+    rows
+}
+
+/// Sandbox state that must remain visible at every panel width.
+fn sandbox_state_rows(model: &crate::chrome::FrameModel) -> Vec<PanelRow> {
+    let mut rows = Vec::new();
+    if let Some(profile) = model.active_sandbox_profile_pin.as_deref() {
+        rows.push(PanelRow::plain(Line::segs(vec![
+            seg(g(), "isolation  "),
+            seg(f(), format!("{profile} (pinned for this worktree)")),
+        ])));
+    }
+    // Startup orphan GC notice (shown until the next model hydration clears it).
+    if !model.startup_orphans_removed.is_empty() {
+        rows.push(PanelRow::blank());
+        rows.push(PanelRow::plain(Line::segs(vec![
+            seg(hue(Hue::Amber), "⚠"),
+            seg(
+                g(),
+                format!(
+                    " removed {} orphan container(s) at startup",
+                    model.startup_orphans_removed.len()
+                ),
+            ),
+        ])));
+        for name in &model.startup_orphans_removed {
+            rows.push(PanelRow::plain(Line::segs(vec![
+                sp(2),
+                seg(d(), name.clone()),
+            ])));
+        }
     }
     rows
 }
@@ -1559,6 +1567,38 @@ mod tests {
             rows: 30,
         };
         assert!(!text(&sandbox_full_with(&ctx, false)).contains("postgres-dev"));
+    }
+
+    #[test]
+    fn full_view_keeps_pinned_profile_and_startup_orphan_notice() {
+        let model = FrameModel {
+            active_sandbox_profile_pin: Some("sealed".into()),
+            startup_orphans_removed: vec!["thegn-stale".into()],
+            ..model_with_containers()
+        };
+        let ui = PanelUi {
+            open: Section::Sandbox,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 100,
+            rows: 30,
+        };
+
+        let rendered = text(&sandbox_full_with(&ctx, false));
+
+        assert!(
+            rendered.contains("sealed (pinned for this worktree)"),
+            "full sandbox view omitted profile pin: {rendered}"
+        );
+        assert!(
+            rendered.contains("removed 1 orphan container(s) at startup"),
+            "full sandbox view omitted orphan notice: {rendered}"
+        );
+        assert!(rendered.contains("thegn-stale"), "orphan name: {rendered}");
     }
 
     #[test]
