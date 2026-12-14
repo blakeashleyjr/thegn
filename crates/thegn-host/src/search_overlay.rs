@@ -108,6 +108,7 @@ pub struct SearchReplaceOverlay {
     current: Arc<AtomicU64>,
     searching: bool,
     truncated: bool,
+    skipped_errors: usize,
     regex_error: Option<String>,
     dirty: bool,
     status: Option<String>,
@@ -153,6 +154,7 @@ impl SearchReplaceOverlay {
             current: Arc::new(AtomicU64::new(0)),
             searching: false,
             truncated: false,
+            skipped_errors: 0,
             regex_error: None,
             dirty: false,
             status: None,
@@ -182,6 +184,7 @@ impl SearchReplaceOverlay {
         self.scroll = 0;
         self.total_matches = 0;
         self.truncated = false;
+        self.skipped_errors = 0;
         self.status = None;
         self.validate();
         self.searching = !self.query.is_empty() && self.regex_error.is_none();
@@ -461,6 +464,9 @@ impl SearchReplaceOverlay {
                 self.truncated = true;
             }
             if batch.done {
+                self.skipped_errors = batch.skipped_errors;
+            }
+            if batch.done {
                 self.searching = false;
                 dirty = true;
             }
@@ -659,6 +665,9 @@ impl SearchReplaceOverlay {
         if self.truncated {
             foot.push_str(" · truncated");
         }
+        if self.skipped_errors > 0 {
+            foot.push_str(&format!(" · {} unreadable/error entries skipped", self.skipped_errors));
+        }
         if let Some(st) = &self.status {
             foot = st.clone();
         }
@@ -749,6 +758,7 @@ mod tests {
             matches,
             done: true,
             truncated: false,
+            skipped_errors: 0,
         });
         o.drain();
     }
@@ -832,6 +842,7 @@ mod tests {
             matches: vec![m("a.rs", 1, "x", 0, 1)],
             done: true,
             truncated: false,
+            skipped_errors: 0,
         });
         o.drain();
         assert_eq!(o.total_matches, 0);
@@ -930,8 +941,24 @@ mod tests {
             matches: vec![m("a", 1, "x", 0, 1)],
             done: true,
             truncated: true,
+            skipped_errors: 0,
         });
         o.drain();
         assert!(o.truncated);
+    }
+
+    #[test]
+    fn skipped_error_count_is_kept_from_the_final_batch() {
+        let mut o = overlay();
+        o.push_char('x');
+        let _ = o.tx.send(SearchBatch {
+            sg: o.search_gen,
+            matches: Vec::new(),
+            done: true,
+            truncated: false,
+            skipped_errors: 2,
+        });
+        o.drain();
+        assert_eq!(o.skipped_errors, 2);
     }
 }

@@ -86,7 +86,7 @@ pub(crate) fn build_search_sources(
             let label = source_label(worktree, tab_title, &pane_name);
             let emulator = pane.emulator();
             let lines = emulator
-                .scrollback_text(SEARCH_HISTORY_MAX_LINES, true)
+                .search_text(SEARCH_HISTORY_MAX_LINES)
                 .unwrap_or_else(|| {
                     let Some(grid) = emulator.grid_snapshot() else {
                         return Vec::new();
@@ -413,6 +413,27 @@ mod tests {
                 .iter()
                 .any(|item| item.line.contains("ssh"))
         );
+    }
+
+    #[test]
+    fn fresh_pane_search_joins_wrapped_screen_rows() {
+        let (session, mut panes) = fixture();
+        let text = "x".repeat(180);
+        panes.table.get_mut(&1).expect("fixture pane").feed(text.as_bytes());
+
+        let sources = build_search_sources(SearchScope::Pane(1), &session, &panes, 1);
+        let history = &sources[0].2;
+        let lines: Vec<_> = history.iter().collect();
+        assert!(lines.iter().any(|line| line == &text), "{lines:?}");
+
+        let source_refs = [(sources[0].0, sources[0].1.as_str(), history)];
+        let mut engine = thegn_core::search::SearchEngine::new(SearchScope::Pane(1), 20);
+        engine.set_query(&text[75..85], &source_refs);
+        let hit = engine.matches().first().expect("query spans a physical wrap");
+        assert!(panes.table[&1]
+            .emulator()
+            .locate_line_span(&hit.line, hit.from_tail)
+            .is_some());
     }
 
     #[test]

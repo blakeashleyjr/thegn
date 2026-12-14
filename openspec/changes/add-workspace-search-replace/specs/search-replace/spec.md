@@ -11,7 +11,10 @@ edit MUST supersede the previous search via a generation token, stale batches
 MUST be discarded at the drain, and the worker MUST observe cancellation
 between batches so an abandoned search stops consuming CPU. The result set
 MUST be bounded by `[search] max_results` with an explicit truncation
-indicator, and an idle open surface MUST cost nothing (no polling, no ticks).
+indicator. Filesystem walk and read errors MUST be counted and surfaced in the
+CLI footer or overlay status so a partial result set is not presented as
+complete. Individual read failures MUST NOT fail the whole search. An idle
+open surface MUST cost nothing (no polling, no ticks).
 
 #### Scenario: Results stream while the user types
 
@@ -25,6 +28,12 @@ indicator, and an idle open surface MUST cost nothing (no polling, no ticks).
 - **WHEN** a search over a large worktree is running
 - **THEN** the loop keeps compositing frames, results arrive via channel
   drains on waker pulses, and an idle wake still yields a `Skip` render plan
+
+#### Scenario: Filesystem errors identify incomplete results
+
+- **WHEN** a workspace search encounters an unreadable file or a walk error
+- **THEN** the search continues and reports how many filesystem entries were
+  skipped because of errors
 
 ### Requirement: A dedicated surface previews and selectively applies replacements
 

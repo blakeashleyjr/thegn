@@ -76,6 +76,8 @@ When more matches exist than `--max` (default `[search] max_results`) allows,
 the output is marked `(truncated)` and `--apply` is refused rather than
 replacing only the first matches — re-run with `--max 0` (no cap) or a larger
 `--max` to replace every match.
+Filesystem walk and read errors are counted in the CLI output, and the results
+are marked as potentially incomplete.
 Structural results have a separate 5,000 match provider bound that `--max 0`
 cannot raise; narrow the structural query when that limit is reported. For
 structural JSON queries, the array stays on stdout and a truncation notice goes
