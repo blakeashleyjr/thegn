@@ -33,7 +33,10 @@ pub fn parse_blame_porcelain(text: &str) -> Vec<BlameRow> {
     while let Some(header) = lines.next() {
         // Each group starts with "<40-sha> <orig> <final> [<num-lines>]".
         let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() < 3 || parts[0].len() < 7 {
+        // A real header starts with a hex object id; anything else (including
+        // non-ASCII text, which `[..7]` could split mid-character) is skipped.
+        if parts.len() < 3 || parts[0].len() < 7 || !parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        {
             continue;
         }
         let full_sha = parts[0].to_string();
@@ -182,6 +185,26 @@ author-time 1000\n\
         let rows = parse_blame_porcelain(input);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].author, "Valid");
+        assert_eq!(rows[0].lineno, 3);
+    }
+
+    #[test]
+    fn parse_blame_porcelain_skips_non_hex_headers_without_panicking() {
+        // Regression: after a skipped group, its content line is read as a
+        // header; a first word whose 7th byte is inside a multi-byte char
+        // (`résumé`) panicked the `[..7]` slice.
+        let input = "\
+short 1 1 1\n\
+\trésumé de la ligne\n\
+résumé 2 2 1\n\
+abc1234abc1234abc1234abc1234abc1234abc1234 3 3 1\n\
+author Valid\n\
+author-time 1000\n\
+\tvalid line\n\
+";
+        let rows = parse_blame_porcelain(input);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha, "abc1234");
         assert_eq!(rows[0].lineno, 3);
     }
 }
