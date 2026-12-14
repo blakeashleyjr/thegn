@@ -153,24 +153,28 @@ or a `{typo}` in a prompt fails there. Fix the config; do not work around it.
 
 ## 1a. Hold the Lead lease
 
-Acquire the issue-scoped lease **before reading the roster to dispatch**. Use
-the main checkout's directory name, not a shared name such as `lead`, so
-separate repositories and issues can be driven independently. The name is
-`<repo>:<issue-id>` (for example, `thegn:linear:ABC-123`) and must be at most
-128 bytes. From the main checkout, prepare the values and acquire:
+Acquire the issue-scoped lease **before reading the roster to dispatch**. Pass
+the issue id as `--name`; the CLI derives the stored lease name from the
+canonical Git common-directory repository authority and canonical issue id.
+Issue input is trimmed and must be a valid issue id. Provider casing and
+ASCII issue-key casing resolve to one name. An unqualified issue id requires
+one unambiguous provider and account in the roster; before the first roster
+row exists, provide the provider explicitly. If providers or accounts are
+ambiguous, qualify the scope or stop. Linked worktrees share the Git common
+directory authority, while distinct repositories have distinct lease names.
+The returned name is a bounded versioned ASCII token; record it exactly for
+Lead mutations. From the main checkout, prepare the values and acquire:
 
 ```bash
-repo="$(basename "$(git rev-parse --show-toplevel)")"
 issue_id="linear:ABC-123"
-lease_name="${repo}:${issue_id}"
-lease_owner="lead-$(hostname)-$$"
-printf 'Lead lease name: %s\nLead lease owner: %s\n' "$lease_name" "$lease_owner"
-thegn dispatch lease acquire --name "$lease_name" --owner "$lease_owner" --ttl 300 --json
+lease_owner="lead-$(date +%s)-$RANDOM"
+printf 'Lead lease scope: %s\nLead lease owner: %s\n' "$issue_id" "$lease_owner"
+thegn dispatch lease acquire --name "$issue_id" --owner "$lease_owner" --ttl 300 --json
 ```
 
-Compute the owner once, record the literal name and owner printed above, and
-record the `generation` field from the acquire JSON as the literal lease
-generation alongside them. Pass all three values to the background monitor
+Compute the owner once, record the canonical `name` and `generation` fields
+from the acquire JSON and the literal owner above. Pass the issue id, canonical
+name, owner, and generation to the background monitor
 and pass `--lease-gen "<recorded lease generation>"` after `--owner` on every
 Lead mutation using `--lease`/`--owner`. Never re-evaluate `$$` or
 `$(hostname)` during this run. Acquire contention exits 2 with JSON
@@ -188,17 +192,27 @@ status changes for that issue require the same live lease, or the audited
 **Lease contract:** TTL is 5..86400 seconds. An out-of-range `--ttl` is an
 argument error (exit 2, usage text, no JSON), so check the JSON to distinguish
 it from retryable acquire contention. Names and owners must be 1..128 bytes of
-printable non-whitespace ASCII; whitespace, control characters, and Unicode
-are rejected by the core DB API as well as the CLI. A database failure exits 1.
+printable non-whitespace ASCII; these limits apply to the generated name and
+owner token. The human `--name` input is validated as an issue id and is not
+the generated name. During upgrade, a live legacy-key lease makes canonical
+acquisition fail closed until the legacy claim expires; existing dispatch
+bindings remain attached to their legacy key. A database failure exits 1.
 `renew` exits 1 on `missing`, `replaced` or `expired`; `release` always exits 0 and reports
 `released`, `missing`, `replaced` or `expired`; `show` reports `free`, `live` or
 `expired`.
+
+The acquire generation fences Lead mutations: a generation from an earlier
+acquisition is rejected after a later acquisition, even when the owner token
+is reused. Renew and release currently identify the lease by generated scope
+and owner; generation fencing for those lifecycle operations is pending. Use
+the generated canonical name only for Lead mutation `--lease`; use the original
+issue id for lease CLI `--name`.
 
 Have the background monitor renew the lease every 100 seconds (one third of
 the 300-second TTL):
 
 ```bash
-thegn dispatch lease renew --name "<recorded lease name>" --owner "<recorded lease owner>" --ttl 300
+thegn dispatch lease renew --name "<recorded issue id>" --owner "<recorded lease owner>" --ttl 300
 ```
 
 If renewal reports `replaced` or `expired`, the lease was lost: stop advancing,
@@ -207,8 +221,8 @@ the lease on orderly completion or hand-off, and use `show` to inspect its
 holder:
 
 ```bash
-thegn dispatch lease release --name "<recorded lease name>" --owner "<recorded lease owner>"
-thegn dispatch lease show --name "<recorded lease name>" --json
+thegn dispatch lease release --name "<recorded issue id>" --owner "<recorded lease owner>"
+thegn dispatch lease show --name "<recorded issue id>" --json
 ```
 
 ## 1. Resume before you dispatch
@@ -313,7 +327,7 @@ their contents mean.
 
 Feed the monitor the chart JSON (`thegn config get pipeline --json`), the issue
 id, and the literal lease name, owner and generation recorded at acquisition.
-It binds them as `lease_name`, `lease_owner` and `lease_gen`. It tracks each
+It binds them as `issue_id`, `lease_name`, `lease_owner` and `lease_gen`. It tracks each
 row's remaining stage timeout, initialized at dispatch and carried across waits.
 Before each wait, use the smaller of 100000 ms and `wait_ms`, the time remaining to the
 nearest stage deadline; a deadline that has elapsed is handled as that stage's
@@ -324,7 +338,7 @@ reason, stop and report the failure to the Lead immediately.
 ```text
 until `thegn dispatch list --active --json` is empty:
   thegn dispatch wait --any --timeout 100000 --json
-  thegn dispatch lease renew --name "$lease_name" --owner "$lease_owner" --ttl 300
+  thegn dispatch lease renew --name "$issue_id" --owner "$lease_owner" --ttl 300
   row = .row; report = .report                          # read the report ONLY
   thegn dispatch verify row   -> not ok: re-wait / on_blocked per chart
                               -> ok:     thegn dispatch gate row

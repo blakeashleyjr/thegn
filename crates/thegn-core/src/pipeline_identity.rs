@@ -1,6 +1,71 @@
 //! Canonical issue identity helpers for pipeline admission (THE-262).
 
+use crate::identity::RepositoryId;
+use sha2::{Digest, Sha256};
 use std::fmt;
+
+/// The domain used to derive persisted pipeline lease names.
+const PIPELINE_LEASE_DOMAIN: &[u8] = b"thegn/pipeline-lease/v1\0";
+
+/// Whether a persisted key uses the repository and scope digest format.
+pub fn is_canonical_pipeline_lease_name(name: &str) -> bool {
+    let Some((prefix, digest)) = name.strip_prefix("pl1:").and_then(|rest| rest.split_once(':'))
+    else {
+        return false;
+    };
+    prefix.len() == 64
+        && digest.len() == 40
+        && prefix.bytes().chain(digest.bytes()).all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Issue or run identity protected by a pipeline lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineLeaseScope<'a> {
+    Issue(&'a str),
+    Run(&'a str),
+}
+
+/// Build the one persisted lease key for a repository authority and pipeline scope.
+///
+/// Issue scopes use the roster's canonical issue spelling and fold ASCII case,
+/// matching [`same_issue`]'s issue-key comparison. Run scopes are opaque,
+/// case-sensitive printable ASCII identifiers. The repository component comes
+/// from Git's canonical common-directory identity, so checkout basenames and
+/// linked worktree paths cannot create separate claims for one repository.
+pub fn canonical_pipeline_lease_name(
+    repository: RepositoryId,
+    scope: PipelineLeaseScope<'_>,
+) -> Result<String, IssueIdentityError> {
+    let (kind, canonical_scope) = match scope {
+        PipelineLeaseScope::Issue(raw) => (
+            b"issue".as_slice(),
+            if raw.len() > 128 {
+                return Err(IssueIdentityError::Invalid);
+            } else {
+                canonical_issue_id(raw)?.to_ascii_lowercase()
+            },
+        ),
+        PipelineLeaseScope::Run(raw) => {
+            if raw.is_empty()
+                || raw.len() > 128
+                || !raw.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
+            {
+                return Err(IssueIdentityError::Invalid);
+            }
+            (b"run".as_slice(), raw.to_string())
+        }
+    };
+
+    let mut hash = Sha256::new();
+    hash.update(PIPELINE_LEASE_DOMAIN);
+    hash.update(kind);
+    hash.update([0]);
+    hash.update(canonical_scope.as_bytes());
+    let digest = hash.finalize();
+    let mut name = format!("pl1:{}:", repository.hex());
+    name.push_str(&crate::identity::hex_bytes(&digest[..20]));
+    Ok(name)
+}
 
 /// Split an issue id using the historical pipeline artifact-key rule.
 ///
@@ -15,13 +80,13 @@ pub fn split_issue_id(issue_id: &str) -> (Option<&str>, &str) {
 /// A malformed issue id at a roster write boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueIdentityError {
-    Invalid { raw: String },
+    Invalid,
 }
 
 impl fmt::Display for IssueIdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid { raw } => write!(f, "invalid pipeline issue id {raw:?}"),
+            Self::Invalid => f.write_str("invalid pipeline issue id"),
         }
     }
 }
@@ -30,9 +95,7 @@ impl std::error::Error for IssueIdentityError {}
 
 /// Trim and normalize the provider portion of an issue id for persistence.
 pub fn canonical_issue_id(raw: &str) -> Result<String, IssueIdentityError> {
-    let invalid = || IssueIdentityError::Invalid {
-        raw: raw.to_string(),
-    };
+    let invalid = || IssueIdentityError::Invalid;
     if raw.chars().any(char::is_control) {
         return Err(invalid());
     }
@@ -112,6 +175,75 @@ pub fn admission_issue_id(raw: &str, existing: &[String]) -> Result<String, Issu
     }
 }
 
+/// Resolve the issue spelling used for a pipeline lease. An unqualified id is
+/// accepted only when existing roster rows identify exactly one provider and
+/// one account. Before the first row exists, callers must provide a provider
+/// explicitly; this prevents `THE-74` and `linear:THE-74` from splitting the
+/// first claim. Account-qualified scopes remain explicit when roster rows are
+/// ambiguous.
+pub fn pipeline_lease_issue_id(
+    raw: &str,
+    existing: &[String],
+) -> Result<String, IssueIdentityError> {
+    let canonical = canonical_issue_id(raw)?;
+    let (wanted_provider, wanted_key) = split_issue_id(&canonical);
+    let (wanted_issue, wanted_account) = split_account_identity(wanted_key);
+    let candidates = existing
+        .iter()
+        .filter_map(|candidate| {
+            let candidate = canonical_issue_id(candidate).ok()?;
+            let (provider, key) = split_issue_id(&candidate);
+            let (issue, account) = split_account_identity(key);
+            issue
+                .eq_ignore_ascii_case(wanted_issue)
+                .then_some((candidate, provider.map(str::to_string), account.map(str::to_string)))
+        })
+        .collect::<Vec<_>>();
+
+    let providers = candidates
+        .iter()
+        .filter_map(|(_, provider, _)| provider.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let provider = match wanted_provider {
+        Some(provider) => provider.to_ascii_lowercase(),
+        None if providers.len() == 1 => providers.iter().next().cloned().unwrap_or_default(),
+        None => return Err(IssueIdentityError::Invalid),
+    };
+
+    let matching = candidates
+        .into_iter()
+        .filter(|(_, candidate_provider, _)| {
+            candidate_provider
+                .as_deref()
+                .is_some_and(|found| found.eq_ignore_ascii_case(&provider))
+        })
+        .collect::<Vec<_>>();
+    let accounts = matching
+        .iter()
+        .filter_map(|(_, _, account)| account.as_deref().map(str::to_ascii_lowercase))
+        .collect::<std::collections::BTreeSet<_>>();
+    let account = match wanted_account {
+        Some(account) => Some(account),
+        None if accounts.len() > 1 => return Err(IssueIdentityError::Invalid),
+        None => accounts.iter().next().map(String::as_str),
+    };
+    if wanted_account.is_none() && matching.iter().any(|(_, _, found)| found.is_none())
+        && !accounts.is_empty()
+    {
+        return Err(IssueIdentityError::Invalid);
+    }
+    if let Some((candidate, _, _)) = matching.iter().find(|(_, _, found_account)| {
+        match (account, found_account.as_deref()) {
+            (Some(wanted), Some(found)) => wanted.eq_ignore_ascii_case(found),
+            (None, None) => true,
+            _ => false,
+        }
+    }) {
+        return Ok(candidate.clone());
+    }
+    Ok(canonical)
+}
+
 /// Compare issue aliases conservatively for duplicate, sibling, and lease checks.
 pub fn same_issue(a: &str, b: &str) -> bool {
     let (provider_a, key_a) = split_issue_id(a.trim());
@@ -138,7 +270,11 @@ fn split_account_identity(key: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{admission_issue_id, canonical_issue_id, same_issue, split_issue_id};
+    use super::{
+        PipelineLeaseScope, admission_issue_id, canonical_issue_id, canonical_pipeline_lease_name,
+        same_issue, split_issue_id, pipeline_lease_issue_id,
+    };
+    use crate::identity::RepositoryId;
 
     #[test]
     fn canonical_issue_id_lowercases_the_provider_and_trims() {
@@ -157,7 +293,7 @@ mod tests {
     fn canonical_issue_id_refuses_empty_whitespace_and_control_text() {
         for raw in ["", "   ", "linear:", ":X-1", "linear:THE 74", "linear:X\n"] {
             let error = canonical_issue_id(raw).unwrap_err();
-            assert!(error.to_string().contains(&format!("{raw:?}")));
+            assert_eq!(error.to_string(), "invalid pipeline issue id");
         }
         for raw in ["bad.provider:X-1", "bad/provider:X-1"] {
             assert!(canonical_issue_id(raw).is_err());
@@ -205,6 +341,37 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_lease_issue_resolution_fails_closed_on_provider_and_account_ambiguity() {
+        let empty = Vec::new();
+        assert!(pipeline_lease_issue_id("THE-74", &empty).is_err());
+        assert_eq!(
+            pipeline_lease_issue_id("THE-74", &["linear:THE-74".into()]).unwrap(),
+            "linear:THE-74"
+        );
+        assert!(pipeline_lease_issue_id(
+            "THE-74",
+            &["linear:THE-74".into(), "jira:THE-74".into()]
+        )
+        .is_err());
+        assert!(pipeline_lease_issue_id(
+            "linear:THE-74",
+            &[
+                "linear:THE-74|account=one".into(),
+                "linear:THE-74|account=two".into()
+            ]
+        )
+        .is_err());
+        assert_eq!(
+            pipeline_lease_issue_id(
+                "THE-74",
+                &["linear:THE-74|account=one".into()]
+            )
+            .unwrap(),
+            "linear:THE-74|account=one"
+        );
+    }
+
+    #[test]
     fn split_issue_id_matches_issue_key_for_every_existing_shape() {
         for (input, old_raw) in [
             ("linear:THE-76", "THE-76"),
@@ -216,5 +383,63 @@ mod tests {
         ] {
             assert_eq!(split_issue_id(input).1, old_raw, "{input:?}");
         }
+    }
+
+    #[test]
+    fn pipeline_lease_name_canonicalizes_issue_aliases_and_binds_repository_authority() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let alias =
+            canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue(" LINEAR:the-74 "))
+                .unwrap();
+        let canonical =
+            canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue("linear:THE-74"))
+                .unwrap();
+        assert_eq!(alias, canonical);
+
+        let other_repo = canonical_pipeline_lease_name(
+            RepositoryId::from_bytes([8; 32]),
+            PipelineLeaseScope::Issue("linear:THE-74"),
+        )
+        .unwrap();
+        assert_ne!(canonical, other_repo);
+        assert_eq!(canonical.len(), 109);
+    }
+
+    #[test]
+    fn pipeline_lease_name_refuses_invalid_alias_spellings() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let too_long = "界".repeat(44);
+        for issue in [
+            "",
+            "linear:",
+            " linear:THE 74 ",
+            "linear:X\n",
+            too_long.as_str(),
+        ] {
+            assert!(canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue(issue)).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_issue_and_run_errors_have_bounded_diagnostics() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let oversized = "界".repeat(1000);
+        for scope in [
+            PipelineLeaseScope::Issue(&oversized),
+            PipelineLeaseScope::Run(&oversized),
+        ] {
+            let error = canonical_pipeline_lease_name(repo, scope).unwrap_err();
+            assert!(error.to_string().len() <= 64);
+        }
+    }
+
+    #[test]
+    fn pipeline_lease_name_separates_run_scopes_from_issue_scopes() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let issue =
+            canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue("run-7")).unwrap();
+        let run = canonical_pipeline_lease_name(repo, PipelineLeaseScope::Run("run-7")).unwrap();
+        assert_ne!(issue, run);
+        assert!(canonical_pipeline_lease_name(repo, PipelineLeaseScope::Run("bad scope")).is_err());
     }
 }
