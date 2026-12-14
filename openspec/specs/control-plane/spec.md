@@ -939,7 +939,9 @@ either is a startup configuration error). The daemon subscribes to the
 configured command topic; each message is a versioned JSON envelope
 (`v, id, ts, cap, params, mac`) and SHALL be executed only when ALL hold: the
 HMAC over the canonical envelope verifies against `inbox_secret`; `ts` is
-within the freshness window and `id` has not been seen (replay protection);
+within the freshness window and `id` has not been seen (replay protection;
+a still-fresh id MUST NOT be forgotten to make room, so when the bounded
+replay cache is full of fresh ids a new message is refused, failing closed);
 `cap` is in the `allow` list; `required_scope(cap)` is within the configured
 `scopes` ceiling; and the capability is not admin-scoped (admin capabilities
 are refused unconditionally, regardless of config). Execution MUST route
