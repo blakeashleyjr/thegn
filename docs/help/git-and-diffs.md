@@ -261,9 +261,12 @@ worktrees stay locked.
 
 A background `[git] auto_fetch` that moves no remote refs does not trigger a
 badge refresh. When remote refs do move, the ahead/behind badges are patched
-for that repository's checked-out worktrees; their status and diff counts are
-left alone when the row can be patched (a detached or unmatched checkout is
-rescanned instead).
+for that repository's checked-out worktrees, including a provider worktree's
+own checkout; their status and diff counts are left alone when the row can be
+patched (a detached or unmatched checkout is rescanned instead). The
+background fetch runs ssh in batch mode, except that a local fetch keeps an
+ssh program you chose with `GIT_SSH` when neither `GIT_SSH_COMMAND` nor
+`core.sshCommand` is set.
 
 Live sidebar git status uses a 30-second default busy cadence for visible,
 recently touched, pane-bearing, or agent-bearing worktrees. Other registered

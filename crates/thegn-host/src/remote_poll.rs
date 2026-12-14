@@ -347,6 +347,11 @@ fn remote_for(loc: &GitLoc) -> Result<Option<String>, thegn_core::git_run::GitTe
 /// seconds instead of parking a background-lane thread indefinitely. Returns
 /// `Ok(())` or the first stderr line.
 fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
+    let mut args: Vec<&str> = Vec::with_capacity(6);
+    if batch_ssh_override(loc) {
+        args.extend(["-c", BATCH_SSH_COMMAND]);
+    }
+    args.extend(["fetch", "--quiet", "--prune", remote]);
     let mut cmd = loc.git_command_env(
         &[
             // Never stop for a username/password prompt on a background fetch.
@@ -355,14 +360,7 @@ fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
             ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
             ("GIT_HTTP_LOW_SPEED_TIME", "20"),
         ],
-        &[
-            "-c",
-            "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10",
-            "fetch",
-            "--quiet",
-            "--prune",
-            remote,
-        ],
+        &args,
     );
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
     thegn_core::util::note_core_git_spawn_at_site();
@@ -378,6 +376,30 @@ fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
         .find(|l| !l.is_empty())
         .unwrap_or("git fetch failed")
         .to_string())
+}
+
+/// The non-interactive ssh the background fetch selects through
+/// `core.sshCommand`.
+const BATCH_SSH_COMMAND: &str = "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10";
+
+/// Whether the fetch may select its batch-mode ssh through `-c core.sshCommand`.
+///
+/// Git prefers `core.sshCommand` over `GIT_SSH`, so the override would silently
+/// replace an ssh program the user picked with `GIT_SSH`. A local fetch keeps
+/// that program when `GIT_SSH` is set and neither `GIT_SSH_COMMAND` (which beats
+/// the override anyway) nor a configured `core.sshCommand` is. The
+/// `core.sshCommand` read is one extra git spawn, paid only when `GIT_SSH` is
+/// set. Off-host fetches run in their own environment and keep the override.
+fn batch_ssh_override(loc: &GitLoc) -> bool {
+    if !matches!(loc, GitLoc::Local(_)) {
+        return true;
+    }
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if !set("GIT_SSH") || set("GIT_SSH_COMMAND") {
+        return true;
+    }
+    loc.git_text(&["config", "--get", "core.sshCommand"])
+        .is_ok_and(|command| !command.is_empty())
 }
 
 /// Whether a fetch error looks like a lost network link (offline evidence for
@@ -418,8 +440,13 @@ fn parse_remote_worktree_branches(porcelain: &str) -> Option<Vec<(String, Option
     thegn_core::util::parse_worktree_branches(porcelain)
 }
 
+/// `host_worktree` is the session worktree `loc` was resolved from. An off-host
+/// listing reports in-sandbox or remote paths (`/workspace` for a provider),
+/// which never equal a host path, so the entry at `loc.path()` is mapped back to
+/// `host_worktree`.
 fn session_checkouts(
     loc: &GitLoc,
+    host_worktree: &str,
     session_worktrees: &[String],
 ) -> Option<Vec<(String, Option<String>)>> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -448,17 +475,45 @@ fn session_checkouts(
             return None;
         }
     };
+    let off_host = (!matches!(loc, GitLoc::Local(_))).then(|| loc.path());
+    Some(match_session_checkouts(
+        worktrees,
+        off_host.as_deref(),
+        host_worktree,
+        session_worktrees,
+    ))
+}
+
+/// Pair listed checkouts with session worktrees. A listed path that names a
+/// session worktree maps to it; for an off-host loc (`loc_path` is `Some`), the
+/// listed entry at the loc's own path maps to `host_worktree`, the host path
+/// the loc was resolved from. Each session worktree appears at most once.
+fn match_session_checkouts(
+    listed: Vec<(String, Option<String>)>,
+    loc_path: Option<&str>,
+    host_worktree: &str,
+    session_worktrees: &[String],
+) -> Vec<(String, Option<String>)> {
     let session: HashMap<std::path::PathBuf, &String> =
         session_worktrees.iter().map(|w| (canon(w), w)).collect();
-    Some(
-        worktrees
-            .into_iter()
-            .filter_map(|(path, branch)| {
-                let wt = session.get(&canon(&path))?;
-                Some(((*wt).clone(), branch))
-            })
-            .collect(),
-    )
+    let loc_path = loc_path.map(|p| std::path::PathBuf::from(p.trim_end_matches('/')));
+    let mut seen = std::collections::HashSet::new();
+    listed
+        .into_iter()
+        .filter_map(|(path, branch)| {
+            let wt = match session.get(&canon(&path)) {
+                Some(wt) => (*wt).clone(),
+                None if loc_path
+                    .as_deref()
+                    .is_some_and(|loc| std::path::Path::new(path.trim_end_matches('/')) == loc) =>
+                {
+                    host_worktree.to_string()
+                }
+                None => return None,
+            };
+            seen.insert(wt.clone()).then_some((wt, branch))
+        })
+        .collect()
 }
 
 /// The default, always-on half of a successful fetch: make the **badge** honest.
@@ -554,15 +609,29 @@ fn notify_behind(
             }
             continue;
         }
-        lock().notified.insert(key, behind);
         if db.is_none() {
-            db = thegn_core::db::Db::open().ok(); // best-effort: cache: the None path below reports and degrades
+            match thegn_core::db::Db::open() {
+                Ok(opened) => db = Some(opened),
+                Err(error) => {
+                    // Nothing is marked notified, so the next round retries.
+                    tracing::debug!(target: "thegn::notify", %error, "could not open the state DB for the behind-upstream notice");
+                    return;
+                }
+            }
         }
         let Some(db) = db.as_ref() else {
-            return; // no DB, no inbox — nothing left to do this round
+            return;
         };
         let msg = behind_message(branch, upstream, behind);
-        let _ = crate::notify::record(db, notify, KIND_UPSTREAM, upstream, &msg, wt);
+        let (decision, id) = crate::notify::record(db, notify, KIND_UPSTREAM, upstream, &msg, wt);
+        if decision.record && id.is_none() {
+            // The inbox write failed: leave the count unrecorded so the next
+            // round announces it again.
+            tracing::debug!(target: "thegn::notify", worktree = %wt, %branch, "behind-upstream notice was not recorded; will retry");
+            continue;
+        }
+        // Recorded, or dropped by a `[notifications]` rule: either way consumed.
+        lock().notified.insert(key, behind);
     }
 }
 
@@ -691,7 +760,7 @@ fn poll_one(
             // Scoped to THIS repo's own checkouts: a fetch says nothing about an
             // unrelated repo's branches, so neither the badge refresh nor the
             // (opt-in) notice can ever touch an unrelated worktree.
-            let checkouts = session_checkouts(&loc, all_worktrees);
+            let checkouts = session_checkouts(&loc, worktree, all_worktrees);
             let branches = if checkouts.as_ref().is_some_and(|c| !c.is_empty())
                 && (outcome == FetchOutcome::Changed || cfg.auto_fetch_notify)
             {
@@ -1200,7 +1269,7 @@ mod tests {
         let wt = clone.to_string_lossy().into_owned();
         let session = vec![wt.clone(), "/somewhere/else".to_string()];
         assert_eq!(
-            session_checkouts(&loc, &session).unwrap(),
+            session_checkouts(&loc, &wt, &session).unwrap(),
             vec![(wt.clone(), Some("main".to_string()))],
             "only THIS repo's session checkouts, paired with their branch"
         );
@@ -1254,7 +1323,7 @@ mod tests {
         let read_at = std::time::Instant::now();
         let branches = crate::git_handle::get().branches_full(&loc).unwrap();
         refresh_badges(
-            &session_checkouts(&loc, &session).unwrap(),
+            &session_checkouts(&loc, &wt, &session).unwrap(),
             &branches,
             read_at,
         );
@@ -1286,6 +1355,162 @@ mod tests {
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "-q", "-b", "main"]);
         assert_eq!(remote_for(&GitLoc::Local(bare.clone())).unwrap(), None);
+    }
+
+    /// A provider loc whose control prefix runs the in-env shell on this host,
+    /// standing in for `sprite exec …` with the env's worktree at `inner`.
+    fn local_provider(inner: &std::path::Path) -> GitLoc {
+        GitLoc::Provider {
+            control_prefix: vec!["env".into()],
+            path: inner.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[test]
+    fn provider_checkout_maps_back_to_the_host_worktree() {
+        let fixture = tempfile::tempdir().unwrap();
+        let inner = fixture.path().join("workspace");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q", "-b", "main"]);
+        identity(&inner);
+        git(&inner, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+        let loc = local_provider(&inner);
+        // The host worktree path differs from the in-env path the listing reports.
+        let host = "/host/worktrees/feature".to_string();
+        let session = vec![host.clone(), "/host/worktrees/other".to_string()];
+        assert_eq!(
+            session_checkouts(&loc, &host, &session).unwrap(),
+            vec![(host, Some("main".to_string()))],
+            "the in-env checkout is the host worktree that produced the loc"
+        );
+    }
+
+    #[test]
+    fn off_host_listing_maps_only_the_loc_path_and_never_duplicates() {
+        let listed = vec![
+            ("/workspace".to_string(), Some("main".to_string())),
+            ("/workspace/../elsewhere".to_string(), Some("x".to_string())),
+            ("/workspace-2".to_string(), Some("y".to_string())),
+        ];
+        let session = vec!["/host/wt".to_string()];
+        assert_eq!(
+            match_session_checkouts(listed.clone(), Some("/workspace/"), "/host/wt", &session),
+            vec![("/host/wt".to_string(), Some("main".to_string()))]
+        );
+        // A local loc never maps by loc path: only session paths match.
+        assert!(match_session_checkouts(listed, None, "/host/wt", &session).is_empty());
+        // A remote path that equals the host path matches once, not twice.
+        let same = vec![("/srv/wt".to_string(), Some("main".to_string()))];
+        let session = vec!["/srv/wt".to_string()];
+        assert_eq!(
+            match_session_checkouts(same, Some("/srv/wt"), "/srv/wt", &session),
+            vec![("/srv/wt".to_string(), Some("main".to_string()))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn behind_notice_is_not_consumed_until_it_is_recorded() {
+        let state = crate::testenv::IsolatedState::new();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let notify = crate::notify::NotifyState::new(
+            thegn_core::config::Config::default().notifications,
+            String::new(),
+            waker,
+        );
+        let wt = format!("/test/notify-behind-{}", std::process::id());
+        let checkouts = vec![(wt.clone(), Some("main".to_string()))];
+        let branches = vec![thegn_core::gitrefs::BranchInfo {
+            name: "main".into(),
+            is_head: true,
+            upstream: Some("origin/main".into()),
+            ahead: 0,
+            behind: 3,
+            upstream_gone: false,
+            sha: "abc".into(),
+            date: 0,
+            subject: String::new(),
+        }];
+        let key = (wt.clone(), "main".to_string());
+
+        // A directory where the DB file belongs makes the open fail.
+        let db_path = state.state_home().join("thegn/thegn.db");
+        std::fs::create_dir_all(&db_path).unwrap();
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(
+            lock().notified.get(&key),
+            None,
+            "an unrecorded notice must stay pending"
+        );
+
+        // Once the DB opens, the same divergence is announced and consumed.
+        std::fs::remove_dir_all(&db_path).unwrap();
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(lock().notified.get(&key), Some(&3));
+        lock().notified.remove(&key);
+    }
+
+    #[test]
+    fn git_ssh_program_is_kept_unless_ssh_command_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let provider = local_provider(dir.path());
+        {
+            let _env = crate::testenv::EnvVarGuard::set_and_unset(
+                &[
+                    ("GIT_SSH", "/opt/ssh-wrapper"),
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ],
+                &["GIT_SSH_COMMAND"],
+            );
+            assert!(
+                !batch_ssh_override(&loc),
+                "GIT_SSH alone selects the program"
+            );
+            assert!(batch_ssh_override(&provider), "off-host keeps the override");
+            git(dir.path(), &["config", "core.sshCommand", "ssh -i /k"]);
+            assert!(batch_ssh_override(&loc), "core.sshCommand outranks GIT_SSH");
+        }
+        {
+            let _env = crate::testenv::EnvVarGuard::set_and_unset(
+                &[("GIT_SSH", "/opt/ssh-wrapper"), ("GIT_SSH_COMMAND", "ssh")],
+                &[],
+            );
+            assert!(batch_ssh_override(&loc));
+        }
+        let _env = crate::testenv::EnvVarGuard::set_and_unset(&[], &["GIT_SSH"]);
+        assert!(batch_ssh_override(&loc));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_fetch_runs_the_git_ssh_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "ssh://build-host-1/srv/repo.git"],
+        );
+        let marker = fixture.path().join("wrapper-ran");
+        let wrapper = fixture.path().join("ssh-wrapper");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = wrapper.to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set_and_unset(
+            &[("GIT_SSH", &wrapper), ("GIT_CONFIG_GLOBAL", "/dev/null")],
+            &["GIT_SSH_COMMAND"],
+        );
+
+        assert!(run_fetch(&GitLoc::Local(repo), "origin").is_err());
+        assert!(marker.exists(), "the fetch must use the GIT_SSH program");
     }
 
     #[test]
