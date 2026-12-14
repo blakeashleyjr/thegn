@@ -300,6 +300,15 @@ async fn stop_sink(task: JoinHandle<io::Result<()>>) -> io::Result<()> {
     }
 }
 
+/// Abort the independently spawned writer if its owning host pump is canceled.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn supervise_sink<F>(
     read_loop: F,
     sink_task: &mut JoinHandle<io::Result<()>>,
@@ -831,6 +840,10 @@ where
 {
     let (rd, wr) = tokio::io::split(stream);
     let (sink, sink_task) = spawn_sink_with_timeout(wr, deadlines.write_stall);
+    // `sink_task` owns the stream's write half. If this future is aborted,
+    // normal `stop_sink` cleanup is skipped; abort the writer so adapters such
+    // as `exec_stream` see EOF and can close the provider exec transport.
+    let _sink_abort = AbortOnDrop(sink_task.abort_handle());
     let conns: Conns = Arc::new(Mutex::new(HashMap::new()));
     let permits = Arc::new(Semaphore::new(clamp_permits(max_connections)));
     let rejections = Arc::new(AtomicUsize::new(0));
@@ -2213,6 +2226,55 @@ mod tests {
         let mut buf = [0u8; 12];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"from-sandbox");
+    }
+
+    #[tokio::test]
+    async fn canceling_host_pump_aborts_a_stalled_sink_and_closes_exec() {
+        use crate::provider::{ExecControl, ExecFrame, ExecSession};
+
+        let (frames_tx, frames_rx) = tokio::sync::mpsc::channel::<ExecFrame>(2);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<ExecControl>(2);
+        let (_sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+        let session = ExecSession {
+            frames: frames_rx,
+            control: control_tx,
+            session_id: sid_rx,
+        };
+        let host_stream = exec_stream(session);
+        let task = tokio::spawn(run_host_with_limits(
+            host_stream,
+            FailingDialer {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            HostLimits {
+                max_connections: 0,
+                global_permits: Arc::new(Semaphore::new(1)),
+                deadlines: TunnelDeadlines {
+                    write_stall: Duration::from_secs(60),
+                    idle: None,
+                    lifetime: None,
+                },
+            },
+        ));
+
+        // Every Open receives a Close. Enough responses fill the exec duplex
+        // pipe and leave the independently spawned sink blocked in its write.
+        let mut bytes = SYNC_MAGIC.to_vec();
+        for id in 0..16_000 {
+            bytes.extend(encode(&Frame::Open(id)));
+        }
+        frames_tx.send(ExecFrame::Stdout(bytes)).await.unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let control = tokio::time::timeout(Duration::from_secs(2), control_rx.recv())
+            .await
+            .expect("canceling host pump did not close the exec transport")
+            .expect("exec control channel closed without a Close message");
+        assert!(matches!(control, ExecControl::Close));
     }
 
     /// Full end-to-end mock: a client connects to the sandbox's loopback port; the

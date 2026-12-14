@@ -296,38 +296,10 @@ fn handle_loaded(
         }
     }
 
-    let Some((owner, repo)) = context.repository.split_once('/') else {
-        return park(db, &task, "review task repository identity is invalid");
-    };
-    let conversation = match forge.conversation(
-        loc,
-        &RepoRef {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-        },
-        context.pr_number,
-    ) {
-        Ok(conversation) => conversation,
-        Err(error) => {
-            return park_after_forge_error(db, &task, "unresolved-thread recheck", &error);
-        }
-    };
-    if context.thread_id == "review_decision" {
-        return park(
-            db,
-            &task,
-            "PR-level requested changes have no provider thread to resolve; re-review required",
-        );
-    }
-    let Some(thread) = conversation
-        .threads
-        .iter()
-        .find(|thread| thread.id == context.thread_id)
-    else {
-        return park(db, &task, "review thread was not returned by the provider");
-    };
-    if thread.resolved {
-        return finish_resolved(db, &task, context, &verified_head);
+    match recheck_thread(db, forge, loc, &task, context) {
+        Ok(true) => return finish_resolved(db, &task, context, &verified_head),
+        Ok(false) => {}
+        Err(parked) => return parked,
     }
     let current = db
         .get_review_task(task.id)
@@ -351,6 +323,54 @@ fn handle_loaded(
         Ok(()) => finish_resolved(db, &task, context, &verified_head),
         Err(error) => park_after_forge_error(db, &task, "review thread resolve", &error),
     }
+}
+
+/// Recheck the selected provider thread after a verified push. `Ok(true)`
+/// means the provider already shows it resolved, `Ok(false)` that it is still
+/// open, and `Err` carries the message of a task that was parked.
+///
+/// A PR-level `review_decision` task has no provider thread, so it parks
+/// before any conversation fetch: a forge failure there must not record a
+/// backoff for work the provider can never resolve.
+fn recheck_thread(
+    db: &Db,
+    forge: &dyn Forge,
+    loc: &GitLoc,
+    task: &ReviewTaskRecord,
+    context: &HandleContext,
+) -> Result<bool, String> {
+    if context.thread_id == "review_decision" {
+        return Err(park(
+            db,
+            task,
+            "PR-level requested changes have no provider thread to resolve; re-review required",
+        ));
+    }
+    let Some((owner, repo)) = context.repository.split_once('/') else {
+        return Err(park(db, task, "review task repository identity is invalid"));
+    };
+    let conversation = forge
+        .conversation(
+            loc,
+            &RepoRef {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+            },
+            context.pr_number,
+        )
+        .map_err(|error| park_after_forge_error(db, task, "unresolved-thread recheck", &error))?;
+    let Some(thread) = conversation
+        .threads
+        .iter()
+        .find(|thread| thread.id == context.thread_id)
+    else {
+        return Err(park(
+            db,
+            task,
+            "review thread was not returned by the provider",
+        ));
+    };
+    Ok(thread.resolved)
 }
 
 fn not_started_park_reason(verdict: &crate::agent_run::AgentRunVerdict) -> Option<String> {
@@ -933,6 +953,50 @@ mod tests {
                 .unwrap()
                 .next_forge_action_at_ms
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn review_decision_task_parks_without_a_forge_recheck_or_backoff() {
+        // FakeForge's conversation() always fails. A PR-level review_decision
+        // task must still park with its fixed reason, recording no forge
+        // attempt or cooldown, because no provider thread can ever resolve it.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("decision.db")).unwrap();
+        let task = task(&db);
+        let decision = HandleContext {
+            thread_id: "review_decision".into(),
+            ..context(&task)
+        };
+        let result = recheck_thread(
+            &db,
+            &FakeForge,
+            &GitLoc::Local(dir.path().to_path_buf()),
+            &task,
+            &decision,
+        );
+        let message = result.unwrap_err();
+        assert!(
+            message.contains("PR-level requested changes have no provider thread"),
+            "{message}"
+        );
+        let parked = db.get_review_task(task.id).unwrap().unwrap();
+        assert_eq!(parked.status, AgentDispatchStatus::WaitingHuman);
+        assert_eq!(parked.forge_action_attempts, 0);
+        assert_eq!(parked.next_forge_action_at_ms, None);
+
+        // An ordinary thread task still goes through the provider recheck.
+        let message = recheck_thread(
+            &db,
+            &FakeForge,
+            &GitLoc::Local(dir.path().to_path_buf()),
+            &task,
+            &context(&task),
+        )
+        .unwrap_err();
+        assert!(
+            message.contains("unresolved-thread recheck failed"),
+            "{message}"
         );
     }
 

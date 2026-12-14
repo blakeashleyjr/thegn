@@ -2413,6 +2413,30 @@ fn wait_for_host_cache_port(port: &std::sync::atomic::AtomicU16) -> Option<u16> 
     }
 }
 
+fn reconcile_tunnels_before_bridge_return(
+    bridge_was_connected: bool,
+    reconcile: impl FnOnce(),
+) -> bool {
+    reconcile();
+    bridge_was_connected
+}
+
+#[cfg(test)]
+mod bridge_tunnel_reconcile_tests {
+    use super::reconcile_tunnels_before_bridge_return;
+
+    #[test]
+    fn connected_bridge_is_kept_after_tunnel_reconciliation() {
+        let mut reconciled = false;
+        let should_return = reconcile_tunnels_before_bridge_return(true, || {
+            reconciled = true;
+        });
+
+        assert!(reconciled, "tunnels reconcile before the connected-bridge return");
+        assert!(should_return, "the resident bridge stays connected");
+    }
+}
+
 fn connect_worktree_bridge(
     sup: &crate::bridge_sup::BridgeSupervisor,
     rsup: &crate::revtunnel::ReverseTunnelSupervisor,
@@ -2430,9 +2454,10 @@ fn connect_worktree_bridge(
         // DB — the exact on-loop stall the comment at the pool-reconcile
         // block below warns about (it used to run before this spawn).
         let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
-        if !loc.is_remote() || sup.is_connected(&loc) {
+        if !loc.is_remote() {
             return;
         }
+        let bridge_was_connected = sup.is_connected(&loc);
         let repo_root = thegn_core::repo::main_worktree(&wt).unwrap_or_else(|| wt.clone());
         let selection = thegn_core::db::Db::open().and_then(|db| {
             let env_name = crate::bridge_sup::bridge_env_selection(
@@ -2537,15 +2562,26 @@ fn connect_worktree_bridge(
                     tunnels.push(t);
                 }
             }
-            rsup.start_all(crate::revtunnel::StartAllArgs {
-                handle: &tokio::runtime::Handle::current(),
-                cfg: &cfg,
-                env: &env,
-                sandbox_id: &p.id,
-                bridge,
-                worktree: &wt.to_string_lossy(),
-                tunnels,
-            });
+            if reconcile_tunnels_before_bridge_return(bridge_was_connected, || {
+                rsup.start_all(crate::revtunnel::StartAllArgs {
+                    handle: &tokio::runtime::Handle::current(),
+                    cfg: &cfg,
+                    env: &env,
+                    sandbox_id: &p.id,
+                    bridge,
+                    worktree: &wt.to_string_lossy(),
+                    tunnels,
+                });
+            }) {
+                return;
+            }
+        }
+        // A resident bridge survives ordinary worktree switches, but its
+        // reverse tunnels are stopped when the previous worktree is left.
+        // Reconcile above on every return to the worktree, while keeping the
+        // existing bridge connection alive.
+        if bridge_was_connected {
+            return;
         }
         // CLI-free control plane: for an exec_api provider (and exec != cli),
         // start the bridge over the native exec API instead of the vendor CLI.

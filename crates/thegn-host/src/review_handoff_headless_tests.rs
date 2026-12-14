@@ -196,6 +196,37 @@ fn non_utf8_worktree_cannot_authorize_its_lossy_sibling() {
 }
 
 #[test]
+fn broader_policy_refuses_a_non_utf8_worktree_before_launch() {
+    let Some(name) = crate::platform::gate_path::history_test_nonunicode() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let original = fixture.dir.path().join(name);
+    if let Err(error) = std::fs::create_dir(&original) {
+        if cfg!(target_os = "linux") {
+            panic!("create non-UTF-8 directory: {error}");
+        }
+        return;
+    }
+    let broader = PrQueueConfig {
+        own_prs_only: false,
+        ..Default::default()
+    };
+    let mut request = request(&fixture);
+    request.worktree = original;
+    request.snapshot.worktree_key = GitLoc::worktree_cache_key(&request.worktree);
+    // Without the fix the broader policy prepared a sandbox and launched the
+    // agent in the lossy U+FFFD sibling path.
+    let result = execute(&broader, &request, None, forbid_prepare, forbid_launch);
+    assert!(result.unwrap_err().contains("lossless UTF-8"));
+    assert!(
+        run(&Config::default(), &broader, &request)
+            .unwrap_err()
+            .contains("lossless UTF-8")
+    );
+}
+
+#[test]
 fn persisted_remote_malformed_and_failed_db_never_query_a_provider() {
     let fixture = Fixture::new();
     let request = request(&fixture);

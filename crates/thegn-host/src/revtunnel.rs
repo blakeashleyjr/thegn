@@ -12,7 +12,7 @@
 //! close), modeled on the forward/VPN supervisors. `Clone` (Arc inside) so it can
 //! be captured into the off-loop `spawn_blocking` bridge-setup task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -69,8 +69,70 @@ pub(crate) fn report_rejection_counts(interval_seconds: f64) {
     );
 }
 
-/// `(worktree, sandbox_port)` → its supervisor task (self-healing pump loop).
-type Tasks = Arc<Mutex<HashMap<(String, u16), JoinHandle<()>>>>;
+/// `(worktree, sandbox_port)` → the identity it was started with and its
+/// supervisor task (self-healing pump loop).
+type Tasks = Arc<Mutex<HashMap<(String, u16), (TunnelIdentity, JoinHandle<()>)>>>;
+
+/// What a running tunnel captured at spawn. The reconnect loop reuses these
+/// values, so a later `start` with a different identity restarts the tunnel
+/// instead of leaving it on stale settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TunnelIdentity {
+    host_target: String,
+    max_connections: usize,
+    deadline_secs: TunnelDeadlineSecs,
+}
+
+/// Decide whether `start` must spawn for `key`: an entry with the same
+/// identity is kept (idempotent), a changed one is aborted and replaced.
+fn needs_spawn(
+    tasks: &mut HashMap<(String, u16), (TunnelIdentity, JoinHandle<()>)>,
+    key: &(String, u16),
+    identity: &TunnelIdentity,
+) -> (bool, Option<JoinHandle<()>>) {
+    match tasks.get(key) {
+        Some((running, _)) if running == identity => (false, None),
+        Some(_) => {
+            if let Some((_, task)) = tasks.remove(key) {
+                task.abort();
+                (true, Some(task))
+            } else {
+                (true, None)
+            }
+        }
+        None => (true, None),
+    }
+}
+
+/// Abort and forget `worktree`'s tunnels whose sandbox port is not in `keep`.
+fn prune_worktree(
+    tasks: &mut HashMap<(String, u16), (TunnelIdentity, JoinHandle<()>)>,
+    worktree: &str,
+    keep: &[u16],
+) -> Vec<JoinHandle<()>> {
+    let stale: Vec<(String, u16)> = tasks
+        .keys()
+        .filter(|(wt, port)| wt == worktree && !keep.contains(port))
+        .cloned()
+        .collect();
+    stale
+        .into_iter()
+        .filter_map(|key| tasks.remove(&key).map(|(_, task)| task))
+        .map(|task| {
+            task.abort();
+            task
+        })
+        .collect()
+}
+
+/// Keep the first requested target for each sandbox port.
+fn deduplicate_ports(tunnels: Vec<(u16, String)>) -> Vec<(u16, String)> {
+    let mut seen = HashSet::new();
+    tunnels
+        .into_iter()
+        .filter(|(port, _)| seen.insert(*port))
+        .collect()
+}
 
 /// Latches the "no resident bridge → tunnels disabled" warning to one emission
 /// (`start_all` runs on every worktree switch; the operator only needs telling once).
@@ -202,7 +264,9 @@ impl ReverseTunnelSupervisor {
     /// Start a reverse tunnel for `worktree`: bind `sandbox_port` inside the
     /// sandbox (via the verified resident bridge) and forward every
     /// connection to the host `host_target` (`host:port`, e.g. the host nix
-    /// cache). Idempotent per `(worktree, sandbox_port)`. `handle` is the
+    /// cache). Idempotent per `(worktree, sandbox_port)` while the target,
+    /// per-run cap and deadlines are unchanged; a changed value restarts the
+    /// tunnel so it reaches the running supervisor. `handle` is the
     /// tokio runtime to spawn the pump on (callers run inside `spawn_blocking`,
     /// which has no ambient runtime).
     #[allow(clippy::too_many_arguments)]
@@ -222,7 +286,14 @@ impl ReverseTunnelSupervisor {
             Ok(t) => t,
             Err(_) => return,
         };
-        if tasks.contains_key(&key) {
+        let identity = TunnelIdentity {
+            host_target: host_target.clone(),
+            max_connections: limits.max_connections,
+            deadline_secs: limits.deadline_secs,
+        };
+        let (should_spawn, stale_task) = needs_spawn(&mut tasks, &key, &identity);
+        drop(stale_task);
+        if !should_spawn {
             return;
         }
         let task = handle.spawn(async move {
@@ -279,11 +350,13 @@ impl ReverseTunnelSupervisor {
                 tokio::time::sleep(backoff).await;
             }
         });
-        tasks.insert(key, task);
+        tasks.insert(key, (identity, task));
     }
 
     /// Arm every `(sandbox_port, host_target)` reverse tunnel for a provider
-    /// `worktree`, resolving the exec-API provider once.
+    /// `worktree`, resolving the exec-API provider once. Tunnels of `worktree`
+    /// whose port is no longer requested (a removed `reverse_forwards` spec or
+    /// a missing host-cache port) are stopped first.
     ///
     /// Unlike [`crate::agent::native_bridge_provider`], this deliberately ignores
     /// the provider's *transient* native-exec health cooldown: that gate is right
@@ -302,6 +375,11 @@ impl ReverseTunnelSupervisor {
             worktree,
             tunnels,
         } = args;
+        let tunnels = deduplicate_ports(tunnels);
+        if let Ok(mut tasks) = self.tasks.lock() {
+            let keep: Vec<u16> = tunnels.iter().map(|(port, _)| *port).collect();
+            drop(prune_worktree(&mut tasks, worktree, &keep));
+        }
         if tunnels.is_empty() {
             return;
         }
@@ -359,7 +437,7 @@ impl ReverseTunnelSupervisor {
     /// Stop and forget all tunnels for `worktree` (called on worktree close).
     pub fn stop_worktree(&self, worktree: &str) {
         if let Ok(mut tasks) = self.tasks.lock() {
-            tasks.retain(|(wt, _), h| {
+            tasks.retain(|(wt, _), (_, h)| {
                 if wt == worktree {
                     h.abort();
                     false
@@ -552,9 +630,9 @@ mod tests {
         let sup = ReverseTunnelSupervisor::new();
         {
             let mut t = sup.tasks.lock().unwrap();
-            t.insert(("/wt/a".into(), 8383), rt.spawn(async {}));
-            t.insert(("/wt/a".into(), 5432), rt.spawn(async {}));
-            t.insert(("/wt/b".into(), 8383), rt.spawn(async {}));
+            t.insert(("/wt/a".into(), 8383), (identity("a"), rt.spawn(async {})));
+            t.insert(("/wt/a".into(), 5432), (identity("a"), rt.spawn(async {})));
+            t.insert(("/wt/b".into(), 8383), (identity("b"), rt.spawn(async {})));
         }
         assert!(sup.has("/wt/a", 8383));
         assert!(sup.has("/wt/b", 8383));
@@ -562,5 +640,240 @@ mod tests {
         assert!(!sup.has("/wt/a", 8383));
         assert!(!sup.has("/wt/a", 5432));
         assert!(sup.has("/wt/b", 8383), "other worktree's tunnel survives");
+    }
+
+    fn identity(target: &str) -> TunnelIdentity {
+        TunnelIdentity {
+            host_target: target.into(),
+            max_connections: 256,
+            deadline_secs: thegn_core::config::ForwardConfig::default().tunnel_deadlines(),
+        }
+    }
+
+    #[test]
+    fn changed_limits_restart_a_running_tunnel_and_same_identity_is_kept() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let key = ("/wt/a".to_string(), 8484);
+        let mut tasks = HashMap::new();
+        let base = identity("127.0.0.1:9000");
+        assert!(needs_spawn(&mut tasks, &key, &base).0);
+        tasks.insert(
+            key.clone(),
+            (base.clone(), rt.spawn(std::future::pending())),
+        );
+        assert!(
+            !needs_spawn(&mut tasks, &key, &base).0,
+            "unchanged is idempotent"
+        );
+        assert!(tasks.contains_key(&key));
+
+        let mut edits = Vec::new();
+        let mut cap = base.clone();
+        cap.max_connections = 8;
+        edits.push(cap);
+        let mut deadlines = base.clone();
+        deadlines.deadline_secs.idle = Some(30);
+        edits.push(deadlines);
+        let mut write_stall = base.clone();
+        write_stall.deadline_secs.write_stall = 5;
+        edits.push(write_stall);
+        edits.push(identity("127.0.0.1:9001"));
+        for edited in edits {
+            let old = rt.spawn(std::future::pending::<()>());
+            let old_abort = old.abort_handle();
+            tasks.insert(key.clone(), (base.clone(), old));
+            let (should_spawn, stale_task) = needs_spawn(&mut tasks, &key, &edited);
+            assert!(should_spawn, "{edited:?}");
+            assert!(!tasks.contains_key(&key), "stale tunnel is removed");
+            let stale_task = stale_task.expect("changed identity returns its canceled task");
+            let error = rt.block_on(stale_task).unwrap_err();
+            assert!(error.is_cancelled(), "stale tunnel is aborted");
+            assert!(old_abort.is_finished());
+        }
+    }
+
+    #[test]
+    fn start_reapplies_changed_limits_through_the_production_entry_point() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let sup = ReverseTunnelSupervisor::new();
+        let bridge = crate::bridge_sup::resident_bridge_for(b"start limits test");
+        let key = ("/wt/a".to_string(), 8484);
+        let deadline_secs = thegn_core::config::ForwardConfig::default().tunnel_deadlines();
+        let limits = |max_connections, deadline_secs| TunnelRunLimits {
+            max_connections,
+            global_permits: Arc::new(Semaphore::new(16)),
+            deadline_secs,
+        };
+
+        sup.start(
+            rt.handle(),
+            &key.0,
+            Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
+                "https://invalid.example",
+                "",
+                "sandbox",
+            )),
+            "sandbox".into(),
+            bridge.clone(),
+            key.1,
+            "127.0.0.1:9000".into(),
+            limits(256, deadline_secs),
+        );
+        let first_abort = sup.tasks.lock().unwrap()[&key].1.abort_handle();
+
+        sup.start(
+            rt.handle(),
+            &key.0,
+            Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
+                "https://invalid.example",
+                "",
+                "sandbox",
+            )),
+            "sandbox".into(),
+            bridge.clone(),
+            key.1,
+            "127.0.0.1:9000".into(),
+            limits(256, deadline_secs),
+        );
+        assert!(!first_abort.is_finished(), "unchanged start stays active");
+
+        let mut changed_deadlines = deadline_secs;
+        changed_deadlines.idle = Some(30);
+        sup.start(
+            rt.handle(),
+            &key.0,
+            Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
+                "https://invalid.example",
+                "",
+                "sandbox",
+            )),
+            "sandbox".into(),
+            bridge,
+            key.1,
+            "127.0.0.1:9000".into(),
+            limits(8, changed_deadlines),
+        );
+        rt.block_on(async { tokio::task::yield_now().await });
+        assert!(first_abort.is_finished(), "changed start aborts old supervisor");
+        let tasks = sup.tasks.lock().unwrap();
+        let (identity, _) = &tasks[&key];
+        assert_eq!(identity.max_connections, 8);
+        assert_eq!(identity.deadline_secs, changed_deadlines);
+        drop(tasks);
+        sup.stop_worktree(&key.0);
+    }
+
+    #[test]
+    fn pruning_returns_canceled_supervisors_for_joining() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let key = ("/wt/a".to_string(), 8484);
+        let task = rt.spawn(std::future::pending::<()>());
+        let mut tasks = HashMap::from([(key, (identity("target"), task))]);
+
+        let canceled = prune_worktree(&mut tasks, "/wt/a", &[]);
+        assert!(tasks.is_empty());
+        assert_eq!(canceled.len(), 1);
+        let error = rt.block_on(canceled.into_iter().next().unwrap()).unwrap_err();
+        assert!(error.is_cancelled(), "pruned supervisor is canceled");
+    }
+
+    #[test]
+    fn duplicate_ports_keep_the_first_target_and_reapplication_is_idempotent() {
+        let requested = deduplicate_ports(vec![
+            (8484, "127.0.0.1:9000".into()),
+            (8484, "127.0.0.1:9001".into()),
+            (5432, "127.0.0.1:5432".into()),
+        ]);
+        assert_eq!(
+            requested,
+            vec![
+                (8484, "127.0.0.1:9000".into()),
+                (5432, "127.0.0.1:5432".into()),
+            ]
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let key = ("/wt/a".to_string(), requested[0].0);
+        let identity = TunnelIdentity {
+            host_target: requested[0].1.clone(),
+            max_connections: 256,
+            deadline_secs: thegn_core::config::ForwardConfig::default().tunnel_deadlines(),
+        };
+        let task = rt.spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        let mut tasks = HashMap::from([(key.clone(), (identity.clone(), task))]);
+
+        let reapplied = deduplicate_ports(vec![
+            (8484, "127.0.0.1:9000".into()),
+            (8484, "127.0.0.1:9001".into()),
+        ]);
+        assert_eq!(reapplied.len(), 1);
+        assert!(!needs_spawn(&mut tasks, &key, &identity).0);
+        assert!(!abort.is_finished(), "same requested tunnel remains active");
+    }
+
+    #[test]
+    fn start_all_prunes_tunnels_dropped_from_the_requested_list() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let sup = ReverseTunnelSupervisor::new();
+        let dropped = rt.spawn(std::future::pending::<()>());
+        {
+            let mut t = sup.tasks.lock().unwrap();
+            t.insert(("/wt/a".into(), 8484), (identity("a"), dropped));
+            t.insert(("/wt/a".into(), 5432), (identity("a"), rt.spawn(async {})));
+            t.insert(("/wt/b".into(), 8484), (identity("b"), rt.spawn(async {})));
+        }
+        let cfg = thegn_core::config::Config::default();
+        let env = thegn_core::env::Environment {
+            name: "default".into(),
+            placement: thegn_core::placement::Placement::Local,
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        };
+        let bridge = crate::bridge_sup::resident_bridge_for(b"bridge");
+        // The host-cache port disappeared but the 5432 forward stays. Whatever
+        // the later gates decide, the dropped port must be unbound.
+        sup.start_all(StartAllArgs {
+            handle: rt.handle(),
+            cfg: &cfg,
+            env: &env,
+            sandbox_id: "sandbox-1",
+            bridge: &bridge,
+            worktree: "/wt/a",
+            tunnels: vec![(5432, "127.0.0.1:5432".into())],
+        });
+        assert!(!sup.has("/wt/a", 8484), "dropped port is stopped");
+        assert!(sup.has("/wt/a", 5432), "still-requested port survives");
+        assert!(sup.has("/wt/b", 8484), "other worktree is untouched");
+        // An empty list (no forwards, no host-cache port) unbinds everything.
+        sup.start_all(StartAllArgs {
+            handle: rt.handle(),
+            cfg: &cfg,
+            env: &env,
+            sandbox_id: "sandbox-1",
+            bridge: &bridge,
+            worktree: "/wt/a",
+            tunnels: Vec::new(),
+        });
+        assert!(!sup.has("/wt/a", 5432));
+        assert!(sup.has("/wt/b", 8484));
     }
 }

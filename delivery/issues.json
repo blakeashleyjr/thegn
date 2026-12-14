@@ -2237,6 +2237,13 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
+    },
+    {
+      "issue": "THE-3521",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "reconcile-reverse-tunnel-lifecycle"
+      ]
     }
   ]
 }

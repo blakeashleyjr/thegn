@@ -2926,6 +2926,18 @@
       "summary": "Agent runs disable automatic git GC and maintenance in read-only sandboxes, and the Docker shim treats optional ~/.docker setup failures as a quiet no-op."
     },
     {
+      "change": "reconcile-reverse-tunnel-lifecycle",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3521",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Reconcile reverse-tunnel ports and limits across worktree switches and cancel stalled host writers; central regression and merge gates remain open."
+    },
+    {
       "change": "recover-sprites-across-instances",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
