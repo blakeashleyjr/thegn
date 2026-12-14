@@ -101,15 +101,22 @@ pub(crate) struct ScanResult {
 }
 
 fn read_package(path: &Path) -> Result<Option<String>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    read_package_after_metadata(path, || {})
+}
+
+fn read_package_after_metadata(
+    path: &Path,
+    after_metadata: impl FnOnce(),
+) -> Result<Option<String>, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    if !metadata.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
     }
-    let file = match std::fs::File::open(path) {
+    after_metadata();
+    // Open non-blocking and re-check the opened handle so swapping the path
+    // for a FIFO cannot park the one-shot scan thread in open(2).
+    let file = match crate::rasterize::open_regular_nonblocking(path) {
         Ok(file) => file,
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
@@ -196,5 +203,67 @@ mod tests {
                 .contains("not a regular file")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression (THE-3502): `package.json` swapped for a FIFO between the
+    /// path check and the open must not park the scan thread in a blocking
+    /// `open(2)` (a FIFO with no writer never returns).
+    #[test]
+    fn package_reader_never_blocks_when_manifest_is_swapped_for_a_fifo() {
+        let root = tempfile::tempdir().unwrap();
+        if !crate::platform::test_fifo_supported() {
+            return;
+        }
+        let root = root.path();
+        let path = root.join("package.json");
+        std::fs::write(&path, "{}").unwrap();
+        let fifo_path = path.clone();
+        let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let result = read_package_after_metadata(&reader_path, || {
+                metadata_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            });
+            result_tx.send(result).unwrap();
+        });
+        let reached_check = metadata_rx.recv_timeout(std::time::Duration::from_secs(2));
+        if reached_check.is_err() {
+            drop(continue_tx);
+            reader.join().unwrap();
+            panic!("reader did not reach the post-metadata check");
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        crate::platform::test_fifo(&fifo_path).unwrap();
+        continue_tx.send(()).unwrap();
+        let result = match result_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // If a regression blocks in open(2), connect a writer so the
+                // reader can finish before the test reports the timeout.
+                let writer_path = fifo_path.clone();
+                let writer = std::thread::spawn(move || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(writer_path)
+                        .map(drop)
+                        .is_ok()
+                });
+                assert!(writer.join().unwrap(), "could not release blocked FIFO reader");
+                Err("reader timed out")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                reader.join().unwrap();
+                panic!("reader exited without returning its result");
+            }
+        };
+        reader.join().unwrap();
+        assert!(
+            matches!(&result, Ok(Err(_))),
+            "swapped FIFO should be rejected promptly, got {result:?}"
+        );
     }
 }
