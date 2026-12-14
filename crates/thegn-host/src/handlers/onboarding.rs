@@ -474,10 +474,10 @@ fn handle_tour_key(
     }
 }
 
-/// Apply the tour's writes: the keymap preset on the loop (a `ui_state` write
-/// through `db_task`, like the wizard), every config-file write off the loop
-/// in one `spawn_blocking`, reported back as a toast. Each op is one
-/// `config_write` call, so unrelated keys and comments survive.
+/// Apply the tour's writes: the keymap preset's live state on the loop, and
+/// every config-file write off the loop in one `spawn_blocking`, reported back
+/// as a toast. Each op is one `config_write` call, so unrelated keys and
+/// comments survive.
 fn save_tour_writes(
     writes: Vec<WriteOp>,
     model: &mut FrameModel,
@@ -487,16 +487,18 @@ fn save_tour_writes(
     applied: &mut Applied,
 ) {
     let mut file_ops = Vec::new();
+    let mut keymap_preset = None;
     for op in writes {
         match op {
             WriteOp::KeymapPreset(preset) => {
                 model.status = super::apply_keymap_preset(&preset, cfg);
                 applied.keymap_changed = true;
+                keymap_preset = Some(preset);
             }
             other => file_ops.push(other),
         }
     }
-    if file_ops.is_empty() {
+    if file_ops.is_empty() && keymap_preset.is_none() {
         return;
     }
     let tx = refresh_tx.clone();
@@ -504,8 +506,14 @@ fn save_tour_writes(
     enqueue_write_job(Box::new(move || {
         // off-loop: each config_write call locks, reads and rewrites the file
         let path = Config::path();
-        let n = file_ops.len();
+        let mut n = file_ops.len();
         let mut errs: Vec<String> = Vec::new();
+        if let Some(preset) = keymap_preset {
+            n += 1;
+            if let Err(error) = persist_keymap_preset(&path, &preset) {
+                errs.push(error.to_string());
+            }
+        }
         for op in file_ops {
             let r = match op {
                 WriteOp::Set { key, value } => {
@@ -582,6 +590,12 @@ fn done_marker(completed: bool) -> &'static str {
     if completed { "completed" } else { "skipped" }
 }
 
+/// Store the selected preset in config as well as `ui_state`, so a user's
+/// explicit choice can replace a configured alias such as `intellij`.
+fn persist_keymap_preset(path: &std::path::Path, preset: &str) -> anyhow::Result<()> {
+    thegn_core::config_write::set_key(path, "keymap_preset", preset)
+}
+
 /// Write that marker into an open handle: the exact shape the DB task closes
 /// over, so a test can round-trip it against `startup_db_state`.
 fn mark_done(db: &thegn_core::db::Db, completed: bool) -> anyhow::Result<()> {
@@ -611,10 +625,16 @@ fn run_effects(
     waker: &TerminalWaker,
     applied: &mut Applied,
 ) {
-    let (presets, writes) = split_wizard_writes(effects.writes);
+    let (presets, mut writes) = split_wizard_writes(effects.writes);
     for preset in presets {
         model.status = super::apply_keymap_preset(&preset, cfg);
         applied.keymap_changed = true;
+        // Persist the explicit choice in config as well as `ui_state`, so it
+        // replaces a configured alias such as `intellij` (THE-3614).
+        writes.push(WriteOp::Set {
+            key: "keymap_preset".into(),
+            value: preset,
+        });
     }
     spawn_wizard_writes(writes, refresh_tx.clone(), waker.clone());
     // Live theme preview: apply the previewed preset to the runtime palette
@@ -1037,6 +1057,18 @@ mod tests {
         let empty = thegn_core::db::Db::open_memory().unwrap();
         assert_eq!(startup_db_state(Some(&empty)), (true, None));
         assert_eq!(startup_db_state(None), (false, None));
+    }
+
+    #[test]
+    fn explicit_default_keymap_choice_survives_config_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "keymap_preset = \"intellij\"\n").unwrap();
+        persist_keymap_preset(&path, "default").unwrap();
+
+        let reloaded =
+            Config::try_load_layered(&thegn_core::config::ProcessEnv, &[], Some(path)).unwrap();
+        assert_eq!(reloaded.keymap_preset, "default");
     }
 
     #[test]
