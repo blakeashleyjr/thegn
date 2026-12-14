@@ -12356,6 +12356,8 @@ async fn event_loop<T: Terminal>(
                 &mut workspace_picker,
                 &mut pending_switch,
                 &switch_result_tx,
+                &workspace_clone_tx,
+                &mut active_menu,
                 &waker,
                 &mut model,
                 &current_config,

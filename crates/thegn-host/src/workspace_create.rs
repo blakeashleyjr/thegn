@@ -645,8 +645,17 @@ pub(crate) fn workspace_clone_dest(
     cfg: &thegn_core::config::Config,
 ) -> Option<std::path::PathBuf> {
     parse_workspace_url(input).ok().map(|parsed| {
-        std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir))
-            .join(parsed.destination_name)
+        let configured = if cfg.workspaces_dir.trim().is_empty() {
+            thegn_core::util::home()
+        } else {
+            std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir))
+        };
+        let root = if configured.is_absolute() {
+            configured
+        } else {
+            thegn_core::util::home().join(configured)
+        };
+        root.join(parsed.destination_name)
     })
 }
 
@@ -1326,11 +1335,17 @@ pub(crate) struct WorkspaceCloneOutcome {
     pub(crate) url: String,
     pub(crate) dest: std::path::PathBuf,
     pub(crate) result: Result<()>,
+    pub(crate) initialization_error: Option<String>,
 }
 
 /// What the background clone sends over `workspace_clone_rx`: streamed progress
 /// lines while it runs, then a terminal `Done`.
 pub(crate) enum CloneEvent {
+    Planned {
+        generation: u64,
+        input: String,
+        plan: SubmitPlan,
+    },
     Progress {
         generation: u64,
         url: String,
@@ -1390,7 +1405,9 @@ pub(crate) fn plan_new_workspace_input(
                 dest.display()
             ));
         }
-        let legacy = std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir))
+        let legacy = dest
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
             .join(&parsed.label);
         if legacy.exists() {
             if existing_origin_matches(&legacy, &parsed.canonical_origin) {
@@ -1516,6 +1533,7 @@ fn run_clone_supervisor() {
                     url,
                     dest,
                     result: Err(anyhow::anyhow!("workspace clone job panicked")),
+                    initialization_error: None,
                 }),
             );
             wake_clone_loop_best_effort(&waker);
@@ -1696,20 +1714,14 @@ fn run_clone_job(job: CloneJob) {
         );
         wake_clone_loop_best_effort(&progress_waker);
     }
-    if result.is_ok()
+    let initialization_error = if result.is_ok()
         && clone_event_is_current(generation, CLONE_GENERATION.load(Ordering::SeqCst))
         && let Err(error) = crate::git_worktree::initialize(&cfg, &dest, &dest, None)
     {
-        send_clone_event_best_effort(
-            &progress_tx,
-            CloneEvent::Progress {
-                generation,
-                url: progress_url,
-                line: thegn_core::ci_log::redact(&error.to_string()),
-            },
-        );
-        wake_clone_loop_best_effort(&progress_waker);
-    }
+        Some(thegn_core::ci_log::redact(&error.to_string()))
+    } else {
+        None
+    };
     send_clone_event_best_effort(
         &tx,
         CloneEvent::Done(WorkspaceCloneOutcome {
@@ -1717,6 +1729,7 @@ fn run_clone_job(job: CloneJob) {
             url,
             dest,
             result,
+            initialization_error,
         }),
     );
     wake_clone_loop_best_effort(&waker);
@@ -1732,10 +1745,11 @@ pub(crate) fn resolve_workspace_input(
     anyhow::ensure!(!input.is_empty(), "no project path or URL given");
 
     let root = if let Ok(parsed) = parse_workspace_url(input) {
-        let workspaces_dir =
-            std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir));
         let dest = workspace_clone_dest(input, cfg).expect("parsed URL has a clone destination");
-        let legacy = workspaces_dir.join(&parsed.label);
+        let legacy = dest
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(&parsed.label);
         let dest = if !dest.exists() && existing_origin_matches(&legacy, &parsed.canonical_origin) {
             legacy
         } else {
@@ -1839,11 +1853,66 @@ pub(crate) fn apply_clone_event(
     picker: &mut Option<crate::workspace_picker::WorkspacePicker>,
     pending_switch: &mut crate::workspace_switch_prep::PendingSwitch,
     switch_tx: &tokio::sync::mpsc::UnboundedSender<crate::workspace_switch_prep::SwitchResult>,
+    clone_tx: &tokio::sync::mpsc::UnboundedSender<CloneEvent>,
+    active_menu: &mut Option<MenuOverlay>,
     waker: &termwiz::terminal::TerminalWaker,
     model: &mut FrameModel,
     cfg: &thegn_core::config::Config,
 ) {
     match ev {
+        CloneEvent::Planned {
+            generation,
+            input,
+            plan,
+        } => {
+            let awaited = clone_event_is_current(
+                generation,
+                CLONE_GENERATION.load(Ordering::SeqCst),
+            ) && picker
+                .as_ref()
+                .is_some_and(|p| p.checking_input() == Some(input.as_str()));
+            if !awaited {
+                return;
+            }
+            match plan {
+                SubmitPlan::Clone { url, dest } => {
+                    model.status = format!("Cloning {}…", workspace_repo_display(&url));
+                    if let Some(p) = picker.as_mut() {
+                        p.begin_clone(url.clone());
+                    }
+                    spawn_workspace_clone(
+                        generation,
+                        url,
+                        dest,
+                        cfg.clone(),
+                        clone_tx.clone(),
+                        waker.clone(),
+                    );
+                }
+                SubmitPlan::Local(path) => {
+                    *picker = None;
+                    crate::workspace_switch_prep::request_workspace_create(
+                        &path,
+                        pending_switch,
+                        switch_tx,
+                        waker,
+                        cfg,
+                        &mut model.status,
+                    );
+                }
+                SubmitPlan::CreateNew { leaf } => {
+                    *picker = None;
+                    *active_menu = Some(menu::create_project_menu(
+                        leaf.to_string_lossy().into_owned(),
+                    ));
+                }
+                SubmitPlan::Invalid(message) => {
+                    if let Some(p) = picker.as_mut() {
+                        p.set_error(message);
+                    }
+                }
+            }
+        }
         CloneEvent::Progress {
             generation,
             url,
@@ -1880,6 +1949,7 @@ pub(crate) fn apply_clone_event(
                         cfg,
                         &mut model.status,
                     );
+                    apply_initialization_notice(o.initialization_error, &mut model.status);
                 }
                 Err(e) => {
                     if let Some(p) = picker.as_mut() {
@@ -1891,6 +1961,13 @@ pub(crate) fn apply_clone_event(
                 }
             }
         }
+    }
+}
+
+fn apply_initialization_notice(error: Option<String>, status: &mut String) {
+    if let Some(error) = error {
+        tracing::warn!(%error, "workspace submodules were not initialized");
+        *status = format!("submodules were not initialized: {error}");
     }
 }
 
@@ -1929,51 +2006,28 @@ pub(crate) fn handle_picker_outcome(
                 &mut model.status,
             );
         }
-        PickerOutcome::Manual(input) => match plan_new_workspace_input(&input, cfg) {
-            SubmitPlan::Clone { url, dest } => {
-                // Keep the picker on screen in its cloning phase — apply_clone_event
-                // streams progress and closes it (or shows an error) on done.
-                model.status = format!("Cloning {}…", workspace_repo_display(&url));
-                if let Some(p) = picker.as_mut() {
-                    p.begin_clone(url.clone());
-                }
-                let generation = next_clone_generation();
-                spawn_workspace_clone(
-                    generation,
-                    url,
-                    dest,
-                    cfg.clone(),
-                    clone_tx.clone(),
-                    waker.clone(),
+        PickerOutcome::Manual(input) => {
+            let generation = next_clone_generation();
+            if let Some(p) = picker.as_mut() {
+                p.begin_check(input.clone());
+            }
+            model.status = "Checking workspace path…".into();
+            let tx = clone_tx.clone();
+            let wake = waker.clone();
+            let plan_cfg = cfg.clone();
+            tokio::task::spawn_blocking(move || {
+                let plan = plan_new_workspace_input(&input, &plan_cfg);
+                send_clone_event_best_effort(
+                    &tx,
+                    CloneEvent::Planned {
+                        generation,
+                        input,
+                        plan,
+                    },
                 );
-            }
-            SubmitPlan::Local(input) => {
-                next_clone_generation();
-                *picker = None;
-                crate::workspace_switch_prep::request_workspace_create(
-                    &input,
-                    pending_switch,
-                    switch_tx,
-                    waker,
-                    cfg,
-                    &mut model.status,
-                );
-            }
-            SubmitPlan::CreateNew { leaf } => {
-                next_clone_generation();
-                *picker = None;
-                *active_menu = Some(menu::create_project_menu(
-                    leaf.to_string_lossy().into_owned(),
-                ));
-            }
-            SubmitPlan::Invalid(msg) => {
-                next_clone_generation();
-                // Stay open with the error inline so the input can be fixed.
-                if let Some(p) = picker.as_mut() {
-                    p.set_error(msg);
-                }
-            }
-        },
+                wake_clone_loop_best_effort(&wake);
+            });
+        }
     }
 }
 
@@ -3615,6 +3669,29 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             plan_new_workspace_input("   ", &cfg),
             SubmitPlan::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn relative_workspace_clone_directory_resolves_under_home() {
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: "code".into(),
+            ..thegn_core::config::Config::default()
+        };
+        let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
+        assert_eq!(dest, thegn_core::util::home().join("code/project"));
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: String::new(),
+            ..thegn_core::config::Config::default()
+        };
+        let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
+        assert_eq!(dest, thegn_core::util::home().join("project"));
+    }
+
+    #[test]
+    fn clone_initialization_failure_replaces_success_status_with_notice() {
+        let mut status = "Opening project…".to_string();
+        apply_initialization_notice(Some("approval required".into()), &mut status);
+        assert_eq!(status, "submodules were not initialized: approval required");
     }
 
     #[test]
