@@ -2304,6 +2304,13 @@
       "changes": [
         "add-cloud-workers"
       ]
+    },
+    {
+      "issue": "THE-2875",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
     }
   ]
 }

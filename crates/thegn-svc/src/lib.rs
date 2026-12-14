@@ -59,6 +59,7 @@ pub mod vercel;
 pub mod voice;
 pub mod voice_http;
 pub mod voice_models;
+pub mod worker;
 mod voice_runtime;
 pub mod vpn;
 pub mod vps;
