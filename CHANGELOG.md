@@ -7,9 +7,34 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.166] — 2026-12-15
+
+Lands 104 more reviewed lanes and removes the Observe tab.
+
+### Added
+
+- Cloud workers: the `thegn worker` CLI, `workers.*` control capabilities and MCP tools, worker rows,
+  transcript panes, approvals and notices in the UI, structured worker logs, a doctor and an idle reaper.
+- A Codex app-server worker provider that runs on the ChatGPT plan.
+- A resumable local release train.
+- Headless capability is reported per task kind.
+
+### Fixed
+
+- Remote SSH hardening: isolated control sockets, validated destinations and remote writes, I/O deadlines,
+  and recovery of interrupted managed SSH key rotations.
+- Mosh commands are never replayed ambiguously; provider pull-back downloads are bounded.
+- Loop, tab and group state is re-keyed when tabs and groups close, and restored session layouts keep valid
+  pointers.
+- The merge queue honours drain cancellation and lease boundaries and recovers from worker panics.
+- Plugin requests are always answered under rate limits; secrets, bearer tokens and budget alerts are redacted or
+  neutralized in diagnostics.
+- Kitty graphics queries, DECOM replies and wide fill glyphs render correctly.
+- Many smaller fixes across measurement scans, LSP recovery, media sources, logs and the Sprites budget.
+
 ### Removed
 
-- The Observe tab is removed.
+- The Observe tab is removed. An existing `[observe]` section still loads and is ignored.
 
 ## [0.1.0-alpha.165] — 2026-12-14
 
