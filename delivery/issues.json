@@ -2246,24 +2246,17 @@
       ]
     },
     {
-      "issue": "THE-3529",
-      "project": "Alpha Reliability & State Compatibility",
-      "changes": [
-        "undo-checkout-and-rebase-steps"
-      ]
-    },
-    {
-      "issue": "THE-3530",
-      "project": "Sandbox & Remote 01: Truth and fixes",
-      "changes": [
-        "the-3530-remote-control-plane-hardening"
-      ]
-    },
-    {
       "issue": "THE-3652",
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "add-crash-reporting-and-traceability"
+      ]
+    },
+    {
+      "issue": "THE-3529",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "undo-checkout-and-rebase-steps"
       ]
     }
   ]

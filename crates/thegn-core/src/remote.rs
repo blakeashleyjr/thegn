@@ -88,14 +88,7 @@ impl SshTarget {
     /// [`crate::placement::SshPlacement::ssh_base`], so a placement and a target
     /// built from the same host produce the same command.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux_for_ssh(
-            &self.host,
-            self.port,
-            self.ssh_config.as_deref(),
-            self.jump_host.as_deref(),
-            self.identity.as_deref(),
-            &self.extra_args,
-        );
+        let mux = control_mux(&self.host, self.port);
         let mut v = ssh_base_with(self.port, self.forward_agent, batch, &mux);
         if let Some(cfg) = &self.ssh_config {
             v.extend(["-F".to_string(), cfg.clone()]);
@@ -114,10 +107,9 @@ impl SshTarget {
 /// Whether ssh connection sharing (ControlMaster) is used for one host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMux {
-    /// Share one master: `template` is the ControlPath handed to ssh and
-    /// `concrete` the socket ssh binds for it (master hygiene, doctor). The
-    /// template is based on the effective user, host and port from `ssh -G`,
-    /// with literal `%` bytes escaped as `%%` for OpenSSH expansion.
+    /// Share one master: `template` is the readable ControlPath handed to ssh
+    /// (`ssh-%r@%h:%p`), `concrete` its expansion for this host (master
+    /// hygiene, doctor).
     Auto {
         template: PathBuf,
         concrete: PathBuf,
@@ -134,8 +126,7 @@ pub enum MuxOffReason {
     WindowsOpenSsh,
     /// The socket path would exceed [`SUN_PATH_BUDGET`].
     PathTooLong,
-    /// The caller knows no host (the bare [`ssh_base`] wrapper), or the
-    /// destination cannot name a socket file (empty, or contains `/`).
+    /// The caller knows no host (the bare [`ssh_base`] wrapper).
     NoHost,
 }
 
@@ -155,42 +146,27 @@ impl MuxOffReason {
 /// binding, and 2 bytes of margin. Stricter than Linux's 108.
 pub const SUN_PATH_BUDGET: usize = 84;
 
-/// The multiplexing decision for a literal identity and port on `os`, with
-/// sockets under `run_dir`. Pure. Windows is always off; on Unix a concrete
-/// socket path over [`SUN_PATH_BUDGET`] bytes is off (warned once per process),
-/// otherwise the literal identity path is used.
+/// The multiplexing decision for `user`@`host`:`port` on `os`, with sockets
+/// under `run_dir`. Pure. Windows is always off; on Unix a concrete socket
+/// path over [`SUN_PATH_BUDGET`] bytes is off (warned once per process),
+/// otherwise the readable template is used.
 pub fn control_mux_on(
     os: crate::sandbox_backend::HostOs,
     run_dir: &Path,
-    destination: &str,
+    user: &str,
+    host: &str,
     port: u16,
 ) -> ControlMux {
     if os == crate::sandbox_backend::HostOs::Windows {
         return ControlMux::Off(MuxOffReason::WindowsOpenSsh);
     }
-    if destination.is_empty() || destination.contains('/') {
-        return ControlMux::Off(MuxOffReason::NoHost);
-    }
-    control_mux_on_identity(os, run_dir, destination, port)
-}
-
-fn control_mux_on_identity(
-    os: crate::sandbox_backend::HostOs,
-    run_dir: &Path,
-    identity: &str,
-    port: u16,
-) -> ControlMux {
-    if os == crate::sandbox_backend::HostOs::Windows {
-        return ControlMux::Off(MuxOffReason::WindowsOpenSsh);
-    }
-    let name = format!("ssh-{identity}:{port}");
-    let concrete = run_dir.join(&name);
+    let concrete = run_dir.join(format!("ssh-{user}@{host}:{port}"));
     if concrete.as_os_str().len() > SUN_PATH_BUDGET {
         static LONG_PATH_WARN: std::sync::Once = std::sync::Once::new();
         LONG_PATH_WARN.call_once(|| {
             tracing::warn!(
                 target: "thegn::ssh",
-                host = identity,
+                host,
                 budget = SUN_PATH_BUDGET,
                 "ssh control socket path too long; connection sharing is off"
             );
@@ -198,81 +174,24 @@ fn control_mux_on_identity(
         return ControlMux::Off(MuxOffReason::PathTooLong);
     }
     ControlMux::Auto {
-        // ssh expands `%` tokens in ControlPath; escape the literal ones so
-        // the bound socket is exactly `concrete`.
-        template: PathBuf::from(run_dir.to_string_lossy().replace('%', "%%"))
-            .join(name.replace('%', "%%")),
+        template: run_dir.join("ssh-%r@%h:%p"),
         concrete,
     }
 }
 
-/// Resolve the identity OpenSSH will use for a target before selecting its
-/// multiplexing socket. `ssh -G` applies the same config and command-line
-/// options without opening a connection.
-pub fn control_mux_for_ssh(
-    host: &str,
-    port: u16,
-    ssh_config: Option<&str>,
-    jump_host: Option<&str>,
-    identity: Option<&str>,
-    extra_args: &[String],
-) -> ControlMux {
-    if checked_ssh_destination(host).is_err() {
-        return ControlMux::Off(MuxOffReason::NoHost);
-    }
-    let mut argv = vec!["-G".to_string()];
-    if port != 22 {
-        argv.extend(["-p".into(), port.to_string()]);
-    }
-    if let Some(config) = ssh_config {
-        argv.extend(["-F".into(), config.to_string()]);
-    }
-    if let Some(jump) = jump_host {
-        argv.extend(["-J".into(), jump.to_string()]);
-    }
-    if let Some(identity) = identity {
-        argv.extend(["-i".into(), identity.to_string()]);
-    }
-    argv.extend(extra_args.iter().cloned());
-    argv.push("--".into());
-    argv.push(host.to_string());
-    let Ok(output) = Command::new("ssh").args(argv).output() else {
-        return ControlMux::Off(MuxOffReason::NoHost);
+/// [`control_mux_on`] for this host: `user_at_host` is `user@host` or a bare
+/// host (the local `$USER` stands in for `%r`, as ssh's own expansion does in
+/// the common case), sockets under `<thegn_dir>/run`.
+pub fn control_mux(user_at_host: &str, port: u16) -> ControlMux {
+    let (user, bare_host) = match user_at_host.split_once('@') {
+        Some((u, h)) => (u.to_string(), h),
+        None => (std::env::var("USER").unwrap_or_default(), user_at_host),
     };
-    if !output.status.success() {
-        return ControlMux::Off(MuxOffReason::NoHost);
-    }
-    let resolved = String::from_utf8_lossy(&output.stdout);
-    let mut hostname = None;
-    let mut user = None;
-    let mut resolved_port = None;
-    for line in resolved.lines() {
-        if let Some(value) = line.strip_prefix("hostname ") {
-            hostname = Some(value.trim());
-        } else if let Some(value) = line.strip_prefix("user ") {
-            user = Some(value.trim());
-        } else if let Some(value) = line.strip_prefix("port ") {
-            resolved_port = value.trim().parse::<u16>().ok();
-        }
-    }
-    let (Some(hostname), Some(user), Some(resolved_port)) = (hostname, user, resolved_port) else {
-        return ControlMux::Off(MuxOffReason::NoHost);
-    };
-    control_mux_on_identity(
-        crate::sandbox_backend::host_os(),
-        &util::thegn_dir().join("run"),
-        &format!("{user}@{hostname}"),
-        resolved_port,
-    )
-}
-
-/// [`control_mux_on`] for this host: `destination` is the `user@host` or bare
-/// host string handed to ssh, sockets under `<thegn_dir>/run`.
-pub fn control_mux(destination: &str, port: u16) -> ControlMux {
     control_mux_on(
         crate::sandbox_backend::host_os(),
         &util::thegn_dir().join("run"),
-        destination,
+        &user,
+        bare_host,
         port,
     )
 }
@@ -359,10 +278,15 @@ pub fn ssh_base_with(port: u16, forward_agent: bool, batch: bool, mux: &ControlM
     v
 }
 
-/// The concrete ControlMaster socket path for a destination + port pair —
-/// the socket ssh binds for [`control_mux`]'s ControlPath. Used by master
-/// hygiene (`ssh -O check` / stale-socket unlink); callers pass the same
-/// `user@host` or bare-host string they hand to ssh.
+/// The concrete ControlMaster socket path for a `user@host` + port pair —
+/// the expansion of the `ssh-%r@%h:%p` template ssh binds. Used by master
+/// hygiene (`ssh -O check` / stale-socket unlink); must stay in lockstep with
+/// [`control_mux`]'s ControlPath.
+///
+/// `host` may be `user@host` or a bare host; ssh expands `%r` to the *remote
+/// user*, which for a bare host is the local username — matching ssh's own
+/// expansion there would require resolving ssh_config, so callers pass the
+/// same `user@host` string they hand to ssh and we mirror the common case.
 ///
 /// `None` when connection sharing is off for this host ([`control_mux`]):
 /// there is no socket to check or clear.
@@ -373,34 +297,11 @@ pub fn control_path(host: &str, port: u16) -> Option<PathBuf> {
     }
 }
 
-/// Concrete socket path for an SSH target with per-placement options.
-pub fn control_path_for_ssh(
-    host: &str,
-    port: u16,
-    ssh_config: Option<&str>,
-    jump_host: Option<&str>,
-    identity: Option<&str>,
-    extra_args: &[String],
-) -> Option<PathBuf> {
-    match control_mux_for_ssh(host, port, ssh_config, jump_host, identity, extra_args) {
-        ControlMux::Auto { concrete, .. } => Some(concrete),
-        ControlMux::Off(_) => None,
-    }
-}
-
 /// Resolve the remote `$HOME` over ssh, so we can store absolute remote paths
 /// (a `~` would not survive the shell-quoting in the git shim).
 pub fn remote_home(ssh: &SshTarget) -> Option<String> {
-    let host = match checked_ssh_destination(&ssh.host) {
-        Ok(host) => host,
-        Err(error) => {
-            tracing::warn!(target: "thegn::ssh", %error, "refusing remote home lookup");
-            return None;
-        }
-    };
     let mut argv = ssh.ssh_base(true);
-    argv.push("--".into());
-    argv.push(host.to_string());
+    argv.push(ssh.host.clone());
     argv.push("printf %s \"$HOME\"".into());
     let out = Command::new(&argv[0]).args(&argv[1..]).output().ok()?;
     if !out.status.success() {
@@ -484,11 +385,6 @@ impl GitLoc {
     ) -> Result<GitLoc, String> {
         match location {
             Ok(Some(location)) if !location.trim().is_empty() && location.trim() != "local" => {
-                if let Ok(remote) = serde_json::from_str::<RemoteLoc>(&location)
-                    && checked_ssh_destination(&remote.host).is_err()
-                {
-                    return Err("worktree location has an unsafe ssh destination".into());
-                }
                 let parsed = Self::from_db(path, Some(location.as_str()));
                 if matches!(&parsed, GitLoc::Local(_)) {
                     return Err("unrecognised worktree location".into());
@@ -617,11 +513,6 @@ impl GitLoc {
     /// provider blob first (has `control_prefix`), then the ssh blob (has
     /// `host`), then falls back to local — so existing local/ssh entries are
     /// unchanged.
-    ///
-    /// An ssh blob whose host is not a safe ssh destination (empty, starts
-    /// with `-`, or holds whitespace/control bytes) remains a remote location
-    /// for callers that classify rows, such as prune. Checked resolvers refuse
-    /// it, and SSH argv ends options before the destination.
     pub fn from_db(path: &str, location: Option<&str>) -> GitLoc {
         let Some(json) = location
             .map(str::trim)
@@ -638,25 +529,6 @@ impl GitLoc {
             };
         }
         match serde_json::from_str::<RemoteLoc>(json) {
-            Ok(r) if checked_ssh_destination(&r.host).is_err() => {
-                tracing::warn!(
-                    target: "thegn::ssh",
-                    path,
-                    "worktree location has an unsafe ssh destination; preserving remote classification"
-                );
-                GitLoc::Remote {
-                    ssh: SshTarget {
-                        host: r.host,
-                        port: r.port,
-                        forward_agent: r.forward_agent,
-                        ssh_config: r.ssh_config,
-                        jump_host: r.jump_host,
-                        identity: r.identity,
-                        extra_args: r.extra_args,
-                    },
-                    path: r.path,
-                }
-            }
             Ok(r) => GitLoc::Remote {
                 ssh: SshTarget {
                     host: r.host,
@@ -949,12 +821,8 @@ impl GitLoc {
         }
     }
 
-    /// The control-plane ssh invocation. `--` ends ssh's options before the
-    /// destination, so a host that slipped past [`GitLoc::from_db`]'s check
-    /// (a directly built `GitLoc::Remote`) is never parsed as an option.
     fn ssh_command(&self, ssh: &SshTarget, remote_cmd: String) -> Command {
         let mut argv = ssh.ssh_base(true);
-        argv.push("--".into());
         argv.push(ssh.host.clone());
         argv.push(remote_cmd);
         let mut c = Command::new(&argv[0]);
@@ -1080,15 +948,6 @@ impl GitLoc {
         rel: &str,
         limit: usize,
     ) -> std::io::Result<Option<Vec<u8>>> {
-        self.read_git_path_checked_within(rel, limit, GITLOC_READ_DEADLINE)
-    }
-
-    fn read_git_path_checked_within(
-        &self,
-        rel: &str,
-        limit: usize,
-        deadline: Duration,
-    ) -> std::io::Result<Option<Vec<u8>>> {
         let p = self.resolve_git_path(rel)?;
         match self {
             GitLoc::Local(_) => match std::fs::read(&p) {
@@ -1108,16 +967,11 @@ impl GitLoc {
             },
             GitLoc::Remote { ssh, .. } => {
                 let script = tagged_git_path_read_ssh_command(&p);
-                read_tagged_bounded(self.ssh_command(ssh, script), rel, limit, deadline)
+                read_tagged_bounded(self.ssh_command(ssh, script), rel, limit)
             }
             GitLoc::Provider { control_prefix, .. } => {
                 let script = tagged_git_path_read_script(&p);
-                read_tagged_bounded(
-                    self.provider_command(control_prefix, script),
-                    rel,
-                    limit,
-                    deadline,
-                )
+                read_tagged_bounded(self.provider_command(control_prefix, script), rel, limit)
             }
         }
     }
@@ -1154,17 +1008,35 @@ impl GitLoc {
             }
             return result;
         }
-        let script = atomic_git_path_write_script(&p, bytes.len());
-        let cmd = match self {
+        let script = atomic_git_path_write_script(&p);
+        let mut cmd = match self {
             GitLoc::Remote { ssh, .. } => {
-                self.ssh_command(ssh, atomic_git_path_write_ssh_command(&p, bytes.len()))
+                self.ssh_command(ssh, atomic_git_path_write_ssh_command(&p))
             }
             GitLoc::Provider { control_prefix, .. } => {
                 self.provider_command(control_prefix, script)
             }
             GitLoc::Local(_) => unreachable!("handled above"),
         };
-        let st = run_git_path_writer(cmd, bytes, rel, GITLOC_READ_DEADLINE)?;
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn()?;
+        let write_result = match child.stdin.take() {
+            Some(mut sink) => std::io::Write::write_all(&mut sink, bytes),
+            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
+        };
+        if let Err(error) = write_result {
+            reap_child(&mut child);
+            return Err(error);
+        }
+        let st = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                reap_child(&mut child);
+                return Err(error);
+            }
+        };
         if st.success() {
             Ok(())
         } else {
@@ -1181,17 +1053,34 @@ impl GitLoc {
         if let GitLoc::Local(_) = self {
             return crate::fsperm::write_owner_only_new(Path::new(&p), bytes);
         }
-        let cmd = match self {
+        let mut cmd = match self {
             GitLoc::Remote { ssh, .. } => {
-                self.ssh_command(ssh, exclusive_git_path_write_ssh_command(&p, bytes.len()))
+                self.ssh_command(ssh, exclusive_git_path_write_ssh_command(&p))
             }
-            GitLoc::Provider { control_prefix, .. } => self.provider_command(
-                control_prefix,
-                exclusive_git_path_write_script(&p, bytes.len()),
-            ),
+            GitLoc::Provider { control_prefix, .. } => {
+                self.provider_command(control_prefix, exclusive_git_path_write_script(&p))
+            }
             GitLoc::Local(_) => unreachable!("handled above"),
         };
-        let status = run_git_path_writer(cmd, bytes, rel, GITLOC_READ_DEADLINE)?;
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn()?;
+        let write_result = match child.stdin.take() {
+            Some(mut sink) => std::io::Write::write_all(&mut sink, bytes),
+            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
+        };
+        if let Err(error) = write_result {
+            reap_child(&mut child);
+            return Err(error);
+        }
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                reap_child(&mut child);
+                return Err(error);
+            }
+        };
         if status.success() {
             Ok(())
         } else if status.code() == Some(73) {
@@ -1280,31 +1169,42 @@ impl GitLoc {
             .to_string_lossy()
             .into_owned();
         let wait_secs = wait.as_secs().max(1);
-        let script =
-            cas_git_path_write_script(&p, expected_len, bytes.len(), &lock_path, wait_secs);
-        let cmd = match self {
+        let script = cas_git_path_write_script(&p, expected_len, &lock_path, wait_secs);
+        let mut cmd = match self {
             GitLoc::Remote { ssh, .. } => self.ssh_command(
                 ssh,
-                cas_git_path_write_ssh_command(
-                    &p,
-                    expected_len,
-                    bytes.len(),
-                    &lock_path,
-                    wait_secs,
-                ),
+                cas_git_path_write_ssh_command(&p, expected_len, &lock_path, wait_secs),
             ),
             GitLoc::Provider { control_prefix, .. } => {
                 self.provider_command(control_prefix, script)
             }
             GitLoc::Local(_) => unreachable!("handled above"),
         };
-        let mut payload = Vec::with_capacity(expected.len().saturating_add(bytes.len()));
-        payload.extend_from_slice(expected);
-        payload.extend_from_slice(bytes);
-        // The remote side may wait up to `wait` for the lock before it reads
-        // the payload, so the transport deadline covers that wait too.
-        let deadline = GITLOC_READ_DEADLINE.saturating_add(Duration::from_secs(wait_secs));
-        let status = run_git_path_writer(cmd, &payload, rel, deadline)?;
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn()?;
+        let write_result = match child.stdin.take() {
+            Some(mut sink) => {
+                let mut result = std::io::Write::write_all(&mut sink, expected);
+                if result.is_ok() {
+                    result = std::io::Write::write_all(&mut sink, bytes);
+                }
+                result
+            }
+            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
+        };
+        if let Err(error) = write_result {
+            reap_child(&mut child);
+            return Err(error);
+        }
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                reap_child(&mut child);
+                return Err(error);
+            }
+        };
         if status.success() {
             Ok(())
         } else if status.code() == Some(42) {
@@ -1519,17 +1419,17 @@ fn remote_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, util::GitPathError> {
 
 fn checked_ssh_destination(host: &str) -> Result<&str, String> {
     if host.is_empty() {
-        return Err("SSH destination is empty; refusing to run ssh".into());
+        return Err("SSH destination is empty; refusing terminal launch".into());
     }
     if host.starts_with('-') {
-        return Err("SSH destination may not start with '-'; refusing to run ssh".into());
+        return Err("SSH destination may not start with '-'; refusing terminal launch".into());
     }
     if host
         .bytes()
         .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
     {
         return Err(
-            "SSH destination contains whitespace or control bytes; refusing to run ssh".into(),
+            "SSH destination contains whitespace or control bytes; refusing terminal launch".into(),
         );
     }
     Ok(host)
@@ -1600,50 +1500,37 @@ fn tagged_git_path_read_ssh_command(path: &str) -> String {
     format!("sh -c {}", util::sh_quote(&script))
 }
 
-fn atomic_git_path_write_script(path: &str, len: usize) -> String {
+fn atomic_git_path_write_script(path: &str) -> String {
     let quoted = util::sh_quote(path);
     format!(
         "set -C; umask 077; p={quoted}; t=\"$p.thegn-tmp.$$\"; \
          [ ! -L \"$p\" ] && [ ! -d \"$p\" ] || exit 1; \
          created=0; trap 'if [ \"$created\" = 1 ]; then rm -f -- \"$t\"; fi' 0; \
          trap 'exit 1' HUP INT TERM; : > \"$t\" || exit 1; created=1; \
-         set +C; cat > \"$t\" && [ \"$(wc -c < \"$t\")\" -eq {len} ] && mv -f -- \"$t\" \"$p\""
+         set +C; cat > \"$t\" && mv -f -- \"$t\" \"$p\""
     )
 }
 
-fn atomic_git_path_write_ssh_command(path: &str, len: usize) -> String {
-    let script = atomic_git_path_write_script(path, len);
+fn atomic_git_path_write_ssh_command(path: &str) -> String {
+    let script = atomic_git_path_write_script(path);
     format!("sh -c {}", util::sh_quote(&script))
 }
 
-/// Create `path` with exactly `len` bytes from stdin, only if nothing is
-/// there. The payload goes to a noclobber temporary first and is published
-/// with `ln` (a hard link fails when the name exists), so a transport that
-/// drops mid-stream leaves no truncated file under the final name: the
-/// length check fails and the exit trap removes the temporary. Exit 73 means
-/// the name already exists.
-fn exclusive_git_path_write_script(path: &str, len: usize) -> String {
+fn exclusive_git_path_write_script(path: &str) -> String {
     let quoted = util::sh_quote(path);
     format!(
-        "set -C; umask 077; p={quoted}; t=\"$p.thegn-tmp.$$\"; \
-         [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || exit 73; \
-         created=0; trap 'if [ \"$created\" = 1 ]; then rm -f -- \"$t\"; fi' 0; \
-         trap 'exit 1' HUP INT TERM; : > \"$t\" || exit 1; created=1; \
-         set +C; cat > \"$t\" || exit 1; [ \"$(wc -c < \"$t\")\" -eq {len} ] || exit 1; \
-         if link \"$t\" \"$p\"; then exit 0; fi; \
-         if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit 73; fi; exit 1"
+        "set -C; umask 077; p={quoted}; [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || exit 73; cat > \"$p\""
     )
 }
 
-fn exclusive_git_path_write_ssh_command(path: &str, len: usize) -> String {
-    let script = exclusive_git_path_write_script(path, len);
+fn exclusive_git_path_write_ssh_command(path: &str) -> String {
+    let script = exclusive_git_path_write_script(path);
     format!("sh -c {}", util::sh_quote(&script))
 }
 
 fn cas_git_path_write_script(
     path: &str,
     expected_len: usize,
-    replacement_len: usize,
     lock_path: &str,
     wait_secs: u64,
 ) -> String {
@@ -1656,7 +1543,6 @@ fn cas_git_path_write_script(
          trap 'exit 1' HUP INT TERM; : > \"$e\" || exit 1; ce=1; : > \"$t\" || exit 1; ct=1; \
          set +C; dd bs=1 count={expected_len} 2>/dev/null > \"$e\" || exit 1; \
          [ \"$(wc -c < \"$e\")\" -eq {expected_len} ] || exit 1; cat > \"$t\" || exit 1; \
-         [ \"$(wc -c < \"$t\")\" -eq {replacement_len} ] || exit 1; \\
          cmp -s -- \"$e\" \"$p\"; cmp_status=$?; \
          if [ \"$cmp_status\" -eq 1 ]; then exit 42; fi; \
          [ \"$cmp_status\" -eq 0 ] || exit 1; mv -f -- \"$t\" \"$p\""
@@ -1666,106 +1552,85 @@ fn cas_git_path_write_script(
 fn cas_git_path_write_ssh_command(
     path: &str,
     expected_len: usize,
-    replacement_len: usize,
     lock_path: &str,
     wait_secs: u64,
 ) -> String {
-    let script =
-        cas_git_path_write_script(path, expected_len, replacement_len, lock_path, wait_secs);
+    let script = cas_git_path_write_script(path, expected_len, lock_path, wait_secs);
     format!("sh -c {}", util::sh_quote(&script))
 }
 
-/// Capture a tagged remote git-path read with a strict payload limit and a
-/// wall-clock `deadline`. The read runs under `thegn_proc` supervision: an
-/// over-limit payload, a hung transport or provider exec, or a remote `cat`
-/// blocked on a FIFO ends the run, and the process group is killed and reaped
-/// before the error is returned, so the calling worker thread never waits
-/// unbounded.
+/// Capture a tagged remote git-path read with a strict payload limit. On every
+/// read/limit failure the child is killed when possible and waited before the
+/// error is returned, so a stalled transport cannot leave a child behind.
 fn read_tagged_bounded(
     mut command: Command,
     rel: &str,
     limit: usize,
-    deadline: Duration,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    use crate::git_run::GitOutcome;
+    use std::io::Read;
+    use std::process::Stdio;
 
     let capture_limit = limit
-        .checked_add(1)
+        .checked_add(2)
         .ok_or_else(|| std::io::Error::other("git path read limit is too large"))?;
-    let policy = crate::git_run::GitPolicy {
-        deadline,
-        stdout_cap: capture_limit,
-        stderr_tail: 1024,
-        empty_ok: true,
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        reap_child(&mut child);
+        return Err(std::io::Error::other("git path reader has no stdout pipe"));
     };
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    match crate::git_run::run_command(&mut command, &policy, &cancel) {
-        GitOutcome::Ok(bytes) => tagged_git_path_read_result(rel, &bytes),
-        GitOutcome::EmptyOk | GitOutcome::EmptyRefused => tagged_git_path_read_result(rel, &[]),
-        GitOutcome::OutputLimit(thegn_proc::Which::Stdout) => Err(std::io::Error::other(format!(
+    let mut bytes = Vec::new();
+    let read_result = stdout.take(capture_limit as u64).read_to_end(&mut bytes);
+    if let Err(error) = read_result {
+        reap_child(&mut child);
+        return Err(error);
+    }
+    if bytes.len() > limit.saturating_add(1) {
+        reap_child(&mut child);
+        return Err(std::io::Error::other(format!(
             "git path {rel:?} exceeds {limit} bytes"
-        ))),
-        GitOutcome::Timeout => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "read of git path {rel:?} timed out after {}s",
-                deadline.as_secs_f32()
-            ),
-        )),
-        GitOutcome::Spawn(error) => Err(error),
-        GitOutcome::Exit { code, .. } => Err(std::io::Error::other(format!(
-            "read git path {rel:?} failed with exit status {code:?}"
-        ))),
-        other => Err(std::io::Error::other(format!(
-            "read git path {rel:?} failed: {other}"
-        ))),
+        )));
     }
-}
-
-/// Feed `input` to a remote/provider git-path writer and wait for its exit
-/// status, bounded by `deadline`. On expiry (a hung transport, a provider
-/// prefix that never returns, a remote that never drains stdin) the process
-/// group is killed and reaped and a `TimedOut` error is returned. A writer
-/// that exits successfully without consuming its whole payload is an error:
-/// the far side cannot have written what was sent.
-fn run_git_path_writer(
-    mut command: Command,
-    input: &[u8],
-    rel: &str,
-    deadline: Duration,
-) -> std::io::Result<std::process::ExitStatus> {
-    let limits = thegn_proc::Limits {
-        quiesce_after_leader: Some(Duration::ZERO),
-        term_grace: Duration::from_millis(200),
-        ..thegn_proc::Limits::silent(deadline)
-    };
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (run, feed) = thegn_proc::run_with_input(&mut command, &limits, input, &cancel);
-    match (run.end, run.leader) {
-        (thegn_proc::End::LeaderExited, thegn_proc::Leader::Reaped(status)) => {
-            if status.success() && !feed.complete {
-                return Err(std::io::Error::other(format!(
-                    "write of git path {rel:?} exited before reading its payload"
-                )));
-            }
-            Ok(status)
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            reap_child(&mut child);
+            return Err(error);
         }
-        (thegn_proc::End::TimedOut, _) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "write of git path {rel:?} timed out after {}s",
-                deadline.as_secs_f32()
-            ),
-        )),
-        (thegn_proc::End::Spawn(error), _) => Err(error),
-        (end, leader) => Err(std::io::Error::other(format!(
-            "write of git path {rel:?} was not supervised to completion ({end:?}, {leader:?})"
-        ))),
+    };
+    tagged_git_path_read_result(
+        rel,
+        std::process::Output {
+            status,
+            stdout: bytes,
+            stderr: Vec::new(),
+        },
+    )
+}
+
+fn reap_child(child: &mut std::process::Child) {
+    if let Err(error) = child.kill() {
+        tracing::debug!(target: "thegn::remote", %error, "could not kill git path reader");
+    }
+    if let Err(error) = child.wait() {
+        tracing::debug!(target: "thegn::remote", %error, "could not reap git path reader");
     }
 }
 
-fn tagged_git_path_read_result(rel: &str, stdout: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-    match stdout.split_first() {
+fn tagged_git_path_read_result(
+    rel: &str,
+    output: std::process::Output,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "read git path {rel:?} failed with exit status {}",
+            output.status
+        )));
+    }
+    match output.stdout.split_first() {
         Some((&b'A', [])) => Ok(None),
         Some((&b'P', bytes)) => Ok(Some(bytes.to_vec())),
         _ => Err(std::io::Error::other(format!(
@@ -1788,7 +1653,7 @@ mod tests {
     fn ssh_base_has_keepalives_and_multiplexing() {
         // A real (short) run dir: the Auto arm creates it once.
         let dir = tempfile::tempdir().unwrap();
-        let mux = control_mux_on(HostOs::Linux, dir.path(), "u@h", 22);
+        let mux = control_mux_on(HostOs::Linux, dir.path(), "u", "h", 22);
         assert!(matches!(mux, ControlMux::Auto { .. }), "{mux:?}");
         let joined = ssh_base_with(22, false, true, &mux).join(" ");
         // Keepalives (the flaky-link hardening) ride every control-plane ssh.
@@ -1801,7 +1666,7 @@ mod tests {
         assert!(joined.contains("-o ControlMaster=auto"), "{joined}");
         assert!(joined.contains("-o ControlPersist="), "{joined}");
         assert!(joined.contains("ControlPath="), "{joined}");
-        assert!(joined.contains("ssh-u@h:22"), "{joined}");
+        assert!(joined.contains("ssh-%r@%h:%p"), "{joined}");
     }
 
     #[test]
@@ -1817,19 +1682,19 @@ mod tests {
 
     #[test]
     fn windows_mux_off_and_no_colon_path() {
-        let mux = control_mux_on(HostOs::Windows, &short_run(), "u@h", 22);
+        let mux = control_mux_on(HostOs::Windows, &short_run(), "u", "h", 22);
         assert_eq!(mux, ControlMux::Off(MuxOffReason::WindowsOpenSsh));
         let joined = ssh_base_with(22, false, true, &mux).join(" ");
         assert!(joined.contains("-o ControlMaster=no"), "{joined}");
         assert!(joined.contains("-o ControlPath=none"), "{joined}");
-        assert!(!joined.contains("ssh-u@h"), "{joined}");
+        assert!(!joined.contains("%r@%h:%p"), "{joined}");
     }
 
     #[test]
     fn long_run_dir_disables_mux() {
         // A 90-byte socket path: over the 84-byte budget.
         let run = PathBuf::from(format!("/{}", "d".repeat(72)));
-        let mux = control_mux_on(HostOs::Linux, &run, "user@host", 22);
+        let mux = control_mux_on(HostOs::Linux, &run, "user", "host", 22);
         assert_eq!(mux, ControlMux::Off(MuxOffReason::PathTooLong));
         let joined = mux_args(&mux, 300).join(" ");
         assert!(joined.contains("ControlMaster=no"), "{joined}");
@@ -1838,31 +1703,31 @@ mod tests {
         let concrete = exact.join("ssh-user@host:22");
         assert_eq!(concrete.as_os_str().len(), SUN_PATH_BUDGET);
         assert!(matches!(
-            control_mux_on(HostOs::MacOs, &exact, "user@host", 22),
+            control_mux_on(HostOs::MacOs, &exact, "user", "host", 22),
             ControlMux::Auto { .. }
         ));
     }
 
     #[test]
     fn short_path_keeps_readable_template() {
-        let mux = control_mux_on(HostOs::Linux, &short_run(), "u@h", 2222);
+        let mux = control_mux_on(HostOs::Linux, &short_run(), "u", "h", 2222);
         assert_eq!(
             mux,
             ControlMux::Auto {
-                template: PathBuf::from("/r/ssh-u@h:2222"),
+                template: PathBuf::from("/r/ssh-%r@%h:%p"),
                 concrete: PathBuf::from("/r/ssh-u@h:2222"),
             }
         );
         let joined = mux_args(&mux, 300).join(" ");
-        assert!(joined.contains("ControlPath=/r/ssh-u@h:2222"), "{joined}");
+        assert!(joined.contains("ControlPath=/r/ssh-%r@%h:%p"), "{joined}");
         assert!(joined.contains("ControlPersist=300"), "{joined}");
     }
 
     #[test]
     fn control_path_none_when_off() {
         // Mirrors `control_path`: Some iff the decision is Auto.
-        let auto = control_mux_on(HostOs::Linux, &short_run(), "u@h", 22);
-        let off = control_mux_on(HostOs::Windows, &short_run(), "u@h", 22);
+        let auto = control_mux_on(HostOs::Linux, &short_run(), "u", "h", 22);
+        let off = control_mux_on(HostOs::Windows, &short_run(), "u", "h", 22);
         let path_of = |mux: &ControlMux| match mux {
             ControlMux::Auto { concrete, .. } => Some(concrete.clone()),
             ControlMux::Off(_) => None,
@@ -1875,72 +1740,10 @@ mod tests {
         );
     }
 
-    /// THE-3530 regression: ssh expands `%r@%h` to the ssh_config `User` and
-    /// resolved `HostName`, so for `Host box` / `HostName 10.0.0.5` /
-    /// `User dev` the master bound `ssh-dev@10.0.0.5:22` while doctor and
-    /// hygiene looked for `ssh-$USER@box:22`. The ControlPath handed to ssh
-    /// must name the very socket thegn checks: no ssh-side tokens at all.
-    #[test]
-    fn control_path_template_is_the_concrete_socket_for_an_aliased_host() {
-        for destination in ["box", "dev@box", "u@h"] {
-            let ControlMux::Auto { template, concrete } =
-                control_mux_on(HostOs::Linux, &short_run(), destination, 22)
-            else {
-                panic!("short run dir multiplexes");
-            };
-            assert_eq!(template, concrete, "{destination}");
-            assert_eq!(concrete, short_run().join(format!("ssh-{destination}:22")));
-            let template = template.to_string_lossy();
-            assert!(!template.contains("%r"), "{template}");
-            assert!(!template.contains("%h"), "{template}");
-            assert!(!template.contains("%p"), "{template}");
-        }
-        // A literal `%` (an IPv6 zone id) is escaped for ssh's expansion and
-        // left as-is in the socket path ssh binds.
-        let ControlMux::Auto { template, concrete } =
-            control_mux_on(HostOs::Linux, &short_run(), "fe80::1%en0", 22)
-        else {
-            panic!("short run dir multiplexes");
-        };
-        assert_eq!(template, short_run().join("ssh-fe80::1%%en0:22"));
-        assert_eq!(concrete, short_run().join("ssh-fe80::1%en0:22"));
-        let ControlMux::Auto { template, concrete } =
-            control_mux_on(HostOs::Linux, Path::new("/r%cache"), "box", 22)
-        else {
-            panic!("short run dir multiplexes");
-        };
-        assert_eq!(template, PathBuf::from("/r%%cache/ssh-box:22"));
-        assert_eq!(concrete, PathBuf::from("/r%cache/ssh-box:22"));
-        // A destination that cannot name a socket file does not multiplex.
-        for bad in ["", "a/b"] {
-            assert_eq!(
-                control_mux_on(HostOs::Linux, &short_run(), bad, 22),
-                ControlMux::Off(MuxOffReason::NoHost)
-            );
-        }
-    }
-
-    #[test]
-    fn ssh_config_resolution_is_part_of_the_mux_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.conf");
-        let second = dir.path().join("second.conf");
-        std::fs::write(&first, "Host box\n  HostName 192.0.2.10\n  User alice\n").unwrap();
-        std::fs::write(&second, "Host box\n  HostName 192.0.2.11\n  User bob\n").unwrap();
-        let first = control_mux_for_ssh("box", 22, Some(first.to_str().unwrap()), None, None, &[]);
-        let second =
-            control_mux_for_ssh("box", 22, Some(second.to_str().unwrap()), None, None, &[]);
-        let concrete = |mux: ControlMux| match mux {
-            ControlMux::Auto { concrete, .. } => concrete,
-            ControlMux::Off(reason) => panic!("expected SSH config to resolve: {reason:?}"),
-        };
-        assert_ne!(concrete(first), concrete(second));
-    }
-
     #[test]
     fn control_path_expands_the_template() {
         // On a real host the decision depends on `thegn_dir()`'s length and
-        // the OS; when sharing is on, the path is the destination and port.
+        // the OS; when sharing is on, the path mirrors ssh's %r@%h:%p.
         if let Some(p) = control_path("targe@ageless-studio", 22) {
             assert!(
                 p.to_string_lossy()
@@ -2012,8 +1815,8 @@ mod tests {
 
     #[test]
     fn ssh_atomic_write_script_is_explicitly_run_by_posix_shell() {
-        let command = atomic_git_path_write_ssh_command("/work tree/todo", 5);
-        let script = "set -C; umask 077; p='/work tree/todo'; t=\"$p.thegn-tmp.$$\"; [ ! -L \"$p\" ] && [ ! -d \"$p\" ] || exit 1; created=0; trap 'if [ \"$created\" = 1 ]; then rm -f -- \"$t\"; fi' 0; trap 'exit 1' HUP INT TERM; : > \"$t\" || exit 1; created=1; set +C; cat > \"$t\" && [ \"$(wc -c < \"$t\")\" -eq 5 ] && mv -f -- \"$t\" \"$p\"";
+        let command = atomic_git_path_write_ssh_command("/work tree/todo");
+        let script = "set -C; umask 077; p='/work tree/todo'; t=\"$p.thegn-tmp.$$\"; [ ! -L \"$p\" ] && [ ! -d \"$p\" ] || exit 1; created=0; trap 'if [ \"$created\" = 1 ]; then rm -f -- \"$t\"; fi' 0; trap 'exit 1' HUP INT TERM; : > \"$t\" || exit 1; created=1; set +C; cat > \"$t\" && mv -f -- \"$t\" \"$p\"";
         assert_eq!(command, format!("sh -c {}", util::sh_quote(script)));
     }
 
@@ -2022,48 +1825,11 @@ mod tests {
         let command = cas_git_path_write_ssh_command(
             "/work tree/todo",
             7,
-            9,
             "/work tree/.git/thegn-git.lock",
             120,
         );
-        let script = "set -C; umask 077; l='/work tree/.git/thegn-git.lock'; command -v flock >/dev/null 2>&1 || exit 44; [ ! -L \"$l\" ] || exit 44; exec 9>>\"$l\" || exit 44; [ ! -L \"$l\" ] && [ \"$l\" -ef /dev/fd/9 ] || exit 44; flock -w 120 9 || exit 43; p='/work tree/todo'; e=\"$p.thegn-cas.$$\"; t=\"$p.thegn-tmp.$$\"; [ ! -L \"$p\" ] && [ ! -d \"$p\" ] && [ -e \"$p\" ] || exit 1; ce=0; ct=0; trap 'if [ \"$ce\" = 1 ]; then rm -f -- \"$e\"; fi; if [ \"$ct\" = 1 ]; then rm -f -- \"$t\"; fi' 0; trap 'exit 1' HUP INT TERM; : > \"$e\" || exit 1; ce=1; : > \"$t\" || exit 1; ct=1; set +C; dd bs=1 count=7 2>/dev/null > \"$e\" || exit 1; [ \"$(wc -c < \"$e\")\" -eq 7 ] || exit 1; cat > \"$t\" || exit 1; [ \"$(wc -c < \"$t\")\" -eq 9 ] || exit 1; cmp -s -- \"$e\" \"$p\"; cmp_status=$?; if [ \"$cmp_status\" -eq 1 ]; then exit 42; fi; [ \"$cmp_status\" -eq 0 ] || exit 1; mv -f -- \"$t\" \"$p\"";
+        let script = "set -C; umask 077; l='/work tree/.git/thegn-git.lock'; command -v flock >/dev/null 2>&1 || exit 44; [ ! -L \"$l\" ] || exit 44; exec 9>>\"$l\" || exit 44; [ ! -L \"$l\" ] && [ \"$l\" -ef /dev/fd/9 ] || exit 44; flock -w 120 9 || exit 43; p='/work tree/todo'; e=\"$p.thegn-cas.$$\"; t=\"$p.thegn-tmp.$$\"; [ ! -L \"$p\" ] && [ ! -d \"$p\" ] && [ -e \"$p\" ] || exit 1; ce=0; ct=0; trap 'if [ \"$ce\" = 1 ]; then rm -f -- \"$e\"; fi; if [ \"$ct\" = 1 ]; then rm -f -- \"$t\"; fi' 0; trap 'exit 1' HUP INT TERM; : > \"$e\" || exit 1; ce=1; : > \"$t\" || exit 1; ct=1; set +C; dd bs=1 count=7 2>/dev/null > \"$e\" || exit 1; [ \"$(wc -c < \"$e\")\" -eq 7 ] || exit 1; cat > \"$t\" || exit 1; cmp -s -- \"$e\" \"$p\"; cmp_status=$?; if [ \"$cmp_status\" -eq 1 ]; then exit 42; fi; [ \"$cmp_status\" -eq 0 ] || exit 1; mv -f -- \"$t\" \"$p\"";
         assert_eq!(command, format!("sh -c {}", util::sh_quote(script)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn overwrite_and_cas_short_streams_preserve_the_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("todo");
-        std::fs::write(&target, b"original").unwrap();
-        let script = atomic_git_path_write_script(target.to_string_lossy().as_ref(), 12);
-        let mut child = Command::new("sh")
-            .args(["-c", script.as_str()])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"short").unwrap();
-        drop(child.stdin.take());
-        assert!(!child.wait().unwrap().success());
-        assert_eq!(std::fs::read(&target).unwrap(), b"original");
-
-        let lock = dir.path().join("git.lock");
-        let script = cas_git_path_write_script(
-            target.to_string_lossy().as_ref(),
-            8,
-            12,
-            lock.to_string_lossy().as_ref(),
-            1,
-        );
-        let mut child = Command::new("sh")
-            .args(["-c", script.as_str()])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"originalshort").unwrap();
-        drop(child.stdin.take());
-        assert!(!child.wait().unwrap().success());
-        assert_eq!(std::fs::read(&target).unwrap(), b"original");
     }
 
     fn provider_repo() -> (tempfile::TempDir, GitLoc) {
@@ -2280,8 +2046,8 @@ mod tests {
         );
         let mut command = Command::new("sh");
         command.args(["-c", script.as_str()]);
-        let error = read_tagged_bounded(command, "oversized", 1, GITLOC_READ_DEADLINE)
-            .expect_err("oversized producer must fail");
+        let error =
+            read_tagged_bounded(command, "oversized", 1).expect_err("oversized producer must fail");
         assert!(error.to_string().contains("exceeds 1 bytes"), "{error}");
         let pid = std::fs::read_to_string(pid_path).unwrap();
         let alive = Command::new("sh")
@@ -2422,197 +2188,9 @@ mod tests {
 
     #[test]
     fn exclusive_git_path_ssh_command_is_explicitly_run_by_posix_shell() {
-        let command = exclusive_git_path_write_ssh_command("/work tree/todo", 5);
-        let script = exclusive_git_path_write_script("/work tree/todo", 5);
-        assert!(script.starts_with("set -C; umask 077; p='/work tree/todo'; "));
-        assert_eq!(command, format!("sh -c {}", util::sh_quote(&script)));
-    }
-
-    /// THE-3530 regression: the exclusive write used to `cat` straight into
-    /// the final name, so a transport that dropped mid-stream left a truncated
-    /// file there and every later `write_git_path_new` failed AlreadyExists.
-    /// Feed the script a short payload (the stream ended early) and check
-    /// nothing is published under the final name and no temporary remains.
-    #[test]
-    fn exclusive_git_path_write_leaves_nothing_when_the_stream_is_cut_short() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("todo");
-        let script = exclusive_git_path_write_script(target.to_string_lossy().as_ref(), 10);
-        let mut child = Command::new("sh")
-            .args(["-c", script.as_str()])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            std::io::Write::write_all(&mut stdin, b"part").unwrap();
-        }
-        let status = child.wait().unwrap();
-        assert!(!status.success(), "a short payload must fail");
-        assert!(
-            std::fs::symlink_metadata(&target).is_err(),
-            "a truncated file was left under the final name"
-        );
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            0,
-            "the temporary was not removed"
-        );
-
-        // The retry the truncated file used to block now succeeds.
-        let mut child = Command::new("sh")
-            .args(["-c", script.as_str()])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            std::io::Write::write_all(&mut stdin, b"0123456789").unwrap();
-        }
-        assert!(child.wait().unwrap().success());
-        assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn exclusive_write_does_not_publish_into_a_raced_in_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("todo");
-        let script = exclusive_git_path_write_script(target.to_string_lossy().as_ref(), 5);
-        let mut child = Command::new("sh")
-            .args(["-c", script.as_str()])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let started = std::time::Instant::now();
-        loop {
-            let temp_exists = std::fs::read_dir(dir.path())
-                .unwrap()
-                .filter_map(Result::ok)
-                .any(|entry| entry.file_name().to_string_lossy().contains(".thegn-tmp."));
-            if temp_exists {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "writer did not reach stdin"
-            );
-            std::thread::yield_now();
-        }
-        std::fs::create_dir(&target).unwrap();
-        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"12345").unwrap();
-        drop(child.stdin.take());
-        assert_eq!(child.wait().unwrap().code(), Some(73));
-        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn exclusive_git_path_write_reports_an_existing_name_as_already_exists() {
-        let (dir, loc) = provider_repo();
-        let target = dir.path().join(".git/raced-exclusive");
-        std::fs::write(&target, b"first").unwrap();
-        let error = loc
-            .write_git_path_new("raced-exclusive", b"second")
-            .expect_err("existing name must be refused");
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
-        assert_eq!(std::fs::read(&target).unwrap(), b"first");
-    }
-
-    /// THE-3530 regression: a provider/remote gitdir read blocked in
-    /// `read_to_end` with no deadline. A remote `cat` on a FIFO with no writer
-    /// never returns, so the worker thread hung forever; the read must now
-    /// end at its deadline with `TimedOut`.
-    #[cfg(unix)]
-    #[test]
-    fn provider_git_path_read_hung_on_a_fifo_times_out() {
-        let (dir, loc) = provider_repo();
-        let fifo = dir.path().join(".git/hung-fifo");
-        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
-        assert!(made.success());
-        let started = std::time::Instant::now();
-        let error = loc
-            .read_git_path_checked_within(
-                "hung-fifo",
-                GIT_PATH_READ_LIMIT,
-                Duration::from_millis(500),
-            )
-            .expect_err("a hung read must time out");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-        assert!(started.elapsed() < Duration::from_secs(20));
-    }
-
-    /// THE-3530 regression: the remote/provider git-path writers blocked in
-    /// `Child::wait` with no deadline, so a provider prefix or transport that
-    /// never returned hung the worker thread. The shared writer must kill,
-    /// reap and report `TimedOut`.
-    #[cfg(unix)]
-    #[test]
-    fn git_path_writer_that_never_exits_times_out_and_is_reaped() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("writer.pid");
-        let script = format!(
-            "printf '%s' \"$$\" > {}; exec sleep 30",
-            util::sh_quote(pid_path.to_string_lossy().as_ref())
-        );
-        let mut command = Command::new("sh");
-        command.args(["-c", script.as_str()]);
-        let started = std::time::Instant::now();
-        let error = run_git_path_writer(command, b"payload", "hung", Duration::from_millis(500))
-            .expect_err("a hung writer must time out");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-        assert!(started.elapsed() < Duration::from_secs(20));
-        let pid = std::fs::read_to_string(pid_path).unwrap();
-        let alive = Command::new("sh")
-            .args(["-c", "kill -0 \"$1\"", "sh", pid.trim()])
-            .status()
-            .unwrap();
-        assert!(!alive.success(), "the timed-out writer is still alive");
-    }
-
-    /// THE-3530 regression: `ssh_command` pushed the stored host straight
-    /// after the options, and `from_db` accepted any host. A location whose
-    /// host is `-oProxyCommand=…` made every control-plane git poll run a
-    /// local command. The row must not resolve to a remote, the checked
-    /// resolver must refuse it, and the ssh argv must end options before the
-    /// destination.
-    #[test]
-    fn unsafe_ssh_row_stays_remote_for_prune_and_checked_resolution_refuses_it() {
-        let hostile = GitLoc::remote_db_string(
-            "-oProxyCommand=sh -c 'touch /tmp/pwned'",
-            22,
-            false,
-            "/r/wt",
-        );
-        let loc = GitLoc::from_db("/host/wt", Some(&hostile));
-        // Keep the row classified as remote so prune cannot treat a missing
-        // host-side path as a local checkout eligible for deletion.
-        assert!(loc.is_remote(), "an unsafe SSH row must remain remote");
-        assert!(loc.ssh().is_some());
-        assert!(GitLoc::from_checked_lookup("/host/wt", Ok(Some(hostile))).is_err());
-        for host in ["", "-oProxyCommand=x", "box evil", "box\nevil"] {
-            let row = GitLoc::remote_db_string(host, 22, false, "/r/wt");
-            assert!(
-                GitLoc::from_db("/host/wt", Some(&row)).is_remote(),
-                "{host:?}"
-            );
-        }
-        assert!(remote_home(&SshTarget::plain("-oProxyCommand=x".into(), 22, false)).is_none());
-
-        // A directly built Remote (no DB check) still cannot smuggle an
-        // option: `--` precedes the destination.
-        let direct = GitLoc::Remote {
-            ssh: SshTarget::plain("-oProxyCommand=x".into(), 22, false),
-            path: "/r/wt".into(),
-        };
-        let argv: Vec<String> = direct
-            .git_command(&["status"])
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let host_at = argv.iter().position(|a| a == "-oProxyCommand=x").unwrap();
-        assert_eq!(argv[host_at - 1], "--", "{argv:?}");
+        let command = exclusive_git_path_write_ssh_command("/work tree/todo");
+        let script = "set -C; umask 077; p='/work tree/todo'; [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || exit 73; cat > \"$p\"";
+        assert_eq!(command, format!("sh -c {}", util::sh_quote(script)));
     }
 
     #[test]
