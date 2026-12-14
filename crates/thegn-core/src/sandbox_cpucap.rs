@@ -632,12 +632,19 @@ pub fn resolve_memory_total(value: &str) -> Option<String> {
         return None;
     }
     if let Some(percent) = v.strip_suffix('%') {
-        let percent = percent.parse::<f64>().ok()?;
-        if percent == 0.0 {
+        // systemd's parse_percent accepts canonical decimal integers only;
+        // Rust's float parser also accepts exponent notation such as `5e1`.
+        if percent.is_empty()
+            || (percent.len() > 1 && percent.starts_with('0'))
+            || !percent.bytes().all(|byte| byte.is_ascii_digit())
+        {
             return None;
         }
-        return (percent.is_finite() && (0.0..=100.0).contains(&percent))
-            .then(|| v.to_string());
+        let percent = percent.parse::<u32>().ok()?;
+        if percent == 0 {
+            return None;
+        }
+        return (percent <= 100).then(|| v.to_string());
     }
     systemd_mem_arg(v)
 }
@@ -687,7 +694,7 @@ fn systemd_mem_arg(value: &str) -> Option<String> {
         return None;
     }
     if v.chars().all(|c| c.is_ascii_digit()) {
-        return Some(v.to_string());
+        return v.parse::<u64>().ok().map(|_| v.to_string());
     }
     systemd_bytes(v)
 }
@@ -1159,6 +1166,7 @@ fn background_wrap_outcome(
     has_policy: bool,
     wraps_with_scope: bool,
     scope_usable: bool,
+    joins_shared_slice: bool,
 ) -> BackgroundWrap {
     if already_capped {
         BackgroundWrap::AlreadyCapped
@@ -1166,11 +1174,30 @@ fn background_wrap_outcome(
         BackgroundWrap::NoPolicy
     } else if wraps_with_scope && !scope_usable {
         BackgroundWrap::ScopeUnusable
-    } else if !wraps_with_scope {
+    } else if !wraps_with_scope || !joins_shared_slice {
         BackgroundWrap::NotInSlice
     } else {
         BackgroundWrap::Wrapped
     }
+}
+
+fn background_wrap_outcome_for_argv(
+    already_capped: bool,
+    has_policy: bool,
+    argv: &[String],
+    scope_usable: bool,
+) -> BackgroundWrap {
+    let wraps_with_scope = has_systemd_scope(argv);
+    let joins_shared_slice = argv
+        .iter()
+        .any(|arg| arg.strip_prefix("--slice=") == Some(CPU_SLICE));
+    background_wrap_outcome(
+        already_capped,
+        has_policy,
+        wraps_with_scope,
+        scope_usable,
+        joins_shared_slice,
+    )
 }
 
 /// Like [`wrap_background_argv`], and report whether the aggregate cap applied.
@@ -1357,10 +1384,10 @@ fn wrap_reporting_inner(
     scrubbed: bool,
 ) -> (Vec<String>, BackgroundWrap) {
     if already_capped {
-        return (argv, background_wrap_outcome(true, false, false, false));
+        return (argv, background_wrap_outcome(true, false, false, false, false));
     }
     let Some(limits) = BACKGROUND_LIMITS.get() else {
-        return (argv, background_wrap_outcome(false, false, false, false));
+        return (argv, background_wrap_outcome(false, false, false, false, false));
     };
     let host_os = crate::sandbox_backend::host_os();
     if host_os == HostOs::MacOs {
@@ -1370,16 +1397,16 @@ fn wrap_reporting_inner(
         let has_policy =
             slice_enabled(limits) || limits.memory.as_deref().and_then(systemd_mem_arg).is_some();
         if !has_policy {
-            return (argv, background_wrap_outcome(false, true, false, false));
+            return (argv, background_wrap_outcome(false, true, false, false, false));
         }
         if taskpolicy_usable() {
             return (
                 macos_background_argv(argv.clone(), true, Vec::new()),
-                background_wrap_outcome(false, true, false, false),
+                background_wrap_outcome(false, true, false, false, false),
             );
         }
         if !detect_cap_facts().nice {
-            return (argv, background_wrap_outcome(false, true, false, false));
+            return (argv, background_wrap_outcome(false, true, false, false, false));
         }
         let nice_wrapped = cap_prefix_named(
             Backend::None,
@@ -1392,7 +1419,7 @@ fn wrap_reporting_inner(
         );
         return (
             nice_wrapped,
-            background_wrap_outcome(false, true, false, false),
+            background_wrap_outcome(false, true, false, false, false),
         );
     }
     let bus_env = current_scope_bus_env();
@@ -1422,10 +1449,9 @@ fn wrap_reporting_inner(
         CapRole::Background,
         unit.as_deref(),
     );
-    // Only the scope path can break the inner command; `nice` cannot.
     let wraps_with_scope = has_systemd_scope(&wrapped);
-    let scope_usable = wraps_with_scope && scope_ready;
-    let outcome = background_wrap_outcome(false, true, wraps_with_scope, scope_usable);
+    // Only the scope path can break the inner command; `nice` cannot.
+    let outcome = background_wrap_outcome_for_argv(false, true, &wrapped, scope_ready);
     let wrapped = if wraps_with_scope && scrubbed {
         bus_env
             .as_ref()
@@ -1775,6 +1801,9 @@ mod tests {
         assert_eq!(resolve_memory_total("50%").as_deref(), Some("50%"));
         assert_eq!(resolve_memory_total("100%").as_deref(), Some("100%"));
         assert_eq!(resolve_memory_total("0%"), None);
+        assert_eq!(resolve_memory_total("5e1%"), None);
+        assert_eq!(resolve_memory_total("50.0%"), None);
+        assert_eq!(resolve_memory_total("050%"), None);
         // Junk omits ONE property rather than poisoning the transaction.
         assert_eq!(resolve_memory_total("lots"), None);
         assert_eq!(resolve_memory_total("101%"), None);
@@ -1786,6 +1815,11 @@ mod tests {
     fn systemd_mem_arg_passes_a_bare_byte_count() {
         // `MemoryMax=1073741824` is as valid as `MemoryMax=1G`.
         assert_eq!(systemd_mem_arg("1073741824").as_deref(), Some("1073741824"));
+        assert_eq!(
+            systemd_mem_arg("18446744073709551615").as_deref(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(systemd_mem_arg("18446744073709551616"), None);
         assert_eq!(systemd_mem_arg("4g").as_deref(), Some("4G"));
         assert_eq!(systemd_mem_arg(""), None);
         assert_eq!(systemd_mem_arg("junk"), None);
@@ -2800,24 +2834,77 @@ mod tests {
     #[test]
     fn background_wrap_outcome_names_every_case() {
         assert_eq!(
-            background_wrap_outcome(false, false, false, false),
+            background_wrap_outcome(false, false, false, false, false),
             BackgroundWrap::NoPolicy
         );
         assert_eq!(
-            background_wrap_outcome(true, false, false, false),
+            background_wrap_outcome(true, false, false, false, false),
             BackgroundWrap::AlreadyCapped
         );
         assert_eq!(
-            background_wrap_outcome(false, true, true, true),
+            background_wrap_outcome(false, true, true, true, true),
             BackgroundWrap::Wrapped
         );
         assert_eq!(
-            background_wrap_outcome(false, true, false, false),
+            background_wrap_outcome(false, true, false, false, false),
             BackgroundWrap::NotInSlice
         );
         assert_eq!(
-            background_wrap_outcome(false, true, true, false),
+            background_wrap_outcome(false, true, true, false, false),
             BackgroundWrap::ScopeUnusable
+        );
+    }
+
+    #[test]
+    fn background_wrapper_reports_only_shared_slice_membership_as_wrapped() {
+        let argv = sv(&["sh", "-c", "true"]);
+
+        let nice_limits = limits(None, None, Some("8"));
+        let nice = cap_prefix(
+            Backend::None,
+            true,
+            &nice_limits,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Background,
+        );
+        assert_eq!(
+            background_wrap_outcome_for_argv(false, true, &nice, false),
+            BackgroundWrap::NotInSlice
+        );
+        assert!(nice.iter().any(|arg| arg == "nice"));
+
+        let plain = cap_prefix(
+            Backend::None,
+            true,
+            &nice_limits,
+            argv.clone(),
+            CpuCap::None,
+            CapRole::Background,
+        );
+        assert_eq!(plain, argv);
+        assert_eq!(
+            background_wrap_outcome_for_argv(false, true, &plain, false),
+            BackgroundWrap::NotInSlice
+        );
+
+        let memory_only = limits(None, Some("24G"), Some("off"));
+        let outside_slice = cap_prefix(
+            Backend::None,
+            true,
+            &memory_only,
+            sv(&["sh", "-c", "true"]),
+            CpuCap::ScopeHard,
+            CapRole::Background,
+        );
+        assert!(has_systemd_scope(&outside_slice));
+        assert!(outside_slice.iter().any(|arg| arg == "MemoryMax=24G"));
+        assert!(!outside_slice
+            .iter()
+            .any(|arg| arg.strip_prefix("--slice=") == Some(CPU_SLICE)));
+        assert_eq!(
+            background_wrap_outcome_for_argv(false, true, &outside_slice, true),
+            BackgroundWrap::NotInSlice
         );
     }
 

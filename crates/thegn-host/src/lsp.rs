@@ -391,6 +391,7 @@ impl LspInner {
             let mut argv = spec.argv();
             argv[0] = resolved.to_string();
             let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_reporting(argv);
+            self.containment_gate(wrap)?;
             if matches!(
                 wrap,
                 thegn_core::sandbox_cpucap::BackgroundWrap::ScopeUnusable
@@ -405,7 +406,6 @@ impl LspInner {
                     );
                 }
             }
-            self.containment_gate(wrap)?;
             thegn_svc::lsp::reattest_server_executable(&resolved_path, &identity)?;
             let client = LspClient::start_argv_with_identity(
                 &argv,

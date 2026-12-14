@@ -239,6 +239,39 @@ const SLICE_WEIGHT: u32 = 50;
 /// 2. the count comes from the hardware
 ///    ([`physical_ncpu`](thegn_core::sandbox_cpucap::physical_ncpu)), not from
 ///    `available_parallelism`, which reports the *current cgroup's* quota.
+fn aggregate_slice_properties(
+    quota: Option<&str>,
+    mem_high: Option<&str>,
+    swap_max: Option<&str>,
+    mem_high_cleared: bool,
+    swap_cleared: bool,
+) -> Option<Vec<String>> {
+    if quota.is_none()
+        && mem_high.is_none()
+        && swap_max.is_none()
+        && !mem_high_cleared
+        && !swap_cleared
+    {
+        return None;
+    }
+    let mut props = Vec::new();
+    if let Some(q) = quota {
+        props.push(format!("CPUQuota={q}"));
+    }
+    match (mem_high, mem_high_cleared) {
+        (Some(m), _) => props.push(format!("MemoryHigh={m}")),
+        (None, true) => props.push("MemoryHigh=infinity".to_string()),
+        (None, false) => {}
+    }
+    match swap_max {
+        Some(m) => props.push(format!("MemorySwapMax={m}")),
+        None => props.push("MemorySwapMax=infinity".to_string()),
+    }
+    props.push(format!("CPUWeight={SLICE_WEIGHT}"));
+    props.push(format!("IOWeight={SLICE_WEIGHT}"));
+    Some(props)
+}
+
 fn set_aggregate_caps(cfg: &thegn_core::config::Config) {
     use thegn_core::sandbox_cpucap as sandbox;
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -266,27 +299,21 @@ fn set_aggregate_caps(cfg: &thegn_core::config::Config) {
         .memory_swap_total
         .as_deref()
         .and_then(sandbox::resolve_memory_swap_total);
+    // Runtime properties are sticky until reboot; explicit disable must clear
+    // a prior aggregate high-water mark even when no other cap is enabled.
+    let mem_high_cleared = limits.memory_total.is_some() && mem_high.is_none();
     // An explicit "off" still has to run once so a previously-set runtime
     // `MemorySwapMax` is cleared (set-property --runtime is sticky until reboot).
     let swap_cleared = limits.memory_swap_total.is_some() && swap_max.is_none();
-    // Nothing to enforce (all three disabled) ⇒ don't create the slice at
-    // all. The weights alone aren't worth a systemd round-trip.
-    if quota.is_none() && mem_high.is_none() && swap_max.is_none() && !swap_cleared {
+    let Some(props) = aggregate_slice_properties(
+        quota.as_deref(),
+        mem_high.as_deref(),
+        swap_max.as_deref(),
+        mem_high_cleared,
+        swap_cleared,
+    ) else {
         return;
-    }
-    let mut props = Vec::new();
-    if let Some(q) = &quota {
-        props.push(format!("CPUQuota={q}"));
-    }
-    if let Some(m) = &mem_high {
-        props.push(format!("MemoryHigh={m}"));
-    }
-    match &swap_max {
-        Some(m) => props.push(format!("MemorySwapMax={m}")),
-        None => props.push("MemorySwapMax=infinity".to_string()),
-    }
-    props.push(format!("CPUWeight={SLICE_WEIGHT}"));
-    props.push(format!("IOWeight={SLICE_WEIGHT}"));
+    };
     let summary = props.join(" ");
     ONCE.call_once(move || {
         tokio::task::spawn_blocking(move || {
@@ -376,7 +403,20 @@ pub(crate) fn schema_mismatch_status(db: Option<&Db>) -> Option<String> {
 
 #[cfg(test)]
 mod scoped_control_origin_tests {
-    use super::daemon_active;
+    use super::{aggregate_slice_properties, daemon_active};
+
+    #[test]
+    fn explicit_memory_total_disable_resets_sticky_memory_high_alone() {
+        assert_eq!(
+            aggregate_slice_properties(None, None, None, true, false),
+            Some(vec![
+                "MemoryHigh=infinity".to_string(),
+                "MemorySwapMax=infinity".to_string(),
+                format!("CPUWeight={}", super::SLICE_WEIGHT),
+                format!("IOWeight={}", super::SLICE_WEIGHT),
+            ])
+        );
+    }
 
     #[cfg(unix)]
     #[test]

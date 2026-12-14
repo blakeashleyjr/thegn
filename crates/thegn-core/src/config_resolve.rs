@@ -1097,12 +1097,25 @@ fn clamp_limits(
     // `parse_bytes` reads as None) is denied and surfaced. A repo overlay must not
     // be able to hand itself the whole machine's RAM.
     if let Some(total) = memory_total {
+        let trusted_total = base.memory_total.as_deref();
+        let trusted_total_is_percentage = trusted_total
+            .and_then(crate::sandbox_cpucap::resolve_memory_total)
+            .map_or(false, |value| value.ends_with('%'));
         match (
             parse_bytes(total),
-            base.memory_total.as_deref().and_then(parse_bytes),
+            trusted_total.and_then(parse_bytes),
         ) {
             (Some(r), Some(b)) if r <= b => out.memory_total = Some(total.clone()),
-            (Some(_), None) => out.memory_total = Some(total.clone()),
+            (Some(_), None) if !trusted_total_is_percentage => {
+                out.memory_total = Some(total.clone());
+            }
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.memory_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate memory limit cannot be compared with the trusted percentage ceiling",
+            )),
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.memory_total",
@@ -4330,6 +4343,21 @@ mod tests {
                 event.reason
             );
         }
+
+        let trusted_percent = SandboxLimits {
+            memory_total: Some("75%".into()),
+            ..SandboxLimits::default()
+        };
+        let byte_request = SandboxLimits {
+            memory_total: Some("8G".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&byte_request, &trusted_percent, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.memory_total.as_deref(), Some("75%"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.memory_total");
+        assert!(events[0].reason.contains("cannot be compared"));
     }
 
     #[test]

@@ -178,11 +178,11 @@ missing or unavailable; presence checks do not cache that result as absent.
   canonical path, ownership, mode, size, modification time, and SHA-256 digest
   immediately before launch.
   If `[sandbox.limits]` sets a CPU or memory cap (`cpu_total` / `memory_total`)
-  but the systemd scope is unavailable, language servers still start outside
-  the thegn slice. thegn logs one warning per run that the cap could not be
-  applied. Set `[lsp] require_containment = true` to refuse such a server
-  instead (the request reports why; the next start after a config reload uses
-  the new setting).
+  but a local scope cannot join the systemd slice, language servers still start
+  outside the slice in best-effort mode. thegn logs one warning per run that
+  aggregate containment could not be applied. To refuse such a launch, set
+  `[lsp] require_containment = true`; the request reports why, and a config
+  reload applies the setting to the next start.
   `thegn doctor` shows whether containment is required or best-effort; JSON
   includes `require_containment`.
 - `[sandbox.limits] heavy_slots` and `max_load` serialize heavyweight merge
