@@ -47,8 +47,9 @@ pub struct LspSupervisor {
 
 /// One `(root, registry key)` slot: a started client under its registered
 /// generation, or a cached "no server" (so we don't re-spawn on every
-/// request). Both count toward the root / servers-per-root bounds and both are
-/// released by [`LspInner::reconcile_roots`] / [`LspInner::close`].
+/// request). Negative-cache entries are retained per key but do not consume
+/// process caps; all slots are released by `LspInner::reconcile_roots` or
+/// `LspInner::close`.
 enum ClientSlot {
     Live {
         client: Arc<LspClient>,
@@ -66,6 +67,18 @@ enum ClientSlot {
         until: Instant,
         failures: u32,
     },
+}
+
+/// Ensures a stale client extracted under the map lock is torn down only
+/// after that lock has been released, including every early-return path.
+struct DeferredClientTeardown(Option<Arc<LspClient>>);
+
+impl Drop for DeferredClientTeardown {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            teardown_off_loop(vec![client]);
+        }
+    }
 }
 
 struct StartCell {
@@ -452,7 +465,8 @@ impl LspInner {
             return Err(LspError::Bounded("LSP authority identity limit".into()));
         }
         let map_key = (root.to_path_buf(), key.to_string());
-        let (cell, generation, previous_failures, restart_backoff, stale_client) = {
+        let mut stale_client = DeferredClientTeardown(None);
+        let (cell, generation, previous_failures, restart_backoff) = {
             let mut state = self
                 .clients
                 .lock()
@@ -465,7 +479,6 @@ impl LspInner {
             }
             let mut previous_failures = 0;
             let mut restart_backoff = false;
-            let mut stale_client = None;
             if let Some(slot) = state.map.get_mut(&map_key) {
                 match slot {
                     ClientSlot::Live {
@@ -484,7 +497,7 @@ impl LspInner {
                         }) = state.map.remove(&map_key)
                         {
                             self.diag_tx.retire(root, key, generation);
-                            stale_client = Some(client);
+                            stale_client.0 = Some(client);
                             previous_failures = if started_at.elapsed() < LSP_RESTART_STABILITY {
                                 failures.saturating_add(1)
                             } else {
@@ -508,7 +521,10 @@ impl LspInner {
                     }
                 }
             }
-            let root_known = state.map.keys().any(|(existing, _)| existing == root);
+            let root_known = state.map.iter().any(|((existing, _), slot)| {
+                existing == root
+                    && matches!(slot, ClientSlot::Live { .. } | ClientSlot::Starting { .. })
+            });
             if state
                 .map
                 .values()
@@ -523,8 +539,11 @@ impl LspInner {
             if !root_known
                 && state
                     .map
-                    .keys()
-                    .map(|(existing, _)| existing)
+                    .iter()
+                    .filter(|(_, slot)| {
+                        matches!(slot, ClientSlot::Live { .. } | ClientSlot::Starting { .. })
+                    })
+                    .map(|((existing, _), _)| existing)
                     .collect::<HashSet<_>>()
                     .len()
                     >= limits::MAX_ROOTS
@@ -533,8 +552,11 @@ impl LspInner {
             }
             if state
                 .map
-                .keys()
-                .filter(|(existing, _)| existing == root)
+                .iter()
+                .filter(|((existing, _), slot)| {
+                    existing == root
+                        && matches!(slot, ClientSlot::Live { .. } | ClientSlot::Starting { .. })
+                })
                 .count()
                 >= limits::MAX_SERVERS_PER_ROOT
             {
@@ -570,10 +592,9 @@ impl LspInner {
                 generation,
                 previous_failures,
                 restart_backoff,
-                stale_client,
             )
         };
-        if let Some(client) = stale_client {
+        if let Some(client) = stale_client.0.take() {
             teardown_off_loop(vec![client]);
         }
 
@@ -901,6 +922,7 @@ impl LspInner {
         &self,
         epoch: u64,
         enabled: bool,
+        require_containment: bool,
         servers: &[thegn_core::config::LspServerConfig],
     ) -> usize {
         let next = Registry::build(servers);
@@ -921,6 +943,15 @@ impl LspInner {
             Err(poisoned) => *poisoned.into_inner() = Arc::new(next),
         }
         self.enabled.store(enabled, Ordering::Release);
+        if self
+            .require_containment
+            .swap(require_containment, Ordering::AcqRel)
+            != require_containment
+        {
+            state
+                .map
+                .retain(|_, slot| !matches!(slot, ClientSlot::Failed { .. }));
+        }
 
         let stale: Vec<(PathBuf, String)> = state
             .map
@@ -1286,6 +1317,12 @@ pub struct LspDiagnostics {
 struct StreamLoss {
     documents: BTreeSet<String>,
     stream_wide: bool,
+    /// Stored documents that were covered when the document-mark budget forced
+    /// escalation. Bounded by the store's per-root file limit.
+    escalated_documents: Option<BTreeSet<String>>,
+    /// If the bounded snapshot did not fit the mark-byte budget, keep the
+    /// escalation until retirement rather than forgetting covered documents.
+    escalation_sticky: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2009,20 +2046,56 @@ impl LspDiagnostics {
         let cost = loss_document_bytes(&key.path);
         let room = self.loss_documents < MAX_LOSS_DOCUMENTS
             && self.loss_bytes.saturating_add(cost) <= MAX_LOSS_MARK_BYTES;
-        let Some(loss) = self.loss_entry(key.stream_key()) else {
-            return;
+        let stream = key.stream_key();
+        let already_marked = {
+            let Some(loss) = self.loss_entry(stream.clone()) else {
+                return;
+            };
+            loss.documents.contains(&key.path)
         };
-        if loss.documents.contains(&key.path) {
+        if already_marked {
             return;
         }
         if room {
-            loss.documents.insert(key.path.clone());
+            if let Some(loss) = self.loss.get_mut(&stream) {
+                loss.documents.insert(key.path.clone());
+            }
             self.loss_documents += 1;
             self.loss_bytes = self.loss_bytes.saturating_add(cost);
         } else {
             // Never evict a mark (that would turn a loss into "clean"):
-            // escalate to the stream, which costs no further bytes.
-            loss.stream_wide = true;
+            // escalate to the stream and snapshot its currently stored files.
+            let budget = MAX_LOSS_MARK_BYTES.saturating_sub(self.loss_bytes);
+            let mut covered = BTreeSet::new();
+            let mut covered_bytes = 0usize;
+            let mut snapshot_fits = true;
+            if let Some(state) = self.by_root.get(&stream.root) {
+                for stored in state
+                    .files
+                    .keys()
+                    .filter(|stored| stored.is_stream(&stream))
+                    .take(limits::MAX_FILES_PER_ROOT)
+                {
+                    let cost = loss_document_bytes(&stored.path);
+                    if covered_bytes.saturating_add(cost) > budget {
+                        snapshot_fits = false;
+                        break;
+                    }
+                    covered_bytes = covered_bytes.saturating_add(cost);
+                    covered.insert(stored.path.clone());
+                }
+            }
+            if let Some(loss) = self.loss.get_mut(&stream) {
+                loss.stream_wide = true;
+                if loss.escalated_documents.is_none() && !loss.escalation_sticky {
+                    if snapshot_fits {
+                        self.loss_bytes = self.loss_bytes.saturating_add(covered_bytes);
+                        loss.escalated_documents = Some(covered);
+                    } else {
+                        loss.escalation_sticky = true;
+                    }
+                }
+            }
         }
     }
 
@@ -2039,9 +2112,18 @@ impl LspDiagnostics {
                 .loss_bytes
                 .saturating_sub(loss_document_bytes(&key.path));
         }
-        if loss.documents.is_empty() {
-            // The stream-wide mark ends with the last attributed document: a
-            // complete publication for this stream proves the resync landed.
+        if let Some(covered) = loss.escalated_documents.as_mut() {
+            covered.remove(&key.path);
+        }
+        if loss.documents.is_empty()
+            && !loss.escalation_sticky
+            && loss
+                .escalated_documents
+                .as_ref()
+                .is_none_or(BTreeSet::is_empty)
+        {
+            // The stream-wide mark ends after all explicit marks and any
+            // escalation snapshot have completed publication.
             self.loss.remove(&stream);
         }
         self.settle_loss();
@@ -2058,6 +2140,14 @@ impl LspDiagnostics {
                     .fold(loss_entry_bytes(stream), |n, path| {
                         n.saturating_add(loss_document_bytes(path))
                     })
+                    .saturating_add(
+                        loss.escalated_documents
+                            .as_ref()
+                            .into_iter()
+                            .flatten()
+                            .map(|path| loss_document_bytes(path))
+                            .fold(0usize, usize::saturating_add),
+                    )
             })
             .fold(0usize, usize::saturating_add);
         if self.loss.is_empty() {
@@ -2103,6 +2193,14 @@ impl LspDiagnostics {
                     .fold(loss_entry_bytes(stream), |n, path| {
                         n.saturating_add(loss_document_bytes(path))
                     })
+                    .saturating_add(
+                        loss.escalated_documents
+                            .as_ref()
+                            .into_iter()
+                            .flatten()
+                            .map(|path| loss_document_bytes(path))
+                            .fold(0usize, usize::saturating_add),
+                    )
             })
             .fold(0usize, usize::saturating_add);
         StoreFootprint {
@@ -2893,6 +2991,76 @@ mod tests {
             inner.client_with(Path::new("/r/0"), &long, fake_client),
             Err(LspError::Bounded(_))
         ));
+    }
+
+    #[test]
+    fn negative_cache_slots_do_not_consume_live_server_caps() {
+        let (inner, _rx) = enabled_inner();
+        {
+            let mut state = inner.clients.lock().unwrap();
+            for index in 0..limits::MAX_SERVERS_PER_ROOT {
+                state.map.insert(
+                    (PathBuf::from("/negative"), format!("missing-{index}")),
+                    ClientSlot::Unavailable,
+                );
+            }
+        }
+        assert!(inner
+            .client_with(Path::new("/negative"), "installed", fake_client)
+            .is_ok());
+
+        let (other, _rx) = enabled_inner();
+        {
+            let mut state = other.clients.lock().unwrap();
+            for index in 0..limits::MAX_ROOTS {
+                state.map.insert(
+                    (PathBuf::from(format!("/missing-root/{index}")), "missing".into()),
+                    ClientSlot::Unavailable,
+                );
+            }
+        }
+        assert!(other
+            .client_with(Path::new("/installed-root"), "installed", fake_client)
+            .is_ok());
+    }
+
+    #[test]
+    fn stale_client_is_released_when_the_replacement_hits_a_cap() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/stale-cap");
+        let stale = inner.client_with(root, "rust", fake_client).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !stale.is_closed() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(stale.is_closed());
+        drop(stale);
+
+        {
+            let mut state = inner.clients.lock().unwrap();
+            for index in 0..MAX_TOTAL_INSTANCES {
+                state.map.insert(
+                    (PathBuf::from(format!("/starting/{index}")), "rust".into()),
+                    ClientSlot::Starting {
+                        cell: Arc::new(StartCell::new()),
+                        generation: index as u64,
+                    },
+                );
+            }
+        }
+
+        assert!(matches!(
+            inner.client_with(root, "rust", |_, _, _, _| {
+                panic!("a capped replacement must not start")
+            }),
+            Err(LspError::Bounded(message)) if message.contains("total instance limit")
+        ));
+        assert!(!inner
+            .clients
+            .lock()
+            .unwrap()
+            .map
+            .contains_key(&(root.to_path_buf(), "rust".into())));
     }
 
     #[test]
@@ -3764,6 +3932,27 @@ mod tests {
     }
 
     #[test]
+    fn escalated_stream_loss_survives_unrelated_complete_publication() {
+        let mut store = LspDiagnostics::new();
+        store.apply(pd("/p", "/p/a.rs", vec![diag(0, LspSeverity::Error, "a")]));
+        store.apply(pd("/p", "/p/b.rs", vec![diag(0, LspSeverity::Error, "b")]));
+        // Model a full document-mark budget: the next mark must escalate.
+        store.loss_documents = MAX_LOSS_DOCUMENTS;
+        let key = DiagnosticKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+            path: PathBuf::from("/p/a.rs"),
+        };
+        store.mark_incomplete([key], Path::new("/p"));
+
+        store.apply(pd("/p", "/p/b.rs", vec![diag(0, LspSeverity::Error, "b2")]));
+
+        assert!(store.is_incomplete("/p", "test", 1, "a.rs"));
+        assert!(store.active_loss(Path::new("/p")) > 0);
+    }
+
+    #[test]
     fn counters_without_loss_never_render_a_health_row() {
         let mut store = LspDiagnostics::new();
         store.apply(pd("/p", "/p/a.rs", vec![diag(0, LspSeverity::Error, "a")]));
@@ -4107,7 +4296,7 @@ mod tests {
             extensions: Vec::new(),
             language_id: None,
         };
-        assert_eq!(inner.reconfigure(1, true, &[python_config]), 1);
+        assert_eq!(inner.reconfigure(1, true, false, &[python_config]), 1);
         let warm_rust = inner
             .client_with(Path::new("/r"), "rust", |_, _, _, _| {
                 panic!("unchanged key must stay warm")
@@ -4154,7 +4343,7 @@ mod tests {
             command: "/opt/rust-analyzer".into(),
             ..Default::default()
         };
-        assert_eq!(inner.reconfigure(1, true, &[rust_config]), 1);
+        assert_eq!(inner.reconfigure(1, true, false, &[rust_config]), 1);
         let restarted = inner.client_with(Path::new("/u"), "rust", live_fake_client);
         assert!(restarted.is_ok());
     }
@@ -4166,7 +4355,7 @@ mod tests {
             .client_with(Path::new("/d"), "rust", live_fake_client)
             .unwrap();
         assert_eq!(
-            inner.reconfigure(1, false, &Config::default().lsp.servers),
+            inner.reconfigure(1, false, false, &Config::default().lsp.servers),
             1
         );
         assert!(matches!(
@@ -4181,11 +4370,11 @@ mod tests {
     fn older_reconfigure_epoch_is_ignored() {
         let (inner, _rx) = enabled_inner();
         assert_eq!(
-            inner.reconfigure(2, true, &Config::default().lsp.servers),
+            inner.reconfigure(2, true, false, &Config::default().lsp.servers),
             0
         );
         assert_eq!(
-            inner.reconfigure(1, false, &Config::default().lsp.servers),
+            inner.reconfigure(1, false, false, &Config::default().lsp.servers),
             0
         );
         assert!(
@@ -4202,7 +4391,7 @@ mod tests {
             .client_with(Path::new("/same"), "rust", live_fake_client)
             .unwrap();
         assert_eq!(
-            inner.reconfigure(1, true, &Config::default().lsp.servers),
+            inner.reconfigure(1, true, false, &Config::default().lsp.servers),
             0
         );
         let current = inner
@@ -4248,7 +4437,7 @@ mod tests {
         use thegn_core::sandbox_cpucap::BackgroundWrap;
 
         let (inner, _rx) = enabled_inner();
-        assert_eq!(inner.reconfigure(1, true, &[]), 0);
+        assert_eq!(inner.reconfigure(1, true, false, &[]), 0);
         inner.set_require_containment(1, true);
         assert!(matches!(
             inner.containment_gate(BackgroundWrap::ScopeUnusable),
@@ -4258,11 +4447,23 @@ mod tests {
     }
 
     #[test]
+    fn reconfigure_applies_containment_before_publishing_the_new_epoch() {
+        use thegn_core::sandbox_cpucap::BackgroundWrap;
+
+        let (inner, _rx) = enabled_inner();
+        assert_eq!(inner.reconfigure(1, true, true, &[]), 0);
+        assert!(matches!(
+            inner.containment_gate(BackgroundWrap::NoPolicy),
+            Err(LspError::Spawn(message)) if message.contains("require_containment")
+        ));
+    }
+
+    #[test]
     fn require_containment_flag_follows_set_require_containment() {
         use thegn_core::sandbox_cpucap::BackgroundWrap;
 
         let (inner, _rx) = enabled_inner();
-        assert_eq!(inner.reconfigure(1, true, &[]), 0);
+        assert_eq!(inner.reconfigure(1, true, false, &[]), 0);
         assert!(
             inner
                 .containment_gate(BackgroundWrap::ScopeUnusable)
@@ -4302,7 +4503,7 @@ mod tests {
         use thegn_core::sandbox_cpucap::BackgroundWrap;
 
         let (inner, _rx) = enabled_inner();
-        assert_eq!(inner.reconfigure(2, true, &[]), 0);
+        assert_eq!(inner.reconfigure(2, true, false, &[]), 0);
         inner.set_require_containment(1, true);
 
         assert!(
@@ -4317,7 +4518,7 @@ mod tests {
         use thegn_core::sandbox_cpucap::BackgroundWrap;
 
         let (inner, _rx) = enabled_inner();
-        assert_eq!(inner.reconfigure(1, true, &[]), 0);
+        assert_eq!(inner.reconfigure(1, true, false, &[]), 0);
         inner.set_require_containment(1, true);
         let root = Path::new("/containment-backoff");
         let starts = std::sync::atomic::AtomicUsize::new(0);

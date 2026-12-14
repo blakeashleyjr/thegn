@@ -104,6 +104,16 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn retain_lsp_diagnostics_roots(
+    diagnostics: &mut crate::lsp::LspDiagnostics,
+    worktree_roots: impl IntoIterator<Item = PathBuf>,
+    active_root: &Path,
+) {
+    let mut keep: std::collections::HashSet<PathBuf> = worktree_roots.into_iter().collect();
+    keep.insert(active_root.to_path_buf());
+    diagnostics.retain_roots(|root| keep.contains(root));
+}
+
 fn fence_vanished_paths(
     session: &crate::session::Session,
     creating_tabs: &std::collections::HashSet<(String, usize)>,
@@ -13914,12 +13924,14 @@ async fn event_loop<T: Terminal>(
             // preserved task entries. First evict partitions whose worktree tab
             // is gone (closed/deleted) so the store doesn't grow for the life
             // of the process — a pure in-memory set check, no fs I/O.
-            lsp_diags.retain_roots(|root| {
+            retain_lsp_diagnostics_roots(
+                &mut lsp_diags,
                 session
                     .worktrees
                     .iter()
-                    .any(|g| std::path::Path::new(&g.path) == root)
-            });
+                    .map(|group| std::path::PathBuf::from(&group.path)),
+                &active_tab_path(&session),
+            );
             // Retire language servers whose worktree is gone: frees their
             // registry slots and negative cache, and tears the subprocesses
             // down. Only when the root set changed, and off-loop — the
@@ -15567,8 +15579,12 @@ async fn event_loop<T: Terminal>(
                         let require_containment = new_cfg.lsp.require_containment;
                         let lsp = lsp_supervisor.handle();
                         tokio::task::spawn_blocking(move || {
-                            let released = lsp.reconfigure(epoch, enabled, &servers);
-                            lsp.set_require_containment(epoch, require_containment);
+                            let released = lsp.reconfigure(
+                                epoch,
+                                enabled,
+                                require_containment,
+                                &servers,
+                            );
                             if released > 0 {
                                 tracing::debug!(
                                     target: "thegn::lsp",
@@ -32709,6 +32725,33 @@ fn drain_budget(
         crate::ingress_budget::LOOP_DEADLINE,
         input_pending,
     )
+}
+
+#[cfg(test)]
+mod lsp_root_retention_tests {
+    use super::retain_lsp_diagnostics_roots;
+    use crate::lsp::LspDiagnostics;
+    use std::path::{Path, PathBuf};
+    use thegn_svc::lsp::DiagnosticKey;
+
+    #[test]
+    fn hydration_retains_the_active_current_directory_fallback_root() {
+        let active = PathBuf::from("/active-fallback");
+        let mut diagnostics = LspDiagnostics::new();
+        diagnostics.mark_incomplete(
+            [DiagnosticKey {
+                root: active.clone(),
+                server_identity: "rust".into(),
+                generation: 1,
+                path: active.join("src/main.rs"),
+            }],
+            &active,
+        );
+
+        retain_lsp_diagnostics_roots(&mut diagnostics, [], &active);
+
+        assert!(diagnostics.active_loss(Path::new("/active-fallback")) > 0);
+    }
 }
 
 #[cfg(test)]
