@@ -833,7 +833,7 @@ pub(crate) fn drain_specs(
         let SpecBatch {
             group: name,
             worktree: wt,
-            tab: ti,
+            tab: mut ti,
             target_leaves,
             origin,
             specs,
@@ -851,7 +851,7 @@ pub(crate) fn drain_specs(
             );
         }
         ctx.loop_perf.tick(crate::perf::WakeSource::Spec);
-        let tab_key = (name.clone(), ti);
+        let mut tab_key = (name.clone(), ti);
         let Some(gi) = ctx.session.worktrees.iter().position(|g| g.name == name) else {
             // No group with this name exists, so this completed request cannot
             // belong to a replacement tab. Release only its own origin's key.
@@ -881,10 +881,9 @@ pub(crate) fn drain_specs(
                 target_leaves.iter().any(|id| leaves.contains(id))
             });
         if !target_matches {
-            // A close shifts inflight keys along with the surviving tab. Settle
-            // this request at its current index only when its captured leaves
-            // identify exactly one surviving tab; never clear the replacement
-            // at the old numeric index or guess between ambiguous targets.
+            // A close shifts inflight keys along with the surviving tab. Route
+            // this request by its captured leaves when they identify exactly
+            // one surviving tab; the old index may now name a different tab.
             let mut matching =
                 ctx.session.worktrees[gi]
                     .tabs
@@ -897,22 +896,16 @@ pub(crate) fn drain_specs(
             if let Some((current_index, _)) = matching.next()
                 && matching.next().is_none()
             {
-                let captured_key = (name.clone(), current_index);
-                match origin {
-                    SpecOrigin::Materialize => {
-                        ctx.materialize_inflight.remove(&captured_key);
-                    }
-                    SpecOrigin::Prewarm => {
-                        ctx.prewarm_inflight.remove(&captured_key);
-                    }
-                }
+                ti = current_index;
+                tab_key = (name.clone(), ti);
+            } else {
+                tracing::debug!(
+                    target: "thegn::startup",
+                    group = %name, tab = ti,
+                    "dropping a spec batch whose captured target leaves no longer belong to a tab"
+                );
+                continue;
             }
-            tracing::debug!(
-                target: "thegn::startup",
-                group = %name, tab = ti,
-                "dropping a spec batch whose captured target leaves no longer belong to the tab"
-            );
-            continue;
         }
         match origin {
             SpecOrigin::Materialize => {
@@ -2673,6 +2666,129 @@ mod tests {
         assert!(
             panes.table.contains_key(&5) && panes.table.contains_key(&6),
             "no live pane is disturbed"
+        );
+    }
+
+    /// A materialize remains owned by its worktree while another worktree is
+    /// selected. Model the delayed spec result landing 500 ms after the user
+    /// switches away; when they return, the original leaf is already attached
+    /// to the same daemon session instead of starting a replacement shell.
+    #[test]
+    fn delayed_materialize_survives_focus_change_and_return() {
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, ""),
+                WorktreeGroup::new("app/other", GroupKind::Branch, ""),
+            ],
+            active: 0,
+        };
+        let leaf = 17u32;
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Leaf(leaf);
+        session.worktrees[0].tabs[0].focused_pane = leaf;
+        let kicked = std::time::Instant::now();
+        // Selection changes at 500 ms while the launch worker is still in
+        // flight. Selection is deliberately not part of the launch identity.
+        let switched_at = kicked + std::time::Duration::from_millis(500);
+        assert!(switched_at > kicked);
+        session.active = 1;
+
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = crate::panes::Panes::new(tx);
+        let cfg = thegn_core::config::Config::default();
+        let mut daemon_cfg = cfg.daemon.clone();
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        let attached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attached_by_spawn = std::sync::Arc::clone(&attached);
+        panes.set_test_daemon_spawn(move |panes, session| {
+            let session = session.ok_or_else(|| anyhow::anyhow!("launch association missing"))?;
+            attached_by_spawn.lock().unwrap().push(session.to_string());
+            Ok(panes.insert_test_daemon_pane(session.to_string()))
+        });
+
+        let mut model = crate::chrome::FrameModel::default();
+        let mut active_menu: Option<MenuOverlay> = None;
+        let mut loading_state = crate::loading::track::LoadingTracker::default();
+        let loading_retired = std::collections::HashSet::new();
+        let mut loading_remote = std::collections::HashMap::new();
+        let mut materialize_inflight = std::collections::HashSet::from([("app/home".into(), 0)]);
+        let mut prewarm_inflight = std::collections::HashSet::new();
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut last_pool_reconcile = None;
+        let mut center_dormant = false;
+        let mut need_relayout = false;
+        let mut dirty = false;
+        let mut loop_perf = crate::perf::LoopPerf::new();
+        let (spec_tx, mut spec_rx) = tokio_mpsc::unbounded_channel();
+        spec_tx
+            .send(SpecBatch {
+                group: "app/home".into(),
+                worktree: String::new(),
+                tab: 0,
+                target_leaves: vec![leaf],
+                origin: SpecOrigin::Materialize,
+                specs: Ok(vec![(
+                    leaf,
+                    crate::agent::LaunchSpec {
+                        argv: vec!["/bin/sh".into()],
+                        cwd: None,
+                        env: Vec::new(),
+                        backend: "host".into(),
+                        warnings: Vec::new(),
+                        degraded: false,
+                        remote: false,
+                    },
+                )]),
+                relaunch: RelaunchOutcome::NotAttempted,
+                attach: vec![AttachTarget {
+                    session: "opening-shell".into(),
+                    program: "sh".into(),
+                }],
+                remote: false,
+                remembered_agent: None,
+            })
+            .unwrap();
+
+        drain_specs(
+            &mut spec_rx,
+            &mut SpecDrainCtx {
+                session: &mut session,
+                panes: &mut panes,
+                model: &mut model,
+                active_menu: &mut active_menu,
+                current_config: &cfg,
+                center: crate::layout::compute(120, 30, true, true).center,
+                loading_state: &mut loading_state,
+                loading_retired: &loading_retired,
+                loading_remote: &mut loading_remote,
+                materialize_inflight: &mut materialize_inflight,
+                prewarm_inflight: &mut prewarm_inflight,
+                materialize_failed: &mut materialize_failed,
+                prewarm_failed: &mut prewarm_failed,
+                halt_dismissed: &mut halt_dismissed,
+                last_pool_reconcile: &mut last_pool_reconcile,
+                center_dormant: &mut center_dormant,
+                need_relayout: &mut need_relayout,
+                dirty: &mut dirty,
+                loop_perf: &mut loop_perf,
+            },
+        );
+
+        assert_eq!(*attached.lock().unwrap(), vec!["opening-shell"]);
+        assert!(
+            materialize_inflight.is_empty(),
+            "the in-flight association settles after pane registration"
+        );
+        session.active = 0;
+        assert!(panes.table.contains_key(&leaf));
+        assert_eq!(session.worktrees[0].tabs[0].center.pane_ids(), vec![leaf]);
+        assert_eq!(
+            panes.table[&leaf].provider_session().unwrap().session,
+            "opening-shell",
+            "returning focuses the already-live launch"
         );
     }
 
