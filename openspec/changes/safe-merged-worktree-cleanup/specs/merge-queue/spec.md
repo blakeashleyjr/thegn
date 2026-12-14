@@ -12,6 +12,12 @@ before any lifecycle side effect. Unknown or inconsistent evidence SHALL refuse.
 - **THEN** foreign, main, unknown, remote or mismatched paths remain untouched
 - **AND** their retry records remain and are not reported as collected.
 
+#### Scenario: A forced sweep sees held rows from several repositories
+
+- **WHEN** a forced sweep runs while the global queue contains held rows for the same target
+- **THEN** it reports only rows whose recorded enqueue repository matches the swept repository
+- **AND** rows without recorded repository identity are reported as informational unknowns.
+
 ### Requirement: Automatic removal preserves uncertain user work
 
 Automatic removal SHALL use no force or recursive fallback and SHALL revalidate
@@ -66,6 +72,13 @@ ref identity.
 - **THEN** the recognized landed hold survives until explicit queue dismissal
 - **AND** it is not counted as newly collected or cleared.
 - **AND** subsequent sweeps report the hold without repeating cleanup.
+
+#### Scenario: Landed identity derivation is refused
+
+- **WHEN** a non-forced sweep cannot derive the missing landed commit identity
+- **THEN** it records the refusal in the cleanup retry back-off
+- **AND** subsequent sweeps report the deferral informationally until it is due.
+- **AND** the informational deferral is emitted once per retry window.
 
 ### Requirement: Collection reports actual outcomes
 

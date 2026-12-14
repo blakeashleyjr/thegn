@@ -1744,8 +1744,10 @@ impl WorktreeAuxStore for Db {
         retry: crate::merge_sweep::CleanupRetry,
     ) -> Result<bool> {
         use crate::merge_sweep::CleanupHold;
+        let missing_identity_repair = row.result_oid.as_deref().is_none_or(str::is_empty)
+            && matches!(retry.class_id.as_deref(), Some("identity" | "database"));
         if row.status != "landed"
-            || row.result_oid.as_deref().is_none_or(str::is_empty)
+            || (row.result_oid.as_deref().is_none_or(str::is_empty) && !missing_identity_repair)
             || CleanupHold::from_detail(row.error_detail.as_deref()).is_some()
         {
             return Ok(false);
@@ -1767,6 +1769,35 @@ impl WorktreeAuxStore for Db {
                FROM merge_queue ORDER BY queued_at"#,
         )?;
         let rows = stmt.query_map([], merge_queue_row)?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    fn list_merge_queue_with_enqueue_identity(
+        &self,
+    ) -> Result<Vec<(MergeQueueRow, Option<MergeEnqueueIdentity>)>> {
+        let mut stmt = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,
+                      enqueue_common_dir,enqueue_admin_dir
+               FROM merge_queue ORDER BY queued_at"#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let queue_row = merge_queue_row(row)?;
+            let common_dir = row.get::<_, Option<String>>(12)?;
+            let admin_dir = row.get::<_, Option<String>>(13)?;
+            let identity = match (common_dir, admin_dir) {
+                (Some(common_dir), Some(admin_dir)) => Some(MergeEnqueueIdentity {
+                    common_dir,
+                    admin_dir,
+                }),
+                _ => None,
+            };
+            Ok((queue_row, identity))
+        })?;
         let mut v = Vec::new();
         for row in rows {
             v.push(row?);
