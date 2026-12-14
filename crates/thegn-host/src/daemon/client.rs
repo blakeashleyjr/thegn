@@ -527,6 +527,35 @@ pub(crate) async fn connect_daemon(dcfg: &DaemonConfig) -> Option<ControlClient>
     None
 }
 
+/// Find a verified daemon for operator revocation. A database fallback is
+/// safe only when every configured and discovered endpoint was conclusively
+/// absent; any live foreign endpoint or incomplete probe is an error.
+pub(crate) async fn connect_daemon_for_pairing_revoke(
+    dcfg: &DaemonConfig,
+) -> Result<Option<ControlClient>> {
+    let scan = startup_scan(dcfg).await;
+    report_startup_scan(&scan);
+    if let Some(client) = scan.found {
+        start_error_state_bridge(&client);
+        return Ok(Some(client));
+    }
+    ensure_confirmed_daemon_absence(&scan)?;
+    Ok(None)
+}
+
+fn ensure_confirmed_daemon_absence(scan: &CandidateScan) -> Result<()> {
+    if scan.discovery == DiscoveryStatus::Incomplete
+        || !scan.unassessed.is_empty()
+        || !scan.unverified.is_empty()
+        || !scan.foreign.is_empty()
+    {
+        anyhow::bail!(
+            "pane daemon presence could not be ruled out; refusing offline pairing revocation"
+        );
+    }
+    Ok(())
+}
+
 fn report_startup_scan(scan: &CandidateScan) {
     for (socket, actual) in &scan.foreign {
         tracing::warn!(
@@ -2068,6 +2097,27 @@ mod tests {
             discovery: DiscoveryStatus::Complete,
         };
         assert!(startup_refusal(&other_foreign, "/configured.sock").is_none());
+    }
+
+    #[tokio::test]
+    async fn pairing_revoke_fallback_requires_confirmed_listener_absence() {
+        let missing_listener = scan_startup_candidates(
+            Some(ControlAddr::Unix("/missing.sock".into())),
+            Vec::new(),
+            Duration::from_secs(1),
+            |_| Box::pin(async { StopProbe::NotRunning }),
+        )
+        .await;
+        assert!(ensure_confirmed_daemon_absence(&missing_listener).is_ok());
+
+        let inconclusive_listener = CandidateScan {
+            found: None,
+            foreign: Vec::new(),
+            unassessed: Vec::new(),
+            unverified: vec![("/candidate.sock".into(), "health timeout".into())],
+            discovery: DiscoveryStatus::Complete,
+        };
+        assert!(ensure_confirmed_daemon_absence(&inconclusive_listener).is_err());
     }
 
     #[test]

@@ -273,6 +273,25 @@ remain discoverable through the catalog or generated schemas.
 - **WHEN** a client attempts to pair with a revoked or expired pairing token
 - **THEN** the attach is refused and no session access is granted
 
+An authenticated stream remains authorized only while its pairing is approved,
+unrevoked, and unexpired. The server SHALL recheck expiry while streams are
+idle and refuse attach input immediately after revocation. WebSocket streams
+close with the policy close code; SSE terminates its response body; gRPC Attach
+and Events terminate with `PERMISSION_DENIED`.
+
+#### Scenario: Revocation closes established streams
+
+- **WHEN** an operator revokes a pairing with an event or attach stream open
+- **THEN** the WebSocket event and attach streams close with a policy code
+  within five seconds, SSE streams terminate, gRPC Attach and Events terminate
+  with `PERMISSION_DENIED`, and attach input is refused
+
+#### Scenario: Pairing expires during a stream
+
+- **WHEN** a pairing expires while a stream is open
+- **THEN** the stream terminates using its transport's authorization behavior
+  within five seconds
+
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.

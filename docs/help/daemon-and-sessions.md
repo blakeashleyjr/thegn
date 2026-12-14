@@ -431,7 +431,10 @@ machine (or another window) can attach.
 3. The client redeems the URL for a token.
 
 `thegn pair list` shows every pairing and its state; `thegn pair revoke
-<id>` kills one (live streams drop on the next event).
+<id>` revokes one, closes WebSocket event and attach streams with a policy
+close within five seconds, terminates SSE and gRPC event/attach streams, and
+rejects attach input as soon as revocation is observed. Expiry has the same
+stream termination behavior.
 
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
