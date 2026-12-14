@@ -516,14 +516,14 @@ fn respond_apc(body: &[u8], out: &mut Vec<u8>) {
 }
 
 /// The kitty graphics `q=` quiet level from the control keys (before `;`),
-/// 0 when absent or malformed. The last occurrence wins.
+/// 0 when absent or malformed. The last well-formed occurrence wins.
 fn kitty_quiet(body: &[u8]) -> u32 {
     let control = body[1..].split(|byte| *byte == b';').next().unwrap_or(&[]);
     control
         .split(|byte| *byte == b',')
         .filter_map(|field| field.strip_prefix(b"q="))
         .filter_map(parse_decimal)
-        .last()
+        .next_back()
         .unwrap_or(0)
 }
 
