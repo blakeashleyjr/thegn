@@ -17,7 +17,7 @@
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 
 /// Default lines of each log sink to include.
@@ -108,7 +108,15 @@ pub fn run(
     let gz = gzip(&tar.finish()).context("gzip bundle")?;
     // Owner-only (0600): the archive holds diagnostics the user has not yet
     // reviewed, so other local users must not be able to read it.
-    thegn_core::fsperm::write_owner_only_atomic(&out, &gz)
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = out
+        .file_name()
+        .context("bundle output path has no file name")?;
+    thegn_core::fsperm::open_rooted_dir_for_publication(parent)?
+        .publish_owner_only_file(name, &gz)
         .with_context(|| format!("write {}", out.display()))?;
 
     // Print the manifest so the user sees exactly what they are about to share.
@@ -179,7 +187,10 @@ fn redact_toml_at(path: &mut Vec<String>, v: &mut toml::Value, masked: bool) {
 /// routinely credentials whose names match no predicate (`DATABASE_URL`), so a
 /// support archive keeps only the variable names.
 fn is_env_value(path: &[String]) -> bool {
-    path.len() >= 2 && path[path.len() - 2] == "env"
+    // A bundle can itself be named `env` (`bundle.env.home`), so the key name
+    // alone does not identify an environment map. Real env fields are nested
+    // below their owning config entry (`bundle.<name>.env.<var>`, etc.).
+    path.len() >= 4 && path[path.len() - 2] == "env"
 }
 
 /// Mask the userinfo (`user:pass@`) and the query/fragment of every URL in a
@@ -192,7 +203,7 @@ fn redact_url_secrets(s: &str) -> String {
     while let Some(scheme_end) = rest.find("://") {
         let authority_start = scheme_end + 3;
         let url_end = rest[authority_start..]
-            .find(|c: char| c.is_whitespace() || "\"'<>".contains(c))
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
             .map_or(rest.len(), |end| authority_start + end);
         let url = &rest[authority_start..url_end];
         out.push_str(&rest[..authority_start]);
@@ -667,6 +678,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_proxy_url_with_apostrophe_masks_userinfo_and_query() {
+        let cfg: Config = toml::from_str(concat!(
+            "[[model_proxy.providers]]\n",
+            "name = 'proxy'\n",
+            "base_url = \"https://alice:pass'userinfo-sentinel@example.test/api?sig=query-sentinel\"\n",
+        ))
+        .unwrap();
+
+        let redacted = redacted_config_toml(&cfg);
+        assert!(!redacted.contains("userinfo-sentinel"));
+        assert!(!redacted.contains("query-sentinel"));
+        let value: toml::Value = toml::from_str(&redacted).unwrap();
+        assert_eq!(
+            value["model_proxy"]["providers"][0]["base_url"].as_str(),
+            Some("https://***redacted***@example.test/api?***redacted***")
+        );
+    }
+
+    #[test]
+    fn named_bundle_env_does_not_mask_home_but_masks_environment_values() {
+        let cfg: Config = toml::from_str(concat!(
+            "[bundle.env]\n",
+            "home = 'managed'\n",
+            "[bundle.env.env]\n",
+            "DATABASE_URL = 'postgres://u:bundle-env-sentinel@db.example.test/app'\n",
+        ))
+        .unwrap();
+
+        let redacted = redacted_config_toml(&cfg);
+        assert!(!redacted.contains("bundle-env-sentinel"));
+        let value: toml::Value = toml::from_str(&redacted).unwrap();
+        assert_eq!(value["bundle"]["env"]["home"].as_str(), Some("managed"));
+        assert_eq!(
+            value["bundle"]["env"]["env"]["DATABASE_URL"].as_str(),
+            Some("***redacted***")
+        );
+    }
+
     /// THE-3652: the support archive published a private calendar feed URL
     /// (and the account's username, env and argv) because the TOML redactor
     /// ignored `redact::is_sensitive_path`; the archive was also world-readable.
@@ -694,6 +744,12 @@ mod tests {
         assert_eq!(acct["command"][0].as_str(), Some("khal-thegn"));
 
         let archive = dir.path().join("bundle.tar.gz");
+        std::fs::write(&archive, b"previous archive").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         run(
             &cfg,
             BundleArgs {
