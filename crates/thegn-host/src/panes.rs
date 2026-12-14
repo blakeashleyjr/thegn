@@ -3941,7 +3941,7 @@ mod tests {
         let fallback = admit_terminal(
             &cfg.sandbox,
             "bwrap",
-            TerminalOutcome::Wrapped(selected.capabilities().isolation),
+            TerminalOutcome::HostFallback,
             &mut warnings,
         )
         .unwrap();
