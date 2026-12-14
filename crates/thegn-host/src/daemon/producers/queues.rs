@@ -92,7 +92,10 @@ pub(crate) fn tick_pr_queue(ctx: &TickCtx) -> TickOutcome {
                     tracing::warn!(target: "thegn::producers", repo = %root.display(), %warning, "daemon pr queue pass");
                 }
             }
-            PrqMsg::Note(_) | PrqMsg::ReviewTask { .. } => {}
+            PrqMsg::Note(_)
+            | PrqMsg::ActionResult(_)
+            | PrqMsg::ActionFailed(_)
+            | PrqMsg::ReviewTask { .. } => {}
         });
     }
     TickOutcome::Done { work: repos.len() }

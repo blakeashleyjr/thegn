@@ -701,6 +701,10 @@ struct GitDiscoveryInput {
 
 fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
     let dot_git = dir.join(".git");
+    // Clippy prefers `.ok()`, while the ignored-result ratchet flags that
+    // spelling here. Keep the explicit match and scope the lint exception to
+    // this conversion.
+    #[allow(clippy::manual_ok_err)]
     let dot_git_meta = match std::fs::metadata(&dot_git) {
         Ok(meta) => Some(meta),
         Err(_) => None,
