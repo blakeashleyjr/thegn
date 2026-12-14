@@ -880,27 +880,6 @@ fn interface_peak(model: &NetworkModel) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::interface_peak;
-    use super::super::{InterfaceHistory, NetworkModel};
-
-    #[test]
-    fn interface_spark_peak_ignores_non_live_slots() {
-        let mut live = InterfaceHistory::default();
-        live.live = true;
-        live.rx.push(12.0);
-        let mut vanished = InterfaceHistory::default();
-        vanished.rx.push(900.0);
-        let model = NetworkModel {
-            interfaces: vec![live, vanished],
-            ..NetworkModel::default()
-        };
-
-        assert_eq!(interface_peak(&model), 12.0);
-    }
-}
-
 fn paint_interface_sparks(model: &NetworkModel, surface: &mut Surface, body: Rect, panel: Rect) {
     let peak = interface_peak(model);
     if peak <= 0.0 || body.cols == 0 {
@@ -961,4 +940,27 @@ pub(super) fn paint_interface_spark(
         },
         surface,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interface_peak;
+    use super::super::{InterfaceHistory, NetworkModel};
+
+    #[test]
+    fn interface_spark_peak_ignores_non_live_slots() {
+        let mut live = InterfaceHistory {
+            live: true,
+            ..InterfaceHistory::default()
+        };
+        live.rx.push(12.0);
+        let mut vanished = InterfaceHistory::default();
+        vanished.rx.push(900.0);
+        let model = NetworkModel {
+            interfaces: vec![live, vanished],
+            ..NetworkModel::default()
+        };
+
+        assert_eq!(interface_peak(&model), 12.0);
+    }
 }
