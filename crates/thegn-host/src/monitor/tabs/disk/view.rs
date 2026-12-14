@@ -988,7 +988,7 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             if let Some(history) = model
                 .device_history
                 .iter()
-                .find(|history| history.id == device.id && device.physical)
+                .find(|history| history.id == device.id)
             {
                 let mut read = [0.0; HISTORY];
                 let read_len = history.read.copy_normalized(&mut read).0;

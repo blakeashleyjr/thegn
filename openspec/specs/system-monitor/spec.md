@@ -343,6 +343,13 @@ Aggregate disk I/O SHALL label reads with a down arrow and writes with an up
 arrow. Per-device history plots SHALL assign rows only to physical devices, in
 device order.
 
+#### Scenario: Disk I/O identity survives mixed devices
+
+- **WHEN** virtual devices appear before physical devices in the device list
+- **THEN** aggregate reads use a down arrow and writes use an up arrow
+- **AND** physical-device plots start at the first row and follow physical
+  device order without virtual-device gaps
+
 ### Requirement: Metrics targets accept command collectors
 
 The `[[metrics.targets]]` table SHALL accept `kind = "prometheus"` (the
@@ -640,7 +647,9 @@ across restarts.
 #### Scenario: A GPU card is runtime-suspended
 
 - **WHEN** an engine row reports a tracked GPU card as runtime-suspended
-- **THEN** every history ring for that card records a NaN gap
+- **THEN** each history ring for that card that already contains samples
+  records a NaN gap
+- **AND** rings without samples remain empty
 - **AND** samples after resume are separated from samples before suspension
 
 #### Scenario: History is updated and restarted

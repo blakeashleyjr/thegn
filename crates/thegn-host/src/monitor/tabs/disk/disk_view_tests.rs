@@ -927,6 +927,37 @@ fn disk_io_plot_rows_skip_non_physical_devices() {
 }
 
 #[test]
+fn disk_io_plot_keeps_physical_devices_after_the_device_limit() {
+    let mut frame = frame_fixture();
+    for device in &mut frame.parts.diskstats.devices {
+        device.physical = false;
+        device.kind = DevKind::Loop;
+    }
+    let mut physical = frame.parts.diskstats.devices[0].clone();
+    physical.id = InstanceId(8);
+    physical.name = Arc::from("nvme8n1");
+    physical.kind = DevKind::Disk;
+    physical.physical = true;
+    frame.parts.diskstats.devices.push(physical);
+
+    let mut model = DiskModel::default();
+    model.absorb_frame(&frame);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut grid = CellGrid::new(40, 16);
+        super::paint_io(&mut grid, Rect::full(40, 16), &model);
+        assert!(
+            (4..6).any(|y| {
+                (1..19).any(|x| {
+                    grid.get(x, y)
+                        .is_some_and(|cell| ('\u{2801}'..='\u{28ff}').contains(&cell.ch))
+                })
+            }),
+            "physical device after eight virtual devices uses the first plot row"
+        );
+    });
+}
+
+#[test]
 fn filesystem_fill_history_tracks_newest_sample_and_is_drawn_at_the_right_edge() {
     let mut model = DiskModel::default();
     let mut frame = frame_fixture();
