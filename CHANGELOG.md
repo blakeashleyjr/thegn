@@ -7,6 +7,42 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.165] — 2026-12-14
+
+Lands 49 more reviewed lanes: tracker-driven worktrees, Slack Socket Mode intake, Claude cloud dispatch and a
+batch of security and reliability fixes.
+
+### Added
+
+- Start a worktree, and optionally an agent, straight from a tracker issue. Branch names follow a configurable
+  `session_name_template` (default `{identifier}-{slug}`).
+- Slack Socket Mode intake adapter for the inbox.
+- Claude cloud dispatch through the CLI and routines, registered as the `claude-managed` provider kind.
+- The Branches panel shows typed remote refs and tags.
+- Shell command history is captured from OSC 133 marks.
+- The model gateway hook has a versioned v1 wire contract with JSON schemas.
+- Declarative workflow contracts are integrated and validated.
+
+### Fixed
+
+- The host no longer crashes when a pane reports damage past its last column.
+- Launches carry the registered worktree identity, workspace overlays bind to the captured checkout identity, and
+  legacy git fences fail closed when they cannot be verified.
+- Pairing revocation closes the affected streams.
+- Config warnings and bundles redact calendar paths, environment values and URL secrets.
+- SSH transfer failures keep their classification, and SSH seed checkouts are scoped to the worktree.
+- Compose launches bind their identity and pin snapshots; remote compose refuses an environment policy it cannot
+  verify.
+- Pane request IDs survive spawn retries, and deferred respawns no longer block the respawn worker.
+- ICS cancellations are resolved before window pruning and keep their revisions.
+- Linear issue paging stays correct under shared filters.
+
+### Changed
+
+- The state database schema moves to v130 (lane and warm-spare ownership, sandbox backend hints, verifier claims
+  and the publication ledger).
+- The release workflow records external publications in a ledger and supports break-glass release retirement.
+
 ## [0.1.0-alpha.164] — 2026-12-14
 
 A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core
