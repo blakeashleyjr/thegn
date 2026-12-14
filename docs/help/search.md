@@ -124,8 +124,10 @@ appear in its Files section, after Actions and Worktrees when those sections
 have hits. The file picker only lists paths once you type a query.
 
 Content search matches the query as literal text, ignoring case unless the
-query contains an uppercase letter. It honours `.gitignore`, includes dotfiles,
-and skips `.git`, symlinks, binary files, and files over 2 MiB.
+query contains an uppercase letter. It honours `.gitignore`, skips dotfiles
+unless `[palette] content_search_hidden = true`, and always skips `.git`,
+symlinks, binary files, and files over 2 MiB. Each keystroke cancels the
+previous query's search.
 
 This is the one people mix up: `Ctrl-/` searches what the active worktree's
 terminals _printed_, the palette's `/` searches what is _on disk_.

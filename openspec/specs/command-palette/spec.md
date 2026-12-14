@@ -89,6 +89,17 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 - **WHEN** the user enters the content-search prefix and a query
 - **THEN** the palette returns ripgrep matches across the workspace
 
+#### Scenario: Content search honours the hidden-files setting
+
+- **WHEN** `[palette] content_search_hidden` is false (the default)
+- **THEN** content search skips dotfiles and dot-directories
+- **AND** when it is true, dotfiles are searched too; gitignored paths and `.git` are skipped either way
+
+#### Scenario: Superseded content search is cancelled
+
+- **WHEN** the user edits the content query while the previous query's search is still walking the tree
+- **THEN** the previous search is cancelled and stops walking, and only the current query's matches are shown
+
 ### Requirement: Bounded file provider work
 
 File search SHALL run outside the event loop. If a focused-worktree file query

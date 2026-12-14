@@ -262,6 +262,7 @@ fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<S
 }
 
 /// A content (grep) match, in thegn's shape.
+#[derive(Clone)]
 pub struct ContentHit {
     pub path: String,
     pub line_no: u64,
@@ -269,18 +270,66 @@ pub struct ContentHit {
 }
 
 /// Literal-substring content search over `root` (smart-case).
-pub fn content_search(root: &Path, query: &str, limit: usize) -> Vec<ContentHit> {
+///
+/// `include_hidden` is `[palette] content_search_hidden`: dotfiles are walked
+/// only when it is set (gitignored paths and `.git` are always skipped).
+/// `is_cancelled` is polled before each file so a superseded keystroke's grep
+/// stops early instead of walking the whole tree on the blocking pool; a
+/// cancelled search returns what it had collected so far.
+pub fn content_search(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    include_hidden: bool,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Vec<ContentHit> {
+    content_search_with_batches(root, query, limit, include_hidden, is_cancelled, |_| {})
+}
+
+/// Content search with each full result batch published before the walk ends.
+pub fn content_search_with_batches(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    include_hidden: bool,
+    is_cancelled: &dyn Fn() -> bool,
+    on_batch: impl FnMut(Vec<ContentHit>),
+) -> Vec<ContentHit> {
     let Some(matcher) = plain_text_matcher(query) else {
         return Vec::new();
     };
-    grep_collect(root, &matcher, limit, |path, line_no, line_text| {
-        ContentHit {
+    let walk = GrepWalk {
+        include_hidden,
+        is_cancelled,
+    };
+    grep_collect(
+        root,
+        &matcher,
+        limit,
+        &walk,
+        20,
+        on_batch,
+        |path, line_no, line_text| ContentHit {
             path,
             line_no,
             line_text,
-        }
-    })
+        },
+    )
 }
+
+/// Walk options for `grep_collect`.
+struct GrepWalk<'a> {
+    /// Walk dotfiles and dot-directories (`.git` is skipped regardless).
+    include_hidden: bool,
+    /// Polled before each file; `true` stops the walk.
+    is_cancelled: &'a dyn Fn() -> bool,
+}
+
+/// The walk every non-palette grep uses: dotfiles included, never cancelled.
+const FULL_WALK: GrepWalk<'static> = GrepWalk {
+    include_hidden: true,
+    is_cancelled: &|| false,
+};
 
 /// Matches the 2 MiB text-preview cap in `preview_pane.rs`.
 const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -304,15 +353,21 @@ fn grep_collect<T>(
     root: &Path,
     matcher: &regex::Regex,
     limit: usize,
+    walk: &GrepWalk<'_>,
+    batch_size: usize,
+    mut on_batch: impl FnMut(Vec<T>),
     mut f: impl FnMut(String, u64, String) -> T,
-) -> Vec<T> {
+) -> Vec<T>
+where
+    T: Clone,
+{
     if limit == 0 {
         return Vec::new();
     }
 
     let mut builder = ignore::WalkBuilder::new(root);
     builder
-        .hidden(false)
+        .hidden(!walk.include_hidden)
         .follow_links(false)
         .git_ignore(true)
         .git_exclude(true)
@@ -321,10 +376,17 @@ fn grep_collect<T>(
         .parents(false)
         .require_git(false)
         .sort_by_file_name(|left, right| left.cmp(right))
-        .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"));
+        .filter_entry(|entry| {
+            let name = entry.file_name();
+            name != std::ffi::OsStr::new(".git")
+                && (walk.include_hidden || !name.to_string_lossy().starts_with('.'))
+        });
 
     let mut hits = Vec::new();
     for entry in builder.build() {
+        if (walk.is_cancelled)() {
+            return hits;
+        }
         let Ok(entry) = entry else {
             continue;
         };
@@ -356,6 +418,9 @@ fn grep_collect<T>(
                     let relative = relative
                         .get_or_insert_with(|| relative_path.to_string_lossy().replace('\\', "/"));
                     hits.push(f(relative.clone(), index as u64 + 1, text.into_owned()));
+                    if batch_size > 0 && hits.len() % batch_size == 0 {
+                        on_batch(hits[hits.len() - batch_size..].to_vec());
+                    }
                     if hits.len() >= limit {
                         return hits;
                     }
@@ -372,7 +437,15 @@ pub fn regex_grep(root: &Path, pattern: &str, limit: usize) -> Vec<(String, u64,
     let Some(matcher) = regex_matcher(pattern) else {
         return Vec::new();
     };
-    grep_collect(root, &matcher, limit, |path, line, text| (path, line, text))
+    grep_collect(
+        root,
+        &matcher,
+        limit,
+        &FULL_WALK,
+        0,
+        |_| {},
+        |path, line, text| (path, line, text),
+    )
 }
 
 /// Best-effort locate: return the first `(relative_path, 1-based line)` matching
@@ -497,14 +570,14 @@ mod tests {
         let root = temp.path();
         std::fs::write(root.join("a.txt"), "Foo.bar\nfoo-bar\nfooXbar\n").unwrap();
 
-        let hits = content_search(root, "foo.bar", 10);
+        let hits = content_search(root, "foo.bar", 10, true, &|| false);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line_no, 1);
         assert_eq!(hits[0].line_text, "Foo.bar");
-        let hits = content_search(root, "Foo", 10);
+        let hits = content_search(root, "Foo", 10, true, &|| false);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line_text, "Foo.bar");
-        assert!(content_search(root, "", 10).is_empty());
+        assert!(content_search(root, "", 10, true, &|| false).is_empty());
     }
 
     #[test]
@@ -518,12 +591,86 @@ mod tests {
         std::fs::create_dir(root.join(".git")).unwrap();
         std::fs::write(root.join(".git/config"), "needle\n").unwrap();
 
-        let mut paths = content_search(root, "needle", 10)
+        let mut paths = content_search(root, "needle", 10, true, &|| false)
             .into_iter()
             .map(|hit| hit.path)
             .collect::<Vec<_>>();
         paths.sort();
         assert_eq!(paths, vec![".hidden.txt", "kept.txt"]);
+    }
+
+    #[test]
+    fn content_search_skips_dotfiles_unless_hidden_is_requested() {
+        // Regression (THE-3535): `[palette] content_search_hidden` was
+        // discarded and the walk always included dotfiles.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join(".gitignore"),
+            ".*\n!.hidden.txt\n!.config/\n!.config/**\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("kept.txt"), "needle\n").unwrap();
+        std::fs::write(root.join(".hidden.txt"), "needle\n").unwrap();
+        std::fs::create_dir(root.join(".config")).unwrap();
+        std::fs::write(root.join(".config/inner.txt"), "needle\n").unwrap();
+
+        let paths = |include_hidden: bool| {
+            let mut paths = content_search(root, "needle", 10, include_hidden, &|| false)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        };
+        assert_eq!(paths(false), vec!["kept.txt"]);
+        assert_eq!(
+            paths(true),
+            vec![".config/inner.txt", ".hidden.txt", "kept.txt"]
+        );
+    }
+
+    #[test]
+    fn content_search_publishes_a_batch_before_the_walk_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for index in 0..45 {
+            std::fs::write(root.join(format!("f{index:02}.txt")), "needle\n").unwrap();
+        }
+        let finished = std::cell::Cell::new(false);
+        let mut early_batches = 0;
+        let hits = content_search_with_batches(root, "needle", 45, false, &|| false, |batch| {
+            assert!(!finished.get(), "batch arrived after the walk completed");
+            assert_eq!(batch.len(), 20);
+            early_batches += 1;
+        });
+        finished.set(true);
+
+        assert_eq!(early_batches, 2);
+        assert_eq!(hits.len(), 45);
+    }
+
+    #[test]
+    fn cancelled_content_search_stops_walking() {
+        // Regression (THE-3535): superseded content searches had no cancel
+        // signal and always walked the whole tree.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for index in 0..5 {
+            std::fs::write(root.join(format!("f{index}.txt")), "needle\n").unwrap();
+        }
+        let polls = std::cell::Cell::new(0usize);
+        let cancel_after_two = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 2
+        };
+        let hits = content_search(root, "needle", 100, false, &cancel_after_two);
+        assert!(hits.len() < 5, "cancelled walk still grepped every file");
+        assert!(content_search(root, "needle", 100, false, &|| true).is_empty());
+        assert_eq!(
+            content_search(root, "needle", 100, false, &|| false).len(),
+            5
+        );
     }
 
     #[test]
@@ -585,7 +732,7 @@ mod tests {
             .unwrap();
         }
 
-        let paths = content_search(root, "needle", 10)
+        let paths = content_search(root, "needle", 10, true, &|| false)
             .into_iter()
             .map(|hit| hit.path)
             .collect::<Vec<_>>();

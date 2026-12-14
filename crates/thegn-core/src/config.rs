@@ -5435,7 +5435,8 @@ pub struct PaletteConfig {
     pub file_max_results: usize,
     /// Maximum symbol matches returned.
     pub symbol_max_results: usize,
-    /// Include hidden files (dotfiles, .gitignored paths) in the file index.
+    /// Include dotfiles in content search (`/` mode). Gitignored paths and
+    /// `.git` are skipped either way.
     pub content_search_hidden: bool,
 }
 
