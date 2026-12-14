@@ -211,12 +211,6 @@ fn redact_line(line: &str) -> String {
             continue;
         }
 
-        if token.eq_ignore_ascii_case("bearer") {
-            redacted.push(token.to_string());
-            redact_next = true;
-            continue;
-        }
-
         let separator = token.find('=').or_else(|| token.find(':'));
         if let Some(index) = separator {
             let (lhs, rhs_with_separator) = token.split_at(index);
@@ -253,6 +247,12 @@ fn redact_line(line: &str) -> String {
             redacted.push(token.to_string());
             redacted.push(format!("{separator}{}", thegn_core::log_redact::REDACTED));
             break;
+        }
+
+        if token.eq_ignore_ascii_case("bearer") {
+            redacted.push(token.to_string());
+            redact_next = true;
+            continue;
         }
 
         let flag_key = token.trim_start_matches('-');
@@ -482,13 +482,21 @@ mod tests {
                 "ERROR password : hunter2 extra\n\
                  ERROR token = abc123\n\
                  failed api_key :leaked1\n\
-                 ERROR secret =leaked2\n"
+                 ERROR secret =leaked2\n\
+                 ERROR Bearer : sample-credential\n"
                     .into(),
             ),
         );
-        assert_eq!(errors.len(), 4);
+        assert_eq!(errors.len(), 5);
         let rendered = errors.join("\n");
-        for secret in ["hunter2", "extra", "abc123", "leaked1", "leaked2"] {
+        for secret in [
+            "hunter2",
+            "extra",
+            "abc123",
+            "leaked1",
+            "leaked2",
+            "sample-credential",
+        ] {
             assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
         }
         assert!(

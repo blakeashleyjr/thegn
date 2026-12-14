@@ -114,9 +114,13 @@ and waker path, and failure SHALL preserve UI responsiveness.
 #### Scenario: Oversized response is bounded
 
 - **WHEN** a preview response exceeds the configured maximum size
-- **THEN** the fetch stops reading at the bound, returns the body cut to the
-  configured maximum with the reply's `truncated` flag set, and does not block
-  the event loop
+- **THEN** the fetch reads at most `max_body_bytes + 1` bytes to detect
+  overflow, then returns the lossy UTF-8 rendering of the first
+  `max_body_bytes` bytes with the reply's `truncated` flag set, and does not
+  block the event loop
+
+The size limit applies before UTF-8 conversion, which can expand the returned
+string beyond `max_body_bytes`.
 
 #### Scenario: Disabled preview is idle
 
