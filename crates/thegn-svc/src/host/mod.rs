@@ -1195,7 +1195,7 @@ impl OciRunner {
             .control_argv(&["sh".to_string(), "-lc".to_string(), cmd.to_string()])
     }
 
-    pub(crate) fn placement(&self) -> &Placement {
+    pub fn placement(&self) -> &Placement {
         &self.placement
     }
 
