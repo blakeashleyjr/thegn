@@ -90,6 +90,19 @@ persisted history.
 - **THEN** search in the active profile returns no other-profile content and
   replay-tail lookup reports not found
 
+### Requirement: Past scope is available after workspace
+
+The in-app terminal search SHALL expose a `past` scope after `workspace`.
+Selecting `past` SHALL search retained closed-pane history in the active daemon
+profile, show the closed pane and close time, and open retained replay at the
+matched line. Collection SHALL run off the UI loop, and responses from a prior
+scope or profile SHALL not repopulate the current view.
+
+#### Scenario: Scope cycling includes past
+
+- **WHEN** the user presses `Tab` repeatedly
+- **THEN** the scope cycles pane, tab, worktree, workspace, past, then pane
+
 ### Requirement: Query controls and session history
 
 Terminal history search SHALL expose literal, regex and fuzzy matching plus
@@ -128,11 +141,6 @@ be recallable with `Ctrl+r`.
 
 - **WHEN** the overlay opens over a pane that has printed output
 - **THEN** its most recent lines are listed before the user types anything
-
-#### Scenario: Scope cycle has no profile step
-
-- **WHEN** the user presses `Tab` repeatedly
-- **THEN** the scope cycles pane, tab, worktree, workspace, then back to pane, with no `profile` scope
 
 #### Scenario: Recent query is recalled
 
