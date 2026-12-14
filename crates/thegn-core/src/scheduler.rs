@@ -687,6 +687,30 @@ mod tests {
     }
 
     #[test]
+    fn auto_fallback_ranks_empty_hosts_by_smallest_spec_before_id() {
+        let mut big = snap("a-big");
+        big.trust = TrustClass::T0HostShell;
+        big.capacity.spec = Some(HostSpec {
+            cpu_milli: 16000,
+            mem_mb: 32768,
+        });
+        let mut small = snap("z-small");
+        small.trust = TrustClass::T0HostShell;
+
+        let out = decide_placement(&req(), &inputs(vec![big, small]), 100, 100);
+        let PlacementDecision::Dedicated { host, alternates } = out.decision else {
+            panic!("expected Dedicated fallback, got {:?}", out.decision);
+        };
+        assert_eq!(host, HostId::named("z-small"));
+        assert_eq!(alternates, vec![HostId::named("a-big")]);
+        assert!(
+            out.candidates
+                .iter()
+                .all(|(_, why)| *why == Some(Ineligible::TrustClass))
+        );
+    }
+
+    #[test]
     fn dedicated_mode_takes_smallest_ready_empty_host_by_declared_spec() {
         let big = {
             let mut h = snap("big");
