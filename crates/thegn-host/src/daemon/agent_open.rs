@@ -15,7 +15,7 @@
 //! environment is not the caller's and nothing had composed the credentials.
 //!
 //! So this module does not reimplement any of it. It resolves the command and
-//! then calls [`crate::agent::launch_spec_full`] — literally the function the
+//! then calls `crate::agent::launch_spec_full` — literally the function the
 //! new-worktree wizard calls — which needs no `Session` and no `Panes`, opens
 //! its own DB handle, and returns an argv that is already sandbox-wrapped and
 //! already CPU-capped. A daemon-launched agent and a TUI-launched agent are the
@@ -255,6 +255,10 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
         .with_context(|| format!("unknown configured tool `{name}`"))
 }
 
+pub(crate) fn ensure_configured_tool(cfg: &Config, name: &str) -> Result<()> {
+    configured_tool_command(cfg, name).map(|_| ())
+}
+
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
     let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
@@ -307,6 +311,15 @@ fn validate_fork_harness(
         );
     }
     Ok(())
+}
+
+pub(crate) fn ensure_fork_admissible(
+    cfg: &Config,
+    launch: &AgentLaunch,
+    source_harness: &str,
+) -> Result<()> {
+    ensure_configured_agent(cfg, launch.agent.trim())?;
+    validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)
 }
 
 fn resolve_inner(

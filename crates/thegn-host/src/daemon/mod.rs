@@ -1820,6 +1820,8 @@ async fn run(
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         shutdown_serial: tokio::sync::Mutex::new(()),
+        launch_admission: tokio::sync::Mutex::new(()),
+        launch_preparations: service::LaunchPreparationLocks::new(),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(
             thegn_core::graveyard::Graveyard::new(

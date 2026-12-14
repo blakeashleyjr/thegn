@@ -156,6 +156,78 @@ pub(crate) struct CiLogFlights {
     >,
 }
 
+/// Serializes sandbox preparation that resolves to the same worktree while
+/// leaving unrelated worktrees free to prepare concurrently.
+pub(crate) struct LaunchPreparationLocks {
+    slots: Mutex<std::collections::BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    preparation_hook: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+}
+
+pub(crate) struct LaunchPreparationGuard {
+    _held: tokio::sync::OwnedMutexGuard<()>,
+    #[cfg(test)]
+    abort_after_hook: bool,
+}
+
+impl LaunchPreparationLocks {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            preparation_hook: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn enter(&self, target: String) -> LaunchPreparationGuard {
+        let slot = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.retain(|_, slot| slot.strong_count() > 0);
+            match slots.get(&target).and_then(std::sync::Weak::upgrade) {
+                Some(slot) => slot,
+                None => {
+                    let slot = Arc::new(tokio::sync::Mutex::new(()));
+                    slots.insert(target, Arc::downgrade(&slot));
+                    slot
+                }
+            }
+        };
+        let held = slot.lock_owned().await;
+        #[cfg(test)]
+        let abort_after_hook = {
+            let hook = self
+                .preparation_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            hook.is_some_and(|hook| hook())
+        };
+        LaunchPreparationGuard {
+            _held: held,
+            #[cfg(test)]
+            abort_after_hook,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_preparation_hook(&self, hook: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .preparation_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+}
+
+#[cfg(test)]
+impl LaunchPreparationGuard {
+    fn abort_after_test_hook(&self) -> bool {
+        self.abort_after_hook
+    }
+}
+
 /// Held while a request owns its key; dropping it (any return path, a panic, the end of the blocking closure) admits the next waiter.
 pub(crate) struct CiLogFlight {
     _held: tokio::sync::OwnedMutexGuard<()>,
@@ -282,6 +354,10 @@ pub(crate) struct DaemonService {
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Serializes concurrent drain requests so every caller observes the same teardown.
     pub shutdown_serial: tokio::sync::Mutex<()>,
+    /// Orders config refresh through launch admission independently of SQLite.
+    pub launch_admission: tokio::sync::Mutex<()>,
+    /// Prevents duplicate provider creation for the same launch target.
+    pub launch_preparations: LaunchPreparationLocks,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
@@ -2230,18 +2306,24 @@ impl DaemonService {
                     let spec2 = spec.clone();
                     let spec_for_resolve = spec2.clone();
                     let require_roster = confine.is_some();
+                    // Git can be remote and slow. Refresh only after this read
+                    // so the launch sees the config current at admission time.
+                    let branch =
+                        super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
+                            .await;
+                    let launch_name = launch.agent.clone();
+                    let _admission_guard = self.launch_admission.lock().await;
                     let cfg = super::agent_open::resolve_off_db_lock(move || {
                         let fresh = crate::config_source::fresh(&snapshot).map_err(|error| {
                             anyhow::anyhow!("configuration refused: {error}")
                         })?;
-                        Ok(fresh.unwrap_or(snapshot))
+                        let cfg = fresh.unwrap_or(snapshot);
+                        super::agent_open::ensure_configured_agent(&cfg, &launch_name)?;
+                        Ok(cfg)
                     })
                     .await
                     .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    // Live branch read happens before the DB lock is taken.
-                    let branch =
-                        super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
-                            .await;
+                    drop(_admission_guard);
                     let cfg_for_assignment = cfg.clone();
                     let (assigned, launch) = self.with_db(move |db| {
                         if require_roster {
@@ -2264,9 +2346,17 @@ impl DaemonService {
                     })
                     .await
                     .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    super::agent_open::ensure_configured_agent(&cfg, &launch.agent)
-                        .map_err(|error| ControlError::Conflict(error.to_string()))?;
-                    let recipe = super::fork::agent_recipe(&cfg, &launch, &spec2);
+                    let recipe = super::fork::agent_recipe(&cfg, &launch, &spec);
+                    let target = super::agent_open::spec_worktree(&spec2)
+                        .unwrap_or_else(|| String::new());
+                    let preparation_guard = self.launch_preparations.enter(target).await;
+                    #[cfg(test)]
+                    if preparation_guard.abort_after_test_hook() {
+                        return Err(ControlError::Conflict(
+                            "test stopped at the agent preparation barrier".into(),
+                        ));
+                    }
+                    let _preparation_guard = preparation_guard;
                     let resolved = super::agent_open::resolve_off_db_lock(move || {
                         let db = Db::open()?;
                         super::agent_open::resolve(
@@ -4397,13 +4487,26 @@ impl ControlApi for DaemonService {
                 .ok_or_else(|| ControlError::Conflict("tools.run requires worktree".into()))?;
             let snapshot = (*self.config).clone();
             let name = request.name.clone();
+            let admission_name = name.clone();
             let worktree_for_resolve = worktree.clone();
             let branch = super::agent_open::read_branch(Some(worktree.clone())).await;
-            let launch = super::agent_open::resolve_off_db_lock(move || {
+            let _admission_guard = self.launch_admission.lock().await;
+            let cfg = super::agent_open::resolve_off_db_lock(move || {
                 let fresh = crate::config_source::fresh(&snapshot)
                     .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-                let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                super::agent_open::resolve_tool(cfg, &worktree_for_resolve, &name, branch)
+                let cfg = fresh.unwrap_or(snapshot);
+                super::agent_open::ensure_configured_tool(&cfg, &admission_name)?;
+                Ok(cfg)
+            })
+            .await
+            .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            drop(_admission_guard);
+            let _preparation_guard = self
+                .launch_preparations
+                .enter(worktree.clone())
+                .await;
+            let launch = super::agent_open::resolve_off_db_lock(move || {
+                super::agent_open::resolve_tool(&cfg, &worktree_for_resolve, &name, branch)
             })
             .await
             .map_err(|error| ControlError::Conflict(error.to_string()))?;
@@ -5632,33 +5735,103 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn shared_db_calls_finish_while_launch_resolution_is_blocked() {
+    async fn sessions_open_agent_preparation_does_not_hold_shared_db_lock() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    drop(sender.send(()));
+                }
+            }
+        }
+
         let (svc, _) = service(0);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let resolution = tokio::spawn(super::super::agent_open::resolve_off_db_lock(move || {
-            entered_tx.send(()).expect("signal blocked resolution");
-            release_rx.recv().expect("release blocked resolution");
-            Ok(())
+        let release_rx = std::sync::Mutex::new(release_rx);
+        svc.launch_preparations.set_preparation_hook(Arc::new(move || {
+            entered_tx.send(()).expect("signal actual agent preparation");
+            release_rx
+                .lock()
+                .expect("preparation release mutex")
+                .recv()
+                .expect("release actual agent preparation");
+            true
         }));
-        tokio::task::spawn_blocking(move || entered_rx.recv())
-            .await
-            .expect("barrier waiter")
-            .expect("resolution reached barrier");
+        let release = ReleaseOnDrop(Some(release_tx));
+        let svc = Arc::new(svc);
+        let opening_service = Arc::clone(&svc);
+        let opening = tokio::spawn(async move {
+            opening_service
+                .open_with(
+                    OpenSpec {
+                        worktree: Some("/tmp/thegn-agent-open-preparation-test".into()),
+                        agent: Some(thegn_svc::control::AgentLaunch {
+                            agent: "codex".into(),
+                            backend: None,
+                            prompt: String::new(),
+                            headless: Some(false),
+                            bind_worktree: false,
+                            resume: None,
+                            continue_last: false,
+                            stage: None,
+                            permissions: Vec::new(),
+                            widen_permissions: false,
+                            fork: false,
+                            native_session_id: None,
+                        }),
+                        ..OpenSpec::default()
+                    },
+                    None,
+                )
+                .await
+        });
 
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .expect("preparation barrier waiter")
+        .expect("sessions.open reached actual agent preparation");
         tokio::time::timeout(
             std::time::Duration::from_millis(500),
             svc.with_db(|_| Ok(())),
         )
         .await
-        .expect("shared DB call is independent of blocked launch resolution")
+        .expect("shared DB call finishes while real agent preparation is held")
         .expect("shared DB call succeeds");
-
-        release_tx.send(()).expect("release launch resolution");
-        resolution
+        drop(release);
+        assert!(opening
             .await
-            .expect("resolution task joins")
-            .expect("resolution succeeds");
+            .expect("sessions.open joins")
+            .expect_err("test hook stops before launching a child")
+            .to_string()
+            .contains("preparation barrier"));
+    }
+
+    #[tokio::test]
+    async fn launch_preparation_locks_serialize_same_target_and_allow_distinct_targets() {
+        let locks = LaunchPreparationLocks::new();
+        let first = locks.enter("same-worktree".into()).await;
+        let distinct = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            locks.enter("other-worktree".into()),
+        )
+        .await
+        .expect("a separate target can prepare concurrently");
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            locks.enter("same-worktree".into()),
+        )
+        .await
+        .is_err());
+        drop((first, distinct));
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            locks.enter("same-worktree".into()),
+        )
+        .await
+        .is_ok());
     }
 
     #[test]
@@ -8538,6 +8711,8 @@ mod tests {
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            launch_admission: tokio::sync::Mutex::new(()),
+            launch_preparations: LaunchPreparationLocks::new(),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
