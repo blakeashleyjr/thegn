@@ -633,7 +633,14 @@ impl OnboardingWizard {
             writes.extend(self.commit_issue_draft());
         }
         if self.step == Step::Forge {
-            writes.extend(self.commit_forge_draft());
+            let name = self.forge_name.trim();
+            let replaces_existing = self
+                .forges
+                .iter()
+                .any(|(configured, _)| configured.as_str() == name);
+            if !replaces_existing {
+                writes.extend(self.commit_forge_draft());
+            }
         }
         let mut effects = Effects {
             writes,
@@ -1823,15 +1830,50 @@ mod tests {
         w.forges.push(("corp".into(), "github".into()));
         w.forge_name = "corp".into();
         w.forge_host = "git.example.com".into();
-
+        goto(&mut w, Step::Forge);
         assert_eq!(w.forge_account_actions(), vec!["replace forge", "continue"]);
-        let writes = w.commit_forge_draft();
+        while w.focus != Field::ForgeAccountAction {
+            w.move_focus(1);
+        }
         assert!(matches!(
-            writes.as_slice(),
-            [WriteOp::UpsertForge { name, host, .. }]
-                if name == "corp" && host == "git.example.com"
+            enter(&mut w),
+            Outcome::Do(e)
+                if e.writes.iter().any(|op| matches!(
+                    op,
+                    WriteOp::UpsertForge { name, host, .. }
+                        if name == "corp" && host == "git.example.com"
+                ))
         ));
         assert_eq!(w.forges, vec![("corp".into(), "github".into())]);
+    }
+
+    #[test]
+    fn continuing_from_either_forge_action_row_does_not_replace_existing_forge() {
+        let mut gh_row = wiz();
+        gh_row.forges.push(("corp".into(), "github".into()));
+        gh_row.forge_name = "corp".into();
+        goto(&mut gh_row, Step::Forge);
+        assert!(matches!(
+            enter(&mut gh_row),
+            Outcome::Do(e) if !e.writes.iter().any(|op| matches!(op, WriteOp::UpsertForge { .. }))
+        ));
+
+        let mut account_row = wiz();
+        account_row.forges.push(("corp".into(), "github".into()));
+        account_row.forge_name = "corp".into();
+        goto(&mut account_row, Step::Forge);
+        while account_row.focus != Field::ForgeAccountAction {
+            account_row.move_focus(1);
+        }
+        assert_eq!(
+            account_row.forge_account_actions(),
+            vec!["replace forge", "continue"]
+        );
+        account_row.handle_key(&KeyCode::RightArrow, NONE);
+        assert!(matches!(
+            enter(&mut account_row),
+            Outcome::Do(e) if !e.writes.iter().any(|op| matches!(op, WriteOp::UpsertForge { .. }))
+        ));
     }
 
     #[test]
@@ -1996,27 +2038,43 @@ mod tests {
             ..Config::default()
         };
         let mut w = OnboardingWizard::new(&cfg);
-        assert_eq!(w.theme_rows[w.theme_sel], "my-user-theme");
-        assert_eq!(w.keymap_rows[w.keymap_sel], "jetbrains");
         goto(&mut w, Step::Appearance);
+        let displayed: String = w
+            .body_lines()
+            .into_iter()
+            .filter_map(|line| match line {
+                crate::seg::Line::Segs(segs) => Some(
+                    segs.into_iter()
+                        .map(|segment| segment.text)
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(displayed.contains("my-user-theme"), "{displayed:?}");
+        assert!(displayed.contains("jetbrains"), "{displayed:?}");
         assert!(
             w.leave_writes().is_empty(),
             "unchanged aliases are not writes"
         );
 
         w.handle_key(&KeyCode::RightArrow, NONE);
-        assert_eq!(w.theme_rows[w.theme_sel], "prism");
-        assert!(w.leave_writes().contains(&WriteOp::Set {
-            key: "theme.preset".into(),
-            value: "prism".into(),
-        }));
         w.move_focus(1);
         w.handle_key(&KeyCode::RightArrow, NONE);
-        assert_eq!(w.keymap_rows[w.keymap_sel], "default");
-        assert!(
-            w.leave_writes()
-                .contains(&WriteOp::KeymapPreset("default".into()))
-        );
+        match enter(&mut w) {
+            Outcome::Do(effects) => {
+                assert!(effects.writes.contains(&WriteOp::Set {
+                    key: "theme.preset".into(),
+                    value: "prism".into(),
+                }));
+                assert!(
+                    effects
+                        .writes
+                        .contains(&WriteOp::KeymapPreset("default".into()))
+                );
+            }
+            outcome => panic!("expected Appearance advance, got {outcome:?}"),
+        }
     }
 
     #[test]

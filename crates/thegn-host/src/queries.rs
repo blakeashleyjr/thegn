@@ -40,6 +40,9 @@ enum StreamState {
     DiscardApc {
         escape: bool,
     },
+    DiscardOpaque {
+        escape: bool,
+    },
 }
 
 /// Per-pane incremental query scanner. Its bounded sequence retention follows
@@ -225,7 +228,7 @@ impl QueryParser {
                         self.body.clear();
                         StreamState::Apc { escape: false }
                     }
-                    b'P' | b'^' | b'X' => StreamState::DiscardApc { escape: false },
+                    b'P' | b'^' | b'X' => StreamState::DiscardOpaque { escape: false },
                     0x1b => StreamState::Escape,
                     b'c' => {
                         self.keyboard.reset();
@@ -353,6 +356,15 @@ impl QueryParser {
                         }
                     }
                 }
+                StreamState::DiscardOpaque { escape } => {
+                    if byte == 0x18 || byte == 0x1a || escape && byte == b'\\' {
+                        StreamState::Text
+                    } else {
+                        StreamState::DiscardOpaque {
+                            escape: byte == 0x1b,
+                        }
+                    }
+                }
             };
         }
         out
@@ -372,7 +384,7 @@ impl QueryParser {
                 self.body.clear();
                 StreamState::Apc { escape: false }
             }
-            b'P' | b'^' | b'X' => StreamState::DiscardApc { escape: false },
+            b'P' | b'^' | b'X' => StreamState::DiscardOpaque { escape: false },
             0x1b => StreamState::Escape,
             b'c' => {
                 self.keyboard.reset();
@@ -564,13 +576,31 @@ mod tests {
 
         // CAN also releases discard states reached after malformed C0 bytes.
         for input in [
-            b"\x1b]broken\t\x18\x1b]11;?\x07".as_slice(),
             b"\x1b_Gbroken\t\x1a\x1b]11;?\x07".as_slice(),
             b"\x1b]broken\x1b\x1b]11;?\x07".as_slice(),
             b"\x1b_Gbroken\x1b\x1b]11;?\x07".as_slice(),
         ] {
             assert_eq!(resp(input), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
         }
+
+        // A stray C0 makes the OSC opaque through its next embedded ESC, then
+        // that ESC starts the following top-level query.
+        assert_eq!(
+            resp(b"\x1b]broken\t\x1b]11;?\x07"),
+            b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\"
+        );
+
+        // Oversized APCs use DiscardApc, which must recover at an embedded ESC
+        // followed by a fresh OSC introducer. SUB also releases this discard
+        // state after the oversize boundary has been crossed.
+        let mut oversized_apc = b"\x1b_G".to_vec();
+        oversized_apc.extend(std::iter::repeat_n(b'x', MAX_QUERY_CONTROL + 20));
+        oversized_apc.extend_from_slice(b"\x1b]11;?\x07");
+        assert_eq!(resp(&oversized_apc), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
+        let mut oversized_apc = b"\x1b_G".to_vec();
+        oversized_apc.extend(std::iter::repeat_n(b'x', MAX_QUERY_CONTROL + 20));
+        oversized_apc.extend_from_slice(b"\x1a\x1b]11;?\x07");
+        assert_eq!(resp(&oversized_apc), b"\x1b]11;rgb:0b0b/0e0e/1616\x1b\\");
     }
 
     #[test]
@@ -680,6 +710,8 @@ mod tests {
             b"\x1b]x\x1b[5n\x07".as_slice(),
             b"\x1b_Gx\x1b[5n\x1b\\".as_slice(),
             b"\x1bPx\x1b[5n\x1b\\".as_slice(),
+            b"\x1b^x\x1b[5n\x1b\\".as_slice(),
+            b"\x1bXx\x1b[5n\x1b\\".as_slice(),
         ] {
             let mut parser = QueryParser::default();
             assert!(parser.feed(input, (4, 9), (24, 80), COLORS).is_empty());
