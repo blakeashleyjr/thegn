@@ -33,7 +33,34 @@ const SETUP_CMD_TIMEOUT: Duration = Duration::from_secs(600); // 10 min
 /// and ship a digest for each `(tool, version, asset)` tuple. Never fetch a
 /// checksum beside the executable: it would have the same trust as the asset.
 /// TODO(THE-182): add reviewed SHA-256 values for every managed release asset.
-const TRUSTED_RELEASE_DIGESTS: &[(&str, &str, &str, &str)] = &[];
+const TRUSTED_RELEASE_DIGESTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "agent-browser",
+        "v0.45.0",
+        "agent-browser-linux-x64",
+        "5eff2baaabb337ec728e4571ccfb228ad1fb6babce529fcaf7a6062fcdec6087",
+    ),
+    (
+        "agent-browser",
+        "v0.45.0",
+        "agent-browser-linux-arm64",
+        "dcdab91ae7ce8ee3bd6a189e3e5ce41b8f713e4b07c25cb18506b984960cd224",
+    ),
+    (
+        "agent-browser",
+        "v0.45.0",
+        "agent-browser-darwin-x64",
+        "4696167af4c90394c1cd1da78d461f39bd074d3e0d686ac57cf67b29e28b2171",
+    ),
+    (
+        "agent-browser",
+        "v0.45.0",
+        "agent-browser-darwin-arm64",
+        "bdd665cddefcc61488e0ffe383d7aee33d47b7a6b5b36dc75ae10d1e827826f7",
+    ),
+];
+
+const AGENT_BROWSER_VERSION: &str = "v0.45.0";
 
 const DOWNLOAD_LIMIT: u64 = 128 * 1024 * 1024;
 const EXTRACTED_FILE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -1229,7 +1256,41 @@ pub fn known() -> Vec<ManagedTool> {
     vec![
         thegn_core::debug::bs_tool(),
         thegn_core::difft::difft_tool(),
+        agent_browser_tool(),
     ]
+}
+
+/// The pinned native agent-browser CLI. This declares a downloadable binary;
+/// calling this function or listing it in `known` never downloads Chrome.
+fn agent_browser_tool() -> ManagedTool {
+    ManagedTool::github(
+        "agent-browser",
+        "vercel-labs/agent-browser",
+        AGENT_BROWSER_VERSION,
+        vec![
+            thegn_core::managed_tool::AssetRule {
+                os: Os::Linux,
+                arch: Arch::X64,
+                asset: "agent-browser-linux-x64".to_string(),
+            },
+            thegn_core::managed_tool::AssetRule {
+                os: Os::Linux,
+                arch: Arch::Arm64,
+                asset: "agent-browser-linux-arm64".to_string(),
+            },
+            thegn_core::managed_tool::AssetRule {
+                os: Os::Macos,
+                arch: Arch::X64,
+                asset: "agent-browser-darwin-x64".to_string(),
+            },
+            thegn_core::managed_tool::AssetRule {
+                os: Os::Macos,
+                arch: Arch::Arm64,
+                asset: "agent-browser-darwin-arm64".to_string(),
+            },
+        ],
+    )
+    .with_path_fallbacks(&["agent-browser"])
 }
 
 /// Acquire a tool's binary into its managed dir — the raw fetch, without the
@@ -1930,6 +1991,58 @@ mod tests {
     #[test]
     fn managed_install_unavailable_is_none_for_installer_sourced_tools() {
         assert!(managed_install_unavailable(&thegn_core::debug::bs_tool()).is_none());
+    }
+
+    #[test]
+    fn agent_browser_has_reviewed_assets_for_supported_platforms() {
+        let tool = agent_browser_tool();
+
+        assert_eq!(tool.version, "v0.45.0");
+        assert_eq!(tool.repo(), Some("vercel-labs/agent-browser"));
+        assert_eq!(
+            tool.asset_for(Os::Linux, Arch::X64),
+            Some("agent-browser-linux-x64")
+        );
+        assert_eq!(
+            tool.asset_for(Os::Linux, Arch::Arm64),
+            Some("agent-browser-linux-arm64")
+        );
+        assert_eq!(
+            tool.asset_for(Os::Macos, Arch::X64),
+            Some("agent-browser-darwin-x64")
+        );
+        assert_eq!(
+            tool.asset_for(Os::Macos, Arch::Arm64),
+            Some("agent-browser-darwin-arm64")
+        );
+        for asset in [
+            "agent-browser-linux-x64",
+            "agent-browser-linux-arm64",
+            "agent-browser-darwin-x64",
+            "agent-browser-darwin-arm64",
+        ] {
+            assert!(trusted_digest("agent-browser", tool.version.as_str(), asset).is_some());
+        }
+    }
+
+    #[test]
+    fn agent_browser_does_not_implicitly_download_a_browser() {
+        let tool = agent_browser_tool();
+
+        assert_eq!(tool.path_fallbacks, vec!["agent-browser".to_string()]);
+        assert!(matches!(&tool.source, Source::GithubRelease { .. }));
+        assert!(!is_archive(
+            tool.asset_for(Os::Linux, Arch::X64)
+                .expect("Linux x64 release asset")
+        ));
+    }
+
+    #[test]
+    fn agent_browser_does_not_claim_unsupported_windows_platforms() {
+        let tool = agent_browser_tool();
+
+        assert_eq!(tool.asset_for(Os::Windows, Arch::X64), None);
+        assert_eq!(tool.asset_for(Os::Windows, Arch::Arm64), None);
     }
 
     #[test]
