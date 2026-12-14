@@ -2601,6 +2601,18 @@
       "summary": "THE-2486 owns direct Iroh control pairing; all proposal tasks remain unchecked, so delivery and protocol acceptance stay active."
     },
     {
+      "change": "pairing-device-columns",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3142",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Pairing rows persist optional device kind, raw policy JSON and a write-once bound peer through schema v131; remote verification remains open."
+    },
+    {
       "change": "pane-memory-watch",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

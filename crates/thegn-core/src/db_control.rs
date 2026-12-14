@@ -78,6 +78,38 @@ pub(crate) fn verify_v68_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v131: pairings gain nullable `device_kind`, `device_policy` and
+/// `bound_peer` (THE-3142-S1). Existing rows read back NULL in all three.
+/// Idempotent: each column is added only when missing.
+pub(crate) fn migrate_v131(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for column in ["device_kind", "device_policy", "bound_peer"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairings') WHERE name = ?1)",
+            params![column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let definition = if column == "device_kind" {
+                "device_kind TEXT CHECK (device_kind IS NULL OR device_kind = 'phone')"
+            } else {
+                column
+            };
+            tx.execute(&format!("ALTER TABLE pairings ADD COLUMN {definition}"), [])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v131_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT device_kind, device_policy, bound_peer FROM pairings LIMIT 0")
+        .map_err(|e| {
+            anyhow::anyhow!("schema v131 pairings table is missing device columns ({e})")
+        })?;
+    Ok(())
+}
+
 fn daemon_row(r: &Row<'_>) -> rusqlite::Result<DaemonRow> {
     Ok(DaemonRow {
         daemon_id: r.get(0)?,
@@ -128,11 +160,15 @@ fn pairing_row(r: &Row<'_>) -> rusqlite::Result<PairingRow> {
         redeemed_at: r.get(8)?,
         approved_at: r.get(9)?,
         revoked_at: r.get(10)?,
+        device_kind: r.get(11)?,
+        device_policy: r.get(12)?,
+        bound_peer: r.get(13)?,
     })
 }
 
 const PAIRING_COLS: &str = "pairing_id, kind, token_hash, scope, label, parent_id, \
-                            created_at, expires_at, redeemed_at, approved_at, revoked_at";
+                            created_at, expires_at, redeemed_at, approved_at, revoked_at, \
+                            device_kind, device_policy, bound_peer";
 
 impl ControlStore for Db {
     fn put_daemon(&self, row: &DaemonRow) -> Result<()> {
@@ -323,8 +359,9 @@ impl ControlStore for Db {
         self.conn().execute(
             "INSERT OR REPLACE INTO pairings \
              (pairing_id, kind, token_hash, scope, label, parent_id, \
-              created_at, expires_at, redeemed_at, approved_at, revoked_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              created_at, expires_at, redeemed_at, approved_at, revoked_at, \
+              device_kind, device_policy, bound_peer) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 row.pairing_id,
                 row.kind,
@@ -336,7 +373,10 @@ impl ControlStore for Db {
                 row.expires_at,
                 row.redeemed_at,
                 row.approved_at,
-                row.revoked_at
+                row.revoked_at,
+                row.device_kind,
+                row.device_policy,
+                row.bound_peer
             ],
         )?;
         Ok(())
@@ -423,6 +463,18 @@ impl ControlStore for Db {
         )?;
         Ok(changed > 0)
     }
+
+    fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool> {
+        // The NULL guard sits in the single UPDATE, so two racing binds cannot
+        // both win and a bound peer is never overwritten.
+        let changed = self.conn().execute(
+            "UPDATE pairings SET bound_peer = ?2 \
+             WHERE pairing_id = ?1 AND kind = 'token' AND revoked_at IS NULL \
+               AND bound_peer IS NULL",
+            params![pairing_id, peer],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 #[cfg(test)]
@@ -457,7 +509,150 @@ mod tests {
             redeemed_at: None,
             approved_at: Some(1_000),
             revoked_at: None,
+            device_kind: None,
+            device_policy: None,
+            bound_peer: None,
         }
+    }
+
+    fn pairing_by_id(db: &Db, id: &str) -> PairingRow {
+        db.pairings()
+            .unwrap()
+            .into_iter()
+            .find(|pairing| pairing.pairing_id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn v131_adds_device_columns_to_existing_pairings_and_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        drop(Db::open_at(&path).unwrap());
+        {
+            // Rewind to the true v130 shape and seed an ordinary live token.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE pairings RENAME TO pairings_with_device_columns;
+                 CREATE TABLE pairings (
+                    pairing_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER,
+                    redeemed_at INTEGER,
+                    approved_at INTEGER,
+                    revoked_at INTEGER
+                 );
+                 INSERT INTO pairings
+                    (pairing_id, kind, token_hash, scope, label, parent_id,
+                     created_at, expires_at, redeemed_at, approved_at, revoked_at)
+                 SELECT pairing_id, kind, token_hash, scope, label, parent_id,
+                        created_at, expires_at, redeemed_at, approved_at, revoked_at
+                 FROM pairings_with_device_columns;
+                 DROP TABLE pairings_with_device_columns;
+                 INSERT INTO pairings
+                    (pairing_id, kind, token_hash, scope, label, parent_id,
+                     created_at, expires_at, redeemed_at, approved_at, revoked_at)
+                 VALUES ('old', 'token', 'hash-old', 'read', 'legacy', NULL,
+                         1000, NULL, NULL, 1000, NULL);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 130).unwrap();
+        }
+
+        let db = Db::open_at(&path).unwrap();
+        let version: i64 = db
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let old = pairing_by_id(&db, "old");
+        assert_eq!(old.token_hash, "hash-old");
+        assert_eq!(old.device_kind, None);
+        assert_eq!(old.device_policy, None);
+        assert_eq!(old.bound_peer, None);
+        assert_eq!(db.pairing_for_auth("old", 2_000).unwrap(), Some(old));
+        drop(db);
+
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(
+            reopened.pairing_for_auth("old", 2_000).unwrap(),
+            Some(pairing_by_id(&reopened, "old"))
+        );
+        super::verify_v131_schema(reopened.conn()).unwrap();
+    }
+
+    #[test]
+    fn migrate_v131_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v40(&conn).unwrap();
+        assert!(super::verify_v131_schema(&conn).is_err());
+        super::migrate_v131(&conn).unwrap();
+        super::migrate_v131(&conn).unwrap();
+        super::verify_v131_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn pairing_device_fields_round_trip_through_auth_lookup() {
+        let db = Db::open_memory().unwrap();
+        let mut device = pairing("dev", "token", "hash-d", Some(9_000));
+        device.device_kind = Some("phone".into());
+        device.device_policy = Some(r#"{"scopes":["read"]}"#.into());
+        device.bound_peer = Some("peer-a".into());
+        db.put_pairing(&device).unwrap();
+        assert_eq!(pairing_by_id(&db, "dev"), device);
+        assert_eq!(db.pairing_for_auth("dev", 2_000).unwrap(), Some(device));
+
+        let mut code = pairing("code-d", "code", "hash-c", Some(9_000));
+        code.device_kind = Some("phone".into());
+        code.device_policy = Some(r#"{"scopes":["read"]}"#.into());
+        db.put_pairing(&code).unwrap();
+        let redeemed = db.redeem_pairing_code("code-d", 2_000).unwrap().unwrap();
+        assert_eq!(redeemed.device_kind.as_deref(), Some("phone"));
+        assert_eq!(
+            redeemed.device_policy.as_deref(),
+            Some(r#"{"scopes":["read"]}"#)
+        );
+        assert_eq!(redeemed.bound_peer, None);
+    }
+
+    #[test]
+    fn pairing_rejects_unsupported_device_kind() {
+        let db = Db::open_memory().unwrap();
+        let mut device = pairing("dev", "token", "hash-d", Some(9_000));
+        device.device_kind = Some("laptop".into());
+        assert!(db.put_pairing(&device).is_err());
+    }
+
+    #[test]
+    fn bind_pairing_peer_sets_once_and_never_overwrites() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("tok", "token", "h", None)).unwrap();
+        assert!(db.bind_pairing_peer("tok", "peer-a").unwrap());
+        assert!(!db.bind_pairing_peer("tok", "peer-b").unwrap());
+        assert!(!db.bind_pairing_peer("tok", "peer-a").unwrap());
+        assert_eq!(
+            pairing_by_id(&db, "tok").bound_peer.as_deref(),
+            Some("peer-a")
+        );
+        assert!(!db.bind_pairing_peer("missing", "peer-a").unwrap());
+    }
+
+    #[test]
+    fn bind_pairing_peer_skips_revoked_and_code_rows() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("gone", "token", "h1", None))
+            .unwrap();
+        db.revoke_pairing("gone", 2_000).unwrap();
+        db.put_pairing(&pairing("code", "code", "h2", None))
+            .unwrap();
+        assert!(!db.bind_pairing_peer("gone", "peer-a").unwrap());
+        assert!(!db.bind_pairing_peer("code", "peer-a").unwrap());
+        assert_eq!(pairing_by_id(&db, "gone").bound_peer, None);
+        assert_eq!(pairing_by_id(&db, "code").bound_peer, None);
     }
 
     #[test]

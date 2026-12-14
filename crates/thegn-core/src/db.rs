@@ -263,7 +263,8 @@ mod db_open_memo;
 /// v128: durable sandbox backend hint generation fence (THE-3109).
 /// v129: exact-head lane verification reviews, claims and results (THE-2967-S1).
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
-pub const SCHEMA_VERSION: i64 = 130;
+/// v131: nullable device metadata on pairing rows (THE-3142-S1).
+pub const SCHEMA_VERSION: i64 = 131;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2254,6 +2255,7 @@ impl Db {
                     crate::db_migrate::verify_v128_schema(&conn)?;
                     crate::db_migrate::verify_v129_schema(&conn)?;
                     crate::db_migrate::verify_v130_schema(&conn)?;
+                    crate::db_control::verify_v131_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3019,6 +3021,7 @@ impl Db {
         crate::db_migrate::verify_v124_schema(&conn)?;
         crate::db_migrate::migrate_v129(&conn)?;
         crate::db_migrate::migrate_v130(&conn)?;
+        crate::db_control::migrate_v131(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3139,6 +3142,7 @@ impl Db {
             crate::db_migrate::verify_v128_schema(&conn)?;
             crate::db_migrate::verify_v129_schema(&conn)?;
             crate::db_migrate::verify_v130_schema(&conn)?;
+            crate::db_control::verify_v131_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

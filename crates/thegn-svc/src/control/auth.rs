@@ -170,6 +170,9 @@ pub fn mint(
         redeemed_at: None,
         approved_at: Some(now_ms),
         revoked_at: None,
+        device_kind: None,
+        device_policy: None,
+        bound_peer: None,
     };
     Minted { token, row }
 }
@@ -577,6 +580,9 @@ mod tests {
         }
         fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> anyhow::Result<bool> {
             self.0.slide_pairing_expiry(pairing_id, expires_at)
+        }
+        fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
+            self.0.bind_pairing_peer(pairing_id, peer)
         }
     }
 
