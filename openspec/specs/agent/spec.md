@@ -438,6 +438,13 @@ dispatch in the roster and linking the issue to the worktree.
 - **THEN** the rendered command carries them as data, with no free-standing
   command fragments
 
+#### Scenario: An issue dispatch failure is visible in the TUI
+
+- **WHEN** issue dispatch cannot resolve or create its worktree, prepare its
+  launch, register it, or finish its post-create hook
+- **THEN** the TUI receives an alert notification containing the failure
+  detail
+
 ### Requirement: The pipeline is conducted by an agent, never by thegn
 
 A multi-stage pipeline SHALL be executed by a supervising agent reading the

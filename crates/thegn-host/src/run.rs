@@ -16638,6 +16638,47 @@ async fn event_loop<T: Terminal>(
                     );
                     dirty = true;
                 }
+                RefreshKind::IssueBranchRootResolved {
+                    issue_id,
+                    number,
+                    title,
+                    hint,
+                    result,
+                } => match result {
+                    Ok(root) => {
+                        let generation_before = create_gen;
+                        crate::run::begin_worktree_preset(
+                            root,
+                            crate::keymap::NameSpec::Fixed(crate::naming::issue_branch_tail(
+                                &number,
+                                &title,
+                                hint.as_deref(),
+                            )),
+                            None,
+                            None,
+                            None,
+                            keymap.config(),
+                            &mut create_gen,
+                            &create_tx,
+                            &waker,
+                            &mut inflight,
+                            &mut wizard_ui,
+                            &mut model,
+                        );
+                        if create_gen != generation_before {
+                            pending_issue_starts.insert(
+                                create_gen,
+                                crate::handlers::tracker::PendingIssueStart::link_only(issue_id),
+                            );
+                            model.status = format!("Branching worktree for {number}…");
+                            dirty = true;
+                        }
+                    }
+                    Err(error) => {
+                        model.status = error;
+                        dirty = true;
+                    }
+                },
                 // A scheduler envelope should have been admitted and
                 // unwrapped above. Handle a nested envelope explicitly so a
                 // future producer cannot silently bypass the admission fence.

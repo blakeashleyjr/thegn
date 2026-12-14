@@ -569,6 +569,14 @@ pub(crate) enum RefreshKind {
         message: String,
         priority: thegn_core::notification::Priority,
     },
+    /// Canonical repository root resolved for `b` on a blocking worker.
+    IssueBranchRootResolved {
+        issue_id: String,
+        number: String,
+        title: String,
+        hint: Option<String>,
+        result: Result<std::path::PathBuf, String>,
+    },
 }
 
 /// No periodic container work while no surface consumes the listing.
