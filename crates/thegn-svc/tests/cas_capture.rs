@@ -137,6 +137,70 @@ fn captures_current_edits_deletions_modes_untracked_and_safe_symlinks() {
 }
 
 #[test]
+fn captures_file_replacing_tracked_directory_as_a_deletion_and_addition() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir_all(worktree.path().join("tracked/child")).unwrap();
+    fs::write(
+        worktree.path().join("tracked/child/input"),
+        b"old descendant",
+    )
+    .unwrap();
+    git(worktree.path(), &["add", "."]);
+    git(
+        worktree.path(),
+        &[
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+
+    fs::remove_dir_all(worktree.path().join("tracked")).unwrap();
+    fs::write(worktree.path().join("tracked"), b"replacement file").unwrap();
+
+    let captured = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
+    assert!(
+        captured
+            .objects()
+            .contains_key(Digest::of(b"replacement file").hash())
+    );
+    assert!(
+        !captured
+            .objects()
+            .contains_key(Digest::of(b"old descendant").hash())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn accepts_directory_link_targets_and_exposes_file_directory_suffix_bug() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("directory")).unwrap();
+    fs::write(worktree.path().join("directory/input"), b"inside directory").unwrap();
+    fs::write(worktree.path().join("plain-file"), b"not a directory").unwrap();
+    symlink(
+        "directory/",
+        worktree.path().join("directory-trailing-slash"),
+    )
+    .unwrap();
+    symlink("directory/.", worktree.path().join("directory-dot")).unwrap();
+    symlink("plain-file/", worktree.path().join("file-trailing-slash")).unwrap();
+    symlink("plain-file/.", worktree.path().join("file-dot")).unwrap();
+
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
+    assert!(fs::metadata(worktree.path().join("directory-trailing-slash")).is_ok());
+    assert!(fs::metadata(worktree.path().join("directory-dot")).is_ok());
+    assert!(fs::metadata(worktree.path().join("file-trailing-slash")).is_err());
+    assert!(fs::metadata(worktree.path().join("file-dot")).is_err());
+}
+
+#[test]
 fn refuses_symlinks_that_escape_or_target_protected_inputs() {
     let worktree = tempdir().unwrap();
     git(worktree.path(), &["init", "-q"]);
