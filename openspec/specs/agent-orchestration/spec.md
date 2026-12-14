@@ -17,6 +17,11 @@ configuration SHALL be projected into the reserved in-memory `pipeline`
 workflow, and user configuration SHALL NOT define `[workflows.pipeline]`.
 When no legacy stages exist, the reserved chart SHALL contain only the
 implement → review → gate → land path.
+Workflow kinds SHALL be `implement`, `review`, `docs`, `agent`, `gate`,
+`approval`, `lead_decision`, and `land`; `custom` SHALL deserialize as the
+legacy alias for `agent`. Steps SHALL allow role, prompt, user-defined verdicts,
+block policy, failover, task and dependency fields. Harness and model overrides
+remain properties of legacy pipeline stages rather than workflow steps.
 
 #### Scenario: Legacy stages appear in the reserved workflow chart
 

@@ -388,7 +388,8 @@ pub use crate::config_notifications::{
 };
 pub use crate::config_voice::{VoiceConfig, VoiceKind};
 pub use crate::config_workflow::{
-    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection, Workflows,
+    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection,
+    WorkflowStepKind, Workflows,
 };
 
 config_enum! {
@@ -5777,6 +5778,7 @@ pub struct Config {
     pub pipeline: Pipeline,
     /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
     pub workflow: WorkflowConfig,
+    #[serde(serialize_with = "crate::config_workflow::serialize_user_workflows")]
     pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
@@ -7051,7 +7053,7 @@ impl Config {
 
         let mut new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
-        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, key);
+        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
         // the path survived the round-trip. A valid map/HashMap key (e.g.

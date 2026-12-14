@@ -1997,10 +1997,16 @@ command = "git diff"
 # max_total_step_runs = 20
 # [[workflows.project.steps]]
 # name = "implement"
-# kind = "implement"             # implement | review | docs | agent | gate | approval | lead_decision | land
+# kind = "implement"             # implement | review | docs | agent (or custom) | gate | approval | lead_decision | land
 # when = { label = "security" }
 # agent = "coder"
+# prompt = "Implement the requested change."
 # tasks = ["nextest"]
+# requires = ["parent_artifact", "validation:green", "approval"]
+# verdicts = ["pass", "fail", "needs_human"]
+# block_verdict = "needs_human"
+# block_severity = "high"
+# failover = "reviewer"
 # inputs = ["artifact"]
 # after = []
 # verdict_of = "review"
@@ -2009,10 +2015,8 @@ command = "git diff"
 # max_step_runs = 4
 # on_exhausted = "land"
 # choices = []
-# harness = "codex"
-# model = "model-proxy/fast"
 # next = [
-#   { if = { all = [{ label = "security" }, { path = "src/**" }], any = [{ tests = "green" }, { verdict = "pass" }], not = { visits = ">= 2" }, cost = "<= 1.0" }, goto = "review" },
+#   { if = { all = [{ all = [{ label = "security" }, { path = "src/**" }] }, { any = [{ tests = "green" }, { verdict = "needs_human" }] }, { not = { visits = ">= 2" } }, { cost = "<= 1.0" }] }, goto = "review" },
 #   { goto = "gate" },
 # ]
 # [[workflows.project.steps]]
@@ -2022,7 +2026,7 @@ command = "git diff"
 # [[workflows.project.steps]]
 # name = "gate"
 # kind = "gate"
-# tasks = ["clippy"]
+# tasks = ["clippy", "nextest"]
 # next = "land"
 # [[workflows.project.steps]]
 # name = "land"
