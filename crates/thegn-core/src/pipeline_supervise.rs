@@ -721,7 +721,7 @@ fn commit_matches(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_pipeline::PipelineStage;
+    use crate::config_pipeline::{OnBlocked, PipelineStage};
 
     const NOW: i64 = 1_700_000_000_000;
     const HEAD: &str = "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901";
@@ -798,10 +798,549 @@ mod tests {
         }
     }
 
+    fn approval_for_stage(stage: &str, sha: &str) -> Approval {
+        Approval {
+            stage: stage.into(),
+            ..approval(sha)
+        }
+    }
+
     fn one(lane: LaneFacts) -> SuperviseAction {
         plan(&[lane], &chart(), &sup(), NOW)
             .pop()
             .expect("one action")
+    }
+
+    /// Stable legacy-chart inputs and full planner outputs shared with later
+    /// planner parity suites. Case names identify the source chart and facts so
+    /// another planner can consume the same inputs without recreating them.
+    struct LegacyGolden {
+        name: &'static str,
+        pipeline: Pipeline,
+        lane: LaneFacts,
+        supervisor: Supervisor,
+        now_ms: i64,
+        expected: SuperviseAction,
+    }
+
+    fn legacy_goldens() -> Vec<LegacyGolden> {
+        let mut architect = stage("architect", Some("code"));
+        architect.agent = "architect".into();
+        architect.concurrency = 1;
+        architect.timeout_secs = 1800;
+        architect.exec_env = Some("sprites".into());
+        architect.on_blocked = OnBlocked::Escalate;
+        let mut code = stage("code", Some("review"));
+        code.agent = "coder".into();
+        code.concurrency = 3;
+        code.timeout_secs = 3600;
+        code.on_blocked = OnBlocked::Park;
+        code.harness = Some("pi".into());
+        code.model = Some("model-proxy/fast".into());
+        code.permissions = vec![
+            "Read".into(),
+            "Edit".into(),
+            "Bash".into(),
+            "Grep".into(),
+            "Glob".into(),
+        ];
+        code.env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            "file:~/.thegn/accounts/bulk".into(),
+        );
+        code.validate = vec!["clippy".into(), "nextest".into()];
+        let mut review = stage("review", None);
+        review.agent = "reviewer".into();
+        review.concurrency = 1;
+        review.timeout_secs = 1800;
+        review.on_blocked = OnBlocked::Escalate;
+        review.requires = vec![
+            "parent_artifact".into(),
+            "validation:green".into(),
+            "approval".into(),
+        ];
+
+        let example_chart = Pipeline {
+            exec_env: Some("sprites".into()),
+            stages: vec![architect, code, review],
+            ..Default::default()
+        };
+
+        let mut skill_architect = stage("architect", Some("code"));
+        skill_architect.agent = "pipeline-worker".into();
+        skill_architect.model = Some("claude-opus-5".into());
+        skill_architect.on_blocked = OnBlocked::Escalate;
+        let mut skill_code = stage("code", Some("review"));
+        skill_code.agent = "pipeline-worker".into();
+        skill_code.concurrency = 3;
+        skill_code.on_blocked = OnBlocked::Park;
+        let mut skill_review = stage("review", None);
+        skill_review.agent = "pipeline-worker".into();
+        skill_review.model = Some("claude-opus-5".into());
+        skill_review.on_blocked = OnBlocked::Escalate;
+        let pipeline_skill_chart = Pipeline {
+            stages: vec![skill_architect, skill_code, skill_review],
+            ..Default::default()
+        };
+
+        let mut pipeline_skill_pi_chart = pipeline_skill_chart.clone();
+        pipeline_skill_pi_chart.stages[1].harness = Some("pi".into());
+        pipeline_skill_pi_chart.stages[1].model = Some("model-proxy/fast".into());
+
+        let fixup_chart = Pipeline {
+            stages: vec![stage("integration-fixup", None)],
+            ..Default::default()
+        };
+
+        let mut gated_no_validation = chart();
+        gated_no_validation.stages[0].validate.clear();
+        let mut two_task_validation_only = chart();
+        two_task_validation_only.stages[0].validate = vec!["clippy".into(), "nextest".into()];
+        two_task_validation_only.stages[1].requires = vec!["validation:green".into()];
+        let mut one_task_validation_only = chart();
+        one_task_validation_only.stages[1].requires = vec!["validation:green".into()];
+        let mut validation_then_ungated = chart();
+        validation_then_ungated.stages[1].requires.clear();
+        let artifact_only_chart = Pipeline {
+            stages: vec![
+                stage("code", Some("review")),
+                {
+                    let mut review = stage("review", None);
+                    review.requires = vec!["parent_artifact".into()];
+                    review
+                },
+            ],
+            ..Default::default()
+        };
+
+        // The help example's mixed-harness chart has an ungated code -> review
+        // edge; launch overrides do not change planner actions.
+        let mut mixed_code = stage("code", Some("review"));
+        mixed_code.agent = "pipeline-pi".into();
+        mixed_code.concurrency = 3;
+        mixed_code.model = Some("model-proxy/fast".into());
+        let mut mixed_review = stage("review", None);
+        mixed_review.agent = "pipeline-pi".into();
+        mixed_review.harness = Some("claude".into());
+        mixed_review.model = Some("claude-opus-5".into());
+        let mixed_harness_chart = Pipeline {
+            stages: vec![mixed_code, mixed_review],
+            ..Default::default()
+        };
+
+        // The maintenance batch declares one edge to the ordinary `code`
+        // stage. Its other stages are explicitly dispatched and terminal.
+        let mut maintenance_investigate = stage("maintenance-investigate", Some("code"));
+        maintenance_investigate.agent = "pipeline-architect".into();
+        maintenance_investigate.concurrency = 2;
+        maintenance_investigate.timeout_secs = 3600;
+        maintenance_investigate.on_blocked = OnBlocked::Park;
+        let mut maintenance_revision = stage("maintenance-plan-revision", None);
+        maintenance_revision.agent = "pipeline-architect".into();
+        maintenance_revision.concurrency = 2;
+        maintenance_revision.timeout_secs = 7200;
+        maintenance_revision.on_blocked = OnBlocked::Park;
+        let mut maintenance_code = stage("maintenance-code", None);
+        maintenance_code.agent = "pipeline-coder".into();
+        maintenance_code.concurrency = 3;
+        maintenance_code.timeout_secs = 7200;
+        maintenance_code.on_blocked = OnBlocked::Park;
+        let mut maintenance_adversarial = stage("maintenance-adversarial", None);
+        maintenance_adversarial.agent = "pipeline-reviewer".into();
+        maintenance_adversarial.concurrency = 2;
+        maintenance_adversarial.timeout_secs = 7200;
+        maintenance_adversarial.on_blocked = OnBlocked::Park;
+        let maintained_batch_chart = Pipeline {
+            stages: vec![
+                maintenance_investigate,
+                maintenance_revision,
+                maintenance_code,
+                maintenance_adversarial,
+                stage("code", Some("review")),
+                stage("review", None),
+            ],
+            ..Default::default()
+        };
+
+        let mut validation_failed = lane("code");
+        validation_failed.validations = vec![
+            green("clippy", HEAD),
+            ValidationRecord {
+                task: "nextest".into(),
+                class: ValidationClass::TestFailure,
+                commit_sha: HEAD.into(),
+                attempts: 1,
+            },
+        ];
+
+        let mut parked = lane("code");
+        parked.status = AgentDispatchStatus::WaitingHuman;
+
+        let mut code_green = lane("code");
+        code_green.validations = vec![green("clippy", HEAD), green("nextest", HEAD)];
+        code_green.approval = Some(approval(HEAD));
+
+        let mut missing_requirement = lane("code");
+        missing_requirement.validations = vec![green("clippy", HEAD), green("nextest", HEAD)];
+        missing_requirement.artifact_tracked = false;
+
+        let mixed_green = lane("code");
+
+        let maintenance_investigate_lane = lane("maintenance-investigate");
+        let mut maintenance_revision_lane = lane("maintenance-plan-revision");
+        maintenance_revision_lane.approval =
+            Some(approval_for_stage("maintenance-plan-revision", HEAD));
+        let mut maintenance_code_lane = lane("maintenance-code");
+        maintenance_code_lane.approval = Some(approval_for_stage("maintenance-code", HEAD));
+        let mut maintenance_adversarial_lane = lane("maintenance-adversarial");
+        maintenance_adversarial_lane.approval =
+            Some(approval_for_stage("maintenance-adversarial", HEAD));
+        let mut gated_lane = lane("code");
+        gated_lane.approval = Some(approval(HEAD));
+        let mut one_task_green_lane = lane("code");
+        one_task_green_lane.validations = vec![green("nextest", HEAD)];
+        let mut validation_then_ungated_lane = lane("code");
+        validation_then_ungated_lane.validations = vec![green("nextest", HEAD)];
+        let artifact_only_lane = lane("code");
+
+        let mut missing_next_chart = chart();
+        missing_next_chart.stages[0].next = Some("adversarial".into());
+        let mut missing_next_lane = lane("code");
+        missing_next_lane.validations = vec![green("nextest", HEAD)];
+
+        vec![
+            LegacyGolden {
+                name: "config-example-architect-to-code",
+                pipeline: example_chart.clone(),
+                lane: lane("architect"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "code".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "pipeline-skill-architect-to-code",
+                pipeline: pipeline_skill_chart.clone(),
+                lane: lane("architect"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "code".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "pipeline-skill-code-to-review",
+                pipeline: pipeline_skill_chart,
+                lane: lane("code"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "config-example-validation-owed-in-task-order",
+                pipeline: example_chart.clone(),
+                lane: lane("code"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Validate {
+                    row: 677,
+                    tasks: vec!["clippy".into(), "nextest".into()],
+                    commit_sha: HEAD.into(),
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-validation-preserves-declared-task-order",
+                pipeline: {
+                    let mut pipeline = chart();
+                    pipeline.stages[0].validate = vec!["zeta".into(), "alpha".into()];
+                    pipeline
+                },
+                lane: lane("code"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Validate {
+                    row: 677,
+                    tasks: vec!["zeta".into(), "alpha".into()],
+                    commit_sha: HEAD.into(),
+                },
+            },
+            LegacyGolden {
+                name: "config-example-validation-failed",
+                pipeline: example_chart.clone(),
+                lane: validation_failed,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Escalate {
+                    row: 677,
+                    why: EscalationReason::ValidationFailed {
+                        task: "nextest".into(),
+                        class: ValidationClass::TestFailure,
+                    },
+                },
+            },
+            LegacyGolden {
+                name: "config-example-parked-validation",
+                pipeline: example_chart.clone(),
+                lane: parked,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Validate {
+                    row: 677,
+                    tasks: vec!["clippy".into(), "nextest".into()],
+                    commit_sha: HEAD.into(),
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-code-review-missing-parent-artifact",
+                pipeline: chart(),
+                lane: missing_requirement,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Escalate {
+                    row: 677,
+                    why: EscalationReason::HandoffIncomplete {
+                        missing: Requirement::ParentArtifact,
+                    },
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-missing-next-stage",
+                pipeline: missing_next_chart,
+                lane: missing_next_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Escalate {
+                    row: 677,
+                    why: EscalationReason::StageMissing {
+                        name: "adversarial".into(),
+                    },
+                },
+            },
+            LegacyGolden {
+                name: "config-example-validation-green-code-to-review",
+                pipeline: example_chart.clone(),
+                lane: code_green.clone(),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: vec![
+                        Requirement::ParentArtifact,
+                        Requirement::ValidationGreen,
+                        Requirement::Approval,
+                    ]
+                    .into(),
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-gated-code-review-no-validation-tasks",
+                pipeline: gated_no_validation,
+                lane: gated_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by:
+                        vec![Requirement::ParentArtifact, Requirement::Approval].into(),
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-two-task-validation-only-gate-disabled-validation",
+                pipeline: two_task_validation_only,
+                lane: lane("code"),
+                supervisor: Supervisor {
+                    validate_on_exit: false,
+                    ..sup()
+                },
+                now_ms: NOW,
+                expected: SuperviseAction::Escalate {
+                    row: 677,
+                    why: EscalationReason::ValidationNotPermitted { stage: "code".into() },
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-one-task-validation-only-gate-owed",
+                pipeline: one_task_validation_only.clone(),
+                lane: lane("code"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Validate {
+                    row: 677,
+                    tasks: vec!["nextest".into()],
+                    commit_sha: HEAD.into(),
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-one-task-validation-only-gate-green",
+                pipeline: one_task_validation_only.clone(),
+                lane: one_task_green_lane,
+                supervisor: Supervisor {
+                    validate_on_exit: false,
+                    ..sup()
+                },
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: vec![Requirement::ValidationGreen].into(),
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-one-task-validation-only-gate-disabled-validation",
+                pipeline: one_task_validation_only,
+                lane: lane("code"),
+                supervisor: Supervisor {
+                    validate_on_exit: false,
+                    ..sup()
+                },
+                now_ms: NOW,
+                expected: SuperviseAction::Escalate {
+                    row: 677,
+                    why: EscalationReason::ValidationNotPermitted { stage: "code".into() },
+                },
+            },
+            LegacyGolden {
+                name: "supervisor-test-validation-followed-by-ungated-review",
+                pipeline: validation_then_ungated,
+                lane: validation_then_ungated_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "host-supervisor-test-artifact-only-review-gate",
+                pipeline: artifact_only_chart,
+                lane: artifact_only_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: vec![Requirement::ParentArtifact].into(),
+                },
+            },
+            LegacyGolden {
+                name: "maintenance-batch-investigate-to-ordinary-code",
+                pipeline: maintained_batch_chart.clone(),
+                lane: maintenance_investigate_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "code".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "maintenance-batch-explicit-plan-revision-enqueue",
+                pipeline: maintained_batch_chart.clone(),
+                lane: maintenance_revision_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Enqueue {
+                    row: 677,
+                    commit_sha: HEAD.into(),
+                    authorized_by: vec![Requirement::Approval].into(),
+                },
+            },
+            LegacyGolden {
+                name: "maintenance-batch-explicit-code-enqueue",
+                pipeline: maintained_batch_chart.clone(),
+                lane: maintenance_code_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Enqueue {
+                    row: 677,
+                    commit_sha: HEAD.into(),
+                    authorized_by: vec![Requirement::Approval].into(),
+                },
+            },
+            LegacyGolden {
+                name: "maintenance-batch-explicit-adversarial-enqueue",
+                pipeline: maintained_batch_chart,
+                lane: maintenance_adversarial_lane,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Enqueue {
+                    row: 677,
+                    commit_sha: HEAD.into(),
+                    authorized_by: vec![Requirement::Approval].into(),
+                },
+            },
+            LegacyGolden {
+                name: "pipeline-skill-code-only-pi-override",
+                pipeline: pipeline_skill_pi_chart,
+                lane: lane("code"),
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "help-mixed-harness-code-to-review-ungated",
+                pipeline: mixed_harness_chart,
+                lane: mixed_green,
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Advance {
+                    row: 677,
+                    next_stage: "review".into(),
+                    authorized_by: Authorization::default(),
+                },
+            },
+            LegacyGolden {
+                name: "config-example-integration-fixup-terminal-enqueue",
+                pipeline: fixup_chart,
+                lane: {
+                    let mut lane = lane("integration-fixup");
+                    lane.approval = Some(approval_for_stage("integration-fixup", HEAD));
+                    lane
+                },
+                supervisor: sup(),
+                now_ms: NOW,
+                expected: SuperviseAction::Enqueue {
+                    row: 677,
+                    commit_sha: HEAD.into(),
+                    authorized_by: vec![Requirement::Approval].into(),
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn legacy_chart_fixtures_produce_their_full_golden_actions() {
+        for fixture in legacy_goldens() {
+            let actual = plan(
+                std::slice::from_ref(&fixture.lane),
+                &fixture.pipeline,
+                &fixture.supervisor,
+                fixture.now_ms,
+            );
+            assert_eq!(
+                actual,
+                vec![fixture.expected],
+                "legacy chart golden {}",
+                fixture.name
+            );
+        }
     }
 
     // --- the three exclusions a bash prototype learned the hard way ----------
