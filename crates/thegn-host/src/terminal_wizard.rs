@@ -26,7 +26,6 @@
 //! The whole struct is pure over its inputs; rendering + key handling run on the
 //! event loop, so an idle thegn still produces zero events.
 
-use std::fmt::Write as _;
 use termwiz::input::{KeyCode, Modifiers};
 use termwiz::surface::Surface;
 
@@ -121,9 +120,10 @@ fn host_connection(name: &str, hc: &HostConfig) -> Option<String> {
         HostReach::Ssh => {
             let target = hc.ssh.host.trim();
             let target = if target.is_empty() { name } else { target };
-            let mut conn = String::from("ssh ");
+            let mut argv = vec!["ssh".to_string()];
             if hc.ssh.port != 0 && hc.ssh.port != 22 {
-                write!(conn, "-p {} ", hc.ssh.port).expect("writing to String cannot fail");
+                argv.push("-p".into());
+                argv.push(hc.ssh.port.to_string());
             }
             for (flag, value) in [
                 ("-J", hc.ssh.jump_host.trim()),
@@ -131,19 +131,20 @@ fn host_connection(name: &str, hc: &HostConfig) -> Option<String> {
                 ("-F", hc.ssh.ssh_config.trim()),
             ] {
                 if !value.is_empty() {
-                    write!(conn, "{flag} {value} ").expect("writing to String cannot fail");
+                    argv.push(flag.into());
+                    argv.push(value.into());
                 }
             }
             if hc.ssh.forward_agent {
-                conn.push_str("-A ");
+                argv.push("-A".into());
             }
             for arg in &hc.ssh.extra_args {
                 if !arg.is_empty() {
-                    write!(conn, "{arg} ").expect("writing to String cannot fail");
+                    argv.push(arg.clone());
                 }
             }
-            conn.push_str(target);
-            Some(conn)
+            argv.push(target.into());
+            Some(crate::panes::terminal_connection_string(&argv))
         }
         HostReach::Iroh | HostReach::Cloud => None,
     }
@@ -248,7 +249,7 @@ impl TerminalWizard {
             if conn.is_empty() {
                 return None; // manual local shell
             }
-            let target = connection_target(conn).unwrap_or("");
+            let target = connection_target(conn).unwrap_or_default();
             if target.is_empty() {
                 return None;
             }
@@ -625,29 +626,74 @@ impl TerminalWizard {
 
 /// Find the first target in a manually entered ssh/mosh command. Values for
 /// options that take arguments are skipped, while `--` ends option parsing.
-fn connection_target(connection: &str) -> Option<&str> {
-    let mut words = connection.split_whitespace();
-    let command = words.next()?;
-    let mut words = match command {
-        "ssh" | "mosh" => words,
-        _ => connection.split_whitespace(),
-    };
-    while let Some(word) = words.next() {
+pub(crate) fn connection_target(connection: &str) -> Option<String> {
+    let words = crate::panes::terminal_connection_words(connection);
+    let command = words.first()?;
+    if command != "ssh" && command != "mosh" {
+        return words.first().cloned();
+    }
+    let transport = command.as_str();
+    let mut index = 1;
+    while index < words.len() {
+        let word = &words[index];
         if word == "--" {
-            return words.next();
+            return words.get(index + 1).cloned();
         }
         if !word.starts_with('-') || word == "-" {
-            return Some(word);
+            return Some(word.clone());
         }
-        if matches!(
-            word,
-            "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L"
-                | "-l" | "-m" | "-O" | "-o" | "-p" | "-Q" | "-R" | "-S" | "-W"
-                | "-w" | "--ssh" | "--port"
-        ) {
-            // A missing value means there is no target to use as name context.
-            words.next()?;
+        if word.starts_with("--") {
+            let option = word.split('=').next().unwrap_or(word);
+            let takes_value = match transport {
+                "ssh" => matches!(option, "--ssh" | "--port"),
+                "mosh" => matches!(option, "--ssh" | "--port"),
+                _ => false,
+            };
+            if takes_value && !word.contains('=') {
+                index += 1;
+            }
+        } else {
+            let mut chars = word[1..].char_indices();
+            while let Some((offset, option)) = chars.next() {
+                let takes_value = match transport {
+                    "ssh" => matches!(
+                        option,
+                        'B' | 'b'
+                            | 'c'
+                            | 'D'
+                            | 'E'
+                            | 'e'
+                            | 'F'
+                            | 'I'
+                            | 'i'
+                            | 'J'
+                            | 'L'
+                            | 'l'
+                            | 'm'
+                            | 'O'
+                            | 'o'
+                            | 'p'
+                            | 'Q'
+                            | 'R'
+                            | 'S'
+                            | 'W'
+                            | 'w'
+                    ),
+                    "mosh" => matches!(option, 'c' | 'p' | 's'),
+                    _ => false,
+                };
+                if takes_value {
+                    // An attached suffix is the option value; otherwise the
+                    // next argv word supplies it. In either case, this token
+                    // cannot be the destination.
+                    if offset + option.len_utf8() + 1 == word.len() {
+                        index += 1;
+                    }
+                    break;
+                }
+            }
         }
+        index += 1;
     }
     None
 }
@@ -848,6 +894,25 @@ mod tests {
     }
 
     #[test]
+    fn manual_connection_name_skips_transport_specific_option_values() {
+        let mut w = wiz();
+        w.host_sel = w.host_rows.len() - 1;
+        for connection in [
+            "ssh -B eth0 user@box",
+            "ssh -vp 2222 user@box",
+            "mosh -o user@box tmux attach",
+        ] {
+            w.connection = connection.into();
+            assert_eq!(w.host_token().as_deref(), Some("user-box"), "{connection}");
+            assert_eq!(
+                w.resolved_name(),
+                format!("user-box/{}", w.generated_slug),
+                "{connection}"
+            );
+        }
+    }
+
+    #[test]
     fn registered_ssh_host_resolves_connection_and_port() {
         let mut w = TerminalWizard::new(&cfg_with_hosts(), &[]);
         // Cycle: [local, build-box, ported, manual…] — iroh `pi` excluded.
@@ -888,10 +953,10 @@ mod tests {
                     host: "dev@builder".into(),
                     port: 2222,
                     jump_host: "bastion".into(),
-                    identity: "/keys/build".into(),
-                    ssh_config: "/configs/build".into(),
+                    identity: "/keys/build key".into(),
+                    ssh_config: "/configs/build config".into(),
                     forward_agent: true,
-                    extra_args: vec!["-o".into(), "IdentitiesOnly=yes".into()],
+                    extra_args: vec!["-o".into(), "IdentityFile=/keys/extra key".into()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -900,7 +965,7 @@ mod tests {
         let mut w = TerminalWizard::new(&cfg, &[]);
         w.host_sel = 1;
 
-        let expected = "ssh -p 2222 -J bastion -i /keys/build -F /configs/build -A -o IdentitiesOnly=yes dev@builder";
+        let expected = "ssh -p 2222 -J bastion -i '/keys/build key' -F '/configs/build config' -A -o 'IdentityFile=/keys/extra key' dev@builder";
         match w.submit() {
             Outcome::Submit(choice) => assert_eq!(choice.connection, expected),
             other => panic!("expected submit, got {other:?}"),
@@ -915,12 +980,12 @@ mod tests {
                     "-J".into(),
                     "bastion".into(),
                     "-i".into(),
-                    "/keys/build".into(),
+                    "/keys/build key".into(),
                     "-F".into(),
-                    "/configs/build".into(),
+                    "/configs/build config".into(),
                     "-A".into(),
                     "-o".into(),
-                    "IdentitiesOnly=yes".into(),
+                    "IdentityFile=/keys/extra key".into(),
                     "dev@builder".into(),
                 ]
             )
