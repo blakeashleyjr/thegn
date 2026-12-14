@@ -33,18 +33,6 @@ pub(crate) struct RejectedRequest {
     pub id: u64,
 }
 
-/// Consecutive request ids from one plugin session that still owe a
-/// `rate_limited` reply. Plugins number requests sequentially, so a flood of
-/// rejected requests collapses into one run instead of one entry per id.
-#[derive(Debug)]
-struct RejectedRun {
-    plugin: String,
-    session: SessionGen,
-    first: u64,
-    last: u64,
-    sequence: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CoalesceKey {
     plugin: String,
@@ -70,10 +58,8 @@ struct InboxState {
     plugin_bytes: HashMap<String, usize>,
     total_bytes: usize,
     coalesced: HashMap<CoalesceKey, u64>,
-    rejected: VecDeque<RejectedRun>,
+    rejected: VecDeque<RejectedRequest>,
     rejected_plugin_counts: HashMap<String, usize>,
-    rejected_latest: HashMap<String, u64>,
-    next_rejected_sequence: u64,
     diagnostics: BTreeMap<String, PluginInboxCounts>,
     next_sequence: u64,
     active_app: String,
@@ -145,16 +131,6 @@ impl PluginInbox {
                 SessionEvent::Message(RpcMessage { id: Some(id), .. }) => Some(*id),
                 _ => None,
             } {
-                if let Some(run) = latest_rejected_run(&mut state, &plugin)
-                    && run.session == session
-                    && run.last.checked_add(1) == Some(id)
-                {
-                    run.last = id;
-                    bump(&mut state.diagnostics, &plugin, |counts| {
-                        counts.rejected += 1
-                    });
-                    return (PushOutcome::Rejected, false);
-                }
                 let rejected_for_plugin = state
                     .rejected_plugin_counts
                     .get(&plugin)
@@ -163,16 +139,11 @@ impl PluginInbox {
                 if rejected_for_plugin < MAX_QUEUED_EVENTS_PER_PLUGIN
                     && state.rejected.len() < MAX_QUEUED_EVENTS_TOTAL
                 {
-                    let sequence = state.next_rejected_sequence;
-                    state.next_rejected_sequence = sequence.wrapping_add(1);
-                    state.rejected.push_back(RejectedRun {
+                    state.rejected.push_back(RejectedRequest {
                         plugin: plugin.clone(),
                         session,
-                        first: id,
-                        last: id,
-                        sequence,
+                        id,
                     });
-                    state.rejected_latest.insert(plugin.clone(), sequence);
                     *state
                         .rejected_plugin_counts
                         .entry(plugin.clone())
@@ -251,22 +222,9 @@ impl PluginInbox {
 
     pub(crate) fn pop_rejected(&self) -> Option<RejectedRequest> {
         let mut state = lock(&self.state);
-        let run = state.rejected.front_mut()?;
-        let request = RejectedRequest {
-            plugin: run.plugin.clone(),
-            session: run.session,
-            id: run.first,
-        };
-        if run.first < run.last {
-            run.first += 1;
-            return Some(request);
-        }
-        let run = state.rejected.pop_front()?;
-        decrement(&mut state.rejected_plugin_counts, &run.plugin);
-        if state.rejected_latest.get(&run.plugin) == Some(&run.sequence) {
-            state.rejected_latest.remove(&run.plugin);
-        }
-        Some(request)
+        let rejected = state.rejected.pop_front()?;
+        decrement(&mut state.rejected_plugin_counts, &rejected.plugin);
+        Some(rejected)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -372,17 +330,6 @@ fn remove_accounting(state: &mut InboxState, queued: &QueuedEvent) {
     {
         state.coalesced.remove(key);
     }
-}
-
-/// The most recently admitted rejected run for `plugin`, if still pending.
-fn latest_rejected_run<'a>(state: &'a mut InboxState, plugin: &str) -> Option<&'a mut RejectedRun> {
-    let sequence = *state.rejected_latest.get(plugin)?;
-    let front = state.rejected.front()?.sequence;
-    let index = usize::try_from(sequence.wrapping_sub(front)).ok()?;
-    state
-        .rejected
-        .get_mut(index)
-        .filter(|run| run.sequence == sequence && run.plugin == plugin)
 }
 
 fn decrement(counts: &mut HashMap<String, usize>, plugin: &str) {
@@ -674,80 +621,21 @@ mod tests {
         );
     }
 
-    fn fill_to_event_cap(inbox: &PluginInbox, plugin: &str) {
-        for _ in 0..MAX_QUEUED_EVENTS_PER_PLUGIN {
-            inbox.push(
-                plugin.into(),
-                1,
-                SessionEvent::Message(RpcMessage {
-                    id: None,
-                    method: "emit".into(),
-                    params: json!({}),
-                }),
-            );
-        }
-    }
-
-    fn request(id: u64) -> SessionEvent {
-        SessionEvent::Message(RpcMessage {
-            id: Some(id),
-            method: "io".into(),
-            params: json!({}),
-        })
-    }
-
     #[test]
-    fn request_flood_past_rejection_cap_answers_every_id() {
-        let inbox = PluginInbox::default();
-        fill_to_event_cap(&inbox, "p");
-        let flood = 3 * MAX_QUEUED_EVENTS_PER_PLUGIN as u64;
-        for id in 0..flood {
-            assert_eq!(
-                inbox.push("p".into(), 1, request(id)),
-                PushOutcome::Rejected,
-                "request {id} must be rejected with a reply, not dropped"
-            );
-        }
-        for id in 0..flood {
-            let rejected = inbox.pop_rejected().expect("every request id is answered");
-            assert_eq!(
-                (rejected.plugin.as_str(), rejected.session, rejected.id),
-                ("p", 1, id)
-            );
-        }
-        assert!(inbox.pop_rejected().is_none());
-        assert_eq!(inbox.take_diagnostics()["p"].rejected, flood as usize);
-    }
-
-    #[test]
-    fn rejected_runs_split_on_session_and_gaps_and_stay_bounded() {
-        let inbox = PluginInbox::default();
-        fill_to_event_cap(&inbox, "p");
-        assert_eq!(inbox.push("p".into(), 1, request(5)), PushOutcome::Rejected);
-        assert_eq!(inbox.push("p".into(), 2, request(6)), PushOutcome::Rejected);
-        assert_eq!(inbox.push("p".into(), 2, request(7)), PushOutcome::Rejected);
-        let popped: Vec<_> = std::iter::from_fn(|| inbox.pop_rejected())
-            .map(|rejected| (rejected.session, rejected.id))
-            .collect();
-        assert_eq!(popped, [(1, 5), (2, 6), (2, 7)]);
-
-        // Non-consecutive ids each need their own run; the run count stays capped.
-        let runs = MAX_QUEUED_EVENTS_PER_PLUGIN as u64;
-        for index in 0..runs {
-            assert_eq!(
-                inbox.push("p".into(), 1, request(index * 2)),
-                PushOutcome::Rejected
-            );
-        }
-        assert_eq!(
-            inbox.push("p".into(), 1, request(10_000)),
-            PushOutcome::Dropped
+    fn help_documents_resident_inbox_byte_caps() {
+        const HELP: &str = include_str!("../../../../docs/help/plugins.md");
+        let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mib = 1 << 20;
+        let limits = format!(
+            "{} messages and {} MiB per plugin, and {} messages and {} MiB total.",
+            MAX_QUEUED_EVENTS_PER_PLUGIN,
+            MAX_QUEUED_BYTES_PER_PLUGIN / mib,
+            MAX_QUEUED_EVENTS_TOTAL,
+            MAX_QUEUED_BYTES_TOTAL / mib,
         );
-        assert_eq!(
-            inbox.push("p".into(), 1, request((runs - 1) * 2 + 1)),
-            PushOutcome::Rejected,
-            "a consecutive id still extends the latest run at the cap"
-        );
+
+        assert!(help.contains("Resident plugin messages"));
+        assert!(help.contains(&limits));
     }
 
     #[test]
