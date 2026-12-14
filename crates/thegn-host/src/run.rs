@@ -11361,12 +11361,11 @@ async fn event_loop<T: Terminal>(
             if let Some(rec) = panes.table.get(&pane_id).and_then(|p| p.recording()) {
                 let ov = replay.as_mut().expect("replay pane id came from overlay");
                 // Drained unconditionally: its wake is already spent.
+                let config_changed = ov.invalidate_changed_config(&current_config.replay);
+                let recording_changed = ov.invalidate_changed_recording(rec);
                 let rebuilt = ov.drain_rebuild_result(rec);
-                if rebuilt
-                    || ov.invalidate_changed_config(&current_config.replay)
-                    || ov.invalidate_changed_recording(rec)
-                    || ov.drain_search_result(rec)
-                {
+                let searched = ov.drain_search_result(rec);
+                if config_changed || recording_changed || rebuilt || searched {
                     dirty = true;
                 }
             } else {

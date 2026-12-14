@@ -180,28 +180,28 @@ impl ReplayOverlay {
     fn seek(&mut self, rec: &Recording, to_ms: u64) {
         let mut to_ms = to_ms.clamp(rec.start_ms(), rec.end_ms());
         if self.retained_floor_seq != rec.first_sequence() {
-            // Retention overtook the incremental cursor. Rebase to the retained
-            // front so no evicted state is assumed to still be available. That
-            // re-feeds only the front millisecond, so it stays inline.
+            // The retained front timestamp can itself contain a large batch.
+            // Rebuild it on the worker and preserve the currently shown frame
+            // until the replacement is ready.
             to_ms = rec.start_ms();
-            (self.scratch, self.fed_seq) = rec.reconstruct_with_cursor(to_ms);
-            self.retained_floor_seq = rec.first_sequence();
+            self.request_rebuild(rec, to_ms);
         } else if rec.sequence_through(to_ms) >= self.fed_seq {
             // Forward, or backward within the frame already shown: consume only
             // unseen sequence positions, including any newly appended events in
             // the current millisecond. An unchanged sequence feeds nothing.
-            self.fed_seq = rec.feed_from_sequence(&mut self.scratch, self.fed_seq, to_ms);
-        } else if !self.request_rebuild(rec, to_ms) {
-            // Backward across an event with no worker: a clean inline rebuild
-            // from the retained front.
-            (self.scratch, self.fed_seq) = rec.reconstruct_with_cursor(to_ms);
+            if rec.sequence_through(to_ms) > self.fed_seq {
+                self.fed_seq = rec.feed_from_sequence(&mut self.scratch, self.fed_seq, to_ms);
+            }
+        } else {
+            // If worker startup failed, keep the old frame rather than replaying
+            // a potentially full ring on the event loop.
+            self.request_rebuild(rec, to_ms);
         }
         self.cursor_ms = to_ms;
     }
 
-    /// Hand a backward rebuild to the worker. Returns `false` when there is no
-    /// worker, so the caller rebuilds inline. While a rebuild is already in
-    /// flight nothing is queued: its result is reconciled with the cursor.
+    /// Hand a rebuild to the worker. While one is in flight, its result is
+    /// reconciled with the latest cursor.
     fn request_rebuild(&mut self, rec: &Recording, to_ms: u64) -> bool {
         let Some(worker) = self.rebuild_worker.as_ref() else {
             return false;
@@ -229,19 +229,18 @@ impl ReplayOverlay {
         };
         self.rebuild_in_flight = false;
         let usable = done.identity == rec.version().0
-            && done.floor_seq == rec.first_sequence()
-            && done.floor_seq == self.retained_floor_seq;
-        // Install only when the shown frame is ahead of the cursor and the result
-        // is closer to it; a frame still ahead of the cursor is the best
-        // available while reverse playback outruns the rebuilds.
-        if usable
-            && rec.sequence_through(self.cursor_ms) < self.fed_seq
-            && done.fed_seq < self.fed_seq
-        {
-            self.scratch = done.scratch;
-            self.fed_seq = done.fed_seq;
+            && done.floor_seq == rec.first_sequence();
+        let target_seq = rec.sequence_through(self.cursor_ms);
+        // Reconciliation can require replaying almost the whole retained ring.
+        // Resubmit at the latest target and leave the displayed frame intact.
+        if !usable || done.fed_seq != target_seq {
+            if self.request_rebuild(rec, self.cursor_ms) {
+                return true;
+            }
         }
-        self.seek(rec, self.cursor_ms);
+        self.scratch = done.scratch;
+        self.fed_seq = done.fed_seq;
+        self.retained_floor_seq = done.floor_seq;
         true
     }
 
@@ -1173,6 +1172,65 @@ mod tests {
         assert!(!shown.contains("gamma"));
     }
 
+    #[test]
+    fn same_timestamp_eviction_rebases_on_worker() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let cfg = ReplayConfig {
+            max_bytes_per_pane: 160,
+            ..ReplayConfig::default()
+        };
+        let base = Instant::now() + Duration::from_secs(1);
+        let mut rec = Recording::from_config(&cfg, 24, 80);
+        for _ in 0..32 {
+            rec.push_bytes(b"old-row\r\n", base);
+        }
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        let old_frame = grid_text(&ov.scratch);
+        let old_floor = ov.retained_floor_seq;
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        ov.set_search_waker(waker);
+
+        for _ in 0..32 {
+            rec.push_bytes(b"new-row\r\n", base);
+        }
+        assert_eq!(
+            rec.start_ms(),
+            rec.end_ms(),
+            "all events share one timestamp"
+        );
+        assert!(rec.first_sequence() > old_floor, "retention advanced");
+        ov.seek(&rec, rec.start_ms());
+        assert!(
+            ov.rebuild_in_flight,
+            "the retained front is rebuilt off-loop"
+        );
+        assert_eq!(
+            grid_text(&ov.scratch),
+            old_frame,
+            "keep the current frame pending"
+        );
+
+        settle_rebuild(&mut ov, &rec);
+        assert_eq!(
+            grid_text(&ov.scratch),
+            grid_text(&rec.reconstruct(rec.start_ms()))
+        );
+    }
+
+    #[test]
+    fn backward_seek_without_worker_keeps_the_shown_frame() {
+        let rec = recording_with(&[(b"first\r\n", 10), (b"second\r\n", 20)]);
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        let shown = grid_text(&ov.scratch);
+        let old_cursor = ov.cursor_ms;
+        ov.seek(&rec, rec.start_ms());
+        assert_eq!(ov.cursor_ms, rec.start_ms());
+        assert_eq!(ov.cursor_ms, old_cursor.min(rec.start_ms()));
+        assert_eq!(grid_text(&ov.scratch), shown);
+    }
+
     /// THE-3520: reverse playback keeps one rebuild in flight however many
     /// ticks land meanwhile, skips ticks that stay inside the shown frame, and
     /// converges on the latest cursor.
@@ -1192,9 +1250,12 @@ mod tests {
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         ov.set_search_waker(waker);
 
-        // Backward inside the shown frame (no event crossed) feeds nothing.
-        ov.seek(&rec, rec.end_ms() + 5);
-        ov.seek(&rec, rec.end_ms());
+        // Move to the gap between the final two events, then seek backward
+        // within that gap using distinct, in-range timestamps.
+        ov.seek(&rec, rec.end_ms() - 5);
+        settle_rebuild(&mut ov, &rec);
+        ov.seek(&rec, rec.end_ms() - 2);
+        ov.seek(&rec, rec.end_ms() - 5);
         assert!(!ov.rebuild_in_flight);
 
         for back in [5, 15, 25] {

@@ -219,8 +219,9 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
 #### Scenario: Non-UTF-8 tracked paths are indexed
 
 - **WHEN** the git listing contains a tracked path that is not valid UTF-8
-- **THEN** the crawl reads the file through its raw path bytes and indexes
-  it, using a lossy spelling only for display and index keys
+- **THEN** the crawl reads the file through its raw path bytes and stores a
+  reversible escaped path key so filesystem sweeps and distinct native paths
+  retain their identity; renderers may use a lossy spelling for display
 
 #### Scenario: One crawl per root at a time
 
