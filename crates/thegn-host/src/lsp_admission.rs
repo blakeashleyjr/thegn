@@ -340,6 +340,48 @@ mod tests {
     }
 
     #[test]
+    fn queued_admission_unregisters_cancel_callback_on_admit_and_timeout() {
+        let root = PathBuf::from("/root");
+        let admission = Arc::new(RootAdmission::new());
+        let permits = fill(&admission, &root);
+        let token = CancelToken::new();
+        let thread_admission = admission.clone();
+        let thread_root = root.clone();
+        let thread_token = token.clone();
+        let waiter = thread::spawn(move || {
+            thread_admission.admit(&thread_root, Some(&thread_token))
+        });
+        while admission.state.lock().unwrap().roots[&root]
+            .queue
+            .is_empty()
+        {
+            thread::yield_now();
+        }
+        let registration_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while token.registered_callback_count() == 0
+            && std::time::Instant::now() < registration_deadline
+        {
+            thread::yield_now();
+        }
+        assert_eq!(token.registered_callback_count(), 1);
+        let mut permits = permits;
+        drop(permits.pop());
+        drop(waiter.join().unwrap().unwrap());
+        assert_eq!(token.registered_callback_count(), 0);
+        drop(permits);
+
+        let timeout_admission = RootAdmission::with_wait(Duration::from_millis(5));
+        let permits = fill(&timeout_admission, &root);
+        let timeout_token = CancelToken::new();
+        assert!(matches!(
+            timeout_admission.admit(&root, Some(&timeout_token)),
+            Err(LspError::Overloaded)
+        ));
+        assert_eq!(timeout_token.registered_callback_count(), 0);
+        drop(permits);
+    }
+
+    #[test]
     fn cancelled_waiter_leaves_the_queue_and_the_slot_goes_to_the_next() {
         let admission = Arc::new(RootAdmission::new());
         let root = PathBuf::from("/root");

@@ -430,6 +430,7 @@ struct CancelState {
 pub struct CancelToken(Arc<Mutex<CancelState>>);
 
 /// A cancellation callback registration, removed from its token on drop.
+#[must_use = "dropping the registration unregisters its cancellation callback"]
 pub struct CancelRegistration {
     state: Weak<Mutex<CancelState>>,
     id: u64,
@@ -475,6 +476,16 @@ impl CancelToken {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancelled
+    }
+
+    /// Number of callbacks still registered on this token.
+    #[doc(hidden)]
+    pub fn registered_callback_count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiters
+            .len()
     }
 
     /// Register a callback that runs once on cancellation, unless its handle is dropped first.

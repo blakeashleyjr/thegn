@@ -13,7 +13,7 @@
 //!
 //! A small on-disk `(ip,user)` cache keeps control reads off the MCP hot path.
 
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
@@ -105,17 +105,6 @@ fn nomosh_path(name: &str) -> PathBuf {
 /// stays unit-testable without execing.
 fn should_skip_mosh(marker_present: bool) -> bool {
     marker_present
-}
-
-fn mosh_reports_setup_failure(line: &str) -> bool {
-    let line = line.to_ascii_lowercase();
-    line.contains("did not find mosh server startup message")
-        || line.contains("nothing received from server on udp port")
-        || line.contains("did not make a successful connection")
-}
-
-fn should_fallback_mosh(status_success: bool, setup_failure_reported: bool) -> bool {
-    !status_success && setup_failure_reported
 }
 
 fn nomosh_present(name: &str) -> bool {
@@ -329,72 +318,20 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
 
     if try_mosh {
         let margv = mosh_argv(&shim, cmd)?;
-        // SPAWN (not exec) so a mosh bootstrap failure can fall back to ssh in
-        // this same live pane. The mosh wrapper consumes its MOSH CONNECT
-        // handshake internally, so only its explicit pre-session startup/UDP
-        // failure diagnostics authorize a retry over ssh.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "off-loop CLI bridge: wait for mosh bootstrap/session completion"
-        )]
-        let spawn = std::process::Command::new(&margv[0])
-            .args(&margv[1..])
-            .stderr(Stdio::piped())
-            .spawn();
-        match spawn {
-            Ok(mut child) => {
-                let setup_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let reader_setup_failed = setup_failed.clone();
-                let stderr = child
-                    .stderr
-                    .take()
-                    .ok_or_else(|| anyhow!("machine0-ssh: mosh stderr pipe was not available"))?;
-                let stderr_reader = std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stderr);
-                    let mut line = String::new();
-                    let mut output = std::io::stderr().lock();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if mosh_reports_setup_failure(&line) {
-                                    reader_setup_failed
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                let _ = output.write_all(line.as_bytes());
-                                let _ = output.flush();
-                            }
-                        }
-                    }
-                });
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "off-loop CLI bridge: wait for mosh to finish"
-                )]
-                let status = child.wait().context("machine0-ssh: wait for mosh")?;
-                if let Err(error) = stderr_reader.join() {
-                    tracing::warn!(?error, "machine0-ssh: mosh stderr reader panicked");
-                }
-                if status.success() {
-                    clear_nomosh(name);
-                    return Ok(());
-                }
-                if !should_fallback_mosh(
-                    status.success(),
-                    setup_failed.load(std::sync::atomic::Ordering::SeqCst),
-                ) {
-                    return Err(anyhow!("machine0-ssh: mosh session exited with {status}"));
-                }
+        // A client diagnostic cannot prove the remote command did not start:
+        // UDP loss can hide the server's state after it releases the command.
+        // Only a local spawn failure is unambiguous evidence that mosh never
+        // ran, so only that case may retry the command over ssh.
+        return run_mosh_attempt(
+            &margv,
+            || {
                 note_nomosh(name);
                 reset_terminal();
-            }
-            Err(_) => {
-                // No mosh process/session was started, so retrying over ssh is safe.
-                note_nomosh(name);
-                reset_terminal();
-            }
-        }
+                let argv = ssh_argv(&shim, cmd, true)?;
+                exec_ssh(&argv)
+            },
+            || clear_nomosh(name),
+        );
     }
 
     // Plain ssh: chosen up front (non-mosh transport, mosh-less image, or a
@@ -402,6 +339,32 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
     let argv = ssh_argv(&shim, cmd, interactive)?;
     // CLI bridge process: hand the PTY/stdio to ssh from here.
     exec_ssh(&argv)
+}
+
+fn run_mosh_attempt(
+    margv: &[String],
+    on_spawn_failure: impl FnOnce() -> Result<()>,
+    on_success: impl FnOnce(),
+) -> Result<()> {
+    let mut child = match std::process::Command::new(&margv[0])
+        .args(&margv[1..])
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return on_spawn_failure(),
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "off-loop CLI bridge: wait for mosh to finish"
+    )]
+    let status = child.wait().context("machine0-ssh: wait for mosh")?;
+    if status.success() {
+        on_success();
+        Ok(())
+    } else {
+        Err(anyhow!("machine0-ssh: mosh session exited with {status}"))
+    }
 }
 
 /// Replace this process with ssh (Unix: `exec` — ssh owns the PTY/stdio and we
@@ -447,17 +410,54 @@ mod tests {
     }
 
     #[test]
-    fn mosh_failure_falls_back_only_before_session_establishment() {
-        assert!(mosh_reports_setup_failure(
-            "mosh: Nothing received from server on UDP port 60001."
-        ));
-        assert!(mosh_reports_setup_failure(
-            "mosh: Did not find mosh server startup message."
-        ));
-        assert!(!mosh_reports_setup_failure("remote command exited with status 1"));
-        assert!(should_fallback_mosh(false, true));
-        assert!(!should_fallback_mosh(false, false));
-        assert!(!should_fallback_mosh(true, true));
+    #[cfg(unix)]
+    fn mosh_nonzero_exit_with_ambiguous_diagnostic_does_not_replay_command() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ssh_invocations = AtomicUsize::new(0);
+        let marker_written = AtomicBool::new(false);
+        let margv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf '%s\\n' 'mosh: Did not find mosh server startup message.' >&2; exit 1"
+                .to_string(),
+        ];
+        let result = run_mosh_attempt(
+            &margv,
+            || {
+                marker_written.store(true, Ordering::SeqCst);
+                ssh_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(result.is_err());
+        assert_eq!(ssh_invocations.load(Ordering::SeqCst), 0);
+        assert!(!marker_written.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mosh_spawn_failure_falls_back_to_ssh_and_marks_unavailable() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ssh_invocations = AtomicUsize::new(0);
+        let marker_written = AtomicBool::new(false);
+        let margv = ["/missing/machine0-mosh-client".to_string()];
+        let result = run_mosh_attempt(
+            &margv,
+            || {
+                marker_written.store(true, Ordering::SeqCst);
+                ssh_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(ssh_invocations.load(Ordering::SeqCst), 1);
+        assert!(marker_written.load(Ordering::SeqCst));
     }
 
     #[test]
