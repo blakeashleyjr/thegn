@@ -6,7 +6,7 @@
 //! keyring custody — are here; the pure merge/aggregate/filter they rely on is
 //! in `thegn_core` (unit-tested).
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -648,21 +648,10 @@ fn write_settings_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// `SecretStore` seam (`crate::secret`) plus the MCP names-only index.
 pub fn secret(action: SecretAction) -> Result<()> {
     match action {
-        SecretAction::Set { name, value } => {
-            let value = match value {
-                Some(v) => v,
-                None => {
-                    // Read one line from stdin — keeps the value out of argv /
-                    // shell history.
-                    let mut line = String::new();
-                    std::io::stdin().lock().read_line(&mut line)?;
-                    let v = line.trim_end_matches(['\n', '\r']).to_string();
-                    if v.is_empty() {
-                        bail!("no value provided on stdin");
-                    }
-                    v
-                }
-            };
+        SecretAction::Set { name } => {
+            // Read one line from stdin — keeps the value out of argv / shell
+            // history. Stop before allocating beyond the broker's value cap.
+            let value = read_secret_stdin(std::io::stdin().lock())?;
             crate::secret::mcp_secret_set(&name, &value).map_err(|e| anyhow::anyhow!("{e}"))?;
             outln!("stored keyring:{name} (agents resolve it only at spawn)");
             Ok(())
@@ -684,6 +673,20 @@ pub fn secret(action: SecretAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn read_secret_stdin(input: impl BufRead) -> Result<String> {
+    let mut input = input.take(crate::secret::MAX_SECRET_BYTES + 2);
+    let mut value = String::new();
+    input.read_line(&mut value)?;
+    let value = value.trim_end_matches(['\n', '\r']).to_string();
+    if value.len() as u64 > crate::secret::MAX_SECRET_BYTES {
+        bail!("secret value exceeds the {} byte limit", crate::secret::MAX_SECRET_BYTES);
+    }
+    if value.is_empty() {
+        bail!("no value provided on stdin");
+    }
+    Ok(value)
 }
 
 // ── preset ──────────────────────────────────────────────────────────────────
@@ -934,6 +937,28 @@ mod wire_tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn mcp_secret_stdin_is_bounded_and_does_not_echo_oversized_input() {
+        let sentinel = "SECRET_SENTINEL_MCP_VALUE";
+        let too_large = format!(
+            "{}{}",
+            "x".repeat(crate::secret::MAX_SECRET_BYTES as usize),
+            sentinel
+        );
+        let error = read_secret_stdin(std::io::Cursor::new(too_large)).unwrap_err();
+        assert!(error.to_string().contains("byte limit"));
+        assert!(!error.to_string().contains(sentinel));
+
+        assert_eq!(
+            read_secret_stdin(std::io::Cursor::new(format!("{sentinel}\n"))).unwrap(),
+            sentinel
+        );
+        assert_eq!(
+            read_secret_stdin(std::io::Cursor::new(format!("{sentinel}\nignored"))).unwrap(),
+            sentinel
+        );
     }
 
     #[test]

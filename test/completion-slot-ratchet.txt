@@ -104,7 +104,6 @@ map	file
 mcp preset show	name
 mcp secret rm	name
 mcp secret set	name
-mcp secret set	value
 mcp serve	scopes
 mcp wire	agent
 notify dismiss	id

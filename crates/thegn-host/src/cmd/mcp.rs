@@ -160,13 +160,11 @@ pub enum Action {
 #[derive(clap::Subcommand, Clone)]
 pub enum SecretAction {
     /// Store a secret under a keyring account (a `keyring:<name>` ref resolves
-    /// to it at upstream spawn). Reads the value from stdin if omitted, so it
-    /// never lands in shell history.
+    /// to it at upstream spawn). Reads the value from stdin, so it never lands
+    /// in argv or shell history.
     Set {
         /// The keyring account name (the `<name>` in `keyring:<name>`).
         name: String,
-        /// The secret value (omit to read one line from stdin).
-        value: Option<String>,
     },
     /// Remove a keyring entry.
     Rm {
