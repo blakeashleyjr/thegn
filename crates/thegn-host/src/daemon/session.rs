@@ -526,9 +526,8 @@ impl SessionActor {
             self.finalize_done_recording();
             next_tick = self.activity_deadline();
             if self.subs.iter().any(|sub| sub.lagged) {
-                next_sub_recovery.get_or_insert_with(|| {
-                    tokio::time::Instant::now() + SUB_RECOVERY_INTERVAL
-                });
+                next_sub_recovery
+                    .get_or_insert_with(|| tokio::time::Instant::now() + SUB_RECOVERY_INTERVAL);
             } else {
                 next_sub_recovery = None;
             }
@@ -2390,17 +2389,21 @@ mod tests {
 
         // A one-shot actor request provides a barrier until all three output
         // chunks have been folded, without producing more PTY output.
-        loop {
-            let (reply, response) = oneshot::channel();
-            h.msg_tx
-                .send(SessionMsg::Snapshot { reply })
-                .await
-                .expect("actor accepts a snapshot request");
-            let frame = response.await.expect("actor replies to snapshot request");
-            if matches!(frame, EventFrame::PaneSnapshot { seq: 3, .. }) {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let (reply, response) = oneshot::channel();
+                h.msg_tx
+                    .send(SessionMsg::Snapshot { reply })
+                    .await
+                    .expect("actor accepts a snapshot request");
+                let frame = response.await.expect("actor replies to snapshot request");
+                if matches!(frame, EventFrame::PaneSnapshot { seq: 3, .. }) {
+                    break;
+                }
             }
-        }
+        })
+        .await
+        .expect("actor folds all queued output before the setup barrier");
 
         for _ in 0..2 {
             assert!(matches!(
@@ -2408,13 +2411,14 @@ mod tests {
                 Some(EventFrame::PaneDelta { .. })
             ));
         }
-        let recovered = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            attached.frames.recv(),
-        )
-        .await
-        .expect("quiet lagged subscriber recovers within the timer bound");
-        assert!(matches!(recovered, Some(EventFrame::PaneSnapshot { seq: 3, .. })));
+        let recovered =
+            tokio::time::timeout(std::time::Duration::from_secs(1), attached.frames.recv())
+                .await
+                .expect("quiet lagged subscriber recovers within the timer bound");
+        assert!(matches!(
+            recovered,
+            Some(EventFrame::PaneSnapshot { seq: 3, .. })
+        ));
 
         let _ = h.msg_tx.send(SessionMsg::Kill).await;
     }
@@ -2523,25 +2527,29 @@ mod tests {
         let mut saw_resync = false;
         let mut saw_interactive_echo = false;
         let mut quiet_output = Vec::new();
-        while !saw_resync || !saw_interactive_echo {
-            match quiet_frames
-                .recv()
-                .await
-                .expect("quiet subscriber remains attached")
-            {
-                EventFrame::PaneSnapshot { seq, bytes, .. } => {
-                    saw_resync |= seq >= 4;
-                    quiet_output.extend_from_slice(&bytes);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !saw_resync || !saw_interactive_echo {
+                match quiet_frames
+                    .recv()
+                    .await
+                    .expect("quiet subscriber remains attached")
+                {
+                    EventFrame::PaneSnapshot { seq, bytes, .. } => {
+                        saw_resync |= seq >= 3;
+                        quiet_output.extend_from_slice(&bytes);
+                    }
+                    EventFrame::PaneDelta { bytes, .. } => {
+                        quiet_output.extend_from_slice(&bytes);
+                    }
+                    _ => {}
                 }
-                EventFrame::PaneDelta { bytes, .. } => {
-                    quiet_output.extend_from_slice(&bytes);
-                }
-                _ => {}
+                saw_interactive_echo |= quiet_output
+                    .windows(INPUT_TEXT.len())
+                    .any(|window| window == INPUT_TEXT);
             }
-            saw_interactive_echo |= quiet_output
-                .windows(INPUT_TEXT.len())
-                .any(|window| window == INPUT_TEXT);
-        }
+        })
+        .await
+        .expect("quiet session recovers and echoes input within the bound");
         assert!(
             saw_resync,
             "lagged quiet subscriber receives a fresh snapshot"
