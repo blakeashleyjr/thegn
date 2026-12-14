@@ -63,8 +63,8 @@ when multiple headings on the page have the same text.
 - **THEN** the header field accepts a query, displays matching pages, and Enter
   opens the selected match in the docked Help panel
 
-#### Scenario: Search result under a repeated heading
+#### Scenario: F1 overlay search result under a repeated heading
 
 - **WHEN** a body result is under the second of two headings with identical
-  text
-- **THEN** opening the result scrolls to the second heading
+  text and the user opens it from the F1 overlay
+- **THEN** the overlay scrolls to the second heading
