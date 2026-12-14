@@ -1438,7 +1438,11 @@ impl SidebarState {
         }
         let cur = self
             .width
-            .unwrap_or_else(crate::layout::sidebar_default_cols) as i32;
+            .unwrap_or_else(crate::layout::sidebar_default_cols)
+            .clamp(
+                crate::layout::SIDEBAR_MIN_WIDTH,
+                crate::layout::sidebar_max_width(),
+            ) as i32;
         let next = (cur + delta).clamp(
             crate::layout::SIDEBAR_MIN_WIDTH as i32,
             crate::layout::sidebar_max_width() as i32,

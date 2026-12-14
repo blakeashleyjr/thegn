@@ -95,7 +95,7 @@ fn plan_with_facts(
     JumpPlan::Create
 }
 
-fn plan_for_jump<F>(
+fn decision_for_jump<F>(
     cfg: &thegn_core::config::Config,
     session: &crate::session::Session,
     db_terminals: &[TerminalRow],
@@ -104,37 +104,36 @@ fn plan_for_jump<F>(
 where
     F: FnOnce() -> super::setup::Facts,
 {
+    if !super::enabled(cfg) {
+        return JumpPlan::Disabled;
+    }
     let facts = facts();
     plan_with_facts(cfg, session, db_terminals, &facts)
 }
 
-/// The run.rs arm's one-liner. Returns a target for the caller to activate
-/// through its normal row door, or `None` when it handled the jump itself
-/// (disabled/unready: the caller opens the setup; created: group pushed and registry row queued, the
-/// caller still refreshes/persists its layout via `created`).
-pub(crate) fn jump(
+/// Decide a Lead jump from one injected host-facts snapshot, then activate a
+/// target through the caller's normal row door or run the supplied creation
+/// effect. The caller opens setup for a disabled or unready Lead and refreshes
+/// layout after a newly created group.
+pub(crate) fn jump<F, C>(
     cfg: &thegn_core::config::Config,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     db_terminals: &[TerminalRow],
-    tx: &tokio::sync::mpsc::UnboundedSender<crate::run::run_pending_db::PendingDbResult>,
-    waker: &termwiz::terminal::TerminalWaker,
-) -> JumpOutcome {
-    if !super::enabled(cfg) {
-        return JumpOutcome::Setup;
-    }
+    facts: F,
+    create: C,
+) -> JumpOutcome
+where
+    F: FnOnce() -> super::setup::Facts,
+    C: FnOnce(&mut crate::session::Session, &mut crate::panes::Panes),
+{
     // Readiness applies to resident and registered groups too. Capture the
     // blocking host facts once, then use that same snapshot for the decision.
-    let host = super::setup::RealHost { cfg };
-    match plan_for_jump(cfg, session, db_terminals, || {
-        super::setup::Host::facts(&host)
-    }) {
+    match decision_for_jump(cfg, session, db_terminals, facts) {
         JumpPlan::Disabled => JumpOutcome::Setup,
         JumpPlan::Activate(t) => JumpOutcome::Activate(t),
         JumpPlan::Create => {
-            let choice = lead_choice();
-            crate::handlers::terminal::persist(&choice, tx, waker);
-            crate::handlers::terminal::push_terminal_group(session, panes, &choice);
+            create(session, panes);
             JumpOutcome::Created
         }
     }
@@ -214,25 +213,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jump_plan_reads_one_facts_snapshot() {
+    fn ready_registered_lead_jump_reads_one_facts_snapshot() {
         let cfg = thegn_core::config::Config {
             lead: Some(thegn_core::config_lead::LeadConfig::default()),
             ..Default::default()
         };
-        let session = crate::session::Session {
+        let mut session = crate::session::Session {
             id: "s".into(),
             worktrees: vec![],
             active: 0,
         };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
         let calls = std::cell::Cell::new(0);
+        let registered = [row(LEAD_GROUP_NAME, LEAD_TERMINAL_KIND)];
 
-        let plan = plan_for_jump(&cfg, &session, &[], || {
-            calls.set(calls.get() + 1);
-            ready_facts()
-        });
+        let outcome = jump(
+            &cfg,
+            &mut session,
+            &mut panes,
+            &registered,
+            || {
+                calls.set(calls.get() + 1);
+                ready_facts()
+            },
+            |_, _| panic!("registered Lead must not create a terminal"),
+        );
 
         assert_eq!(calls.get(), 1);
-        assert_eq!(plan, JumpPlan::Create);
+        assert_eq!(
+            match outcome {
+                JumpOutcome::Activate(target) => target,
+                JumpOutcome::Setup => panic!("ready Lead should activate"),
+                JumpOutcome::Created => panic!("registered Lead should not be created"),
+            },
+            RowTarget::Workspace {
+                repo_path: "terminal".into(),
+                group: Some(LEAD_GROUP_NAME.into()),
+            },
+        );
     }
 
     fn ready_facts() -> super::super::setup::Facts {

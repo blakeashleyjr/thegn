@@ -556,7 +556,10 @@ Four ways to set it, all persisted, all writing the same width:
 
 Resting and nudged widths have a floor of 12 columns and a ceiling of ~half
 the window. `e` uses the separate `sidebar_wide_ratio` setting for its
-expanded width. The status line reports the width you land on, so a nudge
+expanded width, with the configured `sidebar_width` as a floor. For example,
+`sidebar_width = 150` with the default ratio on a 160-column window requests
+150 columns in Wide mode before the layout fits the other panes. The status
+line reports the width you land on, so a nudge
 that hits the clamp says so rather than reading as a dead key.
 
 Setting a width while in wide mode drops you out of it, so the width you

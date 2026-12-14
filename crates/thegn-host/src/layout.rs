@@ -746,6 +746,9 @@ mod tests {
 
     #[test]
     fn sidebar_max_width_tracks_the_window_and_falls_back() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _g = SidebarCfgGuard::take();
         // Before the loop publishes a width, the fixed cap stands.
         set_window_cols(0);
@@ -764,6 +767,9 @@ mod tests {
 
     #[test]
     fn sidebar_width_cfg_clamps_and_defaults() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _g = SidebarCfgGuard::take();
         // Unset restores the built-ins.
         set_sidebar_width_cfg(None, None);
@@ -784,6 +790,9 @@ mod tests {
 
     #[test]
     fn configured_sidebar_width_reaches_the_layout() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _g = SidebarCfgGuard::take();
         set_sidebar_width_cfg(Some(40), None);
         // `compute_with_width` takes the resolved width, so feed it what the

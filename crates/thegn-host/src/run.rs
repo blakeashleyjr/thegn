@@ -9266,8 +9266,17 @@ async fn event_loop<T: Terminal>(
                     &mut session,
                     &mut panes,
                     &model.sidebar_db_terminals,
-                    &pending_db_tx,
-                    &waker,
+                    || {
+                        let host = crate::lead::setup::RealHost {
+                            cfg: keymap.config(),
+                        };
+                        crate::lead::setup::Host::facts(&host)
+                    },
+                    |session, panes| {
+                        let choice = crate::lead::group::lead_choice();
+                        crate::handlers::terminal::persist(&choice, &pending_db_tx, &waker);
+                        crate::handlers::terminal::push_terminal_group(session, panes, &choice);
+                    },
                 )
             };
             match outcome {

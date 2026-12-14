@@ -235,7 +235,10 @@ from any zone, and dragging the sidebar's separator with the mouse.
 and `[ui] sidebar_wide_ratio` the fraction of the window the wide expand
 (`e`) claims; a stored runtime width MUST take precedence over the config
 key. A resting or stored runtime width MUST clamp to a floor of 12 columns
-and a ceiling of ~half the window. The wide expand uses its configured ratio.
+and a ceiling of ~half the window. The wide expand uses its configured ratio,
+with the configured resting width as a floor. For example,
+`sidebar_width = 150` and the default ratio on a 160-column window requests
+150 columns in Wide mode before the layout fits the other panes.
 Every width adjustment route MUST report the width it settled on so a nudge
 that reaches the clamp is distinguishable from a dead key.
 
