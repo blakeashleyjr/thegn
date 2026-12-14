@@ -104,6 +104,9 @@ pub(crate) const SHUTDOWN_TOTAL_DEADLINE: std::time::Duration = std::time::Durat
 /// One live session in the daemon's table.
 pub(crate) struct SessionEntry {
     pub msg_tx: mpsc::Sender<SessionMsg>,
+    /// The actor's terminal code, retained by waiters independently of the
+    /// bounded tombstone graveyard while they hold this live entry's slot.
+    pub exit_result: Arc<std::sync::Mutex<Option<Option<i32>>>>,
     pub meta: SessionMeta,
     pub live: Arc<Mutex<LiveMeta>>,
     /// The resolved source recipe used to create this live session. It is
@@ -138,6 +141,11 @@ pub(crate) enum Lookup {
     Dead(Box<Tombstone>),
     /// Never existed, or long gone.
     Unknown,
+}
+
+enum WaitTarget {
+    Live(mpsc::Sender<SessionMsg>),
+    Exited(WaitOutcome),
 }
 
 /// Shared handle to the daemon's SQLite connection (the proxy's `SharedDb`
@@ -987,7 +995,7 @@ fn satisfied(p: &ProbeReply, want: PaneAgentState) -> bool {
     }
 }
 
-/// [`satisfied`] against a state word off the event feed. A *transition* into
+/// `satisfied` against a state word off the event feed. A *transition* into
 /// `done`/`idle` can only be reached from `active`, so the "has been busy"
 /// requirement is already implied here.
 fn event_satisfies(observed: &str, want: PaneAgentState) -> bool {
@@ -1011,6 +1019,7 @@ async fn await_state(
     session: &str,
     want: PaneAgentState,
     label: &'static str,
+    exit_result: Option<Arc<std::sync::Mutex<Option<Option<i32>>>>>,
 ) -> WaitOutcome {
     let exited = |code: Option<i32>| WaitOutcome {
         matched: true,
@@ -1044,6 +1053,9 @@ async fn await_state(
             // further frame, so re-run the level checks now rather than wait
             // for one (THE-3646).
             Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let Some(out) = exit_result.as_deref().and_then(DaemonService::retained_exit) {
+                    return out;
+                }
                 if let Some(out) = svc.exit_level_check(session).await {
                     return out;
                 }
@@ -1529,6 +1541,23 @@ impl DaemonService {
         }
     }
 
+    /// Resolve the second lookup used after a wait's initial level check.
+    /// Teardown between those checks is a completed wait, not a conflict.
+    async fn wait_target(
+        &self,
+        session: &str,
+        exit_result: Option<&std::sync::Mutex<Option<Option<i32>>>>,
+    ) -> ControlResult<WaitTarget> {
+        match self.lookup(session).await {
+            Lookup::Live(tx) => Ok(WaitTarget::Live(tx)),
+            Lookup::Dead(t) => Ok(WaitTarget::Exited(Self::exited_outcome(&t))),
+            Lookup::Unknown => match exit_result.and_then(Self::retained_exit) {
+                Some(out) => Ok(WaitTarget::Exited(out)),
+                None => Err(Self::not_found(session)),
+            },
+        }
+    }
+
     /// Level check for "has `session` exited?", for a waiter whose event feed
     /// lagged and may have dropped the `SessionExit` edge (THE-3646).
     ///
@@ -1553,6 +1582,34 @@ impl DaemonService {
                 condition: "exited".into(),
                 exit_code: None,
             }),
+        }
+    }
+
+    /// Retain the live entry's terminal result across feed lag and table
+    /// removal. The actor fills this slot before publishing its exit frame.
+    async fn exit_result_slot(
+        &self,
+        session: &str,
+    ) -> Option<Arc<std::sync::Mutex<Option<Option<i32>>>>> {
+        self.sessions
+            .lock()
+            .await
+            .get(session)
+            .map(|entry| Arc::clone(&entry.exit_result))
+    }
+
+    fn retained_exit(slot: &std::sync::Mutex<Option<Option<i32>>>) -> Option<WaitOutcome> {
+        let code = *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code.map(Self::exited_outcome_from_code)
+    }
+
+    fn exited_outcome_from_code(code: Option<i32>) -> WaitOutcome {
+        WaitOutcome {
+            matched: true,
+            condition: "exited".into(),
+            exit_code: code,
         }
     }
 
@@ -3461,6 +3518,7 @@ impl ControlApi for DaemonService {
             // afterwards, so a transition that lands during the check is still
             // waiting on the feed rather than lost in the gap.
             let mut rx = self.events.subscribe();
+            let exit_result = self.exit_result_slot(session).await;
 
             // A dead session answers every condition at once. No supervisor
             // should ever block on a corpse, and the exit code is the answer it
@@ -3494,11 +3552,11 @@ impl ControlApi for DaemonService {
                     // Re-resolve rather than 404 on a live-table miss: the
                     // actor may have left the table since the check above, and
                     // its tombstone is already the answer.
-                    match self.lookup(session).await {
-                        Lookup::Live(_) => {}
-                        Lookup::Dead(t) => return Ok(Self::exited_outcome(&t)),
-                        Lookup::Unknown => return Err(Self::not_found(session)),
+                    match self.wait_target(session, exit_result.as_deref()).await? {
+                        WaitTarget::Live(_) => {}
+                        WaitTarget::Exited(out) => return Ok(out),
                     }
+                    let retained = exit_result.clone();
                     let feed = async {
                         loop {
                             match rx.recv().await {
@@ -3518,6 +3576,12 @@ impl ControlApi for DaemonService {
                                 // level-check before going back to `recv`
                                 // (THE-3646).
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Some(out) = retained
+                                        .as_deref()
+                                        .and_then(Self::retained_exit)
+                                    {
+                                        return out;
+                                    }
                                     if let Some(out) = self.exit_level_check(session).await {
                                         return out;
                                     }
@@ -3555,7 +3619,10 @@ impl ControlApi for DaemonService {
                         _ => PaneAgentState::Done,
                     };
                     let label = state_label(want);
-                    let tx = self.live_tx(session).await?;
+                    let tx = match self.wait_target(session, exit_result.as_deref()).await? {
+                        WaitTarget::Live(tx) => tx,
+                        WaitTarget::Exited(out) => return Ok(out),
+                    };
 
                     // Level check before blocking: a condition that is ALREADY
                     // true must resolve now, not wait for a transition that has
@@ -3570,7 +3637,7 @@ impl ControlApi for DaemonService {
                         });
                     }
 
-                    let feed = await_state(self, &mut rx, session, want, label);
+                    let feed = await_state(self, &mut rx, session, want, label, exit_result);
                     Ok(with_timeout(feed, timeout_ms, label).await)
                 }
                 // Output matching lives in the actor: it owns the ANSI-stripped
@@ -6039,6 +6106,7 @@ mod tests {
     fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
         SessionEntry {
             msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
             meta: SessionMeta {
                 id: "s1".into(),
                 worktree: None,
@@ -9939,6 +10007,7 @@ mod tests {
             "s1".into(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta: SessionMeta {
                     id: "s1".into(),
                     worktree: None,
@@ -9994,6 +10063,7 @@ mod tests {
     fn fake_live_entry(msg_tx: mpsc::Sender<SessionMsg>, id: &str) -> SessionEntry {
         SessionEntry {
             msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
             meta: SessionMeta {
                 id: id.into(),
                 worktree: None,
@@ -10027,6 +10097,17 @@ mod tests {
         flood: usize,
     ) {
         msg_rx.close();
+        let exit_result = svc
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| Arc::clone(&entry.exit_result));
+        if let Some(exit_result) = exit_result {
+            *exit_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+        }
         svc.tombs.lock().await.insert(
             id.into(),
             super::super::tombstone::tests::tomb(id, code),
@@ -10039,7 +10120,14 @@ mod tests {
         for _ in 0..flood {
             svc.emit(EventFrame::Sessions);
         }
-        svc.sessions.lock().await.remove(id);
+        for index in 0..=super::super::tombstone::MAX_TOMBSTONES {
+            let filler = format!("filler-{index}");
+            svc.tombs.lock().await.insert(
+                filler.clone(),
+                super::super::tombstone::tests::tomb(&filler, Some(0)),
+                now_ms(),
+            );
+        }
     }
 
     /// Park a wait on the feed: spawn it, then let it subscribe and pass its
@@ -10083,7 +10171,42 @@ mod tests {
         let out = waiter.await.expect("join").expect("wait resolves");
         assert!(out.matched, "the lagged waiter must not time out");
         assert_eq!(out.condition, "exited");
-        assert_eq!(out.exit_code, Some(7), "the tombstone's code is reported");
+        assert_eq!(out.exit_code, Some(7), "the retained terminal code is reported");
+        assert!(svc.tombstone("s1").await.is_none(), "the graveyard evicted the target");
+        assert!(svc.sessions.lock().await.contains_key("s1"), "the live entry remains");
+    }
+
+    /// Teardown between the common level check and the wait-specific lookup
+    /// resolves through the tombstone for both exited and state waits.
+    #[tokio::test]
+    async fn wait_second_lookup_resolves_teardown_as_exited() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s-race".into(), fake_live_entry(msg_tx, "s-race"));
+
+        assert!(matches!(svc.lookup("s-race").await, Lookup::Live(_)));
+        msg_rx.close();
+        svc.tombs.lock().await.insert(
+            "s-race".into(),
+            super::super::tombstone::tests::tomb("s-race", Some(13)),
+            now_ms(),
+        );
+        svc.sessions.lock().await.remove("s-race");
+
+        match svc
+            .wait_target("s-race", None)
+            .await
+            .expect("target resolves")
+        {
+            WaitTarget::Exited(out) => {
+                assert_eq!(out.condition, "exited");
+                assert_eq!(out.exit_code, Some(13));
+            }
+            WaitTarget::Live(_) => panic!("teardown must resolve as exited"),
+        }
     }
 
     /// THE-3646: the agent-state waits (`idle`/`blocked`/`done`) resolve as
@@ -10156,7 +10279,21 @@ mod tests {
         });
         let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
         assert!(!waiter.is_finished(), "the agent is still busy");
-        // The `idle` activity frame itself is lost in the flood.
+        // The fake actor transitions to idle and publishes that matching
+        // activity frame before the rest of the burst overwrites it.
+        svc.emit(EventFrame::Activity {
+            json: serde_json::json!({
+                "session": "s1",
+                "worktree": null,
+                "state": "idle",
+                "activity": "active",
+                "since_ms": 1,
+                "seq": 1,
+                "message": null,
+                "error_active": false
+            })
+            .to_string(),
+        });
         for _ in 0..capacity * 4 {
             svc.emit(EventFrame::Sessions);
         }
@@ -12204,6 +12341,7 @@ mod tests {
             id.to_string(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta,
                 live,
                 recipe: None,

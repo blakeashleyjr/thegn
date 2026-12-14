@@ -601,6 +601,17 @@ impl SessionActor {
         // output — are lost. Inserting the tombstone first means the id is
         // never absent from *both* maps, so no observer can look between them
         // and see nothing. This is closed by construction, not by timing.
+        let exit_result = self
+            .sessions
+            .lock()
+            .await
+            .get(&self.meta.id)
+            .map(|entry| Arc::clone(&entry.exit_result));
+        if let Some(exit_result) = exit_result {
+            *exit_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exit_code);
+        }
         let tomb = self.build_tombstone(exit_code);
         self.tombs
             .lock()

@@ -98,8 +98,37 @@ struct Observer {
     pending: Mutex<HashSet<String>>,
     permits: tokio::sync::Semaphore,
     overflowed: AtomicBool,
-    /// Set while a reconcile runs, so concurrent triggers coalesce.
-    reconciling: AtomicBool,
+    /// A trigger arriving during a pass requests one follow-up pass instead
+    /// of being coalesced into the pass that may already have read stale rows.
+    reconcile_state: Mutex<ReconcileState>,
+}
+
+#[derive(Default)]
+struct ReconcileState {
+    running: bool,
+    pending: bool,
+    #[cfg(test)]
+    passes: usize,
+}
+
+fn begin_or_queue_reconcile(state: &mut ReconcileState) -> bool {
+    if state.running {
+        state.pending = true;
+        false
+    } else {
+        state.running = true;
+        true
+    }
+}
+
+fn finish_reconcile_pass(state: &mut ReconcileState) -> bool {
+    if state.pending {
+        state.pending = false;
+        true
+    } else {
+        state.running = false;
+        false
+    }
 }
 
 type BoxFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -118,7 +147,7 @@ pub(crate) fn spawn(
         pending: Mutex::new(HashSet::new()),
         permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
         overflowed: AtomicBool::new(false),
-        reconciling: AtomicBool::new(false),
+        reconcile_state: Mutex::new(ReconcileState::default()),
     });
     tokio::spawn(async move {
         loop {
@@ -228,11 +257,33 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
 /// was in fact already handled a harmless no-op.
 fn reconcile_missed_exits(obs: Arc<Observer>) -> BoxFut {
     Box::pin(async move {
-        if obs.reconciling.swap(true, Ordering::SeqCst) {
-            return; // one already running: it reads the same durable state
+        {
+            let mut state = obs
+                .reconcile_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !begin_or_queue_reconcile(&mut state) {
+                return;
+            }
         }
-        reconcile_pass(&obs).await;
-        obs.reconciling.store(false, Ordering::SeqCst);
+        loop {
+            #[cfg(test)]
+            {
+                obs.reconcile_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .passes += 1;
+            }
+            reconcile_pass(&obs).await;
+            let mut state = obs
+                .reconcile_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if finish_reconcile_pass(&mut state) {
+                continue;
+            }
+            return;
+        }
     })
 }
 
@@ -913,6 +964,51 @@ mod tests {
     use thegn_core::store::NotificationStore;
     use thegn_core::{db::Db, graveyard::Graveyard, issue::AgentDispatchStatus as St};
     use tokio::sync::{broadcast, mpsc};
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // The locked DB deliberately holds the first pass open.
+    async fn overlapping_lag_notifications_run_a_follow_up_reconcile() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let obs = Arc::new(Observer {
+            svc: svc.clone(),
+            pending: Mutex::new(HashSet::new()),
+            permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
+            overflowed: AtomicBool::new(false),
+            reconcile_state: Mutex::new(ReconcileState::default()),
+        });
+        let db_guard = svc
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = tokio::spawn(reconcile_missed_exits(obs.clone()));
+        while !obs
+            .reconcile_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .running
+        {
+            tokio::task::yield_now().await;
+        }
+
+        reconcile_missed_exits(obs.clone()).await;
+        assert!(
+            obs.reconcile_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending,
+            "the overlapping lag is retained"
+        );
+        drop(db_guard);
+        first.await.expect("first reconcile task");
+
+        let state = obs
+            .reconcile_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.passes, 2, "the second lag runs a follow-up pass");
+        assert!(!state.running);
+        assert!(!state.pending);
+    }
 
     fn test_service(config: thegn_core::config::Config) -> (Arc<DaemonService>, TempDir) {
         let profile = tempfile::Builder::new()
