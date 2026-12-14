@@ -3,8 +3,10 @@
 - [x] 1. Add the pure worker request/capability model, stable codes and safe
   summaries, and the legal transition table with unit tests in thegn-core.
 - [ ] 2. Add `Placement::AgentOnly` and the canonical refusal. The common launch,
-  job, port-forward, pull, and sync-retry paths are guarded; per-surface host
-  regression tests and the full transport-callsite sweep remain to be verified.
+  job, port-forward, pull, and sync-retry paths are guarded. The host job gate
+  has regression coverage in `agent_only_runner_admission_returns_the_transport_refusal`;
+  other per-surface host regression tests and the full transport-callsite sweep
+  remain to be verified.
 - [x] 3. Add `[workers]` defaults and semantic validation, example, help, and
   reload classification. Dedicated Home Manager options are intentionally
   omitted; its explicit option subset does not expose this table.

@@ -98,6 +98,30 @@ fn a_selected_job_refuses_to_start_another() {
 }
 
 #[test]
+fn agent_only_runner_admission_returns_the_transport_refusal() {
+    use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode};
+
+    let mut cfg = Config::default();
+    cfg.env.insert(
+        "cloud-dev".into(),
+        EnvConfig {
+            placement: PlacementMode::AgentOnly,
+            provider: EnvProviderConfig {
+                provider: "claude-cloud".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let error = refuse_agent_only_runner(&cfg, "cloud-dev").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cloud-dev runs cloud workers only; use `thegn worker spawn --env cloud-dev`"
+    );
+}
+
+#[test]
 fn the_exit_code_follows_the_terminal_state() {
     assert_eq!(exit_code(SelectedCompletion::Exited(0)), 0);
     assert_eq!(exit_code(SelectedCompletion::Exited(101)), 101);
