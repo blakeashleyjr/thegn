@@ -406,6 +406,29 @@ config-generation admission remain outstanding.
 - **WHEN** a trusted block's `repo_path` reaches a checkout through a symlink
 - **THEN** the checkout selects the block by canonical path identity
 
+#### Scenario: Root lookup does no filesystem I/O
+
+- **WHEN** a repo-scoped consumer on the interactive event loop selects the
+  trusted block for a repository root
+- **THEN** the selector compares paths lexically against the canonical
+  `repo_path` identity resolved at config admission, and never stats either
+  path itself, so a stalled mount cannot block the interface
+
+#### Scenario: Caller identity is consulted for existing paths
+
+- **WHEN** a bound `repo_path` and a repository root both exist with different
+  canonical paths, and the caller's filesystem-identity comparison (a bind or
+  case-insensitive mount of one live main checkout) says they are the same
+  checkout
+- **THEN** the checkout selects the block
+
+#### Scenario: Bound block with a slugless key is refused at lookup
+
+- **WHEN** a trusted block whose key has no slug (`""`, `"___"`) is bound to a
+  checkout by `repo_path`
+- **THEN** a root lookup for that checkout refuses the block, independent of
+  admission validation
+
 ### Requirement: One-repository workspace presentation uses project vocabulary
 
 Sidebar chrome, palette/action labels, prompts, menus, help, configuration

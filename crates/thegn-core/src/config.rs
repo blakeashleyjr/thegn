@@ -2679,6 +2679,14 @@ pub struct WorkspaceConfig {
     /// refused for every other checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
+    /// The canonical (symlink-resolved) form of `repo_path`, resolved once
+    /// at config admission, off the UI event loop, so root lookups stay
+    /// free of filesystem I/O. `None` when unbound, invalid, or not
+    /// resolvable when the config was admitted. Never read from or written
+    /// to the config file.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub repo_identity: Option<std::path::PathBuf>,
     /// Trusted per-workspace logical editor provider. `None` inherits
     /// `[editor] provider`; an explicit `auto` selects the custom-program
     /// ladder for this workspace.
@@ -7304,6 +7312,10 @@ impl Config {
                 clock.format.clear();
             }
         }
+        // Resolve every bound overlay's canonical identity here, at
+        // admission (off the event loop), so `workspace_overlay` never
+        // stats a possibly stalled mount on the UI thread (THE-3504).
+        crate::workspace_overlay::resolve_repo_identities(&mut self.workspace, paths);
     }
 
     pub fn agent_command(&self, name: &str) -> Option<&str> {
@@ -7647,6 +7659,10 @@ impl Config {
     /// requires an explicit `repo_path`; an unbound legacy basename key is
     /// refused. Pass the repository's main checkout, never a linked worktree
     /// path.
+    ///
+    /// Pure: no filesystem access, so it is safe on the UI event loop. A
+    /// `repo_path` spelled through a symlink matches by the canonical
+    /// identity resolved at config admission.
     pub fn workspace_overlay(
         &self,
         repo_root: &Path,
