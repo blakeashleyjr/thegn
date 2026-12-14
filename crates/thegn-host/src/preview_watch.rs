@@ -101,15 +101,16 @@ pub(crate) struct ScanResult {
 }
 
 fn read_package(path: &Path) -> Result<Option<String>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    // `stat` never blocks, even on a FIFO; it only answers "is it there".
+    match std::fs::metadata(path) {
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    if !metadata.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
     }
-    let file = match std::fs::File::open(path) {
+    // Open non-blocking and re-check the *opened* handle: a manifest swapped
+    // for a FIFO (or a symlink to one) between a path check and a blocking
+    // open would park the one-shot scan thread forever.
+    let file = match crate::rasterize::open_regular_nonblocking(path) {
         Ok(file) => file,
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
@@ -196,5 +197,66 @@ mod tests {
                 .contains("not a regular file")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression (THE-3502): `package.json` swapped for a FIFO between the
+    /// path check and the open must not park the scan thread in a blocking
+    /// `open(2)` (a FIFO with no writer never returns).
+    #[cfg(unix)]
+    #[test]
+    fn package_reader_never_blocks_when_manifest_is_swapped_for_a_fifo() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root =
+            std::env::temp_dir().join(format!("thegn-preview-watch-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("package.json");
+        let staged_file = root.join("staged-file");
+        let staged_fifo = root.join("staged-fifo");
+        let mkfifo = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+
+        // A plain FIFO is rejected outright.
+        mkfifo(&path);
+        assert!(read_package(&path).is_err());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = Arc::clone(&stop);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::write(&staged_file, "{}").unwrap();
+                    std::fs::rename(&staged_file, &path).unwrap();
+                    let c = std::ffi::CString::new(staged_fifo.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: valid NUL-terminated path.
+                    let _ = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+                    std::fs::rename(&staged_fifo, &path).unwrap();
+                }
+            })
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                let _ = read_package(&reader_path);
+            }
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(std::time::Duration::from_secs(20));
+        stop.store(true, Ordering::Relaxed);
+        // A reader parked in `open(2)` on a swapped-out FIFO cannot be woken
+        // reliably (the path may now name another inode); it is left behind
+        // and dies with the test process.
+        swapper.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(finished.is_ok(), "read_package blocked on a FIFO swap");
     }
 }

@@ -25,7 +25,7 @@ pub fn csv_lines(table: &CsvTable) -> Vec<String> {
         (0..table.cols)
             .map(|c| {
                 let cell = cells.get(c).map(String::as_str).unwrap_or("");
-                pad_or_truncate(cell, widths.get(c).copied().unwrap_or(0))
+                pad_or_truncate(&printable_cell(cell), widths.get(c).copied().unwrap_or(0))
             })
             .collect::<Vec<_>>()
             .join(SEP)
@@ -49,6 +49,20 @@ pub fn csv_lines(table: &CsvTable) -> Vec<String> {
         out.push(format!("… (truncated at {} rows)", table.rows.len()));
     }
     out
+}
+
+/// Replace each control character (tab, a quoted newline, ESC, …) with one
+/// space. One char in, one char out keeps the core's column widths exact, and
+/// nothing downstream (`bounded_line` expands tabs) can widen the cell later.
+fn printable_cell(cell: &str) -> std::borrow::Cow<'_, str> {
+    if cell.chars().any(char::is_control) {
+        cell.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+            .into()
+    } else {
+        cell.into()
+    }
 }
 
 /// Pad `s` with spaces to display width `w`, or truncate to `w` with a trailing
@@ -160,6 +174,24 @@ mod tests {
         let lines = csv_lines(&t);
         assert_eq!(lines[0].chars().count(), 40);
         assert!(lines[0].ends_with('…'));
+    }
+
+    /// Regression (THE-3502): a tab inside a quoted cell was measured as one
+    /// char but expanded to four spaces by `bounded_line`, shifting every later
+    /// column. Control characters must render one column wide.
+    #[test]
+    fn csv_control_chars_in_cells_keep_columns_aligned() {
+        let t = CsvTable::parse(Path::new("a.csv"), "a,b\n\"x\ty\",z\n\"p\nq\",r\nplain,s\n");
+        let lines: Vec<String> = csv_lines(&t)
+            .iter()
+            .map(|l| crate::preview_pane::bounded_line(l))
+            .collect();
+        assert_eq!(lines[2], "x y   │ z");
+        assert_eq!(lines[3], "p q   │ r");
+        let sep_col = |l: &str| l.chars().position(|c| c == '│');
+        for line in [&lines[0], &lines[2], &lines[3], &lines[4]] {
+            assert_eq!(sep_col(line), sep_col(&lines[4]), "{lines:?}");
+        }
     }
 
     #[test]
