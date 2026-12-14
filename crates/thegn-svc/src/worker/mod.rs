@@ -17,6 +17,7 @@
 //!   [`WorkerOpError::Unsupported`] before any provider call.
 //! * A completed worker must be `collect`ed before it is `archive`d.
 
+pub mod codex_app_server;
 pub mod conformance;
 pub mod driver;
 pub mod events;

@@ -188,6 +188,18 @@
       "summary": "Substrate-free worker contract, routing and placement with THE-2876 security boundaries; THE-2877 adds the runtime ledger, event log, roster, production driver and startup reattach. Production recovery and event-retention acceptance remains open."
     },
     {
+      "change": "add-codex-app-server-worker",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2899",
+          "project": "Thegn hosted execution — pools and recovery"
+        }
+      ],
+      "summary": "Interactive codex-app-server worker provider over the app-server JSON-RPC, billed to the ChatGPT plan, with the box config and token-renewal design. Eligibility and registration, the OAuth client, box launchers and the live proof remain open."
+    },
+    {
       "change": "add-command-authority",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
