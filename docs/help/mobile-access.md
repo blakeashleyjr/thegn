@@ -48,7 +48,9 @@ It is deliberately narrow and defense-in-depth:
   not a silent no-op.
 - **Every message is a signed envelope.** A command runs only if its
   HMAC-SHA256 verifies against `inbox_secret`, its timestamp is fresh, and
-  its id has not been seen (replay protection). The topic is guessable by
+  its id has not been seen (replay protection). If the replay cache is ever
+  full of still-fresh ids, new commands are refused (`replay_cache_full`)
+  rather than forgetting a recent id. The topic is guessable by
   nature, so the signature — not the topic — is the authenticator.
 - **Allowlist ∩ scope ceiling ∩ admin-deny.** An accepted command still
   runs only if its capability is in `allow` **and** its required scope is

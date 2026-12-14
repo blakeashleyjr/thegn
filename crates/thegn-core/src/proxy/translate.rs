@@ -103,12 +103,16 @@ fn openai_text(content: Option<&Value>) -> String {
     texts.join("\n")
 }
 
-/// Concatenates all `system`-role messages, separated by blank lines. Mirrors
+/// Concatenates all `system`- and `developer`-role messages (OpenAI's newer
+/// name for system instructions), separated by blank lines. Mirrors
 /// `openAISystem`.
 fn openai_system(msgs: &[Value]) -> String {
     let mut parts = Vec::new();
     for m in msgs {
-        if m.get("role").and_then(Value::as_str) == Some("system") {
+        if matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) {
             let text = openai_text(m.get("content"));
             if !text.is_empty() {
                 parts.push(text);
@@ -129,7 +133,7 @@ fn openai_messages_to_anthropic(msgs: &[Value]) -> Vec<Value> {
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         match role {
-            "system" => continue,
+            "system" | "developer" => continue,
             "assistant" => {
                 let mut blocks = Vec::new();
                 let text = openai_text(m.get("content"));
@@ -257,6 +261,7 @@ fn openai_tool_choice(raw: Option<&Value>) -> Option<Value> {
         return match s {
             "auto" => Some(json!({"type": "auto"})),
             "required" => Some(json!({"type": "any"})),
+            "none" => Some(json!({"type": "none"})),
             _ => None,
         };
     }
@@ -571,6 +576,7 @@ fn anthropic_tool_choice(raw: Option<&Value>) -> Option<Value> {
     match raw.get("type").and_then(Value::as_str) {
         Some("auto") => Some(json!("auto")),
         Some("any") => Some(json!("required")),
+        Some("none") => Some(json!("none")),
         Some("tool") => Some(json!({
             "type": "function",
             "function": {"name": raw.get("name").and_then(Value::as_str).unwrap_or("")},
@@ -891,6 +897,41 @@ mod tests {
     }
 
     #[test]
+    fn openai_developer_role_becomes_system() {
+        let raw = br#"{
+            "model": "gpt-x",
+            "messages": [
+                {"role": "developer", "content": "follow the rules"},
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ]
+        }"#;
+        let out = openai_to_anthropic(raw, "claude-x").unwrap();
+        assert_eq!(out["system"], json!("follow the rules\n\nbe brief"));
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "developer must not become a user turn");
+        assert_eq!(msgs[0]["role"], json!("user"));
+        assert_eq!(msgs[0]["content"][0]["text"], json!("hi"));
+    }
+
+    #[test]
+    fn tool_choice_none_survives_both_directions() {
+        let raw = br#"{
+            "model": "gpt-x",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": "none"
+        }"#;
+        let out = openai_to_anthropic(raw, "claude-x").unwrap();
+        assert_eq!(out["tool_choice"], json!({"type": "none"}));
+
+        let raw =
+            br#"{"model":"c","messages":[],"tools":[{"name":"f"}],"tool_choice":{"type":"none"}}"#;
+        let out = anthropic_to_openai(raw).unwrap();
+        assert_eq!(out["tool_choice"], json!("none"));
+    }
+
+    #[test]
     fn tool_choice_mappings() {
         assert_eq!(
             openai_tool_choice(Some(&json!("auto"))),
@@ -906,7 +947,17 @@ mod tests {
             )),
             Some(json!({"type": "tool", "name": "f"}))
         );
-        assert_eq!(openai_tool_choice(Some(&json!("none"))), None);
+        // "none" must survive the bridge: dropping it would let the upstream
+        // default to auto and return tool calls the client forbade.
+        assert_eq!(
+            openai_tool_choice(Some(&json!("none"))),
+            Some(json!({"type": "none"}))
+        );
+        assert_eq!(
+            anthropic_tool_choice(Some(&json!({"type": "none"}))),
+            Some(json!("none"))
+        );
+        assert_eq!(openai_tool_choice(Some(&json!("bogus"))), None);
         assert_eq!(openai_tool_choice(Some(&Value::Null)), None);
     }
 
