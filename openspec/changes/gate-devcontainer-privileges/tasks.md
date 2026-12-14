@@ -22,6 +22,9 @@
 - [ ] Host wiring: merged pre-check before `up`, `--docker-path`, digest
       pinning, bounded `up` stdout capture, post-`up` inspect, `rm -f` on
       mismatch, native OCI fallback; document under "CLI provider checks".
+  - [x] Resolve and carry one supported local OCI executable/context through
+        startup inputs and provider commands; refuse ambiguous/unavailable
+        endpoints to native OCI.
 
 ## Validation
 
