@@ -105,7 +105,8 @@ channel and pulse the terminal waker. The deep monitor sampler MUST exist only
 while the monitor is open and MUST park without a timed wait while the monitor
 is paused or covered. An open monitor surface MUST NOT add a timer or wake
 source of its own, and no sampling work may run on the event loop or before
-the first frame.
+the first frame. The pause indicator SHALL show a static paused marker without an
+elapsed-time counter.
 
 #### Scenario: Idle stays idle with the monitor open
 
@@ -700,16 +701,25 @@ per warmed paint.
 ### Requirement: Monitor keys follow one scheme
 
 Monitor tabs SHALL use one shared key scheme: Enter opens detail or returns to
-the row's home tab; `f`/`F` focuses a panel; `z` zooms; `w` changes grouping;
-and Escape clears a filter or confirmation, then leaves detail, then zoom, then
-closes the monitor. Containers shell uses `e`, and Containers `t` and `r`
-require y/n confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
+the row's home tab; `f`/`F` focuses a panel while unzoomed and preserves the
+selected panel while zoomed; `z` zooms; `w` changes grouping; and Escape clears
+a filter or confirmation, then leaves detail, then zoom, then closes the
+monitor. Containers shell uses `e`, and Containers `t` and `r` require y/n
+confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
 
 #### Scenario: Shared detail and panel keys work across tabs
 
-- **WHEN** the user presses Enter, `f`/`F`, `z`, or `w` on a monitor tab
+- **WHEN** the user presses Enter, `z`, or `w` on a monitor tab, or presses
+  `f`/`F` while unzoomed
 - **THEN** the key performs the shared detail, focus, zoom, or grouping action
 - **AND** Enter from a detail row can return to that row's home tab
+
+#### Scenario: Focus keys preserve the selected panel while zoomed
+
+- **WHEN** the user focuses a panel, zooms it, presses `f` or `F` while zoomed,
+  and then unzooms
+- **THEN** the selected panel remains focused
+- **AND** zooming again selects that panel
 
 #### Scenario: Escape unwinds monitor state
 
