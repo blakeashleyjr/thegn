@@ -170,7 +170,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             why,
         } => {
             let admin_why = if admin { why.as_deref() } else { None };
-            add_with(cfg, worktrees, all, false, admin_why)
+            add_with(cfg, worktrees, all, false, admin_why, false)
         }
         Action::Rm { target } => rm(cfg, target.get()),
         Action::Clear => clear(cfg),
@@ -823,7 +823,11 @@ fn effective_remote_mode(
 /// `add`, with its human output suppressible so `drain --all --json` can enqueue
 /// without printing prose ahead of the single JSON document.
 fn add_quiet(cfg: &Config, worktrees: Vec<String>, all: bool, quiet: bool) -> Result<()> {
-    add_with(cfg, worktrees, all, quiet, None)
+    add_with(cfg, worktrees, all, quiet, None, false)
+}
+
+fn add_for_drain(cfg: &Config, quiet: bool) -> Result<()> {
+    add_with(cfg, Vec::new(), true, quiet, None, true)
 }
 
 fn add_with(
@@ -832,6 +836,7 @@ fn add_with(
     all: bool,
     quiet: bool,
     admin_why: Option<&str>,
+    skip_legacy: bool,
 ) -> Result<()> {
     // route_to_host: a provisioned sprite (host control endpoint + token in its
     // env) sends the enqueue to the host's daemon so the host's queue owns the
@@ -874,6 +879,12 @@ fn add_with(
         let mut refused = 0usize;
         let mut refusal_details = Vec::new();
         for (branch, wt) in &cands.worktrees {
+            if skip_legacy
+                && db.list_merge_queue()?.iter().any(|row| row.worktree == *wt)
+                && db.merge_enqueue_identity(wt)?.is_none()
+            {
+                continue;
+            }
             match crate::merge_ops::enqueue_bound_local_with(&db, wt, branch, &target, admin_why) {
                 Ok(()) => {
                     crate::merge_lifecycle::apply(
@@ -1170,8 +1181,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // stream of prose with one JSON object somewhere in the middle.
     let mut add_refusal_warning = None;
     if all {
-        add_refusal_warning =
-            crate::merge_ops::drain_add_result(add_quiet(cfg, Vec::new(), true, json))?;
+        add_refusal_warning = crate::merge_ops::drain_add_result(add_for_drain(cfg, json))?;
     }
     let had_add_refusals = add_refusal_warning.is_some();
     let target = integrate::resolve_target(mq, &root);

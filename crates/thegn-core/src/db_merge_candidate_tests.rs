@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::{
-    MergeCandidate, MergeClaimRequest, MergeEnqueueIdentity, MergeFinalOutcome, MergeFinalStatus,
+    MergeCandidate, MergeClaimRequest, MergeEnqueueIdentity, MergeEnqueueRegistry,
+    MergeFinalOutcome, MergeFinalStatus,
 };
 use crate::store::{WorkspaceStore, WorktreeAuxStore};
 
@@ -330,8 +331,14 @@ fn held_reenqueue_adopts_new_identity_and_resets_attempt_budget() {
     let row = rows.remove(0);
     assert_eq!(row.status, "queued");
     assert_eq!(row.agent_attempts, 0);
-    assert_eq!(db.merge_enqueue_identity(WORKTREE).unwrap(), Some(refreshed));
-    assert_eq!(db.merge_candidate(WORKTREE).unwrap(), Some(candidate(OID_B)));
+    assert_eq!(
+        db.merge_enqueue_identity(WORKTREE).unwrap(),
+        Some(refreshed)
+    );
+    assert_eq!(
+        db.merge_candidate(WORKTREE).unwrap(),
+        Some(candidate(OID_B))
+    );
 }
 
 #[test]
@@ -360,8 +367,48 @@ fn same_paths_and_candidate_do_not_hide_recreated_checkout_identity() {
         &recreated,
     )
     .unwrap();
-    assert_eq!(db.merge_candidate(WORKTREE).unwrap(), Some(candidate(OID_A)));
-    assert_eq!(db.merge_enqueue_identity(WORKTREE).unwrap(), Some(recreated));
+    assert_eq!(
+        db.merge_candidate(WORKTREE).unwrap(),
+        Some(candidate(OID_A))
+    );
+    assert_eq!(
+        db.merge_enqueue_identity(WORKTREE).unwrap(),
+        Some(recreated)
+    );
+}
+
+#[test]
+fn enqueue_with_registry_refuses_registry_replacement_before_write() {
+    let db = Db::open_memory().unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO worktrees(worktree,branch,repo_path,location) VALUES(?1,'feature',?2,'local')",
+            rusqlite::params![WORKTREE, REPO],
+        )
+        .unwrap();
+    let observed = MergeEnqueueRegistry {
+        branch: Some("feature".into()),
+        repo_path: Some(REPO.into()),
+        location: Some("local".into()),
+    };
+    db.conn()
+        .execute(
+            "UPDATE worktrees SET repo_path='/private/replaced' WHERE worktree=?1",
+            [WORKTREE],
+        )
+        .unwrap();
+    let error = db
+        .enqueue_merge_candidate_with_registry(
+            WORKTREE,
+            "feature",
+            "main",
+            &candidate(OID_A),
+            &enqueue_identity(),
+            &observed,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("registry changed"));
+    assert!(db.list_merge_queue().unwrap().is_empty());
 }
 
 #[test]

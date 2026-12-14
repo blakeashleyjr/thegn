@@ -139,11 +139,13 @@ verifies the new commits. Otherwise they refuse with the reason; use
   has a different registration, the row is held the same way before any fold.
   A row queued by an older thegn that did not record this identity is held the
   same way until `thegn merge add` re-enqueues it.
-  The enqueue snapshot includes physical identities for the worktree root,
-  repository, and linked-worktree registration, so recreating a checkout at the
-  same path is detected even when its branch name and tip are unchanged.
+  Local enqueue captures physical identities for the worktree root, repository,
+  and linked-worktree registration with the branch ref and candidate commit.
 - If a fixing agent does not start, the row is held `agent_blocked` with no
   attempt spent; `thegn merge retry` re-arms it.
+- Retrying a legacy local row keeps its missing enqueue identity. Use explicit
+  `thegn merge add` to capture and adopt a fresh local snapshot; `drain --all`
+  leaves existing legacy rows held.
 - If Git cannot read the queued branch or fixer's checkout during a drain, the
   row is held `agent_blocked` with a `candidate unreadable:` reason and Git's
   error, without spending an attempt. Retry it once Git is readable.

@@ -11,8 +11,9 @@ use crate::store::{
     MERGE_CLAIM_LOST, MERGE_CLAIM_MAX_LEASE_MS, MERGE_CLAIM_OWNER_HINT_MAX,
     MERGE_QUEUE_EVENTS_PER_WORKTREE, MergeAttemptResult, MergeCandidate, MergeClaim,
     MergeClaimActive, MergeClaimPhase, MergeClaimRequest, MergeClaimView, MergeEnqueueIdentity,
-    MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation, MergeOutcomeWrite,
-    MergeQueueEvent, MergeRegistryIdentity, MergeRetryOutcome, MergeStatusFields, WorktreeAuxStore,
+    MergeEnqueueRegistry, MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation,
+    MergeOutcomeWrite, MergeQueueEvent, MergeRegistryIdentity, MergeRetryOutcome,
+    MergeStatusFields, WorktreeAuxStore,
 };
 use crate::util;
 use anyhow::{Context, Result};
@@ -634,10 +635,60 @@ fn enqueue_merge_row(
     target_branch: &str,
     candidate: Option<&MergeCandidate>,
     identity: Option<&MergeEnqueueIdentity>,
+    registry: Option<&MergeEnqueueRegistry>,
 ) -> Result<()> {
     let now = util::now();
     reap_expired_landed_claim(db.conn(), worktree)?;
-    let changed = db.conn().execute(
+    if let Some(registry) = registry {
+        let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree=?1 AND branch IS ?2 \
+             AND repo_path IS ?3 AND location IS ?4)",
+            params![
+                worktree,
+                registry.branch,
+                registry.repo_path,
+                registry.location
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(matches, "worktree registry changed before enqueue write");
+        let result = enqueue_merge_row_inner(
+            &tx,
+            worktree,
+            branch,
+            target_branch,
+            candidate,
+            identity,
+            now,
+        );
+        match result {
+            Ok(()) => tx.commit()?,
+            Err(error) => return Err(error),
+        }
+        return Ok(());
+    }
+    enqueue_merge_row_inner(
+        db.conn(),
+        worktree,
+        branch,
+        target_branch,
+        candidate,
+        identity,
+        now,
+    )
+}
+
+fn enqueue_merge_row_inner(
+    conn: &Connection,
+    worktree: &str,
+    branch: &str,
+    target_branch: &str,
+    candidate: Option<&MergeCandidate>,
+    identity: Option<&MergeEnqueueIdentity>,
+    now: i64,
+) -> Result<()> {
+    let changed = conn.execute(
         r#"INSERT INTO merge_queue
              (worktree,branch,target_branch,status,queued_at,updated_at,
               result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
@@ -925,7 +976,7 @@ impl WorktreeAuxStore for Db {
     /// counter. `location` mirrors `worktrees.location` via a correlated subquery;
     /// NULL when the worktree is unregistered is treated as local.
     fn enqueue_merge(&self, worktree: &str, branch: &str, target_branch: &str) -> Result<()> {
-        enqueue_merge_row(self, worktree, branch, target_branch, None, None)
+        enqueue_merge_row(self, worktree, branch, target_branch, None, None, None)
     }
 
     fn enqueue_merge_candidate(
@@ -936,7 +987,15 @@ impl WorktreeAuxStore for Db {
         candidate: &MergeCandidate,
     ) -> Result<()> {
         Self::validate_merge_candidate(branch, candidate)?;
-        enqueue_merge_row(self, worktree, branch, target_branch, Some(candidate), None)
+        enqueue_merge_row(
+            self,
+            worktree,
+            branch,
+            target_branch,
+            Some(candidate),
+            None,
+            None,
+        )
     }
 
     fn enqueue_merge_candidate_with_identity(
@@ -946,6 +1005,27 @@ impl WorktreeAuxStore for Db {
         target_branch: &str,
         candidate: &MergeCandidate,
         identity: &MergeEnqueueIdentity,
+    ) -> Result<()> {
+        Self::validate_merge_candidate(branch, candidate)?;
+        enqueue_merge_row(
+            self,
+            worktree,
+            branch,
+            target_branch,
+            Some(candidate),
+            Some(identity),
+            None,
+        )
+    }
+
+    fn enqueue_merge_candidate_with_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
     ) -> Result<()> {
         Self::validate_merge_candidate(branch, candidate)?;
         anyhow::ensure!(
@@ -963,6 +1043,7 @@ impl WorktreeAuxStore for Db {
             target_branch,
             Some(candidate),
             Some(identity),
+            Some(registry),
         )
     }
 
@@ -973,6 +1054,33 @@ impl WorktreeAuxStore for Db {
         target_branch: &str,
         candidate: &MergeCandidate,
         identity: &MergeEnqueueIdentity,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()> {
+        self.enqueue_merge_candidate_with_identity_and_lead_registry(
+            worktree,
+            branch,
+            target_branch,
+            candidate,
+            identity,
+            &MergeEnqueueRegistry {
+                branch: None,
+                repo_path: None,
+                location: None,
+            },
+            issue_id,
+            proof,
+        )
+    }
+
+    fn enqueue_merge_candidate_with_identity_and_lead_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
         issue_id: &str,
         proof: crate::db::LeadProof<'_>,
     ) -> Result<()> {
@@ -987,17 +1095,38 @@ impl WorktreeAuxStore for Db {
         );
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<()> {
-            crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
-            enqueue_merge_row(
-                self,
-                worktree,
-                branch,
-                target_branch,
-                Some(candidate),
-                Some(identity),
-            )
-        })();
+        let result =
+            (|| -> Result<()> {
+                reap_expired_landed(conn, worktree)?;
+                let registry_matches: bool =
+                    if registry.branch.is_none()
+                        && registry.repo_path.is_none()
+                        && registry.location.is_none()
+                    {
+                        true
+                    } else {
+                        conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree=?1 AND branch IS ?2 \
+                 AND repo_path IS ?3 AND location IS ?4)",
+                params![worktree, registry.branch, registry.repo_path, registry.location],
+                |row| row.get(0),
+            )?
+                    };
+                anyhow::ensure!(
+                    registry_matches,
+                    "worktree registry changed before enqueue write"
+                );
+                crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
+                enqueue_merge_row_inner(
+                    conn,
+                    worktree,
+                    branch,
+                    target_branch,
+                    Some(candidate),
+                    Some(identity),
+                    util::now(),
+                )
+            })();
         match result {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
@@ -1027,34 +1156,30 @@ impl WorktreeAuxStore for Db {
                 },
             )
             .optional()?;
-        Ok(
-            pair.and_then(
-                |(common_dir, admin_dir, root_identity, common_identity, admin_identity)| {
-                    match (
-                        common_dir,
-                        admin_dir,
-                        root_identity,
-                        common_identity,
-                        admin_identity,
-                    ) {
-                        (
-                            Some(common_dir),
-                            Some(admin_dir),
-                            Some(worktree_root_identity),
-                            Some(common_dir_identity),
-                            Some(admin_dir_identity),
-                        ) => Some(MergeEnqueueIdentity {
-                            common_dir,
-                            admin_dir,
-                            worktree_root_identity,
-                            common_dir_identity,
-                            admin_dir_identity,
-                        }),
-                        _ => None,
-                    }
-                },
-            ),
-        )
+        Ok(pair.and_then(
+            |(common_dir, admin_dir, root_identity, common_identity, admin_identity)| match (
+                common_dir,
+                admin_dir,
+                root_identity,
+                common_identity,
+                admin_identity,
+            ) {
+                (
+                    Some(common_dir),
+                    Some(admin_dir),
+                    Some(worktree_root_identity),
+                    Some(common_dir_identity),
+                    Some(admin_dir_identity),
+                ) => Some(MergeEnqueueIdentity {
+                    common_dir,
+                    admin_dir,
+                    worktree_root_identity,
+                    common_dir_identity,
+                    admin_dir_identity,
+                }),
+                _ => None,
+            },
+        ))
     }
 
     fn merge_candidate(&self, worktree: &str) -> Result<Option<MergeCandidate>> {

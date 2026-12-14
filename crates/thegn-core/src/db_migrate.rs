@@ -4378,6 +4378,82 @@ mod tests {
     }
 
     #[test]
+    fn populated_v124_path_only_enqueue_remains_legacy_until_reenqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v124.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.enqueue_merge_candidate(
+                "/legacy/repo/feature",
+                "feature",
+                "main",
+                &crate::store::MergeCandidate {
+                    branch_ref: "refs/heads/feature".into(),
+                    candidate_oid: "a".repeat(40),
+                },
+            )
+            .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE merge_queue SET enqueue_common_dir='/legacy/repo/.git', \
+                     enqueue_admin_dir='/legacy/repo/.git/worktrees/feature' \
+                     WHERE worktree='/legacy/repo/feature'",
+                    [],
+                )
+                .unwrap();
+            db.conn()
+                .execute_batch(
+                    "ALTER TABLE merge_queue DROP COLUMN enqueue_root_identity;
+                     ALTER TABLE merge_queue DROP COLUMN enqueue_common_identity;
+                     ALTER TABLE merge_queue DROP COLUMN enqueue_admin_identity;
+                     PRAGMA user_version=124;",
+                )
+                .unwrap();
+        }
+        {
+            let upgraded = Db::open_at(&path).unwrap();
+            assert_eq!(
+                upgraded
+                    .merge_enqueue_identity("/legacy/repo/feature")
+                    .unwrap(),
+                None
+            );
+            let identity = crate::store::MergeEnqueueIdentity {
+                common_dir: "/legacy/repo/.git".into(),
+                common_dir_identity: "common-instance".into(),
+                admin_dir: "/legacy/repo/.git/worktrees/feature".into(),
+                admin_dir_identity: "admin-instance".into(),
+                worktree_root_identity: "root-instance".into(),
+            };
+            upgraded
+                .enqueue_merge_candidate_with_identity(
+                    "/legacy/repo/feature",
+                    "feature",
+                    "main",
+                    &crate::store::MergeCandidate {
+                        branch_ref: "refs/heads/feature".into(),
+                        candidate_oid: "b".repeat(40),
+                    },
+                    &identity,
+                )
+                .unwrap();
+        }
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(
+            reopened
+                .merge_enqueue_identity("/legacy/repo/feature")
+                .unwrap(),
+            Some(crate::store::MergeEnqueueIdentity {
+                common_dir: "/legacy/repo/.git".into(),
+                common_dir_identity: "common-instance".into(),
+                admin_dir: "/legacy/repo/.git/worktrees/feature".into(),
+                admin_dir_identity: "admin-instance".into(),
+                worktree_root_identity: "root-instance".into(),
+            })
+        );
+    }
+
+    #[test]
     fn v95_compacts_duplicate_usage_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v94.db");
