@@ -4122,6 +4122,18 @@
         }
       ],
       "summary": "Prune apply now uses checked teardown admission, exact candidate tips, targeted holds, read-only dry-run DB access and explicit metadata opt-in; workload cgroup collection and full CLI regression coverage remain open."
+    },
+    {
+      "change": "typed-lane-review-verdicts",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2965",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Define typed review verdict policy; lane persistence, authenticated reporting, and review execution await the THE-2963 runner."
     }
   ]
 }
