@@ -1619,7 +1619,8 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '{{\"image\":\"changed\"}}' > '{}'\ncat \"$5\" > '{}'\n",
+                "#!/bin/sh\nprintf '{{\"image\":\"changed\"}}' > '{}'\n\
+                 while [ $# -gt 1 ]; do [ \"$1\" = --config ] && cat \"$2\" > '{}'; shift; done\n",
                 config_path.display(),
                 report.display()
             ),
