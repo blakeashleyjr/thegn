@@ -535,7 +535,7 @@ fn without_local_orchestration(
     token_addressed: bool,
 ) -> Vec<&'static str> {
     if token_addressed {
-        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
+        caps.retain(|id| *id != "agent.dispatch");
     }
     caps
 }
@@ -600,6 +600,52 @@ fn agent_dispatch_admit<'a>(
         super::session::policy_admission(cfg, agent, stage).map_err(|e| e.to_string())?;
     }
     Ok((agent, worktree, issue_id, prompt, stage, exec_env, identity))
+}
+
+/// `agents.run` onto an agent-only `exec_env` (THE-2878): the
+/// `workers.spawn` body it becomes, or `None` when `exec_env` is absent or
+/// not agent-only (the ordinary headless launch). A harness choice other
+/// than `worker` and a `stage` are refused with the reason. Pure over `cfg`.
+fn agents_run_worker_alias(
+    cfg: &Config,
+    args: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(env) = str_arg(args, "exec_env") else {
+        return Ok(None);
+    };
+    let agent_only = cfg
+        .env
+        .get(env)
+        .is_some_and(|e| e.placement == thegn_core::config::PlacementMode::AgentOnly);
+    if !agent_only {
+        return Ok(None);
+    }
+    admit_exec_env(cfg, env)?;
+    if let Some(refusal) = thegn_core::worker_api::agent_run_alias_refusal(
+        env,
+        str_arg(args, "agent").unwrap_or_default(),
+        None,
+        false,
+    ) {
+        return Err(refusal);
+    }
+    if str_arg(args, "stage").is_some() {
+        return Err(format!(
+            "agent-only env {env} runs its provider's own agent; a pipeline stage cannot be \
+             applied (use workers_spawn)"
+        ));
+    }
+    let request = thegn_core::worker_api::WorkerSpawnRequest {
+        env: env.to_string(),
+        worktree: str_arg(args, "worktree").unwrap_or_default().to_string(),
+        prompt: str_arg(args, "prompt").unwrap_or_default().to_string(),
+        issue_id: str_arg(args, "issue_id").map(str::to_string),
+        ..Default::default()
+    };
+    request.validate()?;
+    serde_json::to_value(request)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
@@ -846,6 +892,24 @@ async fn fetch_state(
         "semantic.blast_radius" => return semantic_blast_radius(args),
         _ => {}
     }
+    // THE-2878: `agents.run` with an agent-only `exec_env` is a thin alias
+    // for `workers.spawn`; `workers.spawn` itself names its env, which must be
+    // on the owner's `[mcp.serve] allowed_envs` list like any MCP env choice.
+    if cap == "agents.run"
+        && let Some(body) = agents_run_worker_alias(cfg, args)?
+    {
+        let client = super::session::connect_read_only(cfg).await;
+        let c = client.map_err(|_| NO_DAEMON.to_string())?;
+        let params = body.as_object().cloned().unwrap_or_default();
+        let (method, path, body) = thegn_svc::control::routes::build_call("workers.spawn", params)?;
+        return c
+            .call_raw(method, &path, body)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    if cap == "workers.spawn" {
+        admit_exec_env(cfg, str_arg(args, "env").unwrap_or_default())?;
+    }
     // Admit a dispatch (token path, worktree, identity, stage, task) before
     // connecting: nothing here touches the daemon or the roster.
     let dispatch = if matches!(cap, "agent.dispatch" | "agents.run") {
@@ -1050,19 +1114,51 @@ async fn fetch_state(
         | "approvals.request"
         | "merge.drain"
         // THE-2197: the Lead's kill switch (no args; resume is never MCP).
-        | "automations.pause" => {
+        | "automations.pause"
+        // THE-2878: agent-only cloud workers (`workers.approve` is never MCP).
+        | "workers.spawn"
+        | "workers.list"
+        | "workers.status"
+        | "workers.transcript"
+        | "workers.send"
+        | "workers.interrupt"
+        | "workers.collect"
+        | "workers.cancel" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let mut params = args
                 .as_object()
                 .cloned()
                 .ok_or("state tool arguments must be an object")?;
+            if matches!(cap, "workers.status" | "workers.transcript") {
+                let id = params
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("missing `id`")?;
+                let (method, path, body) = thegn_svc::control::routes::build_call(
+                    "workers.status",
+                    json!({ "id": id }),
+                )?;
+                let status = c
+                    .call_raw(method, &path, body)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !worker_view_matches_worktree(&status["worker"], serving_worktree) {
+                    return Err(format!("tool `{cap}` is scoped to the server's worktree"));
+                }
+            }
             if cap == "notifications.list" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
-            c.call_raw(method, &path, body)
+            let mut result = c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if cap == "workers.list"
+                && let Some(workers) = result["workers"].as_array_mut()
+            {
+                workers.retain(|worker| worker_view_matches_worktree(worker, serving_worktree));
+            }
+            Ok(result)
         }
         // A pure filesystem read of the harness session stores — answered
         // locally, no daemon required (like the worktrees.list DB fallback).
@@ -1398,6 +1494,10 @@ async fn fetch_state(
         }
         other => Err(format!("unknown state capability `{other}`")),
     }
+}
+
+fn worker_view_matches_worktree(worker: &serde_json::Value, serving_worktree: &str) -> bool {
+    worker["worktree"].as_str() == Some(serving_worktree)
 }
 
 fn sessions_for_worktree(
@@ -1822,6 +1922,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::agents_run_worker_alias;
     use super::allowed_state_caps;
     use super::explain_key;
     use super::fetch_state;
@@ -1912,6 +2013,10 @@ mod tests {
         "approvals.list",
         // b163.
         "producers.status",
+        // THE-2878: the cloud-worker ledger reads.
+        "workers.list",
+        "workers.status",
+        "workers.transcript",
     ];
 
     #[test]
@@ -2031,7 +2136,7 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 31);
+        assert_eq!(READ_CAPS.len(), 34);
     }
 
     #[test]
@@ -2073,6 +2178,7 @@ mod tests {
         expected.push("merge.add");
         expected.push("merge.drain");
         expected.push("worktrees.create");
+        expected.push("workers.collect");
         assert_eq!(
             sorted(allowed_state_caps(ScopeSet::parse("read,git"), false)),
             sorted(expected),
@@ -2137,6 +2243,83 @@ mod tests {
         }
         assert!(!allowed_state_caps(ScopeSet::parse("read"), true).contains(&"automations.pause"));
         assert!(allowed_state_caps(ScopeSet::parse("write"), false).contains(&"automations.pause"));
+    }
+
+    #[test]
+    fn workers_approve_is_never_an_mcp_tool_and_writes_need_write() {
+        for scopes in ["none", "read", "write", "git", "merge_add", "exec", "admin"] {
+            let allowed = allowed_state_caps(ScopeSet::parse(scopes), true);
+            assert!(!allowed.contains(&"workers.approve"), "--scopes {scopes}");
+        }
+        let read = allowed_state_caps(ScopeSet::parse("read"), false);
+        let write = allowed_state_caps(ScopeSet::parse("write"), false);
+        for cap in [
+            "workers.spawn",
+            "workers.send",
+            "workers.interrupt",
+            "workers.cancel",
+        ] {
+            assert!(!read.contains(&cap), "--scopes read must not grant {cap}");
+            assert!(write.contains(&cap), "--scopes write must grant {cap}");
+        }
+        assert!(!write.contains(&"workers.collect"), "collect is git-scoped");
+    }
+
+    fn worker_cfg(allowed: bool) -> Config {
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "cloud".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "fake-worker".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        cfg.env
+            .insert("local".into(), thegn_core::config::EnvConfig::default());
+        if allowed {
+            cfg.mcp.serve.allowed_envs = vec!["cloud".into(), "local".into()];
+        }
+        cfg
+    }
+
+    #[test]
+    fn agents_run_on_an_agent_only_env_becomes_workers_spawn() {
+        let args = |agent: &str, env: &str| {
+            serde_json::json!({
+                "agent": agent,
+                "worktree": "/w/feature",
+                "issue_id": "linear:THE-1",
+                "prompt": "fix it",
+                "exec_env": env,
+            })
+        };
+        let cfg = worker_cfg(true);
+        let body = agents_run_worker_alias(&cfg, &args("worker", "cloud"))
+            .unwrap()
+            .expect("routes to workers.spawn");
+        assert_eq!(body["env"], "cloud");
+        assert_eq!(body["worktree"], "/w/feature");
+        assert_eq!(body["issue_id"], "linear:THE-1");
+        // A non-agent-only env keeps the ordinary headless launch.
+        assert!(
+            agents_run_worker_alias(&cfg, &args("worker", "local"))
+                .unwrap()
+                .is_none()
+        );
+        // Harness choice and a stage are refused with the reason.
+        let harness = agents_run_worker_alias(&cfg, &args("claude", "cloud")).unwrap_err();
+        assert!(harness.contains("harness `claude`"), "{harness}");
+        let mut staged = args("worker", "cloud");
+        staged["stage"] = serde_json::json!("review");
+        assert!(agents_run_worker_alias(&cfg, &staged).is_err());
+        // The owner allow list gates the env choice (shared with THE-2792).
+        let denied =
+            agents_run_worker_alias(&worker_cfg(false), &args("worker", "cloud")).unwrap_err();
+        assert!(denied.contains("allowed_envs"), "{denied}");
     }
 
     #[test]
@@ -2708,7 +2891,7 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(local.contains(&"agent.dispatch"));
         let token = super::without_local_orchestration(write, true);
         assert!(!token.contains(&"agent.dispatch"));
-        assert!(!token.contains(&"agents.run"));
+        assert!(token.contains(&"agents.run"));
         assert!(token.contains(&"sessions.open"));
     }
 }

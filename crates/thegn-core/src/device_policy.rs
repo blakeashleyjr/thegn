@@ -138,7 +138,16 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::ApprovalsRedeem
         | Verb::AutomationsHalt
         | Verb::McpProxyProfileEnv
-        | Verb::ProducersStatus => DeviceRule::CapabilityOnly,
+        | Verb::ProducersStatus
+        | Verb::WorkersSpawn
+        | Verb::WorkersList
+        | Verb::WorkersStatus
+        | Verb::WorkersTranscript
+        | Verb::WorkersSend
+        | Verb::WorkersInterrupt
+        | Verb::WorkersCollect
+        | Verb::WorkersCancel
+        | Verb::WorkersApprove => DeviceRule::CapabilityOnly,
     }
 }
 

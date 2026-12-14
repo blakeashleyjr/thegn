@@ -32,3 +32,9 @@
   and descriptions, enforce provider egress and doctor warnings, and authorize
   any registered operator approval route. These routes and adapters are absent
   from this checkout.
+- [ ] 11. THE-2878: catalog rows, HTTP routes, CLI, MCP tools, aliases and
+  basic Lead ownership are implemented. Remaining work includes full gRPC
+  transport handlers, atomic metered-budget reservation, adapter-staged bundle
+  collection, pipeline-stage worker launch/wait, response schema snapshots,
+  and hermetic MCP-client lifecycle coverage. Worker ownership remains in
+  memory and fails closed after a daemon restart.

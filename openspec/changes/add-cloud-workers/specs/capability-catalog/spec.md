@@ -63,7 +63,7 @@ require operator authorization.
 #### Scenario: Approval capability is projected
 
 - **WHEN** `workers.approve` is registered in the capability catalog
-- **THEN** it is limited to operator surfaces, absent from MCP and plugins, and
+- **THEN** it is limited to CLI and HTTP, absent from MCP and plugins, and
   its operator route requires operator authorization
 
 ### Requirement: Claude Managed Agents are an experimental metered provider
@@ -80,3 +80,38 @@ label.
 - **THEN** the provider kind is recognized as `claude-managed`
 - **AND** it remains gated from the stable channel
 - **AND** it is not marked live-unverified
+
+### Requirement: Workers are driven through scoped catalog rows
+
+The catalog SHALL carry `workers.spawn`, `workers.send`, `workers.interrupt`
+and `workers.cancel` at `write` scope; `workers.list`, `workers.status` and
+`workers.transcript` at `read`; `workers.collect` at `git`; and `workers.approve` at `write`, with operator
+authorization enforced separately. Each row SHALL be served over HTTP
+(`POST /v1/workers/<verb>`) and `thegn worker <verb>`, and every row except
+`workers.approve` SHALL be an MCP tool. gRPC projection remains follow-up work. Scoped MCP reads SHALL be limited to
+the serving worktree for listings and ID lookups. `workers.spawn` SHALL refuse an
+environment that is not agent-only, and metered billing SHALL require
+`[workers] allow_metered`. `thegn agent run --env <agent-only>` and MCP
+`agents.run` with an agent-only env SHALL route to `workers.spawn` and refuse
+`--keep-running`, `--pull`, a backend and any harness other than `worker`.
+
+#### Scenario: A token without the verb's scope calls a worker route
+
+- **WHEN** a read-only token calls `POST /v1/workers/spawn`
+- **THEN** the route answers 403 before reaching the daemon
+
+#### Scenario: A Lead drives a worker it did not spawn
+
+- **WHEN** a Lead-confined token sends, interrupts, cancels or reads a worker
+  that the Lead did not spawn since the daemon started
+- **THEN** the daemon refuses with a confinement error naming the worker
+- **AND** `workers.collect` is allowed only for an owned worker and its
+  registered target worktree
+- **AND** `workers.approve` is refused to the Lead outright
+
+#### Scenario: A worker result is collected
+
+- **WHEN** a completed worker's result is a local git bundle
+- **THEN** `workers.collect` fast-forwards the worker's worktree to it
+- **WHEN** the result is any other reference
+- **THEN** `workers.collect` reports it without landing anything

@@ -366,6 +366,8 @@ pub(crate) struct DaemonService {
     /// exported into every session's environment as `THEGN_CONTROL_SOCKET`
     /// so a program inside a pane can reach the daemon that owns it.
     pub endpoint: String,
+    /// Agent-only cloud worker runtimes and Lead ownership (THE-2878).
+    pub workers: super::workers::WorkerRegistry,
 }
 
 impl DaemonService {
@@ -2027,7 +2029,7 @@ fn lead_refusal(
 /// Audit a daemon-side Lead refusal of `verb` against `target` (a worktree, or
 /// a session id) and turn it into the caller's error. The audit record carries
 /// the caller's pairing id and label and the target, never request content.
-fn lead_refusal_for(
+pub(super) fn lead_refusal_for(
     verb: thegn_core::control::Verb,
     caller: &LeadCaller,
     target: &str,
@@ -4709,6 +4711,15 @@ impl ControlApi for DaemonService {
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(super::lead_caps::automations::put(self, req))
+    }
+
+    fn workers_call(
+        &self,
+        verb: thegn_core::control::Verb,
+        req: serde_json::Value,
+        caller: Option<LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(self.workers_dispatch(verb, req, caller))
     }
 
     fn automations_rm(
@@ -9330,6 +9341,7 @@ mod tests {
                 NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             )),
             endpoint: "/run/test.sock".into(),
+            workers: Default::default(),
         };
         (svc, rx)
     }

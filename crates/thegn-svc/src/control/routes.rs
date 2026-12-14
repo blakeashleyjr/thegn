@@ -8,7 +8,7 @@
 use axum::routing::{MethodRouter, delete, get, post};
 
 use super::http::ControlState;
-use super::{http, http_ci, http_lead};
+use super::{http, http_ci, http_lead, http_workers};
 
 /// One path. `caps` lists every capability the method router serves (a
 /// `GET`+`POST` path serves two); unauthenticated routes (`/health`, `GET
@@ -212,6 +212,35 @@ pub static ROUTES: &[Route] = &[
     route("/v1/automations/halt", &["automations.halt"], || {
         post(http_lead::automations_halt)
     }),
+    // Agent-only cloud workers (THE-2878): POST with a JSON body, like the
+    // Lead surface.
+    route("/v1/workers/spawn", &["workers.spawn"], || {
+        post(http_workers::workers_spawn)
+    }),
+    route("/v1/workers/list", &["workers.list"], || {
+        post(http_workers::workers_list)
+    }),
+    route("/v1/workers/status", &["workers.status"], || {
+        post(http_workers::workers_status)
+    }),
+    route("/v1/workers/transcript", &["workers.transcript"], || {
+        post(http_workers::workers_transcript)
+    }),
+    route("/v1/workers/send", &["workers.send"], || {
+        post(http_workers::workers_send)
+    }),
+    route("/v1/workers/interrupt", &["workers.interrupt"], || {
+        post(http_workers::workers_interrupt)
+    }),
+    route("/v1/workers/collect", &["workers.collect"], || {
+        post(http_workers::workers_collect)
+    }),
+    route("/v1/workers/cancel", &["workers.cancel"], || {
+        post(http_workers::workers_cancel)
+    }),
+    route("/v1/workers/approve", &["workers.approve"], || {
+        post(http_workers::workers_approve)
+    }),
     route(
         "/v1/mcp_proxy/profile_env",
         &["mcp_proxy.profile_env"],
@@ -341,6 +370,16 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("automations.resume", "POST", "/v1/automations/resume"),
     ("approvals.redeem", "POST", "/v1/approvals/redeem"),
     ("automations.halt", "POST", "/v1/automations/halt"),
+    // Agent-only cloud workers (THE-2878).
+    ("workers.spawn", "POST", "/v1/workers/spawn"),
+    ("workers.list", "POST", "/v1/workers/list"),
+    ("workers.status", "POST", "/v1/workers/status"),
+    ("workers.transcript", "POST", "/v1/workers/transcript"),
+    ("workers.send", "POST", "/v1/workers/send"),
+    ("workers.interrupt", "POST", "/v1/workers/interrupt"),
+    ("workers.collect", "POST", "/v1/workers/collect"),
+    ("workers.cancel", "POST", "/v1/workers/cancel"),
+    ("workers.approve", "POST", "/v1/workers/approve"),
     ("mcp_proxy.profile_env", "POST", "/v1/mcp_proxy/profile_env"),
     ("mcp_proxy.status", "GET", "/v1/mcp_proxy/status"),
     ("mcp_proxy.reload", "POST", "/v1/mcp_proxy/reload"),

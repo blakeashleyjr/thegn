@@ -33,6 +33,7 @@ pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
+pub mod http_workers;
 pub mod idempotency;
 #[cfg(feature = "iroh")]
 pub mod iroh;
@@ -1876,6 +1877,25 @@ pub trait ControlApi: Send + Sync + 'static {
         _caller: ProfileEnvCaller,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("mcp_proxy.profile_env")) })
+    }
+
+    // --- agent-only cloud workers (THE-2878) ---------------------------------
+    /// Every `workers.*` verb, JSON in and JSON out (the wire shapes live in
+    /// `thegn_core::worker_api`). `caller` is the Lead behind a Lead-confined
+    /// request: the daemon records it as the owner on `workers.spawn` and
+    /// refuses `send`/`interrupt`/`cancel` on a worker it did not spawn. The
+    /// default answers `Unimplemented` so transport-only impls need no wiring.
+    fn workers_call(
+        &self,
+        verb: thegn_core::control::Verb,
+        _req: serde_json::Value,
+        _caller: Option<LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(async move {
+            Err(ControlError::Unimplemented(
+                thegn_core::capability::for_verb(verb).map_or("workers", |c| c.id.as_str()),
+            ))
+        })
     }
 
     // --- agent orchestration (THE-57) ---------------------------------------

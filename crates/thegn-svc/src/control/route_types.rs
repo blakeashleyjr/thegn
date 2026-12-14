@@ -153,6 +153,29 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
     ("automations.halt", "{keep_sessions}", "{paused, killed}"),
+    // Agent-only cloud worker requests (THE-2878) are registered below;
+    // response DTOs still need schema-backed snapshot coverage.
+    (
+        "workers.spawn",
+        "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}",
+        "{worker: WorkerView}",
+    ),
+    ("workers.list", "{env, active}", "{workers:[WorkerView]}"),
+    ("workers.status", "{id}", "{worker: WorkerView}"),
+    (
+        "workers.transcript",
+        "{id, after_seq, limit}",
+        "{id, events:[WorkerEventView], next_after_seq}",
+    ),
+    ("workers.send", "{id, message}", "{sent}"),
+    ("workers.interrupt", "{id}", "{interrupted}"),
+    (
+        "workers.collect",
+        "{id}",
+        "{id, artifacts, bundle, landed, landed_note}",
+    ),
+    ("workers.cancel", "{id}", "{cancelled, worker: WorkerView}"),
+    ("workers.approve", "{id, request_id, allow}", "{approved}"),
     ("mcp_proxy.profile_env", "{profile}", "{env}"),
     (
         "mcp_proxy.status",

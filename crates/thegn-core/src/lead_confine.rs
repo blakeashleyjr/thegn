@@ -157,6 +157,10 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProducersStatus
         | Verb::ZonesList
         | Verb::LayoutRead
+        // THE-2878: the cloud-worker ledger and recorded (untrusted) events.
+        | Verb::WorkersList
+        | Verb::WorkersStatus
+        | Verb::WorkersTranscript
         | Verb::Me => Rule::Allow,
 
         // Data-only writes: thegn's own DB rows, tracker writes, owned
@@ -194,6 +198,14 @@ pub fn rule(verb: Verb) -> Rule {
         // (THE-2222): a profile's env is returned only for the Lead's own
         // profile; the daemon checks the label and the profile.
         Verb::IssuesUpdate | Verb::IssuesComment | Verb::McpProxyProfileEnv => Rule::AllowIf,
+        // THE-2878: the daemon's `workers_*_confined` path records the Lead as
+        // the owner on spawn and refuses to drive a worker it does not own.
+        Verb::WorkersSpawn | Verb::WorkersSend | Verb::WorkersInterrupt | Verb::WorkersCancel => {
+            Rule::AllowIf
+        }
+        // Collection is constrained to an owned worker and registered target
+        // worktree by the daemon; this does not grant general host Git.
+        Verb::WorkersCollect => Rule::AllowIf,
         // b155 (6a, 6f).
         Verb::ApprovalsRedeem => Rule::Refuse(NO_REDEEM),
         Verb::AutomationsHalt => Rule::Refuse(NO_HALT),
@@ -233,7 +245,8 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::MigrateSession
         | Verb::ModelProxyStart
         | Verb::ModelProxyStop
-        | Verb::ApprovalsResolve => Rule::Refuse(ADMIN_ONLY),
+        | Verb::ApprovalsResolve
+        | Verb::WorkersApprove => Rule::Refuse(ADMIN_ONLY),
         // THE-2197: a Lead that paused automations can never restart them.
         Verb::AutomationsResume => Rule::Refuse(NO_RESUME),
     }
@@ -319,6 +332,8 @@ pub enum ConfineRefusal {
     /// `sessions.input` into a session the Lead did not open (or one that is
     /// gone, or no longer the session the Lead opened under that id).
     NotLeadWorker(String),
+    /// A worker verb on a cloud worker the Lead did not spawn (THE-2878).
+    NotLeadCloudWorker(String),
 }
 
 fn capability(verb: Verb) -> &'static str {
@@ -378,6 +393,10 @@ impl std::fmt::Display for ConfineRefusal {
                 "sessions.input into {session} is refused: the Lead may only answer a live \
                  worker it opened itself"
             ),
+            ConfineRefusal::NotLeadCloudWorker(worker) => write!(
+                f,
+                "cloud worker {worker} is refused: the Lead may only drive a worker it spawned"
+            ),
         }
     }
 }
@@ -404,7 +423,13 @@ pub fn check(verb: Verb, req: &RequestShape<'_>) -> Result<(), ConfineRefusal> {
                 crate::lead_input::check(bytes).map_err(ConfineRefusal::Input)
             }
             (
-                Verb::IssuesUpdate | Verb::IssuesComment | Verb::McpProxyProfileEnv,
+                Verb::IssuesUpdate
+                | Verb::IssuesComment
+                | Verb::McpProxyProfileEnv
+                | Verb::WorkersSpawn
+                | Verb::WorkersSend
+                | Verb::WorkersInterrupt
+                | Verb::WorkersCancel,
                 RequestShape::DaemonGated,
             ) => Ok(()),
             _ => Err(ConfineRefusal::Unshaped(verb)),
@@ -763,6 +788,15 @@ mod tests {
         (Verb::ZoneAssign, Allow),
         (Verb::LayoutRead, Allow),
         (Verb::LayoutWrite, Refuse),
+        (Verb::WorkersSpawn, AllowIf),
+        (Verb::WorkersList, Allow),
+        (Verb::WorkersStatus, Allow),
+        (Verb::WorkersTranscript, Allow),
+        (Verb::WorkersSend, AllowIf),
+        (Verb::WorkersInterrupt, AllowIf),
+        (Verb::WorkersCollect, AllowIf),
+        (Verb::WorkersCancel, AllowIf),
+        (Verb::WorkersApprove, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {

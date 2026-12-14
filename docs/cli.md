@@ -75,6 +75,23 @@ run summaries for the selected repository (the current repository by default).
 `thegn usage [--json] [--tokens]` prints local per-account usage windows and,
 with `--tokens`, host-wide token totals from local transcripts.
 
+`thegn worker spawn --env <agent-only-env> (--prompt <text>|--prompt-file <path>)
+[--worktree <path>] [--billing included|metered] [--model <m>] [--effort <e>]
+[--budget-usd <usd>] [--issue <id>] [--wait [--timeout <secs>]] [--json]` starts
+a cloud worker: an agent running on a cloud provider that thegn cannot shell
+into. `thegn worker list [--env <env>] [--active]`, `status <id>`,
+`transcript <id> [--after <seq>] [--limit <n>]`, `send <id> --message <text>`,
+`interrupt <id>`, `collect <id>`, `cancel <id>` and
+`approve <id> --request <request-id> [--deny]` drive it through the
+`workers.*` capabilities; each takes `--json`. Provider text (transcript,
+status note, artifact labels) is untrusted and is wrapped as
+`{"untrusted": true, "text": ...}`. The MCP tools `workers.spawn`, `list`,
+`status`, `transcript`, `send`, `interrupt`, `collect` and `cancel` mirror the
+CLI; `workers.approve` is admin-only and never an MCP tool.
+`thegn agent run --env <agent-only-env>` and MCP `agents.run` with such an env
+spawn a worker and refuse `--keep-running`, `--pull`, `--backend` and any
+harness other than `worker`.
+
 `session open --resume-work <row>` resumes an eligible unfinished pipeline row
 through the roster: it refuses an unstamped spawning/running source
 whose worker may still be live, reconciles eligible parked or exited work, and
