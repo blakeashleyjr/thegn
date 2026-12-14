@@ -201,12 +201,11 @@ impl UsageAlertState {
             // Rule 3: while an alert stands, "back to Ok" needs the retreat to
             // clear the threshold by `margin`, not merely to touch it.
             let effective = if l.fired > AlertLevel::Ok && now_level < l.fired {
-                let thr = threshold(&rule, l.fired).unwrap_or(0.0);
-                if v < thr * (1.0 - margin) {
-                    now_level
-                } else {
-                    l.fired
-                }
+                // A live config reload can disable the fired level. With no
+                // threshold left to retreat past, the latch must release;
+                // defaulting to 0 would demand `v < 0` and latch forever.
+                let cleared = threshold(&rule, l.fired).is_none_or(|thr| v < thr * (1.0 - margin));
+                if cleared { now_level } else { l.fired }
             } else {
                 now_level
             };
@@ -404,6 +403,29 @@ mod tests {
             s.observe(&[account("a", 96.0)], &cfg(), 10_000_000)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn disabling_the_fired_level_by_reload_releases_the_latch() {
+        // Regression: a reload that disables the fired level made the clear
+        // check `v < 0`, so the alert never cleared and kept repeating.
+        let mut c = UsageAlertsConfig {
+            repeat_secs: 60,
+            ..cfg()
+        };
+        let mut s = UsageAlertState::new();
+        let ev = s.observe(&[account("a", 95.0)], &c, 0);
+        assert_eq!(ev[0].level, AlertLevel::Critical);
+        c.used.critical = 0.0;
+        let ev = s.observe(&[account("a", 50.0)], &c, 1000);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].level, AlertLevel::Ok);
+        assert_eq!(
+            s.level(&account("a", 50.0), &UsageWindow::new("5h", 0.0, None)),
+            AlertLevel::Ok
+        );
+        // No zero-threshold reminders afterwards.
+        assert!(s.observe(&[account("a", 50.0)], &c, 120_000).is_empty());
     }
 
     #[test]

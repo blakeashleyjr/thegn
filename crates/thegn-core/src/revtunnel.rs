@@ -199,30 +199,33 @@ impl FrameDecoder {
     /// resync-on-garbage behavior.
     pub fn resync(&mut self, max_skip: usize) -> Option<(usize, Vec<u8>)> {
         let preview: Vec<u8> = self.buf[..self.buf.len().min(PREVIEW_LEN)].to_vec();
-        let mut dropped = 0usize;
-        loop {
-            if self.buf.is_empty() || self.plausible_header() {
-                return Some((dropped, preview));
+        // Scan for the first plausible offset, then drain once: dropping a
+        // byte at a time memmoves the whole buffer per byte, which is
+        // quadratic over a large pushed read.
+        let limit = max_skip.min(self.buf.len());
+        match (0..=limit).find(|&off| plausible_header(&self.buf[off..])) {
+            Some(dropped) => {
+                self.buf.drain(..dropped);
+                Some((dropped, preview))
             }
-            if dropped >= max_skip {
-                return None;
+            None => {
+                self.buf.drain(..limit);
+                None
             }
-            self.buf.drain(..1);
-            dropped += 1;
         }
     }
+}
 
-    /// Whether the buffer head could begin a valid frame: fewer than 9 bytes (need
-    /// more — inconclusive but not garbage) or a known type byte with an in-bound
-    /// length. Used only by [`resync`](Self::resync) to decide when to stop dropping.
-    fn plausible_header(&self) -> bool {
-        if self.buf.len() < 9 {
-            return true;
-        }
-        let known = matches!(self.buf[0], T_OPEN | T_DATA | T_CLOSE);
-        let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
-        known && len <= MAX_FRAME_PAYLOAD
+/// Whether `head` could begin a valid frame: fewer than 9 bytes (need more —
+/// inconclusive but not garbage) or a known type byte with an in-bound length.
+/// Used only by [`FrameDecoder::resync`] to decide where to stop dropping.
+fn plausible_header(head: &[u8]) -> bool {
+    if head.len() < 9 {
+        return true;
     }
+    let known = matches!(head[0], T_OPEN | T_DATA | T_CLOSE);
+    let len = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) as usize;
+    known && len <= MAX_FRAME_PAYLOAD
 }
 
 /// Parse a reverse-forward spec into `(sandbox_port, host_target)` — i.e. "bind
@@ -457,6 +460,47 @@ mod tests {
             d.next_frame().unwrap(),
             Some(Frame::Data(3, b"payload".to_vec()))
         );
+    }
+
+    #[test]
+    fn resync_drops_exactly_up_to_the_bound() {
+        // Plausible header exactly at `max_skip`: realigns (the old loop
+        // checked before giving up at each offset, including the last).
+        let good = encode(&Frame::Data(3, b"x".to_vec()));
+        let mut wire = vec![0xFFu8; 64];
+        wire.extend_from_slice(&good);
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        assert_eq!(d.resync(64).map(|(n, _)| n), Some(64));
+        assert_eq!(d.next_frame().unwrap(), Some(Frame::Data(3, b"x".to_vec())));
+        // An all-garbage buffer shorter than the bound drains to empty and
+        // waits for more bytes.
+        let mut d = FrameDecoder::new();
+        d.push(&[0xFFu8; 20]);
+        assert_eq!(d.resync(64).map(|(n, _)| n), Some(12));
+    }
+
+    #[test]
+    fn resync_over_a_large_buffer_is_linear() {
+        // Regression: dropping one byte at a time memmoved the whole buffer
+        // per byte. ~64 KiB of garbage ahead of ~4 MiB of frames cost about
+        // 256 GiB of memmove; a single drain is a few MiB.
+        let mut wire = vec![0xFFu8; MAX_RESYNC_SKIP - 1];
+        let frame = encode(&Frame::Data(1, vec![0u8; MAX_FRAME_PAYLOAD]));
+        for _ in 0..4 {
+            wire.extend_from_slice(&frame);
+        }
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        let started = std::time::Instant::now();
+        let (dropped, _) = d.resync(MAX_RESYNC_SKIP).expect("should realign");
+        assert_eq!(dropped, MAX_RESYNC_SKIP - 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "resync took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(d.next_frame(), Ok(Some(Frame::Data(1, _)))));
     }
 
     #[test]
