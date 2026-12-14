@@ -40,7 +40,6 @@ use crate::chrome::FrameModel;
 use crate::compositor::Rect;
 use crate::pane::PaneEvent;
 use crate::panes::Panes;
-use crate::pins::pin_cwd;
 use crate::run::{
     DrawerRuntime, SidebarState, active_cwd, persist_pin_state, prospective_corner_rect,
     update_crash_count,
