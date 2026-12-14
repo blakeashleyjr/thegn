@@ -5845,12 +5845,16 @@ impl ControlApi for DaemonService {
 }
 
 fn merge_queue_control_error(error: anyhow::Error) -> ControlError {
+    let partial_clear_kept_claim = error
+        .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
+        .is_some_and(|partial| !partial.kept.is_empty());
     if error
         .chain()
         .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>())
         || error
             .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
             .is_some()
+        || partial_clear_kept_claim
     {
         ControlError::Conflict(format!("{error:#}"))
     } else {

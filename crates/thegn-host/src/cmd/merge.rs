@@ -1069,6 +1069,9 @@ fn clear_error_context(err: anyhow::Error) -> anyhow::Error {
     if err
         .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
         .is_some()
+        || err
+            .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
+            .is_some()
     {
         err
     } else {

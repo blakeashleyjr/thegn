@@ -511,6 +511,10 @@ pub(crate) fn drain_drive_msgs(
                     );
                 }
                 for (kind, key, message) in done_notifications(&out) {
+                    if key.starts_with("persistence:") {
+                        notify_queue_hold(ctx, kind, "", Some(message.clone()), message);
+                        continue;
+                    }
                     let state = if key.starts_with("bookkeeping:") {
                         "bookkeeping_failed"
                     } else {
@@ -728,6 +732,13 @@ fn notify_queue_hold(
     message: String,
 ) {
     if ctx.notify_state.merge_queue_hold_desktop() {
+        if signature
+            .as_deref()
+            .is_some_and(|value| value == message.as_str())
+        {
+            notify_queue_hold_with_unread_dedupe(ctx, kind, worktree, message);
+            return;
+        }
         notify_queue(ctx, kind, worktree, message);
         return;
     }
@@ -769,6 +780,71 @@ fn notify_queue_hold(
         Ok(_) => {}
         Err(error) => {
             tracing::debug!(target: "thegn::merge", %error, "could not open inbox DB for merge queue hold notification");
+        }
+    });
+}
+
+fn notify_queue_hold_with_unread_dedupe(
+    ctx: &mut DrainCtx,
+    kind: NotificationKind,
+    worktree: &str,
+    message: String,
+) {
+    let dec = ctx
+        .notify_state
+        .decide(kind.as_str(), worktree, &message, worktree);
+    let kind_name = kind.as_str().to_string();
+    let source_ref = worktree.to_string();
+    let worktree = worktree.to_string();
+    let event_bus = ctx.event_bus.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = match Db::open() {
+            Ok(db) => db,
+            Err(error) => {
+                tracing::debug!(target: "thegn::merge", %error, "could not open inbox DB for merge queue persistence notice");
+                return;
+            }
+        };
+        match crate::merge_notify::notice_already_unread(&db, kind, &source_ref, &message) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                target: "thegn::merge",
+                %error,
+                "could not check unread merge queue persistence notice"
+            ),
+        }
+        let decision = crate::notify::global().map_or(dec, |state| {
+            crate::notify::route(&state, &kind_name, &source_ref, &message, &worktree)
+        });
+        if decision.desktop {
+            let notification = thegn_core::notification::Notification {
+                id: 0,
+                kind,
+                source_ref: source_ref.clone(),
+                message: message.clone(),
+                created_at_ms: util::now(),
+                read: false,
+                worktree_path: worktree.clone(),
+            };
+            event_bus.publish_with_notification(
+                &thegn_core::event_bus::Event::NotificationReceived { notification },
+            );
+        }
+        if !decision.record {
+            return;
+        }
+        if let Err(error) = crate::automation_events::insert_routed(
+            &db,
+            &kind_name,
+            &source_ref,
+            &message,
+            &worktree,
+            Default::default(),
+            &decision,
+            false,
+        ) {
+            tracing::debug!(target: "thegn::merge", %error, "could not record merge queue persistence notice");
         }
     });
 }

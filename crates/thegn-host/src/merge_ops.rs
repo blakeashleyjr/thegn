@@ -202,7 +202,18 @@ pub fn repo_root_of(worktree: &Path) -> Option<PathBuf> {
 pub fn target_loc(db: &Db, repo_root: &Path) -> Result<GitLoc> {
     let root_s = repo_root.to_string_lossy();
     let loc_str = db.location_for(&root_s)?;
-    Ok(GitLoc::from_db(&root_s, loc_str.as_deref()))
+    let loc = GitLoc::from_db(&root_s, loc_str.as_deref());
+    if loc_str
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|stored| !stored.is_empty() && stored != "local")
+    {
+        anyhow::ensure!(
+            loc.is_remote(),
+            "target repository {root_s} has an invalid or stale location descriptor"
+        );
+    }
+    Ok(loc)
 }
 
 /// A short human label for a target store's host (ssh host / provider prefix),
@@ -878,6 +889,43 @@ impl fmt::Display for ClearKeptClaimed {
 
 impl std::error::Error for ClearKeptClaimed {}
 
+#[derive(Debug)]
+pub(crate) struct ClearPartialFailure {
+    pub removed: usize,
+    pub kept: Vec<String>,
+    pub cause: anyhow::Error,
+}
+
+impl fmt::Display for ClearPartialFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cleared {} queued branch(es) before clear failed: {}",
+            self.removed, self.cause
+        )?;
+        if !self.kept.is_empty() {
+            let shown = self
+                .kept
+                .iter()
+                .take(3)
+                .map(|worktree| crate::merge_sweep::safe_display(worktree))
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(f, "; kept {} claimed row(s): {shown}", self.kept.len())?;
+            if self.kept.len() > 3 {
+                write!(f, " (+{} more)", self.kept.len() - 3)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ClearPartialFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
 fn clear_rows(
     rows: &[MergeQueueRow],
     mut dequeue: impl FnMut(&MergeQueueRow) -> Result<()>,
@@ -894,7 +942,16 @@ fn clear_rows(
             {
                 kept.push(row.worktree.clone());
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if removed > 0 || !kept.is_empty() {
+                    return Err(anyhow::Error::new(ClearPartialFailure {
+                        removed,
+                        kept,
+                        cause: error,
+                    }));
+                }
+                return Err(error);
+            }
         }
     }
     if !kept.is_empty() {
@@ -2043,6 +2100,50 @@ mod tests {
         });
         assert_eq!(attempted, ["first"]);
         assert_eq!(result.unwrap_err().to_string(), "database failure");
+    }
+
+    #[test]
+    fn clear_rows_reports_partial_progress_and_kept_claims_when_a_later_dequeue_fails() {
+        let rows = [
+            land_row("queued", None, "local", "first"),
+            MergeQueueRow {
+                worktree: "/repo/claimed".into(),
+                ..land_row("folding", None, "local", "claimed")
+            },
+            land_row("queued", None, "local", "third"),
+        ];
+        let error = clear_rows(&rows, |row| match row.branch.as_str() {
+            "claimed" => Err(anyhow::Error::new(thegn_core::store::MergeClaimActive)),
+            "third" => Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "database failure",
+            ))),
+            _ => Ok(()),
+        })
+        .unwrap_err();
+
+        let partial = error.downcast_ref::<ClearPartialFailure>().unwrap();
+        assert_eq!(partial.removed, 1);
+        assert_eq!(partial.kept, ["/repo/claimed"]);
+        assert_eq!(partial.cause.to_string(), "database failure");
+        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+        assert!(error.to_string().contains("cleared 1 queued branch(es)"));
+        assert!(error.to_string().contains("database failure"));
+    }
+
+    #[test]
+    fn target_location_rejects_a_malformed_non_local_descriptor() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("main", "/repo", "/repo", "main", Some("not-json"), None)
+            .unwrap();
+
+        let error = target_loc(&db, Path::new("/repo")).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("invalid or stale location descriptor")
+        );
     }
 
     #[test]

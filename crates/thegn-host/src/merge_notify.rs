@@ -198,14 +198,39 @@ pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], ou
         }
     }
 
-    for (kind, _, message) in done_notifications(out) {
+    for (kind, source_ref, message) in done_notifications(out) {
         let decision = notification_route::decide(kind, "", &message, "", &effective, &ctx);
-        if decision.record
-            && let Err(error) = db.put_notification_once(kind.as_str(), "", &message, "")
-        {
-            tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue bookkeeping notification");
+        if !decision.record {
+            continue;
+        }
+        let result = if source_ref.starts_with("persistence:") {
+            match notice_already_unread(db, kind, "", &message) {
+                Ok(true) => Ok(false),
+                Ok(false) => db
+                    .put_notification(kind.as_str(), "", &message, "")
+                    .map(|_| true),
+                Err(error) => Err(error),
+            }
+        } else {
+            db.put_notification_once(kind.as_str(), "", &message, "")
+        };
+        if let Err(error) = result {
+            tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue completion notification");
         }
     }
+}
+
+pub(crate) fn notice_already_unread(
+    db: &Db,
+    kind: NotificationKind,
+    source_ref: &str,
+    message: &str,
+) -> anyhow::Result<bool> {
+    Ok(db.get_unread_notifications()?.iter().any(|notification| {
+        notification.kind == kind
+            && notification.source_ref == source_ref
+            && notification.message == message
+    }))
 }
 
 pub(crate) fn hold_already_unread(
@@ -362,6 +387,25 @@ mod tests {
         record_cli_drain(&config, &db, &[], &out);
         assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
         assert_eq!(done_notifications(&out).len(), 1);
+    }
+
+    #[test]
+    fn persistence_notice_is_recorded_again_after_the_previous_notice_was_read() {
+        let db = Db::open_memory().unwrap();
+        let config = Config::default();
+        let out = DriveOutcome {
+            persistence_errors: vec!["/wt/feat: database is locked".into()],
+            ..DriveOutcome::default()
+        };
+
+        record_cli_drain(&config, &db, &[], &out);
+        let unread = db.get_unread_notifications().unwrap();
+        assert_eq!(unread.len(), 1);
+        db.mark_notification_read(unread[0].id).unwrap();
+
+        record_cli_drain(&config, &db, &[], &out);
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 2);
     }
 
     #[test]
