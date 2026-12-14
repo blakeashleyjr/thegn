@@ -314,7 +314,7 @@ pub fn trust(
         &target_loc,
         &approved_canonical,
         true,
-    ) {
+    )? {
         pending.push(request);
     }
 

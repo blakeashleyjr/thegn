@@ -7,6 +7,7 @@
 //! the event loop wait for a child process.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -64,12 +65,19 @@ struct CachedRemote {
     missing_tools: Vec<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    failed: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedLayer {
     path_entries: Vec<String>,
     env: Vec<(String, String)>,
+}
+
+fn remote_cache_failed(cached: &CachedRemote) -> bool {
+    cached.failed
+        || (cached.probe.is_empty() && cached.identity.is_none() && cached.reason.is_some())
 }
 
 impl CachedLayer {
@@ -224,23 +232,25 @@ pub(crate) fn pending_request_for_target(
     loc: &GitLoc,
     approved: &[String],
     refresh: bool,
-) -> Option<GatedRequest> {
+) -> Result<Option<GatedRequest>, String> {
     if !matches!(
         cfg.toolchain.mise.inject,
         MiseInject::Auto | MiseInject::Env
     ) {
-        return None;
+        return Ok(None);
     }
     if !loc.is_remote() {
-        return pending_request(cfg, Path::new(worktree), repo_root, approved);
+        return Ok(pending_request(cfg, Path::new(worktree), repo_root, approved));
     }
     if refresh {
         let db_approved = approved.to_vec();
-        resolve_remote_cache_sync(cfg, worktree, loc, db_approved).ok()?;
+        refresh_remote_cache(|| resolve_remote_cache_sync(cfg, worktree, loc, db_approved))?;
     }
-    let identity = read_remote_cache(worktree, loc)?.identity;
-    let request = mise_env_request(&identity?);
-    (!repo_trust::is_approved(&request, approved)).then_some(request)
+    let Some(identity) = read_remote_cache(worktree, loc).and_then(|cache| cache.identity) else {
+        return Ok(None);
+    };
+    let request = mise_env_request(&identity);
+    Ok((!repo_trust::is_approved(&request, approved)).then_some(request))
 }
 
 fn resolve_remote_cache_sync(
@@ -303,6 +313,7 @@ fn resolve_remote_cache_sync(
             layer: layer.as_ref().map(CachedLayer::from_layer),
             missing_tools,
             reason,
+            failed: false,
         },
     )
 }
@@ -519,16 +530,24 @@ fn read_remote_cache(worktree: &str, loc: &GitLoc) -> Option<CachedRemote> {
     (cached.key == remote_cache_key(worktree, loc)).then_some(cached)
 }
 
+fn write_cache_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "cache path has no parent directory".to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(data).map_err(|e| e.to_string())?;
+    crate::platform::restrict_file_owner_only(tmp.path());
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn write_remote_cache(worktree: &str, loc: &GitLoc, cached: &CachedRemote) -> Result<(), String> {
     let dir = cache_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     crate::platform::restrict_dir_owner_only(&dir);
     let path = remote_cache_path(worktree, loc);
-    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    crate::platform::restrict_file_owner_only(&tmp);
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    write_cache_atomically(&path, &data)
 }
 
 fn remote_cached_activation(
@@ -544,6 +563,14 @@ fn remote_cached_activation(
             reason: "remote toolchain state is resolving; using the safe base environment".into(),
         };
     };
+    if remote_cache_failed(&cached) {
+        return ProviderAnswer::Unavailable {
+            origin: ORIGIN.into(),
+            reason: cached
+                .reason
+                .unwrap_or_else(|| "remote toolchain detection failed".into()),
+        };
+    }
     let requirements = thegn_core::envplan::detect_from_probe(&cached.probe);
     if requirements.toolchain_files.is_empty() {
         return ProviderAnswer::Reserved {
@@ -795,7 +822,6 @@ fn write_cache(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     crate::platform::restrict_dir_owner_only(&dir);
     let path = cache_path(identity);
-    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec(&CachedActivation {
         identity: identity.clone(),
         path_entries: layer
@@ -807,9 +833,7 @@ fn write_cache(
         reason,
     })
     .map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    crate::platform::restrict_file_owner_only(&tmp);
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    write_cache_atomically(&path, &data)
 }
 
 fn safe_env_key(key: &str) -> bool {
@@ -1051,6 +1075,7 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
             layer: layer.as_ref().map(CachedLayer::from_layer),
             missing_tools,
             reason,
+            failed: false,
         };
         Ok((requirements, cached))
     });
@@ -1065,6 +1090,7 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
             layer: None,
             missing_tools: Vec::new(),
             reason: Some(reason),
+            failed: true,
         };
         let _ = write_remote_cache(worktree, loc, &cached);
     }
@@ -1235,6 +1261,52 @@ pub(crate) fn activation_for_launch(
 
 /// The host-visible status is presence-only and cache-only. It is suitable for
 /// hydration, where probing a child process would violate the frame budget.
+fn location_for_worktree(worktree: &Path, db: Option<&thegn_core::db::Db>) -> GitLoc {
+    let path = worktree.to_string_lossy();
+    GitLoc::from_db(
+        &path,
+        db.and_then(|db| {
+            thegn_core::store::WorkspaceStore::location_for(db, &path)
+                .ok()
+                .flatten()
+        })
+        .as_deref(),
+    )
+}
+
+fn remote_status_state(
+    cached: &CachedRemote,
+    requirements: &EnvRequirements,
+    inject: MiseInject,
+    pending: bool,
+) -> &'static str {
+    if remote_cache_failed(cached) {
+        "degraded"
+    } else if requirements.toolchain_files.is_empty() || inject == MiseInject::Off {
+        "off"
+    } else if !cached.binary {
+        "missing-binary"
+    } else if pending || cached.identity.is_none() {
+        "pending-trust"
+    } else if cached.reason.is_some() {
+        "degraded"
+    } else if !cached.missing_tools.is_empty() {
+        "missing-tools"
+    } else if cached.layer.is_some() {
+        "ready"
+    } else {
+        "shims"
+    }
+}
+
+fn should_probe_doctor(loc: &GitLoc, state: &str, binary_available: bool) -> bool {
+    !loc.is_remote() && !matches!(state, "off" | "remote") && binary_available
+}
+
+fn refresh_remote_cache(resolve: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    resolve()
+}
+
 pub(crate) fn status(
     cfg: &Config,
     worktree: &Path,
@@ -1243,16 +1315,7 @@ pub(crate) fn status(
 ) -> ToolchainStatus {
     // Resolve the location from the caller's handle: doctor passes a read-only DB (or None when no DB exists)
     // and must never create one, which `GitLoc::for_worktree`'s creating open would do.
-    let path = worktree.to_string_lossy();
-    let loc = GitLoc::from_db(
-        &path,
-        db.and_then(|db| {
-            thegn_core::store::WorkspaceStore::location_for(db, &path)
-                .ok()
-                .flatten()
-        })
-        .as_deref(),
-    );
+    let loc = location_for_worktree(worktree, db);
     if loc.is_remote() {
         let Some(cached) = read_remote_cache(&worktree.to_string_lossy(), &loc) else {
             return ToolchainStatus {
@@ -1274,23 +1337,8 @@ pub(crate) fn status(
             .as_ref()
             .map(mise_env_request)
             .is_some_and(|request| !repo_trust::is_approved(&request, &approved));
-        let state = if requirements.toolchain_files.is_empty()
-            || cfg.toolchain.mise.inject == MiseInject::Off
-        {
-            "off"
-        } else if !cached.binary {
-            "missing-binary"
-        } else if pending || cached.identity.is_none() {
-            "pending-trust"
-        } else if cached.reason.is_some() {
-            "degraded"
-        } else if !cached.missing_tools.is_empty() {
-            "missing-tools"
-        } else if cached.layer.is_some() {
-            "ready"
-        } else {
-            "shims"
-        };
+        let failed = remote_cache_failed(&cached);
+        let state = remote_status_state(&cached, &requirements, cfg.toolchain.mise.inject, pending);
         return ToolchainStatus {
             provider: ORIGIN.into(),
             tier: format!("{:?}", requirements.tier()),
@@ -1300,7 +1348,9 @@ pub(crate) fn status(
             shims: cached.shims,
             reason: cached.reason,
             version: None,
-            trust: if requirements.toolchain_files.is_empty() {
+            trust: if failed {
+                "unknown".into()
+            } else if requirements.toolchain_files.is_empty() {
                 "not-applicable".into()
             } else if pending || cached.identity.is_none() {
                 "pending".into()
@@ -1387,7 +1437,11 @@ pub(crate) fn doctor_status(
     db: Option<&thegn_core::db::Db>,
 ) -> ToolchainStatus {
     let mut status = status(cfg, worktree, repo_root, db);
-    if matches!(status.state.as_str(), "off" | "remote") || !executable_available() {
+    if !should_probe_doctor(
+        &location_for_worktree(worktree, db),
+        &status.state,
+        executable_available(),
+    ) {
         return status;
     }
     if let Ok(version) = run_info(worktree, &["--version"], Duration::from_secs(2)) {
@@ -1460,6 +1514,75 @@ mod tests {
             r#"[{"name":"node","installed":false},{"tool":"python","missing":true},{"name":"ok","installed":true}]"#,
         );
         assert_eq!(tools, vec!["node", "python"]);
+    }
+
+    #[test]
+    fn doctor_skips_host_mise_probe_for_remote_ready_cache() {
+        let loc = GitLoc::provider(vec!["provider".into()], "/workspace");
+        assert!(!should_probe_doctor(&loc, "ready", true));
+    }
+
+    #[test]
+    fn repo_trust_refresh_returns_remote_probe_failure() {
+        let result = refresh_remote_cache(|| Err("remote probe failed".into()));
+        assert_eq!(result, Err("remote probe failed".into()));
+    }
+
+    #[test]
+    fn failed_remote_cache_is_degraded_and_not_an_empty_toolchain() {
+        let _state = crate::testenv::IsolatedState::new();
+        let loc = GitLoc::provider(vec!["provider".into()], "/workspace");
+        let worktree = "/host-placeholder";
+        let cached = CachedRemote {
+            key: remote_cache_key(worktree, &loc),
+            probe: String::new(),
+            identity: None,
+            binary: false,
+            shims: None,
+            layer: None,
+            missing_tools: Vec::new(),
+            reason: Some("remote probe failed".into()),
+            failed: true,
+        };
+        let requirements = thegn_core::envplan::detect_from_probe(&cached.probe);
+        assert_eq!(
+            remote_status_state(&cached, &requirements, MiseInject::Off, false),
+            "degraded"
+        );
+        write_remote_cache(worktree, &loc, &cached).unwrap();
+        let answer = remote_cached_activation(
+            &Config::default(),
+            worktree,
+            Path::new("/repo"),
+            &loc,
+            None,
+        );
+        assert!(matches!(
+            answer,
+            ProviderAnswer::Unavailable { reason, .. } if reason == "remote probe failed"
+        ));
+    }
+
+    #[test]
+    fn cache_writes_with_distinct_temporary_files_never_publish_partial_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let first = vec![b'a'; 32 * 1024];
+        let second = vec![b'b'; 32 * 1024];
+        let first_path = path.clone();
+        let second_path = path.clone();
+        let first_data = first.clone();
+        let second_data = second.clone();
+        let first_writer = std::thread::spawn(move || {
+            write_cache_atomically(&first_path, &first_data).unwrap();
+        });
+        let second_writer = std::thread::spawn(move || {
+            write_cache_atomically(&second_path, &second_data).unwrap();
+        });
+        first_writer.join().unwrap();
+        second_writer.join().unwrap();
+        let written = std::fs::read(path).unwrap();
+        assert!(written == first || written == second);
     }
 
     #[test]

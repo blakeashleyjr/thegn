@@ -1618,6 +1618,22 @@ produce diagnostics.
 - **WHEN** an unapproved mise config is selected in auto mode
 - **THEN** doctor reports shims/safe fallback and the pending trust reason
 
+#### Scenario: Remote doctor does not inspect the host placeholder
+
+- **WHEN** a remote worktree has cached mise state on its target
+- **THEN** doctor reports the cached target facts without running host `mise`
+
+#### Scenario: Remote detection failure remains a transport failure
+
+- **WHEN** a remote mise probe fails
+- **THEN** doctor reports degraded state and launch preserves the probe failure
+  instead of reporting that the target has no declared toolchain
+
+#### Scenario: Concurrent cache refreshes use independent temporary files
+
+- **WHEN** host and CLI processes write mise cache records at the same time
+- **THEN** each write publishes a complete owner-only record atomically
+
 ### Requirement: machine0 is an MCP-native managed-sandbox provider
 
 thegn SHALL support machine0 (machine0.io) as a first-class
