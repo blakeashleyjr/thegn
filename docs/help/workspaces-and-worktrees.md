@@ -218,7 +218,8 @@ aliases; their chords do not change.
 ## Closing and deleting
 
 - `Alt-x` closes the focused pane if the tab is split, else the tab.
-- `Alt-X` removes the worktree and its tab; **the branch is kept**.
+- `Alt-X` removes the active worktree and its tab; **the branch is kept**. The
+  Lead terminal cannot be closed with this key.
 - Deleting from disk is always an explicit second step in the [[sidebar]]
   delete menu — nothing destructive rides on a single keystroke.
 

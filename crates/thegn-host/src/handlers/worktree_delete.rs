@@ -106,7 +106,9 @@ fn remote_delete_description(
     let mut unpulled = false;
     let mut provider = false;
     for &index in targets {
-        let group = session.worktrees.get(index)?;
+        let Some(group) = session.worktrees.get(index) else {
+            continue;
+        };
         let Some(placement) = status.delete_placements.get(&group.path) else {
             continue;
         };
@@ -118,6 +120,19 @@ fn remote_delete_description(
         provider |= placement.provider;
     }
     (!placements.is_empty()).then(|| (placements.join(", "), unpulled, provider))
+}
+
+fn lead_terminal_close_refusal(
+    session: &crate::session::Session,
+    targets: &[usize],
+) -> Option<&'static str> {
+    let [gi] = targets else {
+        return None;
+    };
+    let group = session.worktrees.get(*gi)?;
+    (group.kind == crate::session::GroupKind::Terminal
+        && crate::lead::group::is_lead_group(&group.name))
+        .then_some("The Lead can't be closed from the sidebar")
 }
 
 /// Resolve the sidebar's `d` into the close-or-delete chooser: a
@@ -469,6 +484,10 @@ pub(crate) fn request_group_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<usize
     if let [gi] = raw_targets[..]
         && cx.session.worktrees.get(gi).map(|g| g.kind) == Some(crate::session::GroupKind::Terminal)
     {
+        if let Some(reason) = lead_terminal_close_refusal(cx.session, &raw_targets) {
+            cx.model.status = reason.into();
+            return;
+        }
         let name = cx.session.worktrees[gi].name.clone();
         *cx.active_menu = Some(menu::confirm_menu(
             format!("Close terminal '{name}'?"),
@@ -869,8 +888,8 @@ mod tests {
     use super::{
         TargetState, close_failure_notice, close_groups_durably, group_names_for,
         hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice, landing_for_slug,
-        next_or_prev, pending_delete_refusal, pending_target_refusal, resolve_group_indices,
-        target_state,
+        lead_terminal_close_refusal, next_or_prev, pending_delete_refusal,
+        pending_target_refusal, remote_delete_description, resolve_group_indices, target_state,
     };
     use crate::session::{GroupKind, Session, WorktreeGroup};
     use std::collections::HashSet;
@@ -1135,6 +1154,40 @@ mod tests {
                 &pending,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn alt_x_lead_terminal_is_refused_with_the_sidebar_status() {
+        let session = session_with(vec![WorktreeGroup::terminal(crate::lead::group::LEAD_GROUP_NAME)]);
+        assert_eq!(
+            lead_terminal_close_refusal(&session, &[0]),
+            Some("The Lead can't be closed from the sidebar")
+        );
+        assert_eq!(lead_terminal_close_refusal(&session, &[4]), None);
+        assert_eq!(lead_terminal_close_refusal(&session, &[0, 1]), None);
+    }
+
+    #[test]
+    fn missing_remote_delete_target_does_not_hide_valid_target_warning() {
+        let session = session_with(vec![WorktreeGroup::new(
+            "app/remote",
+            GroupKind::Branch,
+            "/wt/remote",
+        )]);
+        let mut status = crate::sidebar::SidebarStatus::default();
+        status.delete_placements.insert(
+            "/wt/remote".into(),
+            crate::sidebar::RemoteDeletePlacement {
+                display: "build-host-1".into(),
+                unpulled: true,
+                provider: true,
+            },
+        );
+
+        assert_eq!(
+            remote_delete_description(&session, &status, &[0, 99]),
+            Some(("build-host-1".into(), true, true))
         );
     }
 

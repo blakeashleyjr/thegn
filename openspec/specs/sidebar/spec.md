@@ -706,6 +706,11 @@ the delete and leaves the sandbox in place. If provider results are marked as
 not pulled back, the dialog MUST warn about those commits; the force choice
 MUST say that it skips the pull-back.
 
+When Alt-X targets the active group, it SHALL use the group that the session
+resolves for display, including when its stored active index is stale. The Lead
+terminal SHALL remain open when Alt-X is pressed while it is active, matching
+the sidebar row guard.
+
 #### Scenario: d on a clean worktree defaults to the safe close
 
 - **WHEN** the user presses `d` on a clean worktree row and hits Enter
@@ -722,6 +727,12 @@ MUST say that it skips the pull-back.
 - **WHEN** `confirm_delete_workspace = false` and the user removes a workspace
 - **THEN** the workspace is forgotten but every worktree directory stays on
   disk
+
+#### Scenario: Alt-X preserves the active Lead terminal
+
+- **WHEN** the Lead terminal is active and the user presses Alt-X
+- **THEN** the terminal stays open and the status says it can't be closed from
+  the sidebar
 
 ### Requirement: The context menu is the canonical action catalog
 
