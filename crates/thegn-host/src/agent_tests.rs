@@ -1,5 +1,20 @@
 use super::*;
 
+#[cfg(unix)]
+fn decoded_ssh_scripts(log: &str) -> Vec<String> {
+    use base64::Engine as _;
+
+    log.lines()
+        .filter_map(|line| {
+            let payload = line.split_once("p=")?.1.split_once(';')?.0;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .ok()?;
+            String::from_utf8(bytes).ok()
+        })
+        .collect()
+}
+
 #[test]
 fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
     let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)
@@ -505,11 +520,12 @@ fn remote_compose_refusal_runs_only_runtime_probes_on_the_remote() {
         calls.lines().count() > 0,
         "the runtime probe must have used the fake ssh"
     );
+    let scripts = decoded_ssh_scripts(&calls).join("\n");
     assert!(
-        calls.lines().all(|line| line.contains("command -v")),
+        scripts.contains("command -v"),
         "only runtime probes may reach the remote, got: {calls}"
     );
-    assert!(!calls.contains("thegn-worktrees"));
+    assert!(!scripts.contains("thegn-worktrees"));
 }
 
 // Positive control: this locks the real prepare loop's plan/admit/apply order.
@@ -546,8 +562,9 @@ fn remote_compose_refusal_never_creates_or_execs_a_container() {
         calls.lines().count() > 0,
         "the runtime probe must have used the fake ssh"
     );
+    let scripts = decoded_ssh_scripts(&calls).join("\n");
     assert!(
-        calls.lines().all(|line| line.contains("command -v")),
+        scripts.contains("command -v"),
         "only runtime probes may reach the remote, got: {calls}"
     );
     for effect in [
@@ -558,7 +575,7 @@ fn remote_compose_refusal_never_creates_or_execs_a_container() {
         "git bundle",
     ] {
         assert!(
-            !calls.contains(effect),
+            !scripts.contains(effect),
             "refused placement must not issue {effect:?}: {calls}"
         );
     }

@@ -634,10 +634,22 @@ fn compose_target_selects_runtime_connection_and_placement() {
     );
     let routed_up = target.control_argv(&local_up);
     assert!(routed_up.first().is_some_and(|arg| arg == "ssh"));
+    use base64::Engine as _;
+    let wrapper = routed_up.last().unwrap();
+    let payload = wrapper
+        .split_once("p=")
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .map(|(payload, _)| payload)
+        .expect("SSH command wrapper payload");
+    let script = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("SSH payload is base64"),
+    )
+    .expect("compose script is utf8");
     assert!(
-        routed_up
-            .last()
-            .is_some_and(|arg| arg.contains("docker compose"))
+        script.contains("docker compose"),
+        "{script}"
     );
 }
 

@@ -315,17 +315,28 @@ pub fn remote_home(ssh: &SshTarget) -> Option<String> {
 /// Encode a POSIX shell script as data for ssh's remote login shell, then run
 /// it with `/bin/sh`. The login shell sees only this fixed wrapper and a
 /// base64 payload, so shell-specific quoting rules cannot reinterpret script
-/// contents. `login` preserves login-shell startup behavior where callers rely
-/// on it.
+/// contents. The remote host must provide `base64` with either `-d` or `-D` on
+/// its login PATH. `login` preserves login-shell startup behavior where callers
+/// rely on it.
 pub fn ssh_remote_command(script: &str, login: bool) -> String {
+    format!("/bin/sh -c '{}'", ssh_remote_command_body(script, login))
+}
+
+/// Return the decoder body as a shell command argument, without single quotes
+/// or backslashes, so mosh's POSIX quoting remains valid under fish as well.
+pub(crate) fn ssh_remote_command_body(script: &str, login: bool) -> String {
     let payload = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
     let shell = if login { "-lc" } else { "-c" };
     format!(
         concat!(
-            "/bin/sh -c 'if printf %s {payload} | base64 -d >/dev/null 2>&1; then ",
-            "/bin/sh {shell} \"$(printf %s {payload} | base64 -d)\"; ",
-            "elif printf %s {payload} | base64 -D >/dev/null 2>&1; then ",
-            "/bin/sh {shell} \"$(printf %s {payload} | base64 -D)\"; else exit 127; fi'"
+            "p={payload}; ",
+            "if x=$(printf %s \"$p\" | base64 -d 2>/dev/null); then ",
+            "/bin/sh {shell} \"$x\"; ",
+            "elif x=$(printf %s \"$p\" | base64 -D 2>/dev/null); then ",
+            "/bin/sh {shell} \"$x\"; ",
+            "else printf \"%s\" ",
+            "\"thegn: SSH remote command requires base64 (-d or -D) on PATH\" >&2; ",
+            "exit 127; fi"
         ),
         payload = payload,
         shell = shell,
@@ -1656,6 +1667,22 @@ fn tagged_git_path_read_result(
 mod tests {
     use super::*;
 
+    fn decoded_remote_script(command: &str) -> String {
+        use base64::Engine as _;
+
+        let payload = command
+            .split_once("p=")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .map(|(payload, _)| payload)
+            .expect("wrapper contains one payload assignment");
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("wrapper payload is base64"),
+        )
+        .expect("script is utf8")
+    }
+
     use crate::sandbox_backend::HostOs;
 
     fn short_run() -> PathBuf {
@@ -2254,12 +2281,21 @@ mod tests {
 
     #[test]
     fn ssh_remote_command_keeps_script_data_out_of_login_shell_parsing() {
+        use base64::Engine as _;
+
         let value = "\\';printf injected;#";
         let script = format!("printf '%s' {}", util::sh_quote(value));
         let command = ssh_remote_command(&script, false);
         assert!(command.contains("base64 -d"));
         assert!(command.contains("base64 -D"));
+        assert!(command.contains("requires base64 (-d or -D) on PATH"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+        assert_eq!(
+            command.matches(encoded.as_str()).count(),
+            1
+        );
         assert!(!command.contains(value));
+        assert_eq!(decoded_remote_script(&command), script);
 
         let Some(fish) = util::which_path("fish") else {
             return;
@@ -2271,6 +2307,14 @@ mod tests {
             .expect("run generated SSH wrapper under fish");
         assert!(output.status.success());
         assert_eq!(output.stdout, value.as_bytes());
+    }
+
+    #[test]
+    fn ssh_remote_command_keeps_large_scripts_under_argument_limits() {
+        let script = format!("printf '%s' '{}'", "x".repeat(32 * 1024));
+        let command = ssh_remote_command(&script, false);
+        assert_eq!(decoded_remote_script(&command), script);
+        assert!(command.len() < 64 * 1024);
     }
 
     #[test]
@@ -2692,12 +2736,8 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(
-            gh_argv
-                .last()
-                .unwrap()
-                .contains("cd /workspace && gh pr list")
-        );
+        assert!(decoded_remote_script(gh_argv.last().unwrap())
+            .contains("cd /workspace && gh pr list"));
     }
 
     #[test]
@@ -2758,7 +2798,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert!(last.contains("cd /r/wt && gh pr view"));
+        assert!(decoded_remote_script(&last).contains("cd /r/wt && gh pr view"));
     }
 
     #[test]
