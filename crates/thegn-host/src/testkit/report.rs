@@ -1,11 +1,12 @@
 //! Report-file test ingestion: JUnit XML (Maven/Gradle/sbt) and TRX (.NET).
 //!
 //! These runners don't emit usable structured stdout, but they write machine
-//! report files. After the run, the caller globs `task.report_glob` under the
-//! worktree and feeds the files here. Parsing is a tolerant attribute scan — no
-//! XML dependency — robust to the small, well-known shapes these tools produce.
+//! report files. The test-run worker globs `task.report_glob` under the
+//! worktree after the command completes. Parsing is a tolerant attribute scan —
+//! no XML dependency — robust to the small, well-known shapes these tools produce.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 use crate::panel::{self, TestNode, TestNodeKind, TestState};
 
@@ -183,6 +184,22 @@ fn xml_unescape(s: &str) -> String {
 /// Minimal glob: a literal directory prefix followed by `*.ext`, with optional
 /// `**` for a recursive walk. Returns absolute paths under `worktree`.
 fn glob_files(worktree: &Path, glob: &str) -> Vec<PathBuf> {
+    let glob_path = Path::new(glob);
+    if glob_path.is_absolute()
+        || glob_path
+            .components()
+            .any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+    {
+        return Vec::new();
+    }
+    let Ok(root) = worktree.canonicalize() else {
+        return Vec::new();
+    };
     let recursive = glob.contains("**");
     let cleaned = glob.replace("**/", "").replace("**", "");
     let (dir_part, file_part) = match cleaned.rsplit_once('/') {
@@ -190,22 +207,47 @@ fn glob_files(worktree: &Path, glob: &str) -> Vec<PathBuf> {
         None => (String::new(), cleaned),
     };
     let ext = file_part.rsplit_once('.').map(|(_, e)| e.to_string());
-    let base = worktree.join(&dir_part);
+    let base = root.join(&dir_part);
     let mut out = Vec::new();
-    collect(&base, ext.as_deref(), recursive, &mut out);
+    collect(
+        &base,
+        &root,
+        ext.as_deref(),
+        recursive,
+        &mut HashSet::new(),
+        &mut out,
+    );
     out.sort();
     out
 }
 
-fn collect(dir: &Path, ext: Option<&str>, recursive: bool, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn collect(
+    dir: &Path,
+    root: &Path,
+    ext: Option<&str>,
+    recursive: bool,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(dir) = dir.canonicalize() else {
+        return;
+    };
+    if !dir.starts_with(root) || !visited.insert(dir.clone()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
     for e in entries.flatten() {
-        let p = e.path();
+        let Ok(p) = e.path().canonicalize() else {
+            continue;
+        };
+        if !p.starts_with(root) {
+            continue;
+        }
         if p.is_dir() {
             if recursive {
-                collect(&p, ext, recursive, out);
+                collect(&p, root, ext, recursive, visited, out);
             }
             continue;
         }
@@ -292,5 +334,49 @@ mod tests {
         let nodes = parse_glob(&dir, "target/surefire-reports/*.xml");
         assert!(nodes.iter().any(|n| n.id == "A::a"));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn glob_rejects_absolute_and_parent_paths() {
+        let dir = std::env::temp_dir().join(format!("tg-report-path-{}", std::process::id()));
+        let outside = dir.with_extension("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("escape.xml"),
+            r#"<testsuite><testcase name="outside"/></testsuite>"#,
+        )
+        .unwrap();
+
+        let outside_name = outside.file_name().unwrap().to_str().unwrap();
+        assert!(parse_glob(&dir, &format!("../{outside_name}/*.xml")).is_empty());
+        let absolute = outside.join("*.xml");
+        assert!(parse_glob(&dir, absolute.to_str().unwrap()).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&outside); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_skips_symlinked_files_outside_the_worktree() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("tg-report-link-{}", std::process::id()));
+        let outside = dir.with_extension("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let report = outside.join("escape.xml");
+        std::fs::write(
+            &report,
+            r#"<testsuite><testcase name="outside"/></testsuite>"#,
+        )
+        .unwrap();
+        symlink(&report, dir.join("escape.xml")).unwrap();
+
+        assert!(parse_glob(&dir, "*.xml").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&outside); // best-effort: test cleanup: scratch removal must never fail the test
     }
 }

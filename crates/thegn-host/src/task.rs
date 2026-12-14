@@ -731,6 +731,9 @@ pub struct TaskOutcome {
     pub duration_ms: u128,
     pub truncated: bool,
     pub stdout_stderr: String,
+    /// Parsed report-file results. Populated by the worker after command
+    /// completion so the event loop never reads report files.
+    pub report_nodes: Vec<TestNode>,
     pub end: RunEnd,
 }
 
@@ -748,6 +751,7 @@ pub fn failed_test_run_outcome(
         duration_ms: 0,
         truncated: false,
         stdout_stderr: format!("test run did not complete: {error}"),
+        report_nodes: Vec::new(),
         end: RunEnd::Exited,
     }
 }
@@ -1282,6 +1286,12 @@ fn run_task_in(
     } else {
         RunEnd::Exited
     };
+    let report_nodes = match (&task.ingestion, &task.report_glob) {
+        (panel::Ingestion::Report, Some(glob)) => {
+            crate::testkit::report::parse_glob(&worktree, glob)
+        }
+        _ => Vec::new(),
+    };
     TaskOutcome {
         worktree: worktree.to_string_lossy().into_owned(),
         generation,
@@ -1295,6 +1305,7 @@ fn run_task_in(
         duration_ms: started.elapsed().as_millis(),
         truncated: out.truncated,
         stdout_stderr: out.text,
+        report_nodes,
         end,
     }
 }
@@ -1758,8 +1769,8 @@ fn discovery_test_name(matcher: &str, line: &str) -> Option<String> {
 pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
     use crate::panel::Ingestion;
     // Structured ingestion is preferred where the runner provides it; text
-    // scraping is the fragile fallback. Report-file ingestion lands in a later
-    // phase (parsed from disk by the caller, not from captured stdout).
+    // scraping is the fragile fallback. Report-file ingestion was parsed by the
+    // worker before this outcome reached the event loop.
     if outcome.task.ingestion == Ingestion::Json {
         let nodes = crate::testkit::json::parse(&outcome.task.matcher, &outcome.stdout_stderr);
         if !nodes.is_empty() {
@@ -1780,7 +1791,7 @@ pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
         // otherwise the runner wrote the report to stdout (e.g. deno --reporter
         // junit), so parse the captured output directly.
         let nodes = match &outcome.task.report_glob {
-            Some(glob) => crate::testkit::report::parse_glob(Path::new(&outcome.worktree), glob),
+            Some(_) => outcome.report_nodes.clone(),
             None => crate::testkit::report::parse_report(&outcome.stdout_stderr),
         };
         if !nodes.is_empty() {
@@ -2119,6 +2130,7 @@ mod tests {
             duration_ms: 1,
             truncated: false,
             stdout_stderr: "error at src/lib.rs:7:1".into(),
+            report_nodes: Vec::new(),
             end: RunEnd::Exited,
         };
         let nodes = parse_task_outcome(&outcome);
@@ -2333,19 +2345,24 @@ mod tests {
                </testsuite>"#,
         )
         .unwrap();
-        let task = TestTask::new("maven", "mvn -q test", "junit")
+        let command = if cfg!(windows) {
+            "cmd /C exit 0"
+        } else {
+            "true"
+        };
+        let task = TestTask::new("maven", command, "junit")
             .with_ingestion(crate::panel::Ingestion::Report)
             .with_report_glob("target/surefire-reports/*.xml");
-        let outcome = TaskOutcome {
-            worktree: wt.to_string_lossy().into_owned(),
-            generation: 1,
+        let outcome = run_task(
+            wt.clone(),
+            &GitLoc::Local(wt.clone()),
+            1,
             task,
-            exit_code: Some(1),
-            duration_ms: 1,
-            truncated: false,
-            stdout_stderr: String::new(),
-            end: RunEnd::Exited,
-        };
+            &uncapped(),
+        );
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.report_nodes.is_empty());
+        std::fs::remove_file(reports.join("TEST-MathTests.xml")).unwrap();
         let nodes = parse_task_outcome(&outcome);
         assert!(
             nodes

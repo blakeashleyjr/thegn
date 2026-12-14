@@ -24,10 +24,33 @@ Worktree switches SHALL perform only cheap manifest sniffing; expensive test-tar
 
 Test results SHALL be ingested via text, JSON, and report (JUnit XML / TRX) parsers across the supported ecosystems (cargo/nextest, go, pytest, jest/vitest, and others) with a nix-flake-check fallback, and failures MUST expose a jumpable `file:line` location.
 
+Report files SHALL be read and parsed by the test-run worker before its outcome
+is delivered to the host event loop. A report glob SHALL be relative to the
+worktree, and matching files whose canonical paths escape the worktree SHALL
+be ignored. RSpec JSON parsing SHALL recover when preceding output contains
+braces, and Dart test result IDs SHALL include the suite path when available.
+
 #### Scenario: Failure is jumpable
 
 - **WHEN** a test fails and its output yields a file and line
 - **THEN** the failure can be opened at that `file:line` in the editor
+
+#### Scenario: Report ingestion does not block the event loop
+
+- **WHEN** a test task produces report files
+- **THEN** the worker reads and parses those files before delivering its outcome
+
+#### Scenario: Report globs remain inside the worktree
+
+- **WHEN** a report glob is absolute, contains a parent-directory component,
+  or matches a symlink whose canonical target is outside the worktree
+- **THEN** no report outside the worktree is read
+
+#### Scenario: Structured parser recovers distinct results
+
+- **WHEN** RSpec output contains a brace-bearing warning before its JSON document
+  or Dart reports same-named tests from different suites
+- **THEN** the JSON document is parsed and each Dart suite retains a unique result ID
 
 ### Requirement: Tests never auto-run and are resource-capped
 

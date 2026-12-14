@@ -76,12 +76,14 @@ fn parse_libtest(text: &str) -> Vec<TestNode> {
 fn parse_dart(text: &str) -> Vec<TestNode> {
     use std::collections::BTreeMap;
     struct Pending {
+        id: String,
         name: String,
         loc: Option<TestLocation>,
         state: TestState,
         msg: Option<String>,
     }
     let mut by_id: BTreeMap<i64, Pending> = BTreeMap::new();
+    let mut suite_paths: BTreeMap<i64, String> = BTreeMap::new();
 
     for line in text.lines() {
         let line = line.trim();
@@ -92,9 +94,19 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
             continue;
         };
         match v.get("type").and_then(Value::as_str) {
+            Some("suite") => {
+                let suite = &v["suite"];
+                let (Some(id), Some(path)) = (
+                    suite.get("id").and_then(Value::as_i64),
+                    suite.get("path").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                suite_paths.insert(id, path.to_string());
+            }
             Some("testStart") => {
                 let t = &v["test"];
-                let Some(id) = t.get("id").and_then(Value::as_i64) else {
+                let Some(test_id) = t.get("id").and_then(Value::as_i64) else {
                     continue;
                 };
                 let name = t
@@ -107,9 +119,25 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
                     continue;
                 }
                 let loc = dart_location(t);
+                let suite = t
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        t.get("suiteID")
+                            .and_then(Value::as_i64)
+                            .and_then(|suite_id| suite_paths.get(&suite_id).cloned())
+                    })
+                    .unwrap_or_default();
+                let id = if suite.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{suite}::{name}")
+                };
                 by_id.insert(
-                    id,
+                    test_id,
                     Pending {
+                        id,
                         name,
                         loc,
                         state: TestState::Unknown,
@@ -160,7 +188,11 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
     by_id
         .into_values()
         .filter(|p| p.state != TestState::Unknown)
-        .map(|p| node(&p.name, p.state, p.loc, p.msg))
+        .map(|p| {
+            let mut result = node(&p.id, p.state, p.loc, p.msg);
+            result.label = p.name;
+            result
+        })
         .collect()
 }
 
@@ -199,14 +231,22 @@ pub fn parse_nix_flake_show(text: &str) -> Vec<TestNode> {
 /// RSpec `--format json`: a single document with an `examples` array, each
 /// `{ description, status, file_path, line_number, exception }`.
 fn parse_rspec(text: &str) -> Vec<TestNode> {
-    let start = match text.find('{') {
-        Some(i) => i,
-        None => return Vec::new(),
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text[start..]) else {
-        return Vec::new();
-    };
-    let Some(examples) = doc.get("examples").and_then(Value::as_array) else {
+    let mut offset = 0;
+    let mut examples = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('{') {
+            let start = offset + line.len() - trimmed.len();
+            if let Ok(doc) = serde_json::from_str::<Value>(&text[start..])
+                && let Some(found) = doc.get("examples").and_then(Value::as_array)
+            {
+                examples = Some(found.clone());
+                break;
+            }
+        }
+        offset += line.len();
+    }
+    let Some(examples) = examples else {
         return Vec::new();
     };
     examples
@@ -319,10 +359,13 @@ mod tests {
         let nodes = parse("dart", text);
         // The hidden "loading" harness test is dropped.
         assert!(!nodes.iter().any(|n| n.label.starts_with("loading ")));
-        let pass = nodes.iter().find(|n| n.id == "adds numbers").unwrap();
+        let pass = nodes
+            .iter()
+            .find(|n| n.label == "adds numbers")
+            .unwrap();
         assert_eq!(pass.state, TestState::Pass);
         assert_eq!(pass.location.as_ref().unwrap().line, 3);
-        let fail = nodes.iter().find(|n| n.id == "is broken").unwrap();
+        let fail = nodes.iter().find(|n| n.label == "is broken").unwrap();
         assert_eq!(fail.state, TestState::Fail);
         assert!(fail.message.as_deref().unwrap().contains("Expected"));
     }
@@ -334,7 +377,7 @@ mod tests {
 {"type":"testDone","testID":1,"result":"success","skipped":false,"hidden":false}
 "#;
         let nodes = parse("dart", text);
-        let pass = nodes.iter().find(|n| n.id == "adds numbers").unwrap();
+        let pass = nodes.iter().find(|n| n.label == "adds numbers").unwrap();
         assert_eq!(
             pass.location.as_ref().unwrap().path,
             "/x/my proj/test/foo_test.dart"
@@ -348,7 +391,7 @@ mod tests {
 {"type":"testDone","testID":1,"result":"success","skipped":false,"hidden":false}
 "#;
         let nodes = parse("dart", text);
-        let pass = nodes.iter().find(|n| n.id == "adds numbers").unwrap();
+        let pass = nodes.iter().find(|n| n.label == "adds numbers").unwrap();
         assert!(pass.location.is_none());
     }
 
@@ -359,7 +402,7 @@ mod tests {
 {"type":"testDone","testID":1,"result":"success","skipped":false,"hidden":false}
 "#;
         let nodes = parse("dart", text);
-        let pass = nodes.iter().find(|n| n.id == "adds numbers").unwrap();
+        let pass = nodes.iter().find(|n| n.label == "adds numbers").unwrap();
         assert_eq!(pass.location.as_ref().unwrap().path, "test/foo_test.dart");
     }
 
@@ -372,9 +415,12 @@ mod tests {
 {"type":"testDone","testID":2,"result":"success","skipped":false,"hidden":false}
 "#;
         let nodes = parse("dart", text);
-        let no_line = nodes.iter().find(|n| n.id == "negative line").unwrap();
+        let no_line = nodes.iter().find(|n| n.label == "negative line").unwrap();
         assert!(no_line.location.is_none());
-        let no_column = nodes.iter().find(|n| n.id == "negative column").unwrap();
+        let no_column = nodes
+            .iter()
+            .find(|n| n.label == "negative column")
+            .unwrap();
         let location = no_column.location.as_ref().unwrap();
         assert_eq!(location.line, 4);
         assert_eq!(location.column, None);
@@ -402,6 +448,49 @@ mod tests {
         let f = by("Calc breaks").unwrap();
         assert_eq!(f.state, TestState::Fail);
         assert_eq!(f.location.unwrap().line, 8);
+    }
+
+    #[test]
+    fn rspec_json_skips_braces_in_preceding_output() {
+        let text = concat!(
+            "warning: deprecated option dump: {legacy: true}\n",
+            "puts output with { an unfinished hash\n",
+            r#"{"version":"3.12","examples":[{"description":"works","status":"passed"}]}"#,
+        );
+        let nodes = parse("rspec", text);
+        assert!(nodes.iter().any(|n| n.label == "works" && n.state == TestState::Pass));
+    }
+
+    #[test]
+    fn dart_json_qualifies_ids_by_suite_url() {
+        let text = concat!(
+            r#"{"type":"testStart","test":{"id":1,"name":"works","url":"file:///repo/a_test.dart"}}"#, "\n",
+            r#"{"type":"testDone","testID":1,"result":"success","hidden":false}"#, "\n",
+            r#"{"type":"testStart","test":{"id":2,"name":"works","url":"file:///repo/b_test.dart"}}"#, "\n",
+            r#"{"type":"testDone","testID":2,"result":"failure","hidden":false}"#,
+        );
+        let nodes = parse("dart", text);
+        let a = nodes.iter().find(|n| n.id == "file:///repo/a_test.dart::works").unwrap();
+        let b = nodes.iter().find(|n| n.id == "file:///repo/b_test.dart::works").unwrap();
+        assert_eq!(a.state, TestState::Pass);
+        assert_eq!(b.state, TestState::Fail);
+    }
+
+    #[test]
+    fn dart_json_uses_suite_events_when_test_url_is_missing() {
+        let text = concat!(
+            r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#, "\n",
+            r#"{"type":"suite","suite":{"id":20,"path":"test/b_test.dart"}}"#, "\n",
+            r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#, "\n",
+            r#"{"type":"testDone","testID":1,"result":"success","hidden":false}"#, "\n",
+            r#"{"type":"testStart","test":{"id":2,"name":"works","suiteID":20}}"#, "\n",
+            r#"{"type":"testDone","testID":2,"result":"failure","hidden":false}"#,
+        );
+        let nodes = parse("dart", text);
+        let a = nodes.iter().find(|n| n.id == "test/a_test.dart::works").unwrap();
+        let b = nodes.iter().find(|n| n.id == "test/b_test.dart::works").unwrap();
+        assert_eq!(a.state, TestState::Pass);
+        assert_eq!(b.state, TestState::Fail);
     }
 
     #[test]
