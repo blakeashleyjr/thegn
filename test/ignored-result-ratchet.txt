@@ -134,7 +134,6 @@ crates/thegn-host/src/actions.rs
 crates/thegn-host/src/agent_configs.rs
 crates/thegn-host/src/agent.rs
 crates/thegn-host/src/agent_tests.rs
-crates/thegn-host/src/apps/mod.rs
 crates/thegn-host/src/attention_status.rs
 crates/thegn-host/src/autoscale.rs
 crates/thegn-host/src/blast_radius.rs
