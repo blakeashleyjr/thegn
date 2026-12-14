@@ -103,8 +103,8 @@ pub mod config_ui;
 pub mod config_validate;
 pub mod config_voice;
 pub mod config_vpn;
-pub mod config_workers;
 pub mod config_weather;
+pub mod config_workers;
 pub mod config_write;
 pub mod connections;
 pub mod connectivity;
@@ -308,6 +308,7 @@ pub mod notify_debounce;
 pub mod numfmt;
 pub mod push_approval;
 pub mod push_inbox;
+pub mod quarantine;
 // `OSC 9` / `OSC 777` attention signalling: how a process says "I need you"
 // instead of thegn guessing from CPU and silence.
 pub mod osc_attention;
@@ -500,6 +501,7 @@ pub mod work;
 pub mod worker;
 pub mod worker_api;
 pub mod worker_untrusted;
+pub mod worker;
 pub mod workspace_mode;
 pub mod workspace_overlay;
 pub mod worktree;
