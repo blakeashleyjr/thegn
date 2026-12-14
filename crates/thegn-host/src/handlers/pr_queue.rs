@@ -38,6 +38,10 @@ pub(crate) enum PrqMsg {
     Done(Box<PrOutcome>),
     /// A one-line outcome from a one-shot mutation (add / remove / clear).
     Note(String),
+    /// A sidebar remove/clear result that belongs in both the status line and toast.
+    ActionResult(String),
+    /// A refused or failed sidebar remove/clear result that belongs in both outputs.
+    ActionFailed(String),
     /// One create/revision event whose roster upsert and inbox audit are already
     /// durable. The loop publishes it without dispatching an agent.
     ReviewTask {
@@ -426,14 +430,24 @@ pub(crate) fn spawn_mutate(tx: &PrqTx, waker: &TerminalWaker, any_path: PathBuf,
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         };
+        let status_line = matches!(&what, Mutation::Remove { .. } | Mutation::Clear);
+        let send_result = |message: String, failed: bool| {
+            let msg = match (status_line, failed) {
+                (true, false) => PrqMsg::ActionResult(message),
+                (true, true) => PrqMsg::ActionFailed(message),
+                (false, false) => PrqMsg::Note(message),
+                (false, true) => PrqMsg::Failed(message),
+            };
+            send(msg);
+        };
         let Some(root) = crate::integrate::main_checkout(&any_path) else {
-            send(PrqMsg::Failed("not inside a git repository".into()));
+            send_result("not inside a git repository".into(), true);
             return;
         };
         let db = match Db::open() {
             Ok(d) => d,
             Err(e) => {
-                send(PrqMsg::Failed(format!("db: {e}")));
+                send_result(format!("db: {e}"), true);
                 return;
             }
         };
@@ -444,23 +458,23 @@ pub(crate) fn spawn_mutate(tx: &PrqTx, waker: &TerminalWaker, any_path: PathBuf,
                     outcome @ (thegn_core::store::PrRemoval::AgentRunning
                     | thegn_core::store::PrRemoval::Missing),
                 ) => {
-                    send(PrqMsg::Failed(pr_removal_message(number, outcome)));
+                    send_result(pr_removal_message(number, outcome), true);
                     return;
                 }
                 Ok(outcome) => pr_removal_message(number, outcome),
                 Err(error) => {
-                    send(PrqMsg::Failed(format!("remove failed: {error}")));
+                    send_result(format!("remove failed: {error}"), true);
                     return;
                 }
             },
             Mutation::Clear => match db.clear_pr_queue(&root_s) {
                 Ok(outcome) if outcome.kept_running.is_empty() => pr_clear_message(&outcome),
                 Ok(outcome) => {
-                    send(PrqMsg::Failed(pr_clear_message(&outcome)));
+                    send_result(pr_clear_message(&outcome), true);
                     return;
                 }
                 Err(error) => {
-                    send(PrqMsg::Failed(format!("clear failed: {error}")));
+                    send_result(format!("clear failed: {error}"), true);
                     return;
                 }
             },
@@ -470,24 +484,28 @@ pub(crate) fn spawn_mutate(tx: &PrqTx, waker: &TerminalWaker, any_path: PathBuf,
                 let rows = match db.list_pr_queue() {
                     Ok(rows) => rows,
                     Err(error) => {
-                        send(PrqMsg::Failed(format!("re-watch failed: {error}")));
+                        send_result(format!("re-watch failed: {error}"), true);
                         return;
                     }
                 };
                 let Some(row) = rows.iter().find(|row| row.key == key) else {
-                    send(PrqMsg::Note(format!("PR #{number} is no longer queued")));
+                    send_result(format!("PR #{number} is no longer queued"), false);
                     return;
                 };
                 if row.repo_root != root_s || row.number != number {
-                    send(PrqMsg::Note(format!(
-                        "re-watch refused: PR #{number} is not queued for this repository"
-                    )));
+                    send_result(
+                        format!(
+                            "re-watch refused: PR #{number} is not queued for this repository"
+                        ),
+                        false,
+                    );
                     return;
                 }
                 if !matches!(row.status.as_str(), "needs_human" | "merged" | "closed") {
-                    send(PrqMsg::Note(format!(
-                        "re-watch refused: PR #{number} is no longer settled"
-                    )));
+                    send_result(
+                        format!("re-watch refused: PR #{number} is no longer settled"),
+                        false,
+                    );
                     return;
                 }
                 let loc = thegn_core::remote::GitLoc::from_db(&root_s, None);
@@ -497,7 +515,7 @@ pub(crate) fn spawn_mutate(tx: &PrqTx, waker: &TerminalWaker, any_path: PathBuf,
                 rewatch_row(&db, row, forge.id(), fetched).unwrap_or_else(|message| message)
             }
         };
-        send(PrqMsg::Note(msg));
+        send_result(msg, false);
     });
 }
 
@@ -730,6 +748,17 @@ pub(crate) fn drain_msgs(
             }
             PrqMsg::Note(m) => {
                 ctx.toasts.success(m, now);
+                *ctx.want_model_refresh = true;
+            }
+            PrqMsg::ActionResult(m) => {
+                ctx.model.status = m.clone();
+                ctx.toasts.success(m, now);
+                *ctx.want_model_refresh = true;
+            }
+            PrqMsg::ActionFailed(m) => {
+                ctx.model.status = m.clone();
+                ctx.toasts
+                    .info_ttl(m, now, std::time::Duration::from_secs(8));
                 *ctx.want_model_refresh = true;
             }
             PrqMsg::ReviewTask { event, revised } => {
@@ -1646,6 +1675,65 @@ mod tests {
             assert!(drain_msgs(&mut rx, ctx, &mut spent, &mut rotation));
             assert_eq!(rx.len(), 2);
             assert_eq!(row_detail(ctx), Some("step 0".to_string()));
+        });
+    }
+
+    #[test]
+    fn prq_drain_reports_sidebar_remove_results_in_status_line() {
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            let mut rotation = 0usize;
+            let fresh = || {
+                crate::ingress_budget::IterationBudget::new(
+                    Instant::now(),
+                    crate::ingress_budget::LOOP_DEADLINE,
+                    false,
+                )
+            };
+
+            assert!(tx
+                .send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
+                .is_ok());
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
+
+            assert!(tx
+                .send(PrqMsg::ActionFailed(
+                    "PR #1 was not removed: a PR agent is running for it".into(),
+                ))
+                .is_ok());
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(
+                ctx.model.status,
+                "PR #1 was not removed: a PR agent is running for it"
+            );
+        });
+    }
+
+    #[test]
+    fn prq_refresh_failure_does_not_overwrite_sidebar_action_result() {
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            let mut rotation = 0usize;
+            let fresh = || {
+                crate::ingress_budget::IterationBudget::new(
+                    Instant::now(),
+                    crate::ingress_budget::LOOP_DEADLINE,
+                    false,
+                )
+            };
+
+            assert!(tx
+                .send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
+                .is_ok());
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
+
+            assert!(tx
+                .send(PrqMsg::Failed("not inside a git repository".into()))
+                .is_ok());
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
         });
     }
 

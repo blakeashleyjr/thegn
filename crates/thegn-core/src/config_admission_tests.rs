@@ -596,6 +596,28 @@ fn blank_default_folder_override_is_semantically_invalid() {
 }
 
 #[test]
+fn reserved_custom_command_hotkey_does_not_refuse_runtime_config() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[git_commands]]\nkey = 'j'\ncommand = 'echo safe'\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("a reserved menu hotkey is advisory and must not refuse admission");
+    assert_eq!(admitted.config().git_commands.len(), 1);
+    assert_eq!(admitted.config().git_commands[0].command, "echo safe");
+}
+
+#[test]
 fn cli_schema_is_checked_before_lenient_override_deserialization() {
     let env = TestEnv::default();
     let host_snapshot = hosts();

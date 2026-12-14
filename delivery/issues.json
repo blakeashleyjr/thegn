@@ -2202,6 +2202,13 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
+    },
+    {
+      "issue": "THE-3576",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "fix-media-host-hunt-followups"
+      ]
     }
   ]
 }

@@ -114,7 +114,7 @@ pub(crate) fn request(
     kind: QuitKind,
     counts: impl FnOnce() -> (usize, usize),
 ) -> bool {
-    let open = active_menu.as_ref().and_then(is_quit_prompt).is_some();
+    let open = active_menu.as_ref().and_then(is_quit_prompt) == Some(kind);
     if should_prompt(confirm_quit, open) {
         let (kept, closed) = counts();
         *active_menu = Some(menu(kind, kept, closed));
@@ -191,6 +191,16 @@ mod tests {
         let mut off = None;
         assert!(request(false, &mut off, QuitKind::Detach, || (1, 0)));
         assert!(off.is_none());
+    }
+
+    #[test]
+    fn request_reprompts_when_the_open_quit_prompt_is_for_another_kind() {
+        let mut menu_slot = Some(menu(QuitKind::Detach, 1, 0));
+        assert!(!request(true, &mut menu_slot, QuitKind::Kill, || (2, 1)));
+        assert_eq!(
+            menu_slot.as_ref().and_then(is_quit_prompt),
+            Some(QuitKind::Kill)
+        );
     }
 
     #[test]

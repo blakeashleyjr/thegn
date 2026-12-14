@@ -28,3 +28,7 @@ remote_sync.rs
 # child shell's Command env only. Migrate to testenv::IsolatedState.
 agent_tests.rs
 shell_snippet.rs
+
+# handlers/sidebar_actions.rs (THE-3600): a folder-delete test points XDG_STATE_HOME at a
+# tempdir to observe the persisted file; migrate to IsolatedState.
+handlers/sidebar_actions.rs

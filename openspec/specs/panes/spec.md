@@ -520,6 +520,19 @@ panel content, and MUST NOT take rows from the Lead footer.
 - **WHEN** `[panel] layout_hints = false`
 - **THEN** no Layout keys block is drawn
 
+### Requirement: Removed tabs keep ordinal titles contiguous
+
+When a terminal tab is removed because its pane exits while its workspace is
+parked, remaining ordinal tab titles SHALL match their one-based tab positions,
+while custom titles SHALL be preserved.
+
+#### Scenario: A parked terminal tab exits
+
+- **WHEN** a terminal pane exits while its workspace is parked and its tab is
+  removed
+- **THEN** remaining ordinal tab titles match their one-based tab positions
+- **AND** custom tab titles are preserved
+
 ### Requirement: Tab chips can use an agent's terminal title
 
 When a tab has its default ordinal title, the tab strip SHALL display the

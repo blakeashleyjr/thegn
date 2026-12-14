@@ -1198,6 +1198,7 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
             &mut spec_rx,
             &mut crate::handlers::provision::SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &crate::workspace_pool::WorkspacePool::default(),
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,

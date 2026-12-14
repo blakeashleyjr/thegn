@@ -244,6 +244,20 @@ fn classify_oid(
     }
 }
 
+fn expected_branch_oid(
+    repo_root: &Path,
+    ref_name: &str,
+    verified_tip: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(tip) = verified_tip {
+        return Ok(Some(tip.to_owned()));
+    }
+    classify_oid(local_git_text(
+        repo_root,
+        &["rev-parse", "--verify", "-q", ref_name],
+    ))
+}
+
 fn unreadable_detail(reason: &str) -> String {
     format!(
         "candidate unreadable: {reason}; held without spending an attempt, retry the row once Git is readable"
@@ -534,7 +548,7 @@ pub(crate) fn drive_queue(
                         verified_tip = verified_land_pin(Some(candidate), live_tip.as_deref());
                     }
                     let ref_name = format!("refs/heads/{branch}");
-                    match classify_oid(local_git_text(repo_root, &["rev-parse", &ref_name])) {
+                    match expected_branch_oid(repo_root, &ref_name, verified_tip.as_deref()) {
                         Ok(Some(oid)) => {
                             expected_oids.borrow_mut().insert(key, oid);
                         }
@@ -860,7 +874,7 @@ pub(crate) fn target_stamp_action(
 
 fn expired_recoverable(view: &thegn_core::store::MergeClaimView, now_ms: i64) -> bool {
     matches!(view.phase.as_str(), "claimed_no_child" | "settled")
-        && view.lease_until_ms.is_some_and(|until| until < now_ms)
+        && view.lease_until_ms.is_some_and(|until| until <= now_ms)
 }
 
 /// Recovery uses a claimable status because core validates this field before
@@ -1632,6 +1646,13 @@ fn drive_queue_with(
                             &failure,
                             sandbox,
                         );
+                        if crate::fold_cancel::requested() {
+                            let detail = "merge drain cancelled after stopping the fixer";
+                            set(db, MqStatus::Queued, None, Some(detail));
+                            stop_on_write_error!('attempt);
+                            out.warnings.push(format!("{}: {detail}", item.branch));
+                            break 'attempt;
+                        }
                         if let Some(reason) = verdict.not_started() {
                             let mut refund_failed = false;
                             if let Some(row_claim) = claim.borrow().as_ref() {
@@ -1879,15 +1900,34 @@ fn run_agent(
             "could not compose the fixer prompt".into(),
         );
     };
-    crate::agent_run::run_outcome(&crate::agent_run::AgentTaskRun {
-        kind,
-        worktree,
-        prompt: &prompt,
-        command_template,
-        vars: &vars,
-        timeout_secs: cfg.agent_timeout_secs,
-        sandbox,
-        credential_free: true,
+    run_with_drain_cancellation(|cancel| {
+        crate::agent_run::run_outcome_cancellable(&crate::agent_run::AgentTaskRun {
+            kind,
+            worktree,
+            prompt: &prompt,
+            command_template,
+            vars: &vars,
+            timeout_secs: cfg.agent_timeout_secs,
+            sandbox,
+            credential_free: true,
+        }, cancel)
+    })
+}
+
+fn run_with_drain_cancellation<T: Send>(run: impl FnOnce(&AtomicBool) -> T + Send) -> T {
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let cancel_ref = &cancel;
+        let worker = scope.spawn(move || run(cancel_ref));
+        while !worker.is_finished() {
+            if crate::fold_cancel::requested() {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        worker
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     })
 }
 
@@ -4250,8 +4290,8 @@ mod typed_read_tests {
 
     use super::{
         CandidateUnreadable, Config, DriveActions, Failure, MergeCandidate, MergeQueueConfig,
-        QueueItem, classify_oid, drive_queue, drive_queue_with, local_git_text, unreadable_detail,
-        verified_land_pin,
+        QueueItem, classify_oid, drive_queue, drive_queue_with, expected_branch_oid,
+        local_git_text, run_agent, unreadable_detail, verified_land_pin,
     };
     use thegn_core::git_run::{GitOutcome, GitTextError};
 
@@ -4322,6 +4362,48 @@ mod typed_read_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn fixer_runner_observes_drain_thread_cancellation() {
+        use std::time::{Duration, Instant};
+
+        let worktree = tempfile::tempdir().unwrap();
+        let started = worktree.path().join("fixer-started");
+        let completed = worktree.path().join("fixer-completed");
+        let started_shell = started.display();
+        let completed_shell = completed.display();
+        let cancellation_marker = started.clone();
+        let _scope = crate::fold_cancel::scope(move || cancellation_marker.exists());
+        let cfg = MergeQueueConfig {
+            agent_timeout_secs: 3,
+            ..MergeQueueConfig::default()
+        };
+        let failure = Failure::Gate {
+            target_base: "base".into(),
+            log: "fixture gate failure".into(),
+        };
+        let start = Instant::now();
+        let command = format!("touch {started_shell}; sleep 30; touch {completed_shell}");
+        let verdict = run_agent(
+            &cfg,
+            &command,
+            worktree.path().to_str().unwrap(),
+            "feature",
+            "main",
+            &failure,
+            None,
+        );
+        let elapsed = start.elapsed();
+
+        assert!(started.exists(), "the fixture fixer never started");
+        assert_eq!(
+            verdict,
+            crate::agent_run::AgentRunVerdict::Interrupted("cancelled".into())
+        );
+        assert!(elapsed < Duration::from_secs(2), "cancellation took {elapsed:?}");
+        assert!(!completed.exists(), "the cancelled fixer continued after reap");
+    }
+
     #[test]
     fn queued_tip_read_in_a_non_repository_is_a_failure_not_absence() {
         // This fixture relies on /tmp being outside the checked-out repository so
@@ -4370,18 +4452,68 @@ mod typed_read_tests {
             ],
         );
 
-        let present = classify_oid(local_git_text(
-            dir.path(),
-            &["rev-parse", "--verify", "-q", "refs/heads/main"],
-        ));
+        let present = expected_branch_oid(dir.path(), "refs/heads/main", None);
         assert!(matches!(present, Ok(Some(oid)) if oid.len() == 40 || oid.len() == 64));
         assert!(matches!(
-            classify_oid(local_git_text(
-                dir.path(),
-                &["rev-parse", "--verify", "-q", "refs/heads/nope"],
-            )),
+            expected_branch_oid(dir.path(), "refs/heads/nope", None),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn missing_queued_ref_with_checkout_path_is_not_reported_as_unreadable() {
+        use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
+
+        #[expect(clippy::disallowed_methods, reason = "create an isolated Git fixture")]
+        fn git(dir: &std::path::Path, args: &[&str]) {
+            let status = thegn_core::util::git_cmd(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed with {status}");
+        }
+
+        let repo = tempfile::tempdir_in("/tmp").unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        git(repo.path(), &["config", "user.email", "t@e"]);
+        git(repo.path(), &["config", "user.name", "t"]);
+        std::fs::write(repo.path().join("base.txt"), "base\n").unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"]);
+        let checkout_path = repo.path().join("refs/heads/feat");
+        std::fs::create_dir_all(checkout_path.parent().unwrap()).unwrap();
+        std::fs::write(&checkout_path, "ordinary checkout file\n").unwrap();
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        db.put_worktree("feat", &repo_path, &repo_path, "feat", None, None)
+            .unwrap();
+        db.enqueue_merge(&repo_path, "feat", "main").unwrap();
+        let outcome = drive_queue(
+            &MergeQueueConfig {
+                organize_folders: false,
+                ..MergeQueueConfig::default()
+            },
+            &Config::default(),
+            repo.path(),
+            &db,
+            vec![QueueItem {
+                worktree: repo_path,
+                branch: "feat".into(),
+                location: String::new(),
+            }],
+            |_| {},
+        );
+
+        assert!(
+            !outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("queued branch OID unreadable")),
+            "an absent ref with a matching checkout path was reported unreadable: {:?}",
+            outcome.warnings
+        );
     }
 
     #[test]

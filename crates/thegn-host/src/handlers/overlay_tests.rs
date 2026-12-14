@@ -50,6 +50,7 @@ struct Fixture {
     selection: Option<(u32, crate::copymode::Selection)>,
     dirty: bool,
     capture: bool,
+    forwarded_capture: Option<(u32, Rect)>,
 }
 
 impl Fixture {
@@ -87,6 +88,7 @@ impl Fixture {
             selection: Some((1, crate::copymode::Selection::new((0, 0)))),
             dirty: false,
             capture: false,
+            forwarded_capture: None,
         }
     }
 
@@ -126,6 +128,7 @@ impl Fixture {
             &self.model,
             &mut self.app,
             self.drawer,
+            &mut self.forwarded_capture,
             &mut self.panes,
             &mut self.focus,
             &mut self.session,
@@ -694,6 +697,65 @@ fn tab_drag_capture_owns_pane_release_and_ends_before_the_next_click() {
     // is armed; once the release clears the gesture, its next click is normal.
     assert!(!should_forward_to_pane(true, false, true));
     assert!(should_forward_to_pane(true, false, false));
+}
+
+#[test]
+fn forwarded_pane_capture_keeps_drag_and_release_with_the_pressed_pane() {
+    let first = crate::compositor::Rect {
+        x: 2,
+        y: 3,
+        cols: 8,
+        rows: 5,
+    };
+    let second = crate::compositor::Rect {
+        x: 12,
+        y: 3,
+        cols: 8,
+        rows: 5,
+    };
+    assert_eq!(
+        captured_forwarding_hit(Some((1, first)), true, false, Some((2, second))),
+        Some((1, first))
+    );
+    assert_eq!(
+        captured_forwarding_hit(Some((1, first)), true, true, Some((2, second))),
+        Some((2, second)),
+        "wheel events remain attached to the pane under the pointer"
+    );
+    let mut capture = Some((1, first));
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, Some((2, second))),
+        capture,
+        "cross-pane drag remains with the press owner"
+    );
+    assert_eq!(
+        captured_forwarding_hit(capture, true, true, Some((2, second))),
+        Some((2, second)),
+        "wheel is routed under the pointer without retiring capture"
+    );
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, None),
+        capture,
+        "release outside a reporting pane still reaches the press owner"
+    );
+    capture = None;
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, Some((2, second))),
+        None,
+        "a gesture starting on chrome cannot become an orphan drag"
+    );
+}
+
+#[test]
+fn clicking_drawer_pane_focuses_drawer_zone() {
+    let mut f = Fixture::new();
+    focus_mouse_pane(99, Some(99), &mut f.focus, &mut f.session);
+    assert_eq!(f.focus.zone, Zone::Drawer);
+    assert_eq!(f.session.active_tab().unwrap().focused_pane, 1);
+
+    focus_mouse_pane(2, Some(99), &mut f.focus, &mut f.session);
+    assert_eq!(f.focus.zone, Zone::Center);
+    assert_eq!(f.session.active_tab().unwrap().focused_pane, 2);
 }
 
 #[test]

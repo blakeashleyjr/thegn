@@ -1886,8 +1886,8 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
 /// the Vim/Emacs modes, which live in `default_keymap`) are a no-op. A bad chord
 /// is skipped, never fatal.
 pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
-    let binds: &[(&str, Action)] = match preset.trim().to_ascii_lowercase().as_str() {
-        "vscode" | "vs-code" | "code" => &[
+    let binds: &[(&str, Action)] = match canonical_keymap_preset(preset) {
+        "vscode" => &[
             ("Ctrl p", Action::PaletteFiles),         // quick open: go to file
             ("Ctrl Shift p", Action::OpenPalette),    // command palette
             ("Ctrl Shift f", Action::PaletteContent), // find in files
@@ -1895,7 +1895,7 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
             ("Ctrl Shift e", Action::FocusSidebar),   // explorer focus
             ("Ctrl Shift g", Action::FocusPanel),     // source-control panel
         ],
-        "jetbrains" | "intellij" | "idea" => &[
+        "jetbrains" => &[
             ("Ctrl Shift a", Action::OpenPalette),    // Find Action
             ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
             ("Ctrl Shift f", Action::PaletteContent), // Find in Path: palette content mode
@@ -1909,6 +1909,16 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
                 "keymap_preset {preset}: chord {chord:?}: {e}; skipped"
             ));
         }
+    }
+}
+
+/// Return the canonical name for a built-in keymap preset alias.
+pub(crate) fn canonical_keymap_preset(preset: &str) -> &str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "default" => "default",
+        "vscode" | "vs-code" | "code" => "vscode",
+        "jetbrains" | "intellij" | "idea" => "jetbrains",
+        _ => preset,
     }
 }
 

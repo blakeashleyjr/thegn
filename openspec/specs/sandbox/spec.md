@@ -1601,6 +1601,24 @@ be configurable for users who want one answer every time.
 - **WHEN** the user chooses to start the dormant runtime
 - **THEN** the start command runs off the event loop with progress shown
 - **AND** the backend is re-probed rather than answered from the cached "absent" result
+- **AND** the command shown in the prompt is the command that runs
+- **AND** if no automatic start command is available, the user is told to start it themselves
+  and retry
+
+#### Scenario: A spec batch fails while another menu is open
+
+- **WHEN** a materialize spec batch for the active tab returns a sandbox halt or credential-consent
+  error while another menu is open
+- **THEN** the open menu remains in place, the status line explains the error, and the tab's
+  materialize row is marked failed
+- **AND** if no menu is open, the corresponding sandbox-halt or credential-consent overlay opens
+
+#### Scenario: A dormant runtime has no start command
+
+- **WHEN** the dormant-runtime prompt has no available automatic start action, or a defensive
+  start choice arrives without argv
+- **THEN** no start command runs and the status tells the user to start the runtime themselves and
+  retry
 
 #### Scenario: Continuing on the host
 

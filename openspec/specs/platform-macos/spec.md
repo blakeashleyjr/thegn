@@ -275,6 +275,25 @@ application SHALL target the terminal that is running.
 - **THEN** thegn declines and prints the exact setting to change, rather than
   editing a config the running terminal does not read
 
+#### Scenario: Ghostty font fallback families are preserved
+
+- **WHEN** the font picker changes the active font in a Ghostty config with
+  repeated `font-family` assignments, including an empty reset assignment
+- **THEN** it preserves the reset and replaces the first family in the effective
+  fallback list after the last reset
+
+### Requirement: Manual port forwarding reports requests rejected after a target switch
+
+The port forwarder SHALL report a manual request that cannot start because its
+worktree is no longer the active target.
+
+#### Scenario: A queued manual request is declined after switching targets
+
+- **WHEN** a manual forward request for one worktree is queued and that worktree
+  is no longer the active target when its detected event is handled
+- **THEN** the forwarder does not start a proxy for the old target and reports
+  the refusal in the status line
+
 ### Requirement: The pane-daemon socket fits Darwin's sun_path
 
 The daemon socket path SHALL respect macOS's 104-byte `sun_path` limit, four

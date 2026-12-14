@@ -147,6 +147,8 @@ fn forbidden_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || o[0] == 0
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // protocol assignments
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
                 || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
                 || o[0] >= 240 // reserved
         }
@@ -168,7 +170,13 @@ fn forbidden_ip(ip: IpAddr) -> bool {
                 let v4 = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
                 return forbidden_ip(IpAddr::V4(v4));
             }
-            seg[0] == 0x2002 // 6to4 can tunnel to arbitrary v4
+            // Local-use NAT64 prefix 64:ff9b:1::/48 can be routed to private
+            // IPv4 destinations, so refuse the prefix as well as decoding the
+            // standard 64:ff9b::/96 form above.
+            let nat64_local_use = seg[0] == 0x64 && seg[1] == 0xFF9B && seg[2] == 1;
+            nat64_local_use
+                || (seg[0] == 0x2001 && seg[1] == 0) // Teredo can tunnel to arbitrary v4
+                || seg[0] == 0x2002 // 6to4 can tunnel to arbitrary v4
         }
     }
 }
@@ -773,6 +781,9 @@ mod tests {
             "224.0.0.1",
             "255.255.255.255",
             "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
             "::1",
             "::",
             "fe80::1",
@@ -782,6 +793,8 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "64:ff9b::7f00:1",
+            "64:ff9b:1::a00:1",
+            "2001::1",
             "2002::1",
         ] {
             assert!(forbidden_ip(ip(bad)), "{bad} must be forbidden");

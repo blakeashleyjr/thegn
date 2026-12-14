@@ -2656,7 +2656,11 @@ pub(crate) fn delete_groups_with_mode(
 /// externally); returns its pane ids for the caller to reap. Lands the user
 /// on the workspace's home group. Pure w.r.t. disk/DB so it's unit-testable;
 /// the caller handles the registry row + persist.
-pub(crate) fn prune_vanished_group(session: &mut crate::session::Session, gi: usize) -> Vec<u32> {
+pub(crate) fn prune_vanished_group(
+    session: &mut crate::session::Session,
+    gi: usize,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
+) -> Vec<u32> {
     if gi >= session.worktrees.len() {
         return Vec::new();
     }
@@ -2667,6 +2671,7 @@ pub(crate) fn prune_vanished_group(session: &mut crate::session::Session, gi: us
         .collect();
     session.switch_to(gi);
     session.close_active_group();
+    group_indexed_state.on_group_removed(gi);
     if let Some(hi) = session
         .worktrees
         .iter()
@@ -5968,7 +5973,7 @@ fn dispatch_menu_choice(
         // (re-arm the lazy materialize); they never route through this dispatcher.
         MenuChoice::SandboxRetry
         | MenuChoice::SandboxRunOnHost
-        | MenuChoice::SandboxStartRuntime(_) => {}
+        | MenuChoice::SandboxStartRuntime { .. } => {}
         MenuChoice::ModelCredentialsForward(_)
         | MenuChoice::ModelCredentialsNotNow(_)
         | MenuChoice::ModelCredentialsNever(_) => {}
@@ -7642,6 +7647,8 @@ async fn event_loop<T: Terminal>(
     // THE-661: a bounded latest-per-key slot (key and byte caps), waking the
     // loop only on empty-to-non-empty.
     let (provision_tx, mut provision_inbox) = ProvisionTx::channel(waker.clone());
+    let (sandbox_start_tx, mut sandbox_start_rx) =
+        tokio_mpsc::unbounded_channel::<crate::handlers::provision::SandboxStartOutcome>();
     // Drawer cold-spawn pipeline: policy resolution and PATH/filesystem work
     // run off-loop; the registry channel is the only result boundary.
     let (drawer_registry_tx, mut drawer_registry_rx) =
@@ -7747,6 +7754,7 @@ async fn event_loop<T: Terminal>(
     // media section would otherwise full-recompose the chrome per tick → flicker.
     // Repaint it at most ~1/s; the snapshot data is updated every tick regardless.
     let mut last_media_full: Option<std::time::Instant> = None;
+    let mut media_trailing_full: Option<std::time::Instant> = None;
     let mut media_art_was_visible = false;
     // Throttle the main-checkout self-heal: a `MainRefMoved` can arrive from the
     // ref fs-watcher and the coarse ticker back-to-back; only kick the off-loop
@@ -8409,6 +8417,9 @@ async fn event_loop<T: Terminal>(
     // grid selection). Drags highlight within ONE pane only and auto-copy
     // (OSC 52) on release, zellij-style.
     let mut mouse_left_down = false;
+    // A forwarded mouse-reporting pane owns drag/release until the button is
+    // released, even when the pointer crosses another pane or chrome.
+    let mut forwarded_pane_capture: Option<(u32, Rect)> = None;
     // Pane mouse selection remains armed from press, but the styled grid is
     // frozen only after motion turns that press into a drag.
     let mut mouse_press: Option<(u32, usize, usize, usize, usize, std::time::Instant)> = None;
@@ -9304,6 +9315,11 @@ async fn event_loop<T: Terminal>(
                     &mut panes,
                     &pending_db_tx,
                     &waker,
+                    &mut crate::handlers::tab_keys::GroupIndexedState {
+                        respawn_crash_count: &mut respawn_crash_count,
+                        shell_watchdog_fired: &mut shell_watchdog_fired,
+                        shell_watchdog_extended: &mut shell_watchdog_extended,
+                    },
                 )
             } else {
                 crate::lead::group::jump(
@@ -9533,6 +9549,11 @@ async fn event_loop<T: Terminal>(
                             cfg: keymap.config(),
                             center: chrome.center,
                             confirm_delete: current_config.confirm_delete,
+                            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         },
                         targets,
                     );
@@ -9565,6 +9586,11 @@ async fn event_loop<T: Terminal>(
                             true,
                             &current_config,
                             Some(waker.clone()),
+                            &mut crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         );
                         let orphaned_sids =
                             workspace_pool.retain_groups_for_removed_workspace(&slug);
@@ -9626,6 +9652,11 @@ async fn event_loop<T: Terminal>(
                             cfg: keymap.config(),
                             center: chrome.center,
                             confirm_delete: current_config.confirm_delete,
+                            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         },
                         targets,
                     );
@@ -9647,6 +9678,11 @@ async fn event_loop<T: Terminal>(
                             cfg: keymap.config(),
                             center: chrome.center,
                             confirm_delete: current_config.confirm_delete,
+                            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         },
                         targets,
                     );
@@ -11334,7 +11370,15 @@ async fn event_loop<T: Terminal>(
                 loading_state: &mut loading_state,
                 loading_remote: &mut loading_remote,
                 loading_retired: &mut loading_retired,
+                materialize_inflight: &mut materialize_inflight,
+                materialize_failed: &mut materialize_failed,
+                prewarm_inflight: &mut prewarm_inflight,
+                prewarm_failed: &mut prewarm_failed,
+                halt_dismissed: &mut halt_dismissed,
+                creating_tabs: &mut creating_tabs,
                 respawn_crash_count: &mut respawn_crash_count,
+                shell_watchdog_fired: &mut shell_watchdog_fired,
+                shell_watchdog_extended: &mut shell_watchdog_extended,
                 pending_connect_failures: &mut pending_connect_failures,
                 degraded_at: &mut degraded_at,
                 center_dormant: &mut center_dormant,
@@ -11527,14 +11571,11 @@ async fn event_loop<T: Terminal>(
                                 }
                             };
                             pending_switch.clear_spinner_if_matches(seq, &mut model.status);
-                            if let Some((_, root)) = sb
-                                .create_preview
-                                .take_if(|(preview_seq, _)| *preview_seq == seq)
-                            {
-                                crate::workspace_switch_prep::remove_preview_entry(
-                                    &mut model.sidebar_workspaces,
-                                    &root,
-                                );
+                            if crate::workspace_switch_prep::clear_stale_create_preview(
+                                &mut model.sidebar_workspaces,
+                                &mut sb.create_preview,
+                                seq,
+                            ) {
                                 refresh_tab_model(&mut model, &session, &mut sb);
                             }
                             match route {
@@ -11572,15 +11613,14 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 crate::workspace_switch_prep::SwitchResult::CreatePreview { seq, entry } => {
-                    if pending_switch.current(seq) {
-                        let root = entry.3.clone();
-                        if crate::workspace_switch_prep::preview_sidebar_entry(
+                    if pending_switch.current(seq)
+                        && crate::workspace_switch_prep::preview_sidebar_entry(
                             &mut model.sidebar_workspaces,
-                            entry,
-                        ) {
-                            sb.create_preview = Some((seq, root));
-                            refresh_tab_model(&mut model, &session, &mut sb);
-                        }
+                            entry.clone(),
+                        )
+                    {
+                        sb.create_preview = Some((seq, entry));
+                        refresh_tab_model(&mut model, &session, &mut sb);
                     }
                     dirty = true;
                     continue;
@@ -11608,7 +11648,13 @@ async fn event_loop<T: Terminal>(
                     }
                     continue;
                 }
-                sb.create_preview = None;
+                if crate::workspace_switch_prep::clear_preview_for_cold_switch(
+                    &mut model.sidebar_workspaces,
+                    &mut sb.create_preview,
+                    request.seq,
+                ) {
+                    refresh_tab_model(&mut model, &session, &mut sb);
+                }
                 match result {
                     Err(_) => {
                         model.status = format!(
@@ -11623,11 +11669,10 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                     Ok(prepared) => {
-                        if let Some(status) = &request.after.landed_status {
-                            model.status.clone_from(status);
-                        } else {
-                            model.status.clear();
-                        }
+                        crate::workspace_switch_prep::apply_landed_status(
+                            &request.after,
+                            &mut model.status,
+                        );
                         if std::env::var_os("THEGN_WS_CLEAR").is_some() {
                             clear_on_next_frame = true;
                         }
@@ -11794,6 +11839,11 @@ async fn event_loop<T: Terminal>(
                         &mut session,
                         removed,
                         |id| panes.table.contains_key(&id),
+                        &mut crate::handlers::tab_keys::GroupIndexedState {
+                            respawn_crash_count: &mut respawn_crash_count,
+                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                        },
                     );
                     if let Some(name) = land_on.as_deref() {
                         let current = pending_switch.current(*seq);
@@ -12427,6 +12477,8 @@ async fn event_loop<T: Terminal>(
                 &mut workspace_picker,
                 &mut pending_switch,
                 &switch_result_tx,
+                &workspace_clone_tx,
+                &mut active_menu,
                 &waker,
                 &mut model,
                 &current_config,
@@ -13331,6 +13383,12 @@ async fn event_loop<T: Terminal>(
         ) {
             dirty = true;
         }
+        if crate::handlers::provision::drain_sandbox_start_outcomes(
+            &mut sandbox_start_rx,
+            &mut model.status,
+        ) {
+            dirty = true;
+        }
         // Host-level events: view map for the Hosts UI + the consent modal.
         // THE-657: budgeted (HOST_UI_SOURCE, 32 per drain, lossless); leftovers
         // re-arm the one shared wake below.
@@ -13363,6 +13421,7 @@ async fn event_loop<T: Terminal>(
             &mut spec_rx,
             &mut SpecDrainCtx {
                 session: &mut session,
+                workspace_pool: &workspace_pool,
                 panes: &mut panes,
                 model: &mut model,
                 active_menu: &mut active_menu,
@@ -13836,6 +13895,13 @@ async fn event_loop<T: Terminal>(
             // hydration must not replace it with its empty default.
             let notification_delivery = model.notification_delivery.clone();
             let notification_delivery_configured = model.notification_delivery_configured;
+            let preview_matches_hydration =
+                sb.create_preview.as_ref().is_some_and(|(_, entry)| {
+                    next_model
+                        .sidebar_workspaces
+                        .iter()
+                        .any(|workspace| workspace == entry)
+                });
             next_model.carry_monitor_state_from(&mut model);
             model = next_model;
             model.ctrl_digits_reportable = ctrl_digits_reportable;
@@ -13946,6 +14012,13 @@ async fn event_loop<T: Terminal>(
                 model.sidebar_db_folders = folders;
                 model.sidebar_db_terminals = terms;
                 model.sidebar_workspaces = workspaces;
+            }
+            if crate::workspace_switch_prep::clear_hydrated_preview(
+                &mut sb.create_preview,
+                preview_matches_hydration,
+                &model.sidebar_workspaces,
+            ) {
+                refresh_tab_model(&mut model, &session, &mut sb);
             }
             model.containers = containers;
             crate::handlers::sandbox_panel::stamp_ownership(
@@ -14829,6 +14902,11 @@ async fn event_loop<T: Terminal>(
                         &mut wizard_cmd_tx,
                         generation,
                         &format!("{}: {error}", step.label()),
+                        Some(&mut crate::handlers::tab_keys::GroupIndexedState {
+                            respawn_crash_count: &mut respawn_crash_count,
+                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                        }),
                     ) {
                         model.status =
                             format!("worktree creation failed ({}): {error}", step.label());
@@ -15305,12 +15383,22 @@ async fn event_loop<T: Terminal>(
         // ticks don't storm the chrome) is documented on `drain_snapshots`.
         let media_position_visible =
             chrome.panel.is_some() && panel_ui.open == crate::panel::Section::Media;
+        let media_now = std::time::Instant::now();
+        if !media_position_visible {
+            media_trailing_full = None;
+        } else if crate::media_watch::trailing_full_due(
+            &mut last_media_full,
+            &mut media_trailing_full,
+            media_now,
+        ) {
+            dirty = true;
+        }
         if media_art_was_visible && !media_position_visible {
             crate::media_art::cancel_in_flight();
             panel_ui.media.cancel_art_request();
         }
         media_art_was_visible = media_position_visible;
-        let (media_full, media_bars) = crate::media_watch::drain_snapshots(
+        let (media_full, media_bars, media_deferred) = crate::media_watch::drain_snapshots_at(
             &mut media_rx,
             &mut loop_perf,
             current_config.media.enabled,
@@ -15320,7 +15408,13 @@ async fn event_loop<T: Terminal>(
             &mut panel_ui.media.health,
             media_position_visible,
             &mut last_media_full,
+            media_now,
         );
+        if media_full {
+            media_trailing_full = None;
+        } else if media_deferred {
+            crate::media_watch::schedule_trailing_full(last_media_full, &mut media_trailing_full);
+        }
         model.media_stale = model.panel.media.is_some()
             && panel_ui.media.health == crate::media_watch::MediaHealth::Degraded;
         if let Some(outcome) = crate::media_ctl::take_op_outcome() {
@@ -15915,31 +16009,31 @@ async fn event_loop<T: Terminal>(
         }
         let plugin_backlog = !plugin_rx.is_empty();
         crate::handlers::plugins::flush_alerts(&mut plugins_state);
-        let modals = crate::handlers::plugin_apps::HostModals::from_flags([
-            active_menu.is_some(),
-            palette.is_some(),
-            host_input.is_some(),
-            git_input.is_some(),
-            rollback.is_some(),
-            wizard_ui.is_some(),
-            env_wizard_ui.is_some(),
-            terminal_wizard_ui.is_some(),
-            workspace_picker.is_some(),
-            help_overlay.is_some(),
-            theme_builder.is_some(),
-            monitor.is_some(),
-            diff_view.is_some(),
-            board.is_some(),
-            pr_view.is_some(),
-            bar_detail.is_some(),
-            replay.is_some(),
-            search.is_some(),
-            search_replace.is_some(),
-            onboarding.active(),
-            !which_key.is_empty(),
-            which_key_filter.is_some(),
-            hover_popup.is_some(),
-        ]);
+        let modals = crate::handlers::plugin_apps::HostModals {
+            active_menu: active_menu.is_some(),
+            palette: palette.is_some(),
+            host_input: host_input.is_some(),
+            git_input: git_input.is_some(),
+            rollback: rollback.is_some(),
+            wizard_ui: wizard_ui.is_some(),
+            env_wizard_ui: env_wizard_ui.is_some(),
+            terminal_wizard_ui: terminal_wizard_ui.is_some(),
+            workspace_picker: workspace_picker.is_some(),
+            help_overlay: help_overlay.is_some(),
+            theme_builder: theme_builder.is_some(),
+            monitor: monitor.is_some(),
+            diff_view: diff_view.is_some(),
+            board: board.is_some(),
+            pr_view: pr_view.is_some(),
+            bar_detail: bar_detail.is_some(),
+            replay: replay.is_some(),
+            search: search.is_some(),
+            search_replace: search_replace.is_some(),
+            onboarding: onboarding.active(),
+            which_key: !which_key.is_empty(),
+            which_key_filter: which_key_filter.is_some(),
+            hover_popup: hover_popup.is_some(),
+        };
         dirty |= crate::handlers::plugin_apps::sync(
             &mut app_host,
             &mut plugins_state,
@@ -15953,6 +16047,11 @@ async fn event_loop<T: Terminal>(
             &mut panes,
             &mut model,
             &mut sb,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut respawn_crash_count,
+                shell_watchdog_fired: &mut shell_watchdog_fired,
+                shell_watchdog_extended: &mut shell_watchdog_extended,
+            },
         );
         sb.stamp_deleted(hydration_gen);
         dirty |= applied.changed;
@@ -16173,6 +16272,11 @@ async fn event_loop<T: Terminal>(
                             &mut panes,
                             &groups,
                             &landing,
+                            &mut crate::handlers::tab_keys::GroupIndexedState {
+                                respawn_crash_count: &mut respawn_crash_count,
+                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                            },
                         ) {
                             model.status = format!(
                                 "Worktree dir gone: {} — removed from session",
@@ -16539,6 +16643,47 @@ async fn event_loop<T: Terminal>(
                     );
                     dirty = true;
                 }
+                RefreshKind::IssueBranchRootResolved {
+                    issue_id,
+                    number,
+                    title,
+                    hint,
+                    result,
+                } => match result {
+                    Ok(root) => {
+                        let generation_before = create_gen;
+                        crate::run::begin_worktree_preset(
+                            root,
+                            crate::keymap::NameSpec::Fixed(crate::naming::issue_branch_tail(
+                                &number,
+                                &title,
+                                hint.as_deref(),
+                            )),
+                            None,
+                            None,
+                            None,
+                            keymap.config(),
+                            &mut create_gen,
+                            &create_tx,
+                            &waker,
+                            &mut inflight,
+                            &mut wizard_ui,
+                            &mut model,
+                        );
+                        if create_gen != generation_before {
+                            pending_issue_starts.insert(
+                                create_gen,
+                                crate::handlers::tracker::PendingIssueStart::link_only(issue_id),
+                            );
+                            model.status = format!("Branching worktree for {number}…");
+                            dirty = true;
+                        }
+                    }
+                    Err(error) => {
+                        model.status = error;
+                        dirty = true;
+                    }
+                },
                 // A scheduler envelope should have been admitted and
                 // unwrapped above. Handle a nested envelope explicitly so a
                 // future producer cannot silently bypass the admission fence.
@@ -17485,7 +17630,9 @@ async fn event_loop<T: Terminal>(
                     // Ignore a late event for a worktree we've already switched
                     // away from (its forwards were just torn down) — else we'd
                     // leak a proxy the teardown won't reclaim.
-                    if last_forward_target.as_deref() == Some(worktree.as_str())
+                    let target_is_active =
+                        last_forward_target.as_deref() == Some(worktree.as_str());
+                    if target_is_active
                         && (manual || current_config.forward.should_auto_forward(container_port))
                         && !forward_supervisor.has(&worktree, container_port)
                     {
@@ -17549,11 +17696,30 @@ async fn event_loop<T: Terminal>(
                                 dirty = true;
                             }
                         }
+                    } else if manual
+                        && !target_is_active
+                        && let Some(status) = crate::forward::manual_target_changed_status(
+                            last_forward_target.as_deref(),
+                            &worktree,
+                            container_port,
+                        )
+                    {
+                        model.status = status;
+                        dirty = true;
                     }
                 }
-                crate::forward::ForwardEvent::Refused { worktree, reason } => {
-                    if last_forward_target.as_deref() == Some(worktree.as_str()) {
-                        model.status = format!("Port forwarding paused: {reason}");
+                crate::forward::ForwardEvent::Refused {
+                    worktree,
+                    reason,
+                    kind,
+                } => {
+                    if let Some(status) = crate::forward::refusal_status(
+                        last_forward_target.as_deref(),
+                        &worktree,
+                        &reason,
+                        kind,
+                    ) {
+                        model.status = status;
                         dirty = true;
                     }
                 }
@@ -18993,6 +19159,11 @@ async fn event_loop<T: Terminal>(
         );
         let timeout = crate::idle_poll::fold_deadline(
             timeout,
+            media_trailing_full,
+            std::time::Instant::now(),
+        );
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
             tab_lift.and_then(crate::chrome::tab_lift_deadline),
             std::time::Instant::now(),
         );
@@ -19045,6 +19216,7 @@ async fn event_loop<T: Terminal>(
         };
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
+                let wheel_event = m.mouse_buttons.contains(MouseButtons::VERT_WHEEL);
                 plugins_state.user_input();
                 let dispatch = crate::apps::dispatch_app_tab_input(
                     &app_host,
@@ -19121,6 +19293,7 @@ async fn event_loop<T: Terminal>(
                 // stays captured nor later inserts a path.
                 if left && !mouse_left_down {
                     file_drag = None;
+                    forwarded_pane_capture = None;
                 }
                 let host_drag_active = mouse_selecting;
                 let host_drag_selection = mouse_sel;
@@ -19146,6 +19319,7 @@ async fn event_loop<T: Terminal>(
                     &model,
                     &mut app_host,
                     drawer,
+                    &mut forwarded_pane_capture,
                     &mut panes,
                     &mut focus,
                     &mut session,
@@ -19159,6 +19333,21 @@ async fn event_loop<T: Terminal>(
                     // forward to the pane app (the gesture owns the pointer).
                     pointer_capture,
                 );
+                if matches!(&pre, crate::handlers::overlay::MousePre::Consumed)
+                    && !left
+                    && !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL)
+                    && forwarded_pane_capture.is_some()
+                {
+                    // Deliver the captured release even though the overlay
+                    // consumed it, then retire the gesture state.
+                    crate::handlers::overlay::release_forwarded_capture(
+                        &mut forwarded_pane_capture,
+                        &mut panes,
+                    );
+                    mouse_left_down = false;
+                    mouse_selecting = false;
+                    mouse_sel = None;
+                }
                 if host_drag_active && matches!(&pre, &crate::handlers::overlay::MousePre::Consumed)
                 {
                     if left {
@@ -19734,7 +19923,9 @@ async fn event_loop<T: Terminal>(
                                 None => {}
                             }
                         }
-                        mouse_left_down = left;
+                        if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                            mouse_left_down = left;
+                        }
                         sidebar_dirty = true;
                         bars_dirty = true;
                         dirty = true;
@@ -20091,11 +20282,12 @@ async fn event_loop<T: Terminal>(
                             sb.marked.clear();
                             sb.sync(&mut model);
                         }
-                        focus.zone = crate::focus::Zone::Center;
-                        if let Some(tab) = session.active_tab_mut() {
-                            let op = crate::session::SessionOp::FocusPane { pane: id };
-                            let _ = tab.apply_op(&op);
-                        }
+                        crate::handlers::overlay::focus_mouse_pane(
+                            id,
+                            drawer,
+                            &mut focus,
+                            &mut session,
+                        );
                         let freeze = panes.table.get(&id).and_then(|pane| {
                             crate::copymode::MouseFreeze::capture(pane.emulator())
                         });
@@ -20274,7 +20466,9 @@ async fn event_loop<T: Terminal>(
                                 &panel_ui,
                             );
                             dirty = true;
-                            mouse_left_down = left;
+                            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                                mouse_left_down = left;
+                            }
                             continue;
                         }
                         if let Some((crate::chrome::BarItemId::Widget(id), _)) = &left_hit
@@ -20285,7 +20479,9 @@ async fn event_loop<T: Terminal>(
                             // as the keyboard action.
                             toggle_files_drawer!();
                             dirty = true;
-                            mouse_left_down = left;
+                            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                                mouse_left_down = left;
+                            }
                             continue;
                         }
                         // Click a statusbar item/badge to focus it + open its
@@ -20573,6 +20769,21 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Some(crate::panel::PanelHit::Row(sec, i)) => {
+                                // Resolve hit identity before retargeting a Git
+                                // drill changes the renderer and its index space.
+                                let (source_i, row_i) = if sec
+                                    == crate::panel::Section::Changes
+                                {
+                                    crate::handlers::panel_changes::resolve_change_hit(
+                                        &panel_ui,
+                                        &model,
+                                        i,
+                                        crate::panel::frame::uses_git_full(&panel_ui),
+                                    )
+                                    .unwrap_or((i, i))
+                                } else {
+                                    (i, i)
+                                };
                                 if gitui::GitUi::is_drill(panel_ui.git.focus)
                                     && let Some(view) = sec.home_view()
                                 {
@@ -20601,14 +20812,14 @@ async fn event_loop<T: Terminal>(
                                     );
                                 }
                                 panel_ui.row_mode = true;
-                                panel_ui.cursor = i;
+                                panel_ui.cursor = row_i;
                                 // Mirror into the per-section cursors so the
                                 // action keys hit the row that was clicked —
                                 // without this, click + `d` deleted a DIFFERENT
                                 // branch/commit/stash than the highlighted one.
                                 panel_ui.sync_section_cursors();
                                 if sec == crate::panel::Section::Media {
-                                    if let Some(lease) = panel_ui.media.queue_lease_at(i) {
+                                    if let Some(lease) = panel_ui.media.queue_lease_at(row_i) {
                                         if current_config.media.enabled {
                                             spawn_media_op(
                                                 media_effective_cfg(
@@ -20624,7 +20835,7 @@ async fn event_loop<T: Terminal>(
                                             model.status =
                                                 "Media is off ([media] enabled = false)".into();
                                         }
-                                    } else if let Some(source) = panel_ui.media.source_at(i) {
+                                    } else if let Some(source) = panel_ui.media.source_at(row_i) {
                                         media_player_override = Some(source.to_string());
                                         restart_media_watch(
                                             &mut media_watch,
@@ -20639,14 +20850,21 @@ async fn event_loop<T: Terminal>(
                                     }
                                 } else if sec == crate::panel::Section::Changes {
                                     let deep = panel_ui.width != crate::layout::PanelWidth::Normal;
-                                    let visible =
-                                        crate::panel::visible_change_files(&model.panel, deep);
-                                    if i > visible {
+                                    let filtering = panel_ui.git.filter.as_ref().is_some_and(|f| {
+                                        f.view == crate::panel::gitui::GitView::Files
+                                            && !f.query.is_empty()
+                                    });
+                                    let visible = if filtering {
+                                        model.panel.changes.len()
+                                    } else {
+                                        crate::panel::visible_change_files(&model.panel, deep)
+                                    };
+                                    if source_i > visible {
                                         // Click on an expanded-breakdown entity
                                         // row → drill into its definition, same
                                         // as keyboard Enter.
                                         crate::handlers::panel_changes::open_entity_at(
-                                            i,
+                                            source_i,
                                             visible,
                                             crate::handlers::panel_changes::EntityOpenCtx {
                                                 session: &mut session,
@@ -20663,11 +20881,11 @@ async fn event_loop<T: Terminal>(
                                         let submodule = model
                                             .panel
                                             .changes
-                                            .get(i)
+                                            .get(source_i)
                                             .is_some_and(|row| row.submodule.is_some());
-                                        if i == visible || submodule {
+                                        if source_i == visible || submodule {
                                             crate::handlers::panel_changes::toggle_change_selection(
-                                                i,
+                                                source_i,
                                                 visible,
                                                 &mut panel_ui,
                                                 &model,
@@ -20680,7 +20898,7 @@ async fn event_loop<T: Terminal>(
                                                 hydration_gen,
                                             );
                                         } else {
-                                            panel_ui.cursor = i;
+                                            panel_ui.cursor = row_i;
                                             panel_ui.row_mode = true;
                                             panel_ui.sync_section_cursors();
                                             let wires = GitWires {
@@ -20747,7 +20965,7 @@ async fn event_loop<T: Terminal>(
                                         &model,
                                         &panel_ui.files_collapsed,
                                         &panel_ui.files_filter,
-                                        i,
+                                        row_i,
                                     )
                                     && !entry.is_dir
                                 {
@@ -21158,7 +21376,9 @@ async fn event_loop<T: Terminal>(
                     mouse_drag_started = false;
                     dirty = true;
                 }
-                mouse_left_down = left;
+                if !wheel_event {
+                    mouse_left_down = left;
+                }
             }
             Ok(Some(InputEvent::Key(k))) => {
                 plugins_state.user_input();
@@ -22314,7 +22534,6 @@ async fn event_loop<T: Terminal>(
                         &waker,
                         &mut pending_switch,
                         &switch_result_tx,
-                        &mut active_menu,
                         &mut model,
                         &current_config,
                     );
@@ -23103,10 +23322,14 @@ async fn event_loop<T: Terminal>(
                             }
                             // The one-time wiring offer for an existing user.
                             if let menu::MenuChoice::Confirm { tag, arg } = &choice
-                                && let Some(status) =
+                                && let Some(kinds) =
                                     crate::handlers::onboarding::apply_wire_offer(tag, arg)
                             {
-                                model.status = status;
+                                crate::handlers::onboarding::spawn_wire_offer(
+                                    kinds,
+                                    refresh_tx.clone(),
+                                    waker.clone(),
+                                );
                                 dirty = true;
                                 continue;
                             }
@@ -23242,6 +23465,16 @@ async fn event_loop<T: Terminal>(
                                     &mut halt_dismissed,
                                     &mut center_dormant,
                                     &mut model.status,
+                                    &sandbox_start_tx,
+                                    std::sync::Arc::new({
+                                        let waker = waker.clone();
+                                        move || {
+                                            if let Err(error) = waker.wake() {
+                                                tracing::debug!(target: "thegn::ingress", "runtime start outcome wake failed: {error}");
+                                            }
+                                        }
+                                    }),
+                                    std::sync::Arc::new(crate::sandbox_start::run),
                                 ) {
                                     dirty = true;
                                     continue;
@@ -23315,6 +23548,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     targets,
                                 );
@@ -23451,7 +23689,7 @@ async fn event_loop<T: Terminal>(
                                     &mut model,
                                     arg,
                                     &refresh_tx,
-                                    &waker,
+                                    Some(&waker),
                                 );
                                 dirty = true;
                                 continue;
@@ -23476,6 +23714,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     &name,
                                     &refresh_tx,
@@ -23510,6 +23753,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     targets,
                                     keep_files,
@@ -23585,6 +23833,11 @@ async fn event_loop<T: Terminal>(
                                     keep_files,
                                     &current_config,
                                     Some(waker.clone()),
+                                    &mut crate::handlers::tab_keys::GroupIndexedState {
+                                        respawn_crash_count: &mut respawn_crash_count,
+                                        shell_watchdog_fired: &mut shell_watchdog_fired,
+                                        shell_watchdog_extended: &mut shell_watchdog_extended,
+                                    },
                                 );
                                 if !model.status.contains("failed to start") {
                                     let orphaned_sids =
@@ -23844,7 +24097,9 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // The git filter line eats printable keys while editing.
-                if focus.panel() && panel_ui.git.filter.as_ref().is_some_and(|f| f.editing) {
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
+                    && panel_ui.git.filter.as_ref().is_some_and(|f| f.editing)
+                {
                     let mut consumed = true;
                     match k.key {
                         KeyCode::Enter => {
@@ -23890,7 +24145,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Notifications filter editing.
-                if focus.panel()
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Notifications
                     && panel_ui.notifications_filter_editing
                 {
@@ -23922,7 +24177,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Logs filter editing: intercept printable keys and routing.
-                if focus.panel()
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Logs
                     && panel_ui.logs_filter_editing
                 {
@@ -23957,7 +24212,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Keys filter editing mirrors Logs, including Esc-clears.
-                if focus.panel()
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Keys
                     && panel_ui.keys_filter_editing
                 {
@@ -23990,7 +24245,7 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 // Files filter editing: intercept printable keys and routing.
-                if focus.panel()
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Files
                     && panel_ui.files_filter_editing
                 {
@@ -24023,7 +24278,7 @@ async fn event_loop<T: Terminal>(
                 }
                 // Tests filter editing lives in TestPanelState so it survives
                 // the panel's normal UI refreshes.
-                if focus.panel()
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Tests
                     && panel_ui.tests.filter_editing
                 {
@@ -25114,7 +25369,7 @@ async fn event_loop<T: Terminal>(
                 // so the alert badges past LOC are reachable, Enter opens the
                 // focused item's detail view, Esc returns to the center;
                 // everything else is swallowed (bars never forward to a pane).
-                if focus.bar()
+                if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && !k.modifiers.contains(Modifiers::CTRL)
                     && !k.modifiers.contains(Modifiers::ALT)
                 {
@@ -25221,7 +25476,7 @@ async fn event_loop<T: Terminal>(
                 // While the inline file preview is open, the panel keys
                 // scroll/close it (esc closes, j/k & friends scroll) instead of
                 // walking the file tree behind it.
-                if focus.panel()
+                if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
                     && panel_ui.open == crate::panel::Section::Files
                     && panel_ui.file_preview.is_some()
                 {
@@ -28539,9 +28794,10 @@ async fn event_loop<T: Terminal>(
                     .unwrap_or_default();
                 // Per-program host-action overlay intercepts before the mode
                 // matcher; otherwise fall through to the normal keymap dispatch.
-                let dispatch = if let Some(action) = forced_palette_action.take() {
-                    keymap.reset();
-                    crate::sequence::MatchResult::Matched(action)
+                let dispatch = if let Some(dispatch) =
+                    dispatch_forced_palette_action(&mut keymap, &mut forced_palette_action)
+                {
+                    dispatch
                 } else {
                     match keymap.program_action(&focused_program, &input_key) {
                         Some(action) => {
@@ -30638,6 +30894,7 @@ async fn event_loop<T: Terminal>(
                                     &panes,
                                     focused,
                                     &current_config,
+                                    &refresh_tx,
                                     &waker,
                                 );
                             }
@@ -31395,6 +31652,11 @@ async fn event_loop<T: Terminal>(
                                             false,
                                             &current_config,
                                             Some(waker.clone()),
+                                            &mut crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                                            },
                                         );
                                     if !model.status.contains("failed to start") {
                                         let orphaned_sids = workspace_pool
@@ -31768,6 +32030,11 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
+                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                                            respawn_crash_count: &mut respawn_crash_count,
+                                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                                        },
                                     },
                                     req,
                                 );
@@ -32889,6 +33156,30 @@ fn action_allowed_during_schema_refusal(action: &crate::keymap::Action) -> bool 
     )
 }
 
+fn dispatch_forced_palette_action(
+    keymap: &mut crate::keymap::KeyMap,
+    forced_palette_action: &mut Option<crate::keymap::Action>,
+) -> Option<crate::sequence::MatchResult> {
+    forced_palette_action.take().map(|action| {
+        keymap.reset();
+        crate::sequence::MatchResult::Matched(action)
+    })
+}
+
+fn bar_handler_may_consume_key(
+    focus: &crate::focus::FocusState,
+    forced_palette_action: Option<&crate::keymap::Action>,
+) -> bool {
+    forced_palette_action.is_none() && focus.bar()
+}
+
+fn panel_handler_may_consume_key(
+    focus: &crate::focus::FocusState,
+    forced_palette_action: Option<&crate::keymap::Action>,
+) -> bool {
+    forced_palette_action.is_none() && focus.panel()
+}
+
 /// Choose the copied selection for the focused pane, falling back to its
 /// visible screen when no selection is anchored there.
 fn copy_pane_selection(
@@ -33156,6 +33447,188 @@ mod branch_shortcut_status_tests {
 }
 
 #[cfg(test)]
+mod plugin_action_preemption_tests {
+    #[test]
+    fn bar_and_panel_filters_leave_plugin_actions_for_dispatch() {
+        let source = include_str!("run.rs");
+        assert!(source.contains("if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())"));
+        assert!(source.contains(
+            "if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())\n                    && panel_ui.open == crate::panel::Section::Files\n                    && panel_ui.file_preview.is_some()"
+        ));
+
+        let filters = source
+            .split_once("// The git filter line eats printable keys while editing.")
+            .and_then(|(_, rest)| rest.split_once("// Modal: when the replay overlay is open"))
+            .map(|(filters, _)| filters)
+            .expect("panel filter handlers");
+        assert_eq!(
+            filters
+                .matches("if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())")
+                .count(),
+            6,
+            "every panel filter handler must leave forced plugin actions for dispatch"
+        );
+    }
+
+    #[test]
+    fn plugin_action_key_dispatches_from_bar_and_panel_focus() {
+        use crate::handlers::plugin_apps::{self, KeyRoute};
+        use crate::keymap::{Action, KeyMap, Mode};
+        use crate::sequence::Key;
+
+        let _channel_guard =
+            crate::handlers::plugins::app_tests::channel_guard(thegn_core::channel::Channel::Dev);
+        let cfg = thegn_core::config::Config::default();
+        let mut plugins =
+            crate::handlers::plugins::app_tests::test_state_with_app("route", "app", "route/app");
+        plugins.loading = false;
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = KeyMap::new();
+        let mut settled = false;
+        for _ in 0..4 {
+            if !plugin_apps::sync(
+                &mut app_host,
+                &mut plugins,
+                &mut keymap,
+                Mode::Normal,
+                false,
+                &cfg,
+            ) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "plugin app sync must settle before routing keys");
+        app_host.set_active(crate::apps::ActiveApp::Tile(0));
+        assert!(app_host.active_is_plugin());
+        keymap
+            .insert(Mode::Normal, "j", Action::PluginAppDrafts)
+            .unwrap();
+
+        for zone in [
+            crate::focus::Zone::Masthead,
+            crate::focus::Zone::Statusbar,
+            crate::focus::Zone::Panel,
+        ] {
+            let focus = crate::focus::FocusState {
+                zone,
+                locked: false,
+            };
+            let action = match plugin_apps::route_plugin_key(
+                &mut app_host,
+                &mut keymap,
+                Mode::Normal,
+                Key::char('j'),
+            ) {
+                KeyRoute::Action(action) => action,
+                KeyRoute::Pending | KeyRoute::ToApp => {
+                    panic!("host shortcut must route from {:?} focus", focus.zone)
+                }
+            };
+            assert_eq!(action, Action::PluginAppDrafts);
+            let mut forced_palette_action = Some(action);
+            match zone {
+                crate::focus::Zone::Masthead | crate::focus::Zone::Statusbar => {
+                    assert!(focus.bar());
+                    assert!(!super::bar_handler_may_consume_key(
+                        &focus,
+                        forced_palette_action.as_ref()
+                    ));
+                }
+                crate::focus::Zone::Panel => {
+                    assert!(focus.panel());
+                    assert!(!super::panel_handler_may_consume_key(
+                        &focus,
+                        forced_palette_action.as_ref()
+                    ));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                super::dispatch_forced_palette_action(&mut keymap, &mut forced_palette_action),
+                Some(crate::sequence::MatchResult::Matched(
+                    Action::PluginAppDrafts
+                ))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod plugin_host_modal_snapshot_tests {
+    #[test]
+    fn host_modal_snapshot_names_every_overlay_field() {
+        let source = include_str!("run.rs");
+        let modals = source
+            .split_once("let modals = crate::handlers::plugin_apps::HostModals {")
+            .and_then(|(_, rest)| rest.split_once("\n        };").map(|(literal, _)| literal))
+            .expect("host modal snapshot literal");
+
+        for field in [
+            "active_menu",
+            "palette",
+            "host_input",
+            "git_input",
+            "rollback",
+            "wizard_ui",
+            "env_wizard_ui",
+            "terminal_wizard_ui",
+            "workspace_picker",
+            "help_overlay",
+            "theme_builder",
+            "monitor",
+            "diff_view",
+            "board",
+            "pr_view",
+            "bar_detail",
+            "replay",
+            "search",
+            "search_replace",
+            "onboarding",
+            "which_key",
+            "which_key_filter",
+            "hover_popup",
+        ] {
+            assert!(
+                modals.contains(&format!("            {field}:")),
+                "host modal snapshot omits {field}"
+            );
+        }
+        for expression in [
+            "active_menu: active_menu.is_some()",
+            "palette: palette.is_some()",
+            "host_input: host_input.is_some()",
+            "git_input: git_input.is_some()",
+            "rollback: rollback.is_some()",
+            "wizard_ui: wizard_ui.is_some()",
+            "env_wizard_ui: env_wizard_ui.is_some()",
+            "terminal_wizard_ui: terminal_wizard_ui.is_some()",
+            "workspace_picker: workspace_picker.is_some()",
+            "help_overlay: help_overlay.is_some()",
+            "theme_builder: theme_builder.is_some()",
+            "monitor: monitor.is_some()",
+            "diff_view: diff_view.is_some()",
+            "board: board.is_some()",
+            "pr_view: pr_view.is_some()",
+            "bar_detail: bar_detail.is_some()",
+            "replay: replay.is_some()",
+            "search: search.is_some()",
+            "search_replace: search_replace.is_some()",
+            "onboarding: onboarding.active()",
+            "which_key: !which_key.is_empty()",
+            "which_key_filter: which_key_filter.is_some()",
+            "hover_popup: hover_popup.is_some()",
+        ] {
+            assert!(
+                modals.contains(expression),
+                "host modal snapshot has incorrect overlay expression: {expression}"
+            );
+        }
+        assert!(!modals.contains("from_flags"));
+    }
+}
+
+#[cfg(test)]
 mod forward_review_tests {
     #[test]
     fn manual_forward_uses_detector_target_and_explains_missing_sandbox() {
@@ -33179,6 +33652,20 @@ mod forward_review_tests {
             .expect("forward detector startup");
         assert!(startup.contains("crate::db_task::persist(|db|"));
         assert!(!startup.contains("if keymap.config().forward.auto"));
+    }
+
+    #[test]
+    fn late_manual_detection_reports_status_without_starting_old_target_proxy() {
+        let source = include_str!("run.rs");
+        let event_loop = source
+            .split_once("ForwardEvent::Detected {")
+            .and_then(|(_, rest)| {
+                rest.split_once("ForwardEvent::Refused {")
+                    .map(|(arm, _)| arm)
+            })
+            .expect("detected event arm");
+        assert!(event_loop.contains("if target_is_active"));
+        assert!(event_loop.contains("manual_target_changed_status("));
     }
 }
 

@@ -156,13 +156,14 @@ pub(crate) fn jump_after_restart(
     panes: &mut crate::panes::Panes,
     tx: &tokio::sync::mpsc::UnboundedSender<crate::run::run_pending_db::PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> JumpOutcome {
     if !super::enabled(cfg) || super::disabled_reason(cfg).is_some() {
         return JumpOutcome::Setup;
     }
     let choice = lead_choice();
     crate::handlers::terminal::persist(&choice, tx, waker);
-    reset_lead_group(session, panes, &choice);
+    reset_lead_group(session, panes, &choice, group_indexed_state);
     JumpOutcome::Created
 }
 
@@ -172,6 +173,7 @@ fn reset_lead_group(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     choice: &TerminalChoice,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) {
     // `daemon stop` ends the sessions hosted by the old daemon. Reusing the
     // old Lead tabs would only focus dead PTYs, so install a fresh placeholder
@@ -181,6 +183,7 @@ fn reset_lead_group(
         .iter()
         .position(|w| w.name == LEAD_GROUP_NAME && w.kind == crate::session::GroupKind::Terminal);
     if let Some(i) = existing {
+        group_indexed_state.on_group_replaced(i);
         session.worktrees.remove(i);
         crate::handlers::terminal::push_terminal_group(session, panes, choice);
         let fresh = session
@@ -272,7 +275,19 @@ mod tests {
             active: 0,
         };
 
-        reset_lead_group(&mut session, &mut panes, &lead_choice());
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        reset_lead_group(
+            &mut session,
+            &mut panes,
+            &lead_choice(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
 
         assert_eq!(session.active, 1);
         assert_eq!(session.worktrees[1].name, LEAD_GROUP_NAME);

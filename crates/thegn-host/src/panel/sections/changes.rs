@@ -150,12 +150,8 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
         .is_some()
     {
         rows.push(PanelRow::blank());
-        rows.extend(impact_footer(
-            data,
-            ui,
-            ctx.cols,
-            crate::panel::visible_change_files(data, deep),
-        ));
+        let footer_files = semantic_footer_file_count(data, deep, filtering);
+        rows.extend(impact_footer(data, ui, ctx.cols, footer_files));
     }
     rows.push(PanelRow::blank());
     if super::super::staging::active_worktree_jj(ctx.model) {
@@ -171,6 +167,18 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
         hint_row(&[("↵", "stage lines"), ("space", "stage")])
     });
     rows
+}
+
+fn semantic_footer_file_count(
+    data: &crate::panel::PanelData,
+    deep: bool,
+    filtering: bool,
+) -> usize {
+    if filtering {
+        data.changes.len()
+    } else {
+        crate::panel::visible_change_files(data, deep)
+    }
 }
 
 /// The one-line semantic-impact summary: the `◈ semantic` label, the intra-diff
@@ -773,6 +781,50 @@ mod tests {
         } else {
             panic!("expected Segs");
         }
+    }
+
+    #[test]
+    fn filtered_merge_footer_and_entities_follow_all_change_rows() {
+        use thegn_core::semantic::{EntityChange, EntityKind, EntitySummary, Touch};
+
+        let data = crate::panel::PanelData {
+            changes: vec![
+                ChangeRow {
+                    path: "local.rs".into(),
+                    ..Default::default()
+                },
+                ChangeRow {
+                    path: "incoming.rs".into(),
+                    incoming: true,
+                    ..Default::default()
+                },
+            ],
+            entities: Some(EntitySummary::new(vec![(
+                "local.rs".into(),
+                vec![EntityChange {
+                    kind: EntityKind::Function,
+                    name: "run".into(),
+                    added: 1,
+                    deleted: 0,
+                    touch: Touch::Added,
+                    start_line: 1,
+                }],
+            )])),
+            ..Default::default()
+        };
+        let mut ui = PanelUi {
+            impact_open: true,
+            ..Default::default()
+        };
+        let footer_files = semantic_footer_file_count(&data, false, true);
+        let rows = impact_footer(&data, &ui, 44, footer_files);
+        assert_eq!(rows[0].hit, Some(PanelHit::Row(Section::Changes, 2)));
+        assert!(rows.iter().any(|row| {
+            row.hit == Some(PanelHit::Row(Section::Changes, 3))
+        }));
+
+        ui.impact_open = false;
+        assert_eq!(semantic_footer_file_count(&data, false, false), 1);
     }
 
     #[test]

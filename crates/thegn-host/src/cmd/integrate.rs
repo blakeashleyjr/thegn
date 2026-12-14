@@ -130,9 +130,10 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // its host). In `route_to_host` mode the fold still runs in the target repo's
     // object store, so a remote target must be folded on its own host.
     let push_mode = resolved.remote_mode == thegn_core::config::MergeRemoteMode::Push;
-    if !push_mode {
+    {
         let db = Db::open().context("remote-target guard database unavailable")?;
-        if let Some(msg) = crate::merge_ops::remote_target_guard(&db, &repo_root)? {
+        let guard = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)?;
+        if let Some(msg) = guard {
             outln!("{msg}");
             return Ok(());
         }

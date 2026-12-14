@@ -3,7 +3,7 @@
 use anyhow::{Context, anyhow};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub(crate) struct InstallKey {
     pub(crate) secret: PathBuf,
@@ -314,11 +314,17 @@ fn load_pair(secret: &Path, public: &Path) -> anyhow::Result<InstallKey> {
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "local Nix key generation must wait for its child"
-)]
 fn generate_key() -> anyhow::Result<(String, String)> {
+    generate_key_with_deadline(
+        Command::new("nix"),
+        std::time::Duration::from_secs(5),
+    )
+}
+
+pub(crate) fn generate_key_with_deadline(
+    mut command: Command,
+    deadline: std::time::Duration,
+) -> anyhow::Result<(String, String)> {
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random).context("generate Nix signing key name")?;
     let suffix = random
@@ -326,17 +332,16 @@ fn generate_key() -> anyhow::Result<(String, String)> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let name = format!("thegn-{suffix}-1");
-    let output = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "key",
-            "generate-secret",
-            "--key-name",
-            &name,
-        ])
-        .output()
-        .context("spawn nix key generate-secret")?;
+    command.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "key",
+        "generate-secret",
+        "--key-name",
+        &name,
+    ]);
+    let output = crate::bounded_git_probe::capture_capability(command, deadline, 16 * 1024)
+        .context("run nix key generate-secret")?;
     if !output.status.success() {
         return Err(anyhow!(
             "nix key generate-secret failed: {}",
@@ -344,33 +349,40 @@ fn generate_key() -> anyhow::Result<(String, String)> {
         ));
     }
     let secret = String::from_utf8(output.stdout).context("Nix secret key output is not UTF-8")?;
-    let public = convert_secret_to_public(&secret)?;
+    let public = convert_secret_to_public_with_deadline(
+        Command::new("nix"),
+        &secret,
+        deadline,
+    )?;
     Ok((secret.trim().to_string(), public.trim().to_string()))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "local Nix key conversion must wait for its child"
-)]
 fn convert_secret_to_public(secret: &str) -> anyhow::Result<String> {
-    let mut child = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "key",
-            "convert-secret-to-public",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawn nix key convert-secret-to-public")?;
-    let input_result = match child.stdin.take() {
-        Some(mut stdin) => std::io::Write::write_all(&mut stdin, secret.as_bytes()),
-        None => Err(std::io::Error::other("open Nix key conversion stdin")),
-    };
-    let output = child.wait_with_output()?;
-    input_result?;
+    convert_secret_to_public_with_deadline(
+        Command::new("nix"),
+        secret,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+pub(crate) fn convert_secret_to_public_with_deadline(
+    mut command: Command,
+    secret: &str,
+    deadline: std::time::Duration,
+) -> anyhow::Result<String> {
+    command.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "key",
+        "convert-secret-to-public",
+    ]);
+    let output = crate::bounded_git_probe::capture_capability_with_input(
+        command,
+        Some(secret.to_string()),
+        deadline,
+        16 * 1024,
+    )
+    .context("run nix key convert-secret-to-public")?;
     if !output.status.success() {
         return Err(anyhow!(
             "nix key convert-secret-to-public failed: {}",

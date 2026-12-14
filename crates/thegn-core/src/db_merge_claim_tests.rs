@@ -415,6 +415,32 @@ fn expired_claim_recovers_after_owner_writes_active_status() {
 }
 
 #[test]
+fn admission_recovers_claim_at_the_exact_expiry_millisecond() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir.path().join("claims.sqlite"));
+    let old = db.admit_merge_claim(&request()).unwrap().unwrap();
+    db.replace_merge_status_claimed(&old, "folding", &MergeStatusFields::default())
+        .unwrap();
+
+    let now = 1_000_000_000;
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET claim_lease_until_ms=?1 WHERE worktree=?2",
+            params![now, WT],
+        )
+        .unwrap();
+    let mut next = request();
+    next.lease_until_ms = now + 60_000;
+    let recovered = db
+        .admit_merge_claim_tx_at(&next, "boundary-owner", ClaimIdentity::Registered, Some(now))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(recovered.generation, old.generation + 1);
+    assert_eq!(db.list_merge_queue().unwrap()[0].status, "folding");
+}
+
+#[test]
 fn agent_blocked_rows_are_admissible() {
     let dir = tempfile::tempdir().unwrap();
     let db = fixture(&dir.path().join("claims.sqlite"));

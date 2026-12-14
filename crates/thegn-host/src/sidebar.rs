@@ -3692,11 +3692,31 @@ mod tests {
         (live, vec![feat, newer])
     }
 
+    fn drop_removed_for_sidebar(
+        live: &mut Session,
+        removed: &[String],
+        live_pane: impl Fn(u32) -> bool,
+    ) {
+        let mut crashes = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        crate::workspace_switch_prep::drop_removed_placeholders(
+            live,
+            removed,
+            live_pane,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crashes,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
+    }
+
     #[test]
     fn live_and_dormant_rows_match_when_registry_dropped_a_worktree() {
         let (mut live, dbw) = ghost_fixture();
         let removed = vec!["app/ghost".to_string()];
-        crate::workspace_switch_prep::drop_removed_placeholders(&mut live, &removed, |_| false);
+        drop_removed_for_sidebar(&mut live, &removed, |_| false);
         let dormant = session(vec![], 0);
         let live_rows = app_worktree_rows(&live, &dbw);
         assert_eq!(live_rows, app_worktree_rows(&dormant, &dbw));
@@ -3708,7 +3728,7 @@ mod tests {
     fn removed_worktree_is_never_rendered_live_or_dormant() {
         let (mut live, dbw) = ghost_fixture();
         let removed = vec!["app/ghost".to_string()];
-        crate::workspace_switch_prep::drop_removed_placeholders(&mut live, &removed, |_| false);
+        drop_removed_for_sidebar(&mut live, &removed, |_| false);
         for s in [live, session(vec![], 0)] {
             assert!(
                 !app_worktree_rows(&s, &dbw)
@@ -3724,7 +3744,7 @@ mod tests {
         // tab, failed best-effort registration, background add) stays reachable.
         let (mut live, dbw) = ghost_fixture();
         let removed = vec!["app/ghost".to_string()];
-        crate::workspace_switch_prep::drop_removed_placeholders(&mut live, &removed, |_| true);
+        drop_removed_for_sidebar(&mut live, &removed, |_| true);
         assert!(
             app_worktree_rows(&live, &dbw)
                 .iter()

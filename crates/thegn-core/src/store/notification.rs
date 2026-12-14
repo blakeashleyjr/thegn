@@ -90,6 +90,16 @@ pub trait NotificationStore {
         worktree_path: &str,
     ) -> Result<Option<i64>>;
 
+    /// Append only when no unread row has the exact `(kind, source, message)`.
+    /// Returns the inserted row id; the condition and insert are one statement.
+    fn put_notification_if_unread_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<Option<i64>>;
+
     /// Whether a notification with this `(kind, issue_id)` already exists.
     ///
     /// `put_notification` is a plain insert, so a producer that can be re-run

@@ -166,6 +166,12 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+#### Scenario: A missing queued branch ref is treated as absent
+
+- **WHEN** the drain looks up a queued branch ref that no longer exists
+- **THEN** it records no expected OID and does not warn that the OID is
+  unreadable, even if the checkout contains a file whose path matches the ref
+
 ### Requirement: Queue views prioritize actionable rows
 
 Thegn SHALL order merge-queue view rows by status priority, then by enqueue
@@ -179,6 +185,26 @@ processing order.
 - **WHEN** a queue view contains a newer blocked row and an older ready row
 - **THEN** the blocked row is shown first, with rows of the same priority ordered
   oldest enqueue time first
+
+### Requirement: Expired merge claims recover at their lease boundary
+
+A claim whose lease deadline is at or before the drain's current time SHALL be
+treated as expired for recovery and admission. A live-owner check SHALL require
+the deadline to be strictly later than the current time. Recovery of an expired
+`folding` or `verifying` row SHALL preserve its queue status for the new drain;
+an expired `agent_running` row SHALL remain held because a fixer may still be
+writing the worktree.
+
+#### Scenario: A claim expiring exactly now is recoverable
+
+- **WHEN** a recoverable claim's lease deadline equals the admission clock
+- **THEN** the new drain may acquire the claim without asking the user to remove
+  and re-add the queued row
+
+#### Scenario: An expired agent row is not recovered
+
+- **WHEN** a claim expires while its row is `agent_running`
+- **THEN** the drain leaves the row held because the fixer may still be active
 
 ### Requirement: Host-run merge gate results are labeled untrusted
 
@@ -236,11 +262,17 @@ termination and direct-child reap, and retain the workspace lease until output
 readers settle. If a descendant keeps a pipe open past a configured deadline,
 the readers SHALL be stopped and joined, the reused workspace SHALL be marked
 quarantined, and future gates SHALL allocate a fresh workspace; `thegn doctor`
-SHALL report quarantined workspaces. The gate runner SHALL NOT signal a reaped
-or reused process identity. Filesystem calls that the OS cannot interrupt and
-processes stuck in uninterruptible I/O can delay completion past the command
-deadline; their workspace lease remains quarantined while ownership is
-unresolved.
+SHALL report quarantined workspaces. A process group containing only exited
+zombie members SHALL count as drained for workspace-lease purposes when the
+host can establish that condition conclusively. On Linux, this requires a
+trustworthy procfs view in the caller's PID namespace and inspection of every
+visible thread; an inaccessible, incomplete, or ambiguous procfs observation
+SHALL remain inconclusive and the workspace lease SHALL stay quarantined.
+Other platforms retain their kernel process-group presence result. The gate
+runner SHALL NOT signal a reaped or reused process identity. Filesystem calls
+that the OS cannot interrupt and processes stuck in uninterruptible I/O can
+delay completion past the command deadline; their workspace lease remains
+quarantined while ownership is unresolved.
 
 #### Scenario: Zero explicitly disables the command deadlines
 
@@ -305,6 +337,10 @@ thegn performs the land itself, so the object-DB coherence guarantee and the
 merge guard hold. Each agent invocation SHALL be bounded by
 `agent_timeout_secs`.
 
+Cancellation of the owning drain SHALL be forwarded to an active fixer so the
+fixer's process group is stopped and reaped without waiting for the agent
+timeout.
+
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
@@ -345,6 +381,13 @@ merge guard hold. Each agent invocation SHALL be bounded by
 
 - **WHEN** the agent fails to make the branch landable within `agent_max_attempts`
 - **THEN** the branch is marked `needs_human` and the target is left unchanged
+
+#### Scenario: Drain cancellation stops an active fixer
+
+- **WHEN** shutdown or user cancellation reaches a drain while its fixer is
+  running
+- **THEN** the fixer is interrupted and reaped without waiting for
+  `agent_timeout_secs`
 
 #### Scenario: Agent handoff disabled defers instead
 
@@ -478,6 +521,13 @@ partial fold or failing obscurely.
   repo whose target branch lives on another host
 - **THEN** thegn declines to fold locally and reports the host on which the drain
   must be run (where off-host branch tips are fetched in automatically)
+
+#### Scenario: A malformed target location fails closed
+
+- **WHEN** the target repo has a non-empty, non-local location descriptor that
+  cannot be parsed
+- **THEN** drain, land, and integrate fail with an invalid-location error rather
+  than treating the target as local
 
 ### Requirement: The ambient queue signal lives on the project row, not the bottom bar
 
@@ -954,6 +1004,12 @@ so a stale operator request cannot act on a replacement row.
 - **THEN** it removes every known unclaimed row and retains claimed and unknown rows
 - **AND** it reports the removed count and each retained worktree with its conflict
 
+#### Scenario: Clear reports progress when a later dequeue fails
+
+- **WHEN** a repo clear removes or retains rows and a later dequeue fails
+- **THEN** it reports the removed count, retained claimed rows, and the dequeue
+  cause while preserving the cause for control-API error classification
+
 ### Requirement: The merge queue is manageable from the panel section
 
 thegn SHALL let a user manage the merge queue from the Work ▸ Merge queue
@@ -986,6 +1042,12 @@ addressable so per-row actions target the selected entry.
   `merge land` and the row records the outcome; on any other status the key
   explains itself instead of acting
 
+#### Scenario: Clear confirmation accounts for repo-specific sweep policy
+
+- **WHEN** the user starts clearing landed rows in the panel
+- **THEN** the prompt states that repo policy controls worktree sweeping,
+  regardless of whether the global or repo-specific policy enables expiry
+
 ### Requirement: An in-app drain streams live status transitions
 
 thegn SHALL run the full agent-driven queue drain (the same driver as
@@ -1011,6 +1073,13 @@ second dispatch while one is running MUST be refused with an explanation.
   running
 - **THEN** the dispatch is refused with an "already integrating" notice and no
   second driver starts
+
+#### Scenario: Worker panic releases the in-app drain lock
+
+- **WHEN** an in-app land or drain worker ends unexpectedly before reporting
+  its result
+- **THEN** it reports a worker failure so a later land, drain, or batch fold
+  can run
 
 ### Requirement: Queue state is visible outside the section
 
@@ -1038,6 +1107,18 @@ configuration.
 - **THEN** the statusbar chip turns red, the branch's sidebar row shows the ✋
   chip, and a `queue_needs_human` alert notification is recorded (toast/sound
   per routing rules)
+
+#### Scenario: A persistence notice can be raised again after it is read
+
+- **WHEN** a CLI or TUI drain reports the same persistence failure after its
+  earlier inbox notice was read
+- **THEN** the failure is recorded as a new unread inbox notice
+
+#### Scenario: Distinct unread persistence messages remain distinct
+
+- **WHEN** two persistence failures have messages where one is a prefix of the other
+- **THEN** each exact message is recorded once while unread, and reading one allows
+  that exact message to be recorded again
 
 ### Requirement: Only target advancement authorizes a landed outcome
 

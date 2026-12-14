@@ -286,3 +286,36 @@ fn cleanup_retry_defer_refuses_changed_held_or_unlanded_rows() {
     selected.error_detail = Some(String::new());
     assert!(db.defer_merge_cleanup(&selected, retry.clone()).unwrap());
 }
+
+#[test]
+fn cleanup_retry_defer_allows_missing_result_only_for_identity_repair() {
+    use crate::merge_sweep::CleanupRetry;
+
+    let (db, mut selected) = retry_fixture();
+    db.conn()
+        .execute("UPDATE merge_queue SET result_oid=NULL", [])
+        .unwrap();
+    selected.result_oid = None;
+
+    let ordinary_retry = CleanupRetry {
+        attempts: 1,
+        next_at: 987_654,
+        class_id: None,
+    };
+    assert!(!db
+        .defer_merge_cleanup(&selected, ordinary_retry)
+        .unwrap());
+
+    let identity_retry = CleanupRetry {
+        attempts: 1,
+        next_at: 987_654,
+        class_id: Some("identity".into()),
+    };
+    assert!(db
+        .defer_merge_cleanup(&selected, identity_retry.clone())
+        .unwrap());
+    assert_eq!(
+        db.list_merge_queue().unwrap()[0].error_detail.as_deref(),
+        Some(identity_retry.marker().as_str())
+    );
+}
