@@ -16,7 +16,11 @@
 //! * A verb the provider has no capability for is refused with a typed
 //!   [`WorkerOpError::Unsupported`] before any provider call.
 //! * A completed worker must be `collect`ed before it is `archive`d.
+//! * Spend and slots are admitted before the intent is written (see
+//!   [`budget`]): a metered spawn needs a budget, the daily metered cap and the
+//!   env/global slot leases are checked in the intent's transaction.
 
+pub mod budget;
 pub mod conformance;
 pub mod driver;
 pub mod events;
@@ -32,6 +36,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use thegn_core::worker::{BillingClass, ResultArtifact, WorkerCaps, WorkerSpec, WorkerState};
+use thegn_core::worker_budget::{BudgetRefusal, WorkerLimits};
 
 pub use events::EventKind;
 pub use ledger::WorkerLedger;
@@ -55,6 +60,8 @@ pub mod verb {
     pub const COLLECT: &str = "collect";
     pub const INVENTORY: &str = "inventory";
     pub const ARCHIVE: &str = "archive";
+    pub const SET_BUDGET: &str = "set_budget";
+    pub const BUDGET: &str = "budget";
 }
 
 /// What a provider call can fail with. Only [`Transient`](Self::Transient) and
@@ -223,6 +230,11 @@ pub trait WorkerProvider: Send + Sync {
     fn archive<'a>(&'a self, _worker: &'a ProviderRef) -> PFuture<'a, ()> {
         Box::pin(async { Err(ProviderError::Unsupported(verb::ARCHIVE)) })
     }
+    /// Replace the server-side spend cap (`WorkerCaps::HARD_BUDGET`). A
+    /// worker paused at its cap resumes when the new cap is above its spend.
+    fn set_budget<'a>(&'a self, _worker: &'a ProviderRef, _budget_usd: f64) -> PFuture<'a, ()> {
+        Box::pin(async { Err(ProviderError::Unsupported(verb::SET_BUDGET)) })
+    }
 }
 
 /// Why a runtime operation did not happen.
@@ -242,6 +254,8 @@ pub enum WorkerOpError {
     },
     /// The create has not returned a provider reference yet (intent only).
     NoProviderRef(String),
+    /// Refused by spend or slot policy (nothing was created or changed).
+    Budget(BudgetRefusal),
     Provider(ProviderError),
     Ledger(anyhow::Error),
 }
@@ -256,6 +270,7 @@ impl std::fmt::Display for WorkerOpError {
                 write!(f, "worker {id} is {}; cannot {verb}", state.as_str())
             }
             Self::NoProviderRef(id) => write!(f, "worker {id} has no provider reference yet"),
+            Self::Budget(refusal) => refusal.fmt(f),
             Self::Provider(e) => e.fmt(f),
             Self::Ledger(_) => f.write_str("worker ledger operation failed"),
         }
@@ -271,6 +286,7 @@ impl WorkerOpError {
             Self::Unsupported(_) => E::UnsupportedCapability.code(),
             Self::Unrecorded(_) | Self::NoProviderRef(_) => E::InvalidRequest.code(),
             Self::CollectFirst(_) | Self::WrongState { .. } => E::InvalidTransition.code(),
+            Self::Budget(refusal) => refusal.error().code(),
             Self::Provider(error) => error.stable_code(),
             Self::Ledger(_) => E::Failed.code(),
         }
@@ -282,6 +298,7 @@ impl WorkerOpError {
             Self::Unsupported(_) => E::UnsupportedCapability.message(),
             Self::Unrecorded(_) | Self::NoProviderRef(_) => E::InvalidRequest.message(),
             Self::CollectFirst(_) | Self::WrongState { .. } => E::InvalidTransition.message(),
+            Self::Budget(refusal) => refusal.error().message(),
             Self::Provider(error) => error.safe_summary(),
             Self::Ledger(_) => E::Failed.message(),
         }
@@ -299,7 +316,10 @@ impl From<ProviderError> for WorkerOpError {
 
 impl From<anyhow::Error> for WorkerOpError {
     fn from(error: anyhow::Error) -> Self {
-        Self::Ledger(error)
+        match error.downcast::<BudgetRefusal>() {
+            Ok(refusal) => Self::Budget(refusal),
+            Err(error) => Self::Ledger(error),
+        }
     }
 }
 
@@ -335,6 +355,7 @@ pub struct WorkerRuntime {
     pub(crate) provider: Arc<dyn WorkerProvider>,
     environment: Option<String>,
     provider_account: Option<String>,
+    limits: WorkerLimits,
     drivers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     creating: Arc<Mutex<HashSet<String>>>,
     inventory_retry_until: Arc<Mutex<Option<std::time::Instant>>>,
@@ -347,6 +368,7 @@ impl WorkerRuntime {
             provider,
             environment: None,
             provider_account: None,
+            limits: WorkerLimits::unlimited(),
             drivers: Arc::new(Mutex::new(HashMap::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
             inventory_retry_until: Arc::new(Mutex::new(None)),
@@ -372,10 +394,23 @@ impl WorkerRuntime {
             provider,
             environment: Some(environment.into()),
             provider_account: Some(provider_account.into()),
+            limits: WorkerLimits::unlimited(),
             drivers: Arc::new(Mutex::new(HashMap::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
             inventory_retry_until: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Admit and enforce under `limits` (default: no slot or daily cap; a
+    /// metered spawn still needs a budget).
+    #[must_use]
+    pub fn with_limits(mut self, limits: WorkerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> &WorkerLimits {
+        &self.limits
     }
 
     pub fn ledger(&self) -> &WorkerLedger {
@@ -479,20 +514,36 @@ impl WorkerRuntime {
                 "environment {env} is not configured for this runtime"
             )));
         }
+        let billing = spec.billing.strictest(self.provider.billing_class());
+        thegn_core::worker_budget::check_spawn_budget(billing, spec.budget_usd, &self.limits)
+            .map_err(WorkerOpError::Budget)?;
         self.provider.preflight(&spec).await?;
         let id = new_worker_id()?;
+        let intent = ledger::IntentBudget {
+            billing,
+            budget_usd: spec.budget_usd,
+            max_turns: spec.max_turns,
+            timeout_ms: spec
+                .timeout_secs
+                .map(|secs| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)),
+        };
         // Intent first: if the process dies between here and the bind below,
-        // `reconcile` finds the remote worker by this id.
+        // `reconcile` finds the remote worker by this id. Admission (daily
+        // cap, slot leases) commits in the same transaction.
         let (_, inserted) = self
             .ledger
-            .begin(
-                &id,
-                env,
-                self.provider.provider(),
-                self.provider_account.as_deref().unwrap_or("default"),
-                worktree,
-                base_sha,
-                issue_id,
+            .begin_admitted(
+                [
+                    &id,
+                    env,
+                    self.provider.provider(),
+                    self.provider_account.as_deref().unwrap_or("default"),
+                    worktree,
+                    base_sha,
+                    issue_id,
+                ],
+                intent,
+                self.limits.clone(),
             )
             .await?;
         if !inserted {

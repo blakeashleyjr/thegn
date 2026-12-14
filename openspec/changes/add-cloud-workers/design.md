@@ -30,7 +30,8 @@ The provider adapter owns staging and URI authorization.
 | --- | --- |
 | `Queued` | `Starting`, `Cancelled`, `Failed` |
 | `Starting` | `Running`, `Cancelled`, `Failed` |
-| `Running` | `Completed`, `Cancelled`, `Failed` |
+| `Running` | `Completed`, `Cancelled`, `Failed`, `PausedBudget` |
+| `PausedBudget` | `Running`, `Completed`, `Cancelled`, `Failed` |
 | `Completed` | none |
 | `Failed` | none |
 | `Cancelled` | none |
@@ -112,6 +113,26 @@ created/updated) and the append-only `cloud_worker_events` log.
   before it is archived.
 * `fake-worker` is dev channel only and the reference subject of the
   conformance suite every provider must pass.
+
+## Budget and concurrency (THE-2879)
+
+Schema v127 rebuilds `cloud_workers` so its state CHECK admits
+`paused_budget` (foreign keys are switched off for the rebuild so the event
+log does not cascade away) and adds `billing`, `budget_usd`, `max_turns`,
+`timeout_ms` and `cost_reported_ms`, plus `cloud_worker_slots` (one lease per
+active worker) and `cloud_worker_spend` (per UTC day and worker).
+
+* Admission order: budget policy (`thegn_core::worker_budget`) before any I/O;
+  then, in the intent's transaction, the slot reaper, the daily metered cap and
+  the env/global slot pools. A refusal is typed (`BudgetRefusal`) and names the
+  slot holders.
+* Cost reports are cumulative; the increase over the last report is added to
+  today's bucket. Spend is a lower bound (`≥ $x`) while a live worker has not
+  reported within five minutes.
+* `paused_budget` maps to roster `waiting_human`. A provider still reporting
+  `running` does not resume it; only `raise_budget` does (hard-budget
+  providers get `set_budget` first, others are sent a continue message).
+* A worker past its `timeout` is cancelled by its driver.
 
 ## Home Manager
 

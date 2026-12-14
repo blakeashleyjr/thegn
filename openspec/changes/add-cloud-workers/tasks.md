@@ -30,3 +30,10 @@
   and descriptions, enforce provider egress and doctor warnings, and authorize
   any registered operator approval route. These routes and adapters are absent
   from this checkout.
+- [ ] 11. THE-2879: per-worker budget/max_turns/timeout, `paused_budget`,
+  hard-budget pass-through and thegn-side interrupt, budget raise
+  (`WorkerRuntime::raise_budget`, MCP gated by `agents_may_raise_budget`),
+  per-env and global slot leases with reaper (schema v127), metered daily cap,
+  worker spend on the top bar and budget alerts. The `thegn worker budget`
+  CLI verb and its HTTP/MCP routes remain: no `thegn worker` surface exists in
+  this checkout yet.

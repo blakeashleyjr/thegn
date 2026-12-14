@@ -2072,6 +2072,7 @@ mod tests {
             view,
             cost,
             ai: Default::default(),
+            workers: Default::default(),
         };
         let json = fleet_list_json(&snapshot, agents, Vec::new()).unwrap();
 

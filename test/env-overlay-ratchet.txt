@@ -631,6 +631,7 @@ voice.timeout_seconds
 voice.vocabulary
 # workers.* — routing, spend limits, and model defaults are reviewed operator
 # policy; they must not vary through ambient launcher environment.
+workers.agents_may_raise_budget
 workers.allow_metered
 workers.default_budget_usd
 workers.default_effort

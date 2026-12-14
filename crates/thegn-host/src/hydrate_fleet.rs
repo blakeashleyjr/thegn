@@ -108,6 +108,9 @@ pub(crate) fn spawn_poll(params: PollParams) {
             let _flight = FlightGuard;
             read_or_partial(&cfg)
         };
+        // Worker budget alerts ride the same off-loop cadence as the spend
+        // they report.
+        crate::usage_budget::notify_worker_budgets(&cfg.workers);
         deliver(&tx, &waker, snap, generation.as_ref());
     });
 }
@@ -152,6 +155,7 @@ fn failed_snapshot(reason: &str, now_ms: i64) -> FleetSnapshot {
         ),
         view,
         ai: Default::default(),
+        workers: Default::default(),
     }
 }
 

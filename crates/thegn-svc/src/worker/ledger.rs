@@ -7,7 +7,28 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 use thegn_core::db::Db;
 use thegn_core::db_workers::{CloudWorkerRow, NewCloudWorker, NewWorkerEvent, WorkerEventRow};
-use thegn_core::worker::WorkerState;
+use thegn_core::worker::{BillingClass, WorkerState};
+use thegn_core::worker_budget::{WorkerLimits, WorkerSpend};
+
+/// The spend and limit fields of a worker intent (see [`WorkerLedger::begin_admitted`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntentBudget {
+    pub billing: BillingClass,
+    pub budget_usd: Option<f64>,
+    pub max_turns: Option<u32>,
+    pub timeout_ms: Option<i64>,
+}
+
+impl Default for IntentBudget {
+    fn default() -> Self {
+        Self {
+            billing: BillingClass::Included,
+            budget_usd: None,
+            max_turns: None,
+            timeout_ms: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct WorkerLedger {
@@ -41,7 +62,8 @@ impl WorkerLedger {
         .map_err(|error| anyhow!("worker ledger task failed: {error}"))?
     }
 
-    /// Record the intent (ledger row + roster row) before the provider create.
+    /// Record an included, unlimited intent (ledger row + roster row + slot)
+    /// before the provider create. See [`begin_admitted`](Self::begin_admitted).
     #[allow(clippy::too_many_arguments)] // one column per ledger field, mirrored by the roster row
     pub async fn begin(
         &self,
@@ -53,6 +75,41 @@ impl WorkerLedger {
         base_sha: &str,
         issue_id: &str,
     ) -> Result<(CloudWorkerRow, bool)> {
+        self.begin_admitted(
+            [
+                id,
+                env,
+                provider,
+                provider_account,
+                worktree,
+                base_sha,
+                issue_id,
+            ],
+            IntentBudget::default(),
+            WorkerLimits::unlimited(),
+        )
+        .await
+    }
+
+    /// Record the intent after admitting it under `limits` (daily metered
+    /// cap, env and global slot leases), all in one transaction. `fields` is
+    /// `[id, env, provider, provider_account, worktree, base_sha, issue_id]`.
+    /// A refusal downcasts to [`thegn_core::worker_budget::BudgetRefusal`].
+    pub async fn begin_admitted(
+        &self,
+        fields: [&str; 7],
+        budget: IntentBudget,
+        limits: WorkerLimits,
+    ) -> Result<(CloudWorkerRow, bool)> {
+        let [
+            id,
+            env,
+            provider,
+            provider_account,
+            worktree,
+            base_sha,
+            issue_id,
+        ] = fields;
         let (id, env, provider, provider_account, worktree, base_sha, issue_id) = (
             id.to_string(),
             env.to_string(),
@@ -63,17 +120,46 @@ impl WorkerLedger {
             issue_id.to_string(),
         );
         self.with(move |db| {
-            db.cloud_worker_begin(NewCloudWorker {
-                id: &id,
-                env: &env,
-                provider: &provider,
-                provider_account: &provider_account,
-                worktree: &worktree,
-                base_sha: &base_sha,
-                issue_id: &issue_id,
-            })
+            db.cloud_worker_begin(
+                NewCloudWorker {
+                    id: &id,
+                    env: &env,
+                    provider: &provider,
+                    provider_account: &provider_account,
+                    worktree: &worktree,
+                    base_sha: &base_sha,
+                    issue_id: &issue_id,
+                    billing: budget.billing,
+                    budget_usd: budget.budget_usd,
+                    max_turns: budget.max_turns,
+                    timeout_ms: budget.timeout_ms,
+                },
+                &limits,
+            )
         })
         .await
+    }
+
+    /// Reclaim slot leases whose worker is terminal or gone.
+    pub async fn reap_slots(&self) -> Result<Vec<String>> {
+        self.with(|db| db.cloud_worker_reap_slots()).await
+    }
+
+    pub async fn slot_holders(&self, env: Option<&str>) -> Result<Vec<String>> {
+        let env = env.map(str::to_string);
+        self.with(move |db| db.cloud_worker_slot_holders(env.as_deref()))
+            .await
+    }
+
+    pub async fn raise_budget(&self, id: &str, by_usd: f64) -> Result<f64> {
+        let id = id.to_string();
+        self.with(move |db| db.cloud_worker_raise_budget(&id, by_usd))
+            .await
+    }
+
+    pub async fn spend_today(&self) -> Result<WorkerSpend> {
+        self.with(|db| db.cloud_worker_spend_today(thegn_core::util::now_ms()))
+            .await
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<CloudWorkerRow>> {

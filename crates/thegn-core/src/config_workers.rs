@@ -38,7 +38,11 @@ pub struct WorkersConfig {
     /// Default model effort.
     pub default_effort: WorkerEffort,
     /// Optional per-worker budget in USD. Zero means no global budget override.
+    /// A metered worker without any budget is refused.
     pub default_budget_usd: f64,
+    /// Let agents raise a worker budget through MCP. CLI and HTTP raises
+    /// (write scope) are always allowed. Disabled by default.
+    pub agents_may_raise_budget: bool,
 }
 
 impl WorkersConfig {
@@ -69,6 +73,7 @@ impl Default for WorkersConfig {
             default_model: String::new(),
             default_effort: WorkerEffort::Medium,
             default_budget_usd: 0.0,
+            agents_may_raise_budget: false,
         }
     }
 }
@@ -83,6 +88,7 @@ mod tests {
         assert_eq!(defaults.route, WorkerRoute::Auto);
         assert!(!defaults.allow_metered);
         assert_eq!(defaults.metered_daily_usd, 0.0);
+        assert!(!defaults.agents_may_raise_budget);
         let configured: WorkersConfig = toml::from_str(
             r#"route = "included"
 allow_metered = true

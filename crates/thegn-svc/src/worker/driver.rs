@@ -118,7 +118,25 @@ impl WorkerRuntime {
                     .get(id)
                     .await?
                     .is_some_and(|row| row.state.is_terminal());
-                Ok(if updated { Tick::Done } else { Tick::Polled })
+                if updated {
+                    return Ok(Tick::Done);
+                }
+                match self.enforce_limits(id).await {
+                    Ok(true) => Ok(Tick::Done),
+                    Ok(false) => Ok(Tick::Polled),
+                    Err(super::WorkerOpError::Provider(ProviderError::RateLimited {
+                        retry_after,
+                    })) => Ok(Tick::Backoff(Some(retry_after))),
+                    Err(error) => {
+                        tracing::debug!(
+                            worker = id,
+                            code = error.stable_code(),
+                            "worker limit enforcement failed: {}",
+                            error.safe_summary()
+                        );
+                        Ok(Tick::Backoff(None))
+                    }
+                }
             }
             Err(ProviderError::RateLimited { retry_after }) => Ok(Tick::Backoff(Some(retry_after))),
             Err(ProviderError::NotFound) => {
@@ -180,6 +198,7 @@ impl WorkerRuntime {
                 match &event.kind {
                     super::EventKind::State(state) => new_state = Some(*state),
                     super::EventKind::Cost(usd) => cost = Some(*usd),
+                    super::EventKind::BudgetReached => new_state = Some(WorkerState::PausedBudget),
                     _ => {}
                 }
             }
@@ -190,7 +209,12 @@ impl WorkerRuntime {
         }
         let open = self.ledger.open_approvals(id).await.map_err(ledger_err)?;
         let waiting = !open.is_empty();
-        let state = new_state.unwrap_or(row.state);
+        let mut state = new_state.unwrap_or(row.state);
+        // Only a budget raise resumes a worker paused at its cap: a provider
+        // still reporting `running` (thegn interrupted it) does not.
+        if row.state == WorkerState::PausedBudget && state == WorkerState::Running {
+            state = WorkerState::PausedBudget;
+        }
         self.ledger
             .apply_state_walk(id, state, waiting, cost, None)
             .await
@@ -232,7 +256,8 @@ pub fn spawn_driver(runtime: &WorkerRuntime, id: String, config: DriverConfig) -
     tokio::spawn(drive_worker(runtime.clone(), id, config))
 }
 
-/// After a restart: resolve crash-window intents, then drive every
+/// After a restart: resolve crash-window intents, reclaim stale slot leases,
+/// then drive every
 /// live worker of this provider and any terminal worker with events to drain.
 pub async fn reattach_all(
     runtime: &WorkerRuntime,
@@ -246,6 +271,16 @@ pub async fn reattach_all(
             "worker reconcile at reattach failed: {}",
             error.safe_summary()
         );
+    }
+    // The slot reaper: leases whose worker is terminal or gone are reclaimed.
+    match runtime.ledger.reap_slots().await {
+        Ok(reclaimed) if !reclaimed.is_empty() => tracing::info!(
+            target: "thegn::worker",
+            reclaimed = reclaimed.len(),
+            "reclaimed worker slot leases"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(target: "thegn::worker", %error, "worker slot reaper failed"),
     }
     let provider = runtime.provider.provider().to_string();
     Ok(runtime

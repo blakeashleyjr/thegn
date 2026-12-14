@@ -936,7 +936,19 @@ and are bounded by `metered_daily_usd`; zero daily spend disables metered
 dispatch. `min_headroom_pct` must be 0–100. `max_active = 0` disables all
 dispatch, while `default_model`, `default_effort`, and `default_budget_usd`
 provide request defaults (`default_budget_usd = 0` means no global budget
-override). Worker settings do not add
+override). A metered worker must end up with a budget (per spawn, per env or
+`default_budget_usd`); there is no unlimited default. Today's metered spend
+(UTC) is summed from provider cost reports, and a metered spawn is refused once
+it reaches `metered_daily_usd`. Active workers hold slot leases against the
+global `max_active` and an agent-only env's own `[env.<name>.provider]
+max_active` (0 = global cap only); a refusal names the workers holding the
+slots, and a slot is released when its worker finishes, fails or is
+cancelled. A worker that reaches its budget pauses (`paused_budget`):
+providers with a server-side cap stop it themselves, others are interrupted by
+thegn. `thegn worker budget <id> --raise <usd>` adds to the cap and resumes it;
+agents may only do this over MCP with `agents_may_raise_budget = true`.
+Worker spend today shows on the top bar's `fleet` meter as `wk $x` (`wk ≥ $x`
+while a cost report is stale). Worker settings do not add
 provider support or enable a provider by themselves.
 
 The complete key-by-key documentation is the generated

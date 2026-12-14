@@ -39,6 +39,10 @@ struct FakeWorker {
     pending: VecDeque<EventKind>,
     archived: bool,
     cancels: u32,
+    interrupts: u32,
+    /// Server-side cap (spawn `budget_usd`, then `set_budget`).
+    budget: Option<f64>,
+    max_turns: Option<u32>,
 }
 
 struct Inner {
@@ -167,6 +171,9 @@ impl FakeWorkerProvider {
             match kind {
                 EventKind::State(state) => w.state = *state,
                 EventKind::Cost(usd) => w.cost = *usd,
+                EventKind::BudgetReached if !w.state.is_terminal() => {
+                    w.state = WorkerState::PausedBudget;
+                }
                 _ => {}
             }
         }
@@ -177,6 +184,24 @@ impl FakeWorkerProvider {
         let mut inner = self.lock();
         Self::apply_kind(&mut inner, worker, &kind);
         Self::push_event(&mut inner, worker, kind);
+    }
+
+    pub fn interrupt_calls(&self, worker: &str) -> u32 {
+        self.lock().workers.get(worker).map_or(0, |w| w.interrupts)
+    }
+
+    /// The server-side cap the fake holds for `worker`.
+    pub fn budget_of(&self, worker: &str) -> Option<f64> {
+        self.lock().workers.get(worker).and_then(|w| w.budget)
+    }
+
+    pub fn max_turns_of(&self, worker: &str) -> Option<u32> {
+        self.lock().workers.get(worker).and_then(|w| w.max_turns)
+    }
+
+    /// Every remote worker's reference, in creation order.
+    pub fn refs(&self) -> Vec<String> {
+        self.lock().workers.keys().cloned().collect()
     }
 
     fn create(inner: &mut Inner, token: Option<String>) -> String {
@@ -193,6 +218,9 @@ impl FakeWorkerProvider {
                 pending,
                 archived: false,
                 cancels: 0,
+                interrupts: 0,
+                budget: None,
+                max_turns: None,
             },
         );
         reference
@@ -241,6 +269,11 @@ impl WorkerProvider for FakeWorkerProvider {
             return ready(Err(ProviderError::Transient("connection reset".into())));
         }
         let reference = Self::create(&mut inner, Some(request.worker_id.clone()));
+        let hard_budget = inner.caps.contains(WorkerCaps::HARD_BUDGET);
+        if let Some(w) = inner.workers.get_mut(&reference) {
+            w.budget = request.spec.budget_usd.filter(|_| hard_budget);
+            w.max_turns = request.spec.max_turns;
+        }
         ready(Ok(ProviderRef(reference)))
     }
 
@@ -310,9 +343,10 @@ impl WorkerProvider for FakeWorkerProvider {
         if let Some(error) = Self::take_failure(&mut inner, verb::INTERRUPT) {
             return ready(Err(error));
         }
-        if !inner.workers.contains_key(&worker.0) {
+        let Some(w) = inner.workers.get_mut(&worker.0) else {
             return ready(Err(ProviderError::NotFound));
-        }
+        };
+        w.interrupts += 1;
         Self::push_event(
             &mut inner,
             &worker.0,
@@ -421,6 +455,35 @@ impl WorkerProvider for FakeWorkerProvider {
             }
             None => ready(Err(ProviderError::NotFound)),
         }
+    }
+
+    fn set_budget<'a>(&'a self, worker: &'a ProviderRef, budget_usd: f64) -> PFuture<'a, ()> {
+        ready(self.set_budget_now(worker, budget_usd))
+    }
+}
+
+impl FakeWorkerProvider {
+    fn set_budget_now(&self, worker: &ProviderRef, budget_usd: f64) -> Result<(), ProviderError> {
+        let mut inner = self.lock();
+        if let Some(error) = Self::take_failure(&mut inner, verb::SET_BUDGET) {
+            return Err(error);
+        }
+        if !inner.caps.contains(WorkerCaps::HARD_BUDGET) {
+            return Err(ProviderError::Unsupported(verb::SET_BUDGET));
+        }
+        let Some(w) = inner.workers.get_mut(&worker.0) else {
+            return Err(ProviderError::NotFound);
+        };
+        w.budget = Some(budget_usd);
+        if w.state == WorkerState::PausedBudget && w.cost < budget_usd {
+            w.state = WorkerState::Running;
+            Self::push_event(
+                &mut inner,
+                &worker.0,
+                EventKind::State(WorkerState::Running),
+            );
+        }
+        Ok(())
     }
 }
 

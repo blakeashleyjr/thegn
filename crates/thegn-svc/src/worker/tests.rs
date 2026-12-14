@@ -21,6 +21,8 @@ fn spec() -> WorkerSpec {
         model: None,
         effort: None,
         budget_usd: None,
+        max_turns: None,
+        timeout_secs: None,
         bundle_ref: None,
         output_branch: None,
         billing: BillingClass::Included,

@@ -332,6 +332,10 @@ pub struct EnvProviderConfig {
     /// the spend guardrail enforced at create (0 = no cap for sprites, 5 for
     /// VPS).
     pub max_instances: u32,
+    /// Agent-only (cloud worker) envs: this env's cap on active workers, held
+    /// as slot leases alongside the global `[workers] max_active`. `0` ⇒ only
+    /// the global cap applies.
+    pub max_active: u32,
     /// Fly and VPS providers: ceiling on any instance's lifetime in seconds;
     /// their reaper destroys older ones (a VPS bills until destroyed — there is
     /// no free suspended state). Sprites: enforced in the background only with
@@ -430,6 +434,7 @@ impl EnvProviderConfig {
             && !self.gpu
             && !self.nvme
             && self.max_instances == 0
+            && self.max_active == 0
             && self.max_lifetime_secs == 0
             && self.hibernate == HibernateMode::Auto
             && self.hibernate_idle_secs == 0

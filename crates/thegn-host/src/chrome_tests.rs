@@ -6629,6 +6629,7 @@ fn fleet_snap(
             ..FleetCost::default()
         },
         ai: Default::default(),
+        workers: Default::default(),
     }
 }
 
@@ -6657,6 +6658,26 @@ fn fleet_widget_shows_sprites_usage_spend_as_an_estimate() {
     assert_eq!(
         fleet_widget(&idle, false),
         Some(("$0.00/h".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_shows_worker_spend_today_and_marks_stale_reports() {
+    use thegn_core::worker_budget::WorkerSpend;
+    let mut snap = fleet_snap(0, 0.0, 0, 0);
+    snap.workers = WorkerSpend {
+        today_usd: 1.5,
+        metered_today_usd: 1.5,
+        stale: false,
+    };
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("$0.00/h wk $1.50".to_string(), false))
+    );
+    snap.workers.stale = true;
+    assert_eq!(
+        fleet_widget(&snap, false).map(|(t, _)| t),
+        Some("$0.00/h wk ≥ $1.50".to_string())
     );
 }
 

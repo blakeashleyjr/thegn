@@ -47,7 +47,10 @@ fn spec(billing: BillingClass) -> WorkerSpec {
         prompt: "conformance".into(),
         model: None,
         effort: None,
-        budget_usd: None,
+        // Metered work must carry a budget (THE-2879).
+        budget_usd: (billing == BillingClass::Metered).then_some(5.0),
+        max_turns: None,
+        timeout_secs: None,
         bundle_ref: None,
         output_branch: None,
         billing,
@@ -391,4 +394,28 @@ pub async fn run_all(fresh: &dyn Fn() -> Arc<dyn Subject>) {
     reconnect_dedupe(&*fresh()).await;
     unsupported_verb_is_typed_refusal(&*fresh()).await;
     collect_before_archive(&*fresh()).await;
+    metered_spawn_without_budget_refused(&*fresh()).await;
+}
+
+/// A metered request without a budget is refused before any ledger row or
+/// provider call, whatever the provider's own billing class.
+async fn metered_spawn_without_budget_refused(subject: &dyn Subject) {
+    let rt = runtime(subject);
+    let request = WorkerSpec {
+        budget_usd: None,
+        ..spec(BillingClass::Metered)
+    };
+    let error = rt
+        .spawn("build-host-1", request, "wt/conf", "0123abc", "worker:conf")
+        .await
+        .expect_err("metered spawn without a budget must be refused");
+    assert!(
+        matches!(
+            error,
+            WorkerOpError::Budget(thegn_core::worker_budget::BudgetRefusal::MissingBudget)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.stable_code(), "budget_exceeded");
+    assert!(rt.ledger().list(None).await.unwrap().is_empty());
 }

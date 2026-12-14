@@ -117,7 +117,11 @@ migration_executable = ""
 # metered_daily_usd = 0.0
 # default_model = ""
 # default_effort = "medium" # low | medium | high | max
-# default_budget_usd = 0.0
+# default_budget_usd = 0.0       # a metered worker without any budget is refused
+# agents_may_raise_budget = false # let MCP raise a worker budget (CLI/HTTP always can)
+# Per agent-only env: [env.<name>.provider] max_active = N caps that env's
+# active workers (0 = only the global max_active). Slots are leases released
+# when a worker reaches a terminal state.
 
 [ui]
 # TUI language: a BCP-47 code (e.g. "en-US", "ja-JP") or "auto". Selection
@@ -4185,6 +4189,8 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # auto_provision = false         # create on first open (opt-in: real money)
 # # max_instances = 5              # hard cap on concurrently-managed instances
 # #                                #   (0 ⇒ this default) — the spend guardrail
+# # max_active = 0                 # agent-only envs: active cloud-worker cap
+# #                                #   (0 ⇒ only [workers] max_active)
 # # max_lifetime_secs = 0          # destroy instances older than this (0 = off);
 # #                                #   the hard ceiling for forgotten sandboxes
 # # hibernate = "auto"             # snapshot-then-destroy when idle: auto (ON

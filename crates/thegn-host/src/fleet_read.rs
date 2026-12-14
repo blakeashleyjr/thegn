@@ -39,6 +39,9 @@ pub(crate) struct FleetSnapshot {
     /// Metered AI spend from the model proxy's audit rows. Default (all zero)
     /// when the proxy has recorded nothing or its database cannot be read.
     pub(crate) ai: thegn_core::proxy::stats::AiSpend,
+    /// Cloud-worker spend recorded today from provider cost reports
+    /// (THE-2879). Already folded into `cost.today`.
+    pub(crate) workers: thegn_core::worker_budget::WorkerSpend,
 }
 
 /// Inventory every provider env and price the result at "now".
@@ -48,11 +51,14 @@ pub(crate) fn read(cfg: &Config) -> Result<FleetSnapshot> {
     let mut cost = priced(cfg, &view, generated_ms);
     apply_sprites(cfg, &view, &mut cost, generated_ms);
     let ai = ai_spend_now(generated_ms);
+    let workers = worker_spend_now(generated_ms);
+    cost.today += workers.today_usd;
     Ok(FleetSnapshot {
         generated_ms,
         view,
         cost,
         ai,
+        workers,
     })
 }
 
@@ -171,6 +177,17 @@ fn ai_spend_now(now_ms: i64) -> thegn_core::proxy::stats::AiSpend {
         })
         .unwrap_or_default();
     thegn_core::proxy::stats::ai_spend(&rows, now_ms, fleet_cost::utc_day_start_ms(now_ms), month)
+}
+
+/// Today's cloud-worker spend from the worker ledger. Zero when the database
+/// is missing or unreadable.
+fn worker_spend_now(now_ms: i64) -> thegn_core::worker_budget::WorkerSpend {
+    thegn_core::db::Db::open_read_only_current()
+        .and_then(|db| match db {
+            Some(db) => db.cloud_worker_spend_today(now_ms),
+            None => Ok(Default::default()),
+        })
+        .unwrap_or_default()
 }
 
 /// Price a view at `now_ms` and record its `[placement.fleet_budget]`
