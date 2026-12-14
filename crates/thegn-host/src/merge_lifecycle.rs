@@ -1333,13 +1333,9 @@ pub(crate) fn spawn_reconcile_removed_tabs(
                 return;
             }
         };
-        if let Some(db) = sampled_db {
-            for path in &gone {
-                if let Err(error) = db.del_worktree(path) {
-                    tracing::warn!(%error, path, "could not clear vanished worktree cache row");
-                }
-            }
-        }
+        // Closing the vanished session group must not hide the folder-gone
+        // registry row; the user may still want to inspect or forget it.
+        drop(sampled_db);
         let vanished: Vec<VanishedGroup> = groups
             .into_iter()
             .filter(|group| gone.iter().any(|path| path == &group.path))

@@ -2393,6 +2393,13 @@
       "changes": [
         "resumable-vps-image-bake"
       ]
+    },
+    {
+      "issue": "THE-3076",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3076-confirmed-gone-forget"
+      ]
     }
   ]
 }

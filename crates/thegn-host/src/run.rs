@@ -78,6 +78,47 @@ pub(crate) fn apply_pr_action_status(
     *statusbar_dirty = true;
 }
 
+fn forget_confirmed_gone_worktrees(
+    db: &thegn_core::db::Db,
+    repo_path: &str,
+    paths: &[String],
+    config: &thegn_core::config::Config,
+) -> Result<usize> {
+    let mut ambient_cache = std::collections::HashMap::new();
+    let mut git_cache = std::collections::HashMap::new();
+    let mut removed = 0usize;
+    for path in paths {
+        let Some(row) = db.worktree_record(path)? else {
+            continue;
+        };
+        if row.repo_root != repo_path {
+            continue;
+        }
+        let remote = crate::hydrate::row_is_remote_effective(
+            db,
+            config,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
+        if remote {
+            continue;
+        }
+        let git_listed = crate::hydrate::git_listing_probe(
+            &row.repo_root,
+            &row.worktree,
+            &mut git_cache,
+        );
+        if crate::hydrate::confirmed_gone_forget(&row.worktree, &row.repo_root, git_listed)
+            && db.forget_worktree_record_if_unchanged(&row)?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
     admitted
         .compare_exchange(
@@ -9838,6 +9879,59 @@ async fn event_loop<T: Terminal>(
                         HostInputKind::RenameFolder { folder_id },
                     ));
                     model.status = "Rename folder: edit the name (Esc cancels)".into();
+                    dirty = true;
+                    continue;
+                }
+                SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    let count = paths.len();
+                    let forget_config = current_config.clone();
+                    let refresh = refresh_tx.clone();
+                    let forget_waker = waker.clone();
+                    let _forget_task = tokio::task::spawn_blocking(move || {
+                        let result = thegn_core::db::Db::open().and_then(|db| {
+                            forget_confirmed_gone_worktrees(
+                                &db,
+                                &repo_path,
+                                &paths,
+                                &forget_config,
+                            )
+                        });
+                        match result {
+                            Ok(removed) => {
+                                tracing::info!(
+                                    target: "thegn::sidebar",
+                                    count = removed,
+                                    repo = %repo_path,
+                                    "forgot gone worktree rows"
+                                );
+                                if let Err(error) = refresh.send(RefreshKind::Model) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not refresh after forgetting gone worktrees");
+                                }
+                                let noun = if removed == 1 { "row" } else { "rows" };
+                                if let Err(error) = refresh.send(RefreshKind::PrActionStatus(
+                                    format!("Forgot {removed} gone worktree {noun}"),
+                                )) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not report forgotten worktree rows");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "thegn::sidebar", %error, "could not forget gone worktree rows");
+                                if let Err(send_error) = refresh.send(RefreshKind::PrActionStatus(
+                                    format!("Could not forget gone worktree rows: {error}"),
+                                )) {
+                                    tracing::debug!(target: "thegn::sidebar", %send_error, "could not report failed worktree forget");
+                                }
+                            }
+                        }
+                        if let Err(error) = forget_waker.wake() {
+                            tracing::debug!(target: "thegn::sidebar", %error, "could not wake after forgetting gone worktrees");
+                        }
+                    });
+                    model.status = if count == 1 {
+                        "Checking the gone worktree row…".into()
+                    } else {
+                        format!("Checking {count} gone worktree rows…")
+                    };
                     dirty = true;
                     continue;
                 }
