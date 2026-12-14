@@ -161,6 +161,12 @@ fn numeric_value(value: &OwnedValue) -> Option<u64> {
     }
 }
 
+/// UDisks2 documents `SmartPowerOnSeconds`/`SmartPowerOnHours` as "0 if
+/// unknown", so zero must not be reported (or shadow another interface's value).
+fn known_power_on_value(value: &OwnedValue) -> Option<u64> {
+    numeric_value(value).filter(|&n| n != 0)
+}
+
 fn float_value(value: &OwnedValue) -> Option<f64> {
     match &**value {
         Value::F64(n) => Some(*n),
@@ -209,8 +215,8 @@ fn drive_properties(properties: &HashMap<String, OwnedValue>) -> DriveProperties
         serial: property(properties, "Serial", string_value),
         smart_failing: property(properties, "SmartFailing", bool_value),
         bad_sectors: property(properties, "SmartNumBadSectors", numeric_value),
-        power_on_hours: property(properties, "SmartPowerOnHours", numeric_value),
-        power_on_seconds: property(properties, "SmartPowerOnSeconds", numeric_value),
+        power_on_hours: property(properties, "SmartPowerOnHours", known_power_on_value),
+        power_on_seconds: property(properties, "SmartPowerOnSeconds", known_power_on_value),
         temperature_c: properties
             .get("SmartTemperature")
             .and_then(temperature_value),

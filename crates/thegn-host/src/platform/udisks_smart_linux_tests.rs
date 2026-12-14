@@ -196,3 +196,44 @@ fn live_udisks_probe_logs_raw_attribute_keys_and_signatures() {
         }
     }
 }
+
+/// UDisks2 documents `SmartPowerOnSeconds` and `SmartPowerOnHours` as "0 if
+/// unknown". A zero must read as unknown, and an ATA zero must not shadow a
+/// known NVMe value in the merge chain.
+#[test]
+fn zero_power_on_time_is_unknown_and_does_not_shadow_a_known_value() {
+    let unknown = interfaces(vec![
+        (
+            DRIVE,
+            properties(vec![("Model", Value::from("Unknown age"))]),
+        ),
+        (
+            ATA,
+            properties(vec![
+                ("SmartPowerOnSeconds", Value::U64(0)),
+                ("SmartFailing", Value::Bool(false)),
+            ]),
+        ),
+    ]);
+    let drive = decode_drive(
+        "/org/freedesktop/UDisks2/drives/ata1",
+        &unknown,
+        &Properties::new(),
+    );
+    assert_eq!(drive.power_on_hours, None);
+
+    let shadowed = interfaces(vec![
+        (DRIVE, properties(vec![("Model", Value::from("Both"))])),
+        (ATA, properties(vec![("SmartPowerOnHours", Value::U64(0))])),
+        (
+            NVME,
+            properties(vec![("SmartPowerOnHours", Value::U64(42))]),
+        ),
+    ]);
+    let drive = decode_drive(
+        "/org/freedesktop/UDisks2/drives/nvme1",
+        &shadowed,
+        &Properties::new(),
+    );
+    assert_eq!(drive.power_on_hours, Some(42));
+}

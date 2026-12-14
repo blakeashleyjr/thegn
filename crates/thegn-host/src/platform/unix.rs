@@ -560,10 +560,43 @@ pub(super) fn redirect_stderr_to(file: std::fs::File) -> Option<StderrGuard> {
 }
 
 /// Is a process with this pid alive (signal-0 probe)?
+///
+/// `EPERM` means the process exists but belongs to another user, so it counts
+/// as alive: callers reclaim locks and rows on "dead", and must never reclaim
+/// state a live foreign-uid process still holds.
 pub fn pid_alive(pid: i64) -> bool {
     pid > 0
         && pid <= i64::from(i32::MAX)
-        && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+        && signal_probe_means_alive(nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            None,
+        ))
+}
+
+/// Map a signal-0 probe result to liveness: only `ESRCH` (and other errors
+/// that say nothing about existence) read as dead; `EPERM` is a live process.
+fn signal_probe_means_alive(result: nix::Result<()>) -> bool {
+    matches!(result, Ok(()) | Err(nix::errno::Errno::EPERM))
+}
+
+#[cfg(test)]
+mod pid_alive_tests {
+    use super::{pid_alive, signal_probe_means_alive};
+    use nix::errno::Errno;
+
+    #[test]
+    fn eperm_probe_is_a_live_process_of_another_user() {
+        assert!(signal_probe_means_alive(Ok(())));
+        assert!(signal_probe_means_alive(Err(Errno::EPERM)));
+        assert!(!signal_probe_means_alive(Err(Errno::ESRCH)));
+    }
+
+    #[test]
+    fn init_is_alive_whether_or_not_we_may_signal_it() {
+        // Unprivileged, `kill(1, 0)` is `EPERM`; as root it succeeds. Either
+        // way pid 1 exists for the lifetime of the test.
+        assert!(pid_alive(1));
+    }
 }
 
 /// Read Linux's process-start identity (`/proc/<pid>/stat`, field 22).
@@ -987,23 +1020,107 @@ pub(crate) fn publish_private_executable(
     contents: &[u8],
 ) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
+    // Only a staging file this call created may be removed. A pre-existing
+    // `temporary` is a stale leftover or a concurrent publisher's live staging
+    // file; neither can be proven abandoned here, so leave it alone and stage
+    // under a sibling name unique to this process instead.
+    let (mut file, staged) = create_private_staging(temporary)?;
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(temporary)?;
         file.write_all(contents)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         drop(file);
-        std::fs::rename(temporary, path)
+        std::fs::rename(&staged, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+        let _ = std::fs::remove_file(&staged);
     }
     result
+}
+
+/// Sibling staging names tried after `temporary` itself already exists.
+const PUBLISH_STAGING_ATTEMPTS: u32 = 16;
+
+/// Exclusively create a mode-`0700` staging file at `temporary`, or at a
+/// `<temporary>.<pid>.<n>` sibling when that name is taken. The returned path
+/// is always one this call created.
+fn create_private_staging(
+    temporary: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = |candidate: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(candidate)
+    };
+    let mut last = match open(temporary) {
+        Ok(file) => return Ok((file, temporary.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => error,
+        Err(error) => return Err(error),
+    };
+    for attempt in 1..=PUBLISH_STAGING_ATTEMPTS {
+        let mut name = temporary.as_os_str().to_os_string();
+        name.push(format!(".{}.{attempt}", std::process::id()));
+        let candidate = std::path::PathBuf::from(name);
+        match open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+#[cfg(test)]
+mod publish_private_executable_tests {
+    use super::publish_private_executable;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn existing_staging_file_is_kept_and_publish_still_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("tool.staged");
+        let path = dir.path().join("tool");
+        std::fs::write(&temporary, b"another writer").unwrap();
+
+        publish_private_executable(&temporary, &path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"another writer");
+        assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\nexit 0\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            2,
+            "only the foreign file and the target: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn failed_publish_removes_only_the_staging_file_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("tool.staged");
+        // A non-empty directory at the target makes the final rename fail.
+        let path = dir.path().join("tool");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("occupant"), b"x").unwrap();
+
+        assert!(publish_private_executable(&temporary, &path, b"script").is_err());
+        assert!(!temporary.exists(), "own staging file is cleaned up");
+
+        std::fs::write(&temporary, b"another writer").unwrap();
+        assert!(publish_private_executable(&temporary, &path, b"script").is_err());
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"another writer");
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 2, "no sibling staging file is left behind");
+    }
 }
 
 /// Report the native identity and filesystem hardening behind a Unix-domain
