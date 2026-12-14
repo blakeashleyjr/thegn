@@ -1,12 +1,12 @@
 //! The budgeted PTY drain — receive, stash, and parse pane output on the event
-//! loop under the pure [`crate::loop_policy`] byte/deadline budget. Extracted
+//! loop under the pure `crate::loop_policy` byte/deadline budget. Extracted
 //! from the ratchet-pinned `run.rs` (the old inline drain was a chunk-count
 //! loop: up to 64 × 8KB of unbounded vt100 parsing per iteration, with input
 //! discovered mid-drain waiting out the entire backlog).
 //!
 //! Shape per iteration:
-//! 1. **Receive** (no parsing): `try_recv` every queued [`PaneEvent`] into the
-//!    [`PtyBacklog`] stash, stopping at [`crate::loop_policy::BACKLOG_HIGH_WATER`] so
+//! 1. **Receive** (no parsing): `try_recv` every queued `PaneEvent` into the
+//!    `PtyBacklog` stash, stopping at `crate::loop_policy::BACKLOG_HIGH_WATER` so
 //!    the bounded channel fills and reader threads block — end-to-end
 //!    backpressure to the child, exactly what a plain terminal does to
 //!    `cat bigfile`. Bytes are NEVER dropped: a dropped chunk can split an
@@ -17,7 +17,7 @@
 //!    in scrollback before the pane leaves the table.
 //! 3. **Parse**: round-robin across ordinary and pending-exit panes,
 //!    coalescing each
-//!    pane's queued chunks into one buffer per [`crate::loop_policy::pane_slice`] —
+//!    pane's queued chunks into one buffer per `crate::loop_policy::pane_slice` —
 //!    one emulator feed + one query scan + one OSC pass per merged buffer
 //!    instead of per 8KB chunk. Slices are capped (`loop_policy::MAX_SLICE`)
 //!    so the deadline check between them has real granularity; splitting a
@@ -473,15 +473,15 @@ pub(crate) struct DrainCtx<'a> {
     /// Degrade moments (`Instant::now()` at the `SessionFallback`) per pane: a
     /// degraded pane's session is FRESH and may never print (cold rc eval / rc
     /// hang), so the degraded-session watchdog sweeps this map (see
-    /// [`crate::handlers::startup_watchdog::tick`]). Exited panes prune in the
+    /// `crate::handlers::startup_watchdog::tick`). Exited panes prune in the
     /// exits loop; panes that printed anything drop their entry lazily
-    /// ([`prune_output_degraded`]). Pane ids are monotonic and never reused, so
+    /// (`prune_output_degraded`). Pane ids are monotonic and never reused, so
     /// a missed prune is harmless memory, not a correctness bug.
     pub degraded_at: &'a mut HashMap<u32, std::time::Instant>,
     pub center_dormant: &'a mut bool,
     /// The loop's shutdown flag. A terminal shell exiting while this is set is
     /// teardown, not a user close — its `terminals` registry row must be kept so
-    /// the terminal survives to the next launch (see [`close_exited_terminal`]).
+    /// the terminal survives to the next launch (see `close_exited_terminal`).
     pub shutdown: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub event_bus: &'a thegn_core::event_bus::EventBus,
     pub notify_state: &'a std::sync::Arc<crate::notify::NotifyState>,
@@ -818,10 +818,10 @@ pub(crate) fn drain<T: Terminal>(
     summary
 }
 
-/// Drop degraded-session entries whose pane has printed anything: a pane that
-/// produced output is not blank, so the degraded-session watchdog's
-/// precondition already failed (see [`crate::handlers::startup_watchdog::tick`])
-/// and the entry can go. Cheap gate first — the map is almost always empty.
+/// Drop degraded-session entries whose pane printed after it degraded: a pane
+/// that produced fresh output no longer needs the watchdog. Repainted scrollback
+/// is historical context and must not clear the entry. Cheap gate first — the
+/// map is almost always empty.
 /// Narrow params (not a `DrainCtx`) so the watchdog tests can drive it
 /// directly; `drain` calls it after the parse pass, when this drain's output
 /// has landed in the emulators.
@@ -836,10 +836,14 @@ pub(crate) fn prune_output_degraded(
         .keys()
         .copied()
         .filter(|id| {
-            panes
-                .table
-                .get(id)
-                .is_some_and(|p| !p.history_tail(1).trim().is_empty())
+            let Some(since) = degraded_at.get(id) else {
+                return false;
+            };
+            panes.table.get(id).is_some_and(|p| {
+                p.output_stamps()
+                    .0
+                    .is_some_and(|output_at| output_at >= *since)
+            })
         })
         .collect();
     for id in spoke {
@@ -1072,7 +1076,7 @@ fn feed_pane_clipboard_output(
     clipboard.feed(bytes, config.allow_pane_writes);
 }
 
-/// Pure exit classification for [`handle_exit`]: an *agent session exit* is a
+/// Pure exit classification for `handle_exit`: an *agent session exit* is a
 /// daemon-backed pane running a non-routine, non-wrapper program
 /// (`pane::is_routine_pane` — interactive shells and unnamed panes are
 /// routine; `pane::is_runtime_wrapper` — bwrap/ssh/systemd-run/… — is what a
@@ -1136,7 +1140,7 @@ fn apply_auto_exit_status(
 ///
 /// Returns `true` when an active tab's sole pane died and its dead leaf was
 /// left in the tree for the off-thread materialize pipeline (see
-/// [`DrainSummary::left_for_materialize`]). No spawn — and no sandbox
+/// `DrainSummary::left_for_materialize`). No spawn — and no sandbox
 /// resolution — happens here on the loop.
 fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool {
     // Keep the spawn age before removing the pane's bookkeeping below. Exit

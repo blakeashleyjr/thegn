@@ -8,7 +8,7 @@ use thegn_core::store::WorkspaceStore;
 
 /// Whether center-tab panes route through the pane daemon (surviving UI detach)
 /// for this process. The single source of truth for that decision, shared by
-/// [`install_pane_services`] (which transport the registry uses) and the
+/// `install_pane_services` (which transport the registry uses) and the
 /// launch-spec builders (which drop the bwrap `--die-with-parent` guard on
 /// daemon-persistent panes) so the two can't drift.
 ///
@@ -19,7 +19,7 @@ use thegn_core::store::WorkspaceStore;
 /// out via env, forcing plain in-process panes.
 ///
 /// Also off when the control-socket path cannot fit `sun_path` — see
-/// [`socket_path_fits`], which explains why that degrades instead of failing.
+/// `socket_path_fits`, which explains why that degrades instead of failing.
 ///
 /// DESTRUCTIVE toward persisted daemon sessions: ANY launch with the route
 /// disabled — `[daemon] enabled = false`, `THEGN_NO_DAEMON=1`, or
@@ -216,14 +216,19 @@ fn clear_stale_raised_hands() {
 /// *ceiling*, a weight decides who loses when everyone wants it at once.
 const SLICE_WEIGHT: u32 = 50;
 
+fn aggregate_caps_published(published: &std::sync::OnceLock<()>) -> bool {
+    published.get().is_some()
+}
+
 /// Establish the aggregate ceilings for all worktree panes: set the shared
-/// [`thegn_core::sandbox_cpucap::CPU_SLICE`] properties once, off-loop. Panes
-/// join the slice in `sandbox::enter_argv` and background jobs (the merge gate,
-/// agent handoffs) via `wrap_background_argv`; this sets their common bound.
-/// Best-effort and idempotent — runs once per process (a `Once` guard, so the
-/// live-config-reload path can't re-spawn it), and an older/missing systemd or
-/// no cgroup `cpu` delegation just means the caps silently don't bite
-/// (surfaced by `thegn doctor`).
+/// [`thegn_core::sandbox_cpucap::CPU_SLICE`] properties once, with the systemd
+/// write off-loop. Panes join the slice in `sandbox::enter_argv` and background
+/// jobs (the merge gate, agent handoffs) via `wrap_background_argv`; this sets
+/// their common bound.
+/// Best-effort and idempotent — after publication a latch makes live config
+/// reloads return before repeating the synchronous cgroup and CPU-count reads.
+/// An older/missing systemd or no cgroup `cpu` delegation just means the caps
+/// silently don't bite (surfaced by `thegn doctor`).
 ///
 /// **Two guards keep this idempotent ACROSS processes, which is the part that
 /// bit.** `thegn.slice` is one user-level unit and `systemctl set-property` is
@@ -241,7 +246,10 @@ const SLICE_WEIGHT: u32 = 50;
 ///    `available_parallelism`, which reports the *current cgroup's* quota.
 fn set_aggregate_caps(cfg: &thegn_core::config::Config) {
     use thegn_core::sandbox_cpucap as sandbox;
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static PUBLISHED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if aggregate_caps_published(&PUBLISHED) {
+        return;
+    }
     // Only touch systemd when a real cgroup hard cap is available.
     if sandbox::detect_cpu_cap() != sandbox::CpuCap::ScopeHard {
         return;
@@ -288,36 +296,37 @@ fn set_aggregate_caps(cfg: &thegn_core::config::Config) {
     props.push(format!("CPUWeight={SLICE_WEIGHT}"));
     props.push(format!("IOWeight={SLICE_WEIGHT}"));
     let summary = props.join(" ");
-    ONCE.call_once(move || {
-        tokio::task::spawn_blocking(move || {
-            // off-loop: blocking child wait runs on the spawn_blocking pool.
-            #[expect(clippy::disallowed_methods)]
-            // `output`, not `status`: systemd says exactly which property it
-            // rejected ("Failed to parse MemoryHigh= value '56g'"), and without
-            // it the warning is a bare exit code. Since set-property applies
-            // its properties as ONE transaction, a single bad value silently
-            // voids the others — so the reason is the whole diagnostic.
-            let status = std::process::Command::new("systemctl")
-                .args(["--user", "set-property", "--runtime", sandbox::CPU_SLICE])
-                .args(&props)
-                .output();
-            match status {
-                Ok(o) if o.status.success() => tracing::info!(
-                    target: "thegn::startup", slice = sandbox::CPU_SLICE, props = %summary,
-                    "aggregate resource caps set"
-                ),
-                Ok(o) => tracing::warn!(
-                    target: "thegn::startup", code = ?o.status.code(), props = %summary,
-                    reason = %String::from_utf8_lossy(&o.stderr).trim(),
-                    "systemctl set-property for aggregate resource caps failed \
-                     — NO cap is in effect (set-property is all-or-nothing)"
-                ),
-                Err(e) => tracing::warn!(
-                    target: "thegn::startup", error = %e,
-                    "systemctl set-property for aggregate resource caps failed"
-                ),
-            }
-        });
+    if PUBLISHED.set(()).is_err() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        // off-loop: blocking child wait runs on the spawn_blocking pool.
+        #[expect(clippy::disallowed_methods)]
+        // `output`, not `status`: systemd says exactly which property it
+        // rejected ("Failed to parse MemoryHigh= value '56g'"), and without
+        // it the warning is a bare exit code. Since set-property applies
+        // its properties as ONE transaction, a single bad value silently
+        // voids the others — so the reason is the whole diagnostic.
+        let status = std::process::Command::new("systemctl")
+            .args(["--user", "set-property", "--runtime", sandbox::CPU_SLICE])
+            .args(&props)
+            .output();
+        match status {
+            Ok(o) if o.status.success() => tracing::info!(
+                target: "thegn::startup", slice = sandbox::CPU_SLICE, props = %summary,
+                "aggregate resource caps set"
+            ),
+            Ok(o) => tracing::warn!(
+                target: "thegn::startup", code = ?o.status.code(), props = %summary,
+                reason = %String::from_utf8_lossy(&o.stderr).trim(),
+                "systemctl set-property for aggregate resource caps failed \
+                 — NO cap is in effect (set-property is all-or-nothing)"
+            ),
+            Err(e) => tracing::warn!(
+                target: "thegn::startup", error = %e,
+                "systemctl set-property for aggregate resource caps failed"
+            ),
+        }
     });
 }
 
@@ -339,8 +348,14 @@ pub(crate) fn reseed_default_terminal(db: Option<&Db>) {
     if empty {
         // best-effort: the DB is a cache; a failed seed just means the sidebar
         // shows its empty-state hint until the next successful launch.
-        let _ = db.put_terminal("local", "local", "", None); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+        if let Err(e) = db.put_terminal("local", "local", "", None) {
+            warn_terminal_seed_error(e);
+        }
     }
+}
+
+fn warn_terminal_seed_error(error: impl std::fmt::Display) {
+    tracing::warn!(target: "thegn::db", error = %error, "reseed: put_terminal failed");
 }
 
 /// A one-line status note when registry rows are quarantined because several
@@ -425,5 +440,79 @@ mod scoped_control_origin_tests {
                 if addr == "127.0.0.1:4242" && token == "fixture-scoped-token"
         ));
         assert!(!_state.root().join("local-daemon.sock").exists());
+    }
+}
+
+#[cfg(test)]
+mod terminal_seed_log_tests {
+    use super::warn_terminal_seed_error;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct CapturedEvents(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CapturedEvents {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = String::new();
+            event.record(&mut DisplayFields(&mut fields));
+            self.0.lock().unwrap().push(format!(
+                "{} {} {fields}",
+                event.metadata().target(),
+                event.metadata().level()
+            ));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct DisplayFields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for DisplayFields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            write!(self.0, " {}={value:?}", field.name()).expect("String writes cannot fail");
+        }
+    }
+
+    #[test]
+    fn terminal_seed_write_failure_emits_a_warning() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(CapturedEvents(events.clone()), || {
+            warn_terminal_seed_error("fixture write failure");
+        });
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("thegn::db WARN"));
+        assert!(events[0].contains("reseed: put_terminal failed"));
+        assert!(events[0].contains("fixture write failure"));
+    }
+}
+
+#[cfg(test)]
+mod aggregate_caps_tests {
+    use super::aggregate_caps_published;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn aggregate_caps_reload_guard_observes_publication() {
+        let published = OnceLock::new();
+        assert!(!aggregate_caps_published(&published));
+        published.set(()).expect("test publication should be first");
+        assert!(aggregate_caps_published(&published));
     }
 }

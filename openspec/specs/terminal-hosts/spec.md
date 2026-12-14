@@ -46,6 +46,21 @@ terminal with no live and no persisted session spawns a new one.
   falling back to repainting the persisted scrollback tail when the session is
   gone
 
+### Requirement: Restored history does not hide a hung fallback shell
+
+When a daemon session falls back to a fresh shell, the startup watchdog SHALL
+measure output produced since that fallback moment. Repainted persisted
+scrollback is historical context and MUST NOT count as output from the fresh
+shell or prevent the watchdog from swapping a shell that stays silent past its
+deadline.
+
+#### Scenario: A fallback shell stays silent after scrollback is restored
+
+- **WHEN** a daemon session falls back, persisted scrollback is repainted, and
+  the fresh shell produces no output before its watchdog deadline
+- **THEN** the pane remains eligible for the watchdog swap despite the visible
+  restored history
+
 ### Requirement: Connection kind drives the spawned process
 
 A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HOME`, while `ssh`/`mosh` exec the connection binary instead of `$SHELL`, degrading gracefully when the binary is unavailable.
