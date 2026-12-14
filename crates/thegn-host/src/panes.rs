@@ -1595,6 +1595,7 @@ impl Panes {
                 .filter(|l| !l.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| crate::pane::program_name(argv)),
+            None,
             rows,
             cols,
             self.tx.clone(),
@@ -1622,6 +1623,7 @@ impl Panes {
         sandbox_id: String,
         open: crate::pane::ExecOpen,
         program: String,
+        provider_trust: crate::agent::ProviderTrust,
         center: Rect,
     ) -> Result<u32> {
         let rt = self
@@ -1642,6 +1644,7 @@ impl Panes {
             sandbox_id,
             open,
             program,
+            Some(provider_trust),
             center.rows.max(1) as u16,
             center.cols.max(1) as u16,
             self.tx.clone(),
@@ -1691,6 +1694,7 @@ impl Panes {
             n.sandbox_id,
             open,
             program,
+            n.provider_trust,
             center,
         )
     }

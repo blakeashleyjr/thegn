@@ -7044,6 +7044,7 @@ pub(crate) fn spawn_clean_shell_pane(
                 n.sandbox_id,
                 open,
                 "sh".to_string(),
+                n.provider_trust,
                 center,
             );
         }
@@ -18450,11 +18451,7 @@ async fn event_loop<T: Terminal>(
                     .table
                     .get(&id)
                     .map(|p| {
-                        let name = p
-                            .emulator()
-                            .title()
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| p.program().to_string());
+                        let name = p.display_name();
                         // A pane near its memory cap carries a persistent badge.
                         let name = match crate::mem_watch::badge(id) {
                             Some(percent) => format!("{name} \u{26a0} mem {percent}%"),

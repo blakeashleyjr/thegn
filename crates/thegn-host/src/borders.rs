@@ -84,6 +84,10 @@ fn fitted_title(title: &str, cols: usize) -> Option<String> {
 
 /// Embed `title` in the top border row of `rect` (see [`fitted_title`]).
 fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &CardStyle) {
+    if let Some((name, status)) = provider_trust_suffix(title) {
+        draw_border_title_with_trust(surface, rect, name, status, style);
+        return;
+    }
     let Some(shown) = fitted_title(title, rect.cols) else {
         return;
     };
@@ -94,6 +98,61 @@ fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &Car
     surface.add_change(Change::Attribute(AttributeChange::Foreground(style.title)));
     surface.add_change(Change::Attribute(AttributeChange::Background(style.bg)));
     surface.add_change(Change::Text(format!(" {shown} ")));
+}
+
+fn provider_trust_suffix(title: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = title.rsplit_once(" · provider-managed (")?;
+    let status = suffix.strip_suffix(')')?;
+    matches!(status, "verified" | "unverified").then_some((name, status))
+}
+
+/// Give the host-owned trust state the first border cells, then fit the
+/// app-supplied title into what remains. At narrow widths the badge contracts
+/// to `verified` or `unverified`, keeping the state visible when possible.
+fn draw_border_title_with_trust(
+    surface: &mut Surface,
+    rect: Rect,
+    name: &str,
+    status: &str,
+    style: &CardStyle,
+) {
+    if rect.cols < 10 {
+        return;
+    }
+    let available = rect.cols - 6;
+    let full_badge = format!("provider-managed ({status})");
+    let badge = if available >= UnicodeWidthStr::width(full_badge.as_str()) + 3 {
+        full_badge
+    } else {
+        status.to_string()
+    };
+    let badge_width = UnicodeWidthStr::width(badge.as_str());
+    if available < badge_width {
+        return;
+    }
+    let name_width = available.saturating_sub(badge_width + 3);
+    let shown_name = if name_width == 0 || name.is_empty() {
+        String::new()
+    } else if UnicodeWidthStr::width(name) > name_width {
+        let mut clipped = crate::seg::take_cols(name, name_width.saturating_sub(1)).to_string();
+        if name_width > 1 {
+            clipped.push('…');
+        }
+        clipped
+    } else {
+        name.to_string()
+    };
+    surface.add_change(Change::CursorPosition {
+        x: Position::Absolute(rect.x + 2),
+        y: Position::Absolute(rect.y),
+    });
+    surface.add_change(Change::Attribute(AttributeChange::Foreground(style.border)));
+    surface.add_change(Change::Attribute(AttributeChange::Background(style.bg)));
+    surface.add_change(Change::Text(format!(" {badge} ")));
+    if !shown_name.is_empty() {
+        surface.add_change(Change::Attribute(AttributeChange::Foreground(style.title)));
+        surface.add_change(Change::Text(format!("· {shown_name} ")));
+    }
 }
 
 /// Paint the collapsed members of a stacked (zoomed) tab: each is a one-row
@@ -499,5 +558,55 @@ mod tests {
             format!("pane-{id}")
         });
         assert!(row_text(&mut s, 0).contains(" pane-3 "));
+    }
+
+    #[test]
+    fn provider_trust_stays_visible_ahead_of_long_shell_and_agent_titles() {
+        let style = CardStyle {
+            border: ColorAttribute::Default,
+            title: ColorAttribute::Default,
+            bg: ColorAttribute::Default,
+        };
+        for program in ["sh", "claude"] {
+            for (state, expected) in [
+                ("unverified", "provider-managed (unverified)"),
+                ("verified", "provider-managed (verified)"),
+            ] {
+                let title = format!(
+                    "{program}-with-a-long-app-supplied-OSC-window-title-that-would-hide-trust · provider-managed ({state})"
+                );
+                let mut surface = Surface::new(80, 3);
+                draw_card(
+                    &mut surface,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        cols: 80,
+                        rows: 3,
+                    },
+                    &title,
+                    &style,
+                );
+                let rendered = row_text(&mut surface, 0);
+                assert!(rendered.contains(expected), "{program} {state}: {rendered}");
+                assert!(rendered.contains(program), "{program} {state}: {rendered}");
+            }
+        }
+
+        let mut narrow = Surface::new(24, 3);
+        draw_card(
+            &mut narrow,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 24,
+                rows: 3,
+            },
+            "long-app-title · provider-managed (unverified)",
+            &style,
+        );
+        let rendered = row_text(&mut narrow, 0);
+        assert!(rendered.contains("unverified"), "{rendered}");
+        assert!(!rendered.contains("long-app-title"), "{rendered}");
     }
 }

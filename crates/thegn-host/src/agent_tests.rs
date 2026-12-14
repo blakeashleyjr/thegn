@@ -2687,6 +2687,7 @@ fn native_open_spec_does_not_exec_prefix_the_probe_chain() {
         inner: shell_inner(true),
         workdir: "/workspace".into(),
         env: vec![],
+        provider_trust: crate::agent::ProviderTrust::Unverified,
     };
     let spec = n.open_spec(80, 24);
     let script = spec.argv.last().cloned().unwrap_or_default();
@@ -4449,6 +4450,59 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
     let _ = provider_proxy_target(&plain_cfg, &wt);
     let _ = sprite_ssh_connect(&plain_cfg, &wt);
     assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
+}
+
+#[test]
+fn native_shell_spawn_result_carries_attested_or_unverified_provider_trust() {
+    use thegn_svc::provider::{NativeExecAttestation, NativeExecPolicy};
+
+    let provider = || {
+        thegn_svc::provider::Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
+            "", "t", "s",
+        ))
+    };
+    let unverified_policy = NativeExecPolicy {
+        policy_id: [1; 32],
+        network_none: false,
+        home_hidden: false,
+        required_floor: None,
+    };
+    let unverified = native_shell_after_attestation(
+        provider(),
+        "sprites".into(),
+        "sandbox-unverified".into(),
+        "exec sh -l".into(),
+        "/workspace".into(),
+        Vec::new(),
+        unverified_policy,
+        None,
+    )
+    .expect("policy with no attestation requirements is admitted");
+    assert_eq!(unverified.provider_trust, ProviderTrust::Unverified);
+
+    let verified_policy = NativeExecPolicy {
+        policy_id: [2; 32],
+        network_none: true,
+        home_hidden: false,
+        required_floor: None,
+    };
+    let verified = native_shell_after_attestation(
+        provider(),
+        "sprites".into(),
+        "sandbox-verified".into(),
+        "exec sh -l".into(),
+        "/workspace".into(),
+        Vec::new(),
+        verified_policy,
+        Some(NativeExecAttestation {
+            policy_id: [2; 32],
+            network_none: true,
+            home_hidden: false,
+            floor: None,
+        }),
+    )
+    .expect("matching sufficient attestation is admitted");
+    assert_eq!(verified.provider_trust, ProviderTrust::Verified);
 }
 
 #[test]
