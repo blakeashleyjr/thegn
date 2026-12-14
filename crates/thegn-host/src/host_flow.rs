@@ -1600,10 +1600,7 @@ mod tests {
 
         assert!(err.error.contains("host is draining"));
         assert_eq!(runner_calls, 0);
-        assert_eq!(
-            db.host_get(&b.id).unwrap().unwrap().state,
-            HostState::Draining
-        );
+        assert_eq!(db.host_get(&b.id).unwrap().unwrap().state, HostState::Draining);
     }
 
     #[test]

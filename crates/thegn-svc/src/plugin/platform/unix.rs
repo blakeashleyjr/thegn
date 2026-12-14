@@ -326,7 +326,8 @@ pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
         let Ok(stat) = proc_read_to_string(Path::new(&stat_path)) else {
             continue;
         };
-        if proc_stat_ppid_start(&stat).is_none_or(|(_, current_start)| current_start != start_time)
+        if proc_stat_ppid_start(&stat)
+            .is_none_or(|(_, current_start)| current_start != start_time)
         {
             continue;
         }

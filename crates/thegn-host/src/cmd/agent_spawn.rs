@@ -1874,11 +1874,11 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
-        credential_refusal, credential_refusal_blocking, env_choice, exit_hint, fallback_json,
-        local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
-        pin_env_for_run, process_exit_code, progress_line, pull_result, quota_retry_gate,
-        remembered_consent, run_harness, should_stop_after_run, stop_result, strip_ansi,
-        tail_lines, tracked_exit_status,
+        credential_refusal, credential_refusal_blocking, env_choice, exit_hint, fallback_json, local_fallback_env,
+        model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
+        process_exit_code, progress_line, pull_result, quota_retry_gate, remembered_consent,
+        run_harness, should_stop_after_run, stop_result, strip_ansi, tail_lines,
+        tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2072,8 +2072,7 @@ mod tests {
         let other_wt = state.root().join("other-wt");
         std::fs::create_dir_all(&other_wt).expect("other project directory");
         let other_wt = other_wt.to_string_lossy().into_owned();
-        db.set_worktree_env(&other_wt, "spr")
-            .expect("bind other project");
+        db.set_worktree_env(&other_wt, "spr").expect("bind other project");
         assert!(
             credential_refusal_blocking(&cfg, &other_wt, "claude")
                 .expect("check other project")
@@ -2119,10 +2118,7 @@ mod tests {
             credential_refusal(&cfg, &wt, retry),
         )
         .await;
-        assert!(
-            retry.is_none(),
-            "a refusal must stop before opening the next session"
-        );
+        assert!(retry.is_none(), "a refusal must stop before opening the next session");
         assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
 
         let failed_retry = quota_retry_gate(
@@ -2135,10 +2131,7 @@ mod tests {
             async { Err(anyhow::anyhow!("effective environment unavailable")) },
         )
         .await;
-        assert!(
-            failed_retry.is_none(),
-            "a check error skips retry instead of escaping"
-        );
+        assert!(failed_retry.is_none(), "a check error skips retry instead of escaping");
         assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
     }
 

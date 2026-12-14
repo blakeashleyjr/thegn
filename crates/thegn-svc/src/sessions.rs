@@ -288,8 +288,9 @@ mod tests {
         let home = tmpdir("codex-invalid-rollouts");
         let day = home.join("sessions").join("2026").join("08");
         std::fs::create_dir_all(&day).unwrap();
-        let valid =
-            day.join("rollout-2026-08-01T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl");
+        let valid = day.join(
+            "rollout-2026-08-01T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl",
+        );
         std::fs::write(&valid, b"{}").unwrap();
         std::fs::File::open(&valid)
             .unwrap()
@@ -309,11 +310,7 @@ mod tests {
 
         let cfg = cfg_for("codex", &home);
         let recs = discover(&cfg, &SessionFilter::default(), &HashSet::new());
-        assert_eq!(
-            recs.len(),
-            1,
-            "invalid newer names must not consume the cap: {recs:?}"
-        );
+        assert_eq!(recs.len(), 1, "invalid newer names must not consume the cap: {recs:?}");
         assert_eq!(recs[0].id, "0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
 
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup

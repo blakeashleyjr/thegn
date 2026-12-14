@@ -315,9 +315,7 @@ mod tests {
         let (tty_tx, tty_rx) = tokio::sync::mpsc::channel::<FromTty>(256);
         let (control, _control_rx) = tokio::sync::mpsc::channel(4);
         for _ in 0..256 {
-            tty_tx
-                .try_send(FromTty::Input(vec![b'x']))
-                .expect("fill tty queue");
+            tty_tx.try_send(FromTty::Input(vec![b'x'])).expect("fill tty queue");
         }
         let restored = Arc::new(AtomicBool::new(false));
         let thread_restored = restored.clone();

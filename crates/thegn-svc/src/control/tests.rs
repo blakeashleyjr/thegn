@@ -2414,10 +2414,7 @@ async fn event_websocket_skips_oversized_event_and_continues_on_same_socket() {
     let Message::Binary(bytes) = message else {
         panic!("expected the valid binary event, got {message:?}");
     };
-    assert_eq!(
-        thegn_core::control_wire::EventDecoder::decode_message(&bytes),
-        Ok(EventFrame::Sessions)
-    );
+    assert_eq!(thegn_core::control_wire::EventDecoder::decode_message(&bytes), Ok(EventFrame::Sessions));
 
     stream.close(None).await.unwrap();
     wait_for_active(&r.state.event_streams, 0).await;

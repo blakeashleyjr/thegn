@@ -2941,7 +2941,10 @@ impl GitBackend for CliGit {
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
         let full = run(loc, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
         let full = full.trim();
-        Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
+        Ok(full
+            .strip_prefix("refs/heads/")
+            .unwrap_or(full)
+            .to_string())
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
