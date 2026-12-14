@@ -256,33 +256,6 @@ CPU and event-loop wakeups over a fixed window against fixed ceilings.
 - **AND** the fixed CPU and wake-rate budgets are enforced over the idle window
 - **AND** no real HOME state is read or written
 
-### Requirement: Interactive contention fixtures share the host worktree-tab handler
-
-The opt-in interactive contention fixture SHALL replay seeded synthetic worktree-tab
-inputs through the same worktree selection and tab/sidebar model-refresh handler used
-by the host's region-key path. It SHALL record scheduled and observed input times,
-handler latency, each scheduled destination, the active sidebar row, fresh switch
-stamps, accepted and discarded hydration generations, the accepted model worktree,
-sink accounting, the active-worktree tag observed at sink writes, quiet-pane
-progress, queue depth, and fixture cleanup. It SHALL
-support independent hydration, diagnostic/log burst, and recording factors and
-record their effective settings with throughput observations. The fixture SHALL identify that it does not
-run the complete event loop, native PTY children, compositor, or physical terminal.
-
-#### Scenario: A seeded worktree input is replayed during output contention
-
-- **WHEN** the interactive contention fixture replays a known `tab:<name>` input
-- **THEN** the shared host handler selects that worktree and refreshes the host model
-- **AND** each switch is checked against its scheduled destination and records the
-  active sidebar row and a fresh switch stamp
-- **AND** out-of-order hydration completions are filtered by the host generation
-  acceptance rule, leaving the visible model at the latest accepted destination
-- **AND** the raw observation records input timing, queue depth, quiet-pane progress,
-  the active-worktree tag at sink writes, and applied or discarded generations
-- **AND** the observation records which hydration, log-burst, and recording factors
-  were enabled
-- **AND** repeating the same seed produces the same logical producer and input plan
-
 ### Requirement: Idle client budgets are gated by the default idle bench
 
 The default idle bench SHALL sample a settled client for at least one minute
