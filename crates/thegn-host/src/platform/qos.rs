@@ -53,16 +53,12 @@ mod imp {
             qos_class: u32,
             relative_priority: std::os::raw::c_int,
         ) -> std::os::raw::c_int;
-        // Test-only: nothing reads a scheduling hint back at runtime — it exists
-        // to prove the setter actually lands (see `current`).
-        #[cfg(test)]
+        // Used to restore the class around work on reusable blocking threads.
         fn qos_class_self() -> u32;
     }
 
     /// The calling thread's current class, as one of ours. `None` for a class we
-    /// never set (e.g. `QOS_CLASS_UNSPECIFIED` on a workqueue thread). Test-only:
-    /// the point of a scheduling hint is that nothing reads it back at runtime.
-    #[cfg(test)]
+    /// never set (e.g. `QOS_CLASS_UNSPECIFIED` on a workqueue thread).
     pub(super) fn current() -> Option<Qos> {
         // SAFETY: a libSystem call with no arguments, reading the CALLING
         // thread's own class.
@@ -201,8 +197,6 @@ mod imp {
         }
     }
 
-    #[cfg(test)]
-    #[expect(dead_code)]
     pub(super) fn current() -> Option<Qos> {
         None
     }
@@ -217,8 +211,6 @@ mod imp {
     /// Kept for seam symmetry even though its only caller
     /// (`macos_actually_applies_the_requested_class`) is macOS-only, so on this
     /// side of the cfg it is compiled and never called.
-    #[cfg(test)]
-    #[expect(dead_code)]
     pub(super) fn current() -> Option<Qos> {
         None
     }
@@ -235,6 +227,26 @@ mod imp {
 /// invariants exist to catch.
 pub fn set_self(qos: Qos) {
     imp::apply(qos);
+}
+
+/// Set a temporary QoS class and restore the prior recognized class when this
+/// guard drops. An unrecognized macOS class falls back to interactive.
+pub(crate) fn scoped(qos: Qos) -> QosGuard {
+    let previous = imp::current();
+    set_self(qos);
+    QosGuard { previous }
+}
+
+pub(crate) struct QosGuard {
+    previous: Option<Qos>,
+}
+
+impl Drop for QosGuard {
+    fn drop(&mut self) {
+        // A thread with an unspecified macOS class is restored to the default
+        // interactive class; other platforms either report their class or no-op.
+        set_self(self.previous.unwrap_or(Qos::Interactive));
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +267,22 @@ mod tests {
         })
         .join()
         .expect("worker thread must not panic setting its QoS");
+    }
+
+    #[test]
+    fn scoped_class_restores_the_previous_class() {
+        std::thread::spawn(|| {
+            set_self(Qos::Utility);
+            {
+                let _guard = scoped(Qos::Background);
+                #[cfg(target_os = "macos")]
+                assert_eq!(imp::current(), Some(Qos::Background));
+            }
+            #[cfg(target_os = "macos")]
+            assert_eq!(imp::current(), Some(Qos::Utility));
+        })
+        .join()
+        .expect("worker thread must not panic restoring its QoS");
     }
 
     #[test]

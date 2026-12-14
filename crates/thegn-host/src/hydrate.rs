@@ -4823,7 +4823,7 @@ pub(crate) fn spawn_model_hydration(
         // sidebar/panel content) but is never blocked on it — the first-frame
         // model is already on screen. Declared per-task rather than per-thread
         // because tokio's blocking pool reuses threads across both classes.
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Utility);
         // The loop gates every subsequent ticker/watcher hydration on THIS task
         // sending a model tagged with `generation` (run.rs: `inflight_hydration_gen`
         // is cleared only by an arriving model with that exact generation). If the

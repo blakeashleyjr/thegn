@@ -87,16 +87,23 @@ fn csi_u_modifier(mods: Modifiers) -> u8 {
 /// The legacy C0 byte a terminal sends for `Ctrl+<c>`, or `None` when no such
 /// byte exists for this character.
 ///
-/// The legacy mapping is only defined for ASCII letters and for
-/// ``@ [ \ ] ^ _ ?`` (plus space, which shares NUL with `Ctrl+@`). The naive
+/// The legacy mapping is defined for ASCII letters, VT220 digit conventions,
+/// and ``@ [ \ ] ^ _ ?`` (plus space, which shares NUL with `Ctrl+@`). The naive
 /// `to_ascii_uppercase() - 0x40` arithmetic silently produces a *valid but
 /// wrong* byte for everything else: `Ctrl+1` becomes `0x11` — Ctrl-Q, i.e.
 /// XON, which can un-freeze/freeze flow control in the child. Chords with no
-/// legacy byte get the CSI-u form instead (see [`key_bytes_mode`]).
+/// legacy byte get the CSI-u form instead (see `key_bytes_mode`).
 fn legacy_ctrl_byte(c: char) -> Option<u8> {
     match c {
         'a'..='z' | 'A'..='Z' => Some((c.to_ascii_uppercase() as u8) - 0x40),
         ' ' | '@' => Some(0x00),
+        '2' => Some(0x00),
+        '3' => Some(0x1b),
+        '4' => Some(0x1c),
+        '5' => Some(0x1d),
+        '6' => Some(0x1e),
+        '7' | '/' => Some(0x1f),
+        '8' => Some(0x7f),
         '[' => Some(0x1b),
         '\\' => Some(0x1c),
         ']' => Some(0x1d),
@@ -234,15 +241,20 @@ pub(crate) fn key_bytes_mode(key: &KeyCode, mods: Modifiers, app_cursor: bool) -
     }
 }
 
-/// Encode a key for one pane, including Shift+Enter when that application
-/// requested a keyboard mode that can distinguish it.
+/// Encode a key for one pane, respecting that application's extended-key opt-in.
 pub(crate) fn key_bytes_pane(
     key: &KeyCode,
     mods: Modifiers,
     app_cursor: bool,
     extended_keys: bool,
 ) -> Option<Vec<u8>> {
-    if extended_keys && *key == KeyCode::Enter && mods == Modifiers::SHIFT {
+    let needs_extended_keys = (*key == KeyCode::Enter && mods == Modifiers::SHIFT)
+        || matches!(key, KeyCode::Char(c)
+            if mods.contains(Modifiers::CTRL) && legacy_ctrl_byte(*c).is_none())
+        || (*key == KeyCode::Tab && !(mods & !Modifiers::SHIFT).is_empty());
+    if needs_extended_keys && !extended_keys {
+        None
+    } else if *key == KeyCode::Enter && mods == Modifiers::SHIFT {
         Some(b"\x1b[13;2u".to_vec())
     } else {
         key_bytes_mode(key, mods, app_cursor)
@@ -316,7 +328,7 @@ mod tests {
         assert!(!is_escape_key(&KeyCode::Char('q')));
     }
 
-    /// `Ctrl+<digit>` has no legacy control byte. The old
+    /// `Ctrl+1` has no legacy control byte. The old
     /// `to_ascii_uppercase() - 0x40` arithmetic invented one anyway, and the
     /// byte it invented for `Ctrl+1` was `0x11` — **XON**, which un-freezes
     /// flow control in the child. This is the whole reason the encoding
@@ -330,16 +342,35 @@ mod tests {
 
     #[test]
     fn ctrl_digit_forwards_csi_u() {
-        // No legacy byte exists, so the CSI-u form (codepoint ; 1+ctrl(4)).
+        // Ctrl+0/1/9 have no unambiguous legacy byte.
         for (c, want) in [
             ('0', &b"\x1b[48;5u"[..]),
             ('1', &b"\x1b[49;5u"[..]),
-            ('2', &b"\x1b[50;5u"[..]),
             ('9', &b"\x1b[57;5u"[..]),
         ] {
             assert_eq!(
                 key_bytes(&KeyCode::Char(c), Modifiers::CTRL).unwrap(),
                 want,
+                "Ctrl+{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_vt220_digits_and_slash_use_legacy_bytes() {
+        for (c, want) in [
+            ('2', &b"\x00"[..]),
+            ('3', &b"\x1b"[..]),
+            ('4', &b"\x1c"[..]),
+            ('5', &b"\x1d"[..]),
+            ('6', &b"\x1e"[..]),
+            ('7', &b"\x1f"[..]),
+            ('8', &b"\x7f"[..]),
+            ('/', &b"\x1f"[..]),
+        ] {
+            assert_eq!(
+                key_bytes(&KeyCode::Char(c), Modifiers::CTRL).as_deref(),
+                Some(want),
                 "Ctrl+{c}"
             );
         }
@@ -884,6 +915,30 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn chords_without_legacy_bytes_require_extended_keys() {
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Char('1'), Modifiers::CTRL, false, false),
+            None
+        );
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Char('1'), Modifiers::CTRL, false, true).as_deref(),
+            Some(&b"\x1b[49;5u"[..])
+        );
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Char('/'), Modifiers::CTRL, false, false).as_deref(),
+            Some(&b"\x1f"[..])
+        );
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Tab, Modifiers::CTRL, false, false),
+            None
+        );
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Tab, Modifiers::CTRL, false, true).as_deref(),
+            Some(&b"\x1b[9;5u"[..])
+        );
     }
 
     #[test]

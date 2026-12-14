@@ -71,7 +71,7 @@ pub(crate) fn spawn(
         // User-visible (the pasted path lands in the pane) but not blocking — the
         // keystroke already returned. Declared per-task: tokio reuses blocking
         // threads across QoS classes.
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Utility);
         let outcome = run(&worktree, pane, &cfg);
         if tx.send(outcome).is_ok() {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path

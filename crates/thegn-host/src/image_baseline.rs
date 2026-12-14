@@ -43,7 +43,7 @@ pub(crate) fn read_head_image(
         .canonicalize()
         .map_err(|_| "authorized worktree is unavailable")?;
     let discovered_root = git_capture(worktree, &["rev-parse", "--show-toplevel"], 4096, cancel)?;
-    let discovered_root = Path::new(trim_line(&discovered_root)?)
+    let discovered_root = git_path(trim_line_bytes(&discovered_root)?)?
         .canonicalize()
         .map_err(|_| "Git returned an invalid worktree root")?;
     if discovered_root != authorized_root {
@@ -87,6 +87,8 @@ pub(crate) fn read_head_image(
 fn validate_relative_path(path: &str) -> Result<(), String> {
     let parsed = Path::new(path);
     if path.is_empty()
+        || path.ends_with('/')
+        || (cfg!(windows) && path.ends_with('\\'))
         || parsed.is_absolute()
         || parsed
             .components()
@@ -120,6 +122,24 @@ fn git_capture(
             error => format!("committed image lookup failed: {error:?}"),
         }
     })
+}
+
+fn trim_line_bytes(bytes: &[u8]) -> Result<&[u8], String> {
+    bytes
+        .strip_suffix(b"\n")
+        .ok_or_else(|| "Git returned invalid metadata".into())
+}
+
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Git returned invalid metadata")?;
+    Ok(std::path::PathBuf::from(text))
 }
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
@@ -356,6 +376,10 @@ mod tests {
     fn path_and_tree_parser_reject_unsafe_or_non_regular_entries() {
         assert!(validate_relative_path("../outside.png").is_err());
         assert!(validate_relative_path("/outside.png").is_err());
+        assert!(validate_relative_path("image.png/").is_err());
+        if cfg!(windows) {
+            assert!(validate_relative_path("image.png\\").is_err());
+        }
         assert!(read_head_image(Path::new("."), "notes.txt", &AtomicBool::new(false)).is_err());
         assert_eq!(
             exact_regular_blob(
@@ -373,6 +397,44 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_root_may_contain_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(std::ffi::OsString::from_vec(b"repo-\xff".to_vec()));
+        std::fs::create_dir(&root).unwrap();
+        let status = thegn_core::util::git_cmd(&root).args(["init", "-q"]).status().unwrap();
+        assert!(status.success());
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["config", "user.email", "test@example.invalid"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(root.join("image.png"), b"image").unwrap();
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["add", "."])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["commit", "-qm", "image"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let baseline = read_head_image(&root, "image.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(baseline.bytes, b"image");
     }
 
     #[test]
