@@ -5313,21 +5313,24 @@ fn signer_line(
     match status {
         InstallKeyStatus::Present { name } => {
             format!(
-                "signer: {name} (per-installation key) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: {name} · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state, report.selected_store, report.closure_scope,
+                report.sharing_scope, report.verification
             )
         }
         InstallKeyStatus::Missing => {
             format!(
-                "signer: none yet (created at the first host-cache provision) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: none · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state, report.selected_store, report.closure_scope,
+                report.sharing_scope, report.verification
             )
         }
         InstallKeyStatus::Invalid(reason) => {
-            let reason = reason.chars().take(110).collect::<String>();
+            let reason = reason.chars().take(16).collect::<String>();
             format!(
-                "signer: INVALID ({reason}); sandboxes will not trust the host cache until it is fixed · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: INVALID ({reason}); admission: {}\n               store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state, report.selected_store, report.closure_scope,
+                report.sharing_scope, report.verification
             )
         }
     }
@@ -5406,7 +5409,11 @@ fn provider_cache_report(cfg: &Config) {
                     "               {}",
                     signer_line(
                         status,
-                        crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge.is_some())
+                        crate::nix_signing::host_cache_plan_facts(
+                            p.host_cache,
+                            bridge.is_some(),
+                            !is_vercel(p),
+                        )
                     )
                 );
             }
@@ -5773,7 +5780,11 @@ fn provider_cache_json_with(
         let kind = EnvProviderKind::of(p.provider.trim());
         let report = crate::nix_signing::cache_signing_report(
             signer.unwrap_or(&missing),
-            crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge_present),
+            crate::nix_signing::host_cache_plan_facts(
+                p.host_cache,
+                bridge_present,
+                !is_vercel(p),
+            ),
         );
         let mut vercel = serde_json::Value::Null;
         if is_vercel(p) {
@@ -5794,10 +5805,15 @@ fn provider_cache_json_with(
             "binary_cache_url": p.binary_cache_url.trim(),
             "host_cache": p.host_cache,
             "bridge_present": bridge_present,
-            "host_cache_effective": p.host_cache && bridge_present,
+            "host_cache_effective": report.admission_state == "configured and admitted",
+            "host_cache_admission_state": report.admission_state,
+            "selected_store": report.selected_store,
             "signer": report.signer,
             "signer_state": report.signer_state,
             "scope": report.scope,
+            "closure_scope": report.closure_scope,
+            "sharing_scope": report.sharing_scope,
+            "verification": report.verification,
             "require_sigs": report.require_sigs,
             "require_sigs_explicit": report.require_sigs_explicit,
         });
@@ -10477,6 +10493,9 @@ args = ["--verbose"]
         use crate::nix_signing::InstallKeyStatus;
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
 
+        const PUBLIC_KEY: &str = "thegn-0123456789abcdef-1:cHVibGlj";
+        const SECRET_KEY: &str = "thegn-0123456789abcdef-1:c2VjcmV0";
+
         let cfg = Config {
             env: [
                 (
@@ -10484,6 +10503,17 @@ args = ["--verbose"]
                     EnvConfig {
                         provider: EnvProviderConfig {
                             provider: "sprites".into(),
+                            host_cache: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "vercel".to_string(),
+                    EnvConfig {
+                        provider: EnvProviderConfig {
+                            provider: "vercel".into(),
                             host_cache: true,
                             ..Default::default()
                         },
@@ -10505,9 +10535,21 @@ args = ["--verbose"]
             .collect(),
             ..Default::default()
         };
-        let present = InstallKeyStatus::Present {
-            name: "thegn-0123456789abcdef-1".into(),
-        };
+        let key_dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(key_dir.path()).unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &key_dir.path().join("public-key"),
+            PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &key_dir.path().join("secret-key"),
+            SECRET_KEY.as_bytes(),
+        )
+        .unwrap();
+        let present = crate::nix_signing::install_key_status_in(key_dir.path());
+        assert_eq!(present.name(), Some("thegn-0123456789abcdef-1"));
+        let bridge = crate::bridge_sup::bridge_binary_path().is_some();
         let json = provider_cache_json_with(&cfg, Some(&present));
         assert_eq!(json["sprites"]["signer"], "thegn-0123456789abcdef-1");
         assert_eq!(json["sprites"]["signer_state"], "present");
@@ -10515,8 +10557,36 @@ args = ["--verbose"]
             json["sprites"]["scope"]
                 .as_str()
                 .unwrap()
-                .contains("signed paths only")
+                .contains("installation-signed paths")
         );
+        assert!(
+            json["sprites"]["closure_scope"]
+                .as_str()
+                .unwrap()
+                .contains("no per-worktree")
+        );
+        assert!(
+            json["sprites"]["sharing_scope"]
+                .as_str()
+                .unwrap()
+                .contains("checkpoints")
+        );
+        assert_eq!(
+            json["sprites"]["verification"],
+            if bridge {
+                "host cache serves installation-signed paths; Nix checks trusted signatures"
+            } else {
+                "Nix signatures required by default"
+            }
+        );
+        assert_eq!(json["sprites"]["host_cache_effective"], bridge);
+        assert_eq!(json["sprites"]["host_cache_admission_state"], if bridge { "configured and admitted" } else { "unavailable" });
+        assert!(json["sprites"]["selected_store"].as_str().unwrap().contains("/nix/store"));
+        assert_eq!(json["vercel"]["host_cache_effective"], false);
+        assert_eq!(json["vercel"]["host_cache_admission_state"], "unavailable");
+        let rendered = json.to_string();
+        assert!(!rendered.contains("cHVibGlj"), "public key material leaked");
+        assert!(!rendered.contains("c2VjcmV0"), "secret key material leaked");
         assert!(json["sprites"].get("require_sigs").is_some());
         assert!(json["vps"]["signer"].is_null());
         assert_eq!(json["vps"]["signer_state"], "unused");
@@ -10528,24 +10598,42 @@ args = ["--verbose"]
         assert!(json["sprites"]["signer"].is_null());
         assert_eq!(json["sprites"]["signer_state"], "missing");
 
-        let bridge = crate::bridge_sup::bridge_binary_path().is_some();
+        let invalid_dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(invalid_dir.path()).unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &invalid_dir.path().join("public-key"),
+            PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        let invalid_status = crate::nix_signing::install_key_status_in(invalid_dir.path());
+        assert!(matches!(invalid_status, InstallKeyStatus::Invalid(_)));
+        let invalid_json = provider_cache_json_with(&cfg, Some(&invalid_status)).to_string();
+        let invalid_text = signer_line(
+            &invalid_status,
+            crate::nix_signing::host_cache_plan_facts(true, bridge, true),
+        );
+        assert!(!invalid_json.contains("cHVibGlj"));
+        assert!(!invalid_json.contains("c2VjcmV0"));
+        assert!(!invalid_text.contains("cHVibGlj"));
+        assert!(!invalid_text.contains("c2VjcmV0"));
+
         assert!(
             signer_line(
                 &present,
-                crate::nix_signing::host_cache_plan_facts(true, bridge)
+                crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
             .contains("thegn-0123456789abcdef-1")
         );
         assert!(
             signer_line(
                 &InstallKeyStatus::Missing,
-                crate::nix_signing::host_cache_plan_facts(true, bridge)
+                crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
             .contains("none yet")
         );
         let invalid = signer_line(
             &InstallKeyStatus::Invalid("x".repeat(500)),
-            crate::nix_signing::host_cache_plan_facts(true, bridge),
+            crate::nix_signing::host_cache_plan_facts(true, bridge, true),
         );
         assert!(invalid.len() <= 300);
         assert!(invalid.contains("INVALID"));
@@ -10582,12 +10670,12 @@ args = ["--verbose"]
                     .collect(),
                     ..Default::default()
                 };
-                let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge);
+                let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge, true);
                 let line = signer_line(status, plan);
                 assert!(line.contains(if host_cache {
-                    "scope: signed paths only"
+                    "closure: installation-signed paths"
                 } else {
-                    "scope: disabled"
+                    "closure: disabled"
                 }));
                 assert!(line.contains(if plan.require_sigs {
                     "require_sigs: yes (explicit)"
@@ -10598,6 +10686,9 @@ args = ["--verbose"]
                 let json = provider_cache_json_with(&cfg, Some(status));
                 let row = &json["sprites"];
                 assert!(row.get("scope").is_some());
+                assert!(row.get("closure_scope").is_some());
+                assert!(row.get("sharing_scope").is_some());
+                assert!(row.get("verification").is_some());
                 assert!(row.get("require_sigs").is_some());
                 assert_eq!(
                     row["scope"],

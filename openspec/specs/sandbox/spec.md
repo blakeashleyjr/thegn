@@ -2471,3 +2471,52 @@ default ports.
 
 - **WHEN** a ceiling entry is `github.com:22` and a repo entry is `github.com`
 - **THEN** the name-only clamp match does not admit the repo entry
+
+### Requirement: Provider cache diagnostics expose the authentication and reuse scope
+
+When a provider host cache is configured, `thegn doctor` SHALL report the
+signer identity, closure scope, provider-store/checkpoint sharing scope, and
+signature-verification state in text and JSON without exposing public or
+secret key material. The report SHALL distinguish Nix signature verification
+from per-worktree closure authorization. Host-cache substitution SHALL keep
+Nix signature checks enabled; Nix SHALL reject unsigned or incorrectly signed
+cache metadata before registering the substituted path.
+
+#### Scenario: Doctor reports host-cache trust without key material
+
+- **WHEN** `thegn doctor --json` runs with host-cache substitution configured
+- **THEN** it reports the installation signer name, broad signed-path closure
+  scope, provider store/checkpoint sharing scope, and verification state
+- **AND** the output contains neither public nor secret key material
+
+#### Scenario: Cache content lacks the trusted signer
+
+- **WHEN** a configured host cache offers unsigned metadata or metadata signed
+  by a different key
+- **THEN** Nix refuses that substitution before registering the path, while
+  signature verification remains enabled
+
+### Requirement: Persistent provider Nix state is bound to authenticated trust scope
+
+Provider Nix stores and checkpoints SHALL be reused only when their admitted
+cache signer, closure scope, worktree/revision identity, tunnel generation, and
+launch security policy match the current sandbox. A restart or restore whose
+trust scope cannot be established, including a legacy checkpoint, MUST use a
+fresh isolated store or refuse reuse. Egress-policy verification alone does
+not establish Nix store trust.
+
+#### Scenario: Restart changes worktree trust scope
+
+- **WHEN** a provider sandbox restarts for a different worktree or launch
+  security policy
+- **THEN** it reuses the existing Nix store only after the cache and tunnel
+  identities are revalidated against the new trust scope
+- **AND** otherwise it uses an isolated store or refuses startup
+
+#### Scenario: Checkpoint has no matching trust identity
+
+- **WHEN** a manual restore or warm-spare recycle selects a checkpoint without
+  an authenticated trust-scope identity matching the current worktree
+- **THEN** the provider refuses the restore/recycle or clears the Nix store
+  before reuse
+- **AND** a successful network-egress recheck alone does not admit the store

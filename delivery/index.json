@@ -3269,6 +3269,18 @@
       "summary": "Project bounded calendar text consistently at display and measurement sinks."
     },
     {
+      "change": "scope-provider-nix-store-reuse",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-427",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Bind persistent provider Nix store and checkpoint reuse to authenticated trust scope; restart and cross-worktree cases remain open."
+    },
+    {
       "change": "secure-custom-command-templates",
       "archive_path": "openspec/changes/archive/2026-10-21-secure-custom-command-templates/",
       "lifecycle": "archived",

@@ -1116,6 +1116,15 @@ fn snapshots(cfg: &Config, worktree: Option<String>) -> Result<()> {
 /// Restore the env's sandbox to a checkpoint.
 fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
     let env = resolve_for(cfg, worktree.clone())?;
+    if cfg
+        .env
+        .get(&env.name)
+        .is_some_and(|configured| configured.provider.host_cache)
+    {
+        anyhow::bail!(
+            "refusing checkpoint restore while host_cache is enabled: this checkpoint has no authenticated Nix store trust-scope identity"
+        );
+    }
     let wt = super::resolve_worktree(worktree.clone())
         .to_string_lossy()
         .into_owned();
