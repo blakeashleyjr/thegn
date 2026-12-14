@@ -959,7 +959,9 @@ mod tests {
     use super::*;
     use std::sync::mpsc as std_mpsc;
 
-    #[tokio::test]
+    // Multi-threaded: the test thread blocks on std channels while the
+    // queue worker task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn skipped_agent_settings_write_is_an_alert_off_loop_completion() {
         let (tx, rx) = std_mpsc::channel();
         enqueue_write_job(Box::new(move || {
@@ -997,7 +999,9 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    // Multi-threaded: the test thread blocks on std channels while the
+    // queue worker task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_wizard_batches_return_promptly_and_finish_in_submission_order() {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;

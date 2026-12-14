@@ -1425,10 +1425,13 @@ mod tests {
             after_trailing,
         );
         assert_eq!(second_repaint, (false, false, true));
+        // A deferred update leaves the last full frame alone, so the trailing
+        // repaint is armed from that frame, not from the coalesced update.
+        assert_eq!(last_full, Some(now + std::time::Duration::from_millis(400)));
         super::schedule_trailing_full(last_full, &mut deadline);
         assert_eq!(
             deadline,
-            Some(after_trailing + std::time::Duration::from_millis(900))
+            Some(now + std::time::Duration::from_millis(400 + 900))
         );
     }
 

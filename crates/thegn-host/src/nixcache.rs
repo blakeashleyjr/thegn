@@ -536,7 +536,7 @@ mod tests {
         }).collect::<Vec<_>>());
         let input = serde_json::to_vec(&record).unwrap();
         assert!(input.len() > 16 * 1024);
-        assert!(narinfo(record).unwrap().contains("References:"));
+        assert!(narinfo(serde_json::json!([record])).unwrap().contains("References:"));
     }
 
     #[test]

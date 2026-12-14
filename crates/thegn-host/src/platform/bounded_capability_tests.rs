@@ -187,7 +187,8 @@ mod unix {
     fn nix_signing_generation_and_conversion_enforce_the_child_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let deadline = Duration::from_millis(100);
-        let generate = private_shell(dir.path(), "sleep 10");
+        let sleep = format!("'{}' 10", fixture_tool("sleep").display());
+        let generate = private_shell(dir.path(), &sleep);
         let error = crate::nix_signing::generate_key_with_deadline(generate, deadline).unwrap_err();
         assert_eq!(
             error
@@ -197,7 +198,7 @@ mod unix {
             crate::bounded_git_probe::ProbeErrorKind::Timeout
         );
 
-        let convert = private_shell(dir.path(), "sleep 10");
+        let convert = private_shell(dir.path(), &sleep);
         let error = crate::nix_signing::convert_secret_to_public_with_deadline(
             convert,
             "thegn-test-1:c2VjcmV0",

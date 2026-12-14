@@ -2427,10 +2427,6 @@ mod tests {
         pane.write_reply(b"\x1b[?6c").unwrap();
         assert_eq!(pane.output_stamps(), (None, None));
         assert_eq!(pane.user_input_stamp(), None);
-        pane.write_host_input(b"host relaunch\r").unwrap();
-        assert_eq!(pane.user_input_stamp(), None);
-        pane.resize(25, 81).unwrap();
-        assert_eq!(pane.user_input_stamp(), None);
         // Restore-time scrollback repaint bypasses `feed`: not live output.
         pane.repaint_scrollback("old history");
         assert_eq!(pane.output_stamps(), (None, None));
@@ -2442,6 +2438,15 @@ mod tests {
         pane.write_input(b"y").unwrap();
         assert!(pane.output_stamps().1.is_some());
         assert!(pane.user_input_stamp().is_some());
+
+        // Host writes and resizes are not user activity (a resize still stamps
+        // the echo-detection input side, so check it on a fresh pane).
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(8);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.write_host_input(b"host relaunch\r").unwrap();
+        assert_eq!(pane.user_input_stamp(), None);
+        pane.resize(25, 81).unwrap();
+        assert_eq!(pane.user_input_stamp(), None);
     }
 
     #[test]

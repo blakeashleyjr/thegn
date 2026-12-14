@@ -443,7 +443,7 @@ impl Db {
         token: &str,
         identity: ClaimIdentity,
     ) -> Result<Option<MergeClaim>> {
-        self.admit_merge_claim_tx_at(request, token, identity, util::now_ms())
+        self.admit_merge_claim_tx_at(request, token, identity, None)
     }
 
     fn admit_merge_claim_tx_at(
@@ -451,9 +451,12 @@ impl Db {
         request: &MergeClaimRequest,
         token: &str,
         identity: ClaimIdentity,
-        now: i64,
+        now: Option<i64>,
     ) -> Result<Option<MergeClaim>> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        // Read the clock only once the write lock is held: a lease can expire
+        // while this admission waits behind another writer.
+        let now = now.unwrap_or_else(util::now_ms);
         let location = merge_location(Some(&request.location));
         if request.lease_until_ms <= now
             || request.lease_until_ms.saturating_sub(now) > MERGE_CLAIM_MAX_LEASE_MS

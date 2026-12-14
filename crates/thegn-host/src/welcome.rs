@@ -2053,6 +2053,7 @@ mod tests {
         goto(&mut t, Chapter::Agents);
         assert_eq!(t.agent_init_sel, None);
         assert_eq!(t.agent_sel, Some(0));
+        press(&mut t, KeyCode::Enter);
         assert!(t.changes().iter().any(|change| {
             matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
         }));

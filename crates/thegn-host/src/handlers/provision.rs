@@ -3676,6 +3676,8 @@ mod tests {
         let outcome = start_rx.blocking_recv().expect("worker result");
         assert_eq!(*recorded.lock().unwrap(), argv);
         assert!(!outcome.started);
+        // The worker result was taken above; hand it back to the loop drain.
+        start_tx.send(outcome).unwrap();
         assert!(drain_sandbox_start_outcomes(&mut start_rx, &mut status));
         assert_eq!(
             status,

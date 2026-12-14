@@ -1464,7 +1464,10 @@ mod tests {
         if !set_test_mode(&path, 0o600) {
             return;
         }
-        assert_eq!(read_host_secret(&path).unwrap().as_slice(), key.as_bytes());
+        assert_eq!(
+            read_host_secret(&path).unwrap(),
+            thegn_core::proxy::attribution::parse_secret_hex(key).unwrap()
+        );
     }
 
     #[test]

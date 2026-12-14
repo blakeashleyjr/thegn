@@ -2126,7 +2126,12 @@ mod tests {
         use thegn_core::store::NotificationStore as _;
         let unread = db.get_unread_notifications().unwrap();
         assert_eq!(unread.len(), 2);
-        db.mark_notification_read(unread[0].id).unwrap();
+        let first_id = unread
+            .iter()
+            .find(|notification| notification.message == first)
+            .unwrap()
+            .id;
+        db.mark_notification_read(first_id).unwrap();
         assert!(
             record_tui_persistence_notice(&db, kind, source, first, "", &decision)
                 .unwrap()

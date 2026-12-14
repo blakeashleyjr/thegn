@@ -732,7 +732,17 @@ fn local_ci_cache_branch(loc: &thegn_core::remote::GitLoc) -> Option<String> {
     if loc.is_remote() {
         return None;
     }
-    let branch = crate::git_handle::get().current_branch(loc).ok()?;
+    let git = crate::git_handle::get();
+    // `current_branch` refuses an unborn HEAD (THE-3582), but CI results are
+    // keyed by the branch a fresh worktree will push, so read its symbolic ref.
+    let branch = match git.current_branch(loc) {
+        Ok(branch) => branch,
+        Err(_) => git
+            .current_branch_ref(loc)
+            .ok()??
+            .strip_prefix("refs/heads/")?
+            .to_string(),
+    };
     (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 

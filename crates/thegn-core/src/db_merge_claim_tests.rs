@@ -432,7 +432,7 @@ fn admission_recovers_claim_at_the_exact_expiry_millisecond() {
     let mut next = request();
     next.lease_until_ms = now + 60_000;
     let recovered = db
-        .admit_merge_claim_tx_at(&next, "boundary-owner", ClaimIdentity::Registered, now)
+        .admit_merge_claim_tx_at(&next, "boundary-owner", ClaimIdentity::Registered, Some(now))
         .unwrap()
         .unwrap();
 

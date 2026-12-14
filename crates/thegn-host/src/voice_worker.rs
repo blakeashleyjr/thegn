@@ -51,10 +51,15 @@ fn startup_request(
     input: &mut impl BufRead,
     mut emit_failure: impl FnMut(Event) -> Result<()>,
 ) -> Result<Option<Request>> {
-    let request = match read_line(input).and_then(|line| {
-        let line = line.context("missing voice worker request")?;
-        serde_json::from_str::<Request>(&line).map_err(Into::into)
-    }) {
+    let line = match read_line(input) {
+        Ok(Some(line)) => Ok(line),
+        Ok(None) => {
+            emit_failure(Event::Failed("missing voice worker request".into()))?;
+            return Ok(None);
+        }
+        Err(error) => Err(error),
+    };
+    let request = match line.and_then(|line| serde_json::from_str::<Request>(&line).map_err(Into::into)) {
         Ok(request) => request,
         Err(_error) => {
             // Serde diagnostics can include the offending request value, which
