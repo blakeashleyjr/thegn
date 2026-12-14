@@ -183,10 +183,7 @@ pub(crate) fn picker_seed(db: &thegn_core::db::Db) -> (Vec<String>, PickerExclus
         );
         Vec::new()
     });
-    let paths: HashSet<String> = workspaces
-        .into_iter()
-        .map(|w| w.repo_path)
-        .collect();
+    let paths: HashSet<String> = workspaces.into_iter().map(|w| w.repo_path).collect();
     let mut exclusions = PickerExclusions {
         ids: paths
             .iter()
@@ -1598,11 +1595,10 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("tg-picker-db-error-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = thegn_core::db::Db::open_at(&dir.join("db.sqlite")).unwrap();
-        db.conn_for_test().execute_batch("DROP TABLE workspaces").unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.conn_for_test()
+            .execute_batch("DROP TABLE workspaces")
+            .unwrap();
 
         let capture = Capture(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
@@ -1617,16 +1613,14 @@ mod tests {
 
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("could not load registered workspaces for picker seed"));
-        assert!(log.contains("workspace_picker WARN"), "log: {log}");
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log.contains(" WARN thegn::workspace_picker:"), "log: {log}");
     }
 
     #[test]
     fn pasted_control_characters_are_removed_from_picker_fields() {
         let mut field = TextField::default();
-        field.insert_str("repo\t\u{1b}[31m\nname");
-        assert_eq!(field.as_str(), "repo[31mname");
+        field.insert_str("repo\t\u{1b}[31m\nname\u{200d}");
+        assert_eq!(field.as_str(), "repo[31mname\u{200d}");
     }
 
     fn picker(paths: &[&str]) -> WorkspacePicker {

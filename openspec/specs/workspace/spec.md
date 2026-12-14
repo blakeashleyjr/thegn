@@ -100,6 +100,11 @@ When repositories exist under the configured root directories, the native create
 - **THEN** the fuzzy picker opens with an empty seed and Tab opens the path-or-URL
   entry prompt
 
+#### Scenario: Registered-workspace lookup fails
+
+- **WHEN** the picker cannot load registered workspaces from the database
+- **THEN** it logs a warning and continues without registered-workspace exclusions
+
 #### Scenario: Create offer appears for an unmatched picker query
 
 - **WHEN** the user types a non-empty query with no exact repo match in the
@@ -116,11 +121,11 @@ When repositories exist under the configured root directories, the native create
   cursor at the end
 - **AND** when both fields differ, the field being switched from takes priority
 
-#### Scenario: Pasted control characters are removed from picker fields
+#### Scenario: Pasted control characters are stripped from picker fields
 
 - **WHEN** the user pastes text containing tabs, escape characters, or other
   control characters into either picker field
-- **THEN** the picker inserts only the printable characters as one line
+- **THEN** the picker strips control characters and inserts the rest as one line
 
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 

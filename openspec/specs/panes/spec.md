@@ -506,14 +506,15 @@ panel content, and MUST NOT take rows from the Lead footer.
 
 ### Requirement: Removed tabs keep ordinal titles contiguous
 
-When a tab is removed, remaining ordinal tab titles SHALL be renumbered in
-tab order, while custom titles SHALL be preserved.
+When a terminal tab is removed because its pane exits while its workspace is
+parked, remaining ordinal tab titles SHALL match their one-based tab positions,
+while custom titles SHALL be preserved.
 
 #### Scenario: A parked terminal tab exits
 
 - **WHEN** a terminal pane exits while its workspace is parked and its tab is
   removed
-- **THEN** remaining ordinal tab titles are renumbered in tab order
+- **THEN** remaining ordinal tab titles match their one-based tab positions
 - **AND** custom tab titles are preserved
 
 ### Requirement: Tab chips can use an agent's terminal title
