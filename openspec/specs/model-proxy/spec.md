@@ -387,6 +387,12 @@ leak spend between windows.
 - **WHEN** a scope crosses its ceiling with `on_breach` unset
 - **THEN** a usage alert is raised and requests continue to be served
 
+#### Scenario: Budget alerts neutralize terminal-sensitive scope text
+
+- **WHEN** a breached scope contains a control or Unicode format character
+- **THEN** the alert text and source reference escape that character, and a
+  worktree scope containing one does not route to a worktree
+
 #### Scenario: Refuse rejects with a classified error
 
 - **WHEN** a scope crosses its ceiling under `on_breach = "refuse"`

@@ -2,6 +2,7 @@
 
 use thegn_core::budget_alert::BudgetBreachFact;
 use thegn_core::notification::NotificationKind;
+use thegn_core::terminal_text::is_terminal_sensitive;
 
 /// A bounded notification projection: exactly one stable fact per breached
 /// scope/window/dimension, with no changing spend value in its identity.
@@ -20,7 +21,7 @@ pub(crate) struct BudgetNotification {
 fn safe_scope_text(scope: &str) -> String {
     let mut safe = String::with_capacity(scope.len());
     for c in scope.chars() {
-        if c.is_control() {
+        if is_terminal_sensitive(c) {
             safe.extend(c.escape_default());
         } else {
             safe.push(c);
@@ -47,7 +48,7 @@ pub(crate) fn notification(fact: &BudgetBreachFact) -> BudgetNotification {
         worktree: fact
             .scope
             .strip_prefix("worktree:")
-            .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))
+            .filter(|path| !path.is_empty() && !path.chars().any(is_terminal_sensitive))
             .unwrap_or("")
             .to_string(),
     }
@@ -147,6 +148,23 @@ mod tests {
         );
         assert!(!alert.source_ref.chars().any(char::is_control));
         assert!(!alert.message.chars().any(char::is_control));
+        assert!(alert.worktree.is_empty());
+    }
+
+    #[test]
+    fn unicode_format_characters_are_escaped_and_cannot_route_to_a_worktree() {
+        let alert = notification(&fact("worktree:/repo/\u{202e}evil", BudgetDimension::Tokens));
+
+        assert_eq!(
+            alert.source_ref,
+            "model-proxy-budget:worktree:/repo/\\u{202e}evil:1234:tokens"
+        );
+        assert_eq!(
+            alert.message,
+            "Model-proxy tokens budget reached for worktree:/repo/\\u{202e}evil"
+        );
+        assert!(!alert.source_ref.chars().any(is_terminal_sensitive));
+        assert!(!alert.message.chars().any(is_terminal_sensitive));
         assert!(alert.worktree.is_empty());
     }
 }
