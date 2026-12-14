@@ -511,6 +511,13 @@
       ]
     },
     {
+      "issue": "THE-512",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "make-subprofile-switches-durable"
+      ]
+    },
+    {
       "issue": "THE-516",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [],
