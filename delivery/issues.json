@@ -2076,6 +2076,13 @@
       "changes": [
         "add-session-input-idempotency"
       ]
+    },
+    {
+      "issue": "THE-3660",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "restrict-untrusted-repo-keybindings"
+      ]
     }
   ]
 }

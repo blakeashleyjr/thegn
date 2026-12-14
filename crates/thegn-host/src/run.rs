@@ -261,6 +261,20 @@ fn keybind_conflict_summary(actions: &[thegn_core::keymap::Resolved]) -> Option<
     ))
 }
 
+fn keymap_status_summary(keymap: &crate::keymap::KeyMap) -> Option<String> {
+    let mut summaries = Vec::new();
+    if let Some(summary) = keybind_conflict_summary(&keymap.effective_registry()) {
+        summaries.push(summary);
+    }
+    if !keymap.ignored_repo_keybinds().is_empty() {
+        summaries.push(format!(
+            "⚠ ignored unsafe repo keybind(s): {}",
+            keymap.ignored_repo_keybinds().join(", ")
+        ));
+    }
+    (!summaries.is_empty()).then(|| summaries.join(" · "))
+}
+
 /// Rebuild the bounded push worker set from the effective notification config.
 /// Provider construction happens before the route sender is swapped, so a
 /// reload never leaves a half-built map visible to an emitting producer.
@@ -1053,18 +1067,20 @@ pub async fn main(
     // host-less generation after a newer-schema store.
     model.config_banner = crate::config_startup::banner();
     apply_mode_status(&mut model, mode, &cfg);
-    // Surface keybind conflicts at launch (non-fatal — the shell always opens).
-    if let Some(summary) = keybind_conflict_summary(&keymap.effective_registry()) {
-        model.status = summary;
-    }
     // Surface a newer-schema DB (a different-branch build wrote this shared DB):
     // we open it anyway, but some data may be invisible to this build.
     // Schema mismatch (data-loss risk) wins; else the stable-channel clamp note.
-    if let Some(note) = crate::handlers::startup::schema_mismatch_status(startup_db.as_ref())
+    let startup_note = crate::handlers::startup::schema_mismatch_status(startup_db.as_ref())
         .or_else(|| crate::handlers::startup::quarantined_worktree_status(startup_db.as_ref()))
-        .or(channel_note)
-    {
+        .or(channel_note);
+    if let Some(note) = startup_note.clone() {
         model.status = note;
+    }
+    // These warnings are carried through the status line because `msg::warn`
+    // routes to tracing while the TUI owns the terminal, including with logging
+    // disabled.
+    if let Some(summary) = keymap_status_summary(&keymap) {
+        model.status = startup_note.map_or(summary.clone(), |note| format!("{note} · {summary}"));
     }
     model.bars = cfg.bars.clone();
     model.stats_icons = cfg.stats.clone();
@@ -10292,6 +10308,9 @@ async fn event_loop<T: Terminal>(
             keymap = rebuild_keymap(&current_config, &session);
             keymap.reset();
             keymap_workspace = session.id.clone();
+            if let Some(summary) = keymap_status_summary(&keymap) {
+                model.status = summary;
+            }
         }
         // Leaving the panel drops back to section mode (row walk + change
         // selection cleared — open section and cursor kept). Central, so
@@ -15467,7 +15486,7 @@ async fn event_loop<T: Terminal>(
                     }
                     // What applied live and what waits for a restart; a keymap
                     // conflict still wins the status line.
-                    model.status = keybind_conflict_summary(&keymap.effective_registry())
+                    model.status = keymap_status_summary(&keymap)
                         .or_else(|| reload_class::summary(&plan))
                         .unwrap_or_else(|| "Config reloaded".into());
                     // Live theme reload: colors apply on the next repaint.

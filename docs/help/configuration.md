@@ -18,10 +18,11 @@ path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 and JSON; if multiple readable candidates exist, thegn warns which path won
 and which paths were ignored.
 Repo keybinds are restricted because the overlay is untrusted: they cannot
-bind push, pull, queue operations, quit, detach, key lock, pane sync, workspace
-deletion, rollback, or port sharing. Other repo bindings must start with a
-modifier or use `Space` as a multi-key leader. The host warns when it ignores
-a repo binding.
+bind state-changing or remote actions such as worktree creation or deletion,
+tab and pane closing, push, pull, fetch, queue operations, quit, detach, key
+lock, pane sync, rollback, or port sharing. Other repo bindings must start with
+a modifier or use `Space` as a multi-key leader. Rejected bindings are shown in
+the host status line and omitted from key inspection commands.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 Observe, plugin app tabs, issue trackers, and opt-in voice. Admission preserves

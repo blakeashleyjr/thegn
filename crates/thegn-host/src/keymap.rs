@@ -1189,6 +1189,7 @@ pub struct KeyMap {
     custom_actions: Vec<HostCustomAction>,
     config: thegn_core::config::Config,
     keybind_layers: Vec<thegn_core::config::KeybindConfig>,
+    ignored_repo_keybinds: Vec<String>,
     /// Per-program host-action overlay: `program → [(single chord, Action)]`.
     /// Single-chord only (consulted before the mode matcher, so it stays
     /// stateless and can't desync the sequence matchers). A small Vec rather
@@ -1213,6 +1214,7 @@ impl KeyMap {
             custom_actions: Vec::new(),
             config,
             keybind_layers: Vec::new(),
+            ignored_repo_keybinds: Vec::new(),
             program_overlays: std::collections::HashMap::new(),
             program_remaps: std::collections::HashMap::new(),
         }
@@ -1249,6 +1251,10 @@ impl KeyMap {
 
     pub(crate) fn keybind_layers(&self) -> &[thegn_core::config::KeybindConfig] {
         &self.keybind_layers
+    }
+
+    pub(crate) fn ignored_repo_keybinds(&self) -> &[String] {
+        &self.ignored_repo_keybinds
     }
 
     pub fn insert(&mut self, mode: Mode, chord: &str, action: Action) -> Result<(), String> {
@@ -1964,21 +1970,16 @@ pub fn default_keymap_for(
         apply_override(&mut map, None, &action.name, &action.key, Some(idx));
     }
 
-    let (mut keybind_layers, repo_layer_index) =
-        cfg.effective_keybinds_with_repo_layer(repo_root, slug);
-    if let (Some(root), Some(index)) = (repo_root, repo_layer_index)
-        && let Some(layer) = keybind_layers.get_mut(index)
-    {
-        let ignored = filter_untrusted_repo_keybinds(layer);
-        if !ignored.is_empty() {
-            thegn_core::msg::warn(&format!(
-                "{}: ignoring unsafe repo keybind(s): {}",
-                root.display(),
-                ignored.join(", ")
-            ));
-        }
+    let (keybind_layers, ignored) = resolve_keybind_layers(cfg, repo_root, slug);
+    if !ignored.is_empty() {
+        thegn_core::msg::warn(&format!(
+            "{}: ignoring unsafe repo keybind(s): {}",
+            repo_root.map_or_else(|| "repo".to_string(), |root| root.display().to_string()),
+            ignored.join(", ")
+        ));
     }
     map.keybind_layers = keybind_layers;
+    map.ignored_repo_keybinds = ignored;
     for layer in map.keybind_layers.clone() {
         apply_keybind_layer(&mut map, &layer);
     }
@@ -2056,6 +2057,21 @@ fn apply_keybind_layer(map: &mut KeyMap, layer: &thegn_core::config::KeybindConf
     }
 }
 
+/// Resolve the ordered layers while filtering only repo-authored keybinds.
+/// Returns the rejected action IDs for host and CLI warning surfaces.
+pub(crate) fn resolve_keybind_layers(
+    cfg: &thegn_core::config::Config,
+    repo_root: Option<&std::path::Path>,
+    slug: Option<&str>,
+) -> (Vec<thegn_core::config::KeybindConfig>, Vec<String>) {
+    let (mut layers, repo_layer_index) = cfg.effective_keybinds_with_repo_layer(repo_root, slug);
+    let ignored = repo_layer_index
+        .and_then(|index| layers.get_mut(index))
+        .map(filter_untrusted_repo_keybinds)
+        .unwrap_or_default();
+    (layers, ignored)
+}
+
 /// Keep repo-authored bindings away from ordinary terminal input and actions
 /// that can mutate or publish user state. Trusted config layers are unaffected.
 fn filter_untrusted_repo_keybinds(
@@ -2087,8 +2103,39 @@ fn repo_keybind_is_allowed(id: &str, chord: &str) -> bool {
     };
     if matches!(
         action,
-        Action::Push
+        Action::NewWorktree
+            | Action::BranchFromIssue
+            | Action::NewWorkspace
+            | Action::DeleteWorkspace
+            | Action::CloneOpen
+            | Action::NewEnvironment
+            | Action::InstallToolchain
+            | Action::SetupWizard
+            | Action::ToggleSyncPanes
+            | Action::SaveLayout
+            | Action::ApplyLayout
+            | Action::ExportLayout
+            | Action::ImportLayout
+            | Action::NewWorktreeFromTemplate
+            | Action::CloseTab
+            | Action::CloseSplitPane
+            | Action::Close
+            | Action::CloseWorktree
+            | Action::MoveItemUp
+            | Action::MoveItemDown
+            | Action::MoveWorktreeToFolder
+            | Action::PoolIncrement
+            | Action::PoolDecrement
+            | Action::RetryPullbacks
+            | Action::ForkSession
+            | Action::ExportCast
+            | Action::PasteImage
+            | Action::PrQueueAdd
+            | Action::PrQueueRefresh
+            | Action::PrReviewTaskHandle
+            | Action::Push
             | Action::Pull
+            | Action::Fetch
             | Action::Integrate
             | Action::SweepMerged
             | Action::DrainMergeQueue
@@ -2096,10 +2143,9 @@ fn repo_keybind_is_allowed(id: &str, chord: &str) -> bool {
             | Action::QuitKill
             | Action::Detach
             | Action::ToggleKeyLock
-            | Action::ToggleSyncPanes
-            | Action::DeleteWorkspace
             | Action::Rollback
             | Action::ShareWorktreePort
+            | Action::StopWorktreeShare
     ) {
         return false;
     }
@@ -3201,7 +3247,7 @@ mod tests {
         .unwrap();
 
         let cfg = thegn_core::config::Config::default();
-        let map = default_keymap_for(&cfg, Some(root.path()), None);
+        let mut map = default_keymap_for(&cfg, Some(root.path()), None);
 
         assert_eq!(
             map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
@@ -3221,7 +3267,7 @@ mod tests {
 
         let mut cfg = thegn_core::config::Config::default();
         cfg.keybinds.insert("git-push".into(), "Ctrl Alt p".into());
-        let map = default_keymap_for(&cfg, Some(root.path()), None);
+        let mut map = default_keymap_for(&cfg, Some(root.path()), None);
 
         assert_eq!(
             map.dispatch(
@@ -3230,6 +3276,85 @@ mod tests {
             ),
             MatchResult::Matched(Action::Push)
         );
+    }
+
+    #[test]
+    fn repo_keybind_cannot_rebind_a_prohibited_action_on_a_modified_chord() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Ctrl Alt p\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .insert("git-push".into(), "Ctrl Alt x".into());
+        let mut map = default_keymap_for(&cfg, Some(root.path()), None);
+
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('x'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Push)
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('p'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::None
+        );
+        assert!(map.ignored_repo_keybinds().contains(&"git-push".to_string()));
+    }
+
+    #[test]
+    fn repo_keybind_cannot_put_an_allowed_action_on_a_bare_key() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[keybinds]\nfocus-down = \"Enter\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .insert("focus-down".into(), "Ctrl Alt j".into());
+        let mut map = default_keymap_for(&cfg, Some(root.path()), None);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::FocusDown)
+        );
+        assert!(map.ignored_repo_keybinds().contains(&"focus-down".to_string()));
+    }
+
+    #[test]
+    fn repo_keybinds_cannot_fetch_or_close_a_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[keybinds]\ngit-fetch = \"Ctrl Alt f\"\nclose-worktree = \"Ctrl Alt x\"\n",
+        )
+        .unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let (layers, ignored) = resolve_keybind_layers(&cfg, Some(root.path()), None);
+
+        assert_eq!(
+            ignored,
+            vec!["close-worktree".to_string(), "git-fetch".to_string()]
+        );
+        assert!(!layers.last().unwrap().normal.contains_key("git-fetch"));
+        assert!(!layers.last().unwrap().normal.contains_key("close-worktree"));
     }
 
     #[test]
