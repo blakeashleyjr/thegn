@@ -113,9 +113,9 @@ fn usable(rate: f64) -> bool {
 /// Resolve a rate. Precedence: `[placement.price]` `"provider:size"`, then
 /// `"provider"`, then a bundled row for (provider, size, region), then a
 /// bundled region-less row for (provider, size). A size with no bundled row is
-/// unpriced, never guessed: the bundled provider-wide row (empty size) applies
-/// only when the row reports no size. `None` is unpriced. Non-finite or
-/// negative config values are ignored.
+/// unpriced without a usable config override, never guessed: the bundled
+/// provider-wide row (empty size) applies only when the row reports no size.
+/// `None` is unpriced. Non-finite or negative config values are ignored.
 pub fn rate_for(
     bundled: &[PriceRow],
     overrides: &BTreeMap<String, f64>,

@@ -3,15 +3,15 @@
 //! entries, joined to the worktree that owns it, then priced.
 //!
 //! Each env with an API provider is inventoried once (20 s budget per env,
-//! all envs concurrently, through [`crate::agent::block_on_provider`]). An env
+//! all envs concurrently, through `crate::agent::block_on_provider`). An env
 //! whose provider cannot be built (its token does not resolve) or whose read
 //! fails is reported as unavailable, not as an error. Two envs sharing one
 //! account may list the same sandbox; it is shown once, under the first env.
 //!
-//! Blocking: callers on the event loop must run [`read`] off it (the widget
+//! Blocking: callers on the event loop must run `read` off it (the widget
 //! poll rides `tokio::task::spawn_blocking`, see `hydrate_fleet`).
 //!
-//! [`admit_new_sandbox`] is the `[placement.fleet_budget] max_hourly` gate
+//! `admit_new_sandbox` is the `[placement.fleet_budget] max_hourly` gate
 //! provisioning calls (off-loop) before it creates a sandbox. It reads the
 //! network only when that env's provider has a cap set, and fails closed:
 //! a fleet it cannot read is a new sandbox it refuses.
@@ -100,9 +100,12 @@ fn sprites_account_usage(
         else {
             continue;
         };
-        let account = provider
-            .scope()
-            .map(|scope| scope.account.clone())
+        let account = crate::provider_factory::token_ref(&envc.provider)
+            .and_then(|reference| {
+                crate::secret::resolve_for(&reference, "provider:sprites").and_then(|token| {
+                    sprites_usage_account_key(&provider, &reference, &token).ok()
+                })
+            })
             .unwrap_or_else(|| format!("env:{name}"));
         if !seen.insert(account) {
             continue;
@@ -115,29 +118,66 @@ fn sprites_account_usage(
                     .map_err(|_| anyhow::anyhow!("timed out"))?
             })
         };
-        let reads = (
-            read(day_start),
-            read(month_start_utc(now_secs)),
-            read(recent_start),
-        );
-        match reads {
-            (Ok(day), Ok(month), Ok(recent)) => out.push(usage_from_readings(
-                &day.usage,
-                &month.usage,
+        let day_usage = match read(day_start) {
+            Ok(day) => day.usage,
+            Err(error) => {
+                tracing::debug!(
+                    target: "thegn::fleet",
+                    env = %name,
+                    error = %format!("{error:#}"),
+                    "sprites daily reporting usage read failed"
+                );
+                Default::default()
+            }
+        };
+        let month_usage = match read(month_start_utc(now_secs)) {
+            Ok(month) => month.usage,
+            Err(error) => {
+                tracing::debug!(
+                    target: "thegn::fleet",
+                    env = %name,
+                    error = %format!("{error:#}"),
+                    "sprites monthly reporting usage read failed"
+                );
+                Default::default()
+            }
+        };
+        let recent = read(recent_start);
+        match recent {
+            Ok(recent) => out.push(usage_from_readings(
+                &day_usage,
+                &month_usage,
                 &recent.usage,
                 window_hours,
             )),
-            (day, month, recent) => {
+            Err(error) => {
                 failed += 1;
-                let error = [day.err(), month.err(), recent.err()]
-                    .into_iter()
-                    .flatten()
-                    .next();
-                tracing::debug!(target: "thegn::fleet", env = %name, error = ?error, "sprites account usage read failed");
+                tracing::debug!(
+                    target: "thegn::fleet",
+                    env = %name,
+                    error = %format!("{error:#}"),
+                    "sprites recent usage read failed"
+                );
+                out.push(usage_from_readings(
+                    &day_usage,
+                    &month_usage,
+                    &Default::default(),
+                    0.0,
+                ));
             }
         }
     }
     (out, failed)
+}
+
+/// Identify usage by resolved token and API authority, not its secret-ref
+/// label. Two aliases for one credential represent one account usage total.
+fn sprites_usage_account_key(
+    provider: &thegn_svc::provider::SpritesProvider,
+    _credential_ref: &str,
+    token: &str,
+) -> Result<String> {
+    provider.account(token)
 }
 
 /// Shape three usage readings (today, month to date, recent window) into the
@@ -162,7 +202,7 @@ pub(crate) fn usage_from_readings(
         mtd_gb_hours: month.reserved_gb_hours,
         recent_cpu_hours: hours(recent.cpu_seconds),
         recent_gb_hours: recent.reserved_gb_hours,
-        recent_window_hours: window_hours,
+        recent_window_hours: if recent.partial { 0.0 } else { window_hours },
     }
 }
 
@@ -229,7 +269,7 @@ pub(crate) fn admit_new_sandbox(
     )
 }
 
-/// [`admit_new_sandbox`] over an injected inventory read and Sprites usage
+/// `admit_new_sandbox` over an injected inventory read and Sprites usage
 /// read (the test seams; `sprites_usage` runs only for the `sprites` provider).
 fn admit_with(
     cfg: &Config,
@@ -274,7 +314,17 @@ fn admit_with(
             partial.env
         )));
     }
-    let usage = if provider == "sprites" {
+    let base_cost = fleet_cost::fleet_cost(
+        &view,
+        fleet_cost::BUNDLED_PRICES,
+        &cfg.placement.price,
+        thegn_core::util::now_ms(),
+    );
+    let sprites_rate_configured = base_cost
+        .per_row
+        .iter()
+        .any(|row| row.provider == "sprites" && row.rate.is_some());
+    let usage = if provider == "sprites" && !sprites_rate_configured {
         match sprites_usage() {
             Ok(usage) => usage,
             Err(error) => {
@@ -285,6 +335,15 @@ fn admit_with(
     } else {
         Vec::new()
     };
+    if provider == "sprites"
+        && !sprites_rate_configured
+        && (usage.is_empty()
+            || usage.iter().any(|reading| {
+                !reading.recent_window_hours.is_finite() || reading.recent_window_hours <= 0.0
+            }))
+    {
+        return Err(refuse("the recent Sprites usage window is incomplete"));
+    }
     let cost = priced_with_usage(cfg, &view, thegn_core::util::now_ms(), &usage);
     fleet_cost::admit_new(&cost, provider, budgets)
 }
@@ -312,7 +371,7 @@ pub(crate) fn fleet_provider_allowed(
         || thegn_core::config::EnvProviderKind::of(provider).stable_channel()
 }
 
-/// [`gather`] over the API-provider envs `keep` selects.
+/// `gather` over the API-provider envs `keep` selects.
 fn gather_where(
     cfg: &Config,
     keep: impl Fn(&str, &thegn_core::config::EnvConfig) -> bool,
@@ -827,5 +886,68 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("cannot verify fleet budget"), "{err}");
         assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn admit_uses_configured_sprites_rate_without_reading_usage() {
+        let mut cfg = sprites_budget_cfg();
+        cfg.placement.price.insert("sprites".into(), 0.25);
+        let got = admit_with(
+            &cfg,
+            "s",
+            "new",
+            |_| Ok(running_sprites(&["a"])),
+            || panic!("configured Sprites price takes precedence over usage"),
+        );
+        assert_eq!(got, Ok(()));
+    }
+
+    #[test]
+    fn admit_requires_a_complete_recent_sprites_window() {
+        let err = admit_with(
+            &sprites_budget_cfg(),
+            "s",
+            "new",
+            |_| Ok(running_sprites(&["a"])),
+            || {
+                let partial = usage_from_readings(
+                    &Default::default(),
+                    &Default::default(),
+                    &thegn_svc::sprites::usage::SpriteUsage {
+                        cpu_seconds: 7_200.0,
+                        partial: true,
+                        ..Default::default()
+                    },
+                    2.0,
+                );
+                Ok(vec![partial])
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("recent Sprites usage window is incomplete"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sprites_usage_aliases_with_the_same_token_and_authority_share_an_account_key() {
+        let left = thegn_svc::provider::SpritesProvider::new(
+            "https://api.sprites.dev/v1",
+            "same-token",
+            "",
+        );
+        let right = thegn_svc::provider::SpritesProvider::new(
+            "https://api.sprites.dev/v1",
+            "same-token",
+            "",
+        );
+        let left_key = sprites_usage_account_key(&left, "SPRITES_REF_A", "same-token")
+            .expect("valid Sprites authority");
+        let right_key = sprites_usage_account_key(&right, "SPRITES_REF_B", "same-token")
+            .expect("valid Sprites authority");
+        let mut seen = BTreeSet::new();
+        assert!(seen.insert(left_key));
+        assert!(!seen.insert(right_key), "aliases to one token are one account");
     }
 }

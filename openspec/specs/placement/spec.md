@@ -258,6 +258,52 @@ their count; `fleet list --all` SHALL show them.
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
 
+### Requirement: Sprites fleet budgets use complete recent account usage
+
+thegn SHALL include Sprites account usage in the fleet cost report and the
+`[placement.fleet_budget.sprites]` provisioning gate when no usable
+`[placement.price]` override prices the Sprites rows. The report SHALL show
+today and month-to-date usage totals and derive its hourly estimate from the
+recent usage window. Provisioning SHALL compare only that recent-window burn
+with `max_hourly`; the recent window MUST be complete before admitting a new
+sprite. Failures in the day or month-to-date reporting reads MUST NOT prevent
+admission when the recent window and fleet inventory are complete. A usable
+configured Sprites price takes precedence over usage pricing and does not
+require a usage read for admission. Existing listed sprites MUST remain
+reusable without a usage read or budget refusal.
+
+#### Scenario: Recent Sprites usage reaches the provisioning cap
+
+- **WHEN** complete recent account usage puts the estimated Sprites burn at or
+  above `max_hourly`
+- **THEN** provisioning refuses a new sprite
+
+#### Scenario: Reporting windows fail while recent usage is complete
+
+- **WHEN** the day or month-to-date usage read fails but the recent usage
+  window and fleet inventory are complete
+- **THEN** the report retains available usage totals and provisioning evaluates
+  the recent-window estimate
+
+#### Scenario: Recent Sprites usage is incomplete
+
+- **WHEN** the usage API marks the recent window partial
+- **THEN** the report does not use that window as a complete hourly estimate
+  and provisioning refuses a new sprite
+
+#### Scenario: Configured Sprites price and existing sprite
+
+- **WHEN** a usable `[placement.price] sprites` rate is configured, or the
+  requested sprite is already listed
+- **THEN** provisioning does not read account usage and does not refuse based
+  on usage-derived burn
+
+#### Scenario: Two envs alias one Sprites account
+
+- **WHEN** two Sprites envs resolve different secret references to the same
+  token at the same API authority
+- **THEN** the account usage contributes once to the fleet estimate
+
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
 thegn SHALL admit user-owned (`[host.*]` ssh/iroh/local) machines to the
