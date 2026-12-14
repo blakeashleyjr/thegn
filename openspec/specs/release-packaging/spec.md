@@ -10,8 +10,12 @@ TBD - created by archiving change ship-release-bridge. Update Purpose after arch
 
 Every unix release archive SHALL contain an executable `thegn-musl` (static
 x86_64-linux-musl) at the archive root, and the Homebrew, AUR, deb and rpm packages
-SHALL install it next to `thegn`. Release validation SHALL reject an archive
-without it.
+SHALL install it next to `thegn` with its executable bit set. The Homebrew
+formula SHALL install it as `thegn-musl` in `bin`, preserve its executable bit
+through Homebrew cleanup, and install `tg` as a symlink to `thegn`. On macOS,
+this Linux helper is present for supported remote Linux sandboxes such as
+Sprites and is not runnable locally. Vercel SHALL use `vercel-exec` instead of a
+resident bridge. Release validation SHALL reject an archive without it.
 
 Before a release tag is created, maintainers SHALL build the Nix
 `packages.x86_64-linux.thegn-musl` output on an x86_64-linux-capable builder so
