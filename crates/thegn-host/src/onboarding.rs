@@ -1937,15 +1937,19 @@ mod tests {
             ("code", "vscode"),
             ("VSCode", "vscode"),
         ] {
-            let mut cfg = Config::default();
-            cfg.keymap_preset = alias.into();
+            let cfg = Config {
+                keymap_preset: alias.into(),
+                ..Config::default()
+            };
             let mut w = OnboardingWizard::new(&cfg);
             assert_eq!(KEYMAP_PRESETS[w.keymap_sel], canonical, "{alias}");
             goto(&mut w, Step::Appearance);
             w.move_focus(1);
             match enter(&mut w) {
                 Outcome::Do(e) => assert!(
-                    !e.writes.iter().any(|op| matches!(op, WriteOp::KeymapPreset(_))),
+                    !e.writes
+                        .iter()
+                        .any(|op| matches!(op, WriteOp::KeymapPreset(_))),
                     "{alias} unexpectedly queued a keymap write: {:?}",
                     e.writes
                 ),

@@ -38,7 +38,8 @@ configuration SHALL produce no write.
 
 #### Scenario: Unchanged walk-through
 
-- **WHEN** the user presses `Enter` through every chapter without changing anything
+- **WHEN** the user presses `Enter` through every chapter without changing anything and
+  the configured agent is already a detected harness
 - **THEN** the finish chapter shows no changes and saving writes nothing
 
 #### Scenario: Default agent
