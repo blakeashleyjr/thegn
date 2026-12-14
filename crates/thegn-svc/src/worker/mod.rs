@@ -18,10 +18,14 @@
 //! * A completed worker must be `collect`ed before it is `archive`d.
 
 pub mod conformance;
+pub mod doctor;
 pub mod driver;
 pub mod events;
 pub mod fake;
 pub mod ledger;
+pub mod observe;
+pub mod reap;
+pub mod status;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -55,6 +59,8 @@ pub mod verb {
     pub const COLLECT: &str = "collect";
     pub const INVENTORY: &str = "inventory";
     pub const ARCHIVE: &str = "archive";
+    pub const PREFLIGHT: &str = "preflight";
+    pub const DOCTOR: &str = "doctor";
 }
 
 /// What a provider call can fail with. Only [`Transient`](Self::Transient) and
@@ -222,6 +228,12 @@ pub trait WorkerProvider: Send + Sync {
     }
     fn archive<'a>(&'a self, _worker: &'a ProviderRef) -> PFuture<'a, ()> {
         Box::pin(async { Err(ProviderError::Unsupported(verb::ARCHIVE)) })
+    }
+    /// The provider-owned doctor rows (credential, reachability, version).
+    /// Must be cheap and must not create anything; the doctor framework bounds
+    /// it with a timeout. A check left out reads "not checked".
+    fn doctor(&self) -> PFuture<'_, Vec<doctor::ProviderCheckRow>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -414,6 +426,17 @@ impl WorkerRuntime {
         Some(handle)
     }
 
+    /// Run one provider call, timing and logging it ([`observe`]).
+    pub(crate) async fn call<T>(
+        &self,
+        worker: &str,
+        verb: &'static str,
+        retries: u32,
+        call: impl Future<Output = Result<T, ProviderError>>,
+    ) -> Result<T, ProviderError> {
+        observe::timed(self.provider.provider(), worker, verb, retries, call).await
+    }
+
     fn require(&self, cap: WorkerCaps, verb: &'static str) -> Result<(), WorkerOpError> {
         if self.provider.caps().contains(cap) {
             Ok(())
@@ -479,7 +502,13 @@ impl WorkerRuntime {
                 "environment {env} is not configured for this runtime"
             )));
         }
-        self.provider.preflight(&spec).await?;
+        self.call(
+            observe::NO_WORKER,
+            verb::PREFLIGHT,
+            0,
+            self.provider.preflight(&spec),
+        )
+        .await?;
         let id = new_worker_id()?;
         // Intent first: if the process dies between here and the bind below,
         // `reconcile` finds the remote worker by this id.
@@ -509,7 +538,9 @@ impl WorkerRuntime {
         if let Ok(mut creating) = self.creating.lock() {
             creating.insert(id.clone());
         }
-        let create_result = self.provider.spawn(&request).await;
+        let create_result = self
+            .call(&id, verb::SPAWN, 0, self.provider.spawn(&request))
+            .await;
         if let Ok(mut creating) = self.creating.lock() {
             creating.remove(&id);
         }
@@ -517,7 +548,10 @@ impl WorkerRuntime {
             Ok(reference) => {
                 if let Err(error) = self.ledger.bind_ref(&id, &reference.0).await {
                     self.ledger.set_cancel_pending(&id, true).await?;
-                    match self.provider.cancel(&reference).await {
+                    match self
+                        .call(&id, verb::CANCEL, 0, self.provider.cancel(&reference))
+                        .await
+                    {
                         Ok(()) | Err(ProviderError::NotFound) => {
                             self.ledger.set_cancel_pending(&id, false).await?;
                         }
@@ -531,7 +565,10 @@ impl WorkerRuntime {
                     .await?;
                 if !bound {
                     self.ledger.set_cancel_pending(&id, true).await?;
-                    match self.provider.cancel(&reference).await {
+                    match self
+                        .call(&id, verb::CANCEL, 0, self.provider.cancel(&reference))
+                        .await
+                    {
                         Ok(()) | Err(ProviderError::NotFound) => {
                             self.ledger.set_cancel_pending(&id, false).await?
                         }
@@ -572,7 +609,10 @@ impl WorkerRuntime {
         }
         self.ledger.set_cancel_pending(id, true).await?;
         let cancellation_acknowledged = if let Some(reference) = reference {
-            match self.provider.cancel(&reference).await {
+            match self
+                .call(id, verb::CANCEL, 0, self.provider.cancel(&reference))
+                .await
+            {
                 Ok(()) | Err(ProviderError::NotFound) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -592,13 +632,17 @@ impl WorkerRuntime {
     pub async fn send(&self, id: &str, message: &str) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::SEND_MESSAGE, verb::SEND)?;
         let (_, reference) = self.recorded_ref(id).await?;
-        Ok(self.provider.send(&reference, message).await?)
+        Ok(self
+            .call(id, verb::SEND, 0, self.provider.send(&reference, message))
+            .await?)
     }
 
     pub async fn interrupt(&self, id: &str) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::INTERRUPT, verb::INTERRUPT)?;
         let (_, reference) = self.recorded_ref(id).await?;
-        Ok(self.provider.interrupt(&reference).await?)
+        Ok(self
+            .call(id, verb::INTERRUPT, 0, self.provider.interrupt(&reference))
+            .await?)
     }
 
     pub async fn approve(
@@ -609,7 +653,14 @@ impl WorkerRuntime {
     ) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::APPROVE, verb::APPROVE)?;
         let (_, reference) = self.recorded_ref(id).await?;
-        Ok(self.provider.approve(&reference, request_id, allow).await?)
+        Ok(self
+            .call(
+                id,
+                verb::APPROVE,
+                0,
+                self.provider.approve(&reference, request_id, allow),
+            )
+            .await?)
     }
 
     /// Collect a finished worker's result and record that it was collected.
@@ -623,7 +674,9 @@ impl WorkerRuntime {
                 verb: verb::COLLECT,
             });
         }
-        let result = self.provider.collect(&reference).await?;
+        let result = self
+            .call(id, verb::COLLECT, 0, self.provider.collect(&reference))
+            .await?;
         self.ledger.mark_collected(id).await?;
         Ok(result)
     }
@@ -643,7 +696,10 @@ impl WorkerRuntime {
         if row.state == WorkerState::Completed && !row.collected {
             return Err(WorkerOpError::CollectFirst(id.to_string()));
         }
-        match self.provider.archive(&reference).await {
+        match self
+            .call(id, verb::ARCHIVE, 0, self.provider.archive(&reference))
+            .await
+        {
             Ok(()) | Err(ProviderError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
@@ -667,7 +723,15 @@ impl WorkerRuntime {
                 retry_after: until.duration_since(std::time::Instant::now()),
             }));
         }
-        let inventory = match self.provider.inventory().await {
+        let inventory = match self
+            .call(
+                observe::NO_WORKER,
+                verb::INVENTORY,
+                0,
+                self.provider.inventory(),
+            )
+            .await
+        {
             Ok(inventory) => {
                 if let Ok(mut retry) = self.inventory_retry_until.lock() {
                     *retry = None;
@@ -693,7 +757,10 @@ impl WorkerRuntime {
                     .is_none_or(|account| r.provider_account == account)
         }) {
             let reference = ProviderRef(row.provider_ref.clone().unwrap_or_default());
-            match self.provider.cancel(&reference).await {
+            match self
+                .call(&row.id, verb::CANCEL, 0, self.provider.cancel(&reference))
+                .await
+            {
                 Ok(()) | Err(ProviderError::NotFound) => {
                     self.ledger.set_cancel_pending(&row.id, false).await?;
                     self.ledger
@@ -729,7 +796,15 @@ impl WorkerRuntime {
                     self.ledger.bind_ref(&row.id, &entry.provider_ref.0).await?;
                     if row.cancel_pending || row.state == WorkerState::Cancelled {
                         // Cancelled while the create was in doubt: finish it.
-                        match self.provider.cancel(&entry.provider_ref).await {
+                        match self
+                            .call(
+                                &row.id,
+                                verb::CANCEL,
+                                0,
+                                self.provider.cancel(&entry.provider_ref),
+                            )
+                            .await
+                        {
                             Ok(()) | Err(ProviderError::NotFound) => {}
                             Err(error) => return Err(error.into()),
                         }
@@ -772,21 +847,37 @@ impl WorkerRuntime {
                 }
             }
         }
-        for entry in &inventory.entries {
-            let known = rows.iter().any(|row| {
-                self.environment.as_deref().is_none_or(|env| row.env == env)
-                    && self
-                        .provider_account
-                        .as_deref()
-                        .is_none_or(|account| row.provider_account == account)
-                    && (row.provider_ref.as_deref() == Some(entry.provider_ref.0.as_str())
-                        || entry.token.as_deref() == Some(row.id.as_str()))
-            });
-            if !known {
-                report.unrecorded.push(entry.provider_ref.clone());
-            }
-        }
+        report.unrecorded = self.unrecorded_in(&rows, &inventory);
         Ok(report)
+    }
+
+    /// Whether `row` belongs to this runtime's environment and account.
+    pub(crate) fn in_scope(&self, row: &thegn_core::db_workers::CloudWorkerRow) -> bool {
+        self.environment.as_deref().is_none_or(|env| row.env == env)
+            && self
+                .provider_account
+                .as_deref()
+                .is_none_or(|account| row.provider_account == account)
+    }
+
+    /// Inventory entries no in-scope ledger row records (by reference or token).
+    fn unrecorded_in(
+        &self,
+        rows: &[thegn_core::db_workers::CloudWorkerRow],
+        inventory: &Inventory,
+    ) -> Vec<ProviderRef> {
+        inventory
+            .entries
+            .iter()
+            .filter(|entry| {
+                !rows.iter().any(|row| {
+                    self.in_scope(row)
+                        && (row.provider_ref.as_deref() == Some(entry.provider_ref.0.as_str())
+                            || entry.token.as_deref() == Some(row.id.as_str()))
+                })
+            })
+            .map(|entry| entry.provider_ref.clone())
+            .collect()
     }
 }
 
@@ -802,3 +893,5 @@ pub fn provider_for(name: &str, dev_channel: bool) -> Option<Arc<dyn WorkerProvi
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_observability;

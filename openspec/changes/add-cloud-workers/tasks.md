@@ -30,3 +30,11 @@
   and descriptions, enforce provider egress and doctor warnings, and authorize
   any registered operator approval route. These routes and adapters are absent
   from this checkout.
+- [ ] 11. THE-2881: structured state-change and provider-call log lines with a
+  redaction test; shared worker doctor rows plus the provider credential,
+  reachability and version hook (bounded, offline-safe); the idle worker
+  reaper tick and `thegn env reap --workers [--unrecorded]` with
+  `[workers] idle_archive_after_secs`; the shared `WorkerStatusReport` model.
+  `thegn worker status --json` and the `workers.status` control method do not
+  exist in this checkout yet; whichever issue adds them serializes
+  `WorkerStatusReport`.

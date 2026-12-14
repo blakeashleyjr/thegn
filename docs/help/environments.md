@@ -325,6 +325,15 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   no background reaper unless you opt in with `lifetime_reap` (below).
   `thegn env deprovision --all` keeps its prompt, destroys only recorded sprites, and
   says how many it skipped.
+- **Agent-only workers.** `thegn env reap --workers [--apply] [--yes] [--json]`
+  previews which finished workers the worker reaper would archive: those bound
+  to no registered worktree, holding no uncollected result, and idle past
+  `[workers] idle_archive_after_secs` (default one day; `0` turns idle
+  archiving off). `--apply` archives them after a typed `yes` (or `--yes`).
+  `--unrecorded` lists provider workers this host has no record of and never
+  touches them. `thegn doctor` reports each agent-only env's ledger intents,
+  orphans, slots in use, routing and `allow_metered` state, plus the provider's
+  credential, reachability and version checks.
 - **Fleet states.** A recorded sandbox the provider does not list is `missing`
   only when this host still holds its local provisioned marker. Otherwise it is
   `down` (never provisioned, or `env down` already ran; the worktree keeps its

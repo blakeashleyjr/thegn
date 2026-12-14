@@ -10,12 +10,24 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use thegn_core::worker::{BillingClass, ResultArtifact, WorkerCaps, WorkerSpec, WorkerState};
 
 use super::conformance::Subject;
+use super::doctor::ProviderCheckRow;
 use super::{
     CollectResult, EventKind, Inventory, InventoryEntry, PFuture, ProviderError, ProviderEvent,
     ProviderRef, SpawnRequest, WorkerProvider, WorkerStatus, verb,
 };
 
 pub const FAKE_PROVIDER: &str = "fake-worker";
+
+/// What the fake's doctor hook reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeHealth {
+    /// Credential, reachability and version all pass.
+    Good,
+    /// No credential, unreachable, unknown version.
+    Broken,
+    /// The hook never answers (exercises the doctor timeout).
+    Hang,
+}
 
 /// Every capability the fake can claim.
 pub fn all_caps() -> WorkerCaps {
@@ -54,6 +66,7 @@ struct Inner {
     inventory_complete: bool,
     replay_all: bool,
     spawn_calls: u32,
+    health: FakeHealth,
 }
 
 #[derive(Clone)]
@@ -83,6 +96,7 @@ impl FakeWorkerProvider {
                 inventory_complete: true,
                 replay_all: false,
                 spawn_calls: 0,
+                health: FakeHealth::Good,
             })),
         }
     }
@@ -114,6 +128,11 @@ impl FakeWorkerProvider {
     pub fn with_bundle(self, bundle: Option<&str>) -> Self {
         self.lock().bundle = bundle.map(str::to_string);
         self
+    }
+
+    /// What the doctor hook reports from now on.
+    pub fn set_health(&self, health: FakeHealth) {
+        self.lock().health = health;
     }
 
     /// Make the next call of `verb` fail with `error` (queued in call order).
@@ -420,6 +439,31 @@ impl WorkerProvider for FakeWorkerProvider {
                 ready(Ok(()))
             }
             None => ready(Err(ProviderError::NotFound)),
+        }
+    }
+
+    fn doctor(&self) -> PFuture<'_, Vec<ProviderCheckRow>> {
+        use super::doctor::{DoctorLevel as L, ProviderCheck as C};
+        let mut inner = self.lock();
+        if let Some(error) = Self::take_failure(&mut inner, verb::DOCTOR) {
+            return ready(Err(error));
+        }
+        let row = |check, level, detail: &str| ProviderCheckRow {
+            check,
+            level,
+            detail: detail.to_string(),
+        };
+        match inner.health {
+            FakeHealth::Good => ready(Ok(vec![
+                row(C::Credential, L::Ok, "fake credential present"),
+                row(C::Reachability, L::Ok, "fake API reachable"),
+                row(C::Version, L::Ok, "fake-worker 1"),
+            ])),
+            FakeHealth::Broken => ready(Ok(vec![
+                row(C::Credential, L::Fail, "no credential configured"),
+                row(C::Reachability, L::Fail, "fake API unreachable"),
+            ])),
+            FakeHealth::Hang => Box::pin(std::future::pending()),
         }
     }
 }

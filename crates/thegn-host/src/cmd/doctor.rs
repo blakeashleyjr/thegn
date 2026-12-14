@@ -21,6 +21,7 @@ use thegn_core::seam::Kind as _;
 use thegn_core::store::HostStore;
 use thegn_core::tailnet::IdentityDetail;
 use thegn_core::termcaps::{ColorDepth, TermCaps, TermEnv, UnicodeLevel};
+use thegn_svc::worker::doctor::DoctorRow;
 
 use super::config_health::ConfigHealth;
 
@@ -3630,6 +3631,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "share_teardowns": super::doctor_share::json(),
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
+        "workers": worker_doctor_json(&worker_doctor(cfg)),
         "remote_live": super::doctor_remote::json(cfg),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
@@ -4449,6 +4451,7 @@ pub fn run(
     outln!("");
     provider_cache_report(cfg);
     super::doctor_remote::report(cfg);
+    worker_doctor_report(&worker_doctor(cfg));
 
     outln!("");
     warm_pool_report(cfg);
@@ -5250,11 +5253,14 @@ fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
 }
 
 /// Sorted names of every `[env.*]` that declares a provider.
+/// Sandbox provider envs. Agent-only envs are not sandboxes: they get the
+/// worker doctor section instead and never the sandbox lifecycle notes.
 fn provider_env_names(cfg: &Config) -> Vec<&String> {
     let mut names: Vec<&String> = cfg
         .env
         .iter()
         .filter(|(_, e)| !e.provider.provider.trim().is_empty())
+        .filter(|(_, e)| e.placement != thegn_core::config::PlacementMode::AgentOnly)
         .map(|(n, _)| n)
         .collect();
     names.sort();
@@ -5536,6 +5542,98 @@ fn ignored_cli_bridge(pc: &thegn_core::config::EnvProviderConfig) -> Option<&'st
         .then_some(
             "exec_command / interactive_command are set but ignored (exec = \"auto\"/\"api\" uses the native API and `thegn sprite-exec`); remove them or set exec = \"cli\"",
         )
+}
+
+/// One agent-only env's doctor result: `Err` when its rows could not be
+/// produced (provider unavailable on this channel, ledger unopenable).
+type WorkerDoctorEnv = (
+    crate::worker_reaper::WorkerEnv,
+    Result<Vec<DoctorRow>, String>,
+);
+
+/// The worker doctor framework's rows for every agent-only env (THE-2881).
+/// Empty when none is configured: the stable channel clamps agent-only envs
+/// away, so the section is hidden there rather than printed as unverified.
+fn worker_doctor(cfg: &Config) -> Vec<WorkerDoctorEnv> {
+    let envs = crate::worker_reaper::agent_only_envs(cfg);
+    if envs.is_empty() {
+        return Vec::new();
+    }
+    let ledger = match thegn_core::db::Db::open() {
+        Ok(db) => thegn_svc::worker::WorkerLedger::new(db),
+        Err(_) => {
+            return envs
+                .into_iter()
+                .map(|env| (env, Err("state database unreadable".to_string())))
+                .collect();
+        }
+    };
+    envs.into_iter()
+        .map(|env| {
+            let rows = match crate::worker_reaper::runtime_for(&env, ledger.clone()) {
+                None => Err(format!(
+                    "worker provider {:?} is not available on this release channel",
+                    env.provider
+                )),
+                Some(runtime) => crate::agent::block_on_provider(|| async {
+                    Ok(runtime
+                        .doctor_rows(&cfg.workers, thegn_svc::worker::doctor::DEFAULT_TIMEOUT)
+                        .await)
+                })
+                .map_err(|error| format!("{error:#}")),
+            };
+            (env, rows)
+        })
+        .collect()
+}
+
+fn worker_doctor_json(envs: &[WorkerDoctorEnv]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (env, rows) in envs {
+        let entry = match rows {
+            Ok(rows) => serde_json::json!({
+                "provider": env.provider,
+                "rows": rows,
+            }),
+            Err(error) => serde_json::json!({
+                "provider": env.provider,
+                "error": error,
+                "rows": [],
+            }),
+        };
+        map.insert(env.name.clone(), entry);
+    }
+    serde_json::Value::Object(map)
+}
+
+fn worker_doctor_lines(envs: &[WorkerDoctorEnv]) -> Vec<String> {
+    if envs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["Agent-only workers ([env.*] placement = \"agent-only\")".to_string()];
+    for (env, rows) in envs {
+        out.push(format!("  {:<12} {}", env.name, env.provider));
+        match rows {
+            Err(error) => out.push(format!("    WARNING: {error}")),
+            Ok(rows) => {
+                for row in rows {
+                    out.push(format!(
+                        "    {:<5} {:<22} {}",
+                        row.level.as_str(),
+                        row.check,
+                        row.detail
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn worker_doctor_report(envs: &[WorkerDoctorEnv]) {
+    for line in worker_doctor_lines(envs) {
+        outln!("{line}");
+    }
 }
 
 fn provider_cache_lifecycle_note(provider: &str) -> Option<&'static str> {
@@ -10169,6 +10267,68 @@ args = ["--verbose"]
         remote_sandbox_report(&cfg);
         assert_eq!(probe_word(RuntimeProbe::Present), "present");
         assert!(probe_word(RuntimeProbe::Unreachable).starts_with("unreachable"));
+    }
+
+    #[test]
+    fn agent_only_envs_never_get_sandbox_lifecycle_or_unverified_text() {
+        let _state = crate::testenv::IsolatedState::new();
+        use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode};
+        let mut cfg = Config::default();
+        // Even a provider name whose sandbox kind is live-unverified stays out
+        // of the sandbox provider section once it is agent-only.
+        for (name, provider) in [("agents", "daytona"), ("fake", "fake-worker")] {
+            cfg.env.insert(
+                name.into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: provider.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(provider_env_names(&cfg).is_empty());
+        assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+
+        use thegn_svc::worker::doctor::DoctorLevel;
+        let env = crate::worker_reaper::WorkerEnv {
+            name: "fake".into(),
+            provider: "fake-worker".into(),
+            account: "default".into(),
+        };
+        let rows = vec![
+            DoctorRow::new("slots", DoctorLevel::Ok, "0 of 4 in use"),
+            DoctorRow::new(
+                "provider.version",
+                DoctorLevel::Info,
+                "not checked by this provider",
+            ),
+        ];
+        let envs = vec![
+            (env.clone(), Ok(rows)),
+            (
+                crate::worker_reaper::WorkerEnv {
+                    name: "agents".into(),
+                    ..env
+                },
+                Err("worker provider \"daytona\" is not available on this release channel".into()),
+            ),
+        ];
+        let text = worker_doctor_lines(&envs).join("\n");
+        assert!(text.contains("ok    slots"), "{text}");
+        assert!(text.contains("info  provider.version"), "{text}");
+        assert!(!text.contains("experimental"), "{text}");
+        assert!(!text.contains("unverified"), "{text}");
+        let json = worker_doctor_json(&envs);
+        assert_eq!(json["fake"]["rows"][0]["check"], "slots");
+        assert_eq!(json["fake"]["rows"][0]["level"], "ok");
+        assert!(json["agents"]["error"].is_string());
+        // No agent-only env (the stable channel clamps them away): hidden.
+        assert!(worker_doctor(&Config::default()).is_empty());
+        assert!(worker_doctor_lines(&[]).is_empty());
+        assert_eq!(worker_doctor_json(&[]), serde_json::json!({}));
     }
 
     #[test]

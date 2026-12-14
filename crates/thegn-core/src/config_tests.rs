@@ -2016,6 +2016,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_DEFAULT_FOLDER", "Agents"),
         ("THEGN_MERGE_QUEUE_GATE_TIMEOUT_SECS", "60"),
         ("THEGN_MERGE_QUEUE_GATE_SETUP_TIMEOUT_SECS", "30"),
+        ("THEGN_WORKERS_IDLE_ARCHIVE_AFTER_SECS", "600"),
         ("THEGN_PICKER", "fzf"),
         ("THEGN_GIT_BACKEND", "cli"),
         ("THEGN_GIT_STRUCTURAL_DIFF", "difft"),
@@ -2105,6 +2106,7 @@ fn env_overlay_covers_every_knob() {
     let c = Config::load_layered(&env, &[], None);
     assert_eq!(c.merge_queue.gate_timeout_secs, 60);
     assert_eq!(c.merge_queue.gate_setup_timeout_secs, 30);
+    assert_eq!(c.workers.idle_archive_after_secs, 600);
     assert_eq!(c.worktrees_dir, "/wt");
     assert_eq!(c.workspaces_dir, "/ws");
     assert_eq!(c.base_branch, "develop");

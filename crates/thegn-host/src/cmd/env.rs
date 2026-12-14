@@ -211,17 +211,20 @@ pub enum Action {
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
-    /// Find sandboxes this host's controller created but no longer records, or sprites past their lifetime (dry-run unless --apply).
+    /// Find sandboxes this host's controller created but no longer records, sprites past their lifetime, or idle agent-only workers (dry-run unless --apply).
     Reap {
+        #[arg(long, required_unless_present = "workers", conflicts_with = "workers")]
+        provider: Option<String>,
+        /// Agent-only workers: archive finished, unbound, collected workers idle past `[workers] idle_archive_after_secs`.
         #[arg(long)]
-        provider: String,
+        workers: bool,
         #[arg(long)]
         apply: bool,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         json: bool,
-        /// Sprites only: list sprites this host has no record of (read-only).
+        /// Sprites or --workers: list provider resources this host has no record of (read-only).
         #[arg(long, conflicts_with = "apply")]
         unrecorded: bool,
     },
@@ -332,11 +335,25 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Pull { target } => pull(cfg, target.get()),
         Action::Reap {
             provider,
+            workers,
             apply,
             yes,
             json,
             unrecorded,
-        } => super::env_reap::run(cfg, &provider, apply, yes, json, unrecorded),
+        } => {
+            if workers {
+                super::env_reap::run_workers(cfg, apply, yes, json, unrecorded)
+            } else {
+                super::env_reap::run(
+                    cfg,
+                    provider.as_deref().unwrap_or_default(),
+                    apply,
+                    yes,
+                    json,
+                    unrecorded,
+                )
+            }
+        }
         Action::Adopt(args) => super::env_adopt::run(cfg, args),
         Action::SyncRetry { json } => super::env_sync_retry::run(json),
         Action::PoolFill(args) => super::env_pool::run(cfg, args),
