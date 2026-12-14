@@ -1500,6 +1500,20 @@ mod tests {
     }
 
     #[test]
+    fn listed_build_failure_reaches_remote_row_as_failed() {
+        let (views, _) = api::parse_list_page(&serde_json::json!({
+            "sandboxes": [{"name": "failed-build", "status": "build_failed"}]
+        }))
+        .expect("the provider list response parses");
+        let info = sandbox_info(&views[0]);
+        assert_eq!(info.state.as_deref(), Some("failed"));
+        assert_eq!(
+            thegn_core::remote_table::RowState::from_provider(info.state.as_deref()),
+            thegn_core::remote_table::RowState::Failed
+        );
+    }
+
+    #[test]
     fn spec_token_is_emptied_into_the_client() {
         let provider = VercelProvider::new(VercelSpec {
             api_base: String::new(),

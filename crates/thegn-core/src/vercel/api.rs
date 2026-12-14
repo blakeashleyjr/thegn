@@ -129,7 +129,7 @@ fn status_of(s: &str) -> SessionStatus {
         "running" => SessionStatus::Running,
         "stopping" => SessionStatus::Stopping,
         "stopped" => SessionStatus::Stopped,
-        "failed" => SessionStatus::Failed,
+        "failed" | "build_failed" => SessionStatus::Failed,
         "aborted" => SessionStatus::Aborted,
         "snapshotting" => SessionStatus::Snapshotting,
         _ => SessionStatus::Unknown,
@@ -909,6 +909,7 @@ mod tests {
             ("stopped", SessionStatus::Stopped),
             (" STOPPED ", SessionStatus::Stopped),
             ("failed", SessionStatus::Failed),
+            ("build_failed", SessionStatus::Failed),
             ("aborted", SessionStatus::Aborted),
             ("snapshotting", SessionStatus::Snapshotting),
             ("Snapshotting", SessionStatus::Snapshotting),
@@ -939,6 +940,15 @@ mod tests {
         assert_eq!(parse_list_page(&json!({"sandboxes": []})).unwrap().1, None);
         assert!(parse_list_page(&json!({})).is_err());
         assert!(parse_list_page(&json!({"sandboxes": [{"x": 1}]})).is_err());
+    }
+
+    #[test]
+    fn list_response_preserves_build_failure_status() {
+        let (items, _) = parse_list_page(&json!({
+            "sandboxes": [{"name": "failed-build", "status": "build_failed"}]
+        }))
+        .unwrap();
+        assert_eq!(items[0].status, SessionStatus::Failed);
     }
 
     #[test]
