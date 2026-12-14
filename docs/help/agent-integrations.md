@@ -126,13 +126,64 @@ settings and skills. See [[environments]].
 An agent role can document ordered alternatives under `[[agents.backends]]`.
 Each entry describes a harness, optional model and harness-specific environment
 overlay; `account` can bind it to a usage key or credential-home path. The
-`agent list` command shows names and non-secret launch metadata, while
-`agent backends` reports current usage headroom and reset time. `agent run`
-selects the first backend with known headroom; `--backend <name>` pins one.
-With `agent run --wait`, a recognized Claude, Codex or Pi quota response
-retries once on the next configured backend with known headroom. When the usage
-tracker reports a reset time for the account that hit the limit, later
-automatic runs skip that backend until the reset; `agent backends` labels it
-`cooldown`. A pinned backend is never switched. Tracked runs record the backend
-that ultimately ran in dispatch history, and the pipeline board shows it on the
-dispatch row.
+list order is the preference order. Automatic selection prefers the first
+backend with known headroom; for the initial launch, if no backend has known
+headroom, it may use the first backend whose headroom is unknown. Exhausted
+backends are skipped. Pi follows the same policy: unknown Pi headroom can be
+used for an initial launch, but it cannot justify an automatic quota retry.
+
+With `thegn agent run --wait`, a recognized nonzero quota exit from Claude,
+Codex, or Pi is the automatic failover trigger. Thegn retries at most once, on
+the next distinct configured backend with known headroom. A pinned
+`--backend <name>` is never switched. A timeout, ordinary nonzero exit, or
+unknown headroom does not trigger a retry.
+
+When usage data reports a future reset for the account that hit quota, thegn
+records that reset as the backend's cooldown. Later automatic selections skip
+that backend until the reset; a new launch can use it again after the reset
+time. This is reset-based recovery, not a periodic retry loop. `agent backends`
+reports each configured backend's headroom and reset time; use
+`thegn agent backends` while diagnosing a chain. Tracked runs record the
+backend that ultimately ran in dispatch history, and the pipeline board shows
+it on the dispatch row.
+
+For example, a role can list codex, two Pi accounts, and Claude in preference
+order. Replace the model identifiers and account homes with ones installed on
+your machine:
+
+```toml
+[[agents]]
+name = "fallback-cast"
+command = "codex"
+harness = "codex"
+
+[[agents.backends]]
+name = "codex-luna"
+harness = "codex"
+model = "gpt-6-luna"
+
+[[agents.backends]]
+name = "pi-a"
+harness = "pi"
+model = "provider/model-a"
+env = { PI_CODING_AGENT_DIR = "~/.pi/a" }
+account = "~/.pi/a"
+
+[[agents.backends]]
+name = "pi-b"
+harness = "pi"
+model = "provider/model-b"
+env = { PI_CODING_AGENT_DIR = "~/.pi/b" }
+account = "~/.pi/b"
+
+[[agents.backends]]
+name = "claude"
+harness = "claude"
+model = "claude-sonnet-5"
+```
+
+The backend schema has no `allow_metered` flag. That option belongs to
+`[workers]` cloud-worker routing and does not authorize or meter an agent
+backend. Likewise, timeout is not a configured failover trigger, and there is
+no `after_cooldown` policy switch: cooldowns follow a known account reset.
+See [[workflows-engine]] for the stage chart's current behavior and limits.

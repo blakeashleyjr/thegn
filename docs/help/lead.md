@@ -8,6 +8,12 @@ actions: [jump-lead]
 
 # The Lead
 
+For the configured stage chart, transition requirements, and current workflow
+limits, see [[workflows-engine]]. The [[pipeline-board]] and the embedded
+`pipeline` skill describe the Lead's dispatch and review loop. The skill is
+available as `/pipeline` in supported agents and points back to this guide as
+`thegn help lead`.
+
 The Lead is a configured agent CLI running in a sandbox that cannot write
 code. It watches the whole fleet and drives thegn through a scoped tool
 surface: it reads overviews and notifications, opens workers, writes a few
