@@ -366,14 +366,27 @@ fn collapse_rank(id: ColId) -> usize {
 }
 
 fn special_fit(width: usize, ids: &[ColId], flags: FitFlags) -> Vec<(ColId, usize)> {
+    let decorations = usize::from(flags.detail_open) + if flags.tree { 2 } else { 0 };
+    if width <= decorations {
+        return Vec::new();
+    }
     let gutters = ids.len().saturating_sub(1);
-    let reserved = gutters + usize::from(flags.detail_open) + if flags.tree { 2 } else { 0 };
+    let reserved = gutters + decorations;
     let available = width.saturating_sub(reserved);
     let mut out: Vec<(ColId, usize)> = ids.iter().map(|id| (*id, spec(*id).min)).collect();
     let used: usize = out.iter().map(|(_, n)| *n).sum();
-    let extra = available.saturating_sub(used);
-    let cmd = out.last_mut().expect("COMMAND is always present");
-    cmd.1 += extra;
+    if used > available {
+        let mut excess = used - available;
+        for (_, cells) in out.iter_mut().rev() {
+            let shrink = (*cells).min(excess);
+            *cells -= shrink;
+            excess -= shrink;
+        }
+    } else {
+        let extra = available - used;
+        let cmd = out.last_mut().expect("COMMAND is always present");
+        cmd.1 += extra;
+    }
     out
 }
 

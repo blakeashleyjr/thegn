@@ -151,6 +151,14 @@ fn axis_min(size: Size, node_min: usize) -> usize {
     }
 }
 
+fn axis_preferred(size: Size, node_pref: usize, node_min: usize) -> usize {
+    match size {
+        Size::Fixed(value) => value.max(node_min),
+        Size::Min(value) => node_pref.max(value),
+        Size::Weight(_) => node_pref,
+    }
+}
+
 fn preferred(
     node: &Prepared,
     specs: &[PanelSpec],
@@ -167,8 +175,11 @@ fn preferred(
             let mut any = false;
             for (size, child) in children {
                 if let Some((child_cols, child_rows)) = preferred(child, specs, ranks, active) {
+                    let Some((min_cols, _)) = extent(child, specs, ranks, active) else {
+                        continue;
+                    };
                     any = true;
-                    cols = cols.saturating_add(axis_min(*size, child_cols));
+                    cols = cols.saturating_add(axis_preferred(*size, child_cols, min_cols));
                     rows = rows.max(child_rows);
                 }
             }
@@ -180,9 +191,12 @@ fn preferred(
             let mut any = false;
             for (size, child) in children {
                 if let Some((child_cols, child_rows)) = preferred(child, specs, ranks, active) {
+                    let Some((_, min_rows)) = extent(child, specs, ranks, active) else {
+                        continue;
+                    };
                     any = true;
                     cols = cols.max(child_cols);
-                    rows = rows.saturating_add(axis_min(*size, child_rows));
+                    rows = rows.saturating_add(axis_preferred(*size, child_rows, min_rows));
                 }
             }
             any.then_some((cols, rows))
@@ -366,16 +380,13 @@ fn distribute_children(
         .filter_map(|(size, child)| {
             extent(child, specs, ranks, active).map(|minimum| {
                 let pref = preferred(child, specs, ranks, active).unwrap_or(minimum);
-                let axis_min = if row { minimum.0 } else { minimum.1 };
+                let node_min = if row { minimum.0 } else { minimum.1 };
                 let pref_axis = if row { pref.0 } else { pref.1 };
                 (
                     *size,
                     child,
-                    axis_min.max(match size {
-                        Size::Fixed(value) | Size::Min(value) => *value,
-                        Size::Weight(_) => 0,
-                    }),
-                    pref_axis.max(axis_min),
+                    axis_min(*size, node_min),
+                    axis_preferred(*size, pref_axis, node_min),
                 )
             })
         })
@@ -436,8 +447,11 @@ fn distribute_children(
             *allocation = allocation.saturating_add(growth);
             remainder -= growth;
         }
-        if let Some(last) = allocations.last_mut() {
-            *last = last.saturating_add(remainder);
+        if let Some(last) = retained
+            .iter()
+            .rposition(|(size, _, _, _)| !matches!(size, Size::Fixed(_)))
+        {
+            allocations[last] = allocations[last].saturating_add(remainder);
         }
     }
 
@@ -776,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn weighted_remainders_and_fixed_remainder_are_exact() {
+    fn weighted_remainders_are_exact_and_fixed_children_stay_fixed() {
         static TINY: &[Variant] = &[Variant {
             kind: VariantKind::Mini,
             min: (1, 1),
@@ -830,7 +844,38 @@ mod tests {
                 .iter()
                 .map(|placed| placed.rect.cols)
                 .collect::<Vec<_>>(),
-            vec![12, 19]
+            vec![12, 12]
+        );
+        static LARGE_PREF: &[Variant] = &[Variant {
+            kind: VariantKind::Mini,
+            min: (5, 1),
+            pref: (20, 1),
+        }];
+        static LARGE_PREF_SPECS: &[PanelSpec] = &[
+            PanelSpec {
+                id: CPU,
+                priority: 0,
+                variants: LARGE_PREF,
+            },
+            PanelSpec {
+                id: MEM,
+                priority: 0,
+                variants: LARGE_PREF,
+            },
+        ];
+        let fixed_preferred = Node::Row(vec![
+            (Size::Fixed(5), panel(CPU)),
+            (Size::Fixed(5), panel(MEM)),
+        ]);
+        let fixed_preferred_solution =
+            solve(&fixed_preferred, LARGE_PREF_SPECS, area(40, 16), None, &[]);
+        assert_eq!(
+            fixed_preferred_solution
+                .placed
+                .iter()
+                .map(|placed| placed.rect.cols)
+                .collect::<Vec<_>>(),
+            vec![5, 5]
         );
         let minimum = Node::Row(vec![(Size::Min(4), panel(CPU)), (Size::Min(1), panel(MEM))]);
         let minimum_solution = solve(&minimum, TINY_SPECS, area(31, 16), None, &[]);
@@ -842,5 +887,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![4, 27]
         );
+    }
+
+    #[test]
+    fn nested_fixed_preference_does_not_displace_minimum_sibling() {
+        static LARGE_PREF: &[Variant] = &[Variant {
+            kind: VariantKind::Mini,
+            min: (5, 1),
+            pref: (20, 1),
+        }];
+        static SPECS: &[PanelSpec] = &[
+            PanelSpec {
+                id: CPU,
+                priority: 0,
+                variants: LARGE_PREF,
+            },
+            PanelSpec {
+                id: MEM,
+                priority: 0,
+                variants: LARGE_PREF,
+            },
+        ];
+        let tree = Node::Row(vec![
+            (
+                Size::Min(1),
+                Node::Row(vec![(Size::Fixed(5), panel(CPU))]),
+            ),
+            (Size::Min(1), panel(MEM)),
+        ]);
+        let solution = solve(&tree, SPECS, area(20, 16), None, &[]);
+        assert_eq!(solution.placed[0].rect.cols, 5);
+        assert_eq!(solution.placed[1].rect.x, 5);
+        assert_eq!(solution.placed[1].rect.cols, 15);
     }
 }
