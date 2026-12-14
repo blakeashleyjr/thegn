@@ -426,6 +426,7 @@ pub(crate) struct SweepReport {
 }
 
 pub(crate) const ORPHAN_SWEEP_LIMIT: usize = 64;
+const ORPHAN_SWEEP_SCAN_LIMIT: usize = 4096;
 
 pub(crate) fn sweep_orphan_ingest_refs(
     target: &GitLoc,
@@ -438,7 +439,7 @@ pub(crate) fn sweep_orphan_ingest_refs(
     let outcome = target.git_run(
         &[
             "for-each-ref",
-            "--count=65",
+            &format!("--count={}", ORPHAN_SWEEP_SCAN_LIMIT + 1),
             "--format=%(refname)",
             "refs/thegn/mq/",
         ],
@@ -456,10 +457,10 @@ pub(crate) fn sweep_orphan_ingest_refs(
         .map(|(loc, branch)| row_key(loc, branch))
         .collect();
     let mut report = SweepReport {
-        limit_reached: refs.len() > ORPHAN_SWEEP_LIMIT,
+        limit_reached: refs.len() > ORPHAN_SWEEP_SCAN_LIMIT,
         ..SweepReport::default()
     };
-    for name in refs.into_iter().take(ORPHAN_SWEEP_LIMIT) {
+    for (index, name) in refs.iter().take(ORPHAN_SWEEP_SCAN_LIMIT).enumerate() {
         let Some(rest) = name.strip_prefix("refs/thegn/mq/") else {
             continue;
         };
@@ -476,8 +477,14 @@ pub(crate) fn sweep_orphan_ingest_refs(
         {
             continue;
         }
-        match ref_update(target, &["update-ref", "-d", &name]) {
-            Ok(()) => report.deleted += 1,
+        match ref_update(target, &["update-ref", "-d", name.as_str()]) {
+            Ok(()) => {
+                report.deleted += 1;
+                if report.deleted == ORPHAN_SWEEP_LIMIT {
+                    report.limit_reached |= index + 1 < refs.len();
+                    break;
+                }
+            }
             Err(error) => {
                 report.failed += 1;
                 tracing::warn!(target: "thegn::merge", ref_name = %name, %error, "failed to sweep merge-queue ingest ref");
@@ -953,30 +960,23 @@ fn stream_bundle(
         tracing::debug!(target: "thegn::merge", "bundle stdout reader did not finish during grace period");
     }
     let stderr_reader_missing = stderr_result.is_none();
-    match stderr_result {
-        Some(Ok(())) => {}
+    let diagnostic = match stderr_result {
+        Some(Ok(())) => None,
         Some(Err(error)) => {
-            if !stderr_text.is_empty() {
-                stderr_text.push_str("; ");
-            }
-            write!(stderr_text, "stderr read failed: {error}")
-                .expect("writing to String cannot fail");
+            Some(format!(
+                "{}stderr read failed: {error}",
+                if stderr_text.is_empty() { "" } else { "; " }
+            ))
         }
         None => {
-            if !stderr_text.is_empty() {
-                stderr_text.push_str("; ");
-            }
-            stderr_text.push_str("[... stderr reader did not finish ...]");
+            Some(format!(
+                "{}[... stderr reader did not finish ...]",
+                if stderr_text.is_empty() { "" } else { "; " }
+            ))
         }
-    }
+    };
     let max_text_bytes = limits.stderr_tail.saturating_add(96);
-    if stderr_text.len() > max_text_bytes {
-        let mut end = max_text_bytes;
-        while !stderr_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        stderr_text.truncate(end);
-    }
+    let stderr_text = bounded_stderr_text(stderr_text, diagnostic, max_text_bytes);
 
     if let Some(error) = terminal_error {
         return Err(match error {
@@ -1011,6 +1011,34 @@ fn stream_bundle(
         ));
     }
     Ok(bytes)
+}
+
+fn bounded_stderr_text(mut tail: String, diagnostic: Option<String>, max_bytes: usize) -> String {
+    let Some(diagnostic) = diagnostic else {
+        let mut end = max_bytes.min(tail.len());
+        while !tail.is_char_boundary(end) {
+            end -= 1;
+        }
+        tail.truncate(end);
+        return tail;
+    };
+    if diagnostic.len() >= max_bytes {
+        let mut start = diagnostic.len().saturating_sub(max_bytes);
+        while !diagnostic.is_char_boundary(start) {
+            start += 1;
+        }
+        return diagnostic[start..].to_string();
+    }
+    let tail_budget = max_bytes - diagnostic.len();
+    if tail.len() > tail_budget {
+        let mut start = tail.len() - tail_budget;
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        tail = tail[start..].to_string();
+    }
+    tail.push_str(&diagnostic);
+    tail
 }
 
 /// Materialize the bundle on the target host and fetch its branch ref into the
@@ -1089,8 +1117,7 @@ fn fetch_from_custody(
         if let Err(error) = ref_update(target, &["update-ref", "-d", &staging_ref, &fetch_head]) {
             tracing::warn!(ref_name = %staging_ref, error = %error, "failed to remove mismatched bundle staging ref");
         }
-        tmp.finish().context("cleanup mismatched fetched bundle")?;
-        anyhow::bail!("bundled tip differs from the branch-host tip; retry");
+        return Err(mismatched_tip_error(tmp.finish()));
     }
     let zero_oid = "0".repeat(expected.len());
     if let Err(publication_error) =
@@ -1117,6 +1144,15 @@ fn fetch_from_custody(
         return Err(error).context("cleanup fetched bundle");
     }
     Ok(())
+}
+
+fn mismatched_tip_error(cleanup: io::Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => anyhow::anyhow!("bundled tip differs from the branch-host tip; retry"),
+        Err(cleanup) => anyhow::anyhow!(
+            "bundled tip differs from the branch-host tip; retry; bundle custody cleanup failed: {cleanup}"
+        ),
+    }
 }
 
 fn remove_staging_ref(target: &GitLoc, staging_ref: &str) -> std::result::Result<(), String> {
@@ -1665,6 +1701,19 @@ mod tests {
         );
         tmp.finish().unwrap();
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn bundle_stream_keeps_trailing_stderr_read_diagnostic() {
+        let diagnostic = format!("; stderr read failed: {}", "read-error-".repeat(8));
+        let bounded = bounded_stderr_text(
+            "producer-tail-data".to_string(),
+            Some(diagnostic.clone()),
+            120,
+        );
+
+        assert!(bounded.len() <= 32);
+        assert!(bounded.ends_with(&diagnostic));
     }
 
     #[test]
@@ -2300,6 +2349,46 @@ mod tests {
         assert_eq!(report.deleted, ORPHAN_SWEEP_LIMIT);
         assert_eq!(report.failed, 0);
         assert_eq!(list_refs(&fixture.target).len(), 2);
+    }
+
+    #[test]
+    fn sweep_counts_only_deleted_refs_toward_its_limit() {
+        let fixture = stores("source");
+        let target = GitLoc::Local(fixture.target.clone());
+        let live_loc = GitLoc::Local(fixture.source.clone());
+        let live_key = row_key(&live_loc, "feat");
+        let orphan_loc = (0..10_000)
+            .map(|index| GitLoc::Local(PathBuf::from(format!("/gone-{index}"))))
+            .find(|loc| row_key(loc, "gone") > live_key)
+            .expect("fixture should provide a lexically later orphan key");
+        let orphan_key = row_key(&orphan_loc, "gone");
+        let target_oid =
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        for generation in 0..ORPHAN_SWEEP_LIMIT {
+            let name = format!("refs/thegn/mq/{live_key}/{generation:016x}");
+            git(&fixture.target, &["update-ref", &name, &target_oid]);
+        }
+        let orphan_ref = format!("refs/thegn/mq/{orphan_key}/0000000000000000");
+        git(&fixture.target, &["update-ref", &orphan_ref, &target_oid]);
+
+        let report = sweep_orphan_ingest_refs(&target, || {
+            Ok(vec![(live_loc, "feat".to_string())])
+        })
+        .unwrap();
+
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.failed, 0);
+        assert!(!report.limit_reached);
+        assert_eq!(list_refs(&fixture.target).len(), ORPHAN_SWEEP_LIMIT);
+    }
+
+    #[test]
+    fn mismatched_tip_error_keeps_cleanup_failure_context() {
+        let error = mismatched_tip_error(Err(io::Error::other("injected cleanup failure")));
+        let message = format!("{error:#}");
+
+        assert!(message.contains("bundled tip differs from the branch-host tip; retry"));
+        assert!(message.contains("bundle custody cleanup failed: injected cleanup failure"));
     }
 
     #[test]

@@ -447,6 +447,13 @@ the next drain.
 - **THEN** the row is marked `deferred` with the reason, is not dropped, and is
   retried on a later drain
 
+#### Scenario: Orphan sweeping skips live refs without spending its deletion budget
+
+- **WHEN** a drain sweeps ingest refs and live queued rows precede an orphan in
+  the ref listing
+- **THEN** live refs remain and the sweep continues until it deletes up to 64
+  orphaned refs or reaches its bounded scan limit
+
 ### Requirement: The drain is anchored to the target repo's host
 
 Because the fold, test-gate, and CAS-advance all operate in the target repo's
