@@ -83,9 +83,7 @@ pub fn strip_non_speech(text: &str, language: &str) -> String {
             }
             let left = out.chars().next_back();
             let right = rest[after..].chars().next();
-            if left.is_some_and(|c| c.is_alphanumeric() && !is_script_boundary(c))
-                && right.is_some_and(|c| c.is_alphanumeric() && !is_script_boundary(c))
-            {
+            if left.is_some_and(is_word_char) && right.is_some_and(is_word_char) {
                 out.push(' ');
             }
             removed = true;
@@ -479,6 +477,12 @@ mod strip_tests {
     fn annotation_between_words_preserves_a_separator() {
         assert_eq!(en("hello [Music]world"), "hello world");
         assert_eq!(en("hello[Music]world"), "hello world");
+        assert_eq!(en("ok(laughter)fine"), "ok fine");
+    }
+
+    #[test]
+    fn annotation_adjacent_to_underscore_preserves_a_separator() {
+        assert_eq!(en("hello_[Music]world"), "hello_ world");
     }
 
     #[test]

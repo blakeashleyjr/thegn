@@ -46,7 +46,8 @@ auto-submitted.
 Line breaks and control characters in a transcript are inserted as spaces.
 Whisper annotations such as `[BLANK_AUDIO]`, `[Music]` or `(laughter)` are removed,
 along with one trailing subtitle credit such as `Thanks for watching!`. A bare
-`Thank you.` is kept.
+`Thank you.` is kept. When removing an annotation between word characters,
+voice keeps a space so the words do not run together.
 
 `[voice] replacements` is an ordered list of up to 200 find/replace rules applied
 to every final transcript, whether it came from the command, HTTP, or embedded

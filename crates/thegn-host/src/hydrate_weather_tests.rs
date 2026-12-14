@@ -1,6 +1,5 @@
-//! Pure decisions only: no network, no runtime, no DB. Everything the poll
-//! actually decides lives in [`should_fetch`] and in the snapshot's serialized
-//! shape, so both are testable without isolating `XDG_STATE_HOME` — which
+//! Poll decisions and cache compatibility: no network or runtime. Cache tests
+//! use isolated in-memory databases rather than `XDG_STATE_HOME` — which
 //! matters here, because this shell often runs *inside* a live thegn.
 
 use super::*;
@@ -130,6 +129,32 @@ fn the_cache_key_round_trips() {
         thegn_core::weather::cache_key("wttr_in", "Oslo", Units::Metric)
     );
     assert_eq!(CACHE_SCOPE, "weather");
+}
+
+#[test]
+fn an_old_cache_key_still_serves_the_snapshot_offline() {
+    let db = Db::open_memory().expect("in-memory DB opens");
+    let cfg = at(" \u{7} Berlin");
+    let units = cfg.resolved_units(None);
+    let key = live_key(&cfg, None);
+    let old_key = "wttr_in| berlin|metric";
+    let snap = snapshot();
+    let json = serde_json::to_string(&snap).expect("snapshot serializes");
+    db.set_ui_state(CACHE_SCOPE, old_key, &json)
+        .expect("legacy cache row saves");
+
+    assert!(db
+        .get_ui_state(CACHE_SCOPE, &key)
+        .expect("canonical row reads")
+        .is_none());
+    let cached = read_cache_for_config(&db, &cfg, &key, units);
+    assert_eq!(cached, Some(snap));
+    assert!(!should_fetch(
+        &cfg,
+        cached.as_ref().map(|weather| weather.fetched_at),
+        1_800_000_000,
+        true
+    ));
 }
 
 #[test]
